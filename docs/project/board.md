@@ -1,6 +1,8 @@
 # Rainfall Studio 项目台账
 
-更新时间为 2026-12-02，北京时间。负责人为 xb。
+更新时间为 2026-12-03，北京时间。负责人为 xb。
+
+2026-12-03 Windows preview.18 发布。源码和版本标签已推送，GitHub Latest 包含 Setup、Setup 校验文件、RELEASES 与完整 Squirrel 更新包，均比对 GitHub 文件哈希。隔离旧客户端更新器从公开源识别新版，同一完整包通过隔离下载验证，旧版测试作品和设置在新版两次打开后均可读取。随包运行组件、TypeScript 和 1 倍及 10 倍无头页面检查通过。GitHub 性能 CI 的旧基线路由及报告上传失败，原生重启验收未执行。见 [发布交接](../../handoff/2026-12-02-preview18-github-release.md)。
 
 2026-12-02 RF-032 AI 作词增长型历史查询：20k 合成作词/灵感记录旧列表 P95 357.2ms，且 Core 启动恢复也曾全表 JSON.parse。现改为 50 条 keyset 分页及加载更多，保留无参数 lyricWriting.list 完整数组兼容；启动恢复和 ready 队列改为按状态索引读取。20k fixture 分页最终 P95 2.45ms，完整顺序/续读一致，Studio.call 旧调用/分页路由、Chromium UI 通过。workflow 等价性能集合 125 项中 124 通过、0 失败、1 项因主机 symlink 策略跳过；tsc 和隔离 Desktop build 通过。单独的完整作词业务测试仍有 10 项未定位失败；旧大库异步建索引、真实 dataRoot、真实 Electron IPC 性能、可视桌面和 GitHub Actions 尚未验收。[实现与回退](../../handoff/2026-12-02-lyric-writing-history-pagination.md)
 
