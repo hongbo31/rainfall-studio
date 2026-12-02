@@ -18,7 +18,8 @@ const { Studio } = require(path.join(app, "build/core.cjs"));
 for (let attempt = 0; attempt < 2; attempt++) {
   const studio = new Studio(data, "production");
   try {
-    assert.equal(studio.snapshot().works.length, 0);
+    const works = await studio.call('works.page', { limit: 1 });
+    assert.deepEqual(works.items, []);
     assert(fs.statSync(path.join(data, "production/library.sqlite")).size > 0);
   } finally {
     studio.close();
