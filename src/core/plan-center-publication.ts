@@ -1,7 +1,7 @@
 import {assertPlanIdentity} from './plan-identity';
 import {hasPlanAlbumAdapter} from '../shared/plan-albums';
 import type {Studio} from './studio';
-import type {PlanCenterItem,PlanCenterRun} from '../shared/plan-center';
+import type {PlanCenterItem,PlanCenterList,PlanCenterRun} from '../shared/plan-center';
 import {PlanPublicationLinkSchema,PlanPublicationAlbumBindingSchema,type PlanPublicationLink,type PlanPublicationCapabilities} from '../shared/plan-publication';
 import {platformTargets,type PlatformTarget} from '../shared/platform-config';
 import {listPlatformConfigurations} from './platform-config';
@@ -20,7 +20,7 @@ export function planPublicationCapabilities(_s:Studio):PlanPublicationCapabiliti
  albumAppend:{available:false,reason:'ALBUM_APPEND_UNAVAILABLE'},
 }}
 export function planPublicationStatus(s:Studio,runId?:string):PlanPublicationLink[]{
- return s.repo.settingsByPrefix(prefix,runId ? {path:'$.value.runId',values:[runId]} : undefined)
+ return (runId ? s.repo.planPublicationLinksByRunId(runId) : s.repo.settingsByPrefix(prefix))
   .map(row=>PlanPublicationLinkSchema.parse(row.value));
 }
 /** Original receipt provenance only. This historical evidence never authorizes another write. */
@@ -67,13 +67,15 @@ function project(s:Studio,link:PlanPublicationLink):PlanPublicationLink{
  return{...link,state:job?.state==='awaiting_terms_review'&&state!=='unknown'&&state!=='awaiting_confirmation'?'prepared':state,sourceState:task.state,onlineVerified:false,receipt:undefined,reason:task.reason??undefined};
 }
 /** Only freezes local intent and reads the original services. It never invokes upload/terms/submit. */
-export function syncPlanPublications(s:Studio):PlanPublicationLink[]{
- if(s.mode!=='production')return planPublicationStatus(s);
+export function syncPlanPublications(s:Studio,snapshot?:Pick<PlanCenterList,'runs'|'items'>):PlanPublicationLink[]{
+ if(s.mode!=='production')return snapshot?[]:planPublicationStatus(s);
  // Construct once before this local sync transaction, so restart recovery is never rolled back by a queue gate.
  const albums=typeof s.planAlbumService==='function'?s.planAlbumService():null;
  return s.repo.transaction(()=>{
-  const rows=s.planCenterService().list(),stamp=s.now().toISOString();
-  for(const run of rows.runs)for(const item of rows.items.filter(i=>i.runId===run.id))for(const target of run.snapshot.publishTargets.filter(t=>t.enabled)){
+  const rows=snapshot??s.planCenterService().list(),stamp=s.now().toISOString();
+  const itemsByRun=new Map<string,PlanCenterItem[]>();
+  for(const item of rows.items){const items=itemsByRun.get(item.runId)??[];items.push(item);itemsByRun.set(item.runId,items);}
+  for(const run of rows.runs)for(const item of itemsByRun.get(run.id)??[])for(const target of run.snapshot.publishTargets.filter(t=>t.enabled)){
    const id=digest([run.id,item.id,target.platform,target.accountId]),key=prefix+id;
    const old=s.repo.maybe('settings',key)?.value as PlanPublicationLink|undefined;
    const stopped=run.stopRequested||['stopped','stopping','failed'].includes(run.state);
@@ -125,6 +127,6 @@ export function syncPlanPublications(s:Studio):PlanPublicationLink[]{
    }
    s.save('settings',{id:key,value:PlanPublicationLinkSchema.parse({...link,updatedAt:stamp})});
   }
-  return planPublicationStatus(s);
+  return snapshot?rows.runs.flatMap(run=>planPublicationStatus(s,run.id)):planPublicationStatus(s);
  });
 }

@@ -162,7 +162,7 @@ export async function importFile(
   const sha256 = digest(real);
   const w = workId ? s.get("works", workId) : null;
   if (w && isCoverAssetRole(role)) assertVersionCover(s, w, role, sha256);
-  let asset = s.all("assets").find((a) => a.sha256 === sha256);
+  let asset = s.repo.assetBySha256(sha256) ?? undefined;
   if (!asset) {
     asset = {
       id: randomUUID(),
@@ -252,7 +252,7 @@ export async function prepareVideo(s: Studio, workId: string, recordingSlot: 'au
   const audio = locate(s, w.assets[recordingSlot]),
     cover = locate(s, w.assets.cover);
   const key = `${w.assets[recordingSlot]}:${w.assets.cover}:vertical-v1`;
-  const found = s.all("assets").find((a) => a.derivedKey === key);
+  const found = s.repo.assetByDerivedKey(key) ?? undefined;
   if (found) {
     w.assets.video = found.id;
     s.save("works", w);

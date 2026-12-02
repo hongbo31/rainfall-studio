@@ -8,22 +8,23 @@ import {pruneFanqieTraceFile} from './fanqie/directory-trace';
 type RetentionReport={deleted:number;trimmed:number;failures:number};
 type Entry={name:string;path:string;directory:boolean};
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const yieldToEventLoop=()=>new Promise<void>(resolve=>setImmediate(resolve));
 
-function entries(directory:string,report:RetentionReport):Entry[]{
-  try{return fs.readdirSync(directory,{withFileTypes:true}).map(entry=>({name:entry.name,path:path.join(directory,entry.name),directory:entry.isDirectory()}));}
+async function entries(directory:string,report:RetentionReport):Promise<Entry[]>{
+  try{return (await fs.promises.readdir(directory,{withFileTypes:true})).map(entry=>({name:entry.name,path:path.join(directory,entry.name),directory:entry.isDirectory()}));}
   catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;return [];}
 }
-function ownedDirectory(directory:string,report:RetentionReport):boolean{
+async function ownedDirectory(directory:string,report:RetentionReport):Promise<boolean>{
   try{
-    const stat=fs.lstatSync(directory);
+    const stat=await fs.promises.lstat(directory);
     if(stat.isSymbolicLink())return false;
     if(!stat.isDirectory()){report.failures++;return false;}
     return true;
   }
   catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;return false;}
 }
-function regularFile(file:string,report:RetentionReport):fs.Stats|undefined{
-  try{const stat=fs.lstatSync(file);return stat.isFile()&&!stat.isSymbolicLink()?stat:undefined;}
+async function regularFile(file:string,report:RetentionReport):Promise<fs.Stats|undefined>{
+  try{const stat=await fs.promises.lstat(file);return stat.isFile()&&!stat.isSymbolicLink()?stat:undefined;}
   catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;return undefined;}
 }
 function within(root:string,target:string){
@@ -35,53 +36,59 @@ function within(root:string,target:string){
 export async function cleanupExpiredDiagnostics(dataRoot:string,now=Date.now()):Promise<RetentionReport>{
   const report:RetentionReport={deleted:0,trimmed:0,failures:0};
   let root:string;
-  try{root=fs.realpathSync.native(path.resolve(dataRoot));if(!ownedDirectory(root,report))return report;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;return report;}
+  try{root=await fs.promises.realpath(path.resolve(dataRoot));if(!await ownedDirectory(root,report))return report;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;return report;}
   const cutoff=now-diagnosticRetentionMs;
-  const removeOld=(file:string)=>{
+  const removeOld=async(file:string)=>{
     if(!within(root,file))return;
-    const stat=regularFile(file,report);if(!stat||stat.mtimeMs>=cutoff)return;
-    try{fs.unlinkSync(file);report.deleted++;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;}
+    const stat=await regularFile(file,report);if(!stat||stat.mtimeMs>=cutoff)return;
+    try{await fs.promises.unlink(file);report.deleted++;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;}
   };
   const trimLog=async(file:string)=>{
-    if(!within(root,file)||!regularFile(file,report))return;
+    if(!within(root,file)||!await regularFile(file,report))return;
     try{if(await pruneFanqieTraceFile(file,cutoff))report.trimmed++;}
     catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;}
   };
-  const trimJsonlLog=(file:string)=>{
+  const trimJsonlLog=async(file:string)=>{
     if(!within(root,file))return;
-    const stat=regularFile(file,report);if(!stat)return;
+    const stat=await regularFile(file,report);if(!stat)return;
     let temporary:string|undefined;
     try{
-      const source=fs.readFileSync(file,'utf8'),lines=source.split(/\r?\n/u).filter(Boolean),retained:string[]=[];
-      for(const line of lines){
+      const source=await fs.promises.readFile(file,'utf8'),lines=source.split(/\r?\n/u).filter(Boolean),retained:string[]=[];
+      for(let index=0;index<lines.length;index++){
+        const line=lines[index];
         try{const row=JSON.parse(line) as {at?:unknown};const at=typeof row.at==='string'?Date.parse(row.at):NaN;
           if(Number.isFinite(at)&&at>=cutoff)retained.push(line);
         }catch{/* Drop malformed rows because their age cannot be established. */}
+        if(index>0&&index%512===0)await yieldToEventLoop();
       }
       const next=retained.length?retained.join('\n')+'\n':'';
       if(next===source)return;
-      if(!retained.length){fs.unlinkSync(file);report.trimmed++;return;}
+      if(!retained.length){await fs.promises.unlink(file);report.trimmed++;return;}
       temporary=file+'.retention-'+randomUUID()+'.tmp';
-      fs.writeFileSync(temporary,next,{encoding:'utf8',flag:'wx',flush:true});
-      fs.renameSync(temporary,file);temporary=undefined;report.trimmed++;
+      await fs.promises.writeFile(temporary,next,{encoding:'utf8',flag:'wx',flush:true});
+      await fs.promises.rename(temporary,file);temporary=undefined;report.trimmed++;
     }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;}
-    finally{if(temporary)try{fs.unlinkSync(temporary);}catch{}}
+    finally{if(temporary)try{await fs.promises.unlink(temporary);}catch{}}
   };
   const processDiagnostics=async(directory:string)=>{
-    if(!ownedDirectory(directory,report))return;
-    for(const name of ['native-lifecycle.jsonl','native-lifecycle.jsonl.1','native-lifecycle.jsonl.2'])trimJsonlLog(path.join(directory,name));
-    for(const name of ['fanqie-operation.json','fanqie-entry.json'])removeOld(path.join(directory,name));
-    for(const entry of entries(directory,report))if(!entry.directory&&/^native-lifecycle\.jsonl(?:\.[12])?\.retention-[0-9a-f-]{36}\.tmp$/iu.test(entry.name))removeOld(entry.path);
+    if(!await ownedDirectory(directory,report))return;
+    for(const name of ['native-lifecycle.jsonl','native-lifecycle.jsonl.1','native-lifecycle.jsonl.2'])await trimJsonlLog(path.join(directory,name));
+    for(const name of ['fanqie-operation.json','fanqie-entry.json'])await removeOld(path.join(directory,name));
+    for(const entry of await entries(directory,report)){
+      if(entry.directory)continue;
+      if(/^native-lifecycle\.jsonl(?:\.[12])?\.retention-[0-9a-f-]{36}\.tmp$/iu.test(entry.name))await removeOld(entry.path);
+      if(/^performance-\d{4}-\d{2}-\d{2}\.jsonl$/u.test(entry.name))await removeOld(entry.path);
+    }
   };
   await processDiagnostics(path.join(root,'diagnostics'));
 
   const production=path.join(root,'production'),fanqie=path.join(production,'fanqie');
   const runOwners:string[]=[];
-  if(ownedDirectory(production,report)&&ownedDirectory(fanqie,report)){
+  if(await ownedDirectory(production,report)&&await ownedDirectory(fanqie,report)){
     runOwners.push(fanqie);
     const accountRoot=path.join(fanqie,'accounts');
-    if(ownedDirectory(accountRoot,report))for(const entry of entries(accountRoot,report)){
-      if(!entry.directory||!uuid.test(entry.name)||!PlatformAccountIdSchema.safeParse({accountId:entry.name}).success||!ownedDirectory(entry.path,report))continue;
+    if(await ownedDirectory(accountRoot,report))for(const entry of await entries(accountRoot,report)){
+      if(!entry.directory||!uuid.test(entry.name)||!PlatformAccountIdSchema.safeParse({accountId:entry.name}).success||!await ownedDirectory(entry.path,report))continue;
       runOwners.push(entry.path);
       await processDiagnostics(path.join(entry.path,'diagnostics'));
     }
@@ -90,23 +97,23 @@ export async function cleanupExpiredDiagnostics(dataRoot:string,now=Date.now()):
 
   for(const owner of runOwners){
     const runs=path.join(owner,'download-runs');
-    if(!ownedDirectory(runs,report))continue;
-    for(const run of entries(runs,report)){
-      if(!run.directory||!uuid.test(run.name)||!ownedDirectory(run.path,report))continue;
+    if(!await ownedDirectory(runs,report))continue;
+    for(const run of await entries(runs,report)){
+      if(!run.directory||!uuid.test(run.name)||!await ownedDirectory(run.path,report))continue;
       await trimLog(path.join(run.path,'trace.jsonl'));
-      for(const entry of entries(run.path,report))if(!entry.directory&&/^trace\.jsonl\.retention-[0-9a-f-]{36}\.tmp$/iu.test(entry.name))removeOld(entry.path);
+      for(const entry of await entries(run.path,report))if(!entry.directory&&/^trace\.jsonl\.retention-[0-9a-f-]{36}\.tmp$/iu.test(entry.name))await removeOld(entry.path);
       const screenshots=path.join(run.path,'screenshots');
-      if(!ownedDirectory(screenshots,report))continue;
-      for(const image of entries(screenshots,report)){
+      if(!await ownedDirectory(screenshots,report))continue;
+      for(const image of await entries(screenshots,report)){
         if(image.directory||!/^event-\d+-[0-9a-f-]{36}\.png$/iu.test(image.name))continue;
-        removeOld(image.path);
+        await removeOld(image.path);
       }
     }
   }
 
   const evidence=path.join(root,'evidence'),tmeEvidence=path.join(evidence,'tme-ai');
-  if(ownedDirectory(evidence,report)&&ownedDirectory(tmeEvidence,report))for(const entry of entries(tmeEvidence,report)){
-    if(!entry.directory&&/^[a-z0-9_-]{1,160}-native-error\.json$/iu.test(entry.name))removeOld(entry.path);
+  if(await ownedDirectory(evidence,report)&&await ownedDirectory(tmeEvidence,report))for(const entry of await entries(tmeEvidence,report)){
+    if(!entry.directory&&/^[a-z0-9_-]{1,160}-native-error\.json$/iu.test(entry.name))await removeOld(entry.path);
   }
   return report;
 }

@@ -28,6 +28,40 @@ async function lyricPage(t) {
   return { page, mount };
 }
 
+test("AI lyric history loads older records in bounded pages", async t => {
+  const { page, mount } = await lyricPage(t);
+  await page.addInitScript(() => {
+    const first = { id: "first", state: "complete", phase: "generate", inspiration: "第一首", createdAt: "2026-12-02T00:00:00.000Z", versions: [] };
+    const second = { ...first, id: "second", inspiration: "第二首" };
+    let pageCalls = 0;
+    const snapshot = { mode: "production", artists: [], works: [], series: [], exceptions: [], revisions: [], runs: [], assets: [],
+      accountLocalArtists: [], resources: { finished: 0, cost: { available: 0, reserved: 0 }, candidate: { available: 0, spent: 0, reserved: 0 } } };
+    const responses = {
+      snapshot: () => snapshot,
+      runtime: () => ({}),
+      "apiProfile.list": () => [],
+      "generationConfig.read": () => ({ roles: { text: null, image: null, music: null } }),
+      "promptLibrary.list": () => [],
+    };
+    window.rainfall = { call: async (method, input) => {
+      if (method === "lyricWriting.list") {
+        pageCalls++;
+        window.historyPageCalls = pageCalls;
+        return { ok: true, value: { items: input?.cursor ? [second] : [first], hasMore: !input?.cursor,
+          nextCursor: input?.cursor ? null : { createdAt: first.createdAt, table: "lyricJobs", rowId: 1 } } };
+      }
+      if (!(method in responses)) throw Error("Unexpected call: " + method);
+      return { ok: true, value: responses[method]() };
+    } };
+  });
+  await mount();
+  await expect(page.getByText("第一首 · 已完成", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "加载更多", exact: true }).click();
+  await expect(page.getByText("第二首 · 已完成", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "加载更多", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => window.historyPageCalls)).toBe(2);
+});
+
 test("vocal score settings and all result actions use the adopted highest-scoring lyric", async t => {
   const { page, mount } = await lyricPage(t);
   const original = {

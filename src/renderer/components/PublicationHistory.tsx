@@ -1,7 +1,8 @@
-import React, { useEffect, useId, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { publicationPlatforms } from "../../shared/platform-config";
 import { publicationHistoryStatuses, type PublicationHistoryPage, type PublicationHistoryPlatform, type PublicationHistoryQuery, type PublicationHistoryRow, type PublicationHistoryStatus } from "../../shared/publication-history";
 import { Badge, names, useStudioRequest } from "../context";
+import { isRendererQueryCancelled } from "../query-scheduler";
 import "../publication-history.css";
 
 const statuses: Record<PublicationHistoryStatus, string> = {
@@ -29,6 +30,7 @@ export default function PublicationHistory() {
   const [loaded, setLoaded] = useState<LoadedPage | null>(null);
   const [error, setError] = useState<PublicationHistoryQuery | null>(null);
   const [revision, setRevision] = useState(0);
+  const previousRevision = useRef(revision);
   const data = loaded?.query === query ? loaded.value : null;
   const groups = useMemo(() => {
     const days = new Map<string | null, PublicationHistoryRow[]>();
@@ -45,29 +47,32 @@ export default function PublicationHistory() {
 
   useEffect(() => {
     let active = true, reading = false;
-    const load = async () => {
+    const forceFresh = previousRevision.current !== revision;
+    previousRevision.current = revision;
+    const load = async (automatic = false, fresh = false) => {
       if (!active || reading || document.hidden) return;
       reading = true;
       try {
-        const value: PublicationHistoryPage = await request("publish.history", query);
+        const value: PublicationHistoryPage = await request("publish.history", { ...query, fresh }, automatic ? "automatic" : "interactive");
         if (active) {
           setLoaded({ query, value });
           setError(null);
         }
-      } catch {
-        if (active) setError(query);
+      } catch (cause) {
+        if (active && !isRendererQueryCancelled(cause)) setError(query);
       } finally {
         reading = false;
       }
     };
-    const debounce = window.setTimeout(load, 200);
-    const timer = window.setInterval(load, 8_000);
-    document.addEventListener("visibilitychange", load);
+    const debounce = window.setTimeout(() => void load(false, forceFresh), 200);
+    const timer = window.setInterval(() => void load(true), 8_000);
+    const visibilityChanged = () => { if (document.visibilityState === "visible") void load(true); };
+    document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
       active = false;
       window.clearTimeout(debounce);
       window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", load);
+      document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [request, query, revision]);
 
@@ -125,7 +130,7 @@ export default function PublicationHistory() {
                 <th scope="col">歌手</th>
                 <th scope="col">提示词引擎</th>
                 <th scope="col">状态</th>
-                <th scope="col">时间</th>
+                <th scope="col">上传时间（北京时间）</th>
               </tr>
             </thead>
             {groups.map(([day, songs]) => (
@@ -145,7 +150,7 @@ export default function PublicationHistory() {
                     <td>{song.promptEngine ?? "—"}</td>
                     <td><Badge>{statuses[song.status]}</Badge>{song.source === "user" && <small>用户记录</small>}</td>
                     <td>
-                      {song.time ?? "—"}
+                      {song.day ? `${song.day}${song.time ? ` ${song.time}` : " · 时间未记录"}` : "日期待核对"}
                       {song.timeSource === "recorded" && <small>记录时间</small>}
                     </td>
                   </tr>

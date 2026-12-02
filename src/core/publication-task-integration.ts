@@ -1,4 +1,4 @@
-import { PublicationTaskIdSchema, PublicationTaskListSchema, publicationRunActive, publicationRunKey,
+import { PublicationTaskIdSchema, PublicationTaskListSchema, PublicationTaskPageRequestSchema, PublicationTaskProgressSchema, publicationRunActive, publicationRunKey,
   type PublicationPlan, type PublicationPlanProgress, type PublicationPlanStage, type PublicationTaskList,
   type PublicationTaskRun } from "../shared/publication-tasks";
 import {
@@ -16,6 +16,8 @@ import { fanqieDirectoryCleanupStatus, isFanqieDirectoryCleanupOnlyFailure, isFa
 import { refreshPlanArtist } from "./plan-workflow";
 import { readWorkflowPublication } from "./plan-workflow-publication";
 import { overlapsOccurrence, PublicationTaskService } from "./publication-tasks";
+import type { PublicationTaskActivity } from "../shared/publication-tasks";
+import type { PuleStep } from "../shared/pule-browser";
 import { observeDispatch } from "./publication-queue";
 import type { Studio } from "./studio";
 
@@ -113,24 +115,135 @@ function maskExternalId(id?: string) {
   return value.length > 2 ? "…" + value.slice(-2) : "…";
 }
 
-function planProgress(store: CenterStore, { task, run }: PublicationTaskList["tasks"][number], options: PublicationPlan[], root: string): PublicationPlanProgress[] {
+const planStageLabels: Record<PlanCenterStageAttempt["stage"], string> = {
+  dot: "获取素材", text_generate: "生成文本", text_score: "文本评分", lyric_write: "AI 作词",
+  cover: "封面图片", music_submit: "提交音乐生成", music_assets: "下载歌曲", materials: "归档作品",
+};
+const planStepStates: Record<string, string> = {
+  pending: "待执行", queued: "排队中", running: "执行中", waiting: "等待中", blocked: "受阻",
+  stopped: "已停止", completed: "已完成", failed: "失败", unknown: "结果待核对", not_found: "未找到",
+  dispatching: "正在提交", succeeded: "已完成", submitted: "已提交", reviewing: "审核中",
+  published: "已发布", rejected: "未通过",
+};
+const browserStepLabels: Record<PuleStep, string> = {
+  opening: "打开创作页面", login: "检查登录状态", form: "填写歌曲信息", upload: "上传音频",
+  processing: "处理音频", generation: "提交歌曲生成", rename: "修改歌曲名称",
+  download: "准备下载歌曲", receive: "接收歌曲文件", cover: "生成封面",
+};
+
+function activityReason(reason?: string) {
+  const value = reason?.replace(/\s+/gu, " ").trim();
+  if (!value) return "";
+  return " · " + value.slice(0, 240);
+}
+
+function planActivities(store: CenterStore, run: PlanCenterRun): PublicationTaskActivity[] {
+  const scope = { field: "runId" as const, values: [run.id] };
+  const planTitle = store.get("plan", run.planId)?.title ?? "关联计划";
+  const items = store.all("item", scope);
+  const itemById = new Map(items.map(item => [item.id, item]));
+  const itemLabel = (itemId: string) => {
+    const item = itemById.get(itemId);
+    const title = typeof item?.material?.title === "string" ? item.material.title.trim() : "";
+    return { item, label: `歌曲 ${item?.ordinal ?? "?"}${title ? " · " + title.slice(0, 100) : ""}` };
+  };
+  const activity = (input: Omit<PublicationTaskActivity, "sourceId" | "fingerprint"> & { sourceId: string; fingerprintValue: unknown }) => {
+    const { fingerprintValue, ...fields } = input;
+    return { ...fields, fingerprint: JSON.stringify(fingerprintValue) } satisfies PublicationTaskActivity;
+  };
+  const rows: PublicationTaskActivity[] = [];
+  rows.push(activity({
+    sourceId: `plan:${run.id}`, fingerprintValue: [run.state, run.stopRequested, run.reason], at: run.updatedAt,
+    kind: "plan", planId: run.planId, planRunId: run.id,
+    detail: `${planTitle} · 计划${planStepStates[run.stopRequested ? "stopped" : run.state] ?? run.state}${activityReason(run.reason)}`,
+  }));
+  for (const item of items) rows.push(activity({
+    sourceId: `item:${item.id}`, fingerprintValue: [item.state, item.reason], at: item.updatedAt,
+    kind: "item", planId: run.planId, planRunId: run.id, itemId: item.id, itemOrdinal: item.ordinal,
+    itemTitle: typeof item.material?.title === "string" ? item.material.title : undefined,
+    detail: `${planTitle} · ${itemLabel(item.id).label} · ${planStepStates[item.state] ?? item.state}${activityReason(item.reason)}`,
+  }));
+  for (const attempt of store.all("stage", scope)) {
+    const { item } = itemLabel(attempt.itemId);
+    const label = planStageLabels[attempt.stage] ?? attempt.stage;
+    rows.push(activity({
+      sourceId: `stage:${attempt.id}`, fingerprintValue: [attempt.state, attempt.reason, !!attempt.externalTaskId], at: attempt.updatedAt,
+      kind: "step", planId: run.planId, planRunId: run.id, itemId: attempt.itemId,
+      itemOrdinal: item?.ordinal, itemTitle: typeof item?.material?.title === "string" ? item.material.title : undefined,
+      stage: attempt.stage,
+      detail: `${planTitle} · ${itemLabel(attempt.itemId).label} · ${label} · ${planStepStates[attempt.state] ?? attempt.state}${activityReason(attempt.reason)}`,
+    }));
+  }
+  for (const attempt of store.all("publish", scope)) {
+    const { item } = itemLabel(attempt.itemId);
+    rows.push(activity({
+      sourceId: `publication:${attempt.id}`, fingerprintValue: [attempt.state, attempt.reason, !!attempt.externalId], at: attempt.updatedAt,
+      kind: "publication", planId: run.planId, planRunId: run.id, itemId: attempt.itemId,
+      itemOrdinal: item?.ordinal, itemTitle: typeof item?.material?.title === "string" ? item.material.title : undefined,
+      stage: `publish:${attempt.platform}`,
+      detail: `${planTitle} · ${itemLabel(attempt.itemId).label} · ${attempt.platform}发布 · ${planStepStates[attempt.state] ?? attempt.state}${activityReason(attempt.reason)}`,
+    }));
+  }
+  for (const { id, value } of store.repo.settingsByPrefix("plan-center:activity:", { path: "$.value.runId", values: [run.id] })) {
+    const step = value?.step as PuleStep | undefined;
+    if (!step || !browserStepLabels[step] || typeof value.at !== "string") continue;
+    const item = itemById.get(value.itemId);
+    rows.push(activity({
+      sourceId: `browser:${id}`, fingerprintValue: id, at: value.at, kind: "step",
+      planId: run.planId, planRunId: run.id, itemId: value.itemId,
+      itemOrdinal: item?.ordinal, itemTitle: typeof item?.material?.title === "string" ? item.material.title : undefined,
+      stage: value.stage,
+      detail: `${planTitle} · ${itemLabel(value.itemId).label} · ${browserStepLabels[step]}`,
+    }));
+  }
+  return rows;
+}
+
+function planProgress(store: CenterStore, { task, run }: PublicationTaskList["tasks"][number], options: PublicationPlan[], root: string,
+  storedOverride?: PublicationTaskRun): PublicationPlanProgress[] {
   const frozen = run?.plans ?? [];
-  const stored = run ? store.repo.maybe("settings", publicationRunKey + run.id)?.value as PublicationTaskRun | undefined : undefined;
+  const stored = storedOverride ?? (run ? store.repo.maybe("settings", publicationRunKey + run.id)?.value as PublicationTaskRun | undefined : undefined);
   const planIds = stored?.snapshot?.steps[0].planIds ?? (frozen.length ? frozen.map(plan => plan.id) : task.steps[0].planIds);
   const links = new Map(run?.linked.map(link => [link.planId, link]));
   const scope = { field: "runId" as const, values: run?.linked.map(link => link.id) ?? [] };
   const items = store.all("item", scope);
   const attempts = store.all("stage", scope);
   const publications = store.all("publish", scope);
+  const optionsById = new Map<string, PublicationPlan>();
+  for (const plan of options) if (!optionsById.has(plan.id)) optionsById.set(plan.id, plan);
+  const frozenById = new Map<string, (typeof frozen)[number]>();
+  for (const plan of frozen) if (!frozenById.has(plan.id)) frozenById.set(plan.id, plan);
+  const failuresByPlan = new Map<string, string>();
+  for (const entry of run?.planFailures ?? []) if (!failuresByPlan.has(entry.planId)) failuresByPlan.set(entry.planId, entry.reason);
   const byAttempt = (a: { ordinal: number; createdAt: string }, b: { ordinal: number; createdAt: string }) =>
     a.ordinal - b.ordinal || a.createdAt.localeCompare(b.createdAt);
-
+  const itemsByRun = new Map<string, typeof items>();
+  const attemptsByItem = new Map<string, typeof attempts>();
+  const publicationsByItem = new Map<string, typeof publications>();
+  for (const item of items) {
+    const rows = itemsByRun.get(item.runId) ?? [];
+    rows.push(item);
+    itemsByRun.set(item.runId, rows);
+  }
+  for (const itemRows of itemsByRun.values()) itemRows.sort((a, b) => a.ordinal - b.ordinal);
+  for (const attempt of attempts) {
+    const rows = attemptsByItem.get(attempt.itemId) ?? [];
+    rows.push(attempt);
+    attemptsByItem.set(attempt.itemId, rows);
+  }
+  for (const rows of attemptsByItem.values()) rows.sort(byAttempt);
+  for (const attempt of publications) {
+    const rows = publicationsByItem.get(attempt.itemId) ?? [];
+    rows.push(attempt);
+    publicationsByItem.set(attempt.itemId, rows);
+  }
+  for (const rows of publicationsByItem.values()) rows.sort(byAttempt);
   return planIds.map(planId => {
-    const current = options.find(plan => plan.id === planId);
-    const title = frozen.find(plan => plan.id === planId)?.title ?? current?.title ?? store.get("plan", planId)?.title ?? "不可用计划";
+    const current = optionsById.get(planId);
+    const title = frozenById.get(planId)?.title ?? current?.title ?? store.get("plan", planId)?.title ?? "不可用计划";
     const link = links.get(planId);
     const child = link && store.get("run", link.id);
-    const failure = run?.planFailures?.find(entry => entry.planId === planId)?.reason;
+    const failure = failuresByPlan.get(planId);
     const result: PublicationPlanProgress = { planId, title, state: "pending", items: [] };
     if (child) {
       result.runId = child.id;
@@ -139,11 +252,11 @@ function planProgress(store: CenterStore, { task, run }: PublicationTaskList["ta
       result.updatedAt = child.updatedAt;
       result.state = completedWithoutDownloads(child) ? "completed" : child.state;
       result.reason = child.reason;
-      result.items = items.filter(item => item.runId === child.id).sort((a, b) => a.ordinal - b.ordinal).map(item => {
+      result.items = (itemsByRun.get(child.id) ?? []).map(item => {
         const stages = new Map<string, PublicationPlanStage>();
-        for (const { id, stage, state, reason, updatedAt, externalTaskId } of attempts.filter(attempt => attempt.itemId === item.id).sort(byAttempt))
+        for (const { id, stage, state, reason, updatedAt, externalTaskId } of attemptsByItem.get(item.id) ?? [])
           stages.set(stage, { id, stage, state, reason, updatedAt, externalIdHint: maskExternalId(externalTaskId) });
-        for (const { id, platform, accountId, state, reason, updatedAt, externalId } of publications.filter(attempt => attempt.itemId === item.id).sort(byAttempt))
+        for (const { id, platform, accountId, state, reason, updatedAt, externalId } of publicationsByItem.get(item.id) ?? [])
           stages.set(`publish:${platform}:${accountId}`, {
             id, stage: "publication", platform, state, reason, updatedAt, externalIdHint: maskExternalId(externalId),
           });
@@ -185,7 +298,12 @@ function taskService(s: Studio) {
       return { id: plan.id, revision: plan.revision, title: plan.title, updatedAt: plan.updatedAt,
         artistName: plan.artistSnapshot?.name ?? s.repo.maybe("artists", plan.artistId)?.name, publishes: planIncludesPublication(plan) };
     });
-  return { plans, store, service: new PublicationTaskService(s.repo, {
+  const plansByIds = (ids: readonly string[]) => store.getMany("plan", ids).filter(isPublicationPlan).map(definition => {
+    const plan = refreshPlanArtist(s.repo, definition);
+    return { id: plan.id, revision: plan.revision, title: plan.title, updatedAt: plan.updatedAt,
+      artistName: plan.artistSnapshot?.name ?? s.repo.maybe("artists", plan.artistId)?.name, publishes: planIncludesPublication(plan) };
+  });
+  return { plans, plansByIds, store, service: new PublicationTaskService(s.repo, {
     now: s.now, plans,
     scheduledPlanConflicts(planIds, occurrence) {
       const at = Date.parse(occurrence);
@@ -226,11 +344,12 @@ function taskService(s: Studio) {
     observePlan(id) {
       const run = store.get("run", id);
       if (!run) return;
+      const activities = planActivities(store, run);
       if (isLocalPublicationWorkflow(run.snapshot.workflow?.graph)) {
         const detail = run.reason && (fanqieDownloadIssues[run.reason] ?? run.reason);
         return {
           state: completedWithoutDownloads(run) ? "completed" : run.state,
-          detail, failure: run.state === "blocked" ? detail ?? "番茄上传待核对" : undefined,
+          detail, failure: run.state === "blocked" ? detail ?? "番茄上传待核对" : undefined, activities,
         };
       }
       const scope = { field: "runId" as const, values: [id] };
@@ -239,33 +358,77 @@ function taskService(s: Studio) {
         ? settledMusicFailure(run, items, store.all("stage", scope)) : undefined;
       return { state: run.stopRequested ? "stopped" : run.state,
         detail: run.reason ?? items.find(item => item.reason)?.reason,
-        failure: run.state === "blocked" ? blockedPlanFailure(items, readWorkflowPublication(s.repo, id)) ?? musicFailure?.reason : undefined };
+        failure: run.state === "blocked" ? blockedPlanFailure(items, readWorkflowPublication(s.repo, id)) ?? musicFailure?.reason : undefined,
+        activities };
     },
     stopPlan: id => { if (store.get("run", id)?.source === "publication_task") stopPlanExecution(s, id); },
     observePublication: (dispatch, prepareContract) => observeDispatch(s, dispatch, prepareContract),
   }) };
 }
 
-const lastPublicationLogRetention=new WeakMap<Studio,number>();
+type PublicationLogRetentionProgress = {
+  cutoff: number;
+  cursors: { runs?: string; logs?: string; activities?: string };
+  done: { runs: boolean; logs: boolean; activities: boolean };
+};
+type PublicationLogRetentionState = {
+  lastCompletedAt: number;
+  progress?: PublicationLogRetentionProgress;
+  retryAfter?: number;
+};
+const publicationLogRetention = new WeakMap<Studio, PublicationLogRetentionState>();
 export function tickPublicationTasks(s: Studio) {
   if (s.mode !== "production") return;
-  const service=taskService(s).service,now=s.now().getTime();
-  if(now-(lastPublicationLogRetention.get(s)??0)>=diagnosticRetentionSweepMs){
-    try{service.pruneLogsBefore(now-diagnosticRetentionMs);}
-    catch{console.warn("PUBLICATION_TASK_LOG_RETENTION_INCOMPLETE");}
-    finally{lastPublicationLogRetention.set(s,now);}
+  const service = taskService(s).service, now = s.now().getTime();
+  const state = publicationLogRetention.get(s) ?? { lastCompletedAt: 0 };
+  if (!state.progress && now - state.lastCompletedAt >= diagnosticRetentionSweepMs) {
+    state.progress = { cutoff: now - diagnosticRetentionMs, cursors: {},
+      done: { runs: false, logs: false, activities: false } };
   }
+  if (state.progress && now >= (state.retryAfter ?? 0)) {
+    try {
+      const progress = state.progress;
+      const page = service.pruneLogsBefore(progress.cutoff, progress.cursors, 50);
+      progress.cursors = page.cursors;
+      progress.done = { runs: progress.done.runs || page.runsDone,
+        logs: progress.done.logs || page.logsDone, activities: progress.done.activities || page.activitiesDone };
+      state.retryAfter = undefined;
+      if (progress.done.runs && progress.done.logs && progress.done.activities) {
+        state.lastCompletedAt = now;
+        state.progress = undefined;
+      }
+    } catch {
+      // Retain the cursor and retry on a later tick; avoid flooding the log if the DB stays busy.
+      state.retryAfter = now + 60_000;
+      console.warn("PUBLICATION_TASK_LOG_RETENTION_INCOMPLETE");
+    }
+  }
+  publicationLogRetention.set(s, state);
   service.tick();
 }
 
 export function callPublicationTasks(s: Studio, method: string, input: unknown) {
-  const { service, plans, store } = taskService(s);
+  const { service, plans, plansByIds, store } = taskService(s);
   if (method === "publicationTasks.list") {
     const { expandedTaskId } = PublicationTaskListSchema.parse(input ?? {});
     const options = plans(), tasks = service.list();
     const expanded = expandedTaskId && tasks.find(row => row.task.id === expandedTaskId);
     if (expanded) expanded.planProgress = planProgress(store, expanded, options, s.root);
     return { tasks, plans: options } satisfies PublicationTaskList;
+  }
+  if (method === "publicationTasks.page") {
+    const page = service.listPage(PublicationTaskPageRequestSchema.parse(input ?? {}));
+    const planIds = [...new Set(page.tasks.flatMap(row => row.task.steps[0].planIds))];
+    return { ...page, plans: plansByIds(planIds) };
+  }
+  if (method === "publicationTasks.plans") return plans();
+  if (method === "publicationTasks.progress") {
+    const { id } = PublicationTaskProgressSchema.parse(input ?? {});
+    const entry = service.dashboardTask(id);
+    const storedRun = entry.run ? store.repo.maybe("settings", publicationRunKey + entry.run.id)?.value as PublicationTaskRun | undefined : undefined;
+    const planIds = storedRun?.snapshot.steps[0].planIds ??
+      (entry.run?.plans.length ? entry.run.plans.map(plan => plan.id) : entry.task.steps[0].planIds);
+    return planProgress(store, entry, plansByIds(planIds), s.root, storedRun);
   }
   if (method === "publicationTasks.history") return service.history(PublicationTaskIdSchema.parse(input).id);
   if (s.mode !== "production") throw Error("PRODUCTION_REQUIRED");

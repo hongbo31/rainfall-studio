@@ -51,11 +51,3 @@
   align-items: center;
   margin-top: 16px;
 }
-
-.insights-reports > summary {
-  cursor: pointer;
-}
-
-.insights-reports > div {
-  margin-top: 16px;
-}

@@ -40,7 +40,7 @@ test('desktop and browser publish centers show the task list and history without
  const {page,network}=await fixture(t);
  for(const kind of ['center','center-browser']){
   await page.evaluate(value=>window.ui.setKind(value),kind);
-  const tasks=page.getByRole('region',{name:'发布任务',exact:true});
+  const tasks=page.getByRole('region',{name:'任务列表',exact:true});
   const row=tasks.getByRole('row',{name:/已保存的发布任务/});
   await row.waitFor();
   assert.equal(await page.getByText('平台处理与投稿记录',{exact:true}).count(),0);

@@ -40,7 +40,10 @@ export const LyricSuggestSchema = id.extend({ requestId: z.uuid(), consent: z.li
 export const lyricWritingSchemas = {
   "lyricWriting.start": LyricStartSchema,
   "lyricWriting.startInspiration": LyricInspirationStartSchema,
-  "lyricWriting.list": z.strictObject({}),
+  "lyricWriting.list": z.strictObject({
+    limit: z.number().int().min(1).max(100).optional(),
+    cursor: z.strictObject({ createdAt: z.string().min(1).max(80), table: z.enum(["lyricJobs", "inspirationJobs"]), rowId: z.number().int().positive() }).nullable().optional(),
+  }),
   "lyricWriting.read": id,
   "lyricWriting.stop": id,
   "lyricWriting.suggest": LyricSuggestSchema,
@@ -50,16 +53,16 @@ const title = z.string().transform(value => {
   // Remove emoji that contain a letter or digit before selecting the title characters.
   const text = value.replace(/[0-9#*]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Default_Ignorable_Code_Point}]/gu, "").normalize("NFC");
   // Keep vowel and accent marks attached to letters, including in languages such as Thai.
-  const parts = text.match(/\p{L}[\p{Mn}\p{Mc}]*|\p{Nd}|\s+/gu) ?? [];
-  return parts.join("").replace(/\s+/gu, " ").trim();
+  const parts = text.match(/\p{L}[\p{Mn}\p{Mc}]*|\p{Nd}/gu) ?? [];
+  return parts.join("");
 }).pipe(z.string().min(1).max(lyricTitleLimit));
 const lyrics = z.string().trim().min(1).max(20_000);
-const comparableTitle = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{Nd}]/gu, "");
+export const comparableLyricTitle = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{Nd}]/gu, "");
 const songDescription = {
   title, alternateTitle: title, style: z.string().trim().min(1).transform(limitLyricStyle),
 };
 function distinctTitles(draft: { title: string; alternateTitle: string }) {
-  const main = comparableTitle(draft.title), alternate = comparableTitle(draft.alternateTitle);
+  const main = comparableLyricTitle(draft.title), alternate = comparableLyricTitle(draft.alternateTitle);
   return !!main && !!alternate && main !== alternate;
 }
 export const InstrumentalLyricDraftSchema = z.object(songDescription).refine(distinctTitles);
@@ -116,7 +119,9 @@ export type LyricTextIssue = {
 export function canResumeLyricResponse(reason: string | null | undefined) {
   return reason === "TEXT_RESPONSE_METADATA_INVALID" || reason === "TEXT_OUTPUT_TRUNCATED" ||
     reason === "TEXT_OUTPUT_INTERRUPTED" || reason === "TEXT_RESPONSE_RECEIPT_MISSING" ||
-    reason === "TEXT_CONTENT_INVALID" || reason === "LYRIC_RESULT_INVALID";
+    reason === "TEXT_CONTENT_INVALID" || reason === "LYRIC_RESULT_INVALID" ||
+    reason === "LYRIC_REVIEW_RETRY_EXHAUSTED" || reason === "LYRIC_REVIEW_RETRY_BUDGET_INSUFFICIENT" ||
+    reason === "LYRIC_TITLE_DUPLICATE_EXHAUSTED" || reason === "LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT";
 }
 
 export type LyricJob = {
@@ -155,6 +160,16 @@ export type LyricJob = {
   createdAt: string;
 };
 export type LyricJobSummary = Pick<LyricJob, "id" | "kind" | "state" | "phase" | "inspiration" | "musicianName" | "createdAt" | "songType"> & { title: string | null };
+export type LyricJobHistoryCursor = {
+  createdAt: string;
+  table: "lyricJobs" | "inspirationJobs";
+  rowId: number;
+};
+export type LyricJobSummaryPage = {
+  items: LyricJobSummary[];
+  hasMore: boolean;
+  nextCursor: LyricJobHistoryCursor | null;
+};
 
 export function lyricResultText(result: Pick<LyricVersion, "title" | "alternateTitle" | "style" | "lyrics">) {
   const oneLine = (value: string) => value.replace(/[\r\n]+/gu, " ");

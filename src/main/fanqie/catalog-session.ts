@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import type {BrowserContext, Frame, Page} from 'playwright-core';
 import {z} from 'zod';
 import {readFanqieAccountUid, readFanqieArtists} from './identity';
@@ -28,7 +28,8 @@ type Options = {
   browserDirectory?: string;
   verifyAccount?: (accountKey: string) => void;
 };
-type ObserveAccountOptions = {trace?:FanqieDirectoryTracePort; inPlace?:boolean; verifyAfterRead?:boolean};
+type ObserveAccountOptions = {trace?:FanqieDirectoryTracePort; inPlace?:boolean; verifyAfterRead?:boolean; preferredPage?:Page};
+type SessionRunOptions = {independentDirectory?:boolean};
 // Only the public locator/evaluate surface is exposed to the read-only adapters.
 function readPage(page: AccountDocument) {
   return {url: async () => page.url(), playwright: page};
@@ -48,6 +49,8 @@ function fanqieSignInForm(page: AccountDocument) {
 export class FanqieCatalogSession {
   private context?: BrowserContext;
   private busy = false;
+  private directoryOperations = 0;
+  private opening?: Promise<unknown>;
   private report?: FanqieCatalogReport;
   private verifiedAccountKey?: string;
   private progress = '';
@@ -84,7 +87,7 @@ export class FanqieCatalogSession {
     return {
       connected: !!this.context, savedProfile: fs.existsSync(this.browserDirectory()),
       profileVerified: !!this.context && !!profile && this.verifiedAccountKey === profile.accountKey && !this.lastError,
-      busy: this.busy, report: this.report ?? null, profile,
+      busy: this.busy || this.directoryOperations > 0, report: this.report ?? null, profile,
       progress: this.progress, lastError: this.lastError, uploadAvailable: false as const,
     };
   }
@@ -100,7 +103,7 @@ export class FanqieCatalogSession {
     }
     if (this.loginCheck?.context === context && this.loginCheck.generation === generation && this.loginCheck.until > Date.now())
       return this.loginCheck.result;
-    if (!source || this.busy) return Promise.resolve('unknown');
+    if (!source || this.busy || this.directoryOperations > 0) return Promise.resolve('unknown');
     const guard = () => {
       this.assertCurrent(generation);
       if (this.context !== context) throw Error('FANQIE_BROWSER_CONNECTION_REQUIRED');
@@ -145,11 +148,24 @@ export class FanqieCatalogSession {
       return this.status();
     });
   }
-  async run<T>(action: (context: BrowserContext, guard: () => void) => Promise<T>): Promise<T> {
+  async ensureOpen(trace?:FanqieDirectoryTracePort) {
+    if (this.context) return this.status();
+    if (!this.opening) {
+      const opening = this.ui('open', {}, trace);
+      this.opening = opening;
+      void opening.then(
+        () => { if (this.opening === opening) this.opening = undefined; },
+        () => { if (this.opening === opening) this.opening = undefined; },
+      );
+    }
+    return this.opening;
+  }
+  async run<T>(action: (context: BrowserContext, guard: () => void) => Promise<T>, options:SessionRunOptions = {}): Promise<T> {
     const generation = this.options.generation(); this.assertCurrent(generation);
-    if (this.busy) throw Error('FANQIE_BROWSER_BUSY');
+    if (this.busy || (!options.independentDirectory && this.directoryOperations > 0)) throw Error('FANQIE_BROWSER_BUSY');
     const context = this.context; if (!context) throw Error('FANQIE_BROWSER_CONNECTION_REQUIRED');
-    this.busy = true;
+    if (options.independentDirectory) this.directoryOperations++;
+    else this.busy = true;
     const guard = () => {this.assertCurrent(generation); if (this.context !== context) throw Error('FANQIE_BROWSER_CONNECTION_REQUIRED');};
     try {return await action(context, guard);}
     catch (error) {
@@ -157,7 +173,10 @@ export class FanqieCatalogSession {
       this.mark('操作未完成', fanqieCatalogError(error).code, location);
       throw error;
     }
-    finally {this.busy = false;}
+    finally {
+      if (options.independentDirectory) this.directoryOperations--;
+      else this.busy = false;
+    }
   }
   async withArtistCreationPage<T>(action: (scope: FanqieArtistPage) => Promise<T>) {
     const opened = !this.context;
@@ -186,11 +205,11 @@ export class FanqieCatalogSession {
     read: (document: AccountDocument, go: (url: string) => Promise<void>, page: Page, accountKey: string) => Promise<T>,
     options:ObserveAccountOptions = {},
   ) {
-    const {trace,inPlace=false,verifyAfterRead=true}=options;
+    const {trace,inPlace=false,verifyAfterRead=true,preferredPage}=options;
     this.verifiedAccountKey = undefined;
     this.mark('正在读取番茄账号'); guard();
     if (inPlace) {
-      const page = fanqieAccountTab(context);
+      const page = fanqieAccountTab(context,preferredPage);
       return withFanqieReadFrame(page, guard, frame => this.observeAccountDocument(frame, page, guard, read, trace, verifyAfterRead));
     }
     const primary = context.pages().find(page => !page.isClosed());
@@ -276,7 +295,7 @@ export class FanqieCatalogSession {
     fs.renameSync(file + '.tmp', file);
   }
   async inspect(context: BrowserContext, guard: () => void, withArtists = false, trace?:FanqieDirectoryTracePort,
-    queries?: readonly FanqieCatalogQuery[]) {
+    queries?: readonly FanqieCatalogQuery[], preferredPage?:Page) {
     if (!queries) this.report = undefined;
     const { value: { catalog, artists }, accountId, accountKey, maskedAccount } = await this.observeAccount(context, guard, async (document, go, page) => {
       let catalog: FanqieCatalog;
@@ -301,7 +320,7 @@ export class FanqieCatalogSession {
       const artists=withArtists?await this.readArtists(document,go):[];
       if(withArtists)await trace?.trace('catalog:artists','ok',page);
       return { catalog, artists };
-    },{trace,inPlace:queries!==undefined,
+    },{trace,inPlace:queries!==undefined,preferredPage,
       // Initial/submit preflight lookups are followed by another account check at the form;
       // receipt reads keep the post-read identity check.
       verifyAfterRead:!queries || queries.some(query=>query.waitForReceipt)});
@@ -309,8 +328,9 @@ export class FanqieCatalogSession {
     const report = {...catalog, accountKey, maskedAccount};
     const folder = this.stateDirectory(); fs.mkdirSync(folder, {recursive: true});
     if (!queries) {
-      const temp = path.join(folder, 'catalog.json.tmp'), target = path.join(folder, 'catalog.json');
-      fs.writeFileSync(temp, JSON.stringify(report, null, 2)); fs.renameSync(temp, target);
+      const temp = path.join(folder, `catalog.json.${randomUUID()}.tmp`), target = path.join(folder, 'catalog.json');
+      try { fs.writeFileSync(temp, JSON.stringify(report, null, 2)); fs.renameSync(temp, target); }
+      finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
       this.report = report;
     } else if (this.report && this.report.accountKey !== accountKey) this.report = undefined;
     if (withArtists) this.saveProfile({accountKey, maskedAccount, observedAt:report.observedAt, artists});
@@ -392,8 +412,11 @@ export function fanqieCatalogError(error: unknown) {
   const messages: Record<string, string> = {
     FANQIE_CHROME_NOT_FOUND: '未找到已安装的 Google Chrome，请检查浏览器安装位置。',
     FANQIE_BATCH_SCOPE_CHANGED: '账号或批次选择已变化，已停止操作，请重新核对。',
+    FANQIE_PENDING_RECEIPT_NOT_FOUND: '当前计划没有可释放的未决回执。',
+    FANQIE_RELEASE_SCOPE_CHANGED: '歌曲、账号或原上传任务已变化，未释放回执；请刷新计划详情后重新核对。',
     FANQIE_AUTHORIZATION_RECONCILIATION_REQUIRED: '已有待确认合同，请先在官网完成或核对签约，再更新状态；不会重新上传。',
     FANQIE_AUTHORIZATION_WORK_MISMATCH: '授权页作品与当前任务不一致，已停止操作。',
+    FANQIE_AUTHORIZATION_PAGE_LOADING_TIMEOUT: '番茄签约页面尚未加载完成，已暂停选择签约模式，请查看执行截图和日志。',
     FANQIE_AUTHORIZATION_PICKER_MISMATCH: '官网待授权列表未能匹配本批作品，请刷新官网记录后继续。',
     FANQIE_AUTHORIZATION_IDENTITY_REQUIRED: '请在官网完成个人签约身份认证。',
     FANQIE_AUTHORIZATION_MODE_UNVERIFIED: '官网签约模式未能核对，请检查授权页面。',
@@ -469,7 +492,7 @@ export function fanqieCatalogError(error: unknown) {
     FANQIE_ARTIST_NAME_NOT_FOUND: '已读到合作艺人列表，但没有找到填写的署名，请核对名称。',
     FANQIE_ARTIST_CREDITS_REQUIRED: '同批含多个音乐人，请先保存每位音乐人的发行署名。',
     FANQIE_ARTIST_NAME_AMBIGUOUS: '合作艺人中存在多个同名记录，请先在官网核对。',
-    FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS: '官网已有同名作品，已阻止重复上传。',
+    FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS: '本次上传后出现同名新作品，尚不能确认是否为这份音频；请核对投稿回执。',
     FANQIE_CATALOG_INCOMPLETE: '作品列表未读全，暂不能排除重复。',
     FANQIE_ASSET_CHANGED: '材料已变化，请重新选择并检查。',
     FANQIE_UPLOAD_AUTHORIZATION_REQUIRED: '本次上传检查已失效，请重新检查材料。',
@@ -481,5 +504,12 @@ export function fanqieCatalogError(error: unknown) {
   const location=error instanceof FanqieCatalogRowError && error.page ? `（第 ${error.page} 页第 ${error.row} 行）` : '';
   const fallback = /^(?:IMAGE_|CREDENTIAL_|SECURE_STORAGE_|HTTP_TIMEOUT$|HTTP_REQUEST_FAILED$)/u.test(code) ? platformImageFailure(code).message :
     '番茄记录读取未完成，请核对工作窗口的登录状态和网络。';
-  return {code, message: (messages[code] ?? fanqieDownloadIssues[code] ?? fallback)+location};
+  const missingArtistName = code === 'FANQIE_ARTIST_NAME_NOT_FOUND' && error instanceof Error
+    ? (error as Error & {fanqieMissingArtistName?: unknown}).fanqieMissingArtistName : undefined;
+  const safeMissingArtistName = typeof missingArtistName === 'string'
+    ? missingArtistName.replace(/[\u0000-\u001f\u007f]/gu, ' ').trim().slice(0, 80) : '';
+  const artistNotFoundMessage = safeMissingArtistName
+    ? `番茄合作艺人列表中找不到对应署名“${safeMissingArtistName}”。`
+    : undefined;
+  return {code, message: (artistNotFoundMessage ?? messages[code] ?? fanqieDownloadIssues[code] ?? fallback)+location};
 }

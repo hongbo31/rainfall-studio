@@ -4,10 +4,10 @@ import {PlanCenterService} from './plan-center';
 import {CenterStore} from './plan-center/storage';
 import {preparePlanCoverWork,assertPlanCoverWork} from './plan-cover-work';
 import {planCatalog} from './plan-center-catalog';
-import {readPlanDashboard,readPlanHistory,readPlanRunDetail,readPlanExecutionStatus} from './plan-center-reads';
+import {readPlanDashboard,readPlanDashboardPage,readPlanHistory,readPlanRunDetail,readPlanExecutionStatus} from './plan-center-reads';
 import {syncPlanDot,planDotStatus,exportPlanDotRequests,exportPlanDotBridge} from './plan-center-dot';
 import {syncPlanPublications,planPublicationStatus,planPublicationCapabilities} from './plan-center-publication';
-import {bindPlanWork,selectPlanVersion,confirmPlanMaterials,planAssetsCatalog,planMaterialPreview,syncPlanMaterials,adoptPlanIncomingCover} from './plan-center-assets';
+import {bindPlanWork,selectPlanVersion,confirmPlanMaterials,planMaterialPreview,syncPlanMaterials,adoptPlanIncomingCover} from './plan-center-assets';
 import {syncPlanMusic,stopPlanMusic,planMusicExternalOutcome} from './plan-center-music';
 import {tickPlanMusic} from './plan-center-music-stages';
 import {syncPlanFanqie,planFanqieJobs,retryPlanFanqieBatch} from './plan-fanqie';
@@ -20,10 +20,12 @@ import {refreshPlanArtist,tickPlanLyrics} from './plan-workflow';
 import {syncWorkflowPublications} from './plan-workflow-publication';
 import {requestPlanPuleRecovery} from './plan-pule';
 import {archivePlanWorkDownloads,preparePlanDownloads} from './download-archive';
-import {PlanCenterCatalogSchema,PlanCenterSaveSchema,PlanCenterDeleteSchema,PlanCenterIdSchema,PlanCenterRunSchema,PlanCenterStopSchema,PlanCenterRetrySchema} from '../shared/plan-center';
+import {PlanCenterCatalogSchema,PlanCenterSaveSchema,PlanCenterDeleteSchema,PlanCenterIdSchema,PlanCenterRunSchema,PlanCenterStopSchema,PlanCenterRetrySchema,PlanDashboardRequestSchema} from '../shared/plan-center';
 import type {PlanCenterRun,PlanCenterStageAttempt} from '../shared/plan-center';
+import {planRunHasOutstandingWork} from '../shared/plan-center';
 import {isLocalPublicationWorkflow} from '../shared/plan-workflow-graph';
 const isAttempt=(value:unknown):value is PlanCenterStageAttempt=>!!value&&typeof (value as any).id==='string';
+const idleDotCheckedAt=new WeakMap<Studio,number>();
 function localAttempt(s:Studio,runId:string,itemId:string,stage:'cover'|'materials',next:{state:string;attemptId?:string},execute:(attempt:PlanCenterStageAttempt)=>void){
  return s.repo.transaction(()=>{
   const service=s.planCenterService(),rows=service.list(),run=rows.runs.find(r=>r.id===runId),item=rows.items.find(i=>i.id===itemId);
@@ -80,13 +82,20 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
    const rows=service.list();
    return {...rows,plans:rows.plans.map(plan=>refreshPlanArtist(s.repo,plan))};
   }
-  case 'planCenter.dashboard':empty.parse(raw);return readPlanDashboard(new CenterStore(s.repo));
+  case 'planCenter.dashboard':{
+   const input=PlanDashboardRequestSchema.parse(raw);
+   const store=new CenterStore(s.repo),recordPhase=(label:string,startedAt:number)=>s.recordCorePerformancePhase?.(`planCenter.dashboard.${label}`,startedAt);
+   return 'page' in input
+    ?readPlanDashboardPage(store,input.page,input.query,recordPhase)
+    :readPlanDashboard(store,recordPhase);
+  }
   case 'planCenter.history':return readPlanHistory(new CenterStore(s.repo),PlanCenterIdSchema.parse(raw).id);
   case 'planCenter.runDetail':return readPlanRunDetail(s,new CenterStore(s.repo),PlanCenterStopSchema.parse(raw).runId);
   case 'planCenter.read':return service.read(PlanCenterIdSchema.parse(raw));
   case 'planCenter.catalog':{
    const {includeWorks}=PlanCenterCatalogSchema.parse(raw);
-   return{...planCatalog(s.repo),works:includeWorks?planAssetsCatalog(s):[]};
+   if(includeWorks)throw Error('USE_WORKS_PAGE');
+   return{...planCatalog(s.repo),works:[]};
   }
   case 'planCenter.status':{
    empty.parse(raw);const rows=service.list();
@@ -148,19 +157,52 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
 
 /** Local orchestration only. Real text HTTP is still exclusively owned by Main's existing broker. */
 export function tickPlanCenter(s:Studio){
- const service=s.planCenterService();syncPlanDot(s);exportPlanDotBridge(s);
+ const service=s.planCenterService();
  const store=new CenterStore(s.repo);
- const rows=service.list();
- for(const run of rows.runs.filter(r=>!['completed','failed'].includes(r.state))){
+ let rows=service.schedulerSnapshot();
+ const terminalRuns=new Set(['completed','failed','stopped']);
+ const activeRunsFor=(snapshot:typeof rows)=>{
+  const stageAttemptsByRun=new Map<string,typeof snapshot.stageAttempts>(),publishAttemptsByRun=new Map<string,typeof snapshot.publishAttempts>(),albumBindingsByRun=new Map<string,typeof snapshot.albumBindings>();
+  for(const attempt of snapshot.stageAttempts){const entries=stageAttemptsByRun.get(attempt.runId)??[];entries.push(attempt);stageAttemptsByRun.set(attempt.runId,entries);}
+  for(const attempt of snapshot.publishAttempts){const entries=publishAttemptsByRun.get(attempt.runId)??[];entries.push(attempt);publishAttemptsByRun.set(attempt.runId,entries);}
+  for(const binding of snapshot.albumBindings){if(!binding.createdByRunId)continue;const entries=albumBindingsByRun.get(binding.createdByRunId)??[];entries.push(binding);albumBindingsByRun.set(binding.createdByRunId,entries);}
+  return snapshot.runs.filter(run=>!terminalRuns.has(run.state)&&(run.state!=='blocked'||planRunHasOutstandingWork(run,{
+   stageAttempts:stageAttemptsByRun.get(run.id)??[],publishAttempts:publishAttemptsByRun.get(run.id)??[],albumBindings:albumBindingsByRun.get(run.id)??[],
+  })));
+ };
+ let activeRuns=activeRunsFor(rows);
+ const hasLiveDotRun=activeRuns.some(run=>run.snapshot.material.source==='dot');
+ let dotSynced=false;
+ if(hasLiveDotRun){
+  // Preserve second-by-second request/receipt handling while a dot run is active.
+  syncPlanDot(s);exportPlanDotBridge(s);idleDotCheckedAt.set(s,Date.now());dotSynced=true;
+ }else{
+  const now=Date.now(),last=idleDotCheckedAt.get(s)??0;
+  // Terminal dot requests may still receive late receipts. Limit both the
+  // settings scan and synchronization while no dot run is active.
+  if(now-last>=3000){
+   idleDotCheckedAt.set(s,now);
+   const dotStatus=planDotStatus(s),hasDotConfiguration=!!s.repo.maybe('settings','inbox-bridge')||!!s.repo.maybe('settings','inbox-channel');
+   if(dotStatus.requests.length>0||hasDotConfiguration){syncPlanDot(s);exportPlanDotBridge(s);dotSynced=true;}
+  }
+ }
+ if(dotSynced){rows=service.schedulerSnapshot();activeRuns=activeRunsFor(rows);}
+ const activeRunIds=new Set(activeRuns.map(run=>run.id));
+ const itemsByRun=new Map<string,typeof rows.items>();
+ for(const item of rows.items){if(!activeRunIds.has(item.runId))continue;const items=itemsByRun.get(item.runId)??[];items.push(item);itemsByRun.set(item.runId,items);}
+ const stagesByItem=new Map<string,typeof rows.stageAttempts>();
+ for(const attempt of rows.stageAttempts){const attempts=stagesByItem.get(attempt.itemId)??[];attempts.push(attempt);stagesByItem.set(attempt.itemId,attempts);}
+ for(const run of activeRuns){
   const creation=run.snapshot.material.source==='creation',customCreation=creation||!!run.snapshot.workflow;
-  const items=rows.items.filter(i=>i.runId===run.id);
+  const items=itemsByRun.get(run.id)??[];
   for(const item of items){
    try{
    if(run.stopRequested){
     stopProviderPlanText(s,run.id);
-    const lyrics=rows.stageAttempts.find(a=>a.itemId===item.id&&a.stage==='lyric_write'&&['dispatching','waiting','unknown'].includes(a.state));
+    const itemStages=stagesByItem.get(item.id)??[];
+    const lyrics=itemStages.find(a=>a.stage==='lyric_write'&&['dispatching','waiting','unknown'].includes(a.state));
     if(lyrics)tickPlanLyrics(s,run,item,{state:lyrics.state,attemptId:lyrics.id});
-    for(const a of rows.stageAttempts.filter(a=>a.itemId===item.id&&a.stage==='text_score'))
+    for(const a of itemStages.filter(a=>a.stage==='text_score'))
       s.productionFlowService().stopManagedInboxEvaluation(a.id);
    }
    const boundItem=store.get('item',item.id)!;
@@ -168,7 +210,8 @@ export function tickPlanCenter(s:Studio){
    if(run.snapshot.material.source==='provider'&&tickProviderPlanText(s,run,boundItem)&&!run.stopRequested)continue;
    if(run.stopRequested){try{tickPlanMusic(s,run,boundItem);}catch{/* Existing receipt remains persisted for reconciliation. */}}
    if(!customCreation&&!run.stopRequested&&boundItem.workId&&(run.snapshot.outputs.music||run.snapshot.authorization.publish)){try{syncPlanMaterials(s,run,boundItem);}catch{/* Stale material never becomes a submission. */}}
-   const outstandingScore=rows.stageAttempts.filter(a=>a.itemId===item.id&&a.stage==='text_score'&&['dispatching','waiting','unknown'].includes(a.state)).at(-1);
+   const itemStages=stagesByItem.get(item.id)??[];
+   const outstandingScore=itemStages.filter(a=>a.stage==='text_score'&&['dispatching','waiting','unknown'].includes(a.state)).at(-1);
    const next=service.next({runId:run.id,itemId:item.id})??(run.stopRequested&&outstandingScore?{stage:'text_score' as const,state:outstandingScore.state}:null);
    if(!next)continue;
    // Audio and lyrics are already available while the cover is still in progress.
@@ -185,7 +228,7 @@ export function tickPlanCenter(s:Studio){
     continue;
    }
    if(next.stage==='text_score'){
-    const existing=service.list().stageAttempts.filter(a=>a.itemId===item.id&&a.stage==='text_score').at(-1);
+    const existing=itemStages.filter(a=>a.stage==='text_score').at(-1);
     if(run.stopRequested&&!existing)continue;
     const attempt=existing??service.claim({runId:run.id,itemId:item.id,stage:'text_score'});
     if(!isAttempt(attempt)||!imported)continue;
@@ -219,10 +262,10 @@ export function tickPlanCenter(s:Studio){
      if(!final)throw Error('PROVIDER_FINAL_REQUIRED');
      preparePlanCoverWork(s,{itemId:item.id,expectedFinalDraftId:final.draftId,expectedFinalPairHash:final.pairHash});
     }
-    const score=service.list().stageAttempts.filter(a=>a.itemId===item.id&&a.stage==='text_score'&&a.state==='succeeded').at(-1);
+    const score=itemStages.filter(a=>a.stage==='text_score'&&a.state==='succeeded').at(-1);
     localAttempt(s,run.id,item.id,'cover',next,attempt=>{
     if(creation)materializeCreationTaskWork(s,run,boundItem);
-    const latestItem=service.list().items.find(i=>i.id===item.id)!;
+    const latestItem=store.get('item',item.id)!;
     const boundWork=latestItem.workId?s.repo.maybe('works',latestItem.workId):null;
     const boundCover=boundWork?.assets?.cover?s.repo.maybe('assets',boundWork.assets.cover):null;
     if(boundWork&&versionBCoverRequired(run.snapshot,boundWork)){
@@ -285,14 +328,14 @@ export function tickPlanCenter(s:Studio){
      service.record({attemptId:attempt.id,status:customCreation||['provider','pule_prompt'].includes(run.snapshot.material.source)?'waiting':'failed',reason:'COVER_REQUIRED'});
     });
    }else if(next.stage==='materials'&&['ready','dispatching'].includes(next.state)){
-    materializeProviderTextFinal(s,run,service.list().items.find(i=>i.id===item.id)!);
-    if(!customCreation&&(run.snapshot.outputs.music||run.snapshot.authorization.publish)){const material=syncPlanMaterials(s,run,service.list().items.find(i=>i.id===item.id)!);if(!material.ready)continue;}
+    materializeProviderTextFinal(s,run,store.get('item',item.id)!);
+    if(!customCreation&&(run.snapshot.outputs.music||run.snapshot.authorization.publish)){const material=syncPlanMaterials(s,run,store.get('item',item.id)!);if(!material.ready)continue;}
     localAttempt(s,run.id,item.id,'materials',next,attempt=>{
      if(creation)materializeCreationTaskWork(s,run,boundItem);
-     const current=service.list().items.find(i=>i.id===item.id)!;
+     const current=store.get('item',item.id)!;
      if(current.workId&&s.repo.maybe('settings','plan-cover-work:'+current.id)){
       const binding=assertPlanCoverWork(s,current.workId)!,proof=s.coverHandoff().verifiedSelectedReceipt(current.workId);
-      const cover=service.list().stageAttempts.filter(a=>a.itemId===item.id&&a.stage==='cover'&&a.state==='succeeded').at(-1);
+      const cover=itemStages.filter(a=>a.stage==='cover'&&a.state==='succeeded').at(-1);
       const completed=cover?.result;
       if(!completed||completed.assetId!==proof.asset.id||completed.sha256!==proof.asset.sha256||completed.receiptId!==proof.receipt.id||completed.contextHash!==proof.request.contextHash||completed.finalPairHash!==binding.finalPairHash)throw Error('COVER_MATERIAL_CHANGED');
      }
@@ -315,7 +358,7 @@ export function tickPlanCenter(s:Studio){
     // A damaged or edited item must never starve unrelated plans or receipt collection.
     // Unknown external outcomes remain unknown, and retries retain their child owner.
     const reason=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:'PLAN_ITEM_INTEGRATION_FAILED';
-    const attempt=service.list().stageAttempts.filter(a=>a.itemId===item.id&&['dispatching','waiting'].includes(a.state)).at(-1);
+    const attempt=store.stagesForRunItem(run.id,item.id).filter(a=>['dispatching','waiting'].includes(a.state)).at(-1);
     if(attempt&&!run.stopRequested){
      let unknown=false,operationId:string|null=null;
      if(['music_submit','music_assets'].includes(attempt.stage)&&typeof attempt.result?.childRunId==='string'){
@@ -326,7 +369,8 @@ export function tickPlanCenter(s:Studio){
    }
   }
  }
- syncPlanPublications(s);
- syncPlanFanqie(s);
- syncWorkflowPublications(s);
+ const synchronizationRows=service.synchronizationSnapshot(rows.runs.map(run=>run.id));
+ syncPlanPublications(s,synchronizationRows);
+ syncPlanFanqie(s,synchronizationRows);
+ syncWorkflowPublications(s,synchronizationRows);
 }

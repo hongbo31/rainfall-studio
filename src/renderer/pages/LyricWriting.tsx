@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { apiProviders, type ApiProfile, type CredentialStatus } from "../../shared/api-profiles";
+import type { LyricJobHistoryCursor, LyricJobSummaryPage } from "../../shared/lyric-writing";
 import { artistSongType } from "../../shared/local-artist";
 import { bestLyricVersion, canResumeLyricResponse, defaultLyricTargetScore, lyricResultVersion, lyricRewriteLimit, LyricScoreSchema,
   lyricCurrentVersion, meetsLyricTarget, type LyricJob, type LyricJobSummary, type LyricVersion } from "../../shared/lyric-writing";
@@ -7,6 +8,7 @@ import { accountSupportsTarget, type PlatformAccount } from "../../shared/platfo
 import { publicationPlatforms, type PlatformTarget } from "../../shared/platform-config";
 import type { PromptSummary } from "../../shared/prompt-library";
 import { localMusicians, PageHead, useStudio } from "../context";
+import { isRendererQueryCancelled } from "../query-scheduler";
 import ChoiceButtons from "../components/ChoiceButtons";
 import HelpHint from "../components/HelpHint";
 import LyricInspirationArtist from "../components/LyricInspirationArtist";
@@ -34,6 +36,7 @@ const errors: Record<string, string> = {
   ACCOUNT_PROVIDER_MISMATCH: "账号已不适用于所选发布平台，请重新选择。",
   REVISION_CONFLICT: "文本模型配置已更新，请重新选择配置并开始作词。",
   TEXT_PROFILE_OR_PRICE_REQUIRED: "请配置文本模型和计价信息。",
+  SQLITE_ERROR: "本地作词任务准备时数据库查询失败；此次没有调用文本 API。请查看错误类别并保留执行记录。",
   TEXT_CONFIGURATION_UNAVAILABLE: "文本配置无法使用，请核对模型、计价和 API Key。",
   TEXT_BUDGET_INSUFFICIENT: "剩余预算不足以发起下一轮。",
   TEXT_ACTUAL_COST_EXCEEDED_BUDGET: "回传用量超过任务上限，已停止继续调用。",
@@ -43,20 +46,42 @@ const errors: Record<string, string> = {
   TEXT_MODEL_UNVERIFIED: "模型响应与所选配置不一致，请核对返回模型 ID。",
   LYRIC_INPUT_TOO_LARGE: "创作输入过长，请缩短灵感或提示词。",
   LYRIC_RESULT_INVALID: "模型返回的内容格式不完整，请核对配置后重新作词。",
-  LYRIC_REVIEW_INVALID: "模型返回的评分格式不完整，已停止改写。",
+  LYRIC_REVIEW_INVALID: "旧作词记录的评分格式未通过校验，请重新评分并核对结果。",
+  LYRIC_REVIEW_RETRY_EXHAUSTED: "评分格式异常已自动重评 2 次，仍未得到有效结果；未采用无效评分。",
+  LYRIC_REVIEW_RETRY_BUDGET_INSUFFICIENT: "剩余预算不足以完成自动重评，请核对预算后重新开始评分。",
+  LYRIC_REVIEW_SCOPE_MISMATCH: "评分对应的歌词版本不匹配，已停止操作；请核对执行记录。",
+  LYRIC_TITLE_DUPLICATE_EXHAUSTED: "同一提示词引擎最近 500 首内歌名重复，自动重生成仍未得到唯一标题；重复标题未被采用。",
+  LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT: "剩余预算不足以重新生成唯一歌名，请核对预算后重新开始。",
   TEXT_PROCESS_INTERRUPTED: "上次调用被中断，支出与结果待核对。",
   RESTORED_REQUIRES_REVIEW: "任务已从备份恢复，请核对原调用记录。",
   NOT_FOUND: "所选账号、艺人、提示词或任务已删除，请重新选择。",
 };
-const reasonText = (code: string, inspirationMode = false) => {
+const reasonText = (code: string, inspirationMode = false, sqliteKind?: string) => {
+  if (code === "SQLITE_ERROR" && sqliteKind) {
+    const sqliteLabels: Record<string, string> = {
+      "malformed-json": "作词历史数据格式异常",
+      "missing-table": "本地数据库缺少所需数据表",
+      "missing-column": "本地数据库缺少所需字段",
+      "missing-function": "本地数据库缺少所需函数",
+      "sql-syntax": "本地数据库查询语句异常",
+      "function-arguments": "本地数据库函数参数异常",
+      "sqlite-other": "本地数据库查询失败",
+    };
+    return `本地作词任务初始化失败：${sqliteLabels[sqliteKind] ?? "数据库查询失败"}；任务未创建，本次文本 API 请求未发送。请保留执行记录。`;
+  }
   if (inspirationMode && code === "LYRIC_INPUT_TOO_LARGE") return "创作资料过长，请缩短艺人的提示词模板。";
   if (inspirationMode && code === "LYRIC_RESULT_INVALID") return "模型返回的灵感格式不完整，请核对文本 API 后重试。";
-  if (inspirationMode && code === "LYRIC_REVIEW_INVALID") return "模型返回的灵感评分格式不完整。";
+  if (inspirationMode && code === "LYRIC_REVIEW_INVALID") return "旧灵感记录的评分格式未通过校验，请重新评分并核对结果。";
   return errors[code] ?? (canResumeLyricResponse(code) || code === "TEXT_CONTENT_FILTERED" || code === "TEXT_HTTP_RESPONSE_INVALID"
     ? planExecutionMessage(code) : "操作未完成，请核对任务状态和文本 API 配置。");
 };
 const active = (job: LyricJob) => job.state === "ready" || job.state === "dispatching";
 const money = (micros: number, currency: string) => `${String(micros / 1_000_000)} ${currency}`;
+function normalizeHistoryPage(value: unknown): LyricJobSummaryPage {
+  if (Array.isArray(value)) return { items: value as LyricJobSummary[], hasMore: false, nextCursor: null };
+  const page = value as LyricJobSummaryPage;
+  return { items: page.items ?? [], hasMore: page.hasMore === true, nextCursor: page.nextCursor ?? null };
+}
 
 export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<LyricVersion, "title" | "alternateTitle" | "style" | "lyrics">) => void }) {
   const { data, call, go, notify, refresh, exportArtifact } = useStudio();
@@ -71,6 +96,9 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
   const [credential, setCredential] = useState<(CredentialStatus & { profileRevision: number }) | null>(null);
   const [templates, setTemplates] = useState<PromptSummary[]>([]);
   const [history, setHistory] = useState<LyricJobSummary[]>([]);
+  const [historyCursor, setHistoryCursor] = useState<LyricJobHistoryCursor | null>(null);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [job, setJob] = useState<LyricJob | null>(null);
   const [showProgress, setShowProgress] = useState(false);
   const [rewrites, setRewrites] = useState(lyricRewriteLimit);
@@ -123,13 +151,16 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
   useEffect(() => {
     if (!production) return;
     let mounted = true;
-    void Promise.all([call("apiProfile.list"), call("generationConfig.read"), call("promptLibrary.list"), call("lyricWriting.list")])
+    void Promise.all([call("apiProfile.list"), call("generationConfig.read"), call("promptLibrary.list"), call("lyricWriting.list", { limit: 50 })])
       .then(([allProfiles, defaults, allTemplates, jobs]) => {
         if (!mounted) return;
         setProfiles((allProfiles as ApiProfile[]).filter(p => p.kind === "text"));
         setDefaultProfileId(defaults.roles.text);
         setTemplates(allTemplates);
-        setHistory(jobs);
+        const page = normalizeHistoryPage(jobs);
+        setHistory(page.items);
+        setHistoryCursor(page.nextCursor);
+        setHistoryHasMore(page.hasMore);
       }).catch(() => { if (mounted) setError("读取作词配置失败，请重新打开本页。"); });
     return () => { mounted = false; };
   }, [call, production, configRefresh]);
@@ -164,22 +195,24 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
     if (!runningId) return;
     let mounted = true;
     let reading = false;
-    const refresh = async () => {
+    const refresh = async (automatic = false) => {
       if (reading) return;
       reading = true;
       try {
-        const next: LyricJob = await call("lyricWriting.read", { id: runningId });
+        const next: LyricJob = await call("lyricWriting.read", { id: runningId }, {
+          refreshSnapshot: false, queryPriority: automatic ? "automatic" : "interactive",
+        });
         if (!mounted) return;
         setJob(current => current?.id === runningId ? next : current);
         if (!active(next)) setHistory(previous => previous.map(item => item.id === next.id
           ? { ...item, state: next.state, phase: next.phase, title: next.inspirationResult?.title ?? bestLyricVersion(next.versions)?.title ?? null } : item));
-      } catch {
-        if (mounted) setError("暂时无法刷新任务状态。");
+      } catch (error) {
+        if (mounted && !isRendererQueryCancelled(error)) setError("暂时无法刷新任务状态。");
       } finally {
         reading = false;
       }
     };
-    const timer = setInterval(() => void refresh(), 1800);
+    const timer = setInterval(() => void refresh(true), 1800);
     return () => { mounted = false; clearInterval(timer); };
   }, [call, runningId]);
 
@@ -191,7 +224,10 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
     try { await action(); }
     catch (cause) {
       const code = (cause as { code?: string } | null)?.code;
-      setError(reasonText(code ?? "", showProgress ? job?.kind === "inspiration" : inspirationMode));
+      const sqliteKindMatch = code === "SQLITE_ERROR" && cause instanceof Error
+        ? /^本地作词任务初始化失败（SQLite ([a-z-]+)）/u.exec(cause.message) : null;
+      const sqliteKind = sqliteKindMatch?.[1];
+      setError(reasonText(code ?? "", showProgress ? job?.kind === "inspiration" : inspirationMode, sqliteKind));
       if (code === "LYRIC_DEFAULT_PROFILE_CHANGED" || code === "TEXT_PROFILE_REVISION_CHANGED") {
         setConsent(false);
         setConfigRefresh(count => count + 1);
@@ -221,8 +257,25 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
       setJob(result);
       setConsent(false);
       setShowProgress(true);
-      setHistory(await call("lyricWriting.list"));
+      const page = normalizeHistoryPage(await call("lyricWriting.list", { limit: 50 }));
+      setHistory(page.items);
+      setHistoryCursor(page.nextCursor);
+      setHistoryHasMore(page.hasMore);
     });
+  };
+  const loadMoreHistory = async () => {
+    if (!historyHasMore || !historyCursor || historyLoading) return;
+    setHistoryLoading(true);
+    try {
+      const page = normalizeHistoryPage(await call("lyricWriting.list", { limit: 50, cursor: historyCursor }));
+      setHistory(current => {
+        const known = new Set(current.map(item => item.id));
+        return [...current, ...page.items.filter(item => !known.has(item.id))];
+      });
+      setHistoryCursor(page.nextCursor);
+      setHistoryHasMore(page.hasMore);
+    } catch { setError("读取更多作词记录失败，请重试。"); }
+    finally { setHistoryLoading(false); }
   };
 
   const currentVersion = job && lyricCurrentVersion(job);
@@ -398,7 +451,7 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
           <span>{item.title || item.musicianName || item.inspiration} · {stateText(item.id === job?.id ? job : item)}</span>
           <button type="button" disabled={busy} onClick={() => void open(item.id)}>查看</button>
         </li>)}
-      </ul></section>}
+      </ul>{historyHasMore && <button type="button" disabled={historyLoading || busy} onClick={() => void loadMoreHistory()}>{historyLoading ? "正在读取…" : "加载更多"}</button>}</section>}
     </>
   );
 }

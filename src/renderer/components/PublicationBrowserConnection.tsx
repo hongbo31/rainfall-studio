@@ -1,4 +1,5 @@
 import React, {useEffect,useRef,useState} from 'react';
+import {isRendererQueryCancelled,scheduleRendererQuery} from '../query-scheduler';
 const accountObservationLifetimeMs=5*60*1000;
 const connectedMessage='浏览器已连接（连接不代表登录）';
 export async function connectPublicationBrowser(bridge:(action:string,input:unknown)=>Promise<any>){
@@ -18,11 +19,11 @@ export default function PublicationBrowserConnection(){
  const locked=useRef(false),bindingKey=useRef(''),actionEpoch=useRef(0),observationExpires=useRef(0);const [busy,setBusy]=useState(false),[status,setStatus]=useState(''),[connected,setConnected]=useState(false),[account,setAccount]=useState<any>(null);
  useEffect(()=>{let stopped=false;const sync=async()=>{if(locked.current)return;const epoch=actionEpoch.current;try{
   if(observationExpires.current&&Date.now()>=observationExpires.current){observationExpires.current=0;setAccount(null);setStatus('最近账号核对已过期（5分钟），请重新核对官网登录与身份。');}
-  const bridge=(window.rainfall as any).tmeAiPrepare;if(!bridge)return;const result=await bridge('browserStatus',{});if(stopped||epoch!==actionEpoch.current)return;if(!result?.ok)throw Error('BROWSER_STATUS_UNAVAILABLE');
+  const bridge=(window.rainfall as any).tmeAiPrepare;if(!bridge)return;const result=await scheduleRendererQuery<any>('tmeAiPrepare.browserStatus',()=>bridge('browserStatus',{}),true).promise;if(stopped||epoch!==actionEpoch.current)return;if(!result?.ok)throw Error('BROWSER_STATUS_UNAVAILABLE');
   const value=result.value,key=value?.connected?(value.binding?.sessionId??'connected'):'';
   if(key!==bindingKey.current){const hadConnection=!!bindingKey.current;bindingKey.current=key;observationExpires.current=0;setAccount(null);setStatus(key?connectedMessage:hadConnection?'官网浏览器连接已断开，请重新连接并核对账号。':'');}
   setConnected(!!key);
- }catch{if(!stopped&&epoch===actionEpoch.current){bindingKey.current='';observationExpires.current=0;setConnected(false);setAccount(null);setStatus('浏览器连接状态待核对；官网登录状态未知。');}}};void sync();const timer=setInterval(()=>void sync(),1500);return()=>{stopped=true;clearInterval(timer)};},[]);
+ }catch(error){if(!stopped&&epoch===actionEpoch.current&&!isRendererQueryCancelled(error)){bindingKey.current='';observationExpires.current=0;setConnected(false);setAccount(null);setStatus('浏览器连接状态待核对；官网登录状态未知。');}}};void sync();const timer=setInterval(()=>void sync(),1500);return()=>{stopped=true;clearInterval(timer)};},[]);
  const connect=async()=>{if(locked.current)return;actionEpoch.current++;locked.current=true;setBusy(true);setAccount(null);setStatus('');try{
   const bridge=(window.rainfall as any).tmeAiPrepare;if(!bridge)throw Error('当前客户端未连接浏览器服务');
   const result=await connectPublicationBrowser(bridge);bindingKey.current=result.binding?.sessionId??'connected';observationExpires.current=0;setConnected(true);setAccount(null);setStatus(connectedMessage);

@@ -18,6 +18,7 @@ import { scopedDirectory } from "./browser-accounts";
 import { runPuleBrowser, withPuleDownloadRetry, type PulePageHooks, type PulePagePhase } from "./pule-browser-page";
 import { runSunoCnBrowser } from "./suno-cn-browser-page";
 import type { ApiCredentials } from "./api-credentials";
+import type { TaskMusicWindowOptions } from "./task-music-windows";
 
 type Journal = {
   requestHash: string;
@@ -40,11 +41,11 @@ type Ports = {
   scope: (accountId: string, artistId: string, publication?: PulePublication, coverImage?: ImageSelection) => Promise<PuleScope>;
   coverScope?: (folders?: Record<PuleVersion, string>, coverImage?: ImageChoice) => Promise<SunoCoverScope>;
   credentials: Pick<ApiCredentials, "apiCredentialStatus" | "generatePlanCover">;
-  withPage: (accountId: string, signal: AbortSignal, run: (page: Page) => Promise<void>) => Promise<void>;
+  withPage: (accountId: string, signal: AbortSignal, run: (page: Page) => Promise<void>,
+    options?: TaskMusicWindowOptions) => Promise<void>;
   run?: typeof runPuleBrowser;
 };
 const confirmationTime = 5 * 60_000;
-const sunoDownloadTime = 5 * 60_000;
 const taskErrorCode = /^(?:PULE_[A-Z_0-9]+|SUNO_CN_[A-Z_0-9]+|DOWNLOAD_ROOT_[A-Z_]+|WORKSPACE_CHANGED|STOP_REQUESTED|WORKFLOW_PULE_ACCOUNT_REQUIRED)$/u;
 const pending = (job: PuleJob) => job.status === "running" || job.status === "awaiting_confirmation";
 
@@ -101,9 +102,60 @@ async function waveSize(temporary: string) {
     const header = Buffer.alloc(12);
     const { bytesRead } = await file.read(header, 0, header.length, 0);
     const { size } = await file.stat();
+    const container = header.toString("ascii", 0, 4);
     if (bytesRead !== header.length || size <= 44 ||
-        !["RIFF", "RF64", "BW64"].includes(header.toString("ascii", 0, 4)) ||
-        header.toString("ascii", 8, 12) !== "WAVE") throw Error("PULE_WAV_INVALID");
+        !["RIFF", "RF64", "BW64"].includes(container) || header.toString("ascii", 8, 12) !== "WAVE")
+      throw Error("PULE_WAV_INVALID");
+
+    const fileSize = BigInt(size);
+    let riffEnd: bigint;
+    let rf64DataSize: bigint | undefined;
+    if (container === "RIFF") {
+      const riffLength = BigInt(header.readUInt32LE(4));
+      if (riffLength < 4n || riffLength === 0xffff_ffffn) throw Error("PULE_WAV_INVALID");
+      riffEnd = riffLength + 8n;
+    } else {
+      if (header.readUInt32LE(4) !== 0xffff_ffff) throw Error("PULE_WAV_INVALID");
+      const ds64Header = Buffer.alloc(8);
+      const ds64HeaderRead = await file.read(ds64Header, 0, ds64Header.length, 12);
+      const ds64Length = ds64Header.readUInt32LE(4);
+      if (ds64HeaderRead.bytesRead !== ds64Header.length || ds64Header.toString("ascii", 0, 4) !== "ds64" || ds64Length < 28)
+        throw Error("PULE_WAV_INVALID");
+      const ds64 = Buffer.alloc(28);
+      const ds64Read = await file.read(ds64, 0, ds64.length, 20);
+      if (ds64Read.bytesRead !== ds64.length) throw Error("PULE_WAV_INCOMPLETE");
+      const riffLength = ds64.readBigUInt64LE(0);
+      rf64DataSize = ds64.readBigUInt64LE(8);
+      if (riffLength < 4n || riffLength === 0xffff_ffff_ffff_ffffn) throw Error("PULE_WAV_INVALID");
+      riffEnd = riffLength + 8n;
+    }
+    if (riffEnd > fileSize) throw Error("PULE_WAV_INCOMPLETE");
+    if (riffEnd <= 12n) throw Error("PULE_WAV_INVALID");
+
+    let offset = 12n;
+    let chunkCount = 0;
+    let hasFormat = false;
+    let hasAudio = false;
+    while (offset + 8n <= riffEnd) {
+      if (++chunkCount > 10_000) throw Error("PULE_WAV_INVALID");
+      const chunkHeader = Buffer.alloc(8);
+      const headerRead = await file.read(chunkHeader, 0, chunkHeader.length, Number(offset));
+      if (headerRead.bytesRead !== chunkHeader.length) throw Error("PULE_WAV_INCOMPLETE");
+      const name = chunkHeader.toString("ascii", 0, 4);
+      const declaredLength = chunkHeader.readUInt32LE(4);
+      const chunkLength = container !== "RIFF" && declaredLength === 0xffff_ffff
+        ? name === "data" && rf64DataSize !== undefined ? rf64DataSize : undefined
+        : BigInt(declaredLength);
+      if (chunkLength === undefined) throw Error("PULE_WAV_INVALID");
+      const payloadEnd = offset + 8n + chunkLength;
+      const paddedEnd = payloadEnd + (chunkLength & 1n);
+      if (paddedEnd > riffEnd) throw Error("PULE_WAV_INVALID");
+      if (paddedEnd > fileSize) throw Error("PULE_WAV_INCOMPLETE");
+      if (name === "fmt " && chunkLength >= 16n) hasFormat = true;
+      if (name === "data" && chunkLength > 0n) hasAudio = true;
+      offset = paddedEnd;
+    }
+    if (offset !== riffEnd || !hasFormat || !hasAudio) throw Error("PULE_WAV_INVALID");
     return size;
   } finally {
     await file.close();
@@ -402,6 +454,7 @@ export function createPuleBrowserJobs(port: Ports) {
   const start = async (raw: unknown) => {
     const input = puleStartSchema.parse(raw);
     if (suno && input.mode !== "custom") throw Error("SUNO_CN_MODE_UNAVAILABLE");
+    if (!suno && input.creationMode !== "custom") throw Error("PULE_CREATION_MODE_UNAVAILABLE");
     const workspace = port.captureWorkspace();
     workspace();
     const id = input.requestId;
@@ -442,7 +495,8 @@ export function createPuleBrowserJobs(port: Ports) {
     const job: PuleJob = { id, accountId: input.accountId, accountName: scope.accountName, title: input.title, status: "running",
       step: "opening", updatedAt: new Date().toISOString(), files: [],
       ...(image && { coverImage: { providerId: image.providerId, modelId: image.modelId } }) };
-    const lyricsText = input.instrumental ? suno ? "" : undefined : input.lyrics.replace(/\r\n?/gu, "\n");
+    const lyricsText = input.instrumental ? suno ? "" : undefined
+      : input.creationMode === "text" ? undefined : input.lyrics.replace(/\r\n?/gu, "\n");
     const companionText = input.instrumental ? input.style.replace(/\r\n?/gu, "\n") : lyricsText;
     const promptFor = (version: PuleVersion, title: string) => recordingCoverPrompt({
       title, artist: scope.singers[version], lyrics: lyricsText,
@@ -493,6 +547,8 @@ export function createPuleBrowserJobs(port: Ports) {
         }
         throw Error("PULE_OUTPUT_UNAVAILABLE");
       };
+      let pendingWaveDownload = false;
+      let sunoDownloadStarted = false;
       try {
         const runPage = (
           phase?: PulePagePhase, useDownloadRetry?: PulePageHooks["useDownloadRetry"],
@@ -521,15 +577,25 @@ export function createPuleBrowserJobs(port: Ports) {
                 update(task, { songIds });
               },
               useDownloadRetry,
+              audioProgress: async state => {
+                if (suno && state === "downloading") {
+                  pendingWaveDownload = true;
+                  sunoDownloadStarted = true;
+                }
+              },
               saveWave: async (version, songId, download, title, deadline) => {
                 task.guard();
+                if (suno) {
+                  pendingWaveDownload = true;
+                  sunoDownloadStarted = true;
+                }
                 const files = task.record.job.files;
                 if (task.record.job.songIds?.[version === "B" ? 1 : 0] !== songId || files.some(file => file.version === version))
                   throw Error("PULE_RESULT_UNCLEAR");
                 const folder = output(version);
                 const stem = safeWorkFilenameStem(title);
                 const { wav, folderIdentity } = await saveWave(download, folder, stem, songId, () => guardOutput(version),
-                  suno ? performance.now() + sunoDownloadTime : deadline, suno ? "PULE_DOWNLOAD_FAILED" : undefined);
+                  suno ? performance.now() + puleDownloadTimeoutMs : deadline, suno ? "PULE_DOWNLOAD_FAILED" : undefined);
                 const recordingFolder = path.dirname(wav.path);
                 recordingFolders.set(wav.path, folderIdentity);
                 const recording = { version, songId, ...wav };
@@ -537,6 +603,7 @@ export function createPuleBrowserJobs(port: Ports) {
                 const outputDirectories = task.record.job.outputDirectories;
                 update(task, { files: [...files, recording],
                   ...(outputDirectories && { outputDirectories: { ...outputDirectories, [version]: recordingFolder } }) });
+                if (suno) pendingWaveDownload = false;
                 if (companionText !== undefined) {
                   const guard = () => guardRecording(version, wav.path);
                   const lyrics = await saveCompanion(recordingFolder, path.parse(wav.path).name + ".txt", companionText, guard, "PULE_LYRICS_SAVE_FAILED");
@@ -554,7 +621,8 @@ export function createPuleBrowserJobs(port: Ports) {
           } finally {
             page.off("close", windowClosed);
           }
-        });
+        }, { retainOnError: () => suno && sunoDownloadStarted &&
+          (pendingWaveDownload || !["A", "B"].every(version => task.record.job.files.some(file => file.version === version))) });
         if (suno) await runPage();
         else await withPuleDownloadRetry(runPage, undefined, () => {
           const { files, songIds } = task.record.job;

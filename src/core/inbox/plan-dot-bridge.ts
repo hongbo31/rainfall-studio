@@ -43,11 +43,11 @@ function reserve(repo:Repository,inboxRoot:string,at:Date):Reservation|DotBridge
   if(!['native-directory-picker','authorized-local-setup'].includes(bridge.source))throw Error('BRIDGE_AUTHORIZATION_REQUIRED');
   const channel=InboxChannelSchema.parse(savedChannel.channel),{projectRoot}=validateBridgeProject(bridge.projectRoot,inboxRoot),folder=path.join(projectRoot,'requests');
   assertInboxPath(folder);
-  const requests=repo.all('settings').filter(r=>r.id.startsWith(planDotRequestPrefix)).map(r=>PlanDotRequestSchema.parse(r.request))
+  const requests=repo.settingsByPrefix(planDotRequestPrefix).map(r=>PlanDotRequestSchema.parse(r.request))
    .filter(r=>r.channelId===channel.id&&r.workspaceId===channel.workspaceId&&r.workspaceRef===channel.workspaceRef);
   for(const r of requests){const {requestHash,...body}=r;if(inboxHash(body)!==requestHash)throw Error('DOT_REQUEST_HASH_MISMATCH');}
   const owners=new Map(requests.map(r=>[r.requestId,r]));
-  const associations=repo.all('settings').filter(r=>r.id.startsWith(planDotAssociationPrefix)).map(r=>PlanDotAssociationSchema.parse(r.association))
+  const associations=repo.settingsByPrefix(planDotAssociationPrefix).map(r=>PlanDotAssociationSchema.parse(r.association))
    .filter(a=>owners.get(a.requestId)?.requestHash===a.requestHash);
   const requestStates=requests.map(r=>{
    const run=repo.maybe('settings','plan-center:run:'+r.runId)?.value;

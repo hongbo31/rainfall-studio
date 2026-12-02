@@ -89,8 +89,18 @@ function setup({unknown=false,mode='simulation',downloadFail=false,actualLyrics=
  const service=new w.MusicService(repo,mode,{adapter,now:()=>now,dailyLimit:100,ingest:async()=>({id:randomUUID()})});
  const input={requestId:randomUUID(),draftId:d.id,expectedPairHash:d.pairHash,accountRef:'fixture-account',modelId:'chirp-v6',candidateLimit:2,budgetLimit:10};return{repo,service,input,root,submissions:()=>submissions,downloads:()=>downloads,advance:ms=>{now=new Date(now.getTime()+ms);}};
 }
+test('music preparation scopes evaluation and budget history instead of parsing growing tables',()=>{
+ const x=setup();try{
+  for(let i=0;i<1000;i++){
+   x.repo.save('evaluations',{id:`unrelated-evaluation-${i}`,draftId:`unrelated-draft-${i}`,pairHash:`unrelated-pair-${i}`,decision:{state:'pass'}});
+   x.repo.save('workflowLedger',{id:`unrelated-ledger-${i}`,eventKey:`unrelated-ledger-key-${i}`,operationId:`unrelated-operation-${i}`,budgetScope:`unrelated-budget-${i}`,date:'2026-10-14',unit:'other_credit',kind:'reserve',amount:1});
+  }
+  const all=x.repo.all.bind(x.repo);x.repo.all=table=>{assert.notEqual(table,'evaluations','music preparation must use draft/pair lookup');assert.notEqual(table,'workflowLedger','music preparation must use indexed budget lookups');return all(table)};
+  const prepared=x.service.prepare(x.input);assert.equal(prepared.state,'prepared');
+ }finally{x.repo.close();}
+});
 test('music persists two output identities and resumes query/download without a second submission',async()=>{
- const x=setup();try{const op=x.service.prepare(x.input);await x.service.submit(op.id);assert.equal(x.submissions(),1);await x.service.reconcile(op.id);assert.equal(x.repo.all('candidates').length,2);assert.ok(x.repo.all('candidates').every(c=>c.state==='ready'&&c.assetId));assert.equal(x.service.prepare(x.input).id,op.id);await x.service.submit(op.id);await x.service.reconcile(op.id);assert.equal(x.submissions(),1);assert.equal(x.downloads(),2);assert.equal(x.repo.all('operations')[0].state,'assets_verified');assert.equal(x.repo.all('workflowLedger').filter(e=>e.kind==='settle').reduce((n,e)=>n+e.amount,0),2);assert.throws(()=>x.service.prepare({...x.input,modelId:'different'}),/IDEMPOTENCY_CONFLICT/);}finally{x.repo.close();}
+ const x=setup();try{const originalAll=x.repo.all.bind(x.repo);x.repo.all=table=>{if(table==='candidates')throw Error('music hot path must not scan all candidates');return originalAll(table)};const op=x.service.prepare(x.input);await x.service.submit(op.id);assert.equal(x.submissions(),1);await x.service.reconcile(op.id);x.repo.all=originalAll;assert.equal(x.repo.all('candidates').length,2);assert.ok(x.repo.all('candidates').every(c=>c.state==='ready'&&c.assetId));assert.equal(x.service.prepare(x.input).id,op.id);await x.service.submit(op.id);await x.service.reconcile(op.id);assert.equal(x.submissions(),1);assert.equal(x.downloads(),2);assert.equal(x.repo.all('operations')[0].state,'assets_verified');assert.equal(x.repo.all('workflowLedger').filter(e=>e.kind==='settle').reduce((n,e)=>n+e.amount,0),2);assert.throws(()=>x.service.prepare({...x.input,modelId:'different'}),/IDEMPOTENCY_CONFLICT/);}finally{x.repo.close();}
 });
 test('unknown submit keeps reservation across restart/date; odd remaining slot and production are blocked',async()=>{
  const x=setup({unknown:true});try{const op=x.service.prepare(x.input);await x.service.submit(op.id);x.advance(86400000);const n=x.service.prepare({...x.input,requestId:randomUUID()});assert.equal(n.state,'blocked');assert.ok(n.reasons.includes('PROVIDER_RISK_FROZEN'));await x.service.submit(op.id);assert.equal(x.submissions(),1);assert.equal(x.repo.all('workflowLedger').some(e=>e.kind==='release'),false);}finally{x.repo.close();}

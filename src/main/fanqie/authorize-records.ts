@@ -9,7 +9,7 @@ import {readFanqieCatalogPages,readFanqieCatalogWork} from './catalog';
 import {assertFanqieAuthorizationLocation,generateFanqieUnsignedContract,prepareFanqieAuthorization} from './authorization';
 import {fanqieDirectoryStartTab} from './directory-page';
 import {fanqieContractUrl,isFanqieAuthorizationPage,openFanqieContractLink,type FanqieExistingSigningPage} from './directory-signature';
-import type {FanqieDirectoryTracePort} from './directory-trace';
+import type {FanqieDirectoryTraceDetails,FanqieDirectoryTracePort} from './directory-trace';
 
 type Work = Pick<FanqieCatalogRow,'id'|'title'>;
 type Journal = {
@@ -30,15 +30,29 @@ const catalogFreeAuthorizationSteps=new Set([
   'authorization:platform-audio','authorization:platform-close',
 ]);
 
-function verifyPending(pending:readonly Work[],latest:FanqieCatalogRow[]){
+function verifyPending(pending:readonly Work[],latest:FanqieCatalogRow[],requireUniqueTitle=true){
   for(const {id,title} of pending){
-    // The official add-song picker only displays titles. Require a unique pending record for each.
+    const identified=latest.filter(row=>row.id===id);
+    if(identified.length!==1)throw authorizationFailure('FANQIE_AUTHORIZATION_WORK_MISMATCH','receipt-id-ambiguous');
+    if(identified[0].title!==title)throw authorizationFailure('FANQIE_AUTHORIZATION_WORK_MISMATCH','receipt-title-mismatch');
+    if(identified[0].stage==='unknown')throw authorizationFailure('FANQIE_CATALOG_STATUS_UNVERIFIED','receipt-status-unverified');
+    if(identified[0].stage!=='contract_pending')throw authorizationFailure('FANQIE_AUTHORIZATION_WORK_MISMATCH','receipt-status-not-pending');
+    // The official add-song picker only displays titles. Require title uniqueness when
+    // selecting from the catalog; an uploaded page already carries the exact receipt ID.
+    if(!requireUniqueTitle)continue;
     const titled=latest.filter(row=>row.title===title);
-    if(titled.some(row=>row.stage==='unknown'))throw Error('FANQIE_CATALOG_STATUS_UNVERIFIED');
+    if(titled.some(row=>row.stage==='unknown'))throw authorizationFailure('FANQIE_CATALOG_STATUS_UNVERIFIED','catalog-title-status-unverified');
     const matches=titled.filter(row=>row.stage==='contract_pending');
-    if(matches.length!==1||matches[0].id!==id||latest.filter(row=>row.id===id).length!==1)
-      throw Error('FANQIE_AUTHORIZATION_WORK_MISMATCH');
+    if(matches.length!==1||matches[0].id!==id)
+      throw authorizationFailure('FANQIE_AUTHORIZATION_WORK_MISMATCH','duplicate-pending-title',matches.length);
   }
+}
+
+function authorizationFailure(code:string,authorizationCheck:NonNullable<FanqieDirectoryTraceDetails['authorizationCheck']>,
+  authorizationDuplicateTitleCount?:number){
+  const fanqieDiagnosticDetails:FanqieDirectoryTraceDetails={authorizationCheck,
+    ...(authorizationDuplicateTitleCount===undefined?{}:{authorizationDuplicateTitleCount})};
+  return Object.assign(Error(code),{fanqieDiagnosticDetails});
 }
 
 export async function authorizeFanqieRecords(
@@ -61,7 +75,10 @@ export async function authorizeFanqieRecords(
       const result=await action();
       await trace?.trace(step,'ok',page);
       return result;
-    }catch(error){await trace?.trace(step,'error',page,undefined,error);throw error;}
+    }catch(error){
+      const details=(error as {fanqieDiagnosticDetails?:FanqieDirectoryTraceDetails})?.fanqieDiagnosticDetails;
+      await trace?.trace(step,'error',page,undefined,error,details);throw error;
+    }
   };
   return session.run(async(context,guard)=>{
     const inspect=async()=>{
@@ -75,21 +92,22 @@ export async function authorizeFanqieRecords(
       if(uploadedPage&&(uploadedPage.context()!==context||uploadedPage.isClosed()))
         throw Error('FANQIE_AUTHORIZATION_SCOPE_CHANGED');
       if(uploadedPage&&(!ids.length||new Set(ids).size!==ids.length||ids.some(id=>!/^[1-9]\d{4,24}$/u.test(id))))
-        throw Error('FANQIE_AUTHORIZATION_WORK_MISMATCH');
+        throw authorizationFailure('FANQIE_AUTHORIZATION_WORK_MISMATCH','uploaded-id-list-invalid');
       if(namesById&&(namesById.size!==ids.length||ids.some(id=>!namesById.get(id))))
-        throw Error('FANQIE_AUTHORIZATION_WORK_MISMATCH');
+        throw authorizationFailure('FANQIE_AUTHORIZATION_WORK_MISMATCH','record-id-list-mismatch');
       const catalog=await inspect();
       const rows=ids.map(id=>{
         const row=catalog.find(row=>row.id===id);
-        if(!row)throw Error('FANQIE_JOB_NOT_FOUND');
-        if(namesById&&namesById.get(id)!==row.title)throw Error('FANQIE_AUTHORIZATION_WORK_MISMATCH');
-        if(row.stage==='unknown')throw Error('FANQIE_CATALOG_STATUS_UNVERIFIED');
+        if(!row)throw authorizationFailure('FANQIE_JOB_NOT_FOUND','receipt-id-not-found');
+        if(namesById&&namesById.get(id)!==row.title)
+          throw authorizationFailure('FANQIE_AUTHORIZATION_WORK_MISMATCH','receipt-title-mismatch');
+        if(row.stage==='unknown')throw authorizationFailure('FANQIE_CATALOG_STATUS_UNVERIFIED','receipt-status-unverified');
         return row;
       });
       const pending=rows.filter(row=>row.stage==='contract_pending');
       if((wholeBatch||uploadedPage)&&pending.length&&pending.length!==rows.length)
-        throw Error('FANQIE_AUTHORIZATION_WORK_MISMATCH');
-      verifyPending(pending,catalog);
+        throw authorizationFailure('FANQIE_AUTHORIZATION_WORK_MISMATCH','batch-not-all-pending');
+      verifyPending(pending,catalog,!uploadedPage);
       return {catalog,rows,pending};
     });
     const results=():FanqieAuthorizationResult[]=>rows.map(row=>({
@@ -122,7 +140,7 @@ export async function authorizeFanqieRecords(
       const step='authorization:generate-contract';
       await observed(step,()=>generateFanqieUnsignedContract(page,async()=>{
         const latest=await inspect();
-        verifyPending(pending,latest);
+        verifyPending(pending,latest,!uploadedPage);
         if(!pending.every(work=>latest.some(row=>row.id===work.id&&row.contract?.state==='not_created')))
           throw Error('FANQIE_EXISTING_CONTRACT_UNVERIFIED');
         save('awaiting_signature',step);
@@ -196,7 +214,7 @@ export async function authorizeFanqieRecords(
           return;
         }
         const latest=await inspect();
-        verifyPending(pending,latest);
+        verifyPending(pending,latest,!uploadedPage);
         if((resume||uncreated)&&!pending.every(work=>latest.some(row=>row.id===work.id&&row.contract?.state==='not_created')))
           throw Error('FANQIE_EXISTING_CONTRACT_UNVERIFIED');
         step=next;

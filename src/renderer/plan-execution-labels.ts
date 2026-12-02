@@ -3,6 +3,26 @@ import {fanqieDownloadIssues} from '../shared/fanqie-downloads';
 const states:Record<string,string>={running:'执行中',waiting:'等待素材或外部结果',blocked:'已阻塞',stopping:'正在停止后续步骤',stopped:'已停止本次',completed:'本次已完成',failed:'失败',dispatching:'已发送请求',submitted:'已提交',reviewing:'审核中',published:'已上架',rejected:'已驳回',unknown:'结果未知，待对账',succeeded:'阶段完成',waiting_external_dot:'等待 dot 素材',model_pending:'等待模型评估',model_blocked:'评估已阻塞',model_passed:'模型评估达标',model_failed:'未达质量阈值',not_found:'未找到结果'};
 const reasons:Record<string,string>={COVER_REQUIRED:'等待专属封面',TEXT_BATCH_DUPLICATE:'本首与同批歌曲重复，改写次数已用完',INSTRUMENTAL_MUSIC_REQUIRED:'纯音乐需要开启谱乐生成',THEME_REQUIRED:'请先填写创作主题',FANQIE_UPLOAD_PENDING:'等待上传番茄',FANQIE_MATERIALS_CHANGED:'作品材料已变化，请核对',RESTART_RECONCILE_REQUIRED:'上传结果待核对',ACTIVE_RUN:'该计划已有未结束的执行',SUMMARY_CONFLICT:'确认摘要已变化，请重新确认',TEXT_GRANT_REQUIRED:'请先配置文本模型价格并授权本次额度',LEGACY_CONFIGURATION_REQUIRED:'旧计划需要在统一中心补全配置',LEGACY_CONFIGURATION_REVIEW_REQUIRED:'请核对并补全迁移计划',COVER_REFRESH_REQUIRED:'歌词已改写，等待与新版本匹配的封面',MANUAL_MUSIC_IMPORT_INTEGRATION_UNAVAILABLE:'计划中的手动音频关联待接入',DOT_EXTERNAL_TRIGGER_UNAVAILABLE:'dot 暂无客户端触发接口，等待已配置渠道交付',MODEL_EVALUATION_CONFIGURATION_REQUIRED:'请配置文本模型和授权额度',TEXT_AUTHORIZATION_REQUIRED:'文本模型额度尚未授权',ALBUM_CATALOG_INTEGRATION_UNAVAILABLE:'真实专辑目录待接入',ALBUM_CREATE_INTEGRATION_UNAVAILABLE:'新建专辑待接入',ALBUM_APPEND_INTEGRATION_UNVERIFIED:'追加专辑能力未验证',LIVE_MODEL_CATALOG_REQUIRED:'供应商实时可用模型尚未核实',SUNO_OFFICIAL_API_UNVERIFIED:'Suno 官方生成接口未核实',PULE_URL_REQUIRED:'等待谱乐 AI 的准确网址',PUBLICATION_EXECUTOR_UNAVAILABLE:'平台提交能力待接入',VIDEO_PUBLISH_INTEGRATION_UNAVAILABLE:'抖音视频发布待接入',PLAN_RUN_ACTIVE:'该计划已有未结束的执行',REVISION_CONFLICT:'计划已修改，请刷新后重新确认',PLAN_CONFIRMATION_STALE:'配置已变化，请重新确认',MATERIALS_REQUIRED:'等待完整发布材料'};
 Object.assign(reasons,{ROUTE_DEFAULT_CHANGED:'默认配置已变化，请编辑计划并重新核对授权',ROUTE_PROFILE_CHANGED:'配置版本已变化，请重新核对',TEXT_ROUTE_REQUIRED:'请选择默认歌词与提示词配置',IMAGE_ROUTE_REQUIRED:'请选择封面图片方式',MUSIC_ROUTE_REQUIRED:'请选择音乐生成配置',IMAGE_ADAPTER_UNAVAILABLE:'图片 API 待接入，请选择外部导入',EXISTING_AUDIO_ROUTE_REQUIRED:'此计划使用生成路线，绑定已有作品请新建“绑定已有音频”计划',EXISTING_AUDIO_BINDING_REQUIRED:'请选择并绑定已有作品音频',MANAGED_MUSIC_WORK_SCOPE:'作品归属或内容已变化，请核对原作品',LYRICS_MISMATCH:'作品歌词与本项最终稿不一致',TITLE_MISMATCH:'作品标题与本项最终稿不一致',ARTIST_MISMATCH:'作品作者不一致',MATERIALS_LOCKED:'材料已进入发布队列，当前版本已锁定',RIGHTS_ATTESTATION_REQUIRED:'请确认本版材料和授权依据',MUSIC_GRANT_REQUIRED:'请选择音乐账号、模型、预算并明确授权',MUSIC_OUTCOME_UNKNOWN:'原生成任务结果未知，等待核对',STOPPED_BEFORE_MUSIC_DISPATCH:'已在音乐请求派发前停止'});
+Object.assign(reasons,{
+ LYRIC_REVIEW_INVALID:'旧作词记录的评分格式未通过校验；请重新评分并核对结果',
+ LYRIC_REVIEW_RETRY_EXHAUSTED:'评分结果格式不符合要求，系统已自动重评 2 次；未采用无效评分，可重新评分',
+ LYRIC_REVIEW_RETRY_BUDGET_INSUFFICIENT:'剩余预算不足以完成自动重评；请在新执行中重新核对并授权额度',
+ LYRIC_REVIEW_SCOPE_MISMATCH:'评分对应的歌词版本不匹配，已停止操作；请核对执行日志',
+ LYRIC_TITLE_DUPLICATE_EXHAUSTED:'歌名与同一提示词引擎最近 500 首作品重复，自动重生成仍未得到唯一歌名；重复标题未被采用',
+ LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT:'剩余预算不足以重新生成唯一歌名；请在新执行中重新核对并授权额度',
+});
+Object.assign(reasons,{
+ SUNO_CN_CONTROL_UNAVAILABLE:'苏诺创作表单控件未能完成操作，请查看对应执行日志',
+ SUNO_CN_FORM_VALUE_CHANGED:'苏诺创作表单没有保留填写内容，请核对执行日志',
+ SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING:'原执行未保存可安全恢复的作品标识，WAV 未下载；请核对原作品列表和执行记录，勿重新生成歌曲',
+ SUNO_CN_WAV_RECOVERY_ASSET_MISSING:'已确认原作品，但 WAV 尚未归档；请重试下载阶段',
+ SUNO_CN_WAV_RECOVERY_ROW_NOT_VISIBLE_A:'已匹配 A 版原作品，但页面未能显示该作品行；请刷新作品列表后重试下载',
+ SUNO_CN_WAV_RECOVERY_ROW_NOT_VISIBLE_B:'已匹配 B 版原作品，但页面未能显示该作品行；请刷新作品列表后重试下载',
+ SUNO_CN_WAV_RECOVERY_ROW_DISAPPEARED_A:'A 版作品行在核对过程中消失，WAV 未下载；请刷新列表后重试',
+ SUNO_CN_WAV_RECOVERY_ROW_DISAPPEARED_B:'B 版作品行在核对过程中消失，WAV 未下载；请刷新列表后重试',
+ SUNO_CN_WAV_RECOVERY_ROW_CHANGED_A:'A 版作品信息在核对过程中变化，WAV 未下载；请检查执行日志后重试',
+ SUNO_CN_WAV_RECOVERY_ROW_CHANGED_B:'B 版作品信息在核对过程中变化，WAV 未下载；请检查执行日志后重试',
+});
 const musicAssetProgress:Record<string,string>={
  ORIGINAL_ASSETS_PENDING:'正在获取原曲',
  MUSIC_ASSETS_CHECKING:'正在核对原曲',
@@ -17,7 +37,34 @@ const musicAssetProgress:Record<string,string>={
  MUSIC_ASSETS_ARCHIVING:'正在归档原曲',
 };
 export const musicAssetProgressLabel=(reason?:string)=>reason?musicAssetProgress[reason]:undefined;
-export const planExecutionMessage=(s?:string)=>s?(musicAssetProgressLabel(s)??reasons[s]??fanqieDownloadIssues[s]??states[s]??s):'';
+const sunoControlStages:Record<string,string>={
+ MODEL_WAIT:'等待创作区加载',LAYOUT:'展开创作区',PROMO:'处理活动弹窗',SESSION:'检查登录状态',
+ MODEL_SELECT:'选择苏诺模型',TEXT_MODE:'切换文生音乐模式',INSPIRATION:'填写文生灵感',
+ INSTRUMENTAL_SWITCH:'设置纯音乐选项',CUSTOM_MODE:'切换自定义模式',CUSTOM_PARAMETERS:'填写自定义参数',
+ CUSTOM_VOICE:'设置歌词和人声',CUSTOM_TIMBRE:'设置自定义音色',VALUE_READBACK:'核对创作参数',
+};
+const sunoControlClasses:Record<string,string>={TIMEOUT:'等待超时',TYPE_ERROR:'控件操作异常',ABORT:'操作中止',ERROR:'页面操作异常',OTHER:'未知错误'};
+export function sunoControlFailureMessage(code?:string) {
+ if(!code)return;
+ const mismatch=/^SUNO_CN_CONTROL_(INSPIRATION|INSTRUMENTAL|CUSTOM_PARAMETERS)_READBACK_MISMATCH$/u.exec(code);
+ if(mismatch){
+  const labels:Record<string,string>={INSPIRATION:'文生灵感',INSTRUMENTAL:'纯音乐选项',CUSTOM_PARAMETERS:'自定义创作参数'};
+  return `苏诺之音${labels[mismatch[1]]}未通过页面读回核对`;
+ }
+ const match=/^SUNO_CN_CONTROL_([A-Z_]+)_(TIMEOUT|TYPE_ERROR|ABORT|ERROR|OTHER)$/u.exec(code);
+ if(!match||!sunoControlStages[match[1]])return;
+ return `苏诺之音${sunoControlStages[match[1]]}失败（${sunoControlClasses[match[2]]}），此次尚未提交生成请求`;
+}
+function sunoWavRecoveryMessage(code?:string) {
+ if(!code)return;
+ const match=/^SUNO_CN_WAV_RECOVERY_MATCH_COUNT_([AB])_(\d+|99_PLUS)$/u.exec(code);
+ if(!match)return;
+ const version=match[1],count=match[2]==='99_PLUS'?'99+':Number(match[2]);
+ if(count===0)return `苏诺之音${version} 版作品列表等待加载后仍未匹配到原作品（匹配 0 行），WAV 未下载；请检查账号和执行日志`;
+ if(count===1)return `苏诺之音${version} 版作品列表未稳定（候选 1 行），WAV 未下载；请刷新列表后重试`;
+ return `苏诺之音${version} 版有 ${count} 行符合原作品标识，无法安全选择，WAV 未下载；请核对重复作品`;
+}
+export const planExecutionMessage=(s?:string)=>s?(musicAssetProgressLabel(s)??sunoControlFailureMessage(s)??sunoWavRecoveryMessage(s)??reasons[s]??fanqieDownloadIssues[s]??states[s]??s):'';
 export const planStageLabels:Record<string,string>={dot:'获取素材',text_generate:'生成文本',text_score:'文本评分',lyric_write:'AI作词',music_submit:'提交音乐生成',music_assets:'下载歌曲',cover:'封面图片',materials:'归档作品'};
 
 const beforeDispatch = new Set([
@@ -30,6 +77,18 @@ const uncertainOutcome = new Set([
  'RESTART_RECONCILE_REQUIRED',
 ]);
 export const textProviderCreditsRequired = 'TEXT_PROVIDER_CREDITS_REQUIRED';
+const unsentTextReasons:Record<string,string>={
+ TEXT_DNS_TEMPORARY_FAILURE:'文本服务 DNS 暂时不可用，已安全重试一次仍未发出请求',
+ TEXT_DNS_LOOKUP_FAILED:'无法解析文本服务地址，本次请求未发送',
+ TEXT_DNS_ADDRESS_REJECTED:'文本服务地址解析结果不安全，已拦截请求',
+ TEXT_ENDPOINT_REJECTED:'文本服务地址未通过安全校验，本次请求未发送',
+ TEXT_WORKSPACE_CHANGED_BEFORE_DISPATCH:'工作区切换中止了请求，本次未发送',
+ TEXT_NETWORK_DISABLED:'当前运行模式禁用了网络请求',
+ TEXT_SECURE_STORAGE_UNAVAILABLE:'本机安全存储不可用，未读取 API 凭据',
+ TEXT_CREDENTIAL_STORAGE_READ_FAILED:'无法读取已保存的文本 API 凭据',
+ TEXT_CREDENTIAL_STORAGE_DECRYPT_FAILED:'无法解密已保存的文本 API 凭据',
+ TEXT_CREDENTIAL_STORAGE_INVALID:'已保存的文本 API 凭据格式无效',
+};
 const confirmedUnsent = (state: string, reason?: string) =>
  state === 'confirmed_unsent' || (!!reason && beforeDispatch.has(reason));
 export function needsOutcomeCheck(state: string, reason?: string) {
@@ -38,7 +97,13 @@ export function needsOutcomeCheck(state: string, reason?: string) {
 }
 export function planStageStatus(state: string, reason?: string, stage?: string) {
  if (reason === textProviderCreditsRequired) return '文本 API 余额或可用额度不足';
+ if (reason && unsentTextReasons[reason]) return unsentTextReasons[reason];
  if (confirmedUnsent(state, reason)) return '已确认请求未发送';
+ if (reason === 'TEXT_HTTP_TIMEOUT_AFTER_DISPATCH') return '文本 API 请求超时 · 服务商可能已受理，请核对原任务';
+ if (reason === 'TEXT_HTTP_CONNECTION_RESET_AFTER_DISPATCH') return '文本 API 连接中断 · 服务商可能已受理，请核对原任务';
+ if (reason === 'TEXT_HTTP_RESPONSE_INVALID_AFTER_DISPATCH') return '文本 API 响应不完整 · 服务商可能已受理，请核对原任务';
+ if (reason === 'TEXT_HTTP_REQUEST_FAILED_AFTER_DISPATCH') return '文本 API 请求后连接失败 · 服务商可能已受理，请核对原任务';
+ if (reason === 'TEXT_PROCESS_INTERRUPTED') return '作词处理期间进程中断 · 请核对原供应商任务';
  if (reason === 'TEXT_USAGE_UNKNOWN') return '用量待核对 · 请确认计费结果';
  if (state === 'not_found') return '暂未查到结果 · 不代表请求未受理';
  if (stage === 'publication' && needsOutcomeCheck(state, reason)) return '投稿回执待核对 · 请核对平台状态';
@@ -75,6 +140,8 @@ Object.assign(reasons, {
  WORKFLOW_PUBLICATION_ACCOUNT_MISMATCH:'发布节点账号需与计划选中的同平台账号一致',
  WORKFLOW_PULE_ACCOUNT_REQUIRED:'请在谱乐 AI 节点选择可用的谱乐账号',
  WORKFLOW_SUNO_CN_ACCOUNT_REQUIRED:'请在苏诺之音节点选择可用账号',
+ WORKFLOW_SUNO_CN_INSPIRATION_REQUIRED:'请在苏诺之音节点选择文生音乐的灵感来源',
+ WORKFLOW_SUNO_CN_INSPIRATION_INVALID:'文生音乐灵感为空或超过 1000 字，请调整上游字段或改选灵感来源',
  WORKFLOW_MUSIC_INPUTS_REQUIRED:'请在音乐节点选择歌名、风格和歌词的来源',
  WORKFLOW_MUSIC_INPUT_VALUE_INVALID:'上游内容不符合音乐节点要求，请核对字段映射',
  WORKFLOW_IMAGE_SELECTION_REQUIRED:'请在音乐节点选择图像渠道和型号',
@@ -89,12 +156,19 @@ Object.assign(reasons, {
  SUNO_CN_FIRST_TITLE_UNCHANGED:'苏诺之音榜首同名，无法确认本轮作品',
  SUNO_CN_BROWSER_INTERRUPTED:'苏诺之音网页操作中断',
  WORKFLOW_SUNO_CN_WAV_RECOVERY_REQUIRED:'苏诺之音已生成歌曲，原 WAV 未归档，请核对原歌曲',
- SUNO_CN_RENAME_MENU_UNAVAILABLE:'苏诺之音歌曲已生成，无法打开 B 版改名菜单',
- SUNO_CN_RENAME_UNCONFIRMED:'苏诺之音歌曲已生成，B 版改名未确认',
+ SUNO_CN_WAV_RECOVERY_REQUIRED:'苏诺之音歌曲已生成，但暂时无法唯一确认原作品，WAV 下载未完成，请核对作品列表',
+ SUNO_CN_RENAME_MENU_UNAVAILABLE:'苏诺之音歌曲已生成，无法打开改名菜单',
+ SUNO_CN_RENAME_UNCONFIRMED:'苏诺之音歌曲已生成，改名未确认',
  SUNO_RETRY_CONFIRMATION_REQUIRED:'重新生成苏诺之音歌曲需要明确确认',
  SUNO_RETRY_SCOPE:'该执行不符合苏诺之音重新生成条件，请核对原账号记录',
  SUNO_CN_WAV_MENU_UNAVAILABLE:'苏诺之音歌曲已生成，无法打开原 WAV 下载菜单',
  SUNO_CN_WAV_PREPARE_FAILED:'苏诺之音未能准备原 WAV，请核对原歌曲',
+ SUNO_CN_WAV_MULTIPLE_DIALOGS_A:'苏诺之音 A 版同时出现多个 WAV 下载弹窗，无法确认原下载窗口，请核对原歌曲',
+ SUNO_CN_WAV_MULTIPLE_DIALOGS_B:'苏诺之音 B 版同时出现多个 WAV 下载弹窗，无法确认原下载窗口，请核对原歌曲',
+ SUNO_CN_WAV_DOWNLOAD_HANDOFF_MISSING_A:'苏诺之音 A 版下载弹窗已关闭，但未检测到浏览器下载或新的转换提示，请核对原歌曲',
+ SUNO_CN_WAV_DOWNLOAD_HANDOFF_MISSING_B:'苏诺之音 B 版下载弹窗已关闭，但未检测到浏览器下载或新的转换提示，请核对原歌曲',
+ SUNO_CN_WAV_CONVERSION_RETRIES_EXHAUSTED_A:'苏诺之音 A 版转换提示在下载重试预算用尽后仍存在，请核对原歌曲',
+ SUNO_CN_WAV_CONVERSION_RETRIES_EXHAUSTED_B:'苏诺之音 B 版转换提示在下载重试预算用尽后仍存在，请核对原歌曲',
  SUNO_CN_WAV_UNAVAILABLE:'等待苏诺之音准备原 WAV 超时',
  SUNO_CN_WAV_CONFIRM_UNAVAILABLE:'苏诺之音的原 WAV 下载按钮不可用',
  SUNO_CN_DOWNLOAD_NOT_STARTED:'苏诺之音原 WAV 重试后仍未开始下载',
@@ -125,6 +199,8 @@ Object.assign(reasons, {
  PULE_WAV_LINK_REJECTED:'谱乐拒绝本次 WAV 下载，请核对账号权限',
  PULE_WAV_IDENTITY_UNCONFIRMED:'无法确认谱乐 WAV 属于原歌曲，请核对官网中的歌名',
  PULE_WAV_TRANSFER_FAILED:'谱乐音频传输失败，可重试原歌曲下载',
+ PULE_WAV_INCOMPLETE:'WAV 下载未完成：文件实际长度小于文件头声明，请核对原歌曲后重试',
+ PULE_WAV_INVALID:'下载文件不是完整有效的 WAV，请核对原歌曲后重试',
  PULE_INSUFFICIENT_CREDITS:'谱乐 AI 积分不足，请核对账号余额',
  PULE_WAV_SIZE:'谱乐 WAV 文件过大，无法在浏览器中接收',
  PULE_AUDIO_SIZE:'原始音频大小超出接收范围',
@@ -139,11 +215,6 @@ Object.assign(reasons, {
  WORKFLOW_PUBLICATION_PENDING:'等待本批作品生成与归档，随后准备发布',
  FANQIE_DOWNLOADS_EMPTY:'下载目录中没有识别到可用音频，本次已停止',
  FANQIE_DOWNLOADS_NONE_READY:'歌曲已扫描，但没有通过材料检查和官网重复投稿核对的歌曲；请查看逐首阻断原因',
- DOWNLOAD_ROOT_REQUIRED:'请先在配置中心设置下载目录',
- DOWNLOAD_ROOT_INVALID:'配置的下载目录不可用，请重新选择目录',
- DOWNLOAD_ROOT_UNAVAILABLE:'读取下载目录失败，请检查磁盘连接和目录权限',
- DOWNLOAD_ROOT_CHANGED:'下载目录已变化，请在配置中心重新选择',
- DOWNLOAD_FOLDER_UNAVAILABLE:'无法读取歌手文件夹，请检查目录权限',
  FANQIE_DOWNLOAD_ACCOUNT_REQUIRED:'请先选择番茄音乐发布账号',
  FANQIE_DOWNLOAD_ACCOUNT_AMBIGUOUS:'多个番茄账号的目录前缀重复，请先区分账号名称',
  FANQIE_DOWNLOAD_ACCOUNT_FOLDER_NOT_FOUND:'下载根目录未找到当前番茄账号文件夹，请检查下载目录和账号名称',
@@ -165,7 +236,22 @@ Object.assign(reasons, {
  WORKFLOW_TWO_RECORDINGS_REQUIRED:'谱乐 AI 只返回了一版音频，请核对原任务',
  WORKFLOW_ARCHIVE_RECORDINGS_CHANGED:'归档前录音发生变更，请恢复原音频后重试归档',
  WORKFLOW_LYRICS_TOO_LONG:'歌词超过谱乐 AI 的 5000 字符上限，请重试 AI 作词',
+ TEXT_CONFIGURATION_REQUIRED:'旧记录只保留了通用错误码，无法还原具体原因；新执行可在阶段诊断中查看本地准备信息',
+ LYRIC_PLAN_SNAPSHOT_INCOMPLETE:'作词计划缺少冻结的艺人或文本路由信息，请重新保存计划',
+ LYRIC_JOB_SETUP_VALIDATION_FAILED:'AI 作词任务在本地参数校验时失败；请求尚未派发，请查看阶段诊断',
+ LYRIC_JOB_SETUP_RUNTIME_FAILED:'AI 作词任务在本地初始化时遇到运行错误；请求尚未派发，请查看阶段诊断',
+ LYRIC_JOB_SETUP_FAILED:'AI 作词任务未能在本地初始化；请求尚未派发，请查看阶段诊断',
  TEXT_DISPATCH_BLOCKED:'文本请求发出前被拦截，请核对模型配置',
+ TEXT_WORKSPACE_CHANGED_BEFORE_DISPATCH:'工作区切换中止了文本请求；本次请求未发送',
+ TEXT_DNS_TEMPORARY_FAILURE:'文本服务 DNS 暂时不可用，已安全重试一次仍未发出请求',
+ TEXT_DNS_LOOKUP_FAILED:'无法解析文本服务地址；本次请求未发送',
+ TEXT_DNS_ADDRESS_REJECTED:'文本服务地址解析结果不安全；请求已拦截',
+ TEXT_ENDPOINT_REJECTED:'文本服务地址未通过安全校验；本次请求未发送',
+ TEXT_NETWORK_DISABLED:'当前运行模式禁用了网络请求',
+ TEXT_SECURE_STORAGE_UNAVAILABLE:'本机安全存储不可用，未读取 API 凭据',
+ TEXT_CREDENTIAL_STORAGE_READ_FAILED:'无法读取已保存的文本 API 凭据',
+ TEXT_CREDENTIAL_STORAGE_DECRYPT_FAILED:'无法解密已保存的文本 API 凭据',
+ TEXT_CREDENTIAL_STORAGE_INVALID:'已保存的文本 API 凭据格式无效',
  TEXT_CREDENTIAL_SCOPE:'文本请求的凭据与模型配置不匹配，请核对配置',
  TEXT_CREDENTIAL_FORMAT:'文本 API 凭据格式无效，请核对配置',
  TEXT_REQUEST_PREPARATION_FAILED:'准备文本请求时失败，请核对模型配置',
@@ -173,6 +259,10 @@ Object.assign(reasons, {
  TEXT_RESPONSE_RECEIPT_MISSING:'模型回复缺少回执编号',
  TEXT_HTTP_RESPONSE_INVALID:'模型服务返回异常 HTTP 状态',
  TEXT_OUTCOME_UNKNOWN:'模型调用结果待核对',
+ TEXT_HTTP_TIMEOUT_AFTER_DISPATCH:'文本请求已开始发送，但等待响应超时；服务商可能已受理',
+ TEXT_HTTP_CONNECTION_RESET_AFTER_DISPATCH:'文本请求已开始发送，但连接被重置；服务商可能已受理',
+ TEXT_HTTP_RESPONSE_INVALID_AFTER_DISPATCH:'文本请求已开始发送，但响应内容不完整；服务商可能已受理',
+ TEXT_HTTP_REQUEST_FAILED_AFTER_DISPATCH:'文本请求已开始发送，但未取得完整响应；服务商可能已受理',
  TEXT_USAGE_UNKNOWN:'模型用量待核对',
  TEXT_OUTPUT_TRUNCATED:'模型输出达到长度上限',
  TEXT_OUTPUT_INTERRUPTED:'模型生成中断',
@@ -186,7 +276,7 @@ Object.assign(reasons, {
  MUSIC_ROUTE_CONFIRMATION_MISMATCH:'音乐配置已变化，请重新核对授权',
  NOT_FOUND:'找不到该计划，请刷新列表',
  PLAN_DELETED:'该计划已删除',
- LYRIC_REVIEW_INVALID:'模型评分格式错误',
+ LYRIC_REVIEW_INVALID:'旧作词记录的评分格式未通过校验；请重新评分并核对结果',
  LYRIC_SCORE_BELOW_THRESHOLD:'改写次数已用完，评审未达标',
  LYRIC_BEST_DRAFT_ADOPTED:'已采用最高分稿',
  LYRIC_RETRY_DRAFT_UNAVAILABLE:'本次作词底稿不可用，请核对计划配置',

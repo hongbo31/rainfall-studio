@@ -246,8 +246,9 @@ test("platform cards open their configured pages and execute through the matchin
         return ok(Object.assign(job, stopping ? { status: "stopped", code: "PULE_STOPPED" }
           : { status: "running", step: "processing", quote: undefined }));
       }
-      case "publicationTasks.list": return ok({ tasks: tasks.map(row => row.task.id === input.expandedTaskId && row.run?.id === batchRun.id
-        ? { ...row, planProgress: batchProgress } : row), plans });
+      case "publicationTasks.page": return ok({ tasks: tasks.map(row => row.task.id === input.expandedTaskId && row.run?.id === batchRun.id
+        ? { ...row, planProgress: batchProgress } : row), plans, total: tasks.length, page: 1, pageSize: input.pageSize ?? 50 });
+      case "publicationTasks.plans": return ok(plans);
       case "publicationTasks.history": return ok(input.id === batchTask.id ? [{
         ...batchRun,
         logs: [...batchRun.logs, ...Array.from({ length: 12 }, (_, index) => ({

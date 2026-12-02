@@ -28,6 +28,12 @@ test('default production start/check report missing verified identity adapter wi
  for(const action of ['start','check']){const r=await x.service.execute(action,x.start);assert.equal(r.reason,'IDENTITY_ADAPTER_UNVERIFIED');assert.equal(r.bindingState,'unsupported');assert.equal(r.loginState,'unchecked');assert.deepEqual(r.missing,['remoteAccountId','remoteArtistId','officialIdentityContract']);}
  assert.equal(x.calls.length,0);assert.equal(x.service.execute('list',{}).length,0);
 });
+test('account identity list reads its namespace without decoding unrelated settings history',async t=>{
+ const x=setup(t),binding=await x.service.execute('start',x.start);
+ x.repo.transaction(()=>{for(let i=0;i<4000;i++)x.repo.save('settings',{id:`unrelated-history:${i}`,value:{payload:'x'.repeat(96)}})});
+ const all=x.repo.all.bind(x.repo);t.mock.method(x.repo,'all',table=>{assert.notEqual(table,'settings','identity listing must not decode unrelated settings history');return all(table)});
+ assert.deepEqual(x.service.execute('list',{}).map(row=>row.id),[binding.id]);
+});
 test('public payload cannot self-attest remote identity, verification, adapter or login state',async t=>{
  const x=setup(t);
  for(const extra of [{verified:true},{bindingState:'bound'},{remoteAccountId:'invented'},{remoteArtistId:'invented'},{observation:x.observation(x.accountId)},{adapter:{}},{loginState:'valid'},{sessionRef:'forged'}])await assert.rejects(x.service.execute('start',{...x.start,...extra}));

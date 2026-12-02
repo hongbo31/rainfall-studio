@@ -98,6 +98,37 @@ test("center queries isolate selections and pause hidden polling", async t => {
   await expect.poll(async () => (await reads()).length).toBe(8);
 });
 
+test("center query hooks share same-key reads across mounted components", async t => {
+  const { outputFiles } = await build({
+    stdin: { resolveDir: project, loader: "tsx", contents: `
+      import React, { useCallback } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { useCenterQuery } from './src/renderer/use-center-query';
+      window.readCount = 0;
+      window.releaseRead = undefined;
+      function Panel({ label }) {
+        const load = useCallback(() => {
+          window.readCount++;
+          return new Promise(resolve => { window.releaseRead = () => resolve('shared value'); });
+        }, []);
+        const query = useCenterQuery(load, { key: 'shared-center-dashboard', interval: 0 });
+        return <p>{label}: {query.value ?? 'loading'}</p>;
+      }
+      createRoot(document.body).render(<><Panel label="one"/><Panel label="two"/></>);
+    ` }, bundle: true, write: false,
+  });
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent("<!doctype html><body></body>");
+  await page.addScriptTag({ content: outputFiles[0].text });
+  await expect.poll(() => page.evaluate(() => window.readCount)).toBe(1);
+  await page.evaluate(() => window.releaseRead());
+  await expect(page.getByText("one: shared value")).toBeVisible();
+  await expect(page.getByText("two: shared value")).toBeVisible();
+  assert.equal(await page.evaluate(() => window.readCount), 1);
+});
+
 test("the workflow editor exposes a count and a canvas", async () => {
   const { outputFiles } = await build({
     stdin: { resolveDir: project, loader: "tsx", contents: `
@@ -257,7 +288,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
       case "planCenter.dashboard": {
         calls.overview.push(method);
         await firstLoad.promise;
-        return ok(plans.map(plan => {
+        const rows = plans.map(plan => {
           const history = runs.filter(run => run.planId === plan.id).reverse();
           const standalone = history.filter(run => run.source !== "publication_task");
           return { plan: withCurrentArtist(plan), latest: standalone[0], active: standalone.find(run => !["completed", "stopped", "failed"].includes(run.state)),
@@ -265,7 +296,12 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
               run.state === "blocked" && stageAttempts.some(attempt => attempt.runId === run.id &&
                 ["dispatching", "waiting", "unknown"].includes(attempt.state) && !["music_assets", "cover", "materials"].includes(attempt.stage))),
             stopsOnDelete: history.some(run => run.state === "blocked") };
-        }));
+        }).filter(row => row.plan.title.toLocaleLowerCase().includes(String(input.query ?? "").toLocaleLowerCase()))
+          .sort((a, b) => Date.parse(b.plan.createdAt ?? "1970-01-01") - Date.parse(a.plan.createdAt ?? "1970-01-01"));
+        const pageSize = 50;
+        const total = rows.length;
+        const page = Math.min(Math.max(1, input.page ?? 1), Math.max(1, Math.ceil(total / pageSize)));
+        return ok({ rows: rows.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total });
       }
       case "planCenter.history": return ok({ runs: runs.filter(run => run.planId === input.id && run.source !== "publication_task").reverse()
         .map(run => ({ ...run, count: run.snapshot.count, completed: items.filter(item => item.runId === run.id && item.state === "completed").length,
@@ -286,17 +322,17 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
       case "planCenter.openFanqieDiagnostics":
         assert.deepEqual(input, { runId: "task-owned-run" });
         return ok(null);
-      case "publicationTasks.list": {
+      case "publicationTasks.page": {
         const references = plans.map(row => ({ id: row.id, title: row.title, revision: row.revision,
           artistName: withCurrentArtist(row).artistSnapshot?.name }));
         const linked = runs.find(run => run.id === "task-owned-run");
-        if (!linked) return ok({ tasks: [], plans: references });
+        if (!linked) return ok({ tasks: [], plans: references, total: 0, page: 1, pageSize: input.pageSize ?? 50 });
         const plan = plans.find(row => row.id === linked.planId);
-        if (!plan) return ok({ tasks: [], plans: references });
+        if (!plan) return ok({ tasks: [], plans: references, total: 0, page: 1, pageSize: input.pageSize ?? 50 });
         const planRef = { id: plan.id, title: plan.title, revision: plan.revision };
         const task = { id: "linked-task", title: "关联任务测试", revision: 1, enabled: true,
           execution: { kind: "manual" }, steps: [{ kind: "plans", planIds: [plan.id] }] };
-        return ok({ plans: references, tasks: [{ task,
+        return ok({ plans: [planRef], tasks: [{ task,
           run: { id: "linked-task-run", state: "waiting", detail: "执行计划 " + plan.title, startedAt: createdAt, plans: [planRef],
             linked: [{ id: linked.id, planId: plan.id, owned: true }] },
           planProgress: input.expandedTaskId ? [{ title: plan.title, planId: plan.id,
@@ -304,8 +340,10 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
             items: items.filter(item => item.runId === linked.id).map(item => ({
               ...item, stages: stageAttempts.filter(stage => stage.itemId === item.id),
             })) }] : undefined,
-        }] });
+        }], total: 1, page: 1, pageSize: input.pageSize ?? 50 });
       }
+      case "publicationTasks.plans": return ok(plans.map(row => ({ id: row.id, title: row.title, revision: row.revision,
+        artistName: withCurrentArtist(row).artistSnapshot?.name })));
       case "lyricWriting.read": {
         calls.lyricRead.push(input);
         if (stageAttempts[0]?.reason === "LYRIC_REVIEW_INVALID") return ok({ id: input.id, state: "blocked",

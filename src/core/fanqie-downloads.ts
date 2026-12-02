@@ -12,7 +12,6 @@ import { artistMusicTypeSchema, artistSongAttributeSchema, artistSongType, type 
 import { defaultFanqieDirectoryRelease, fanqieOriginalSingerSchema, fanqieOriginalWorkIdSchema,
   type FanqieDirectoryRelease, type FanqieDownloadSong } from "../shared/fanqie-downloads";
 import type { FanqieInput } from "../shared/fanqie";
-import { fanqieTitleKey } from "../shared/fanqie-catalog";
 
 export type FanqieDownloadFile = { file: string; bytes: number; identity: string };
 export type FanqieDownloadTrack = FanqieDownloadSong & {
@@ -29,6 +28,8 @@ export type FanqieDownloadScanCounts = {
   rootEntryCount?: number;
   accountDirectoryCount?: number;
   matchedArtistDirectoryCount?: number;
+  unmatchedArtistDirectoryCount?: number;
+  unmatchedArtistFolders?: string[];
   scannedArtistDirectoryCount?: number;
   audioCandidateCount?: number;
   candidateCount?: number;
@@ -219,7 +220,7 @@ function scanRecordings(directory: string, entries: fs.Dirent[], folder: string,
         .filter((file): file is string => typeof file === "string").map(file => path.join(directory, file));
       if (singer.issue) throw Error(singer.issue);
       if (encryptedAudioExtensions.has(path.extname(audioName).toLowerCase())) throw Error("FANQIE_AUDIO_ENCRYPTED_SOURCE");
-      if (!formTitle || formTitle.length > 40) throw Error("FANQIE_TITLE_INVALID");
+      if (!formTitle || Array.from(formTitle).length > 50) throw Error("FANQIE_TITLE_INVALID");
       if (typeof coverName !== "string") throw Error("FANQIE_DOWNLOAD_COVER_REQUIRED");
       if (release.proofRequired && !proofName) throw Error("FANQIE_DOWNLOAD_PROOF_REQUIRED");
       if (release.musicType === "cover" && !release.originalSinger) throw Error("FANQIE_DOWNLOAD_ORIGINAL_SINGER_REQUIRED");
@@ -265,7 +266,7 @@ export function readFanqieDownloadArchive(studio: Pick<Studio, "repo" | "mode">,
     const accounts = studio.repo.all("accounts").filter(row => row.id !== accountId && row.name?.trim());
     const otherPrefixes = accounts.map(row => ({ prefix: key(downloadAccountPart(row.name)) + "_", fanqie: row.provider === "fanqie" }));
     if (otherPrefixes.some(row => row.fanqie && row.prefix === key(prefix))) throw Error("FANQIE_DOWNLOAD_ACCOUNT_AMBIGUOUS");
-    const singers: Singer[] = studio.repo.all("accountLocalArtists").filter(row => row.accountId === accountId).flatMap(row => {
+    const singers: Singer[] = studio.repo.accountLocalArtistsByAccount(accountId).flatMap(row => {
       const profile: ArtistProfile | undefined = row.profile;
       const prompt = row.promptTemplateId ? studio.repo.maybe("promptTemplates", row.promptTemplateId)?.name : undefined;
       const originalSinger = row.musicType === "cover" ? fanqieOriginalSingerSchema.safeParse(row.originalSinger).data : undefined;
@@ -309,16 +310,21 @@ export function readFanqieDownloadArchive(studio: Pick<Studio, "repo" | "mode">,
     if (!accountDirectories.length) throw Error("FANQIE_DOWNLOAD_ACCOUNT_FOLDER_NOT_FOUND");
     record("account-folders", "ok");
 
-    const seenTitles = new Set<string>();
     record("artist-folders", "begin");
     const recognizedFolders: { entry: fs.Dirent; singer: NonNullable<ReturnType<typeof singerForFolder>> }[] = [];
+    const unmatchedArtistFolders: string[] = [];
     for (const entry of accountDirectories.sort((a, b) => byName(a.name, b.name))) {
       if (scope && entry.name !== scope.folder) continue;
       const singer = singerForFolder(entry.name, entry.name.normalize("NFC").slice(prefix.length), singers);
-      if (!singer) continue;
+      if (!singer) {
+        unmatchedArtistFolders.push(entry.name);
+        continue;
+      }
       recognizedFolders.push({ entry, singer });
     }
     counts.matchedArtistDirectoryCount = recognizedFolders.length;
+    counts.unmatchedArtistDirectoryCount = unmatchedArtistFolders.length;
+    if (unmatchedArtistFolders.length) counts.unmatchedArtistFolders = unmatchedArtistFolders;
     if (!recognizedFolders.length) throw Error("FANQIE_DOWNLOAD_ARTIST_FOLDER_NOT_RECOGNIZED");
     record("artist-folders", "ok");
 
@@ -333,12 +339,6 @@ export function readFanqieDownloadArchive(studio: Pick<Studio, "repo" | "mode">,
       for (const track of scanFolder(root, entry.name, singer)) {
         if (promptEngine) prompts.set(track.id, promptEngine);
         counts.audioCandidateCount = (counts.audioCandidateCount ?? 0) + 1;
-        const title = fanqieTitleKey(track.title);
-        if (!track.issue && seenTitles.has(title)) {
-          items.push({ ...track, source: undefined, issue: "FANQIE_DOWNLOAD_SAME_TITLE" });
-          continue;
-        }
-        if (!track.issue) seenTitles.add(title);
         items.push(track);
       }
       counts.scannedArtistDirectoryCount = (counts.scannedArtistDirectoryCount ?? 0) + 1;

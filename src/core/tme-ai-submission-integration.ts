@@ -20,7 +20,7 @@ export function inspectTmeAiSubmissionWork(s:Studio,workId:string,scope?:{public
  if(!work.rights?.trim()||/待确认|待核实|待授权|未确认|未授权|尚无|未生成/.test(work.rights))reasons.push('RIGHTS_UNCONFIRMED');
  if(!['assisted','generated'].includes(work.ai))reasons.push('AI_DISCLOSURE_REQUIRED');
  if(scope?.publicationTaskId){const task=s.repo.maybe('settings','unified-publication:v1:'+scope.publicationTaskId)?.value;if(!task||task.workId!==workId||!scope.accountId||task.accountId!==scope.accountId)throw Error('SUBMISSION_ACCOUNT_SCOPE');}
- const jobs=s.repo.all('settings').filter(row=>row.id.startsWith('tme-ai-prepare:job:')).map(row=>row.value).filter(job=>{
+ const jobs=s.repo.settingsByPrefix('tme-ai-prepare:job:').map(row=>row.value).filter(job=>{
   if(job.workId!==work.id)return false;
   if(!scope?.publicationTaskId)return true;
   const input=s.repo.maybe('settings','tme-ai-prepare:grant:'+job.grantId)?.value?.input,account=s.repo.maybe('accounts',scope.accountId!);
@@ -47,7 +47,7 @@ export function tmeAiSubmissionService(s:Studio){
 export function executeTmeAiSubmission(s:Studio,action:string,input:unknown={}){
  if(s.mode!=='production')throw Error('PRODUCTION_REQUIRED');
  if(action==='inspectWork'){const i=workSchema.parse(input);return inspectTmeAiSubmissionWork(s,i.workId,i);}
- if(action==='externalRecords'){z.strictObject({}).parse(input);return s.repo.all('settings').filter(r=>r.id.startsWith('external-publication:tme:')).flatMap(r=>{const p=ExternalTmeReceiptSchema.safeParse(r.value);return p.success&&r.id==='external-publication:tme:'+p.data.workId?[p.data]:[]})}
+ if(action==='externalRecords'){z.strictObject({}).parse(input);return s.repo.settingsByPrefix('external-publication:tme:').flatMap(r=>{const p=ExternalTmeReceiptSchema.safeParse(r.value);return p.success&&r.id==='external-publication:tme:'+p.data.workId?[p.data]:[]})}
  if(action==='externalContext'){const id=idSchema.parse(input).id;return externalTmeReceipt(s.repo,id)}
  if(action==='externalObservation')return recordExternalTmeObservation(s.repo,input);
  if(action==='preparedContext')return s.tmeAiPrepareService().context(idSchema.parse(input).id);

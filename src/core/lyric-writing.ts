@@ -6,7 +6,7 @@ import { accountSupportsTarget } from "../shared/platform-accounts";
 import { publicationPlatforms } from "../shared/platform-config";
 import {
   bestLyricVersion, canResumeLyricResponse, defaultLyricTargetScore, highestScoredLyricVersion, InstrumentalLyricDraftSchema, legacyLyricTargetScore,
-  limitLyricStyle, lyricCriterionMaxScore, lyricCurrentVersion, lyricInspirationLimit, lyricResultVersion, lyricReviewCriteria,
+  comparableLyricTitle, limitLyricStyle, lyricCriterionMaxScore, lyricCurrentVersion, lyricInspirationLimit, lyricResultVersion, lyricReviewCriteria,
   lyricStyleLimit, lyricTitleLimit, meetsLyricTarget,
   LyricDraftSchema, LyricInspirationDraftSchema, LyricInspirationStartSchema, LyricPromptSchema, LyricReviewSchema, LyricRewriteSchema,
   LyricStartFieldsSchema, LyricStartSchema, LyricSuggestSchema, type LyricJob, type LyricJobSummary, type LyricReviewIssue, type LyricTextIssue, type LyricVersion,
@@ -16,6 +16,7 @@ import {
   type ProviderTextRequest, type ProviderTextResult,
 } from "../shared/provider-text";
 import { hash, type Repository, type Row } from "./database";
+import type { LyricJobHistoryCursor, LyricJobSummaryPage } from "../shared/lyric-writing";
 import { readGenerationConfig } from "./generation-config";
 import { currentLyricCraftVersion, lyricCraftGuidance, lyricCraftInputBytes } from "./lyric-craft";
 import { CenterStore } from "./plan-center/storage";
@@ -30,7 +31,12 @@ type Job = LyricJob & {
   suggestRequestId: string | null;
   planAttemptId?: string;
   artistId?: string | null;
+  promptTemplateId?: string | null;
+  promptTemplateRevision?: number | null;
+  promptEngineId?: string;
   titleAvoidance?: { recentTitles: string[]; earlierRunTitles: string[] };
+  titleRetryCount?: number;
+  reviewRetryCount?: number;
   reviewWithContext?: true;
   useLyricRubric?: true;
   lyricCraftVersion?: 1;
@@ -56,12 +62,16 @@ const rubricResponseSchema = z.preprocess(raw => {
   }));
 }, reviewFields.rubric.unwrap());
 const reviewFormat = "只返回 JSON 对象，包含 score、languageMatches、findings 三个字段。score 是 0 到 100 的整数。languageMatches 是 JSON 布尔值 true 或 false。findings 是包含 1 到 12 条中文意见的字符串数组，每条非空且最多 1000 字。即使没有扣分，也至少写一条评分依据。";
+const lyricTitleHistoryLimit = 500;
+const lyricTitleRetryLimit = 2;
+const lyricReviewRetryLimit = 2;
+const builtInLyricEngineId = "builtin:lyric-writing";
 
 const quality = "尊重指定的题材、情绪、用途、语种和方言。用具体动作和自然口语，按风格处理段落、节奏、密度和可演唱性。保留自然的声线与记忆句，不强制押韵或固定结构。制作标注单独成行、保持简洁。避免模仿特定歌手、照搬已有歌词、混入拼音或评审文字。";
 const legacyTitleGuidance = [
   "用流行单曲常见的短词组或自然口语短句起名，让人读一遍就能记住。中文优先 2 至 8 个字，其他语种优先简短词组，遵循指定语种。",
   "两个名字从同一首歌提炼出不同记忆点。避免套用知名歌名、堆砌抽象情绪词、只换近义词或给同一个歌名加后缀。",
-  `每个字段只写一个原创歌名，只用文字、数字和词间空格，省略书名号、标点、表情、装饰符号、版本标签和序号。各不超过 ${lyricTitleLimit} 个字符。`,
+  `每个字段只写一个原创歌名，只用文字和数字，不得包含空格、标点、表情、装饰符号、版本标签和序号。各不超过 ${lyricTitleLimit} 个字符。`,
 ].join("");
 const legacyInstrumentalTitleSource = "先构思乐曲，title 从最有辨识度的声音或画面提炼，alternateTitle 从另一处声音细节或情绪转折提炼。";
 const instrumentalTitleSourceGuidance = "先构思乐曲整体主题、情绪和听者可感受的场景，再分别从中提炼 title 与 alternateTitle 的不同核心名。";
@@ -69,7 +79,7 @@ const titleGuidance = [
   "先提炼贴合本首歌词、乐曲或创作灵感的核心歌名，并让它符合歌曲整体曲风；歌名要自然、易记，读起来像独立成立的作品名。中文核心歌名建议 2 至 8 个字；这个长度建议只适用于核心歌名，不限制后续可选描述词。遵循指定语种。",
   "人声作品可从歌词主题、记忆句、人物动作或具体意象取名；纯音乐从作品主题、情绪或听者能感受到的场景取名。对所有新生成的 title 和 alternateTitle 候选均适用：乐器名、音色名称、编曲技法和制作说明不得出现在标题中，也不得用作核心名，即使这些术语出现在歌词或创作描述中也不要放入标题。核心名照常从歌词主题、记忆句、人物动作或具体意象，以及纯音乐作品主题、情绪或听者能感受到的场景中提炼。当前输出有 style 字段时将相关制作细节写入 style，没有该字段时省略。",
   "分别为两个候选提炼不同的核心歌名和记忆点。alternateTitle 不可只复用 title 的核心名，再替换描述词或添加、删除后缀。避免套用知名歌名、堆砌抽象情绪词和近义改写。",
-  `每个字段只写一个原创歌名，只用文字、数字和词间空格，省略书名号、标点、表情、装饰符号、版本标签和序号。各不超过 ${lyricTitleLimit} 个字符。`,
+  `每个字段只写一个原创歌名，只用文字和数字，不得包含空格、标点、表情、装饰符号、版本标签和序号。各不超过 ${lyricTitleLimit} 个字符。`,
 ].join("");
 const genreTitleGuidance = [
   "曲风、形态或用途明确时（如 DJ、催眠、助眠、纯音乐），两个候选至少有一个须在核心名后自然加入准确的类型词，让读者一眼看出类型。另一个可选用不同标签，或只写核心名。类型不明确时，两条都可只用核心名。",
@@ -112,7 +122,7 @@ function requestLyricVersion(job: Job) {
 function readLyricReview(content: string, revisionId: string, useLyricRubric: boolean):
     { review: NonNullable<LyricVersion["review"]> } | { issue: LyricReviewIssue } {
   let output: unknown;
-  try { output = JSON.parse(content); }
+  try { output = parseJsonObject(content); }
   catch { return { issue: "json" }; }
   if (output && typeof output === "object" && "revisionId" in output && output.revisionId !== revisionId) {
     return { issue: "revision" };
@@ -131,6 +141,28 @@ function readLyricReview(content: string, revisionId: string, useLyricRubric: bo
   }
   const total = reviewFields.score.safeParse(score);
   return total.success ? { review: { ...fields, revisionId, score: total.data } } : { issue: "score" };
+}
+
+/** Accept JSON objects wrapped in a markdown fence or short prose, but never guess field values. */
+function parseJsonObject(content: string): unknown {
+  const text = content.trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "").trim();
+  try { return JSON.parse(text); } catch {}
+  const start = text.indexOf("{");
+  if (start < 0) throw Error("LYRIC_REVIEW_JSON_MISSING");
+  let depth = 0, quoted = false, escaped = false;
+  for (let index = start; index < text.length; index++) {
+    const char = text[index]!;
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (char === '"') quoted = true;
+    else if (char === "{") depth++;
+    else if (char === "}" && --depth === 0) return JSON.parse(text.slice(start, index + 1));
+  }
+  throw Error("LYRIC_REVIEW_JSON_INCOMPLETE");
 }
 
 function nextStepAfterLyricReview(job: Job, versions: LyricVersion[], reviewed: LyricVersion, rewrites = job.rewrites): Partial<Job> {
@@ -212,9 +244,8 @@ export class LyricWritingService {
       return Number.isFinite(timestamp) ? timestamp : null;
     });
     this.repo.transaction(() => {
-      for (const job of this.jobs()) {
-        if (job.state === "dispatching") this.save({ ...job, state: "unknown", reason: "TEXT_PROCESS_INTERRUPTED" });
-      }
+      for (const job of this.repo.lyricWritingJobsByState("dispatching") as Job[])
+        this.save({ ...job, state: "unknown", reason: "TEXT_PROCESS_INTERRUPTED" });
     });
   }
 
@@ -232,7 +263,8 @@ export class LyricWritingService {
   }
   private visible(job: Job): LyricJob {
     const { inputHash, providerId, price, musician, template, suggestRequestId, planAttemptId, reviewWithContext, useLyricRubric, reviewRevisionId,
-      claimedOutputTokens, textRecoveryUsed, inspirationPlatform, artistId, titleAvoidance, lyricCraftVersion,
+      claimedOutputTokens, textRecoveryUsed, inspirationPlatform, artistId, promptTemplateId, promptTemplateRevision, promptEngineId,
+      titleAvoidance, titleRetryCount, reviewRetryCount, lyricCraftVersion,
       currentVersionId, versions, ...value } = job;
     return { ...value, ...(currentVersionId ? { currentVersionId } : {}),
       versions: versions.map(version => ({ ...version, style: limitLyricStyle(version.style) })) };
@@ -251,6 +283,105 @@ export class LyricWritingService {
     ORDER BY created_at_ms DESC, rowid DESC
     LIMIT 50`).all(workTitleWhitespace, artistId) as { title: string }[];
     return rows.map(row => row.title);
+  }
+
+  private recentEngineTitles(engineId: string, templateId: string | null, templateContent: string | null, excludeJobId?: string) {
+    const legacyTemplate = templateId ? (templateContent ?? "") : null;
+    const rows = jobTables.flatMap(table => this.repo.db.prepare(`
+      SELECT id, data, rowid AS rowId FROM ${table}
+      WHERE CASE WHEN json_valid(data) THEN (
+        (
+          json_extract(data, '$.promptEngineId') = ? OR
+          (json_extract(data, '$.promptEngineId') IS NULL AND (
+            json_extract(data, '$.promptTemplateId') = ? OR
+            (json_extract(data, '$.promptTemplateId') IS NULL AND
+              ${templateId ? "json_type(data, '$.template') = 'text' AND json_extract(data, '$.template') = ?" : "(json_type(data, '$.template') IS NULL OR json_type(data, '$.template') = 'null')"})
+          ))
+        ) AND (
+          json_type(data, '$.inspirationResult.title') = 'text' OR
+          -- Pass the root document and path directly. If a legacy versions
+          -- value is a JSON scalar, extracting it first makes SQLite parse
+          -- that scalar's text again as a standalone JSON document.
+          (json_type(data, '$.versions') = 'array' AND json_array_length(data, '$.versions') > 0)
+        )
+      ) ELSE 0 END
+      ORDER BY json_extract(data, '$.createdAt') DESC, rowid DESC
+      LIMIT ${lyricTitleHistoryLimit}
+    `).all(...(templateId ? [engineId, templateId, legacyTemplate] : [engineId, null])) as
+      { id: string; data: string; rowId: number }[]);
+    const unique = new Map<string, { job: Job; rowId: number }>();
+    for (const row of rows) {
+      if (row.id === excludeJobId || unique.has(row.id)) continue;
+      let job: Job;
+      try { job = JSON.parse(row.data) as Job; } catch { continue; }
+      // Old AI-writing jobs did not persist their template identity. For those
+      // records, exact saved prompt content is the only reliable template match.
+      if (job.promptEngineId && job.promptEngineId !== engineId) continue;
+      if (!job.promptEngineId && job.promptTemplateId && job.promptTemplateId !== templateId) continue;
+      if (!job.promptEngineId && !job.promptTemplateId) {
+        if (templateId && (!job.template || hash(job.template) !== hash(legacyTemplate ?? ""))) continue;
+        if (!templateId && job.template != null) continue;
+      }
+      unique.set(row.id, { job, rowId: row.rowId });
+    }
+    const recent = [...unique.values()].sort((a, b) =>
+      (b.job.createdAt ?? "").localeCompare(a.job.createdAt ?? "") || b.rowId - a.rowId,
+    ).slice(0, lyricTitleHistoryLimit);
+    const titles: string[] = [];
+    const seen = new Set<string>();
+    const add = (value: unknown) => {
+      if (!nonemptyTitle(value)) return;
+      const normalized = comparableLyricTitle(value);
+      if (!normalized || seen.has(normalized)) return;
+      seen.add(normalized);
+      titles.push(value.trim());
+    };
+    for (const { job } of recent) {
+      add(job.inspirationResult?.title);
+      add(job.inspirationResult?.alternateTitle);
+      // Count one job as one song. Keep all of its returned versions' names in
+      // the avoidance set so a rewrite cannot reintroduce a discarded title.
+      for (const version of [...(job.versions ?? [])].reverse()) {
+        add(version.title);
+        add(version.alternateTitle);
+      }
+    }
+    return titles;
+  }
+
+  private titleAvoidance(job: Pick<Job, "artistId" | "promptEngineId" | "promptTemplateId" | "template">, excludeJobId?: string) {
+    const engineTitles = job.promptEngineId
+      ? this.recentEngineTitles(job.promptEngineId, job.promptTemplateId ?? null, job.template, excludeJobId)
+      : [];
+    const artistTitles = job.artistId ? this.recentArtistTitles(job.artistId) : [];
+    const recentTitles = [...new Set([...engineTitles.slice(0, lyricTitleHistoryLimit * 2), ...artistTitles])];
+    return { recentTitles, earlierRunTitles: [] as string[] };
+  }
+
+  private duplicateTitle(job: Job, titles: readonly string[]) {
+    if (!job.promptEngineId || !titles.length) return false;
+    const previous = new Set(this.recentEngineTitles(job.promptEngineId, job.promptTemplateId ?? null, job.template, job.id)
+      .map(comparableLyricTitle).filter(Boolean));
+    return titles.some(title => previous.has(comparableLyricTitle(title)));
+  }
+
+  private retryDuplicateTitle(job: Job, spentMicros: number) {
+    const retryCount = job.titleRetryCount ?? 0;
+    if (retryCount >= lyricTitleRetryLimit) return undefined;
+    const avoidance = { ...this.titleAvoidance(job, job.id), earlierRunTitles: job.titleAvoidance?.earlierRunTitles ?? [] };
+    // A title collision is a new generation purpose, not a continuation of a
+    // truncated response. Keep the two retry budgets and token policies apart.
+    const retryJob = { ...job, textIssue: undefined, phase: "generate" as const, titleAvoidance: avoidance };
+    const reserve = this.requestBudget(retryJob, this.messages(retryJob)).reservedMicros;
+    if (spentMicros + reserve > job.budgetMicros) return undefined;
+    return { state: "ready" as const, phase: "generate" as const, reason: null, textIssue: undefined,
+      titleRetryCount: retryCount + 1,
+      titleAvoidance: avoidance };
+  }
+
+  private duplicateTitleFailureReason(job: Job) {
+    return (job.titleRetryCount ?? 0) >= lyricTitleRetryLimit
+      ? "LYRIC_TITLE_DUPLICATE_EXHAUSTED" : "LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT";
   }
 
   private earlierRunTitles(attemptId: string) {
@@ -322,19 +453,30 @@ export class LyricWritingService {
     });
   }
 
-  list(): LyricJobSummary[] {
-    return this.jobs().reverse().sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map(({ id, kind, state, phase, inspiration, musicianName, createdAt, versions, songType, inspirationResult }) => ({
+  list(options?: { limit?: number; cursor?: LyricJobHistoryCursor | null }): LyricJobSummary[] | LyricJobSummaryPage {
+    if (options !== undefined) {
+      const limit = Number.isFinite(options.limit) ? Math.max(1, Math.min(100, Math.floor(options.limit!))) : 50;
+      const cursor = options.cursor ?? null;
+      if (cursor && (typeof cursor.createdAt !== "string" ||
+          (cursor.table !== "lyricJobs" && cursor.table !== "inspirationJobs") ||
+          !Number.isSafeInteger(cursor.rowId) || cursor.rowId < 1)) throw Error("LYRIC_HISTORY_CURSOR_INVALID");
+      const page = this.repo.lyricWritingJobsPage(limit, cursor);
+      return {
+        items: page.rows.map(row => this.summary(row.job as Job)),
+        hasMore: page.hasMore,
+        nextCursor: page.nextCursor,
+      };
+    }
+    return this.jobs().reverse().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(job => this.summary(job));
+  }
+  private summary({ id, kind, state, phase, inspiration, musicianName, createdAt, versions, songType, inspirationResult }: Job): LyricJobSummary {
+    return {
         id, ...(kind ? { kind } : {}), state, phase, inspiration: inspiration.slice(0, 100), musicianName, createdAt, songType,
         title: inspirationResult?.title ?? bestLyricVersion(versions)?.title ?? null,
-      }));
+    };
   }
   ready() {
-    const rows = jobTables.flatMap(table => this.repo.db.prepare(
-      `SELECT data FROM ${table} WHERE json_extract(data, '$.state') = 'ready' ORDER BY rowid`,
-    ).all() as { data: string }[]);
-    return rows.map(row => {
-      const { id, profileId, profileRevision, state, stopRequested } = JSON.parse(row.data) as Job;
+    return (this.repo.lyricWritingJobsByState("ready") as Job[]).map(({ id, profileId, profileRevision, state, stopRequested }) => {
       return { id, profileId, profileRevision, state, stopRequested };
     });
   }
@@ -405,6 +547,8 @@ export class LyricWritingService {
         ...(inspirationMode ? { kind: "inspiration", inspirationPlatform: publicationPlatforms.find(platform => platform.id === input.platform)!.label } : {}),
         profileLabel: profile.label, providerId: profile.providerId, modelId: profile.modelId, price: profile.price, currency: profile.price.currency,
         musician, musicianName: artist?.profile?.singer ?? artist?.name ?? null,
+        promptTemplateId: template?.id ?? null, promptTemplateRevision: template?.revision ?? null,
+        promptEngineId: template ? `template:${template.id}` : builtInLyricEngineId,
         template: template?.content ?? null, templateName: template?.name ?? null,
         inspiration: !inspirationMode && input.mode === "inspiration" ? input.inspiration : "",
         ...(!inspirationMode && songType === "vocal" ? { targetScore: input.targetScore ?? defaultLyricTargetScore } : {}),
@@ -454,10 +598,8 @@ export class LyricWritingService {
       }
       if (job.phase === "generate") {
         // Keep the generation input stable from initial budget estimation through claim and recovery.
-        job.titleAvoidance = {
-          recentTitles: job.artistId ? this.recentArtistTitles(job.artistId) : [],
-          earlierRunTitles: planAttemptId ? this.earlierRunTitles(planAttemptId) : [],
-        };
+        job.titleAvoidance = { ...this.titleAvoidance(job),
+          earlierRunTitles: planAttemptId ? this.earlierRunTitles(planAttemptId) : [] };
       }
       // Bound later calls using the validated field limits and both layers of JSON escaping.
       const briefBytes = job.reviewWithContext ? Buffer.byteLength(JSON.stringify(JSON.stringify(creativeBrief(job))), "utf8") : 0;
@@ -470,8 +612,32 @@ export class LyricWritingService {
       const remainingRewrites = job.maxRewrites - job.rewrites;
       const laterScores = remainingRewrites + (job.phase === "generate" ? 1 : 0);
       const laterRewrites = remainingRewrites - (job.phase === "rewrite" ? 1 : 0);
+      const scoreRetryReserve = !inspirationMode && songType === "instrumental" ? 0 :
+        lyricReviewRetryLimit * providerTextCost(job.price, { promptTokens: scoreInputBound, completionTokens: standardOutputTokens("score") });
+      const titleRetryReserve = job.phase === "generate" ? lyricTitleRetryLimit *
+        this.requestBudget(job, this.messages(job)).reservedMicros : 0;
+      const recoveryReserves: number[] = [];
+      const recoveryOutputMultiplier = planAttemptId && profile.providerId === "deepseek" ? 2 : 1;
+      const addRecoveryReserve = (promptTokens: number, phase: "generate" | "score" | "rewrite") => {
+        recoveryReserves.push(providerTextCost(job.price, {
+          promptTokens,
+          completionTokens: standardOutputTokens(phase) * recoveryOutputMultiplier,
+        }));
+      };
+      if (planAttemptId) {
+        if (job.phase === "generate" || job.phase === "score" || job.phase === "rewrite") {
+          addRecoveryReserve(Buffer.byteLength(JSON.stringify(this.messages(job)), "utf8") + 1024, job.phase);
+        }
+        const needsScoring = inspirationMode || songType !== "instrumental";
+        if (needsScoring && (job.phase === "score" || laterScores > 0)) addRecoveryReserve(scoreInputBound, "score");
+        if (job.phase === "rewrite" || laterRewrites > 0) addRecoveryReserve(rewriteInputBound, "rewrite");
+      }
+      // recoverFailedResponse allows one additional call per plan job. Reserve
+      // its worst eligible phase separately from title and score retries.
+      const responseRecoveryReserve = Math.max(0, ...recoveryReserves);
       job.budgetMicros = input.budgetMicros ?? Math.min(1_000_000_000_000, Math.max(1,
         this.requestBudget(job, this.messages(job)).reservedMicros +
+        scoreRetryReserve + titleRetryReserve + responseRecoveryReserve +
         (!inspirationMode && songType === "instrumental" ? 0 :
           laterScores * providerTextCost(job.price, { promptTokens: scoreInputBound, completionTokens: standardOutputTokens("score") }) +
           laterRewrites * providerTextCost(job.price, { promptTokens: rewriteInputBound, completionTokens: standardOutputTokens("rewrite") })),
@@ -650,10 +816,22 @@ export class LyricWritingService {
         return responseFailed(lyricResponseReason(result));
       const current = requestLyricVersion(job);
       if (job.phase === "score") {
-        const invalidReview = (reviewIssue: LyricReviewIssue) => finish(
-          (current && continueAfterInvalidPlanReview(job, current, reviewIssue)) ??
-          { state: "blocked", reason: "LYRIC_REVIEW_INVALID", reviewIssue },
-        );
+        const invalidReview = (reviewIssue: LyricReviewIssue) => {
+          const scopeMismatch = reviewIssue === "revision";
+          const retries = job.reviewRetryCount ?? 0;
+          if (!scopeMismatch && retries < lyricReviewRetryLimit) {
+            const retry = { ...job, phase: "score" as const, state: "ready" as const };
+            const reserve = this.requestBudget(retry, this.messages(retry)).reservedMicros;
+            if (next.spentMicros + reserve <= job.budgetMicros) {
+              return finish({ state: "ready", phase: "score", reason: null, reviewRetryCount: retries + 1 });
+            }
+          }
+          const continuation = current && continueAfterInvalidPlanReview(job, current, reviewIssue);
+          if (continuation) return finish(continuation);
+          const reason = scopeMismatch ? "LYRIC_REVIEW_SCOPE_MISMATCH" :
+            retries >= lyricReviewRetryLimit ? "LYRIC_REVIEW_RETRY_EXHAUSTED" : "LYRIC_REVIEW_RETRY_BUDGET_INSUFFICIENT";
+          return finish({ state: "blocked", reason, reviewIssue });
+        };
         const revisionId = (job.inspirationResult ?? current)?.id;
         if (!revisionId || job.reviewRevisionId !== revisionId) return invalidReview("revision");
         const parsed = readLyricReview(result.content, revisionId, job.useLyricRubric === true);
@@ -677,13 +855,26 @@ export class LyricWritingService {
         if (job.phase === "generate") {
           if (job.kind === "inspiration") {
             const inspirationResult = { ...LyricInspirationDraftSchema.parse(output), id: randomUUID(), review: null };
+            if (this.duplicateTitle(job, [inspirationResult.title, inspirationResult.alternateTitle])) {
+              const retry = this.retryDuplicateTitle(job, next.spentMicros);
+              return finish(retry ?? { state: "blocked", reason: this.duplicateTitleFailureReason(job) });
+            }
             return finish({ inspirationResult, phase: "score", state: "ready" });
           }
           if (job.songType === "instrumental") {
-            return finish({ versions: [{ ...InstrumentalLyricDraftSchema.parse(output), id: randomUUID(), review: null }], state: "complete" });
+            const draft = { ...InstrumentalLyricDraftSchema.parse(output), id: randomUUID(), review: null };
+            if (this.duplicateTitle(job, [draft.title, draft.alternateTitle])) {
+              const retry = this.retryDuplicateTitle(job, next.spentMicros);
+              return finish(retry ?? { state: "blocked", reason: this.duplicateTitleFailureReason(job) });
+            }
+            return finish({ versions: [draft], state: "complete" });
           }
           const draft = LyricDraftSchema.parse(output);
           if (exceedsMusicLimit(draft.lyrics)) return finish({ state: "blocked", reason: "WORKFLOW_LYRICS_TOO_LONG" });
+          if (this.duplicateTitle(job, [draft.title, draft.alternateTitle])) {
+            const retry = this.retryDuplicateTitle(job, next.spentMicros);
+            return finish(retry ?? { state: "blocked", reason: this.duplicateTitleFailureReason(job) });
+          }
           return finish({ versions: [{ ...draft, id: randomUUID(), review: null }], phase: "score", state: "ready" });
         }
         if (job.phase === "rewrite") {

@@ -98,7 +98,9 @@ test("scans only this account and binds each recording to its directory singer a
   assert.equal(byTitle("散步").instrumental, true);
   assert.equal(byTitle("散步").source.lyrics, undefined);
   assert.equal(archive.items.find(item => item.title === "缺歌词").singer, "新歌手");
-  assert(archive.items.some(item => item.issue === "FANQIE_DOWNLOAD_SAME_TITLE"));
+  const sameTitle = archive.items.filter(item => item.title === "回信");
+  assert.equal(sameTitle.length, 2);
+  assert(sameTitle.every(item => item.source && !item.issue));
   assert(archive.items.some(item => item.issue === "FANQIE_DOWNLOAD_COVER_REQUIRED"));
   assert(archive.items.some(item => item.issue === "FANQIE_DOWNLOAD_LYRICS_REQUIRED"));
   assert.deepEqual(readFanqieDownloadArchive(f.studio, { accountId: f.otherAccountId }).items.map(item => item.title), ["其他账号"]);
@@ -140,8 +142,8 @@ test("scans title-only materials, including a single numbered folder and its com
   f.song(folderA, title);
   f.write(path.join(folderA, "授权附件"), { [title + ".png"]: "first proof" });
   const duplicates = f.scan().items;
-  assert.deepEqual(duplicates.map(item => item.issue), [undefined, "FANQIE_DOWNLOAD_SAME_TITLE"]);
-  assert.equal(duplicates[1].id, track.id);
+  assert.deepEqual(duplicates.map(item => item.issue), [undefined, undefined]);
+  assert.notEqual(duplicates[1].id, track.id);
 });
 
 const catalogUrl = "https://www.novelfm.com/creator/music/finished/ugc";
@@ -400,10 +402,10 @@ test("a fresh directory batch sends singers outside the first roster page to the
   assert.notEqual(batch.id, oldId);
   assert.equal(batch.state, "awaiting_signature");
   assert.deepEqual(Object.fromEntries(run.uploads.map(song => [song.title, song.authors.singer])), {
-    门前小溪: "锤宝里", 灯花落一寸: "锤七叶",
+    门前小溪: "锤宝里", 灯花落一寸: "锤七叶", 已投稿作品: "锤宝里",
   });
   assert.deepEqual(batch.items.map(({state, issue}) => [state, issue]).sort(), [
-    ["skipped", "FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS"], ["uploaded", undefined], ["uploaded", undefined],
+    ["uploaded", undefined], ["uploaded", undefined], ["uploaded", undefined],
   ]);
 });
 
@@ -435,7 +437,7 @@ test("directory resolves all new singers once before opening a form and isolates
     ["清风乙", singerId], ["清风甲", singerId],
   ]);
   assert.equal(batch.items.find(item => item.title === "歧义作品").issue, "FANQIE_ARTIST_NAME_AMBIGUOUS");
-  assert.equal(batch.items.find(item => item.title === "已投稿作品").state, "skipped");
+  assert.equal(batch.items.find(item => item.title === "已投稿作品").state, "uploaded");
 });
 
 test("directory opens no upload form when the singer lookup changes accounts", async t => {
@@ -641,6 +643,104 @@ test("a known transfer failure can be cleared after the original editor closes, 
   assert.equal(checked.items[0].issue, "FANQIE_DOWNLOAD_UPLOAD_NOT_CONFIRMED");
   assert.equal(attempts, 1);
   assert.equal((await run.preview(broker)).items[0].issue, undefined);
+});
+
+test("a still-open draft identifies the recovery action without replaying the transfer", async t => {
+  const f = archiveFixture(t);
+  f.song(folderA, "草稿尚未关闭");
+  const run = uploadFixture(f);
+  let attempts = 0;
+  run.options.executeDirectoryForm = async (_context, _songs, callbacks) => {
+    attempts++;
+    await callbacks.intent("upload:audio");
+    run.pages.push({url: () => catalogUrl + "/uploadProduct", isClosed: () => false});
+    throw Error("FANQIE_UPLOAD_READBACK_TIMEOUT");
+  };
+  const broker = new FanqieUploadBroker(run.options);
+  await run.configure(undefined, broker);
+  const first = await run.preview(broker);
+  const stopped = await broker.ui("publishDownloads", {fingerprint: first.fingerprint, consent: true});
+  const preview = await run.preview(broker);
+  const blocked = await broker.ui("publishDownloads", {
+    fingerprint: preview.fingerprint, consent: true, replaceBatchId: stopped.id,
+  });
+  assert.equal(blocked.state, "needs_review");
+  assert.equal(blocked.items[0].issue, "FANQIE_UPLOAD_EDITOR_OPEN");
+  assert.equal(blocked.issue, "FANQIE_UPLOAD_EDITOR_OPEN");
+  assert.equal(attempts, 1);
+  assert.equal(run.rows.length, 0);
+});
+
+test("a renamed copy points to its pending audio job without creating another upload", async t => {
+  const f = archiveFixture(t);
+  const folder = f.song(folderA, "原音频");
+  const run = uploadFixture(f);
+  let attempts = 0;
+  run.options.executeDirectoryForm = async (_context, _songs, callbacks) => {
+    attempts++;
+    await callbacks.intent("upload:audio");
+    throw Error("FANQIE_UPLOAD_READBACK_TIMEOUT");
+  };
+  const broker = new FanqieUploadBroker(run.options);
+  await run.configure(undefined, broker);
+  const first = await run.preview(broker);
+  const stopped = await broker.ui("publishDownloads", {fingerprint: first.fingerprint, consent: true});
+  for (const ext of ["WAV", "TXT", "PNG"])
+    fs.renameSync(path.join(folder, `原音频.${ext}`), path.join(folder, `改名副本.${ext}`));
+  const preview = await run.preview(broker);
+  const blocked = await broker.ui("publishDownloads", {
+    fingerprint: preview.fingerprint, consent: true, replaceBatchId: stopped.id,
+  });
+  assert.equal(blocked.state, "needs_review");
+  assert.equal(blocked.items[0].issue, "FANQIE_AUDIO_JOB_PENDING");
+  assert.equal(attempts, 1);
+  assert.equal(run.rows.length, 0);
+});
+
+test("converted duplicate audio remains a review item rather than an ordinary failed song", async t => {
+  const f = archiveFixture(t);
+  f.song(folderA, "源音频甲");
+  f.song(folderA, "源音频乙");
+  const run = uploadFixture(f);
+  const material = run.options.materials;
+  const file = path.join(f.root, "same-converted.wav");
+  fs.writeFileSync(file, "identical converted audio");
+  const bytes = fs.readFileSync(file);
+  run.options.materials = async (...args) => ({...await material(...args), audio: {
+    file, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+  }});
+  const broker = new FanqieUploadBroker(run.options);
+  await run.configure(undefined, broker);
+  const preview = await run.preview(broker);
+  const batch = await broker.ui("publishDownloads", {fingerprint: preview.fingerprint, consent: true});
+  const blocked = batch.items.find(item => item.issue === "FANQIE_DUPLICATE_AUDIO_PENDING");
+  assert.equal(blocked?.state, "needs_review");
+  assert.equal(run.uploads.length, 1);
+});
+
+test("a final upload intent without a receipt stays blocked across a new directory execution", async t => {
+  const f = archiveFixture(t);
+  f.song(folderA, "确认后回执未知");
+  const run = uploadFixture(f);
+  let attempts = 0;
+  run.options.executeDirectoryForm = async (_context, _songs, callbacks) => {
+    attempts++;
+    await callbacks.intent("first-step:preflight");
+    await callbacks.intent("first-step:confirm-upload");
+    throw Error("FANQIE_UPLOAD_READBACK_TIMEOUT");
+  };
+  const broker = new FanqieUploadBroker(run.options);
+  await run.configure(undefined, broker);
+  const first = await run.preview(broker);
+  const stopped = await broker.ui("publishDownloads", {fingerprint: first.fingerprint, consent: true});
+  const restored = new FanqieUploadBroker(run.options);
+  const preview = await run.preview(restored);
+  assert.equal(preview.items[0].issue, "FANQIE_RECONCILIATION_REQUIRED");
+  await assert.rejects(restored.ui("publishDownloads", {
+    fingerprint: preview.fingerprint, consent: true, replaceBatchId: stopped.id,
+  }), /FANQIE_DOWNLOADS_NONE_READY/);
+  assert.equal(attempts, 1, "absence from the catalog must not authorize another final upload");
+  assert.equal(run.rows.length, 0);
 });
 
 test("generates contracts for every round when signing is off and limits the final round to the remaining songs", async t => {

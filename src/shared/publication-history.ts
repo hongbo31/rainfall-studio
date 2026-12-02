@@ -11,6 +11,7 @@ export const PublicationHistoryQuerySchema = z.strictObject({
   promptEngine: searchText,
   title: searchText,
   page: z.number().int().positive().max(1_000_000).default(1),
+  fresh: z.boolean().optional(),
 });
 export type PublicationHistoryQuery = z.input<typeof PublicationHistoryQuerySchema>;
 export type PublicationHistoryPlatform = NonNullable<PublicationHistoryQuery["platform"]>;

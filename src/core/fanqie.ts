@@ -16,7 +16,7 @@ export function fanqieMetadataFingerprint(input: FanqieInput) {
 export async function verifyFanqieMaterials(input: FanqieInput) {
   if (!input || !input.scope || Object.values(input.scope).some(v => typeof v !== 'string' || !v.trim()) ||
       !input.scope.accountId || !input.scope.artistId || !input.scope.sessionId) throw Error('FANQIE_IDENTITY_REQUIRED');
-  if (!input.workId?.trim() || !input.title?.trim() || Array.from(input.title).length > 40) throw Error('FANQIE_TITLE_INVALID');
+  if (!input.workId?.trim() || !input.title?.trim() || Array.from(input.title).length > 50) throw Error('FANQIE_TITLE_INVALID');
   if (typeof input.ai !== 'boolean') throw Error('FANQIE_AI_DECLARATION_REQUIRED');
   if (!['original', 'cover'].includes(input.musicType) || input.rightsConfirmed !== true ||
       input.musicType === 'cover' && !input.coverAuthorization?.trim()) throw Error('FANQIE_RIGHTS_REQUIRED');
@@ -58,7 +58,7 @@ export class FanqiePreparationService {
   constructor(private repo: Repository, private verify = verifyFanqieMaterials) {
     repo.transaction(() => { for (const j of this.list()) if (publicationPhase(j.stage,fanqiePreparationPhases)==='writing') this.put({ ...j, stage: interruptedPublicationState(j.stage,fanqiePreparationPhases,'unknown') as FanqieStage, reason: 'FANQIE_INTERRUPTED' }); });
   }
-  list(): Job[] { return this.repo.all('settings').filter(r => r.id.startsWith(prefix)).map(r => structuredClone(r.value)); }
+  list(): Job[] { return this.repo.settingsByPrefix(prefix).map(r => structuredClone(r.value)); }
   private put(j: Job) {
     return this.repo.transaction(() => {
     const current = this.repo.maybe('settings', prefix + j.id)?.value;

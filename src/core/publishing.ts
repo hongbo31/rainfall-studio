@@ -5,10 +5,12 @@ import {publicationPayload} from './publication-payload';
 import {resolveQuickPublish, type QuickPublishInput} from '../shared/quick-publish';
 export function quick(s: Studio, input: QuickPublishInput) {
   return s.repo.transaction(() => {
-    const works = s.all('works');
+    const works = s.repo.byIds('works', input.workIds);
     const artistId = works.find(work => work.id === input.workIds[0])?.artistId;
-    const localArtistIds = s.all('artists').filter(artist => artist.accountLocalArtist).map(artist => artist.id);
-    const resolved = resolveQuickPublish({mode:s.mode,works,accounts:s.all('accounts'),bindings:s.all('bindings'),localArtistIds}, input);
+    const artist = artistId ? s.repo.maybe('artists', artistId) : undefined;
+    const bindings = artistId ? s.repo.bindingsForArtist(artistId) : [];
+    const localArtistIds = artist?.accountLocalArtist ? [artist.id] : [];
+    const resolved = resolveQuickPublish({mode:s.mode,works,accounts:s.all('accounts'),bindings,localArtistIds}, input);
     if (resolved.issues.length) throw Error(resolved.issues.join('\n'));
     const destinations = resolved.destinations.map(destination => {
       if (destination.bindingId) return destination;
@@ -46,7 +48,7 @@ export function plan(s: Studio, input: any) {
         delete w.assets.audio_B;
         // A video belongs to its exact audio/cover inputs, not just the work ID.
         const videoKey = `${w.assets.audio_A}:${w.assets.cover}:vertical-v1`;
-        const video = s.all('assets').find(a => a.derivedKey === videoKey);
+        const video = s.repo.assetByDerivedKey(videoKey) ?? undefined;
         if (video) w.assets.video = video.id;
         else delete w.assets.video;
       }
@@ -184,9 +186,9 @@ export function approve(s: Studio, v: any) {
   if (s.mode !== "simulation") throw Error("LIVE_API_NOT_CONNECTED");
   const b = s.get("batches", v.id);
   if (v.snapshotHash !== b.snapshotHash) throw Error("APPROVAL_STALE");
-  const units = s
-    .all("units")
-    .filter((u) => u.batchId === b.id && u.state === "READY");
+  const units = s.repo
+    .rowsForBatch("units", b.id)
+    .filter((u) => u.state === "READY");
   if (!units.length) throw Error("NO_ELIGIBLE_UNITS");
   const approval = s.save("approvals", {
     id: randomUUID(),
@@ -212,9 +214,9 @@ export function start(s: Studio, id: string) {
     new Date(approval.expiresAt) < s.now()
   )
     throw Error("APPROVAL_REQUIRED");
-  for (const u of s
-    .all("units")
-    .filter((u) => u.batchId === id && u.state === "PAUSED")) {
+  for (const u of s.repo
+    .rowsForBatch("units", id)
+    .filter((u) => u.state === "PAUSED")) {
     u.state = u.previousState === "RETRY_WAIT" ? "RETRY_WAIT" : "READY";
     s.save("units", u);
   }
@@ -269,7 +271,7 @@ export async function tick(s: Studio) {
   if (s.mode !== "simulation") return;
   const activeAccounts = new Set<string>();
   let count = 0;
-  for (const initial of s.all("units")) {
+  for (const initial of s.repo.unitsNeedingRecovery()) {
     if (count >= 2) break;
     if (
       ![
@@ -398,7 +400,7 @@ export async function tick(s: Studio) {
     }
   }
   for (const b of s.all("batches").filter((b) => !b.paused)) {
-    const us = s.all("units").filter((u) => u.batchId === b.id);
+    const us = s.repo.rowsForBatch("units", b.id);
     if (
       us.every(
         (u) =>
@@ -445,9 +447,9 @@ export function retryUnit(s: Studio, id: string) {
 }
 export function retry(s: Studio, id: string) {
   let count = 0;
-  for (const u of s
-    .all("units")
-    .filter((u) => u.batchId === id && u.state === "RETRY_WAIT")) {
+  for (const u of s.repo
+    .rowsForBatch("units", id)
+    .filter((u) => u.state === "RETRY_WAIT")) {
     retryUnit(s, u.id);
     count++;
   }
@@ -455,11 +457,10 @@ export function retry(s: Studio, id: string) {
 }
 export function cancel(s: Studio, id: string) {
   let count = 0;
-  for (const u of s
-    .all("units")
+  for (const u of s.repo
+    .rowsForBatch("units", id)
     .filter(
       (u) =>
-        u.batchId === id &&
         ![
           "SUBMITTED",
           "SUBMISSION_UNKNOWN",
@@ -499,11 +500,10 @@ export function revalidate(s: Studio, id: string) {
     batch.paused = true;
     batch.state = "PRECHECKED";
     s.save("batches", batch);
-    for (const u of s
-      .all("units")
+    for (const u of s.repo
+      .rowsForBatch("units", id)
       .filter(
         (u) =>
-          u.batchId === id &&
           u.state === "PAUSED" &&
           u.remoteOutcome === "not_submitted",
       )) {

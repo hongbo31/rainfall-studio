@@ -1,10 +1,14 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path');
-const {offlineAcceptanceEnabled,nodeHttpsTransport}=require('../build/offline-acceptance.cjs');
+const {createRequire}=require('node:module'),{compileFunction}=require('node:vm'),{buildSync}=require('esbuild');
+const bundled=buildSync({entryPoints:['src/shared/offline-acceptance.ts'],bundle:true,write:false,platform:'node',packages:'external',format:'cjs'}).outputFiles[0].text;
+const compiled={exports:{}};compileFunction(bundled,['module','exports','require','__dirname'])(compiled,compiled.exports,createRequire(__filename),process.cwd());
+const {offlineAcceptanceEnabled}=compiled.exports;
+const {nodeHttpsTransport}=require('../build/offline-acceptance.cjs');
 test('offline IPC allowlist excludes native, cloud, credentials, terms, generation and unknown actions',()=>{
- const {offlineAcceptanceInvocationAllowed:allowed}=require('../build/offline-acceptance.cjs');
+ const {offlineAcceptanceInvocationAllowed:allowed}=compiled.exports;
  for(const channel of ['rainfall:tme-ai-submission','rainfall:tme-ai-prepare','rainfall:tme:live','rainfall:tme:run','rainfall:api-credential:write','rainfall:live-music','rainfall:mode','rainfall:official'])assert.equal(allowed(channel,['submit',{}]),false,channel);
- for(const method of ['publish.reconcile','publish.qishui.fill','unifiedPublish.submit','planAlbum.create','accountIdentity.connect','materials.enqueue','liveMusic.submit','publish.acceptTerms','unknown.method'])assert.equal(allowed('rainfall:call',[method,{}]),false,method);
- for(const method of ['snapshot','runtime','materials.scan','work.selectAudioVersion','publish.preview','publish.simple','publish.selection.save','platformConfig.setAccount'])assert.equal(allowed('rainfall:call',[method,{}]),true,method);
+ for(const method of ['publish.reconcile','publish.qishui.fill','unifiedPublish.submit','planAlbum.create','accountIdentity.connect','materials.enqueue','liveMusic.submit','publish.acceptTerms','planCenter.run','publicationTasks.start','publicationTasks.stop','unknown.method'])assert.equal(allowed('rainfall:call',[method,{}]),false,method);
+ for(const method of ['snapshot','runtime','materials.scan','work.selectAudioVersion','publish.preview','publish.simple','publish.selection.save','platformConfig.setAccount','planCenter.dashboard','planCenter.history','planAlbums.status','publicationTasks.list','publicationTasks.page','publicationTasks.plans'])assert.equal(allowed('rainfall:call',[method,{}]),true,method);
  assert.equal(allowed('rainfall:call',['planCenter.fanqieStatus',{}]),true);
  assert.equal(allowed('rainfall:fanqie-upload',['status',{}]),true);
  for(const action of ['upload','publishBatch','publishConfigured','reconcile'])assert.equal(allowed('rainfall:fanqie-upload',[action,{}]),false);

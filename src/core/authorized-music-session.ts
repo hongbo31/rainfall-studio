@@ -35,7 +35,7 @@ export class AuthorizedMusicSession {
     fs.writeFileSync(path.join(dir,'submit-result.json'),JSON.stringify(result,null,2));return result;
    },
    query:async ids=>{
-    const op=studio.all('operations').find(o=>o.kind==='music'&&JSON.stringify(o.songIds)===JSON.stringify(ids));
+    const op=studio.repo.musicOperationsBySongIds(ids)[0];
     if(!op)throw Error('LIVE_SCOPE_MISMATCH');this.context(op.requestId);
     const result=await options.adapter.query(ids);
     if(result.state==='known'&&result.songs.some((song:any)=>!ids.includes(song.id)))throw Error('OUTPUT_ID_MISMATCH');
@@ -59,7 +59,7 @@ export class AuthorizedMusicSession {
   if(prior){if(prior.requestHash!==requestHash)throw Error('IDEMPOTENCY_CONFLICT');return this.context(input.requestId).operation}
   if(input.draft.instrumental||input.draft.musicPrompts.yourmusic.voiceArrangement==='duet'||input.draft.musicPrompts.yourmusic.voiceArrangement==='ensemble')throw Error('SINGLE_VOCAL_REQUIRED');
   if(['把晚安留在门口','留一盏灯'].includes(input.draft.title.trim()))throw Error('PUBLISHED_WORK_PROTECTED');
-  if(s.all('works').some(work=>work.title===input.draft.title))throw Error('EXISTING_TITLE_REQUIRES_REVIEW');
+  if(s.repo.workByExactTitle(input.draft.title))throw Error('EXISTING_TITLE_REQUIRES_REVIEW');
   const artist=s.all('artists')[0];if(!artist)throw Error('ARTIST_REQUIRED');
   return s.repo.transaction(()=>{
    const d=input.draft,id=randomUUID(),lyrics=d.sections.map(section=>`[${section.kind}]\n${section.lines.join('\n')}`).join('\n\n');

@@ -8,7 +8,7 @@ type Options={now?:()=>Date;resolvePrepared:(id:string)=>Row;verifyAssets:(grant
 /** Private Core journal. Ordinary renderer RPC cannot provide evidence or register consent. */
 export class TmeAiSubmissionService{
  constructor(readonly repo:Repository,readonly options:Options){
-  repo.transaction(()=>{for(const op of repo.all('operations').filter(o=>o.kind==='tme_ai_submission'&&o.state==='dispatching')){
+  repo.transaction(()=>{for(const op of repo.operationsByKind('tme_ai_submission','dispatching')){
    repo.save('operations',{...op,state:'unknown',reason:'INTERRUPTED_SUBMISSION_ACTION'});
    const job=this.maybe(op.jobId);if(job&&job.operationId===op.id)this.patch(job,{state:'reconcile_required',reason:'INTERRUPTED_SUBMISSION_ACTION'});
   }});
@@ -17,7 +17,7 @@ export class TmeAiSubmissionService{
  private stamp(){return this.now().toISOString()}
  private maybe(id:string):Row|undefined{return this.repo.maybe('settings',prefix+id)?.value}
  private get(id:string){const row=this.maybe(id);if(!row)throw Error('NOT_FOUND');return row}
- private rows(){return this.repo.all('settings').filter(r=>r.id.startsWith(prefix)).map(r=>r.value)}
+ private rows(){return this.repo.settingsByPrefix(prefix).map(r=>r.value)}
  private put(row:Row){this.repo.save('settings',{id:prefix+row.id,value:row});return row}
  private patch(row:Row,change:Row){return this.put({...row,...change,revision:row.revision+1,updatedAt:this.stamp()})}
  private fresh(stamp:string){const age=this.now().getTime()-Date.parse(stamp);if(!Number.isFinite(age)||age< -5000||age>300000)throw Error('SUBMISSION_REVIEW_STALE')}
@@ -46,7 +46,7 @@ export class TmeAiSubmissionService{
   if(hash(this.consentScope(job,input))!==row.scopeHash)throw Error('SUBMISSION_SCOPE_CHANGED');
   this.fresh(row.reviewedAt);this.observe(snapshot??row.snapshot,input,row.termsHash,job.terms.termsDocumentSha256);return input;
  }
- private noDispatch(familyKey:string){if(this.repo.all('operations').some(o=>o.kind==='tme_ai_submission'&&o.familyKey===familyKey&&o.phase==='submit'))throw Error('SUBMISSION_ALREADY_DISPATCHED')}
+ private noDispatch(familyKey:string){if(this.repo.hasTmeSubmissionForFamily(familyKey))throw Error('SUBMISSION_ALREADY_DISPATCHED')}
  review(raw:unknown){
   const i=TmeAiSubmissionReviewSchema.parse(raw);
   return this.repo.transaction(()=>{
@@ -54,7 +54,7 @@ export class TmeAiSubmissionService{
    const familyKey=hash([input.identity.subjectHash,input.sourceAudio.sha256]);this.noDispatch(familyKey);
    const scopeHash=hash(this.consentScope(job,input));
    const prior=this.rows().find(r=>r.familyKey===familyKey);
-   if(prior&&this.repo.all('operations').some(o=>o.kind==='tme_ai_submission'&&o.jobId===prior.id))throw Error('SUBMISSION_RECONCILIATION_REQUIRED');
+   if(prior&&this.repo.tmeAiOperationsByJob('tme_ai_submission',prior.id).length)throw Error('SUBMISSION_RECONCILIATION_REQUIRED');
    const row={id:prior?.id??randomUUID(),revision:(prior?.revision??0)+1,workId:input.workId,prepareJobId:job.id,title:input.metadata.title,artistName:input.metadata.artistName,familyKey,scopeHash,sessionId:i.sessionId,state:'reviewed',snapshot:i.snapshot,termsHash:i.snapshot.termsHash,...(i.snapshot.termsDocumentSha256?{termsDocumentSha256:i.snapshot.termsDocumentSha256}:{}),termsText:i.snapshot.termsText,modeText:i.snapshot.modeText,contract:i.contract,reviewedAt:this.stamp(),termsAccepted:false,submissionByClient:false,remoteId:null,reason:null,operationId:null,createdAt:prior?.createdAt??this.stamp(),updatedAt:this.stamp()};
    return this.put(row);
   });
@@ -79,9 +79,9 @@ export class TmeAiSubmissionService{
    if(!row.contract.available)throw Error('EXECUTOR_UNAVAILABLE');
    if(row.state!==(i.phase==='accept'?'authorized':'accepted'))throw Error('SUBMISSION_PHASE_SCOPE');
    const input=this.current(row,i.snapshot);this.noDispatch(row.familyKey);
-   if(!this.options.verifyWrite){if(this.repo.all('settings').some(r=>r.id.startsWith('plan-publication:v1:')&&r.value.workId===input.workId))throw Error('ALBUM_APPEND_WRITE_VERIFIER_REQUIRED');}
+   if(!this.options.verifyWrite){if(this.repo.settingsByPrefix('plan-publication:v1:',{path:'$.value.workId',values:[input.workId]}).length)throw Error('ALBUM_APPEND_WRITE_VERIFIER_REQUIRED');}
    else {const verified=this.options.verifyWrite(input,i.phase,row.prepareJobId);if(verified===false)throw Error('ALBUM_APPEND_WRITE_REJECTED');if(verified&&typeof(verified as any).then==='function')throw Error('SYNCHRONOUS_WRITE_VERIFIER_REQUIRED');}
-   if(this.repo.all('operations').some(o=>o.kind==='tme_ai_submission'&&o.jobId===row.id&&o.phase===i.phase))throw Error('SUBMISSION_ALREADY_DISPATCHED');
+   if(this.repo.tmeAiOperationsByJob('tme_ai_submission',row.id,i.phase).length)throw Error('SUBMISSION_ALREADY_DISPATCHED');
    const prepared=this.material(row.prepareJobId).job,baseline=prepared.localAlbumSnapshot.receiptBaseline??prepared.localAlbumSnapshot.snapshot?.verified?.receiptBaseline;
    const operation={id:randomUUID(),kind:'tme_ai_submission',jobId:row.id,workId:row.workId,familyKey:row.familyKey,scopeHash:row.scopeHash,phase:i.phase,state:'dispatching',createdAt:this.stamp(),...(i.phase==='submit'?{receiptScope:{workId:row.workId,title:row.title,albumTitle:input.metadata.albumTitle,...(input.existingAlbum?.albumId?{albumId:input.existingAlbum.albumId}:{}),artistName:row.artistName,subjectHash:input.identity.subjectHash,binding:input.binding,sourceAudioSha:input.sourceAudio.sha256,scopeHash:row.scopeHash,...(baseline?{baselineSongIds:[...baseline.songIds]}:{}),...(prepared.terms.termsDocumentSha256?{termsDocumentSha256:prepared.terms.termsDocumentSha256}:{})}}:{})};
    this.repo.save('operations',operation);return{job:this.patch(row,{state:'dispatching',operationId:operation.id,reason:null}),operation};
@@ -126,14 +126,14 @@ export class TmeAiSubmissionService{
  }
  reconcile(raw:unknown){
   const i=TmeAiSubmissionReconcileSchema.parse(raw);
-  return this.repo.transaction(()=>{const row=this.get(i.id),op=this.repo.all('operations').find(o=>o.kind==='tme_ai_submission'&&o.jobId===row.id&&o.phase==='submit');
+  return this.repo.transaction(()=>{const row=this.get(i.id),op=this.repo.tmeAiOperationsByJob('tme_ai_submission',row.id,'submit')[0];
    if(!op||!['unknown','dispatching','complete'].includes(op.state))throw Error('SUBMISSION_INTENT_REQUIRED');this.receipt(row,i.receipt,op);
    this.repo.save('operations',{...op,state:'complete',reconciledReceipt:i.receipt,reconciledAt:this.stamp()});
    return this.patch(row,{state:i.receipt.status,remoteId:i.receipt.remoteId,receipt:i.receipt,submissionByClient:true,reason:null});
   });
  }
- context(id:string){const job=this.get(z.uuid().parse(id));return{job,prepared:this.options.resolvePrepared(job.prepareJobId),operations:this.repo.all('operations').filter(o=>o.kind==='tme_ai_submission'&&o.jobId===job.id)}}
- receiptContext(id:string){const job=this.get(z.uuid().parse(id)),operations=this.repo.all('operations').filter(o=>o.kind==='tme_ai_submission'&&o.jobId===job.id),intent=operations.find(o=>o.phase==='submit');if(!intent?.receiptScope)throw Error('SUBMISSION_INTENT_REQUIRED');return{job,operations,receiptScope:intent.receiptScope}}
+ context(id:string){const job=this.get(z.uuid().parse(id));return{job,prepared:this.options.resolvePrepared(job.prepareJobId),operations:this.repo.tmeAiOperationsByJob('tme_ai_submission',job.id)}}
+ receiptContext(id:string){const job=this.get(z.uuid().parse(id)),operations=this.repo.tmeAiOperationsByJob('tme_ai_submission',job.id),intent=operations.find(o=>o.phase==='submit');if(!intent?.receiptScope)throw Error('SUBMISSION_INTENT_REQUIRED');return{job,operations,receiptScope:intent.receiptScope}}
  publicById(id:string){return this.publicJob(this.get(z.uuid().parse(id)))}
  publicJob(row:Row):Row{
   const {sessionId,snapshot,familyKey,publicationTaskId,accountId,...value}=row;

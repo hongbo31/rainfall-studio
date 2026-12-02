@@ -120,7 +120,7 @@ export class InboxController {
     });
     return this.status();
   }
-  status() {
+  status(includeHistory = true) {
     const saved = this.repo.maybe("settings", "inbox-channel");
     const bridgeConfig = this.repo.maybe("settings", "inbox-bridge");
     const evaluation = inboxEvaluationStatus(this.repo);
@@ -143,7 +143,7 @@ export class InboxController {
           ? (
               this.bridge ??
               this.makeBridge(saved.channel, bridgeConfig.projectRoot)
-            ).status()
+            ).status(includeHistory)
           : {
               projectRoot: null,
               incomingRoot: null,
@@ -154,7 +154,7 @@ export class InboxController {
             }),
       },
       packageDelivery:
-        this.deliveryReceiver?.status() ??
+        this.deliveryReceiver?.status(includeHistory) ??
         (saved
           ? this.makeDeliveryReceiver(saved.channel).status()
           : {

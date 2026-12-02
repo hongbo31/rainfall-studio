@@ -18,7 +18,7 @@ import {
 import { fanqieChromeLaunchOptions } from "./fanqie/chrome-executable";
 import { windowsChromiumExecutable } from "../shared/host-executable-paths";
 import { capturePuleTaskLogin, openIsolatedPuleTaskWindow, TaskMusicWindows,
-  type LaunchTaskMusicWindow, type TaskMusicWindowScope } from "./task-music-windows";
+  type LaunchTaskMusicWindow, type TaskMusicWindowOptions, type TaskMusicWindowScope } from "./task-music-windows";
 import { repairPuleCreateDisplay } from "./pule-page-recovery";
 
 export function scopedDirectory(root: string, ...parts: string[]) {
@@ -145,9 +145,10 @@ export class PlatformBrowserSessions {
     finally { this.loginReads.delete(accountId); }
   }
 
-  async withTaskMusicPage<T>(scope: TaskMusicWindowScope, signal: AbortSignal, run: (page: Page) => Promise<T>) {
+  async withTaskMusicPage<T>(scope: TaskMusicWindowScope, signal: AbortSignal, run: (page: Page) => Promise<T>,
+    options?: TaskMusicWindowOptions) {
     if (this.regularMusicTasks.has(scope.accountId)) throw Error("PULE_ACCOUNT_BUSY");
-    return this.taskWindows.withPage(scope, signal, run);
+    return this.taskWindows.withPage(scope, signal, run, options);
   }
 
   async withPuleHistoryPage<T>(accountId: string, signal: AbortSignal, read: (page: Page) => Promise<T>) {
@@ -400,7 +401,8 @@ export class PlatformBrowserSessions {
     }
   }
 
-  async withSunoCnPage<T>(accountId: string, signal: AbortSignal, run: (page: Page) => Promise<T>) {
+  async withSunoCnPage<T>(accountId: string, signal: AbortSignal, run: (page: Page) => Promise<T>,
+    options: TaskMusicWindowOptions = {}) {
     if (this.regularMusicTasks.has(accountId) || this.taskWindows.usesAccount(accountId)) throw Error("PULE_ACCOUNT_BUSY");
     signal.throwIfAborted();
     const ownsWindow = !this.contexts.has(accountId);
@@ -410,15 +412,25 @@ export class PlatformBrowserSessions {
     const close = () => ownsWindow ? context?.close() : page?.close();
     const abort = () => { void close()?.catch(() => undefined); };
     signal.addEventListener("abort", abort, { once: true });
+    let completed = false;
     try {
       context = await this.openContext(accountId, "suno_cn").catch(() => { throw Error("SUNO_CN_BROWSER_UNAVAILABLE"); });
       signal.throwIfAborted();
       page = (ownsWindow ? context.pages().find(tab => tab.url() === "about:blank") : undefined) ?? await context.newPage();
       signal.throwIfAborted();
-      return await run(page);
+      const result = await run(page);
+      completed = true;
+      return result;
     } finally {
       signal.removeEventListener("abort", abort);
-      await close()?.catch(() => undefined);
+      let retainOnError = false;
+      if (!completed && !signal.aborted) {
+        try {
+          retainOnError = typeof options.retainOnError === "function"
+            ? options.retainOnError() : options.retainOnError === true;
+        } catch { /* A retention check must not hide the original browser error. */ }
+      }
+      if (!retainOnError) await close()?.catch(() => undefined);
       this.regularMusicTasks.delete(accountId);
     }
   }

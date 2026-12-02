@@ -5,7 +5,7 @@ import {
   type SecondSinger, type SongType,
 } from "../../shared/local-artist";
 import { COVER_RESOLUTION_MIN, COVER_RESOLUTION_MAX, coverResolutionInputSchema } from "../../shared/cover-handoff";
-import { fanqieArtistAvatarVoice, type FanqieArtistCreationResult } from "../../shared/fanqie-artist";
+import { fanqieArtistAvatarType, type FanqieArtistCreationResult } from "../../shared/fanqie-artist";
 import type { AccountProvider, PlatformAccount } from "../../shared/platform-accounts";
 import { imageApiProviders, platformImageFailure, type ImageSelection } from "../../shared/platform-image";
 import type { ArtistDefaults } from "../../shared/schemas";
@@ -42,7 +42,7 @@ function FanqieArtistCreationDialog({ artist, accountName, onCancel, onConfirm }
   const [modelId, setModelId] = useState("");
   const provider = avatarModelGroups.find(group => group.models.some(model => model.id === modelId));
   const { profile, status, checking, error, disabled } = useImageCredential(provider?.id);
-  const avatarVoice = fanqieArtistAvatarVoice(artist);
+  const avatarType = fanqieArtistAvatarType(artist);
   const image = provider && profile && status?.configured && !disabled
     ? { profileId: profile.id, expectedRevision: profile.revision, providerId: provider.id, modelId } : undefined;
   const price = paidCoverModelId(modelId);
@@ -54,8 +54,7 @@ function FanqieArtistCreationDialog({ artist, accountName, onCancel, onConfirm }
       <p>{accountName}</p>
       <p>A 版 · {artist.profile?.singer || "未填写歌手"}</p>
       {artist.secondSinger && <p>B 版 · {artist.secondSinger.name}</p>}
-      <p>{avatarVoice ? <>头像类型 · <strong>{avatarVoice === "male" ? "男性头像" : "女性头像"}</strong></>
-        : "请在艺人信息里设置男或女，以匹配头像。"}</p>
+      <p>头像类型 · <strong>{avatarType === "landscape" ? "风景头像" : avatarType === "male" ? "男性头像" : "女性头像"}</strong></p>
       <label>图像模型
         <select aria-label="图像模型" value={modelId} onChange={event => setModelId(event.target.value)}>
           <option value="">选择图像模型</option>
@@ -75,8 +74,8 @@ function FanqieArtistCreationDialog({ artist, accountName, onCancel, onConfirm }
       </p>
       <div className="plan-editor-footer">
         <button type="button" autoFocus onClick={onCancel}>取消</button>
-        <button type="button" className="primary" disabled={!artist.profile?.singer || !avatarVoice || !image}
-          onClick={() => { if (avatarVoice && image) onConfirm(image); }}>确认创建</button>
+        <button type="button" className="primary" disabled={!artist.profile?.singer || !image}
+          onClick={() => { if (image) onConfirm(image); }}>确认创建</button>
       </div>
     </section>
   </div>;
@@ -141,7 +140,7 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
     }
     const saved = await call("accountLocalArtist.copy", {
       id: artist.id, expected: artist.revision, accountId: account.id, requestId: copyRequest.current.requestId,
-    });
+    }, { refreshSnapshot: true });
     copyRequest.current = null;
     notify("已复制 " + saved.name);
   }, "复制艺人失败，请重试。");
@@ -163,14 +162,14 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
   };
 
   const assign = (artist: LocalArtist) => mutate(async () => {
-    await call("accountLocalArtist.assign", { id: artist.id, expected: artist.revision, accountId: account.id });
+    await call("accountLocalArtist.assign", { id: artist.id, expected: artist.revision, accountId: account.id }, { refreshSnapshot: true });
     setEditor(null);
     notify("已关联 " + artist.name);
   }, "关联艺人失败，请重试。");
 
   const remove = async (artist: LocalArtist) => {
     await mutate(async () => {
-      await call("accountLocalArtist.delete", { id: artist.id, expected: artist.revision, confirmed: true });
+      await call("accountLocalArtist.delete", { id: artist.id, expected: artist.revision, confirmed: true }, { refreshSnapshot: true });
       notify("已删除 " + artist.name);
     }, "删除艺人失败，请重试。");
     setDeleteTarget(null);
@@ -324,7 +323,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         hasCopyrightProof,
         profile: credits, secondSinger,
         promptTemplateId: promptTemplateId || null,
-      });
+      }, { refreshSnapshot: true });
       onClose();
       notify((artist ? "已保存 " : "已新增 ") + saved.name);
     } catch (error) {

@@ -5,7 +5,7 @@ import { workRecordingSinger } from "../shared/local-artist";
 import { workVersionTitle } from "../shared/work-versions";
 import { PlanWorkflowFanqieAccountSchema, PlanWorkflowQishuiScopeSchema, PlanWorkflowQishuiSubmittedSchema, type PlanWorkflowPublicationStatus,
   type PlanWorkflowQishuiJob } from "../shared/plan-workflow-publication";
-import type { PlanCenterItem, PlanCenterRun } from "../shared/plan-center";
+import type { PlanCenterItem, PlanCenterList, PlanCenterRun } from "../shared/plan-center";
 import { isLocalPublicationWorkflow } from "../shared/plan-workflow-graph";
 import type { Repository } from "./database";
 import { archivePublicationDownloads } from "./download-archive";
@@ -127,16 +127,22 @@ function observe(s: Studio, queued: PlanWorkflowPublicationStatus, run: PlanCent
   return { ...queued, state: "completed", detail: uploadedOnly || (queued.qishui.length ? "WORKFLOW_QISHUI_USER_RECORDED" : "WORKFLOW_PUBLICATION_SUBMITTED") };
 }
 
-export function syncWorkflowPublications(s: Studio) {
+export function syncWorkflowPublications(s: Studio, snapshot?: Pick<PlanCenterList, "runs" | "items" | "stageAttempts">) {
   if (s.mode !== "production") return;
   const store = new CenterStore(s.repo), center = s.planCenterService();
-  const rows = center.list();
+  const rows = snapshot ?? center.list();
   const ready = new Set(rows.stageAttempts.filter(step => step.stage === "materials" && step.state === "succeeded").map(step => step.itemId));
+  const itemsByRun = new Map<string, PlanCenterItem[]>();
+  for (const item of rows.items) {
+    const items = itemsByRun.get(item.runId) ?? [];
+    items.push(item);
+    itemsByRun.set(item.runId, items);
+  }
   for (const run of rows.runs) {
     if (!run.snapshot.workflow?.graph || isLocalPublicationWorkflow(run.snapshot.workflow.graph) ||
       !run.snapshot.authorization.publish || run.stopRequested ||
       terminalRuns.has(run.state)) continue;
-    const items = rows.items.filter(item => item.runId === run.id);
+    const items = itemsByRun.get(run.id) ?? [];
     if (items.length !== run.snapshot.count || !items.every(item => item.workId && ready.has(item.id))) continue;
     s.repo.transaction(() => {
       if (store.get("run", run.id)?.stopRequested) return;

@@ -16,7 +16,7 @@ type Options={now?:()=>Date;verifyAssets?:(grant:TmeAiPrepareGrant,context?:{rea
 export class TmeAiPrepareService {
  constructor(readonly repo:Repository,readonly options:Options={}){
   repo.transaction(()=>{
-   for(const op of repo.all('operations').filter(o=>o.kind==='tme_ai_prepare'&&o.state==='dispatching')){
+   for(const op of repo.operationsByKind('tme_ai_prepare','dispatching')){
     repo.save('operations',{...op,state:interruptedPublicationState(op.state,tmePreparationPhases,'unknown'),reason:'INTERRUPTED_NATIVE_ACTION'});
     const job=this.maybe('job',op.jobId);
     if(job&&job.operationId===op.id)this.patch(job,{state:'reconcile_required',reason:'INTERRUPTED_NATIVE_ACTION'});
@@ -28,7 +28,7 @@ export class TmeAiPrepareService {
  private maybe(kind:string,id:string):Row|undefined{return this.repo.maybe('settings',prefix+kind+':'+id)?.value}
  private get(kind:string,id:string):Row{const value=this.maybe(kind,id);if(!value)throw Error('NOT_FOUND');return value}
  private put(kind:string,value:Row){this.repo.save('settings',{id:prefix+kind+':'+value.id,value});return value}
- private rows(kind:string){return this.repo.all('settings').filter(r=>r.id.startsWith(prefix+kind+':')).map(r=>r.value)}
+ private rows(kind:string){return this.repo.settingsByPrefix(prefix+kind+':').map(r=>r.value)}
  private patch(job:Row,change:Row){const value=nextPublicationCheckpoint(job as Row & {revision:number},{...change,updatedAt:this.stamp()});this.put('job',value);auditPublicationTransition(this.repo,{platform:'tme',id:value.id,state:value.state,revision:value.revision,reason:value.reason});return value}
  private fresh(stamp:string){const age=this.now().getTime()-new Date(stamp).getTime();if(!Number.isFinite(age)||age< -5000||age>5*60*1000)throw Error('IDENTITY_OR_SNAPSHOT_STALE')}
  private identity(identity:unknown,expected?:Row){
@@ -45,7 +45,7 @@ export class TmeAiPrepareService {
  }
  private write(grant:Row,step:string,jobId:string){
   if(step==='locate_intake')return;
-  if(!this.options.verifyWrite){if(this.repo.all('settings').some(r=>r.id.startsWith('plan-publication:v1:')&&r.value.workId===grant.input.workId))throw Error('ALBUM_APPEND_WRITE_VERIFIER_REQUIRED');return;}
+  if(!this.options.verifyWrite){if(this.repo.settingsByPrefix('plan-publication:v1:',{path:'$.value.workId',values:[grant.input.workId]}).length)throw Error('ALBUM_APPEND_WRITE_VERIFIER_REQUIRED');return;}
   const result=this.options.verifyWrite(TmeAiPrepareGrantSchema.parse(grant.input),step,jobId);if(result===false)throw Error('ALBUM_APPEND_WRITE_REJECTED');if(result&&typeof(result as any).then==='function')throw Error('SYNCHRONOUS_WRITE_VERIFIER_REQUIRED');
  }
  private snapshot(s:TmeAiPrepareSnapshot,grant:Row){this.fresh(s.observedAt);this.identity(s.identity,grant.input.identity);this.binding(s.binding,grant.input.binding)}
@@ -92,7 +92,7 @@ export class TmeAiPrepareService {
    this.snapshot(i.before,grant);this.write(grant,i.step,job.id);this.assets(grant);
    if(i.before.mode==='unknown'||i.before.mode==='ai_authorization')throw Error('PREPARE_PAGE_SCOPE');
    const operation={id:randomUUID(),operationKey:prefix+job.id+':'+i.step,kind:'tme_ai_prepare',jobId:job.id,grantId:grant.id,familyKey:grant.familyKey,step:i.step,state:'dispatching',before:i.before,createdAt:this.stamp()};
-   if(this.repo.all('operations').some(o=>o.operationKey===operation.operationKey))throw Error('STEP_ALREADY_CLAIMED');
+   if(this.repo.operationByKey(operation.operationKey))throw Error('STEP_ALREADY_CLAIMED');
    this.repo.save('operations',operation);
    return {job:this.patch(job,{state:'dispatching',operationId:operation.id}),grant,operation};
   });
@@ -264,7 +264,7 @@ export class TmeAiPrepareService {
    return this.patch(job,{state:'awaiting_terms_review',step:null,stepIndex:6,reason:null,terms:{termsText:s.termsText,termsHash:s.termsHash,...(s.termsDocumentSha256?{termsDocumentSha256:s.termsDocumentSha256}:{}),modeText:s.modeText,evidenceHash:s.evidenceHash,observedAt:s.observedAt,visibleSubmitButton:true},remoteId:null,submissionByClient:false,formalSubmission:false});
   });
  }
- context(id:string){const job=this.get('job',IdSchema.parse({id}).id);return{job,grant:this.get('grant',job.grantId),operations:this.repo.all('operations').filter(o=>o.kind==='tme_ai_prepare'&&o.jobId===job.id)}}
+ context(id:string){const job=this.get('job',IdSchema.parse({id}).id);return{job,grant:this.get('grant',job.grantId),operations:this.repo.tmeAiOperationsByJob('tme_ai_prepare',job.id)}}
  /** Inspection only. No retry, reconciliation acknowledgement or external mutation. */
  reconcile(raw:unknown){return this.context(IdSchema.parse(raw).id)}
  private publicScope(grant:Row|undefined,workId:string,grantId?:string){

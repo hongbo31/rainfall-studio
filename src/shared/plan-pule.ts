@@ -8,11 +8,31 @@ export const planPuleScope=z.strictObject({
 });
 export const planPuleAttempt=planPuleScope.extend({attemptId:z.string().min(1).max(500)});
 const wavHash = z.string().regex(/^[a-f0-9]{64}$/u).nullable();
+const sunoProviderRow = z.strictObject({
+  // Treat provider IDs as opaque values. Recovery compares the DOM attribute by
+  // exact string instead of interpolating it into a CSS selector.
+  providerId: z.string().trim().min(1).max(500).refine(value => !/[\u0000-\u001f\u007f]/u.test(value)).optional(),
+  title: z.string().min(1).max(1000),
+  createdAt: z.string().trim().min(1).max(100).optional(),
+}).refine(row => !!row.providerId || !!row.createdAt);
+const sunoProviderRowPair = z.tuple([sunoProviderRow, sunoProviderRow]).refine(rows => {
+  if (rows[0].providerId && rows[1].providerId)
+    return rows[0].providerId !== rows[1].providerId;
+  return rows[0].title !== rows[1].title || rows[0].createdAt !== rows[1].createdAt;
+});
+export const planPuleSunoRows = sunoProviderRowPair;
+export type PlanPuleSunoRows = z.infer<typeof planPuleSunoRows>;
 export const planPuleReceipt=z.strictObject({
   trackingId:z.string().min(1).max(200).optional(),
   songIds:z.array(z.string().min(1).max(200)).length(2).refine(ids=>new Set(ids).size===2),
+  sunoRows:planPuleSunoRows.optional(),
   sunoWavs:z.strictObject({ requestId: z.uuid(), sha256: z.tuple([wavHash, wavHash]) }).optional(),
-}).refine(receipt => !receipt.sunoWavs || (
+}).refine(receipt => !receipt.sunoRows || (
+  receipt.trackingId?.startsWith('suno-cn:') === true &&
+  z.uuid().safeParse(receipt.trackingId.slice('suno-cn:'.length)).success &&
+  receipt.songIds[0] === receipt.trackingId.slice('suno-cn:'.length) + ':A' &&
+  receipt.songIds[1] === receipt.trackingId.slice('suno-cn:'.length) + ':B'
+)).refine(receipt => !receipt.sunoWavs || (
   receipt.trackingId === "suno-cn:" + receipt.sunoWavs.requestId &&
   receipt.songIds[0] === receipt.sunoWavs.requestId + ":A" && receipt.songIds[1] === receipt.sunoWavs.requestId + ":B" &&
   receipt.sunoWavs.sha256.some(Boolean)
@@ -46,7 +66,7 @@ export const puleBrowserSongPair=z.tuple([puleBrowserSongId,puleBrowserSongId]).
 export const puleBrowserLookupStates=['not_found','ambiguous','unavailable','login_required'] as const;
 export type PuleBrowserReceiptMatch={title:string;beforeSongIds:readonly string[]};
 export type PuleBrowserReceiptLookup={state:'found';songIds:[string,string]}|{state:typeof puleBrowserLookupStates[number]};
-export type PlanPuleCustomDraft={title:string;alternateTitle?:string;lyrics:string;style:string;instrumental:boolean;duration:number;vocalGender?:'male'|'female'};
+export type PlanPuleCustomDraft={title:string;alternateTitle?:string;lyrics:string;style:string;instrumental:boolean;duration:number;vocalGender?:'male'|'female';creationMode?:'custom'|'text';inspiration?:string};
 export type PlanPuleRetention = { kind: 'single'; preferredIndex: 0 | 1 } | { kind: 'pair' };
 export const puleCustomLyricsLimit = 5_000;
 export {puleAudioMaxBytes as planPuleAudioLimit} from './pule-browser';

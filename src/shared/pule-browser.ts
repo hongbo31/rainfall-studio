@@ -39,12 +39,16 @@ export const puleSongFields = {
 export const puleStartSchema = puleScopeSchema.extend({
   requestId: z.uuid(),
   mode: z.enum(["custom", "cover"]),
+  creationMode: z.enum(["custom", "text"]).default("custom"),
+  inspiration: z.string().max(1000).transform(cleanPuleGeneratedText).optional(),
   ...puleSongFields,
   instrumental: z.boolean(),
   uploadToken: z.uuid().optional(),
   uploadAuthorized: z.literal(true).optional(),
 }).superRefine((value, ctx) => {
-  if (!value.instrumental && !value.lyrics.trim())
+  if (value.creationMode === "text" && !value.inspiration?.trim())
+    ctx.addIssue({ code: "custom", path: ["inspiration"], message: "文生音乐需要填写创作灵感" });
+  if (value.creationMode === "custom" && !value.instrumental && !value.lyrics.trim())
     ctx.addIssue({ code: "custom", path: ["lyrics"], message: "需要填写歌词" });
   if (value.mode === "cover" && (!value.uploadToken || !value.uploadAuthorized))
     ctx.addIssue({ code: "custom", path: ["uploadToken"], message: "需要选择有权上传的音频" });
@@ -91,7 +95,8 @@ export type SunoCoverScope = Pick<PuleScope, "archiveRoot" | "coverProfile" | "c
   genre?: string;
 };
 export type PuleCharge = "processing" | "generation";
-export type PuleStep = "opening" | "login" | "form" | "upload" | PuleCharge | "rename" | "download" | "receive" | "cover";
+export const PuleStepSchema = z.enum(["opening", "login", "form", "upload", "processing", "generation", "rename", "download", "receive", "cover"]);
+export type PuleStep = z.infer<typeof PuleStepSchema>;
 export type PuleQuote = { id: string; kind: PuleCharge; credits: number };
 export type PuleAudioChoice = { token: string; name: string };
 type PuleSavedFile = { name: string; path: string };

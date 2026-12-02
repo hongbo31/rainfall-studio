@@ -19,11 +19,14 @@ export class PlanAlbumService {
  constructor(readonly repo:Repository,readonly options:PlanAlbumOptions={}){
   this.center=new CenterStore(repo);
   if(options.recoverDispatching!==false)this.repo.transaction(()=>{
-   for(const op of this.all('operation'))if(op.state==='dispatching')this.put('operation',{...op,state:'unknown',reason:'RESTART_RECONCILE_REQUIRED',updatedAt:this.now()});
+   for(const row of this.repo.planAlbumOperationsByState('dispatching')){
+    const op=PlanAlbumOperationSchema.parse(row.value);
+    this.put('operation',{...op,state:'unknown',reason:'RESTART_RECONCILE_REQUIRED',updatedAt:this.now()});
+   }
   });
  }
  private now(){return new Date(this.options.now?.()??new Date()).toISOString()}
- private all<K extends keyof Entity>(kind:K):Entity[K][]{return this.repo.all('settings').filter(r=>r.id.startsWith(prefix+kind+':')).map(r=>schemas[kind].parse(r.value) as Entity[K])}
+ private all<K extends keyof Entity>(kind:K):Entity[K][]{return this.repo.settingsByPrefix(prefix+kind+':').map(r=>schemas[kind].parse(r.value) as Entity[K])}
  private put<K extends keyof Entity>(kind:K,value:Entity[K]):Entity[K]{const parsed=schemas[kind].parse(value) as Entity[K];this.repo.save('settings',{id:prefix+kind+':'+parsed.id,value:parsed});return parsed}
  private get<K extends keyof Entity>(kind:K,id:string):Entity[K]|undefined{const value=this.repo.maybe('settings',prefix+kind+':'+id)?.value;return value===undefined?undefined:schemas[kind].parse(value) as Entity[K]}
  scope(input:{platform:string;accountId:string}):PlanAlbumScope{
@@ -36,9 +39,21 @@ export class PlanAlbumService {
  private verifyScope(scope:PlanAlbumScope){if(!this.sameScope(scope,this.scope(scope)))throw Error('ACCOUNT_SCOPE_CHANGED')}
  private family(scope:PlanAlbumScope){return digest([tme.has(scope.platform)?'tme':scope.platform,scope.accountFingerprint])}
  private sourceAllowed(source:string){if(source!=='official'&&this.options.allowFixture!==true)throw Error('ALBUM_OFFICIAL_EVIDENCE_REQUIRED')}
- status(){return{catalogs:this.all('catalog'),bindings:this.all('binding'),operations:this.all('operation')}}
+ status(runId?:string){
+  if(!runId)return{catalogs:this.all('catalog'),bindings:this.all('binding'),operations:this.all('operation')};
+  return{
+   catalogs:[] as PlanAlbumCatalog[],
+   bindings:this.repo.planAlbumRowsByRunId('binding',runId).map(row=>PlanAlbumBindingSchema.parse(row.value)),
+   operations:this.repo.planAlbumRowsByRunId('operation',runId).map(row=>PlanAlbumOperationSchema.parse(row.value)),
+  };
+ }
+ operationById(operationId:string){return this.get('operation',PlanAlbumOperationIdSchema.parse({operationId}).operationId)}
+ bindingsBySelection(input:{planId:string;familyKey:string;selectionHash:string;accountId?:string}){
+  return this.repo.planAlbumBindingsBySelection(input).map(row=>PlanAlbumBindingSchema.parse(row.value));
+ }
  catalog(input:{platform:string;accountId:string}):PlanAlbumCatalog|null{
-  const scope=this.scope(input);return this.all('catalog').filter(c=>this.sameScope(c.scope,scope)).at(-1)??null;
+  const scope=this.scope(input),row=this.repo.latestPlanAlbumCatalog(scope);
+  return row?PlanAlbumCatalogSchema.parse(row.value):null;
  }
  recordCatalog(input:z.input<typeof PlanAlbumCatalogRecordSchema>):PlanAlbumCatalog{
   const c=PlanAlbumCatalogRecordSchema.parse(input);this.verifyScope(c.scope);
@@ -73,7 +88,8 @@ export class PlanAlbumService {
  bindingForRun(input:z.input<typeof PlanAlbumRunTargetSchema>):PlanAlbumBinding|null{
   const p=PlanAlbumRunTargetSchema.parse(input),{run,target,scope,familyKey}=this.target(p),selectionHash=digest(target.album);
   const plan=this.center.get('plan',run.planId);if(!plan||plan.revision!==run.planRevision)return null;
-  const binding=this.all('binding').filter(b=>b.planId===run.planId&&b.selectionHash===selectionHash&&b.familyKey===familyKey&&(b.scope.accountId===scope.accountId||target.album.mode==='new')).at(-1);
+  const binding=this.bindingsBySelection({planId:run.planId,familyKey,selectionHash,
+   ...(target.album.mode==='new'?{}:{accountId:scope.accountId})}).at(-1);
   if(!binding)return null;
   if(binding.source!=='official'&&this.options.allowFixture!==true)return null;
   if(binding.catalogId){const c=this.get('catalog',binding.catalogId);if(!c||Date.parse(c.expiresAt)<=Date.parse(this.now()))return null;}

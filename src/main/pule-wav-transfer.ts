@@ -79,9 +79,11 @@ async function saveInlineWave(popup: Page, url: string, timeout: number) {
     const response = await fetch(href, { mode: "same-origin", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(timeout) });
     if (response.status !== 200 || response.headers.has("content-range") || !response.body)
       return { error: "PULE_WAV_TRANSFER_FAILED" };
-    if (Number(response.headers.get("content-length")) > maxSize) {
+    const lengthHeader = response.headers.get("content-length");
+    const expectedLength = lengthHeader === null ? undefined : Number(lengthHeader);
+    if (expectedLength !== undefined && (!Number.isSafeInteger(expectedLength) || expectedLength <= 0 || expectedLength > maxSize)) {
       await response.body.cancel();
-      return { error: "PULE_WAV_SIZE" };
+      return { error: expectedLength > maxSize ? "PULE_WAV_SIZE" : "PULE_WAV_TRANSFER_FAILED" };
     }
     const reader = response.body.getReader();
     const chunks: ArrayBuffer[] = [];
@@ -98,6 +100,8 @@ async function saveInlineWave(popup: Page, url: string, timeout: number) {
         chunks.push(new Uint8Array(value).buffer);
       }
     } finally { reader.releaseLock(); }
+    if (!size || expectedLength !== undefined && size !== expectedLength)
+      return { error: "PULE_WAV_INCOMPLETE" };
     const blobUrl = URL.createObjectURL(new Blob(chunks, { type: "audio/wav" }));
     const link = document.createElement("a");
     link.href = blobUrl;
@@ -119,7 +123,7 @@ export async function receivePuleWave(page: Page, options: {
   poll: number;
   click: (remaining: number) => Promise<void>;
   guard: () => void | Promise<void>;
-  receiving: () => void;
+  receiving: () => void | Promise<void>;
   save: (file: Download) => Promise<void>;
 }) {
   const context = page.context();
@@ -135,8 +139,8 @@ export async function receivePuleWave(page: Page, options: {
   let receiving = false;
   let failure: string | undefined;
   const remainingTime = () => Math.ceil(options.deadline - performance.now());
-  const markReceiving = () => {
-    if (!receiving) { receiving = true; options.receiving(); }
+  const markReceiving = async () => {
+    if (!receiving) { receiving = true; await options.receiving(); }
   };
 
   const resolveLink = async (request: Request) => {
@@ -214,9 +218,9 @@ export async function receivePuleWave(page: Page, options: {
         return primary && media !== undefined && responsePage(media.response) === page && at >= media.at &&
           downloadUrl.startsWith(`blob:${puleOrigin}/`);
       })?.file;
-      if (native) { markReceiving(); await options.save(native); return; }
+      if (native) { await markReceiving(); await options.save(native); return; }
       if (media) {
-        markReceiving();
+        await markReceiving();
         const popup = responsePage(media.response);
         const source = !inlineStarted && popup && popups.has(popup) ? inlineWaveUrl(media.response, popup) : undefined;
         if (source && popup) {

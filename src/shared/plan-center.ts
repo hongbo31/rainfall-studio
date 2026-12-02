@@ -143,7 +143,7 @@ export const PlanCenterCapabilitySchema = z.strictObject({available:z.boolean(),
 export const PlanCenterCapabilityNames = ['dot','text','cover','music','publication','albumCatalog','albumCreate','albumAppend'] as const;
 export type PlanCenterCapabilityName = typeof PlanCenterCapabilityNames[number];
 export type PlanCenterCapabilities = Record<PlanCenterCapabilityName,z.infer<typeof PlanCenterCapabilitySchema>>;
-export const PlanCenterRunRecordSchema = z.strictObject({id,planId:id,planRevision:revision,snapshot:PlanCenterPlanSchema,summaryHash:id,requestId:id,source:z.enum(['manual','debug','scheduled','directory','publication_task']),occurrenceKey:id.optional(),prepareContract:z.boolean().optional(),state:z.enum(['running','waiting','blocked','stopping','stopped','completed','failed']),stopRequested:z.boolean(),createdAt:stamp,updatedAt:stamp,reason:z.string().optional(),lastFailureReason:z.string().optional(),lastFailureAt:stamp.optional(),downloadFolders:z.array(DownloadArchiveFolderSchema).optional()});
+export const PlanCenterRunRecordSchema = z.strictObject({id,planId:id,planRevision:revision,snapshot:PlanCenterPlanSchema,summaryHash:id,requestId:id,source:z.enum(['manual','debug','scheduled','directory','publication_task']),occurrenceKey:id.optional(),prepareContract:z.boolean().optional(),state:z.enum(['running','waiting','blocked','stopping','stopped','completed','failed']),stopRequested:z.boolean(),createdAt:stamp,updatedAt:stamp,reason:z.string().optional(),reasonDetail:z.string().max(1000).optional(),lastFailureReason:z.string().optional(),lastFailureAt:stamp.optional(),downloadFolders:z.array(DownloadArchiveFolderSchema).optional()});
 export type PlanCenterRun = z.infer<typeof PlanCenterRunRecordSchema>;
 export const PlanCenterItemSchema = z.strictObject({id,runId:id,planId:id,ordinal:z.number().int().positive(),expectedExternalItemId:id,state:z.string(),reason:z.string().optional(),workId:id.optional(),selectedVersion:z.enum(['A','B']).optional(),materialFingerprint:id.optional(),versions:z.array(z.strictObject({version:z.enum(['A','B']),assetId:id.optional(),externalId:id.optional(),sha256:z.string().optional()})).max(2),material:record.optional(),materials:PlanCenterMaterialsSchema.omit({itemId:true}).optional(),createdAt:stamp,updatedAt:stamp});
 export type PlanCenterItem = z.infer<typeof PlanCenterItemSchema>;
@@ -168,6 +168,18 @@ export type PlanDashboardRow = {
   active?: PlanRunSummary;
   deleteBlocked: boolean;
   stopsOnDelete: boolean;
+};
+export const planDashboardPageSize = 50;
+export const PlanDashboardPageRequestSchema = z.strictObject({
+  page: z.number().int().min(1).max(1_000_000),
+  query: z.string().max(200),
+});
+export const PlanDashboardRequestSchema = z.union([z.strictObject({}), PlanDashboardPageRequestSchema]);
+export type PlanDashboardPage = {
+  rows: PlanDashboardRow[];
+  page: number;
+  pageSize: number;
+  total: number;
 };
 export type PlanCenterHistory = {
   runs: (PlanRunSummary & { count: number; completed: number; local: boolean })[];

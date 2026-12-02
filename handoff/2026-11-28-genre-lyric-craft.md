@@ -15,7 +15,7 @@
 
 ## 验证证据
 
-测试均在源码同级隔离目录执行：`E:/WYX/wyx/rainfall-studio-build/lyric-craft-5d7fab74`。使用内存 SQLite、模拟供应商响应，无真实 API 请求。四个修改后的源码/测试文件与最终测试快照的 SHA-256 一致。
+测试均在源码同级隔离目录执行：`../rainfall-studio-build/lyric-craft-5d7fab74`。使用内存 SQLite、模拟供应商响应，无真实 API 请求。四个修改后的源码/测试文件与最终测试快照的 SHA-256 一致。
 
 | 命令 | 结果 | 日志 |
 | --- | --- | --- |

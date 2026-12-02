@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {randomUUID} from 'node:crypto';
 import {DateTime} from 'luxon';
 import {z} from 'zod';
 import type {Studio} from './studio';
@@ -10,6 +11,8 @@ import {planPuleAttempt,planPuleAssetProgress,planPuleAudioLimit,planPuleHistory
   withinPuleSubmissionWindow,type PlanPuleCustomDraft,type PlanPuleReceipt,type PlanPuleRetention,type PlanPuleTask} from '../shared/plan-pule';
 import {parseDraft} from '../shared/creation';
 import {cleanPuleGeneratedText} from '../shared/pule-browser';
+import type {PuleStep} from '../shared/pule-browser';
+import {PuleStepSchema} from '../shared/pule-browser';
 import {workVersionTitle} from '../shared/work-versions';
 import {creationWorkFields} from './creation-tasks';
 import {workflowCreationDraft} from './plan-workflow';
@@ -219,12 +222,24 @@ function planTask(s:Studio,scope:PlanPuleTask) {
   const instrumental=plan.songType==='instrumental';
   const defaults=plan.artistSnapshot?.defaults;
   const inputDraft=workflowCreationDraft(run,item);
+  const sunoTextMode=configured?.provider==='suno_cn'&&configured.creationMode==='text';
+  const inspirationSource=configured?.inputs.style??configured?.inputs.inspiration;
+  const inspirationValue=sunoTextMode&&inspirationSource?{
+    title:item.material?.title,
+    alternateTitle:item.material?.alternateTitle,
+    style:item.material?.musicPrompt,
+    lyrics:item.material?.lyrics,
+  }[inspirationSource]:undefined;
+  const inspiration=typeof inspirationValue==='string'?cleanPuleGeneratedText(inspirationValue):'';
+  if(sunoTextMode&&(!inspiration||Array.from(inspiration).length>1000))throw Error('WORKFLOW_SUNO_CN_INSPIRATION_INVALID');
   const custom:PlanPuleCustomDraft|undefined=inputDraft&&{
     ...inputDraft,
     title:cleanPuleGeneratedText(inputDraft.title),
     ...(inputDraft.alternateTitle?{alternateTitle:cleanPuleGeneratedText(inputDraft.alternateTitle)}:{}),
     lyrics:cleanPuleGeneratedText(inputDraft.lyrics),
     style:cleanPuleGeneratedText(inputDraft.style),
+    ...(configured?.provider==='suno_cn'?{creationMode:configured.creationMode,
+      ...(sunoTextMode?{inspiration}:{})}:{}),
     instrumental,duration:Math.min(360,Number(defaults?.duration??180)),
   };
   if(custom&&(!custom.title||!custom.style))throw Error('MUSIC_OUTPUT_TEXT_INVALID');
@@ -244,7 +259,18 @@ function planTask(s:Studio,scope:PlanPuleTask) {
   const original=stages.find(row=>row.stage==='music_submit'&&row.state==='succeeded');
   const knownReceipt=scope.stage==='music_assets'?planPuleReceipt.safeParse(original?.result):undefined;
   if(knownReceipt&&!knownReceipt.success)throw Error('MUSIC_RECEIPT_INVALID');
-  const receipt=knownReceipt?.data;
+  let receipt=knownReceipt?.data;
+  if(receipt&&scope.stage==='music_assets'){
+    const checkpoint=[...stages].reverse().filter(row=>row.stage==='music_assets')
+      .map(row=>planPuleReceipt.safeParse(row.result)).find(result=>result?.success&&
+        result.data.trackingId===receipt!.trackingId&&result.data.songIds.every((id,index)=>id===receipt!.songIds[index]));
+    if(checkpoint?.success){
+      if(receipt.sunoRows&&checkpoint.data.sunoRows&&receipt.sunoRows.some((row,index)=>
+        row.providerId!==checkpoint.data.sunoRows![index].providerId))throw Error('MUSIC_RECEIPT_INVALID');
+      receipt={...receipt,...(checkpoint.data.sunoRows?{sunoRows:checkpoint.data.sunoRows}:{}),
+        ...(checkpoint.data.sunoWavs?{sunoWavs:checkpoint.data.sunoWavs}:{})};
+    }
+  }
   // The item ID is randomly seeded when the run starts, so a resumed download makes the same choice.
   const retention:PlanPuleRetention|undefined=plan.workflow?.graph
     ? plan.workflowSnapshot?.secondSinger ? {kind:'pair'}
@@ -324,9 +350,8 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
   if(!chosen)throw Error('MUSIC_OUTPUT_TEXT_INVALID');
   const selectedVersion=chosenIndex===0?'A':'B';
   const title=custom?.title??draft?.title??chosen.title.trim(),lyrics=custom?.lyrics??(draft?'':chosen.lyrics);
-  const titleKey=(value:string)=>value.normalize('NFKC').replace(/\s+/g,'').toLowerCase();
   const assertNewTitle=()=>{
-    if(!custom&&s.all('works').some(work=>titleKey(work.title)===titleKey(title)))throw Error('MUSIC_OUTPUT_TITLE_EXISTS');
+    if(!custom&&s.repo.workTitleExistsNormalized(title))throw Error('MUSIC_OUTPUT_TITLE_EXISTS');
   };
   assertNewTitle();
   const staging=path.join(s.root,'staging');
@@ -443,6 +468,18 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
       return true;
     });
   }
+  if(action==='stepProgress'){
+    const input=planPuleAttempt.extend({step:PuleStepSchema}).parse(raw);
+    return s.repo.transaction(()=>{
+      const task=planTask(s,input),attempt=task.attempt;
+      if(!task.browser||task.run.stopRequested||task.next?.stage!==input.stage||attempt?.id!==input.attemptId||
+          attempt.state!==(input.stage==='music_submit'?'dispatching':'waiting'))throw Error('STOP_REQUESTED');
+      const step=input.step as PuleStep,at=s.now().toISOString(),id=randomUUID();
+      s.repo.save('settings',{id:'plan-center:activity:'+id,value:{id,source:'browser',runId:input.runId,
+        itemId:input.itemId,attemptId:input.attemptId,stage:input.stage,step,at}});
+      return true;
+    });
+  }
   if(action==='assetPoll'){
     const {outcome,hasFallback,attemptId,...scope}=musicAssetAttempt.extend({
       outcome:z.enum(['pending','error']),hasFallback:z.boolean().default(false),
@@ -492,14 +529,33 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
     const input=recoveryScope.extend({receipt:planPuleReceipt}).parse(raw);
     return s.repo.transaction(()=>{
       const task=planTask(s,input), attempt=task.attempt;
-      const receipt=readSunoBrowserReceipt(input.receipt);
+      let receipt=readSunoBrowserReceipt(input.receipt);
       if(!receipt||task.browser?.provider!=='suno_cn'||task.run.stopRequested||task.next?.stage!==input.stage||
           attempt?.id!==input.attemptId||attempt.state!=='dispatching')throw Error('PLAN_MUSIC_SCOPE');
       const previous=readSunoBrowserReceipt(attempt.result);
       if(previous&&(previous.trackingId!==receipt.trackingId||
-          previous.sunoWavs?.sha256.some((hash,index)=>hash&&hash!==receipt.sunoWavs?.sha256[index])))
+          previous.sunoWavs?.sha256.some((hash,index)=>hash&&hash!==receipt!.sunoWavs?.sha256[index])||
+          previous.sunoRows&&receipt.sunoRows&&previous.sunoRows.some((row,index)=>row.providerId!==receipt!.sunoRows![index].providerId)))
         throw Error('MUSIC_RECEIPT_INVALID');
+      if(previous?.sunoRows&&!receipt.sunoRows)receipt={...receipt,sunoRows:previous.sunoRows};
       if(!previous)assertNewBrowserReceipt(task,receipt);
+      return new CenterStore(s.repo).put('stage',{...attempt,externalTaskId:receipt.trackingId,
+        evidenceId:receipt.trackingId,result:receipt});
+    });
+  }
+  if(action==='checkpointSunoAssetReceipt'){
+    const input=musicAssetAttempt.extend({receipt:planPuleReceipt}).parse(raw);
+    return s.repo.transaction(()=>{
+      const task=planTask(s,input),attempt=currentAssetAttempt(s,input,input.attemptId);
+      const original=readSunoBrowserReceipt(task.receipt),receipt=readSunoBrowserReceipt(input.receipt);
+      if(!original||!receipt||task.browser?.provider!=='suno_cn'||task.run.stopRequested||
+          task.next?.stage!=='music_assets'||attempt?.state!=='waiting'&&attempt?.state!=='dispatching'||
+          original.trackingId!==receipt.trackingId||original.songIds.some((id,index)=>id!==receipt.songIds[index])||
+          !original.sunoRows||!receipt.sunoRows||original.sunoRows.some((row,index)=>row.providerId!==receipt.sunoRows![index].providerId))
+        throw Error('PLAN_MUSIC_ASSET_SCOPE');
+      const previous=readSunoBrowserReceipt(task.receipt)??readSunoBrowserReceipt(attempt.result)??original;
+      if(previous.sunoWavs?.sha256.some((hash,index)=>hash&&hash!==receipt.sunoWavs?.sha256[index]))
+        throw Error('MUSIC_RECEIPT_INVALID');
       return new CenterStore(s.repo).put('stage',{...attempt,externalTaskId:receipt.trackingId,
         evidenceId:receipt.trackingId,result:receipt});
     });
@@ -516,9 +572,10 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
       throw Error('PLAN_MUSIC_SCOPE');
     if(input.status==='succeeded'){
       if(input.stage!=='music_submit'||!input.receipt?.trackingId)throw Error('MUSIC_RECEIPT_REQUIRED');
-      if((task.browser?.provider==='suno_cn')!==!!input.receipt.sunoWavs)throw Error('MUSIC_RECEIPT_INVALID');
-      if(task.browser?.provider==='suno_cn'&&!sunoBrowserWavsComplete(input.receipt,task.retention?.kind!=='single'))
+      if(task.browser?.provider==='suno_cn'?!readSunoBrowserReceipt(input.receipt):!!input.receipt.sunoWavs)
         throw Error('MUSIC_RECEIPT_INVALID');
+      if(task.browser?.provider==='suno_cn'&&input.receipt.sunoWavs&&
+          !sunoBrowserWavsComplete(input.receipt,task.retention?.kind!=='single'))throw Error('MUSIC_RECEIPT_INVALID');
       if(task.browser)assertNewBrowserReceipt(task,input.receipt);
     }
     return service.record({attemptId:input.attemptId,status:input.status,reason:input.reason,

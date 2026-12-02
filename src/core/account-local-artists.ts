@@ -31,8 +31,7 @@ export function listAccountLocalArtists(repo: Repository, accountId?: string) {
       repo.save("settings", { id: importMarker, complete: true, readyForWorks: true });
     });
   }
-  const roster = repo.all("accountLocalArtists");
-  return accountId ? roster.filter(artist => artist.accountId === accountId) : roster;
+  return accountId ? repo.accountLocalArtistsByAccount(accountId) : repo.all("accountLocalArtists");
 }
 
 function saveArtistReference(repo: Repository, artist: Row) {
@@ -112,9 +111,8 @@ export function assignAccountLocalArtist(repo: Repository, { id, expected, accou
 }
 
 export function detachAccountLocalArtists(repo: Repository, accountId: string) {
-  for (const { accountId: linkedAccount, ...artist } of repo.all("accountLocalArtists")) {
+  for (const { accountId: linkedAccount, ...artist } of repo.accountLocalArtistsByAccount(accountId))
     if (linkedAccount === accountId) saveArtist(repo, { ...artist, revision: artist.revision + 1 });
-  }
 }
 
 function copyName(artist: Row, roster: Row[]) {

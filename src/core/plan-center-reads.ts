@@ -1,8 +1,8 @@
 import { isPlanCenterDefinition, planRunBlocksDeletion,
-  type PlanCenterHistory, type PlanCenterItem, type PlanCenterRun, type PlanCenterRunDetail,
-  type PlanDashboardRow, type PlanRunSummary } from '../shared/plan-center';
+  planDashboardPageSize, type PlanCenterHistory, type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun, type PlanCenterRunDetail,
+  type PlanDashboardPage, type PlanDashboardRow, type PlanRunSummary } from '../shared/plan-center';
 import { isLocalPublicationWorkflow } from '../shared/plan-workflow-graph';
-import { planAssetsCatalog, planMaterialPreview } from './plan-center-assets';
+import { planMaterialPreview } from './plan-center-assets';
 import { planCatalog } from './plan-center-catalog';
 import { planDotStatus } from './plan-center-dot';
 import { syncPlanMusic } from './plan-center-music';
@@ -23,9 +23,13 @@ function newestFirst(runs: PlanCenterRun[]) {
   return runs.reverse().sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
 }
 
-export function readPlanDashboard(store: CenterStore): PlanDashboardRow[] {
-  const plans = store.all('plan').filter(isPlanCenterDefinition);
-  const runs = newestFirst(store.all('run', { field: 'planId', values: plans.map(plan => plan.id) }));
+function readPlanDashboardRows(store: CenterStore, plans: PlanCenterPlan[],
+  recordPhase?: (label: string, startedAt: number) => void): PlanDashboardRow[] {
+  let phaseStartedAt = performance.now();
+  const runs = newestFirst(store.dashboardRuns(plans.map(plan => plan.id)));
+  recordPhase?.('runs', phaseStartedAt);
+
+  phaseStartedAt = performance.now();
   const blocked = runs.filter(run => run.state === 'blocked').map(run => run.id);
   const scope = { field: 'runId' as const, values: blocked };
   const activity = {
@@ -33,6 +37,9 @@ export function readPlanDashboard(store: CenterStore): PlanDashboardRow[] {
     publishAttempts: store.all('publish', scope),
     albumBindings: store.all('album', { field: 'createdByRunId', values: blocked }),
   };
+  recordPhase?.('blocked-activity', phaseStartedAt);
+
+  phaseStartedAt = performance.now();
   const rows = new Map(plans.map(plan => [plan.id, {
     plan: refreshPlanArtist(store.repo, plan), deleteBlocked: false, stopsOnDelete: false,
   } as PlanDashboardRow]));
@@ -45,7 +52,28 @@ export function readPlanDashboard(store: CenterStore): PlanDashboardRow[] {
     if (run.state === 'blocked') row.stopsOnDelete = true;
     if (blocksDeletion) row.deleteBlocked = true;
   }
+  recordPhase?.('assemble', phaseStartedAt);
   return [...rows.values()];
+}
+
+export function readPlanDashboard(store: CenterStore, recordPhase?: (label: string, startedAt: number) => void): PlanDashboardRow[] {
+  const phaseStartedAt = performance.now();
+  const plans = store.all('plan').filter(isPlanCenterDefinition);
+  recordPhase?.('definitions', phaseStartedAt);
+  return readPlanDashboardRows(store, plans, recordPhase);
+}
+
+export function readPlanDashboardPage(store: CenterStore, page: number, query: string,
+  recordPhase?: (label: string, startedAt: number) => void): PlanDashboardPage {
+  const phaseStartedAt = performance.now();
+  const result = store.dashboardPlanPage(query, page, planDashboardPageSize);
+  recordPhase?.('definitions', phaseStartedAt);
+  return {
+    rows: readPlanDashboardRows(store, result.plans, recordPhase),
+    page: result.page,
+    pageSize: planDashboardPageSize,
+    total: result.total,
+  };
 }
 
 export function readPlanHistory(store: CenterStore, id: string): PlanCenterHistory {
@@ -99,11 +127,10 @@ export function readPlanRunDetail(s: Studio, store: CenterStore, runId: string):
   const execution = readPlanExecutionStatus(s, [run], items, run);
   const fanqieCleanup = s.mode === 'production' ? fanqieDirectoryCleanupStatus(s.root, run) : undefined;
   const fanqieDiagnostics = s.mode === 'production' && !!fanqieDirectoryDiagnostics(s.root, run);
-  const workPicker = run.snapshot.outputs.music && run.snapshot.music.route === 'manual' && items.some(item => !item.workId);
   const catalog = execution.publication.length ? planCatalog(s.repo) : undefined;
   const stageAttempts=store.all('stage',scope).map(attempt=>({...attempt,observations:attempt.observations?.map(observation=>({...observation,evidenceId:redactPlanEvidenceId(observation.evidenceId)}))}));
   return { run, items, execution, fanqieCleanup, fanqieDiagnostics, stageAttempts, publishAttempts: store.all('publish', scope),
-    catalog: workPicker ? { ...catalog, works: planAssetsCatalog(s, run.snapshot.artistId) } : catalog };
+    catalog };
 }
 
 function redactPlanEvidenceId(value:string) {

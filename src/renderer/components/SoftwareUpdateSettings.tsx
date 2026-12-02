@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useStudioRequest } from "../context";
 import type { AppUpdateStatus } from "../../shared/app-update";
+import { isRendererQueryCancelled } from "../query-scheduler";
 
 const stateLabels: Record<AppUpdateStatus["state"], string> = {
   unsupported: "此运行方式不支持客户端内更新。",
@@ -20,13 +21,13 @@ export default function SoftwareUpdateSettings() {
   const [message, setMessage] = useState("");
   const [installing, setInstalling] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (automatic = false) => {
     try {
-      const value = await request("appUpdate.status") as AppUpdateStatus;
+      const value = await request("appUpdate.status", {}, automatic ? "automatic" : "interactive") as AppUpdateStatus;
       setStatus(value);
       setMessage("");
-    } catch {
-      setMessage("暂时无法读取更新状态。请重开配置中心后重试。");
+    } catch (error) {
+      if (!isRendererQueryCancelled(error)) setMessage("暂时无法读取更新状态。请重开配置中心后重试。");
     }
   }, [request]);
 
@@ -36,7 +37,7 @@ export default function SoftwareUpdateSettings() {
 
   useEffect(() => {
     if (status?.state !== "checking" && status?.state !== "downloading" && status?.state !== "initializing") return;
-    const timer = window.setInterval(() => void refresh(), 1200);
+    const timer = window.setInterval(() => void refresh(true), 1200);
     return () => window.clearInterval(timer);
   }, [refresh, status?.state]);
 

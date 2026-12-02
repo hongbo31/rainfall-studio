@@ -3,7 +3,7 @@ import {
   puleCreateUrl, puleDownloadRetryLimit, puleDownloadTimeoutMs, puleOrigin,
   type PuleCharge, type PuleScope, type PuleSessionState, type PuleStart, type PuleStep, type PuleVersion,
 } from "../shared/pule-browser";
-import type { PuleBrowserReceiptLookup, PuleBrowserReceiptMatch } from "../shared/plan-pule";
+import type { PlanPuleSunoRows, PuleBrowserReceiptLookup, PuleBrowserReceiptMatch } from "../shared/plan-pule";
 import { inspectPuleSession, puleSignInControl, puleSignInDialog } from "./pule-session";
 import { repairPuleCreateDisplay } from "./pule-page-recovery";
 import { preparePuleWave, receivePuleWave } from "./pule-wav-transfer";
@@ -16,11 +16,11 @@ type UseDownloadRetry = (version: PuleVersion) => boolean;
 export type PulePageHooks = {
   guard: () => void | Promise<void>;
   validateAudio: () => void;
-  step: (step: PuleStep) => void;
+  step: (step: PuleStep) => void | Promise<void>;
   approveCover: (credits: number) => Promise<void>;
   beforeCharge: (kind: PuleCharge, credits?: number, beforeSongIds?: string[]) => void | Promise<void>;
   beforeGeneration?: () => Promise<void>;
-  identify: (ids: string[]) => void | Promise<void>;
+  identify: (ids: string[], sunoRows?: PlanPuleSunoRows) => void | Promise<void>;
   useDownloadRetry?: UseDownloadRetry;
   audioProgress?: (phase: "preparing" | "downloading", version: PuleVersion) => Promise<void>;
   saveWave: (version: PuleVersion, songId: string, download: Download, title: string, deadline?: number) => Promise<void>;
@@ -196,9 +196,9 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   const time = { ...productionTimeouts, ...timeouts };
   page.setDefaultTimeout(time.control);
   let currentStep: PuleStep = "opening";
-  const step = (value: PuleStep) => {
+  const step = async (value: PuleStep) => {
     currentStep = value;
-    hooks.step(value);
+    await hooks.step(value);
   };
   const unavailableControlCode = () => `PULE_${currentStep.toUpperCase()}_CONTROL_UNAVAILABLE`;
   const button = (name: string | RegExp, scope: Page | Locator = page) =>
@@ -278,7 +278,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       } else if (current === "login_required" && state === current && !signingIn) {
         signingIn = true;
         deadline = Date.now() + time.login;
-        step("login");
+        await step("login");
         await openLogin();
       }
       state = current;
@@ -370,6 +370,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
 
   // Open the selected account's task page, wait for the signed-in UI and enter custom mode.
   await hooks.guard();
+  await step("opening");
   await openCreate();
   const customMode = visible(page.getByRole("tab", { name: "自定义模式", exact: true }));
   await waitForCreate(customMode);
@@ -379,7 +380,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     if (input.mode === "cover") {
       if (!input.audioPath) throw Error("PULE_AUDIO_REQUIRED");
       hooks.validateAudio();
-      step("upload");
+      await step("upload");
       await click(button("上传音频"));
       await click(button(/版权歌曲上传/u, dialogs));
       const choose = await one(button("选择音频文件", dialogs));
@@ -393,7 +394,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       await click(button("保存", dialogs));
       const cover = button("翻唱此歌曲");
       let previousCovers: ElementHandle[] = [];
-      step("processing");
+      await step("processing");
       try {
         await submit("processing", button(processing), async () => { previousCovers = await cover.elementHandles(); });
         const readyCover = await until(async () => {
@@ -424,7 +425,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     }
 
     // Set instrumental mode or the configured voice, then verify the form retained each input.
-    step("form");
+    await step("form");
     const instrumental = await one(visible(page.getByRole("switch", { name: "纯音乐", exact: true })),
       "PULE_INSTRUMENTAL_CONTROL_UNAVAILABLE");
     if (await instrumental.isChecked() !== input.instrumental) {
@@ -488,7 +489,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     let previousFirstTitle: string | undefined;
     let planBeforeSongIds: string[] | undefined;
     // Capture the first displayed title and existing song IDs immediately before submission.
-    step("generation");
+    await step("generation");
     await hooks.beforeGeneration?.();
     await submit("generation", makeSong, async () => {
       const snapshot = await until(async () => {
@@ -616,7 +617,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   if (takeB && input.alternateTitle && input.alternateTitle !== takeB[1].title) {
     const second = takeB[1];
     // Scroll the second song's menu to Rename, then confirm the same song shows the saved title.
-    step("rename");
+    await step("rename");
     const rename = await openSongAction(second, renameAction, "PULE_RENAME_UNAVAILABLE");
     await rename.scrollIntoViewIfNeeded({ timeout: time.control });
     await click(rename, "PULE_RENAME_UNAVAILABLE");
@@ -680,7 +681,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   let coverFailure: Error | undefined;
   const downloadOwners = new Map<string, string>();
   for (const [index, [version, song]] of takes.entries()) {
-    step("download");
+    await step("download");
     await hooks.audioProgress?.("preparing", version);
     if (await downloadDialog.count()) throw Error("PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
     const selected = await openSongAction(song, wavAction, "PULE_DOWNLOAD_UNAVAILABLE");
@@ -707,7 +708,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       throw error;
     });
     if (phase?.kind !== "download" || phase.includeCovers) {
-      step("cover");
+      await step("cover");
       try {
         await hooks.generateCover(version, song.id, song.title);
       } catch (error) {

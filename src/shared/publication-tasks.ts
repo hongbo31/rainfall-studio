@@ -24,8 +24,15 @@ export const PublicationTaskToggleSchema = z.strictObject({ id, expectedRevision
 export const PublicationTaskDeleteSchema = z.strictObject({ id, expectedRevision: revision });
 export const PublicationTaskIdSchema = z.strictObject({ id });
 export const PublicationTaskListSchema = z.strictObject({ expandedTaskId: id.optional() });
+export const PublicationTaskPageRequestSchema = z.strictObject({
+  query: z.string().max(120).default(""), status: z.string().max(40).default(""),
+  page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(50),
+});
+export const PublicationTaskProgressSchema = PublicationTaskIdSchema;
 export const publicationTaskSchemas: Record<string, z.ZodType> = {
   "publicationTasks.list": PublicationTaskListSchema, "publicationTasks.save": PublicationTaskSaveSchema,
+  "publicationTasks.page": PublicationTaskPageRequestSchema, "publicationTasks.plans": z.strictObject({}),
+  "publicationTasks.progress": PublicationTaskProgressSchema,
   "publicationTasks.start": PublicationTaskStartSchema, "publicationTasks.toggle": PublicationTaskToggleSchema,
   "publicationTasks.delete": PublicationTaskDeleteSchema, "publicationTasks.stop": PublicationTaskIdSchema,
   "publicationTasks.history": PublicationTaskIdSchema,
@@ -44,13 +51,22 @@ export function publicationTaskNeedsPlanConfirmation(task: PublicationTask, plan
 }
 export type PublicationDispatch = { tmeIds: string[]; fanqieIds: string[] };
 export type PublicationRunState = "running" | "waiting" | "action_required" | "completed" | "partial" | "failed" | "stopped";
+export type PublicationTaskLogKind = "task" | "plan" | "item" | "step" | "publication";
+export type PublicationTaskRunLog = {
+  id?: string; at: string; state: PublicationRunState; detail: string; kind?: PublicationTaskLogKind;
+  planId?: string; planRunId?: string; itemId?: string; itemOrdinal?: number; itemTitle?: string; stage?: string;
+};
+export type PublicationTaskActivity = Omit<PublicationTaskRunLog, "id" | "state"> & {
+  sourceId: string; fingerprint: string;
+};
 export type PublicationTaskRun = {
   id: string; taskId: string; requestId: string; source: "manual" | "scheduled";
   snapshot: PublicationTask; plans: PublicationPlan[]; linked: { id: string; planId: string; owned: boolean }[];
   planFailures?: { planId: string; reason: string }[];
   skippedPlanIds?: string[];
+  deferredPlanIds?: string[];
   dispatch?: PublicationDispatch; state: PublicationRunState; detail: string; startedAt: string; updatedAt: string;
-  logs: { at: string; state: PublicationRunState; detail: string }[];
+  logs: PublicationTaskRunLog[];
 };
 export type PublicationPlanStage = (
   Pick<PlanCenterStageAttempt, "id" | "stage" | "state" | "reason"> |
@@ -69,7 +85,12 @@ export type PublicationTaskList = {
   tasks: { task: PublicationTask; run?: Omit<PublicationTaskRun, "snapshot" | "logs">; planProgress?: PublicationPlanProgress[] }[];
   plans: PublicationPlan[];
 };
+export type PublicationTaskPage = Omit<PublicationTaskList, "plans"> & {
+  plans: PublicationPlan[]; total: number; page: number; pageSize: number;
+};
 export const publicationRunKey = "publication-task:run:";
+export const publicationRunLogKey = "publication-task:execution-log:";
+export const publicationRunActivityCursorKey = "publication-task:activity-cursor:";
 export const publicationTaskKey = "publication-task:definition:";
 export function publicationRunActive(state?: PublicationRunState) {
   return state === "running" || state === "waiting" || state === "action_required";

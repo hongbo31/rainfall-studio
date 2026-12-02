@@ -3,7 +3,7 @@ import { hash } from "./database";
 import {publicationPayload} from './publication-payload';
 export function materialEntries(studio: Studio, batchId: string) {
   const batch = studio.get("batches", batchId),
-    units = studio.all("units").filter((u) => u.batchId === batchId);
+    units = studio.repo.rowsForBatch("units", batchId);
   if (!units.length) throw Error("BATCH_EMPTY");
   const files: { name: string; file?: string; text?: string }[] = [
     {

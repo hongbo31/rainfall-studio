@@ -17,15 +17,56 @@ export class CenterStore {
     const value=this.repo.maybe('settings',this.key(kind,id))?.value;
     return value===undefined ? undefined : this.validate(kind,value);
   }
+  getMany<K extends keyof Entities>(kind:K,ids:readonly string[]):Entities[K][] {
+    if(!ids.length)return [];
+    return this.repo.settingsByIds([...new Set(ids)].map(id=>this.key(kind,id)))
+      .map(row=>this.validate(kind,row.value)) as Entities[K][];
+  }
   all<K extends keyof Entities>(kind:K, scope?: { field: 'planId' | 'runId' | 'createdByRunId' | 'reason' | 'state'; values: readonly string[] }):Entities[K][] {
     const prefix=`plan-center:${kind}:`;
+    if(scope&&['item','stage','publish'].includes(kind)&&scope.field==='runId')
+      return this.repo.planCenterRowsByRunIds(kind as 'item'|'stage'|'publish',scope.values).map(row=>this.validate(kind,row.value)) as Entities[K][];
+    if(scope&&kind==='album'&&scope.field==='createdByRunId')
+      return this.repo.planCenterRowsByRunIds('album',scope.values).map(row=>this.validate(kind,row.value)) as Entities[K][];
+    if(kind==='run'&&scope?.field==='state'&&['running','waiting','blocked','stopping'].every(state=>scope.values.includes(state))&&scope.values.length===4)
+      return this.repo.activePlanCenterRuns().map(r=>this.validate(kind,r.value)) as Entities[K][];
     const filter=scope && {path:'$.value.'+scope.field,values:scope.values};
     return this.repo.settingsByPrefix(prefix,filter).map(r=>this.validate(kind,r.value));
+  }
+  itemForWork(workId:string):PlanCenterItem|undefined {
+    const row=this.repo.planCenterItemForWork(workId);
+    return row ? this.validate('item',row.value) : undefined;
+  }
+  stagesForRunItem(runId:string,itemId:string):PlanCenterStageAttempt[] {
+    return this.repo.planCenterStageRowsByRunItem(runId,itemId).map(row=>this.validate('stage',row.value));
+  }
+  dashboardRuns(planIds:readonly string[]):PlanCenterRun[] {
+    return this.repo.planCenterDashboardRuns(planIds).map(r=>this.validate('run',r.value));
+  }
+  dashboardPlanPage(query:string,page:number,limit:number) {
+    const result=this.repo.planCenterDefinitionPage(query,page,limit);
+    return {plans:result.rows.map(row=>this.validate('plan',row.value)),page:result.page,total:result.total};
+  }
+  creationPlans():PlanCenterPlan[] {
+    return this.repo.planCenterCreationPlans().map(row=>this.validate('plan',row.value));
+  }
+  latestCreationRuns(planIds:readonly string[]):PlanCenterRun[] {
+    return this.repo.latestPlanCenterCreationRuns(planIds).map(row=>this.validate('run',row.value));
+  }
+  runByRequestId(requestId:string):PlanCenterRun|undefined {
+    const row=this.repo.planCenterRunByRequestId(requestId);
+    return row ? this.validate('run',row.value) : undefined;
+  }
+  activeRunsForPlan(planId:string):PlanCenterRun[] {
+    return this.repo.activePlanCenterRunsByPlanId(planId).map(row=>this.validate('run',row.value));
   }
   put<K extends keyof Entities>(kind:K,value:Entities[K]):Entities[K] {
     const parsed=this.validate(kind,value);this.repo.save('settings',{id:this.key(kind,parsed.id),value:parsed});return parsed;
   }
-  remove(kind:keyof Entities,id:string) {this.repo.db.prepare('DELETE FROM settings WHERE id=?').run(this.key(kind,id));}
+  remove(kind:keyof Entities,id:string) {
+    this.repo.db.prepare('DELETE FROM settings WHERE id=?').run(this.key(kind,id));
+    if(kind==='item'||kind==='run')this.repo.invalidatePublicationHistory();
+  }
   private validate<K extends keyof Entities>(kind:K,value:unknown):Entities[K] {
     if(kind in schemas)return (schemas[kind as keyof typeof schemas].parse(value)) as Entities[K];
     if(!value||typeof value!=='object'||!('id' in value))throw Error('CORRUPT_PLAN_CENTER_RECORD');

@@ -136,7 +136,7 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
             else {
               if (await failed.count()!==1) throw Error('FANQIE_COVER_RETRY_CONTROL_UNVERIFIED');
               await failed.hover();
-              control=page.locator('#songs_0_coverImage .upload-img-item-btns-replace-text').getByText('重新上传',{exact:true});
+              control=adapter.playwright.locator('#songs_0_coverImage .upload-img-item-btns-replace-text').getByText('重新上传',{exact:true});
               if (await control.count()!==1||!await control.isVisible()) throw Error('FANQIE_COVER_RETRY_CONTROL_UNVERIFIED');
             }
             retryAfterCropTimeout=false;

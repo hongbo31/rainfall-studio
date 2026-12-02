@@ -12,8 +12,47 @@ import { isPlanCenterDefinition, type PlanCenterItem, type PlanCenterPlan, type 
 import type { Repository, Row } from "./database";
 import { withArtistSnapshot } from "./generation-config";
 import type { Studio } from "./studio";
+import { sqliteFailureKind } from "./sqlite-diagnostics";
 
 const workflowArtistDetails = z.object({ profile: artistProfileSchema, secondSinger: secondSingerSchema.nullish() });
+
+function lyricSetupFailure(error: unknown, phase: string) {
+  const errorName = error instanceof Error ? error.name : "NonError";
+  const nativeCode = error instanceof Error && "code" in error && typeof error.code === "string" &&
+    /^[A-Z0-9_]{1,80}$/u.test(error.code) ? error.code : undefined;
+  const codedReason = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message)
+    ? error.message
+    : undefined;
+  const reason = codedReason ?? (errorName === "ZodError"
+    ? "LYRIC_JOB_SETUP_VALIDATION_FAILED"
+    : errorName === "TypeError"
+      ? "LYRIC_JOB_SETUP_RUNTIME_FAILED"
+      : "LYRIC_JOB_SETUP_FAILED");
+  const issues = errorName === "ZodError" && error && typeof error === "object" && "issues" in error
+    ? (error as { issues?: Array<{ path?: unknown }> }).issues
+    : undefined;
+  const validationPaths = Array.isArray(issues)
+    ? issues.slice(0, 3).map(issue => Array.isArray(issue.path)
+      ? issue.path.map(part => typeof part === "number" ? String(part) :
+        typeof part === "string" && /^[\w-]{1,80}$/u.test(part) ? part : "?").join(".")
+      : "").filter(Boolean)
+    : [];
+  const validationIssueCount = Array.isArray(issues) ? issues.length : undefined;
+  return {
+    reason,
+    diagnostic: {
+      kind: "lyric-local-setup",
+      phase,
+      errorClass: ["ZodError", "TypeError", "RangeError", "SyntaxError", "Error", "NonError"].includes(errorName)
+        ? errorName
+        : errorName.replace(/[^A-Za-z0-9]/gu, "").slice(0, 40) || "Error",
+      ...(validationIssueCount !== undefined ? { validationIssueCount } : {}),
+      ...(sqliteFailureKind(error) ? { sqliteFailureKind: sqliteFailureKind(error) } : {}),
+      ...(nativeCode ? { nativeCode } : {}),
+      ...(validationPaths.length ? { validationPaths } : {}),
+    },
+  };
+}
 
 function withWorkflowArtist(repo: Repository, plan: PlanCenterPlan, artist: Row, accountName: string,
   { profile, secondSinger }: z.infer<typeof workflowArtistDetails>): PlanCenterPlan {
@@ -60,7 +99,7 @@ export function withWorkflowMusicInputs(plan: PlanCenterPlan): PlanCenterPlan {
   const music = workflow.browserMusic ?? workflow.pule;
   if (!music) return plan;
   const inputs = plan.songType === "instrumental" ? withoutWorkflowLyrics(music.inputs) :
-    music.inputs.lyrics ? music.inputs : { ...music.inputs, lyrics: "lyrics" as const };
+    workflow.browserMusic?.creationMode === "text" || music.inputs.lyrics ? music.inputs : { ...music.inputs, lyrics: "lyrics" as const };
   if (inputs === music.inputs) return plan;
   if (workflow.browserMusic)
     return { ...plan, workflow: { ...workflow, browserMusic: { ...workflow.browserMusic, inputs } } };
@@ -72,8 +111,14 @@ export function planWorkflowMusicIssue(repo: Repository, plan: PlanCenterPlan) {
   if (!music) return;
   if (!music.accountId || repo.maybe("accounts", music.accountId)?.provider !== music.provider)
     return music.provider === "yourmusic" ? "WORKFLOW_PULE_ACCOUNT_REQUIRED" : "WORKFLOW_SUNO_CN_ACCOUNT_REQUIRED";
-  if (!workflowPuleInputsComplete(music.inputs, plan.songType === "instrumental"))
+  const textMode = music.provider === "suno_cn" && music.creationMode === "text";
+  const inputs = textMode
+    ? { ...music.inputs, style: music.inputs.style ?? music.inputs.inspiration }
+    : music.inputs;
+  if (!workflowPuleInputsComplete(inputs, plan.songType === "instrumental", !textMode))
     return plan.workflow?.pule ? "WORKFLOW_PULE_INPUTS_REQUIRED" : "WORKFLOW_MUSIC_INPUTS_REQUIRED";
+  if (textMode && !(music.inputs.style ?? music.inputs.inspiration))
+    return "WORKFLOW_SUNO_CN_INSPIRATION_REQUIRED";
 }
 
 export function authorizeGraphPlanExecution(plan: PlanCenterPlan, publish = false): PlanCenterPlan {
@@ -133,23 +178,26 @@ export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: s
     lyricJobId: jobId, lyricVersionId: version.id };
   // Validate mapped values while recording the lyric result, before a music attempt can be claimed.
   const music = workflowBrowserMusic(plan.workflow);
-  if (music) mappedMusicDraft(plan, music.inputs, material);
+  if (music) mappedMusicDraft(plan, music.inputs, material, music.creationMode !== "text");
   return material;
 }
 
 const puleDraftSchema = z.strictObject(puleSongFields);
-function mappedMusicDraft(plan: PlanCenterPlan, inputs: NonNullable<ReturnType<typeof workflowBrowserMusic>>["inputs"], material: Record<string, unknown>) {
+function mappedMusicDraft(plan: PlanCenterPlan, inputs: NonNullable<ReturnType<typeof workflowBrowserMusic>>["inputs"], material: Record<string, unknown>, requireLyrics = true) {
   const instrumental = plan.songType === "instrumental";
-  if (!workflowPuleInputsComplete(inputs, instrumental))
+  const effectiveInputs = requireLyrics
+    ? inputs
+    : { ...inputs, style: inputs.style ?? inputs.inspiration };
+  if (!workflowPuleInputsComplete(effectiveInputs, instrumental, requireLyrics))
     throw Error(plan.workflow?.pule ? "WORKFLOW_PULE_INPUTS_REQUIRED" : "WORKFLOW_MUSIC_INPUTS_REQUIRED");
   const fields = { title: material.title, alternateTitle: material.alternateTitle, style: material.musicPrompt, lyrics: material.lyrics };
   const draft = puleDraftSchema.safeParse({
-    title: fields[inputs.title!],
-    ...(inputs.alternateTitle ? { alternateTitle: fields[inputs.alternateTitle] } : {}),
-    style: fields[inputs.style!],
-    lyrics: instrumental ? "" : fields[inputs.lyrics!],
+    title: fields[effectiveInputs.title!],
+    ...(effectiveInputs.alternateTitle ? { alternateTitle: fields[effectiveInputs.alternateTitle] } : {}),
+    style: fields[effectiveInputs.style!],
+    lyrics: instrumental || !requireLyrics ? "" : fields[effectiveInputs.lyrics!],
   });
-  if (!draft.success || !instrumental && !draft.data.lyrics.trim())
+  if (!draft.success || requireLyrics && !instrumental && !draft.data.lyrics.trim())
     throw Error(plan.workflow?.pule ? "WORKFLOW_PULE_INPUT_VALUE_INVALID" : "WORKFLOW_MUSIC_INPUT_VALUE_INVALID");
   return draft.data;
 }
@@ -173,7 +221,7 @@ export function workflowCreationDraft(run: PlanCenterRun, item: PlanCenterItem) 
   const gender = run.snapshot.workflowSnapshot?.artist.gender ??
     (run.snapshot.workflow?.graph ? run.snapshot.artistSnapshot?.defaults.voice : undefined);
   const music = workflowBrowserMusic(run.snapshot.workflow);
-  const fields = music ? mappedMusicDraft(run.snapshot, music.inputs, material) : {
+  const fields = music ? mappedMusicDraft(run.snapshot, music.inputs, material, music.creationMode !== "text") : {
     title: material.title, lyrics: run.snapshot.songType === "instrumental" ? "" : material.lyrics, style: material.musicPrompt,
     ...(material.alternateTitle ? { alternateTitle: material.alternateTitle } : {}),
   };
@@ -223,10 +271,14 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
     if (!("id" in attempt) || typeof attempt.id !== "string" || !("ordinal" in attempt) ||
         typeof attempt.ordinal !== "number" || attempt.state !== "dispatching") return;
     const { id: attemptId, ordinal } = attempt;
+    let setupPhase = "workflow-precheck";
     try {
       const issue = planWorkflowIssue(s.repo, run.snapshot, "run");
       if (issue) throw Error(issue);
       const { artistSnapshot, workflowSnapshot, routeSnapshot } = run.snapshot;
+      setupPhase = "route-snapshot-readback";
+      if (!artistSnapshot || !workflowSnapshot || !routeSnapshot?.text.profileId || !routeSnapshot.text.profileRevision)
+        throw Error("LYRIC_PLAN_SNAPSHOT_INCOMPLETE");
       const text = routeSnapshot!.text;
       const previous = ordinal > 1
         ? center.list().stageAttempts.findLast(row => row.runId === run.id && row.itemId === item.id &&
@@ -237,6 +289,7 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
           run.snapshot.songType === "vocal" && canResumeLyricResponse(previous.reason))
         ? { jobId: previous.externalTaskId, attemptId: previous.id } : undefined;
       s.repo.transaction(() => {
+        setupPhase = "lyric-job-initialize";
         const job = s.lyricWritingService().startForPlan({
           id: randomUUID(), mode: workflow.mode, inspiration: workflow.inspiration, artistId: run.snapshot.artistId,
           expectedSongType: run.snapshot.songType, profileId: text.profileId, profileRevision: text.profileRevision,
@@ -245,11 +298,12 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
           ...artistSnapshot!, profile: workflowSnapshot!.artist,
           promptTemplateId: workflowSnapshot!.template?.id,
         });
+        setupPhase = "link-lyric-job-to-attempt";
         center.record({ attemptId, status: "waiting", externalTaskId: job.id });
       });
     } catch (error) {
-      const reason = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : "TEXT_CONFIGURATION_REQUIRED";
-      center.record({ attemptId, status: "failed", reason });
+      const failure = lyricSetupFailure(error, setupPhase);
+      center.record({ attemptId, status: "failed", reason: failure.reason, result: { localSetupDiagnostic: failure.diagnostic } });
     }
   });
 }

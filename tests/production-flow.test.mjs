@@ -1194,6 +1194,27 @@ function inboxStart(x, patch = {}) {
   x.service.enable({ id: p.id, expectedRevision: p.revision });
   return { id, draftId, p };
 }
+test("inbox evaluation tick reads only indexed, eligible candidates for its artist", (t) => {
+  const x = setup(t), seed = inboxStart(x);
+  for (let index = 0; index < 1_000; index++)
+    x.repo.save("textCandidates", {
+      id: `unrelated-inbox-${index}`,
+      itemKey: `unrelated-inbox-key-${index}`,
+      artistId: `unrelated-artist-${index}`,
+      source: { channelId: "unrelated-channel" },
+      isCurrent: true,
+      lineageState: "complete",
+      localCheck: { status: "pending" },
+      evaluationState: "model_pending",
+    });
+  const all = x.repo.all.bind(x.repo);
+  x.repo.all = (table) => {
+    assert.notEqual(table, "textCandidates", "evaluation tick must not decode the full candidate table");
+    return all(table);
+  };
+  x.service.tick();
+  assert.equal(x.service.list().runs.filter((run) => run.inboxCandidateId === seed.id).length, 1);
+});
 function evaluationReceipt(claim, level = 80, invalid = false) {
   const request = claim.task.request;
   const phrase = request.pair.lyrics

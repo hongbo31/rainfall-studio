@@ -46,6 +46,9 @@ test("creation center lists recordings without parent rows and opens each versio
     const replies = {
       snapshot: data,
       runtime: {},
+      "works.summary": { total: data.works.length, audioA: data.works.filter(work => work.assets.audio_A).length, recent: data.works.slice().reverse().slice(0, 3) },
+      "works.page": { items: data.works.slice().reverse(), nextCursor: null },
+      "works.readMany": [],
       "apiProfile.list": [],
       "generationConfig.read": { roles: { image: null, music: null } },
       "creationTasks.taskStatus": [
@@ -56,6 +59,11 @@ test("creation center lists recordings without parent rows and opens each versio
     };
     window.rainfall = {
       call: async (method, input) => {
+        if (method === "work.read") {
+          const work = data.works.find(item => item.id === input.id);
+          if (!work) throw Error("NOT_FOUND");
+          return { ok: true, value: work };
+        }
         if (method === "publish.selection.save") {
           window.testPublishSelection = input;
           return { ok: true, value: input };

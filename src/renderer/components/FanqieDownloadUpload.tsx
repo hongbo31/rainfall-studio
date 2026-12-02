@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { defaultFanqieDirectoryPreferences, fanqieDirectoryPreferencesSchema, fanqieDownloadIssues, isFanqieDownloadActive,
   type FanqieDownloadBatch, type FanqieDownloadBatchItem, type FanqieDownloadPreview, type FanqieSignatureStage } from "../../shared/fanqie-downloads";
 import FanqieBatchFields, { type FanqieBatchDraft } from "./FanqieBatchFields";
+import { rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
 
 const batchStatus = {
   uploading: "正在上传",
@@ -25,10 +26,22 @@ const itemStatus: Record<FanqieDownloadBatchItem["state"], string> = {
   needs_review: "待核对",
   failed: "未上传",
 };
-const issueText = (issue: string, title?: string) => {
+const issueText = (issue: string, title?: string, state?: FanqieDownloadBatchItem["state"], missingArtistName?: string) => {
+  const safeArtistName = missingArtistName?.replace(/[\u0000-\u001f\u007f]/gu, " ").trim().slice(0, 80);
+  if (issue === "FANQIE_ARTIST_NAME_NOT_FOUND" && safeArtistName)
+    return `番茄合作艺人列表中找不到对应署名“${safeArtistName}”。`;
   const message = fanqieDownloadIssues[issue] ?? "请打开番茄账号窗口核对当前步骤。";
-  return issue === "FANQIE_COVER_READBACK_REQUIRED" && title ? `歌曲《${title}》：${message}` : message;
+  if (title && ["FANQIE_AUDIO_JOB_PENDING", "FANQIE_DUPLICATE_AUDIO_PENDING", "FANQIE_AUDIO_ALREADY_RECORDED"].includes(issue)) {
+    const action = issue === "FANQIE_AUDIO_ALREADY_RECORDED" ? "已找到投稿记录，按已投稿处理" :
+      state === "skipped" ? "本首已跳过" :
+      issue === "FANQIE_AUDIO_JOB_PENDING" && state === "needs_review" ? "本首待核对；确认未投稿后可单独重试" : "本首待核对";
+    return `歌曲《${title}》：${message}${action}；其他可上传歌曲照常处理。`;
+  }
+  return title && ["FANQIE_COVER_READBACK_REQUIRED", "FANQIE_DOWNLOAD_COVER_REQUIRED"].includes(issue)
+    ? `歌曲《${title}》：${message}` : message;
 };
+const uploadErrorText = (code: string, message: string) => code === "FANQIE_ARTIST_NAME_NOT_FOUND"
+  ? message : fanqieDownloadIssues[code] ?? message;
 
 export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId: string; onBusy: (busy: boolean) => void }) {
   const [preview, setPreview] = useState<FanqieDownloadPreview>();
@@ -49,7 +62,7 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
     setConsent(false);
     void window.rainfall.fanqieUpload("previewDownloads", { accountId }).then(reply => {
       if (!current) return;
-      if (!reply.ok) throw Error(fanqieDownloadIssues[reply.error.code] ?? reply.error.message);
+      if (!reply.ok) throw Error(uploadErrorText(reply.error.code, reply.error.message));
       const value: FanqieDownloadPreview = reply.value;
       setPreview(value);
       if (value.batch !== undefined) setBatch(value.batch);
@@ -66,7 +79,8 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
     if (!running) return;
     let current = true;
     const timer = setInterval(() => {
-      void window.rainfall.fanqieCatalog("status", { accountId }).then(reply => {
+      const input = { accountId };
+      void scheduleRendererQuery(rendererQueryRpcKey("production", "fanqieCatalog.status", input), () => window.rainfall.fanqieCatalog("status", input), true).promise.then(reply => {
         if (current && reply.ok) setProgress(reply.value.progress ?? "");
       }).catch(() => undefined);
     }, 1000);
@@ -77,7 +91,7 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
     if (busy || !batch?.hasDiagnostics || batch.state === "complete" && !batch.cleanupPending) return;
     let current = true;
     const timer = setInterval(() => {
-      void window.rainfall.fanqieUpload("downloadStatus", { accountId }).then(reply => {
+      void scheduleRendererQuery(`fanqieUpload.downloadStatus:${accountId}`, () => window.rainfall.fanqieUpload("downloadStatus", { accountId }), true).promise.then(reply => {
         if (!current || !reply.ok || reply.value?.id !== batch.id) return;
         const updated: FanqieDownloadBatch = reply.value;
         setBatch(updated);
@@ -99,16 +113,50 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
     if (item.issue) counts[item.issue] = (counts[item.issue] ?? 0) + 1;
     return counts;
   }, {}) ?? {};
+  const blockedMessage = (issue: string) => {
+    if (!preview) return fanqieDownloadIssues[issue] ?? issue;
+    if (issue === "FANQIE_ARTIST_NAME_NOT_FOUND") {
+      const names = [...new Set(preview.items.filter(item => item.issue === issue)
+        .map(item => item.singer.replace(/[\u0000-\u001f\u007f]/gu, " ").trim()).filter(Boolean))];
+      const visibleNames = names.slice(0, 5);
+      const missingArtistName = names.length > visibleNames.length
+        ? `${visibleNames.join("、")}等${names.length}位` : visibleNames.join("、");
+      return issueText(issue, undefined, undefined, missingArtistName);
+    }
+    if (issue === "FANQIE_DOWNLOAD_COVER_REQUIRED") {
+      const missing = preview.items.filter(item => item.issue === issue);
+      const titleCounts = new Map<string, number>();
+      for (const item of missing) {
+        const title = item.title.replace(/[\u0000-\u001f\u007f]/gu, " ").trim().slice(0, 100);
+        titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
+      }
+      const names = missing.map(item => {
+        const title = item.title.replace(/[\u0000-\u001f\u007f]/gu, " ").trim().slice(0, 100) || "未命名歌曲";
+        const audioName = item.audioName.replace(/[\u0000-\u001f\u007f]/gu, " ").trim().slice(0, 120);
+        return titleCounts.get(title) === 1 ? `《${title}》` : `《${title}》（${audioName}）`;
+      });
+      const visibleNames = names.slice(0, 5);
+      const more = names.length > visibleNames.length ? `等另外 ${names.length - visibleNames.length} 首` : "";
+      return `缺少对应的 JPG 或 PNG 封面：${visibleNames.join("、")}${more}。`;
+    }
+    return fanqieDownloadIssues[issue] ?? issue;
+  };
   const count = settings.success ? Math.min(ready, settings.data.limit) : 0;
   const active = isFanqieDownloadActive(batch);
   const cleanupBatch = batch?.state === "needs_review" &&
     (batch.issue === "FANQIE_DOWNLOAD_CLEANUP_FAILED" || batch.issue === "FANQIE_DOWNLOAD_CLEANUP_PENDING") ? batch : null;
+  const reconcileBatch = batch && !cleanupBatch && (batch.state === "needs_review" ||
+    batch.state === "complete" && batch.items.some(item => item.state === "skipped" &&
+      ["FANQIE_AUDIO_JOB_PENDING", "FANQIE_DUPLICATE_AUDIO_PENDING"].includes(item.issue ?? ""))) ? batch : null;
   const canConfirm = !loading && !running && !active && !!preview &&
-    !preview.rootIssue && settings.success && (!!cleanupBatch || !preview.configurationRequired && count > 0);
+    !preview.rootIssue && settings.success && (!!cleanupBatch || !!reconcileBatch || !preview.configurationRequired && count > 0);
   const signature = batch?.state === "awaiting_signature" && batch.signatureStage ? signatureStatus[batch.signatureStage] : undefined;
 
-  const run = async () => {
+  const run = async (retryUnsubmitted?: FanqieDownloadBatchItem) => {
     if (flight.current || !canConfirm || !consent || !preview || !settings.success) return;
+    if (retryUnsubmitted && !window.confirm(
+      `请先在番茄账号核对原任务。确认官网没有《${retryUnsubmitted.title}》后，才会重新上传；如果官网已有作品，请取消并先核对回执。`,
+    )) return;
     flight.current = true;
     setBusy(true);
     setConsent(false);
@@ -116,15 +164,17 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
     setError("");
     onBusy(true);
     try {
-      const reply = cleanupBatch
+      const targetBatch = cleanupBatch ?? reconcileBatch;
+      const reply = targetBatch
         ? await window.rainfall.fanqieUpload("reconcileDownloads", {
-          accountId, batchId: cleanupBatch.id, preferences: settings.data,
+          accountId, batchId: targetBatch.id, preferences: settings.data,
+          ...(retryUnsubmitted ? { retryUnsubmittedId: retryUnsubmitted.id, confirmUnsubmitted: true } : {}),
         })
         : await window.rainfall.fanqieUpload("publishDownloads", {
           accountId, fingerprint: preview.fingerprint, consent: true, ...settings.data,
           ...(previousBatch ? { replaceBatchId: previousBatch.id } : {}),
         });
-      if (!reply.ok) throw Error(fanqieDownloadIssues[reply.error.code] ?? reply.error.message);
+      if (!reply.ok) throw Error(uploadErrorText(reply.error.code, reply.error.message));
       setBatch(reply.value);
       setScan(value => value + 1);
     } catch (cause) {
@@ -140,7 +190,7 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
   const showDiagnostics = async (scanOnly = false) => {
     try {
       const reply = await window.rainfall.fanqieUpload("openDownloadDiagnostics", { accountId, scan: scanOnly });
-      if (!reply.ok) throw Error(fanqieDownloadIssues[reply.error.code] ?? reply.error.message);
+      if (!reply.ok) throw Error(uploadErrorText(reply.error.code, reply.error.message));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : issueText("FANQIE_DIAGNOSTICS_OPEN_FAILED"));
     }
@@ -160,7 +210,9 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
         <input type="checkbox" checked={consent} disabled={!canConfirm} onChange={event => setConsent(event.target.checked)} />
         确认本批及后续批次的发布权、AI 标注、歌手和歌词已核对，允许生成待签合同
       </label>
-      <button type="submit" className="primary" disabled={!canConfirm || !consent}>执行上传</button>
+      <button type="submit" className="primary" disabled={!canConfirm || !consent}>
+        {cleanupBatch ? "重试回收" : reconcileBatch ? "核对投稿并继续" : "执行上传"}
+      </button>
     </form>
     {running && <p role="status">{progress || "正在上传本批歌曲…"}</p>}
     {error && <p className="notice" role="alert">{error}</p>}
@@ -180,14 +232,14 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
       </p>}
       {preview && !preview.rootIssue && !loading && preview.items.length > 0 && ready === 0 && <p className="notice" role="status">
         当前没有可安全投稿的歌曲：{Object.entries(blockedSummary).map(([issue, count]) =>
-          `${count} 首${fanqieDownloadIssues[issue] ?? issue}`).join("；") || "请重新扫描并查看逐首状态"}
+          `${count} 首${blockedMessage(issue)}`).join("；") || "请重新扫描并查看逐首状态"}
       </p>}
       {!!preview?.items.length && <ul className="fanqie-download-list" aria-label="扫描结果" tabIndex={0}>
         {preview.items.map(item => <li key={item.id}>
           <strong>{item.title}</strong><span>{item.singer}</span>
           <small title={item.folder}>{item.folder} / {item.audioName}</small>
           {item.release && <small>{item.release.musicType === "cover" ? "翻唱" : "原创"} · {item.release.songAttribute === "multi_version" ? "多版本" : "原版"} · {item.release.ai ? "AI 作品" : "非 AI 作品"}{item.release.proofRequired ? " · 需版权证明" : ""}</small>}
-          {item.issue && <small>{issueText(item.issue)}</small>}
+          {item.issue && <small>{issueText(item.issue, item.title, undefined, item.singer)}</small>}
         </li>)}
       </ul>}
     </section>
@@ -210,7 +262,9 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
         {batch.items.map(item => <li key={item.id}>
           <strong>{item.title}</strong><span>{item.singer}</span>
           <small>{item.round ? `第 ${item.round} 批 · ` : ""}{item.officialStatus ?? itemStatus[item.state]}{item.workId ? ` · 作品 ID ${item.workId}` : ""}</small>
-          {item.issue && <small>{issueText(item.issue, item.title)}</small>}
+          {item.issue && <small>{issueText(item.issue, item.title, item.state, item.singer)}</small>}
+          {reconcileBatch && item.state === "needs_review" && item.issue === "FANQIE_AUDIO_JOB_PENDING" &&
+            <button type="button" disabled={!consent || running} onClick={() => void run(item)}>官网确认未投稿并重试</button>}
         </li>)}
       </ul>
     </section>}

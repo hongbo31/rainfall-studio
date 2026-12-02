@@ -44,7 +44,7 @@ export async function prepareMaterialWork(s:Studio,raw:unknown){
  const source=service.list().sources.find(x=>x.id===material.sourceId);if(!source)throw Error('SOURCE_NOT_FOUND');
  const coverPath=fs.realpathSync(material.checks.cover.path),root=fs.realpathSync(source.root),relative=path.relative(root,coverPath);
  if(relative.startsWith('..')||path.isAbsolute(relative)||digest(coverPath)!==material.checks.cover.sha256)throw Error('FROZEN_COVER_CHANGED');
- let work=s.all('works').find(w=>w.materialGenerationJobId===jobId);
+ let work=s.repo.workByMaterialJobId(jobId)??undefined;
  if(!work)work=s.saveWork({title:material.title,artistId:job.artistId,story:'从只读素材列表导入',lyrics:material.lyrics,prompt:material.style,parameters:{},rights:'',ai:'unknown',materialId:material.id,materialRevision:material.revision,materialContentHash:material.contentHash,materialGenerationJobId:jobId,materialSourceKey:material.sourceKey},{kind:'generation_input',provider:'user-import'});
  if(!work)throw Error('MATERIAL_WORK_REQUIRED');
  const asset=await s.importFile(coverPath,'cover',work.id,()=>{if(digest(coverPath)!==material.checks.cover.sha256)throw Error('FROZEN_COVER_CHANGED');});

@@ -50,7 +50,7 @@ function PublicationPlatformCard({ node, platform, accounts, configuration }: {
         target: platform,
         accountId: next || null,
         expectedRevision: configuration?.revision ?? 0,
-      });
+      }, { refreshSnapshot: true });
       notify("默认发布账号已保存");
     } catch (cause) {
       if ((cause as { code?: string } | null)?.code === "REVISION_CONFLICT") {

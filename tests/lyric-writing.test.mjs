@@ -815,6 +815,23 @@ test("budget, model revision and interrupted dispatch prevent unapproved retries
   assert.throws(() => reopened.claim(next.id), /LYRIC_STATE_NOT_READY/);
 });
 
+test("the text adapter retries one confirmed pre-dispatch DNS failure", async t => {
+  const { service, input } = setup(t);
+  service.start(input);
+  const request = service.claim(input.id);
+  let attempts = 0;
+  const adapter = new ProviderTextAdapter({ credential: async () => "offline-test-token", request: async () => {
+    attempts++;
+    const error = Error("temporary DNS failure");
+    error.code = "EAI_AGAIN";
+    throw error;
+  } });
+  const result = await adapter.invoke(request);
+  assert.equal(attempts, 2);
+  assert.equal(result.status, "confirmed_unsent");
+  assert.equal(result.reason, "TEXT_DNS_TEMPORARY_FAILURE");
+});
+
 test("the existing text adapter runs the inspiration flow and stops after ten rewrites", async t => {
   const { service, input } = setup(t);
   assert.throws(() => service.start({ ...input, consent: false }));

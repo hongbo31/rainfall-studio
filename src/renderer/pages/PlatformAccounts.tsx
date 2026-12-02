@@ -8,6 +8,7 @@ import {
 } from "../../shared/platform-accounts";
 import { platformTargets, type PlatformConfiguration, type PlatformTarget } from "../../shared/platform-config";
 import { Badge, names, PageHead, useStudio } from "../context";
+import { isRendererQueryCancelled, rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
 import AccountBinding from "../components/AccountBinding";
 import ChoiceButtons from "../components/ChoiceButtons";
 import FanqieUploadAuthorization from "../components/FanqieUploadAuthorization";
@@ -49,7 +50,7 @@ function AccountDetails({ account, artists, status, onStatus }: {
   };
   const open = () =>
     act(async () => {
-      const next = await call("accountSession.open", scoped);
+      const next = await call("accountSession.open", scoped, { refreshSnapshot: false });
       onStatus(next);
     });
   const sync = () =>
@@ -67,7 +68,7 @@ function AccountDetails({ account, artists, status, onStatus }: {
         target,
         accountId: config?.accountId === account.id ? null : account.id,
         expectedRevision: config?.revision ?? 0,
-      }),
+      }, { refreshSnapshot: true }),
       "默认发布账号已更新",
     );
   const profile = status?.profile;
@@ -99,7 +100,7 @@ function AccountDetails({ account, artists, status, onStatus }: {
           )}
           {qishui && (
             <button type="button" disabled={!production || busy} onClick={() => void act(async () => {
-              onStatus(await call("accountSession.status", scoped));
+              onStatus(await call("accountSession.status", scoped, { refreshSnapshot: false }));
             })}>核对发布后台</button>
           )}
         </div>
@@ -213,7 +214,11 @@ export default function PlatformAccounts({
     const check = async () => {
       await Promise.all(ids.map(async accountId => {
         const read = sessionReads.current.get(accountId);
-        const result = await window.rainfall.call("accountSession.status", { accountId }).catch(() => undefined);
+        const input = { accountId };
+        const result = await scheduleRendererQuery(rendererQueryRpcKey(data.mode, "accountSession.status", input),
+          () => window.rainfall.call("accountSession.status", input), true).promise.catch(error =>
+            isRendererQueryCancelled(error) ? null : undefined);
+        if (result === null) return;
         if (active && sessionReads.current.get(accountId) === read) {
           setSessions(current => ({ ...current, [accountId]: result?.ok ? result.value : undefined }));
         }
@@ -233,7 +238,7 @@ export default function PlatformAccounts({
         provider,
         name: name.trim(),
         dailyLimit: 3,
-      });
+      }, { refreshSnapshot: true });
       setSelectedId(account.id);
       setSearch("");
       setName("");
@@ -249,7 +254,7 @@ export default function PlatformAccounts({
     setSaving(true);
     setError("");
     try {
-      await call("account.delete", { accountId: account.id, confirmed: true });
+      await call("account.delete", { accountId: account.id, confirmed: true }, { refreshSnapshot: true });
       setSession(account.id, undefined);
       setDeleting(undefined);
       if (selectedId === account.id) setSelectedId("");

@@ -97,7 +97,7 @@ const rosterForm = `<meta charset="utf-8"><style>
     };
   </script>`;
 
-test("artist creation uses the selected image model and the shared artist voice", t => {
+test("artist creation uses explicit gender for avatar type and the selected image model", t => {
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
   const account = randomUUID(), other = randomUUID(), artist = randomUUID();
@@ -120,7 +120,7 @@ test("artist creation uses the selected image model and the shared artist voice"
   const request = { ...identity, avatarImage };
   assert.deepEqual(resolveFanqieArtistCreation(studio, request), {
     singers: [{ version: "A", name: "歌手甲" }, { version: "B", name: "歌手乙" }], coverResolution: 1360,
-    avatarVoice: "male",
+    avatarType: "male",
     avatarProfile: { profileId: selectedProfile, expectedRevision: 3, modelId: avatarImage.modelId },
   });
   assert.equal(repo.get("settings", "api-profile:" + selectedProfile).modelId, "doubao-seedream-5-5-261028");
@@ -132,9 +132,9 @@ test("artist creation uses the selected image model and the shared artist voice"
   assert.throws(() => resolveFanqieArtistCreation(studio, { ...identity, avatarImage: { ...avatarImage, providerId: "zhipu_image" } }), /IMAGE_PROFILE_REQUIRED/);
   assert.throws(() => resolveFanqieArtistCreation(studio, { ...identity, avatarImage: { ...avatarImage, modelId: "glm-image" } }), /IMAGE_MODEL_REQUIRED/);
   repo.save("accountLocalArtists", { ...row, profile: { singer: "歌手甲" } });
-  assert.equal(resolveFanqieArtistCreation(studio, request).avatarVoice, "female");
+  assert.equal(resolveFanqieArtistCreation(studio, request).avatarType, "landscape");
   repo.save("accountLocalArtists", { ...row, profile: { ...row.profile, gender: "other" } });
-  assert.throws(() => resolveFanqieArtistCreation(studio, request), /FANQIE_ARTIST_AVATAR_VOICE_REQUIRED/);
+  assert.equal(resolveFanqieArtistCreation(studio, request).avatarType, "landscape");
 });
 
 test("the dedicated browser searches both versions, uploads only missing avatars, verifies receipts and closes its tab", async t => {
@@ -223,7 +223,7 @@ test("the dedicated browser searches both versions, uploads only missing avatars
   context.on("page", page => { if (menuCovered) page.setDefaultTimeout(1_500); });
   const originalPage = context.pages()[0];
   const avatarProfile = { profileId: randomUUID(), expectedRevision: 2, modelId: "doubao-seedream-5-0-pro-260628" };
-  const scope = { coverResolution: 1360, avatarVoice: "male", avatarProfile,
+  const scope = { coverResolution: 1360, avatarType: "male", avatarProfile,
     singers: [{ version: "A", name: "歌手甲" }, { version: "B", name: "现有歌手" }] };
   const run = (draft = scope) => broker.withArtistCreation(page => createFanqieArtists(draft, {
     ...page, assertSelection: async () => {},
@@ -299,7 +299,7 @@ test("the dedicated browser searches both versions, uploads only missing avatars
 
   verifyUid = accountId;
   deferRoster = false;
-  const newVersions = { ...scope, avatarVoice: "female",
+  const newVersions = { ...scope, avatarType: "female",
     singers: [{ version: "A", name: "新歌手甲" }, { version: "B", name: "新歌手乙" }] };
   await assert.rejects(run({ ...newVersions, coverResolution: 800 }), /FANQIE_ARTIST_AVATAR_RESOLUTION/);
   assert.equal(generated.length, 2);

@@ -44,10 +44,11 @@ export default function PlanAlbumOperations({
       t.album,
     ]),
   );
-  const refresh = async () => {
+  const refresh = async (automatic = false) => {
     const ticket = ++epoch.current;
+    const priority = automatic ? "automatic" : "interactive";
     const [s, t] = await Promise.all([
-      call("planAlbums.status"),
+      call("planAlbums.status", { runId: run.id }, priority),
       Promise.all(
         run.snapshot.publishTargets
           .filter((t) => t.enabled && t.accountId && hasPlanAlbumAdapter(t.platform))
@@ -57,8 +58,8 @@ export default function PlanAlbumOperations({
               accountId: target.accountId,
             };
             const [c, capabilities] = await Promise.all([
-              call("planAlbums.catalog", identity),
-              call("planAlbums.capabilities", identity),
+              call("planAlbums.catalog", identity, priority),
+              call("planAlbums.capabilities", identity, priority),
             ]);
             return [
               JSON.stringify([target.platform, target.accountId]),
@@ -78,7 +79,7 @@ export default function PlanAlbumOperations({
     setPreview(null);
     setAcknowledged(false);
     void refresh().catch((e) => setError(e.message));
-    const timer = setInterval(() => void refresh().catch(() => {}), 4000);
+    const timer = setInterval(() => void refresh(true).catch(() => {}), 4000);
     return () => {
       epoch.current++;
       clearInterval(timer);

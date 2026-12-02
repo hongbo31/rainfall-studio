@@ -176,6 +176,8 @@ export const SimplePublishingSchemas = {
     expectedRevision: z.number().int().nonnegative(),
   }),
   "publish.selection.save": PublishSelectionSchema,
+  "publish.simple.requests.list": z.strictObject({}),
+  "publish.simple.pendingTerms.list": z.strictObject({}),
   "publish.metadata.save": z.strictObject({workId:z.uuid(),expectedRevision:z.number().int().positive(),metadata:TmeAiPrepareMetadataSchema.omit({title:true})}),
   "publish.reconcile": z.strictObject({id:z.uuid()}),
   "publish.preview": publicationPreviewSchema,

@@ -99,7 +99,7 @@ export function watchCoverInbox(s:Studio,requestId:string,planItemId?:string):In
     '生图服务或外部工具也可将最终图片写入这里；request.json 内含本首提示词。',
   ].join('\r\n'));
   const manualGeneration=request.manualGeneration===true;
-  for(const row of s.repo.all('settings').filter(r=>r.id.startsWith(prefix)&&r.value?.workId===request.workId&&r.value?.state==='waiting'&&r.value.variant===request.variant&&r.value.planItemId===planItemId&&!!r.value.manualGeneration===manualGeneration))
+  for(const row of s.repo.settingsByPrefix(prefix,{path:'$.value.workId',values:[request.workId]}).filter(r=>r.value?.state==='waiting'&&r.value.variant===request.variant&&r.value.planItemId===planItemId&&!!r.value.manualGeneration===manualGeneration))
     s.save('settings',{...row,value:{...row.value,state:'superseded'}});
   const value:InboxEntry={requestId:request.id,workId:request.workId,directory,state:'waiting',expectedNames:names,createdAt:s.now().toISOString(),
     ...(request.variant?{variant:request.variant}:{}),...(planItemId?{planItemId}:{}),
@@ -107,11 +107,11 @@ export function watchCoverInbox(s:Studio,requestId:string,planItemId?:string):In
   saveEntry(s,value);return value;
 }
 export function coverInboxStatus(s:Studio,workId?:string):InboxEntry[]{
-  return s.repo.all('settings').filter(r=>r.id.startsWith(prefix)&&(!workId||r.value?.workId===workId)).map(r=>r.value);
+  return s.repo.settingsByPrefix(prefix,workId?{path:'$.value.workId',values:[workId]}:undefined).map(r=>r.value);
 }
 function activeCover(s:Studio,entry:InboxEntry,work:{assets?:{audio_A?:string;audio_B?:string}}){
  if(!entry.planItemId)return false;
- const center=s.planCenterService(),rows=center.list(),item=rows.items.find(row=>row.id===entry.planItemId&&row.workId===entry.workId);
+ const center=s.planCenterService(),rows=center.schedulerSnapshot(),item=rows.items.find(row=>row.id===entry.planItemId&&row.workId===entry.workId);
  const needsB=versionBCoverRequired(rows.runs.find(run=>run.id===item?.runId)?.snapshot,work);
  if(entry.variant?!needsB:needsB&&!work.assets?.audio_A)return false;
  const next=item&&center.next({runId:item.runId,itemId:item.id});
@@ -230,7 +230,7 @@ export async function scanCoverInbox(s:Studio){
       if(info.size>50*1024**2)throw Error('COVER_INBOX_FILE_TOO_LARGE');
       if(state.planItemId){
        const sha256=digest(file);
-       if(s.all('works').some(work=>work.id!==state.workId&&[work.assets?.cover,state.variant&&work.assets?.cover_B].some(id=>id&&s.repo.maybe('assets',id)?.sha256===sha256)))
+       if(s.repo.workHasCoverSha256(sha256,state.workId,!!state.variant))
         throw Error('COVER_INBOX_DUPLICATE_IMAGE');
       }
       const assertWaiting=()=>{

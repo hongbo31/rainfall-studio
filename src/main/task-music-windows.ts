@@ -6,6 +6,7 @@ import { inspectPuleSession } from "./pule-session";
 const scopeSchema = z.strictObject({ runId: z.uuid(), accountId: z.uuid(), provider: z.enum(["yourmusic", "suno_cn"]) });
 export type TaskMusicWindowScope = z.infer<typeof scopeSchema>;
 export type MusicWindowProvider = TaskMusicWindowScope["provider"];
+export type TaskMusicWindowOptions = { retainOnError?: boolean | (() => boolean) };
 export type BrowserLoginState = Awaited<ReturnType<BrowserContext["storageState"]>>;
 type TaskLogin = { storageState: BrowserLoginState; sessionStorage: [string, string][] };
 export type LaunchTaskMusicWindow = (provider: MusicWindowProvider, state?: BrowserLoginState, headless?: boolean) =>
@@ -86,7 +87,8 @@ export class TaskMusicWindows {
     }
   }
 
-  async withPage<T>(input: TaskMusicWindowScope, signal: AbortSignal, run: (page: Page) => Promise<T>) {
+  async withPage<T>(input: TaskMusicWindowScope, signal: AbortSignal, run: (page: Page) => Promise<T>,
+    options: TaskMusicWindowOptions = {}) {
     const scope = scopeSchema.parse(input);
     signal.throwIfAborted();
     let owner = this.windows.get(scope.runId);
@@ -103,18 +105,26 @@ export class TaskMusicWindows {
     entry.busy = true;
     const abort = () => { void this.closeWindow(scope.runId).catch(() => undefined); };
     signal.addEventListener("abort", abort, { once: true });
+    let failed = false;
+    let retainedAfterFailure = false;
     try {
       const { page } = await entry.window;
       signal.throwIfAborted();
       if (this.windows.get(scope.runId) !== entry || page.isClosed()) throw Error("WORKFLOW_MUSIC_WINDOW_CLOSED");
       return await run(page);
     } catch (error) {
-      if (this.windows.get(scope.runId) === entry) await this.closeWindow(scope.runId).catch(() => undefined);
+      failed = true;
+      try {
+        retainedAfterFailure = typeof options.retainOnError === "function"
+          ? options.retainOnError() : options.retainOnError === true;
+      } catch { /* A retention check must not hide the original browser error. */ }
+      if (!retainedAfterFailure && this.windows.get(scope.runId) === entry)
+        await this.closeWindow(scope.runId).catch(() => undefined);
       throw error;
     } finally {
       signal.removeEventListener("abort", abort);
       entry.busy = false;
-      if (this.windows.get(scope.runId) === entry)
+      if (this.windows.get(scope.runId) === entry && !(failed && retainedAfterFailure))
         entry.idle = setTimeout(() => void this.closeWindow(scope.runId).catch(() => undefined), 60_000).unref();
     }
   }

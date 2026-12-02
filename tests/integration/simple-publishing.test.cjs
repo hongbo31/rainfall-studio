@@ -9,7 +9,7 @@ const { Studio } = require(
     "../../build/core.cjs",
 );
 function setup(mode = "production") {
-  const root = path.resolve("output/test-runs", "simple-" + randomUUID()),
+  const root = path.resolve(process.env.RAINFALL_TEST_ROOT || "output/test-runs", "simple-" + randomUUID()),
     s = new Studio(root, mode),
     artist = s.all("artists")[0];
   const work = s.saveWork({
@@ -282,7 +282,7 @@ test("empty/unknown selections reject before writes; drafts may be empty and sur
     f.s.close();
     next = new Studio(f.root, "production");
     assert.deepEqual(next.snapshot().publishSelection, saved);
-    assert.deepEqual(next.snapshot().publicationRequests, []);
+    assert.deepEqual(await next.call("publish.simple.requests.list", {}), []);
   } finally {
     next ? next.close() : f.s.close();
   }
@@ -332,7 +332,7 @@ test("multi-song/platform local checks freeze A and defaults, retain legal check
       (await next.call("publish.simple", v)).requests,
       r.requests,
     );
-    assert.equal(next.snapshot().publicationRequests.length, 4);
+    assert.equal((await next.call("publish.simple.requests.list", {})).length, 4);
     assert.equal(next.externalRequests, 0);
     assert.equal(next.all("batches").length, 0);
     assert.equal(next.all("operations").length, 0);
@@ -428,7 +428,7 @@ test("TME pending terms require exact work/A/account proof and never mutate exis
       )
       .all();
     const count = f.s.all("settings").length;
-    const projected = f.s.snapshot().publicationRequests;
+    const projected = await f.s.call("publish.simple.requests.list", {});
     assert.equal(projected.length, 1);
     assert.equal(projected[0].state, "awaiting_terms_review");
     assert.equal(f.s.all("settings").length, count);
@@ -442,9 +442,7 @@ test("TME pending terms require exact work/A/account proof and never mutate exis
       "needs_materials",
     );
     assert.equal(
-      f.s
-        .snapshot()
-        .publicationRequests.filter((r) => r.state === "awaiting_terms_review")
+      (await f.s.call("publish.simple.requests.list", {})).filter((r) => r.state === "awaiting_terms_review")
         .length,
       1,
     );
@@ -524,14 +522,14 @@ test("pending terms listing follows selected A/B with exact source hash and leav
       original = f.s.get("works", f.work.id),
       journal = f.s.all("settings").filter(r => r.id.startsWith("tme-ai-prepare:"));
     f.s.save("works", { ...original, selectedAudioVariant: "B" });
-    assert.deepEqual(f.s.snapshot().publicationPendingTerms.map(row => row.id), [jobB.id]);
+    assert.deepEqual((await f.s.call("publish.simple.pendingTerms.list", {})).map(row => row.id), [jobB.id]);
     f.s.save("works", { ...original, selectedAudioVariant: "A" });
-    assert.deepEqual(f.s.snapshot().publicationPendingTerms.map(row => row.id), [jobA.id]);
+    assert.deepEqual((await f.s.call("publish.simple.pendingTerms.list", {})).map(row => row.id), [jobA.id]);
     f.s.save("works", { ...original, selectedAudioVariant: "B" });
     const grantRow = f.s.get("settings", "tme-ai-prepare:grant:" + jobB.grantId);
     f.s.save("settings", { ...grantRow, value: { ...grantRow.value, input: { ...grantRow.value.input,
       sourceAudio: { ...grantRow.value.input.sourceAudio, sha256: "0".repeat(64) } } } });
-    assert.deepEqual(f.s.snapshot().publicationPendingTerms, []);
+    assert.deepEqual(await f.s.call("publish.simple.pendingTerms.list", {}), []);
     f.s.save("settings", grantRow);
     assert.deepEqual(f.s.all("settings").filter(r => r.id.startsWith("tme-ai-prepare:")), journal);
     assert.equal(f.s.all("operations").length, 0);
@@ -605,25 +603,26 @@ test("official pending terms survive absent OAuth mapping without inventing an a
     f.s.save("settings", { id: "tme-ai-prepare:job:" + job.id, value: job });
     assert.equal(f.s.get("accounts", account.id).remoteSubject, null);
     const count = f.s.all("settings").length,
-      snap = f.s.snapshot();
-    assert.equal(snap.publicationPendingTerms.length, 1);
-    assert.equal(snap.publicationPendingTerms[0].platformLabel, "腾讯音乐");
-    assert.equal(snap.publicationPendingTerms[0].termsText, termsText);
-    assert.equal(snap.publicationPendingTerms[0].accountId, undefined);
-    assert.equal(snap.publicationPendingTerms[0].target, undefined);
-    assert.equal(snap.publicationRequests.length, 0);
+      pendingTerms = await f.s.call("publish.simple.pendingTerms.list", {}),
+      requests = await f.s.call("publish.simple.requests.list", {});
+    assert.equal(pendingTerms.length, 1);
+    assert.equal(pendingTerms[0].platformLabel, "腾讯音乐");
+    assert.equal(pendingTerms[0].termsText, termsText);
+    assert.equal(pendingTerms[0].accountId, undefined);
+    assert.equal(pendingTerms[0].target, undefined);
+    assert.equal(requests.length, 0);
     assert.equal(f.s.all("settings").length, count);
     assert.notEqual(
       (await f.s.call("publish.simple", input(f, ["qqmusic"]))).requests[0]
         .state,
       "awaiting_terms_review",
     );
-    const before = f.s.snapshot().publicationPendingTerms;
+    const before = await f.s.call("publish.simple.pendingTerms.list", {});
     f.s.save("settings", {
       id: "tme-ai-prepare:job:" + job.id,
       value: { ...job, terms: { ...job.terms, termsHash: "0".repeat(64) } },
     });
-    assert.equal(f.s.snapshot().publicationPendingTerms.length, 0);
+    assert.equal((await f.s.call("publish.simple.pendingTerms.list", {})).length, 0);
     assert.equal(before.length, 1);
   } finally {
     f.s.close();
@@ -868,14 +867,14 @@ test("terms summaries stay neutral and preserve exact original evidence", async 
     f.s.close();
   }
 });
-test('unified production entry persists a task visible in snapshot and reuses it on repeated click', async () => {
+test('unified production entry persists a task visible through scoped reads and reuses it on repeated click', async () => {
  const f=setup();try {
   await configured(f,'qqmusic','tme');
   const first=await f.s.call('publish.simple',input(f,['qqmusic']));
   assert.equal(first.pipeline.length,1);assert.equal(first.pipeline[0].state,'needs_materials');
   const second=await f.s.call('publish.simple',input(f,['qqmusic']));
   assert.equal(second.pipeline[0].id,first.pipeline[0].id);
-  assert.equal(f.s.snapshot().publicationPipelineJobs[0].id,first.pipeline[0].id);
+  assert.equal((await f.s.call('publicationPipeline.byWorks',{workIds:[f.work.id]}))[0].id,first.pipeline[0].id);
   assert.equal(f.s.all('operations').filter(o=>o.kind==='tme_ai_prepare').length,0);
  }finally{f.s.close()}
 });

@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {performance} from 'node:perf_hooks';
 const w=createRequire(import.meta.url)(process.env.RAINFALL_PLAN_ALBUMS_BUNDLE);
 function setup(t,{allowFixture=false,album={mode:'existing',albumId:'remote-album'},targets}={}){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'rainfall-album-core-')),repo=new w.Repository(path.join(root,'db.sqlite'));
@@ -26,6 +27,40 @@ test('album service exists and persists exact-scope catalog with null remote IDs
  assert.equal(typeof w.PlanAlbumService,'function');const x=setup(t),c=x.catalog();assert.equal(c.entries[1].id,null);assert.equal(c.onlineVerified,true);assert.equal(x.service.catalog(x.input).id,c.id);
  const other={id:randomUUID(),provider:'tme',remoteSubject:x.account.remoteSubject};x.repo.save('accounts',other);assert.equal(x.service.catalog({...x.input,accountId:other.id}),null);assert.equal(x.service.catalog({...x.input,platform:'kugou'}),null);
  assert.equal(new w.PlanAlbumService(x.repo,{...x.options,recoverDispatching:false}).catalog(x.input).id,c.id);
+});
+test('album run status and account catalog reads stay scoped as history grows',t=>{
+ const x=setup(t);x.catalog();x.bind();const expectedCatalog=x.service.catalog(x.input),op=x.service.prepareAppend({...x.input,itemId:x.item.id,materialFingerprint:'material-v1'});
+ const insert=x.repo.db.prepare('INSERT INTO settings(id,data) VALUES(?,?)');
+ x.repo.db.transaction(()=>{for(let i=0;i<10_000;i++){
+  insert.run(`plan-albums:v1:operation:noise-${i}`,JSON.stringify({value:{id:`noise-${i}`,runId:`other-run-${i}`,state:'failed'}}));
+  insert.run(`plan-albums:v1:binding:noise-${i}`,JSON.stringify({value:{id:`noise-${i}`,createdByRunId:`other-run-${i}`,planId:`other-plan-${i}`,familyKey:'other',selectionHash:'other',scope:{accountId:'other'}}}));
+  insert.run(`plan-albums:v1:catalog:noise-${i}`,JSON.stringify({value:{id:`noise-${i}`,scope:{platform:'qqmusic',accountId:`other-account-${i}`,accountFingerprint:'f'.repeat(64)}}}));
+ }})();
+ const status=x.service.status(x.run.id);
+ assert.deepEqual(status.catalogs,[]);assert.deepEqual(status.bindings.map(row=>row.id),[x.service.bindingForRun(x.input).id]);assert.deepEqual(status.operations.map(row=>row.id),[op.id]);
+ assert.equal(x.service.catalog(x.input).id,expectedCatalog.id);
+ assert.equal(x.service.operationById(op.id).id,op.id);
+ const samples=[];
+ for(let i=0;i<30;i++){
+  const started=performance.now();
+  const current=x.service.status(x.run.id),catalog=x.service.catalog(x.input);
+  samples.push(performance.now()-started);
+  assert.equal(current.operations[0]?.id,op.id);assert.equal(catalog?.id,expectedCatalog.id);
+ }
+ const p95=samples.sort((a,b)=>a-b)[Math.ceil(samples.length*.95)-1];
+ t.diagnostic(`scoped status/catalog P95 ${p95.toFixed(2)}ms with 10,000 unrelated operations, bindings and catalogs`);
+ assert.ok(p95<50,`scoped status/catalog P95 ${p95.toFixed(2)}ms exceeded 50ms`);
+ const plans=[
+  ['settings_plan_album_operation_run_idx',`SELECT data FROM settings INDEXED BY settings_plan_album_operation_run_idx WHERE id GLOB 'plan-albums:v1:operation:*' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.runId') END=?`,x.run.id],
+  ['settings_plan_album_operation_state_idx',`SELECT data FROM settings INDEXED BY settings_plan_album_operation_state_idx WHERE id GLOB 'plan-albums:v1:operation:*' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.state') END=?`,'dispatching'],
+  ['settings_plan_album_binding_run_idx',`SELECT data FROM settings INDEXED BY settings_plan_album_binding_run_idx WHERE id GLOB 'plan-albums:v1:binding:*' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.createdByRunId') END=?`,x.run.id],
+  ['settings_plan_album_binding_selection_idx',`SELECT data FROM settings INDEXED BY settings_plan_album_binding_selection_idx WHERE id GLOB 'plan-albums:v1:binding:*' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.planId') END=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.familyKey') END=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.selectionHash') END=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.scope.accountId') END=?`,x.plan.id,x.service.bindingForRun(x.input).familyKey,x.service.bindingForRun(x.input).selectionHash,x.account.id],
+  ['settings_plan_album_catalog_scope_idx',`SELECT data FROM settings INDEXED BY settings_plan_album_catalog_scope_idx WHERE id GLOB 'plan-albums:v1:catalog:*' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.scope.platform') END=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.scope.accountId') END=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.scope.accountFingerprint') END=? ORDER BY rowid DESC LIMIT 1`,'qqmusic',x.account.id,x.account.remoteSubject],
+ ];
+ for(const [index,sql,...params] of plans){
+  const detail=x.repo.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row=>row.detail).join(' ');
+  assert.match(detail,new RegExp(`USING INDEX ${index}`));
+ }
 });
 test('selection requires exact fresh catalog, observed remote ID and snapshot album intent',t=>{
  const x=setup(t),c=x.catalog();assert.throws(()=>x.service.selectBinding({...x.input,catalogId:c.id,entryKey:'no-id'}),/ALBUM_REMOTE_ID_REQUIRED/);

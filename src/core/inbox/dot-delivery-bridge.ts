@@ -76,7 +76,7 @@ export class DotDeliveryBridge {
       filePolicyVersion: 2,
     });
   }
-  status() {
+  status(includeHistory = true) {
     return {
       projectRoot: this.options.projectRoot,
       incomingRoot: path.join(this.options.projectRoot, "incoming"),
@@ -84,8 +84,8 @@ export class DotDeliveryBridge {
       lastScanAt: this.lastScanAt,
       lastError: this.lastError,
       cloudTransportVerified: false,
-      states: this.options.store.repo
-        .all("settings")
+      states: includeHistory ? this.options.store.repo
+        .settingsByPrefix(prefix)
         .filter(
           (s) =>
             s.id.startsWith(prefix) &&
@@ -98,7 +98,8 @@ export class DotDeliveryBridge {
           reason,
           nextAttemptAt,
           updatedAt,
-        })),
+        })) : [],
+      historyOmitted: !includeHistory,
     };
   }
   stop() {

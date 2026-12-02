@@ -29,7 +29,7 @@ export function providerPlanFinal(repo:Repository,run:PlanCenterRun,item:PlanCen
  if(!final||typeof final.providerJobId!=='string')throw Error('PROVIDER_FINAL_REQUIRED');
  const proof=providerPlanProof(repo,run,item,final.providerJobId),v=proof.version;
  if(final.draftId!==v.id||final.pairHash!==v.pairHash||final.proofHash!==proof.proofHash||final.lyrics!==v.pair.lyrics||final.musicPrompt!==v.pair.musicPrompt||final.title!==v.draft.title||digest(final.assessment)!==digest(v.score)||item.material?.finalDraftId!==v.id||item.material?.title!==v.draft.title||item.material?.lyrics!==v.pair.lyrics||item.material?.musicPrompt!==v.pair.musicPrompt)throw Error('PROVIDER_FINAL_CHANGED');
- const score=repo.all('settings').filter(r=>r.id.startsWith('plan-center:stage:')).map(r=>r.value).find(a=>a.itemId===item.id&&a.runId===run.id&&a.stage==='text_score'&&a.state==='succeeded');
+ const score=repo.settingsByPrefix('plan-center:stage:',{path:'$.value.itemId',values:[item.id]}).map(r=>r.value).find(a=>a.runId===run.id&&a.stage==='text_score'&&a.state==='succeeded');
  if(!score||score.result?.providerJobId!==proof.job.id||score.result?.evaluatedDraftId!==v.id||score.evidenceId!==proof.scoreOperation?.id||score.result?.proofHash!==proof.proofHash)throw Error('PROVIDER_SCORE_BINDING_CHANGED');
  return{...proof,scoreAttempt:score};
 }

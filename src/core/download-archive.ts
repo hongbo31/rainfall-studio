@@ -198,8 +198,7 @@ function puleArchiveArtist(repo: Repository, accountId: string, selectedArtist: 
   const singer = primarySinger(selectedArtist);
   if (!singer) return selectedArtist;
   // The archive account can have its own B singer and prompt engine for the same performer.
-  const matches = repo.all("accountLocalArtists").filter(artist =>
-    artist.accountId === accountId && primarySinger(artist) === singer);
+  const matches = repo.accountLocalArtistsByAccount(accountId).filter(artist => primarySinger(artist) === singer);
   if (matches.length < 2) return matches[0] ?? selectedArtist;
   const sameEngine = selectedArtist.promptTemplateId
     ? matches.filter(artist => artist.promptTemplateId === selectedArtist.promptTemplateId) : [];
@@ -249,10 +248,10 @@ export function resolveNamedDownloadFolder(repo: Repository, musicianName: strin
   if (!settings.root) return undefined;
   const accountId = accountFallback(repo, settings);
   if (!accountId) return undefined;
-  const matches = repo.all("accountLocalArtists").filter(artist => {
+  const matches = repo.accountLocalArtistsByAccount(accountId).filter(artist => {
     const singer = primarySinger(artist);
     const template = artist.promptTemplateId ? repo.maybe("promptTemplates", artist.promptTemplateId) : undefined;
-    return artist.accountId === accountId && singer === musicianName.trim().normalize("NFC") && (template?.name ?? null) === templateName;
+    return singer === musicianName.trim().normalize("NFC") && (template?.name ?? null) === templateName;
   });
   if (matches.length !== 1) return undefined;
   const artist = matches[0];

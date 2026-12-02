@@ -21,6 +21,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {createHash} from 'node:crypto';
 import { validate } from "../shared/schemas";
 import type { Mode, RpcResult } from "../shared/contracts";
@@ -67,6 +68,7 @@ import {createAppUpdater} from './app-updater';
 import type {AppUpdateStatus} from '../shared/app-update';
 import {cleanupExpiredDiagnostics} from './diagnostic-retention';
 import {diagnosticRetentionSweepMs} from '../shared/diagnostic-retention';
+import {PerformanceTelemetry} from './performance-telemetry';
 import {chooseInboxBridgeProject} from './inbox-bridge';
 import {chooseDirectoryTaskSource} from './directory-tasks';
 import { DownloadArchiveRevisionSchema, downloadArchiveErrors, isConfiguredDownloadKind } from '../shared/download-archive';
@@ -84,6 +86,7 @@ import {QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptS
 import {PlanWorkflowQishuiSubmittedSchema,type PlanWorkflowQishuiJob} from '../shared/plan-workflow-publication';
 import {QishuiFlow} from './qishui-flow';
 const offlineAcceptance=offlineAcceptanceEnabled();
+const performanceHeadless=offlineAcceptance&&process.argv.includes('--rainfall-perf-headless');
 const browserOnly = process.argv.includes("--rainfall-browser");
 const browserNoOpen = browserOnly && process.argv.includes("--rainfall-browser-no-open");
 const browserFresh = browserOnly && process.argv.includes("--rainfall-browser-fresh");
@@ -94,10 +97,17 @@ const browserCaller = Symbol("authenticated browser session");
 type Invocation = Electron.IpcMainInvokeEvent | typeof browserCaller;
 type Handler = (event: Invocation, ...args: any[]) => Promise<RpcResult> | RpcResult;
 const browserHandlers = new Map<BridgeChannel, Handler>();
+const performanceTraceContext = new AsyncLocalStorage<string>();
+const performanceTraceIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
 function registerHandler(channel: string, handler: Handler) {
-  if (isBridgeChannel(channel)) browserHandlers.set(channel, handler);
-  ipcMain.handle(channel, handler);
+  const tracedHandler:Handler=(event,...args)=>{
+    if(channel!=='rainfall:call')return handler(event,...args);
+    const supplied=args[2],traceId=typeof supplied==='string'&&performanceTraceIdPattern.test(supplied)?supplied:randomUUID();
+    return performanceTraceContext.run(traceId,()=>handler(event,...args));
+  };
+  if (isBridgeChannel(channel)) browserHandlers.set(channel, tracedHandler);
+  ipcMain.handle(channel, tracedHandler);
 }
 
 async function browserDispatch(channel: BridgeChannel, args: unknown[]): Promise<RpcResult> {
@@ -158,6 +168,7 @@ const startupRoot=rootArgIndex>=0?process.argv[rootArgIndex+1]:undefined;
 if(rootArgIndex>=0&&(!startupRoot||!path.isAbsolute(startupRoot)))throw Error('ABSOLUTE_DATA_ROOT_REQUIRED');
 const root = resolveDataRoot(process.env.RAINFALL_DATA_ROOT??startupRoot,
   process.env.RAINFALL_PREVIEW_DATA_ROOT, app.getPath("appData"));
+const performanceTelemetry = new PerformanceTelemetry(root);
 fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
 app.setPath("userData", path.join(root, "runtime"));
 app.setPath("crashDumps", path.join(root, "runtime", "crashes"));
@@ -241,6 +252,9 @@ let coreGeneration = 0;
 let interruptTme:()=>void=()=>{};
 let importEpoch = 0;
 const apiCredentials = new ApiCredentials({
+  recordLockTiming: (name, queueWaitMs, durationMs) => performanceTelemetry.record('main', {
+    kind: 'credential-lock', name, queueWaitMs, durationMs,
+  }),
   invalidateMusicModelEvidence: async (identity) => {
     const result=await rpc('internal.planCenter.invalidateModelEvidence',identity);
     if(!result.ok)throw Error(result.error.code);
@@ -310,7 +324,9 @@ const createMusicBrowserJobs = (suno: boolean) => createPuleBrowserJobs({
     if (!result.ok) throw Error(result.error.code);
     return result.value;
   },
-  withPage: (id, signal, run) => suno ? accountBrowsers.withSunoCnPage(id, signal, run) : accountBrowsers.withPulePage(id, signal, run),
+  withPage: (id, signal, run, windowOptions) => suno
+    ? accountBrowsers.withSunoCnPage(id, signal, run, windowOptions)
+    : accountBrowsers.withPulePage(id, signal, run),
 });
 const puleJobs = createMusicBrowserJobs(false);
 const sunoCnJobs = createMusicBrowserJobs(true);
@@ -500,17 +516,10 @@ async function workbenchDispatch({channel,method,input}:WorkbenchRequest){
     if(method==='publish.simple')return publishRequest(method,parsed);
     if(method==='publish.reconcile')return {ok:true,value:await unifiedPublish.reconcile((parsed as {id:string}).id)};
     if(method==='snapshot'){
-      const result=await rpc(method,parsed);
-      if(!result.ok)return result;
-      const {works,artists,assets,accounts,platformConfigurations,publicationRequests,publicationPipelineJobs,
-        publicationPendingTerms,publishSelection,targets,externalTmePublications,mode}=result.value;
-      return {ok:true,value:{mode,platformConfigurations,publicationRequests,publicationPipelineJobs,publicationPendingTerms,
-        publishSelection,targets,externalTmePublications,materialWorkbench:{materials:[],sources:[]},
-        works:works.map(({id,title,artistId,assets,selectedAudioVariant,revision}:any)=>({id,title,artistId,assets,selectedAudioVariant,revision})),
-        artists:artists.map(({id,name}:any)=>({id,name})),
-        assets:assets.map(({id,kind,bytes,sha256}:any)=>({id,kind,bytes,sha256})),
-        accounts:accounts.map(({id,name,provider}:any)=>({id,name,provider})),
-      }};
+      // The workspace snapshot is intentionally lightweight. The publishing
+      // workbench reads the visible page and its related assets/status through
+      // explicit, bounded RPCs instead of rebuilding full tables here.
+      return rpc(method,parsed);
     }
     return rpc(method,parsed);
   }catch(error){return {ok:false,error:fanqieCatalogError(error)};}
@@ -533,7 +542,7 @@ const planFanqieDirectoryPublisher=createPlanFanqieDirectoryPublisher({
 const planPuleRunner=createPlanPuleRunner({rpc,credentials:apiCredentials,
   available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,
   browser:{stagingDirectory:path.join(root,'staging'),
-    withTaskPage:(scope,signal,operation)=>accountBrowsers.withTaskMusicPage(scope,signal,operation),
+    withTaskPage:(scope,signal,operation,windowOptions)=>accountBrowsers.withTaskMusicPage(scope,signal,operation,windowOptions),
     withHistoryPage:(accountId,signal,read)=>accountBrowsers.withPuleHistoryPage(accountId,signal,read),
     closeTaskWindow:id=>accountBrowsers.closeTaskWindow(id)},
 });
@@ -577,7 +586,7 @@ setInterval(()=>{
 },15_000).unref();
 const pending = new Map<
   string,
-  { resolve: (v: any) => void; reject: (e: any) => void; timer: NodeJS.Timeout }
+  { resolve: (v: any) => void; reject: (e: any) => void; timer: NodeJS.Timeout; startedAt: number; queueWaitMs: number; name: string; traceId: string }
 >();
 function startCore() {
   void tmeAiCloud.disconnect().catch(()=>{});
@@ -593,6 +602,11 @@ function startCore() {
     child.stdout?.on("data", (b) => console.log(b.toString()));
     child.stderr?.on("data", (b) => console.error(b.toString()));
     child.on("message", (m) => {
+      if (m?.kind === 'core-performance') {
+        const event = m.event;
+        if (event && typeof event === 'object') performanceTelemetry.record('core', event);
+        return;
+      }
       if(m.kind==='account-identity-request'){
         const generation=coreGeneration,assertCurrent=()=>{if(child!==worker||generation!==coreGeneration)throw Error('STALE_CORE_GENERATION')};
         void accountIdentity.provider(m,assertCurrent).then(value=>{if(child===worker&&generation===coreGeneration)worker.postMessage({kind:'account-identity-result',id:m.id,ok:true,value})},error=>{if(child===worker&&generation===coreGeneration){const code=error instanceof Error&&/^[A-Z0-9_]{1,100}$/.test(error.message)?error.message:'IDENTITY_READ_FAILED';worker.postMessage({kind:'account-identity-result',id:m.id,ok:false,error:{code}})}});return;
@@ -610,14 +624,22 @@ function startCore() {
       if (p) {
         clearTimeout(p.timer);
         pending.delete(m.id);
+        performanceTelemetry.record('main', {
+          kind: 'main-rpc', name: p.name, traceId: p.traceId,
+          durationMs: performance.now() - p.startedAt, queueWaitMs: p.queueWaitMs, count: pending.size,
+        });
         p.resolve(m.result);
       }
     });
     child.on("exit", (code) => {
       if (child !== worker) return;
       interruptTme();
-      for (const p of pending.values()) {
+      for (const [id, p] of pending) {
         clearTimeout(p.timer);
+        performanceTelemetry.record('main', {
+          kind: 'main-rpc-error', name: p.name, traceId: p.traceId, durationMs: performance.now() - p.startedAt,
+          count: pending.size,
+        });
         p.reject(new Error("CORE_EXITED"));
       }
       pending.clear();
@@ -629,16 +651,30 @@ function startCore() {
     });
   });
 }
-async function rpc(method: string, input: any = {}) {
-  await ready;
+async function rpc(method: string, input: any = {}, traceId = performanceTraceContext.getStore()) {
+  const id = randomUUID();
+  const requestTraceId = typeof traceId==='string'&&performanceTraceIdPattern.test(traceId)?traceId:id;
+  const startedAt = performance.now();
+  const name = typeof method === 'string' && /^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/u.test(method) ? method : 'unknown';
+  try { await ready; }
+  catch (error) {
+    performanceTelemetry.record('main', {
+      kind: 'main-rpc-error', name, traceId: requestTraceId, durationMs: performance.now() - startedAt,
+    });
+    throw error;
+  }
+  const queueWaitMs = performance.now() - startedAt;
   return new Promise<any>((resolve, reject) => {
-    const id = randomUUID();
     const timer = setTimeout(() => {
       pending.delete(id);
+      performanceTelemetry.record('main', {
+        kind: 'main-rpc-timeout', name, traceId: requestTraceId,
+        durationMs: performance.now() - startedAt, queueWaitMs, count: pending.size,
+      });
       reject(new Error("OPERATION_TIMEOUT"));
     }, 180000);
-    pending.set(id, { resolve, reject, timer });
-    child.postMessage({ id, method, input });
+    pending.set(id, { resolve, reject, timer, startedAt, queueWaitMs, name, traceId: requestTraceId });
+    child.postMessage({ id, traceId: requestTraceId, method, input });
   });
 }
 function scheduleDiagnosticRetention(){
@@ -706,6 +742,11 @@ const official: Record<string, string> = {
   yourmusicWorks: "https://app.yourmusic.fun/personal",
 };
 function handlers() {
+  registerHandler('rainfall:performance-telemetry', (event, batch) => safe(async () => {
+    trusted(event);
+    const accepted = performanceTelemetry.recordBatch('renderer', batch);
+    return { ok: true, value: { accepted, ...performanceTelemetry.stats() } };
+  }));
   registerHandler("rainfall:remote-assist", (event, action, input) => safe(async () => {
     trusted(event);
     try { return { ok: true, value: await remoteAssistServer.remoteUi(action, input) }; }
@@ -844,6 +885,13 @@ function handlers() {
           return { ok: false, error: fanqieCatalogError(error) };
         }
       }
+      if (method === "planCenter.releaseFanqiePending") {
+        try {
+          return { ok: true, value: await planFanqieDirectoryPublisher.releasePending(parsed) };
+        } catch (error) {
+          return { ok: false, error: fanqieCatalogError(error) };
+        }
+      }
       if (method === "planCenter.openFanqieDiagnostics") {
         const generation = coreGeneration;
         const result = await rpc("internal.planFanqieDirectory.diagnostics", parsed);
@@ -958,7 +1006,6 @@ function handlers() {
           "cover_B",
           "rights",
           "certificate",
-          "report",
           "legacy",
           "backup",
           "lyrics",
@@ -1218,13 +1265,14 @@ app
       else setTrayEnabled(true);
     } else {
       const nativeWindow = await createDesktopWindow();
-      if (!process.argv.includes("--rainfall-background") || !sessionRuntime.status().backgroundEnabled) nativeWindow.show();
+      if (!performanceHeadless && (!process.argv.includes("--rainfall-background") || !sessionRuntime.status().backgroundEnabled)) nativeWindow.show();
     }
   })
   .catch((err) => {
     console.error(err);
     app.exit(browserFresh && err instanceof Error && err.message === "WORKSPACE_ALREADY_OWNED" ? 73 : 1);
   });
+app.on('before-quit',()=>{void performanceTelemetry.close();});
 let closing = false;
 app.on("before-quit", (e) => {
   browserStudio?.close();

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import type { PlatformAccount } from "../../shared/platform-accounts";
 import type { PlatformTarget, PublicationPreview } from "../../shared/platform-config";
 import { publicationWorkflowHandler, type WorkflowNodeDefinition } from "../../shared/platform-directory";
@@ -8,6 +8,8 @@ import FanqieDownloadUpload from "./FanqieDownloadUpload";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PublicationPipelineProgress from "./PublicationPipelineProgress";
 import QishuiPublisher from "./QishuiPublisher";
+import { useWorkCatalog } from "../use-works";
+import { useCenterQuery } from "../use-center-query";
 
 type DebugWork = WorkVersion & { id: string; selectedAudioVariant?: "A" | "B" };
 type PipelineJob = { id: string; workId: string; accountId?: string; title: string; state: string };
@@ -62,7 +64,8 @@ function PublicationAutomationForm({ platform, account, kind }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const flight = useRef(false);
-  const works: DebugWork[] = data.works ?? [];
+  const catalog = useWorkCatalog();
+  const works: DebugWork[] = catalog.items;
   const work = works.find(row => row.id === workId);
   const canExecute = !!work && !busy && (kind === "preview" || !!account);
 
@@ -98,7 +101,15 @@ function PublicationAutomationForm({ platform, account, kind }: {
     }
   };
 
-  const liveJobs: PipelineJob[] = data.publicationPipelineJobs ?? [];
+  const jobIds = result?.kind === "tme" ? result.jobs.map(job => job.id) : [];
+  const jobIdsKey = jobIds.join(",");
+  const loadLiveJobs = useCallback(() => jobIds.length
+    ? call("publicationPipeline.byIds", { ids: jobIds }, { refreshSnapshot: false })
+    : Promise.resolve([]), [call, jobIdsKey]);
+  const liveJobsQuery = useCenterQuery(jobIds.length ? loadLiveJobs : null, {
+    key: `publication-pipeline.jobs:${data.mode}:${jobIdsKey}`, interval: jobIds.length ? 3000 : 0,
+  });
+  const liveJobs: PipelineJob[] = liveJobsQuery.value ?? [];
   const jobs = result?.kind === "tme" ? result.jobs.map(job => liveJobs.find(row => row.id === job.id) ?? job) : [];
   return <>
     <form onSubmit={event => void execute(event)}>
@@ -106,6 +117,9 @@ function PublicationAutomationForm({ platform, account, kind }: {
         <option value="">{works.length ? "选择作品" : "作品库暂无作品"}</option>
         {works.map(row => <option key={row.id} value={row.id}>{row.title}</option>)}
       </select></label>
+      {catalog.hasMore && <button type="button" disabled={catalog.loadingMore} onClick={() => void catalog.loadMore()}>
+        {catalog.loadingMore ? "正在读取…" : "加载更多作品"}
+      </button>}
       {work && kind === "tme" && <p className="muted">录音版本 · {work.selectedAudioVariant === "B" ? "B" : "A"} 版</p>}
       <button type="submit" className="primary" disabled={!canExecute}>{busy ? "正在执行…" : actionLabel[kind]}</button>
     </form>

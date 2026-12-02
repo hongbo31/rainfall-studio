@@ -6,6 +6,7 @@ import {
   productionDefaultLocalTime,
   productionSchedulePreview,
 } from "../../shared/production-schedule";
+import { scheduleRendererQuery } from "../query-scheduler";
 export function ProductionFlowSchedule({
   plan,
   now = new Date(),
@@ -133,11 +134,11 @@ export default function ProductionFlowWorkspace() {
     if (!r.ok) throw Error(r.error.message);
     return r.value;
   };
-  const read = async (id?: string) => {
-    const r = await unwrap("list");
+  const read = async (id?: string, automatic = false) => {
+    const r = await scheduleRendererQuery("productionFlow.list", () => unwrap("list"), automatic).promise;
     setRows(r);
     const pick = id ?? selected;
-    if (pick) setContext(await unwrap("context", { id: pick }));
+    if (pick) setContext(await scheduleRendererQuery(`productionFlow.context:${pick}`, () => unwrap("context", { id: pick }), automatic).promise);
   };
   useEffect(() => {
     if (data.mode !== "production") return;
@@ -150,7 +151,7 @@ export default function ProductionFlowWorkspace() {
       await read();
     })().catch((e) => live && setError(e.message));
     const timer = setInterval(() => {
-      if (live) void read().catch(() => {});
+      if (live) void read(undefined, true).catch(() => {});
     }, 2500);
     return () => {
       live = false;

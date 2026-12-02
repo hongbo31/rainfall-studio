@@ -3,10 +3,10 @@ import {manualCoverPrices,paidCoverModelId,supportsManualCover} from '../../shar
 import {useStudioRequest} from '../context';
 export default function CoverInbox({workId,disabled}:{workId:string;disabled:boolean}){
  const call=useStudioRequest();const [state,setState]=useState<any>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
- useEffect(()=>{let active=true;setState(null);setError('');const read=()=>void call('cover.inboxStatus',{workId}).then(rows=>{
+ useEffect(()=>{let active=true;setState(null);setError('');const read=(automatic=false)=>void call('cover.inboxStatus',{workId},automatic?'automatic':'interactive').then(rows=>{
   if(!active)return;
   setState(rows.filter((row:any)=>!row.manualGeneration&&!row.variant&&row.state!=='superseded').at(-1)??null);
- }).catch(()=>{});read();const timer=setInterval(read,5000);return()=>{active=false;clearInterval(timer)};},[workId,call]);
+ }).catch(()=>{});read();const timer=setInterval(()=>read(true),5000);return()=>{active=false;clearInterval(timer)};},[workId,call]);
  const paidRetry = paidCoverModelId(state?.modelId);
  const retryProvider = state?.provider==='doubao_image'?'豆包':'智谱';
  const generationError: Record<string,string> = {

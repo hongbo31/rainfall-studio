@@ -2,8 +2,11 @@ import HelpNote from "./HelpNote";
 import React, { useEffect, useState } from "react";
 import { useStudio, SelectArtist, Badge, localMusicians } from "../context";
 import { workflowLabel } from "../workflow-labels";
+import { useSeries } from "../use-series";
 export default function DailyCandidates() {
   const { data, call, notify } = useStudio();
+  const seriesQuery = useSeries();
+  const series = seriesQuery.value ?? [];
   const [rows, setRows] = useState<any>({ plans: [], occurrences: [] }),
     [artistId, setArtist] = useState(localMusicians(data)[0]?.id ?? ""),
     [seriesId, setSeries] = useState(""),
@@ -61,7 +64,7 @@ export default function DailyCandidates() {
           系列
           <select value={seriesId} onChange={(e) => setSeries(e.target.value)}>
             <option value="">独立创作</option>
-            {data.series.map((s: any) => (
+            {series.map((s: any) => (
               <option key={s.id} value={s.id}>
                 {s.title}
               </option>
@@ -179,8 +182,7 @@ export default function DailyCandidates() {
       ))}
       {rows.occurrences.length > 0 && (
         <p>
-          已记录 {rows.occurrences.length}{" "}
-          次到期/漏跑事件
+          最近 {rows.occurrences.length} 条到期/漏跑事件（最多显示 100 条）
         </p>
       )}
     </section>

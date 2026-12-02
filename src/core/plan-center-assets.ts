@@ -39,8 +39,8 @@ function versions(s:Studio,work:Record<string,any>):PlanCenterItem['versions']{
 }
 function assertEditable(s:Studio,item:PlanCenterItem,run:PlanCenterRun){
  if(run.stopRequested)throw Error('STOP_REQUESTED');
- if(s.repo.all('settings').some(r=>r.id.startsWith('plan-publication:')&&r.value?.itemId===item.id&&r.value?.publicationTaskId))throw Error('MATERIALS_LOCKED');
- if(s.planCenterService().list().stageAttempts.some(a=>a.itemId===item.id&&a.stage==='materials'&&a.state==='succeeded'))throw Error('MATERIALS_LOCKED');
+ if(s.repo.settingsByPrefix('plan-publication:',{path:'$.value.itemId',values:[item.id]}).some(r=>r.value?.publicationTaskId))throw Error('MATERIALS_LOCKED');
+ if(new CenterStore(s.repo).all('stage',{field:'runId',values:[run.id]}).some(a=>a.itemId===item.id&&a.stage==='materials'&&a.state==='succeeded'))throw Error('MATERIALS_LOCKED');
 }
 export function bindPlanWork(s:Studio,raw:unknown){
  const input=PlanCenterBindWorkSchema.parse(raw);
@@ -132,8 +132,5 @@ export function syncPlanMaterials(s:Studio,run:PlanCenterRun,item:PlanCenterItem
  if(reasons.length||!payload.audio||!payload.cover)return{ready:false,reasons:[...new Set(reasons)],payload};
  const materials={itemId:item.id,title:work.title,lyrics:payload.lyrics.raw,coverAssetId:payload.cover.assetId,audioAssetId:payload.audio.assetId,rightsEvidenceId:consentKey(item.id),consistencyEvidenceId:'lyrics-confirmation:'+hash(JSON.stringify(work.lyricsConfirmation)),selectedVersion:version};
  s.planCenterService().setMaterials(materials);return{ready:true,reasons:[],workId:work.id,materials,payload};
-}
-export function planAssetsCatalog(s:Studio,artistId?:string){
- return s.all('works').filter(w=>artistId===undefined||w.artistId===artistId).map(w=>({id:w.id,artistId:w.artistId,title:w.title,revision:w.revision,selectedAudioVariant:w.selectedAudioVariant??'A',versions:(['A','B'] as const).flatMap(version=>{const id=w.assets?.['audio_'+version];if(!id)return[];try{const a=s.get('assets',id);s.locate(id);return[{version,assetId:id,sha256:a.sha256}]}catch{return[]}}),coverAssetId:w.assets?.cover??null}));
 }
 export function planMaterialPreview(s:Studio,itemId:string){const {item,run}=scope(s,itemId);if(!item.workId)return null;const work=assertCurrent(s,run,item,item.workId);return{...publicationPayload(s,work),workRevision:work.revision,selectedVersion:item.selectedVersion??null,consent:s.repo.maybe('settings',consentKey(item.id))?.value??null};}

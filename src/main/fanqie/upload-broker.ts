@@ -20,8 +20,9 @@ import {authorizeFanqieRecords} from './authorize-records';
 import type {FanqieArtistPage} from './artist-creation';
 
 const name = z.string().trim().min(1).max(40);
+const title = z.string().trim().min(1).max(50);
 const localName = z.string().min(1).max(200).refine(v => !/[\\/:\x00]/.test(v) && !['.','..'].includes(v), 'Relative basename required');
-export const FanqieBundleSchema = z.strictObject({version:z.literal(1), title:name, ai:z.boolean(), musicType:z.literal('original'),
+export const FanqieBundleSchema = z.strictObject({version:z.literal(1), title, ai:z.boolean(), musicType:z.literal('original'),
   authors:z.strictObject({lyricist:name,composer:name,singer:name}), files:z.strictObject({audio:localName,lyrics:localName.optional(),cover:localName})});
 type WorkBinding = FanqieWorkSelection & {fingerprint:string;artistId?:string};
 const ConfigurationSchema=z.strictObject({
@@ -57,7 +58,10 @@ const sameAuthorization=(left:FanqieInput['authorizationPreference'],right:Fanqi
   !!left&&!!right&&left.mode===right.mode&&left.confirmContractManually===right.confirmContractManually&&
   left.platforms.length===right.platforms.length&&left.platforms.every(platform=>right.platforms.includes(platform));
 const empty = z.strictObject({});
-const continueDownloads = z.strictObject({batchId:z.uuid(),preferences:fanqieDirectoryPreferencesSchema.optional()});
+type DirectoryAudioReservation={accountKey:string;audioSha256:string;batchId:string;itemId:string;token:string;owned:boolean};
+const continueDownloads = z.strictObject({batchId:z.uuid(),preferences:fanqieDirectoryPreferencesSchema.optional(),
+  retryUnsubmittedId:z.string().min(1).max(500).optional(),confirmUnsubmitted:z.literal(true).optional()})
+  .refine(value=>(!!value.retryUnsubmittedId)===(value.confirmUnsubmitted===true),{message:"FANQIE_RETRY_CONFIRMATION_REQUIRED"});
 export function loadFanqieBundle(file: string): Bundle {
   if (!path.isAbsolute(file) || fs.lstatSync(file).isSymbolicLink() || fs.statSync(file).size > 65536) throw Error('FANQIE_BUNDLE_INVALID');
   const raw = FanqieBundleSchema.parse(JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,'')));
@@ -95,14 +99,16 @@ export class FanqieUploadBroker {
   private localBusy = false;
   private pipelineBusy = false;
   private batchBusy = false;
-  private directoryBusy = false;
+  private directoryBusy = 0;
+  private readonly planDirectoryBusy = new Set<string>();
+  private readonly directoryAudioClaims = new Map<string,{batchId:string;itemId:string;jobId?:string;token:string}>();
   private batchAccountKey?:string;
   private readonly batch:FanqieBatch;
   private readonly directory:FanqieDirectoryRun;
   private readonly planDirectories=new Map<string,{generation:number;runner:FanqieDirectoryRun}>();
   private result: unknown = null;
   async withArtistCreation<T>(action: (scope: FanqieArtistPage) => Promise<T>) {
-    if(this.batchBusy||this.localBusy||this.pipelineBusy)throw Error('FANQIE_BROWSER_BUSY');
+    if(this.batchBusy||this.localBusy||this.pipelineBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
     this.batchBusy=true;
     try { return await this.options.session.withArtistCreationPage(action); }
     finally { this.batchBusy=false; }
@@ -117,11 +123,14 @@ export class FanqieUploadBroker {
       ...(plan?{plan}:{}),
       configuration:()=>this.configuration(),guard:generation=>this.guard(generation),
       jobs:()=>this.jobs(),save:job=>this.save(job),archive:job=>this.archive(job),
+      claimUploadJob:(job,reservationToken)=>this.claimDirectoryUploadJob(job,reservationToken),
+      reserveUploadAudio:(accountKey,audioSha256,batchId,itemId)=>this.reserveDirectoryUploadAudio(accountKey,audioSha256,batchId,itemId),
+      releaseUploadAudio:reservation=>this.releaseDirectoryAudioClaim(reservation),
       autoResume:async(scope,generation)=>{
         this.guard(generation);
         if(!this.options.session.status().connected)return true;
-        if(this.batchBusy||this.localBusy||this.pipelineBusy)return false;
-        const status=await this.runDirectory(()=>directory.reconcile({afterSignature:scope}));
+        if(this.batchBusy||this.localBusy||this.pipelineBusy||this.planDirectoryBusy.has(scope.id))return false;
+        const status=await this.runDirectory(()=>directory.reconcile({afterSignature:scope}),plan?.id);
         if(plan&&status.state==="complete")this.planDirectories.delete(plan.id);
         return status.id!==scope.id||status.round!==scope.round||status.state!=='awaiting_signature';
       }});
@@ -136,7 +145,10 @@ export class FanqieUploadBroker {
       if(result.state==="awaiting_signature")this.planDirectories.set(plan.id,{generation,runner});
       else this.planDirectories.delete(plan.id);
       return result;
-    });
+    },plan.id);
+  }
+  async releasePlanDirectoryPending(plan:FanqieDirectoryPlan&{check:()=>Promise<void>}) {
+    return this.runDirectory(()=>this.createDirectory(plan).releasePendingReceipts(),plan.id);
   }
   async pumpDownloadCleanup(now=Date.now()) {
     await this.runDirectory(()=>this.directory.pumpDownloadCleanup(now));
@@ -144,7 +156,7 @@ export class FanqieUploadBroker {
   async resolveWorkflowAccount() {
     const generation=this.options.generation();
     this.guard(generation);
-    if(this.batchBusy||this.localBusy||this.pipelineBusy)throw Error('FANQIE_BROWSER_BUSY');
+    if(this.batchBusy||this.localBusy||this.pipelineBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
     const configuration=this.configuration();
     if(!configuration)throw Error('FANQIE_CONFIGURATION_REQUIRED');
     const configurationHash=sha(configuration),catalog=this.options.session;
@@ -167,7 +179,7 @@ export class FanqieUploadBroker {
   private scheduledCheck?:()=>Promise<void>;
   async publishScheduled(raw:unknown,check?:()=>Promise<void>){
     const input=FanqieWorkSelection.extend({accountKey:scopedHash,configurationHash:scopedHash,fingerprint:scopedHash,prepareContract:z.boolean().optional()}).parse(raw);
-    if(this.batchBusy||this.localBusy||this.pipelineBusy)throw Error('FANQIE_BROWSER_BUSY');
+    if(this.batchBusy||this.localBusy||this.pipelineBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
     const configuration=this.configuration();
     if(!configuration||createHash('sha256').update(JSON.stringify(configuration)).digest('hex')!==input.configurationHash)throw Error('FANQIE_CONFIGURATION_CHANGED');
     this.batchBusy=true;this.scheduledScope=input;this.scheduledCheck=check;
@@ -184,6 +196,61 @@ export class FanqieUploadBroker {
   private jobs(): Job[] {
     if (!fs.existsSync(this.folder())) return [];
     return fs.readdirSync(this.folder()).filter(f=>/^[a-f0-9]{64}\.json$/.test(f)).map(f=>JSON.parse(fs.readFileSync(path.join(this.folder(),f),'utf8')));
+  }
+  private directoryAudioClaimKey(accountKey:string,audioSha256:string) { return accountKey+":"+audioSha256; }
+  private reserveDirectoryUploadAudio(accountKey:string,audioSha256:string,batchId:string,itemId:string):DirectoryAudioReservation {
+    const existing=this.directoryAudioClaims.get(this.directoryAudioClaimKey(accountKey,audioSha256));
+    if(existing){
+      if(existing.batchId===batchId&&existing.itemId===itemId)
+        return {accountKey,audioSha256,batchId,itemId,token:existing.token,owned:false};
+      if(existing.batchId===batchId)throw Error('FANQIE_DUPLICATE_AUDIO_IN_BATCH');
+      throw Object.assign(Error('FANQIE_AUDIO_JOB_PENDING'),{fanqieDiagnosticReason:'existing-audio-job',
+        ...(existing.jobId?{fanqiePendingJobId:existing.jobId}:{}),fanqieMatchingJobCount:1});
+    }
+    const token=randomUUID();
+    this.directoryAudioClaims.set(this.directoryAudioClaimKey(accountKey,audioSha256),{batchId,itemId,token});
+    return {accountKey,audioSha256,batchId,itemId,token,owned:true};
+  }
+  private releaseDirectoryAudioClaim(reservation:DirectoryAudioReservation) {
+    if(!reservation.owned)return;
+    const key=this.directoryAudioClaimKey(reservation.accountKey,reservation.audioSha256),current=this.directoryAudioClaims.get(key);
+    if(current?.batchId===reservation.batchId&&current.itemId===reservation.itemId&&current.token===reservation.token)
+      this.directoryAudioClaims.delete(key);
+  }
+  private releaseDirectoryAudioClaims(batchId?:string) {
+    for(const [key,claim] of this.directoryAudioClaims)
+      if(batchId===undefined||claim.batchId===batchId)this.directoryAudioClaims.delete(key);
+  }
+  private claimDirectoryUploadJob(job:Job,reservation?:DirectoryAudioReservation) {
+    const batchId=job.download?.batchId,itemId=job.download?.id,recordingSha256=job.recordingSha256??job.input.assets.audio.sha256;
+    if(!batchId||!itemId||!recordingSha256)throw Error('FANQIE_BATCH_SCOPE_CHANGED');
+    if(reservation&&(reservation.accountKey!==job.accountKey||reservation.batchId!==batchId||reservation.itemId!==itemId))
+      throw Error('FANQIE_BATCH_SCOPE_CHANGED');
+    const key=this.directoryAudioClaimKey(reservation?.accountKey??job.accountKey,reservation?.audioSha256??recordingSha256);
+    let active=this.directoryAudioClaims.get(key);
+    if(active&&(active.batchId!==batchId||active.itemId!==itemId)){
+      if(active.batchId===batchId)throw Error('FANQIE_DUPLICATE_AUDIO_IN_BATCH');
+      throw Object.assign(Error('FANQIE_AUDIO_JOB_PENDING'),{fanqieDiagnosticReason:'existing-audio-job',
+        ...(active.jobId?{fanqiePendingJobId:active.jobId}:{}),fanqieMatchingJobCount:1});
+    }
+    if(reservation&&(!active||active.token!==reservation.token))throw Error('FANQIE_BATCH_SCOPE_CHANGED');
+    const duplicate=this.jobs().find(current=>current.id===job.id);
+    if(duplicate){
+      const sameBatch=duplicate.download?.batchId===batchId;
+      const sameItem=duplicate.download?.id===itemId;
+      if(sameBatch&&!sameItem)throw Error('FANQIE_DUPLICATE_AUDIO_IN_BATCH');
+      if(duplicate.officialRecord||duplicate.archiveObservedAt)throw Error('FANQIE_AUDIO_ALREADY_RECORDED');
+      if(!sameBatch||!sameItem||duplicate.pending==='first-step:confirm-upload')
+        throw Object.assign(Error('FANQIE_AUDIO_JOB_PENDING'),{fanqieDiagnosticReason:'existing-audio-job',
+          fanqiePendingJobId:duplicate.id,fanqieMatchingJobCount:1});
+      // Same run and source item is an idempotent recovery of its existing job.
+    }
+    const created=!active;
+    active??={batchId,itemId,token:reservation?.token??randomUUID()};
+    active.jobId=job.id;
+    this.directoryAudioClaims.set(key,active);
+    try { this.save(job); }
+    catch(error) { if(created)this.directoryAudioClaims.delete(key);throw error; }
   }
   private save(job: Job) {
     fs.mkdirSync(this.folder(),{recursive:true}); const target = path.join(this.folder(),job.id+'.json');
@@ -207,7 +274,7 @@ export class FanqieUploadBroker {
         fanqieRoles(!!bundle.assets.lyrics).some(role => job.input.assets[role]?.sha256 !== bundle.assets[role]?.sha256))
       return false;
     if (current.accountId !== job.input.scope.accountId) throw Error('FANQIE_CATALOG_SCOPE_CHANGED');
-    const duplicate = checkFanqieNewUpload(current.catalog, job.title);
+    const duplicate = checkUploadTitle(current.catalog, job.title);
     if (!duplicate.allowed) return false;
     if (hasUploadEditor(context)) throw Error('FANQIE_EXISTING_FORM_REQUIRES_RECONCILIATION');
     this.archive(job);
@@ -243,11 +310,11 @@ export class FanqieUploadBroker {
     const batch=this.batch.read(),batchError=batch?.authorizationError??batch?.items.find(item=>item.error)?.error;
     return {defaults:this.defaults(),bundle:publicBundle(this.bundle),ready:!!this.prepared && this.prepared.expires>Date.now(),token:this.prepared?.token??null,
       result:this.result,jobs:this.jobs().map(publicJob),batch,batchError:batchError?fanqieCatalogError(Error(batchError)).message:null,
-      busy:this.localBusy||this.batchBusy||this.pipelineBusy};
+      busy:this.localBusy||this.batchBusy||this.pipelineBusy||this.directoryBusy>0};
   }
   private async runBatch(queue:FanqieBatch,items:BatchItem[],resume?:boolean,
     scheduled?:ScheduledBatch&{check:(workId?:string)=>Promise<void>}){
-    if(this.batchBusy||this.localBusy||this.pipelineBusy)throw Error('FANQIE_BROWSER_BUSY');
+    if(this.batchBusy||this.localBusy||this.pipelineBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
     this.batchBusy=true;
     const generation=this.options.generation();
     try{
@@ -313,19 +380,25 @@ export class FanqieUploadBroker {
       return {...this.status(),batch};
     }finally{this.batchAccountKey=undefined;this.batchBusy=false;}
   }
-  private async runDirectory<T>(task:()=>Promise<T>):Promise<T> {
-    if(this.batchBusy||this.localBusy||this.pipelineBusy)throw Error('FANQIE_BROWSER_BUSY');
-    this.directoryBusy=true;this.batchBusy=true;
+  private async runDirectory<T>(task:()=>Promise<T>,planId?:string):Promise<T> {
+    if(planId){
+      if(this.batchBusy||this.localBusy||this.pipelineBusy||this.planDirectoryBusy.has(planId))throw Error('FANQIE_BROWSER_BUSY');
+      this.planDirectoryBusy.add(planId);this.directoryBusy++;
+      try { return await task(); }
+      finally { this.releaseDirectoryAudioClaims(planId);this.planDirectoryBusy.delete(planId);this.directoryBusy--; }
+    }
+    if(this.batchBusy||this.localBusy||this.pipelineBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
+    this.directoryBusy++;this.batchBusy=true;
     try { return await task(); }
-    finally { this.directoryBusy=false;this.batchBusy=false; }
+    finally { this.releaseDirectoryAudioClaims();this.directoryBusy--;this.batchBusy=false; }
   }
   async ui(action: unknown, input: unknown = {}):Promise<any> {
     if(action==='downloadStatus'){
       empty.parse(input);
       this.guard(this.options.generation());
-      return this.directory.status(this.directoryBusy);
+      return this.directory.status(this.directoryBusy>0);
     }
-    if(this.batchBusy&&action!=='status')throw Error('FANQIE_BROWSER_BUSY');
+    if((this.batchBusy||this.planDirectoryBusy.size)&&action!=='status'&&action!=='downloadStatus')throw Error('FANQIE_BROWSER_BUSY');
     if(action==='previewDownloads'){
       empty.parse(input);
       return this.directory.preview();
@@ -351,21 +424,21 @@ export class FanqieUploadBroker {
     if(action==='authorizeExisting'){
       const request=z.strictObject({accountKey:z.string().regex(/^[a-f0-9]{64}$/),ids:z.array(z.string().regex(/^[1-9]\d{4,24}$/)).min(1).max(50).refine(ids=>new Set(ids).size===ids.length)}).parse(input);
       const config=this.configuration();if(!config?.authorizationPreference)throw Error('FANQIE_CONFIGURATION_REQUIRED');
-      if(this.localBusy||this.pipelineBusy)throw Error('FANQIE_BROWSER_BUSY');
+      if(this.localBusy||this.pipelineBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
       this.batchBusy=true;const generation=this.options.generation();
       try{const authorization=await authorizeFanqieRecords(this.options.root,this.options.session,request.accountKey,request.ids,config.authorizationPreference,()=>this.guard(generation),this.stateDirectory());return {...this.status(),authorization};}
       finally{this.batchBusy=false;}
     }
     if(action==='configuration'){empty.parse(input);this.guard(this.options.generation());const configuration=this.configuration();return {configuration,configurationHash:configuration?createHash('sha256').update(JSON.stringify(configuration)).digest('hex'):null,suggestedAuthors:this.defaults()};}
     if(action==='saveConfiguration'){
-      this.guard(this.options.generation());if(this.pipelineBusy||this.localBusy)throw Error('FANQIE_BROWSER_BUSY');
+      this.guard(this.options.generation());if(this.pipelineBusy||this.localBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
       const config=ConfigurationSchema.parse(input),file=path.join(this.stateDirectory(),'configuration.json');
       fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file+'.tmp',JSON.stringify(config,null,2));fs.renameSync(file+'.tmp',file);
       return {configuration:config};
     }
-    if(action==='publishConfigured'){if(this.pipelineBusy||this.localBusy)throw Error('FANQIE_BROWSER_BUSY');this.batchBusy=true;try{return await this.publishConfigured(input);}finally{this.batchBusy=false;}}
-    if(action==='status')return {...await this.runAction(action,input),busy:this.localBusy||this.pipelineBusy||this.batchBusy};
-    if(this.pipelineBusy)throw Error('FANQIE_BROWSER_BUSY');
+    if(action==='publishConfigured'){if(this.pipelineBusy||this.localBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');this.batchBusy=true;try{return await this.publishConfigured(input);}finally{this.batchBusy=false;}}
+    if(action==='status')return {...await this.runAction(action,input),busy:this.localBusy||this.pipelineBusy||this.batchBusy||this.directoryBusy>0};
+    if(this.pipelineBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
     if(action!=='publishWork')return this.runAction(action,input);
     return this.publishWork(input);
   }
@@ -419,7 +492,7 @@ export class FanqieUploadBroker {
   private async runAction(action: unknown, input: unknown = {}) {
     const name = z.enum(['status','pick','selectWork','check','prepare','upload','reconcile','recoverOpening']).parse(action), generation=this.options.generation(); this.guard(generation);
     if (name==='status') {empty.parse(input);return this.status();}
-    if (this.localBusy) throw Error('FANQIE_BROWSER_BUSY');
+    if (this.localBusy||this.planDirectoryBusy.size) throw Error('FANQIE_BROWSER_BUSY');
     this.localBusy=true;
     try {
       if(name==='recoverOpening') {
@@ -429,7 +502,7 @@ export class FanqieUploadBroker {
         return await this.options.session.run(async(context,guard)=>{
           const current=await this.options.session.inspect(context,guard);this.guard(generation);
           if(current.accountId!==job.input.scope.accountId||current.report.accountKey!==job.accountKey)throw Error('FANQIE_CATALOG_SCOPE_CHANGED');
-          const duplicate=checkFanqieNewUpload(current.catalog,job.title);if(!duplicate.allowed)throw Error(duplicate.reason);
+          const duplicate=checkUploadTitle(current.catalog,job.title,job.download?.originalTitle);if(!duplicate.allowed)throw Error(duplicate.reason);
           // These checkpoints precede opening the song editor or selecting any file.
           // Preserve the failed attempt; only an explicit UI action permits a new preflight.
           this.archive(job);
@@ -477,7 +550,7 @@ export class FanqieUploadBroker {
         if (file) {this.bundle=loadFanqieBundle(file);this.prepared=undefined;this.result=null;} return this.status();
       }
       if (name==='check') {
-        const request=z.strictObject({title:z.string().trim().min(1).max(40)}).parse(input);
+        const request=z.strictObject({title:z.string().trim().min(1).max(50)}).parse(input);
         return await this.options.session.run(async(context,guard)=>{
           const current=await this.options.session.inspect(context,guard);this.guard(generation);
           this.result={title:request.title,...checkFanqieNewUpload(current.catalog,request.title)};this.prepared=undefined;return this.status();
@@ -491,10 +564,13 @@ export class FanqieUploadBroker {
         return await this.options.session.run(async(context,guard)=>{
           const current=await this.options.session.inspect(context,guard,true);this.guard(generation);
           if(this.batchAccountKey&&current.report.accountKey!==this.batchAccountKey)throw Error('FANQIE_BATCH_SCOPE_CHANGED');
-          const duplicate=checkUploadTitle(current.catalog,bundle.title,bundle.download?.originalTitle);
+          const duplicate=checkFanqieNewUpload(current.catalog,bundle.title);
           if (!duplicate.allowed) {this.result={title:bundle.title,...duplicate};return this.status();}
           const artists=Object.fromEntries(Object.entries(bundle.authors).map(([role,author])=>{
-            const matches=current.artists.filter(artist=>artist.name===author);if(matches.length!==1)throw Error(matches.length?'FANQIE_ARTIST_NAME_AMBIGUOUS':'FANQIE_ARTIST_NAME_NOT_FOUND');return[role,matches[0].artistId];
+            const matches=current.artists.filter(artist=>artist.name===author);
+            if(!matches.length){const error=Error('FANQIE_ARTIST_NAME_NOT_FOUND') as Error & {fanqieMissingArtistName?:string};error.fanqieMissingArtistName=author;throw error;}
+            if(matches.length!==1)throw Error('FANQIE_ARTIST_NAME_AMBIGUOUS');
+            return[role,matches[0].artistId];
           }));
           const jobId=sha({account:current.report.accountKey,audio:bundle.assets.audio.sha256});
           if (this.jobs().some(job=>job.id===jobId)) throw Error('FANQIE_RECONCILIATION_REQUIRED');
@@ -514,7 +590,7 @@ export class FanqieUploadBroker {
       return await this.options.session.run(async(context,guard)=>{
         const current=await this.options.session.inspect(context,guard,true);this.guard(generation);
         if (current.accountId!==prepared.input.scope.accountId || current.report.accountKey!==prepared.accountKey) throw Error('FANQIE_CATALOG_SCOPE_CHANGED');
-        const duplicate=checkUploadTitle(current.catalog,prepared.input.title,prepared.download?.originalTitle);
+        const duplicate=checkFanqieNewUpload(current.catalog,prepared.input.title);
         if (!duplicate.allowed) {this.result={title:prepared.input.title,...duplicate};return this.status();}
         for (const [role,id] of Object.entries(prepared.artists as Record<string,string>)) {
           const matches=current.artists.filter(a=>a.name===prepared.input.authors[role as keyof typeof prepared.input.authors]);
@@ -534,7 +610,7 @@ export class FanqieUploadBroker {
             if(step==='first-step:confirm-upload'){
               const check=await this.options.session.inspect(context,guard);assertCurrent();
               if(check.accountId!==prepared.input.scope.accountId)throw Error('FANQIE_CATALOG_SCOPE_CHANGED');
-              const duplicate=checkUploadTitle(check.catalog,prepared.input.title,prepared.download?.originalTitle);if(!duplicate.allowed)throw Error(duplicate.reason);
+              const duplicate=checkFanqieNewUpload(check.catalog,prepared.input.title);if(!duplicate.allowed)throw Error(duplicate.reason);
             }
             job={...job,pending:step};this.save(job);
           }});assertCurrent();

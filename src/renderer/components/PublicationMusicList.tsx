@@ -1,5 +1,5 @@
 import { studioMediaUrl } from "../browser-studio";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { useStudio, names } from "../context";
 import {
   platformTargets,
@@ -8,6 +8,9 @@ import {
 import type { MaterialWorkbenchSnapshot } from "../../shared/material-workbench";
 import { workRecordingSinger } from "../../shared/local-artist";
 import { publicationState, publicationStates } from "../publication-status";
+import { useWorkCatalog } from "../use-works";
+import { useAssetsByIds } from "../use-assets";
+import { useCenterQuery } from "../use-center-query";
 import "../publication-workbench.css";
 export { publicationState, publicationStates } from "../publication-status";
 export function readyVersions(data: any, work: any) {
@@ -36,38 +39,43 @@ export default function PublicationMusicList({
   browser?: boolean;
 }) {
   const { data, call, refresh, go } = useStudio();
+  const catalog = useWorkCatalog({ query });
+  const publicationWorkIds = catalog.items.map((work: any) => work.id);
+  const publicationWorkKey = publicationWorkIds.join(",");
+  const loadPublicationJobs = useCallback(() => publicationWorkIds.length
+    ? call("publicationPipeline.byWorks", { workIds: publicationWorkIds }, { refreshSnapshot: false })
+    : Promise.resolve([]), [call, publicationWorkKey]);
+  const publicationJobsQuery = useCenterQuery(publicationWorkIds.length ? loadPublicationJobs : null, {
+    key: `publication-pipeline:${data.mode}:${publicationWorkKey}`, interval: publicationWorkIds.length ? 5000 : 0,
+  });
+  const publicationJobs = publicationJobsQuery.value ?? [];
+  const loadMaterials = useCallback(
+    (): Promise<MaterialWorkbenchSnapshot> => call("materials.list", undefined, { refreshSnapshot: false }),
+    [call],
+  );
+  const materialsQuery = useCenterQuery(loadMaterials, {
+    key: `material-workbench:${data.mode}`,
+    interval: 0,
+  });
+  const materials = materialsQuery.value;
+  const catalogAssetIds = catalog.items.flatMap((work: any) =>
+    [work.assets?.audio_A, work.assets?.audio_B, work.assets?.cover].filter(Boolean));
+  const assetQuery = useAssetsByIds(catalogAssetIds);
+  const assets = assetQuery.value ?? [];
   const [target, setTarget] = useState("qqmusic"),
     [state, setState] = useState(selection.workIds.length ? "all" : "unpublished"),
     [error, setError] = useState(""),
     [saving, setSaving] = useState("");
-  const [materials, setMaterials] = useState<
-    MaterialWorkbenchSnapshot | undefined
-  >(data.materialWorkbench);
-  useEffect(() => {
-    let stopped = false;
-    if (data.materialWorkbench) {
-      setMaterials(data.materialWorkbench);
-      return;
-    }
-    void call("materials.list")
-      .then((value) => {
-        if (!stopped) setMaterials(value);
-      })
-      .catch(() => {});
-    return () => {
-      stopped = true;
-    };
-  }, [data.materialWorkbench, data.mode]);
-  const works = (data.works ?? []).filter(
+  const works = catalog.items.filter(
     (w: any) =>
       (state === "needs_attention"
-        ? !readyVersions(data, w).length
-        : readyVersions(data, w).length > 0 ||
+        ? !readyVersions({ assets }, w).length
+        : readyVersions({ assets }, w).length > 0 ||
           (state === "all" && selection.workIds.includes(w.id))) &&
       w.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()) &&
       (state === "all" ||
         state === "needs_attention" ||
-        publicationState(data, w.id, target) === state),
+        publicationState(publicationJobs, w.id, target) === state),
   );
   const selectVersion = async (workId: string, version: string) => {
     setSaving(workId);
@@ -77,10 +85,11 @@ export default function PublicationMusicList({
       await call("work.selectAudioVersion", {
         workId,
         version,
-        expectedRevision: data.works.find((w: any) => w.id === workId)
+        expectedRevision: works.find((w: any) => w.id === workId)
           ?.revision,
       });
       await refresh();
+      await catalog.refresh();
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -124,7 +133,7 @@ export default function PublicationMusicList({
       </div>
       <div className="simple-song-list">
         {works.map((work: any) => {
-          const versions = readyVersions(data, work),
+          const versions = readyVersions({ assets }, work),
             material = materials?.materials.find(
               (m) =>
                 m.workId === work.id ||
@@ -137,7 +146,7 @@ export default function PublicationMusicList({
           const artist = data.artists?.find((a: { id: string }) => a.id === work.artistId);
           const singers = { A: workRecordingSinger(work, artist, "A"), B: workRecordingSinger(work, artist, "B") };
           const separateSingers = singers.A && singers.B && singers.A !== singers.B;
-          const cover = (data.assets ?? []).find(
+          const cover = assets.find(
             (a: any) => a.id === work.assets?.cover,
           );
           return (
@@ -169,7 +178,7 @@ export default function PublicationMusicList({
               <small>
                 {singers[chosen] ?? "未指定艺人"}{" "}
                 · {names[target]}：
-                {publicationStates[publicationState(data, work.id, target)]}
+                {publicationStates[publicationState(publicationJobs, work.id, target)]}
               </small>
               {!browser && cover?.kind === "image" && (
                 <details className="publication-cover">
@@ -260,6 +269,9 @@ export default function PublicationMusicList({
           暂无符合条件的本地音频。生成任务或排队记录不代表音频已就绪。
         </p>
       )}
+      {catalog.hasMore && <button type="button" disabled={catalog.loadingMore} onClick={() => void catalog.loadMore()}>
+        {catalog.loadingMore ? "正在读取…" : "加载更多作品"}
+      </button>}
       {error && (
         <p role="alert" className="error">
           {error}

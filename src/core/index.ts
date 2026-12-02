@@ -11,13 +11,15 @@ import { materialEntries } from "./materials";
 export { materialEntries };
 export { probe, ffmpeg, ffprobe } from "./assets";
 import { Studio } from "./studio";
-import { createCoreRequestQueue } from "./request-queue";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import { createCoreRequestQueue, coreTickIntervalMs } from "./request-queue";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { downloadArtifact } from "./download-artifact";
 import { isConfiguredDownloadKind } from "../shared/download-archive";
 import { hash } from "./database";
+import { sqliteFailureKind } from "./sqlite-diagnostics";
 import {stageLiveMusic,liveMusicContext,materializeLiveMusic} from './live-music';
 import type {MusicAdapter} from './workflow/yourmusic';
 import {ProductionFlowSchemas} from '../shared/production-flow';
@@ -162,15 +164,47 @@ if (port) {
     port.postMessage({ kind: 'music-provider', id, action, operationId, url });
   });
   const audioOwners=new Map<string,string>();
-  const liveAdapter:MusicAdapter={source:'external',capabilities:{provider:'yourmusic',version:'openapi-1.0.0',maximumOutputs:2,lookupByClientKey:false,automaticPaid:false},submit:input=>network('submit',input.operationId),query:async ids=>{const op=studio.all('operations').find(o=>o.kind==='music'&&JSON.stringify(o.songIds)===JSON.stringify(ids));if(!op)throw Error('LIVE_OPERATION_REQUIRED');const result=await network('query',op.id);for(const song of result.songs??[])if(song.audio_url)audioOwners.set(song.audio_url,op.id);return result},download:async url=>{const id=audioOwners.get(url);if(!id)throw Error('UNVERIFIED_AUDIO_URL');const result=await network('download',id,url);return{bytes:Buffer.from(result.bytes),mime:result.mime}}};
+  const liveAdapter:MusicAdapter={source:'external',capabilities:{provider:'yourmusic',version:'openapi-1.0.0',maximumOutputs:2,lookupByClientKey:false,automaticPaid:false},submit:input=>network('submit',input.operationId),query:async ids=>{const op=studio.repo.musicOperationsBySongIds(ids)[0];if(!op)throw Error('LIVE_OPERATION_REQUIRED');const result=await network('query',op.id);for(const song of result.songs??[])if(song.audio_url)audioOwners.set(song.audio_url,op.id);return result},download:async url=>{const id=audioOwners.get(url);if(!id)throw Error('UNVERIFIED_AUDIO_URL');const result=await network('download',id,url);return{bytes:Buffer.from(result.bytes),mime:result.mime}}};
+  const coreEventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
+  coreEventLoopDelay.enable();
+  let coreHealthSamples = 0;
+  let databaseSizeSamplePending = false;
+  const coreHealthTimer = setInterval(() => {
+    const maxDelayMs = coreEventLoopDelay.max / 1_000_000;
+    port.postMessage({kind:'core-performance',event:{
+      kind:'core-health',name:'event-loop-delay-max',
+      durationMs:Number.isFinite(maxDelayMs)?maxDelayMs:0,count:coreEventLoopDelay.count,
+    }});
+    coreEventLoopDelay.reset();
+    if (++coreHealthSamples % 3 !== 0) return;
+    const memory = process.memoryUsage();
+    port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'memory-rss',bytes:memory.rss}});
+    port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'memory-heap-used',bytes:memory.heapUsed}});
+    if (databaseSizeSamplePending) return;
+    databaseSizeSamplePending = true;
+    const databaseFile = studio.repo.filename;
+    void Promise.all([
+      fs.promises.stat(databaseFile).then(file => port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'database-file-bytes',bytes:file.size}})),
+      fs.promises.stat(`${databaseFile}-wal`).then(file => port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'database-wal-bytes',bytes:file.size}})).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+          port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'database-wal-bytes',bytes:0}});
+      }),
+    ]).catch(() => undefined).finally(() => { databaseSizeSamplePending = false; });
+  },10_000);
+  coreHealthTimer.unref();
+  process.once('exit',()=>{clearInterval(coreHealthTimer);coreEventLoopDelay.disable();});
   const identityBridge=createAccountIdentityBridge(port,{invalidated:()=>studio.accountIdentityService().invalidateSessions()});
   const studio = new Studio(
     process.argv[2],
     process.argv[3] === "simulation" ? "simulation" : "production",
-    {musicAdapter:liveAdapter,accountIdentityAdapter:identityBridge.adapter},
+    {musicAdapter:liveAdapter,accountIdentityAdapter:identityBridge.adapter,onCorePerformance:event=>port.postMessage({kind:'core-performance',event})},
   );
-  const queue = createCoreRequestQueue();
-  void queue.enqueue(() => studio.scanInbox()).catch(() => undefined);
+  const queue = createCoreRequestQueue(timing => {
+    studio.recordCorePerformance(timing);
+  });
+  const concurrentReadMethods = new Set(['planCenter.dashboard', 'planCenter.history', 'publicationTasks.list', 'publicationTasks.page', 'publicationTasks.plans', 'publicationTasks.progress']);
+  let concurrentReadLaneReady = false;
+  void queue.enqueue(() => studio.scanInbox(), 'startup.scanInbox').catch(() => undefined);
   recoverPlanFanqie(studio);
   recoverCoverImages(studio);
   const execute = async (method: string, input: any) => {
@@ -343,7 +377,7 @@ if (port) {
       const { accountId,artistId } = AccountWorkWindowSchema.parse(input);
       const account = studio.repo.maybe("accounts", accountId);
       if (!account) throw Error("ACCOUNT_NOT_FOUND");
-      if(artistId&&!studio.repo.all('bindings').some(row=>row.accountId===accountId&&row.artistId===artistId&&row.status!=='revoked'))
+      if(artistId&&!studio.repo.bindingsForAccountAndArtist(accountId,artistId).some(row=>row.status!=='revoked'))
         throw Error('ACCOUNT_ARTIST_NOT_BOUND');
       return {
         id: account.id,
@@ -382,7 +416,7 @@ if (port) {
       if(input.role==='lyrics')return studio.lyricService().importText(input.source,input.workId);
       if(input.role==='coverResultImage'||input.role==='coverResultManifest')return studio.coverHandoff().receiveFile(input.source,input.workId,input.requestId,input.role==='coverResultManifest'?'manifest':'image');
       if (input.role === "backup") return studio.restore(input.source);
-      if (input.role === "report") return studio.importReport(input.source);
+      if (input.role === "report") throw Error("ROLE");
       if (input.role === "legacy") return importLegacy(studio, input.source);
       return studio.importFile(input.source, input.role, input.workId);
     }
@@ -398,6 +432,7 @@ if (port) {
               versions: process.versions,
               capabilities: studio.snapshot().capabilities,
               externalRequests: studio.externalRequests,
+              corePerformance: studio.corePerformanceSnapshot(),
               audit: studio
                 .all("audit")
                 .map(({ type, entityId, at }) => ({ type, entityId, at })),
@@ -412,15 +447,21 @@ if (port) {
     return studio.call(method, input);
   };
   port.on("message", ({ data }: any) => {
+    const traceId=typeof data?.traceId==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(data.traceId)?data.traceId:undefined;
     if(data?.kind==='account-identity-result'||data?.kind==='account-identity-invalidated'){identityBridge.accept(data);return;}
     if(['directoryTasks.pause','directoryTasks.stop','directoryTasks.save','internal.directoryTasks.configureDirectory','internal.pauseAutomation','internal.close'].includes(data.method))studio.directoryTasks().interrupt();
     if(data.kind==='music-provider-result'){const p=networkPending.get(data.id);if(p){clearTimeout(p.timer);networkPending.delete(data.id);if(data.ok)p.resolve(data.value);else p.reject(Error('PROVIDER_OPERATION_FAILED'))}return;}
     if(['inbox.pause','inbox.bridge.pause','internal.inboxBridge.configure'].includes(data.method)){
       try{studio.inboxController().interruptRequest(data.method,data.input)}catch{/* Serialized execution returns the validation error. */}
     }
-    void queue.enqueue(async () => {
+    const readOnly = typeof data.method === 'string' && concurrentReadMethods.has(data.method);
+    const respond = async (initializeReadLane = false) => {
       try {
-        const value = await execute(data.method, data.input);
+        const value = await studio.withPerformanceTrace(traceId,'request',async()=>{
+          if (initializeReadLane) studio.planCenterService();
+          return execute(data.method, data.input);
+        });
+        if (initializeReadLane) concurrentReadLaneReady = true;
         port.postMessage({ id: data.id, result: { ok: true, value } });
       } catch (e: any) {
         const code =
@@ -429,6 +470,9 @@ if (port) {
             : typeof e.message === "string" && /^[A-Z0-9_]+$/.test(e.message)
               ? e.message
               : "OPERATION_FAILED";
+        const lyricSetupSqliteKind = typeof data.method === "string" &&
+          (data.method === "lyricWriting.start" || data.method === "lyricWriting.startInspiration")
+          ? sqliteFailureKind(e) : undefined;
         port.postMessage({
           id: data.id,
           result: {
@@ -438,18 +482,34 @@ if (port) {
               ...(typeof e.activeRunId === "string" && /^[A-Za-z0-9._:-]{1,500}$/.test(e.activeRunId)
                 ? { activeRunId: e.activeRunId } : {}),
               message:
-                "操作未完成：" +
-                code +
-                "。请检查输入、文件、授权范围或所需步骤。",
+                lyricSetupSqliteKind
+                  ? `本地作词任务初始化失败（SQLite ${lyricSetupSqliteKind}）；本次文本 API 请求未发送。`
+                  : "操作未完成：" +
+                    code +
+                    "。请检查输入、文件、授权范围或所需步骤。",
             },
           },
         });
       }
-    }).catch(() => undefined);
+    };
+    if (readOnly && concurrentReadLaneReady) {
+      void queue.enqueueRead(respond, data.method, traceId).catch((error: any) => {
+        const code = typeof error?.message === 'string' && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'OPERATION_FAILED';
+        port.postMessage({ id: data.id, result: { ok: false, error: { code,
+          message: `操作未完成：${code}。请检查输入、文件、授权范围或所需步骤。`,
+        } } });
+      });
+    } else {
+      void queue.enqueue(() => respond(readOnly), typeof data.method === 'string' ? data.method : 'core.request', traceId).catch(() => undefined);
+    }
   });
   setInterval(() => {
-    void queue.tick(() => (studio.closing ? undefined : studio.tick())).catch(() => undefined);
-  }, 1000).unref();
+    void queue.tick(() => studio.withPerformanceTrace(undefined,'tick',()=>studio.closing ? undefined : studio.tick()), 'studio.tick').catch((error:any) => {
+      const code=typeof error?.code==='string'&&/^[A-Z0-9_]+$/.test(error.code)?error.code:
+        typeof error?.message==='string'&&/^[A-Z0-9_]+$/.test(error.message)?error.message:'UNEXPECTED_ERROR';
+      studio.recordCorePerformance({kind:'tick-error',label:code,durationMs:0});
+    });
+  }, coreTickIntervalMs).unref();
   port.postMessage({ ready: true });
 }
 export {};

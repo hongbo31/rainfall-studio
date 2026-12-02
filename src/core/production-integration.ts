@@ -45,9 +45,7 @@ export function createProductionFlowService(s: Studio) {
       return { ready: reasons.length === 0, reasons };
     },
     createWork: (run, candidate) => {
-      const prior = s
-        .all("works")
-        .find((w) => w.productionFlowRunId === run.id);
+      const prior = s.repo.workByProductionRunId(run.id) ?? undefined;
       if (prior) return { workId: prior.id };
       const d = candidate.draft;
       const parent=run.managedProviderText?.parentRunId?s.repo.maybe('settings','plan-center:run:'+run.managedProviderText.parentRunId)?.value?.snapshot:undefined;

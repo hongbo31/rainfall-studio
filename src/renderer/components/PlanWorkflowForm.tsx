@@ -25,6 +25,8 @@ const genderLabels = { female: "女声", male: "男声", other: "其他" };
 const modeLabels = { inspiration: "输入灵感", musician: "按艺人信息" };
 const defaultSchedule = { kind: "daily", localTime: "09:00" } as const;
 const musicInputLabels = { title: "歌名", alternateTitle: "B 版歌名（可选）", style: "音乐风格", lyrics: "歌词" } as const;
+const musicInputLabel = (field: keyof typeof musicInputLabels, textMode = false) =>
+  field === "style" && textMode ? "音乐风格 / 文生灵感来源" : musicInputLabels[field];
 type Prompt = { id: string; name: string };
 type ProfileIds = Partial<Record<GenerationRole, string | null>>;
 type PlatformWorkflowCatalog = { nodes: readonly WorkflowNodeDefinition[]; profiles: ApiProfile[]; defaults: ProfileIds };
@@ -57,6 +59,12 @@ function musicianFields(profile?: ArtistProfile, genre?: string, template?: stri
   };
 }
 
+function canonicalBrowserMusic(config: WorkflowBrowserMusic): WorkflowBrowserMusic {
+  if (config.provider !== "suno_cn" || config.creationMode !== "text") return config;
+  const { inspiration, ...inputs } = config.inputs;
+  return { ...config, inputs: { ...inputs, style: inputs.style ?? inspiration } };
+}
+
 const lyricOutputs = (instrumental: boolean) => Object.entries(workflowLyricFields).filter(([key]) => !instrumental || key !== "lyrics");
 
 function MusicNodeSettings({ config, accounts, instrumental, upstream, inherited, hasImageProfile, onChange }: {
@@ -68,6 +76,7 @@ function MusicNodeSettings({ config, accounts, instrumental, upstream, inherited
   const inputs = instrumental ? withoutWorkflowLyrics(config.inputs) : config.inputs;
   const accountLabel = browserMusicProviders[config.provider].label + " 账号";
   const image = config.coverImage;
+  const textMode = config.provider === "suno_cn" && config.creationMode === "text";
   return <>
     {inherited && <fieldset><legend>艺人资料</legend><ReadonlyFields values={inherited} /></fieldset>}
     <div className="form-grid plan-workflow-models">
@@ -94,10 +103,20 @@ function MusicNodeSettings({ config, accounts, instrumental, upstream, inherited
     </div>
     {image && !hasImageProfile && <p className="muted" role="status">请在配置中心保存所选图像渠道的 API Key。</p>}
     <p className="muted">{upstream ? `上游节点 · ${upstream}` : "请先连接上游节点。"}</p>
+    {config.provider === "suno_cn" && <label>苏诺创作模式<select aria-label="苏诺创作模式" value={config.creationMode}
+      onChange={event => onChange({ ...config, creationMode: event.target.value === "text" ? "text" : "custom" })}>
+      <option value="custom">自定义模式</option>
+      <option value="text">文生音乐</option>
+    </select></label>}
     <div className="form-grid plan-workflow-models">
-      {(Object.keys(musicInputLabels) as (keyof typeof musicInputLabels)[]).filter(key => !instrumental || key !== "lyrics").map(key =>
-        <label key={key}>{musicInputLabels[key]}<select aria-label={musicInputLabels[key]} disabled={!upstream} value={inputs[key] ?? ""} onChange={event =>
-          onChange({ ...config, inputs: { ...config.inputs, [key]: event.target.value || undefined } })}>
+      {(Object.keys(musicInputLabels) as (keyof typeof musicInputLabels)[])
+        .filter(key => key !== "lyrics" || !instrumental && !textMode).map(key =>
+        <label key={key}>{musicInputLabel(key, textMode)}<select aria-label={musicInputLabel(key, textMode)} disabled={!upstream}
+          value={(key === "style" && textMode ? inputs.style ?? inputs.inspiration : inputs[key]) ?? ""} onChange={event => {
+          const updatedInputs = { ...config.inputs, [key]: event.target.value || undefined };
+          if (key === "style" && textMode) updatedInputs.inspiration = undefined;
+          onChange({ ...config, inputs: updatedInputs });
+        }}>
           <option value="">{key === "alternateTitle" ? "留空" : "选择上游字段"}</option>
           {outputs.map(([field, label]) => <option key={field} value={field}>{label}</option>)}
         </select></label>)}
@@ -125,7 +144,9 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
     }} />;
   }
   const { platform, mode, inspiration, maxRewrites, targetScore = defaultLyricTargetScore } = plan.workflow;
-  const browser = workflowBrowserMusic(plan.workflow);
+  const browserConfig = workflowBrowserMusic(plan.workflow);
+  const browser = browserConfig && canonicalBrowserMusic(browserConfig);
+  const browserTextMode = browser?.provider === "suno_cn" && browser.creationMode === "text";
   const browserInputs = browser && (plan.songType === "instrumental" ? withoutWorkflowLyrics(browser.inputs) : browser.inputs);
   const snapshot = plan.workflowSnapshot;
   const configured = (role: GenerationRole) => {
@@ -148,8 +169,10 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
         封面图片配置: plan.outputs.cover ? configured("image") : "关闭",
         ...(browser ? {
           [browserMusicProviders[browser.provider].label + " 账号"]: data.accounts?.find((account: PlatformAccount) => account.id === browser.accountId)?.name,
-          ...Object.fromEntries(Object.entries(browserInputs ?? {}).map(([field, output]) =>
-            [musicInputLabels[field as keyof typeof musicInputLabels], workflowLyricFields[output]])),
+          ...(browser.provider === "suno_cn" ? { 苏诺创作模式: browser.creationMode === "text" ? "文生音乐" : "自定义模式" } : {}),
+          ...Object.fromEntries(Object.entries(browserInputs ?? {})
+            .filter(([field]) => field !== "inspiration" && !(browserTextMode && field === "lyrics"))
+            .map(([field, output]) => [musicInputLabel(field as keyof typeof musicInputLabels, browserTextMode), workflowLyricFields[output]])),
         } : { 音乐生成配置: configured("music") }),
       }} />
     </details>
@@ -295,8 +318,9 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const selectedPublication = publications.find(target => "publish:" + target.platform === selectedNodeId);
   const textProvider = workflowProvider(workflow, "text"), musicProvider = workflowProvider(workflow, "music");
   const browserProvider = browserMusicProvider(musicProvider);
-  const browser: WorkflowBrowserMusic | undefined = browserProvider
-    ? browserDraft?.provider === browserProvider ? browserDraft : { provider: browserProvider, inputs: {} } : undefined;
+  const browserConfig: WorkflowBrowserMusic | undefined = browserProvider
+    ? browserDraft?.provider === browserProvider ? browserDraft : { provider: browserProvider, creationMode: "custom", inputs: {} } : undefined;
+  const browser = browserConfig && canonicalBrowserMusic(browserConfig);
   const browserAccounts = accounts.filter(row => row.provider === browserProvider);
   const browserUpstream = workflow.edges.find(link => link.to === "music:" + browserProvider)?.from;
   const imageChoice = browser?.coverImage;
@@ -327,11 +351,13 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const targetScore = targetScoreValue === "" ? NaN : Number(targetScoreValue);
   const connectedGraph = PlanWorkflowGraphSchema.safeParse(workflow).success;
   const completeGraph = connectedGraph && workflow.nodes.every(id => catalog.some(node => node.id === id && node.available));
+  const completeBrowserInputs = !browser || browser.provider !== "suno_cn" || browser.creationMode !== "text" ||
+    !!browser.inputs.style && (!instrumental || browser.inputs.style !== "lyrics");
   const completeGeneration = artist && account && validCount &&
     (mode === "musician" || inspiration.trim()) && (instrumental || LyricScoreSchema.safeParse(targetScore).success);
   const valid = !!(title.trim() && completeGraph &&
     fanqieBatch.success && (!fanqieAccountId || savedFanqieBatch || accountBatch) &&
-    (localPublication ? publicationAccounts("fanqie").some(row => row.id === fanqieAccountId) : completeGeneration));
+    (localPublication ? publicationAccounts("fanqie").some(row => row.id === fanqieAccountId) : completeGeneration && completeBrowserInputs));
 
   const changeWorkflow = (next: PlanWorkflowGraph) => {
     if (JSON.stringify({ nodes: workflow.nodes, edges: workflow.edges }) !== JSON.stringify({ nodes: next.nodes, edges: next.edges })) {

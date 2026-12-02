@@ -2,7 +2,93 @@ import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { createRequire } from "node:module";
+import { Worker } from "node:worker_threads";
+import type { LyricJobHistoryCursor } from "../shared/lyric-writing";
 export type Row = Record<string, any>;
+const LARGE_INDEX_ASYNC_THRESHOLD = 2_000;
+type DeferredIndexStatement = { name: string; sql: string };
+type IndexMigrationMessage =
+  | { type: "ready"; name: string }
+  | { type: "error"; message: string }
+  | { type: "done" };
+type IndexMigrationState = {
+  worker: Worker;
+  pending: Set<string>;
+  listeners: Set<(message: IndexMigrationMessage) => void>;
+  completion: Promise<void>;
+  resolveCompletion: () => void;
+};
+const indexMigrations = new Map<string, IndexMigrationState>();
+const indexMigrationWorkerSource = `
+const { parentPort, workerData } = require("node:worker_threads");
+const Database = require(workerData.sqliteModulePath);
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+(async () => {
+  let db;
+  try {
+    db = new Database(workerData.filename);
+    db.pragma("busy_timeout=1000");
+    db.pragma("synchronous=NORMAL");
+    await delay(250);
+    for (const index of workerData.indexes) {
+      let attempt = 0;
+      while (true) {
+        try {
+          db.exec(index.sql);
+          parentPort.postMessage({ type: "ready", name: index.name });
+          break;
+        } catch (error) {
+          const busy = error && typeof error.code === "string" && /^(SQLITE_BUSY|SQLITE_LOCKED)/u.test(error.code);
+          if (!busy || attempt >= 30) throw error;
+          attempt += 1;
+          await delay(250);
+        }
+      }
+      await delay(15);
+    }
+  } catch (error) {
+    parentPort.postMessage({ type: "error", message: String(error && error.stack || error) });
+  } finally {
+    if (db && db.open) db.close();
+    parentPort.postMessage({ type: "done" });
+  }
+})();
+`;
+export type RepositoryQuerySample = {
+  name: string;
+  operation: "read" | "write";
+  durationMs: number;
+  sqlMs: number;
+  jsonMs: number;
+  rows: number;
+};
+export type LyricWritingJobRecord = {
+  job: Row;
+  cursor: LyricJobHistoryCursor;
+};
+export type LyricWritingJobPage = {
+  rows: LyricWritingJobRecord[];
+  hasMore: boolean;
+  nextCursor: LyricJobHistoryCursor | null;
+};
+function workSearchTokens(...values: string[]) {
+  const tokens = new Set<string>();
+  for (const value of values) {
+    const chars = [...(value ?? "").toLocaleLowerCase()];
+    for (let index = 0; index < chars.length; index++) {
+      if (!/^[\p{L}\p{N}]$/u.test(chars[index])) continue;
+      tokens.add(chars[index]);
+      const next = chars[index + 1];
+      if (next && /^[\p{L}\p{N}]$/u.test(next)) tokens.add(chars[index] + next);
+    }
+  }
+  return [...tokens].join(" ");
+}
+function normalizedWorkTitle(value: string) {
+  return value.normalize("NFKC").replace(/\s+/gu, "").toLowerCase();
+}
 export const tables = [
   "artists",
   "accounts",
@@ -79,7 +165,24 @@ export function hash(value: any) {
 }
 export class Repository {
   db: Database.Database;
-  constructor(public filename: string) {
+  publicationHistoryRevision = 0;
+  private deferredIndexes = new Set<string>();
+  private deferredIndexStatements: DeferredIndexStatement[] = [];
+  private indexRowCounts = new Map<string, number>();
+  private deferredIndexMigrationState?: IndexMigrationState;
+  private unsubscribeIndexMigration?: () => void;
+  private workSearchBackfillImmediate?: ReturnType<typeof setImmediate>;
+  private workSearchBackfillTimer?: ReturnType<typeof setTimeout>;
+  private workSearchBackfillStopped = false;
+  private workSearchBackfillResolve?: () => void;
+  private workSearchBackfillPromise?: Promise<void>;
+  private workSearchEnabled = false;
+  private workTitleBackfillImmediate?: ReturnType<typeof setImmediate>;
+  private workTitleBackfillTimer?: ReturnType<typeof setTimeout>;
+  private workTitleBackfillStopped = false;
+  private workTitleBackfillResolve?: () => void;
+  private workTitleBackfillPromise?: Promise<void>;
+  constructor(public filename: string, private readonly onQuery?: (sample: RepositoryQuerySample) => void) {
     fs.mkdirSync(path.dirname(filename), { recursive: true });
     this.db = new Database(filename);
     const version = this.db.pragma("user_version", { simple: true }) as number;
@@ -144,32 +247,2290 @@ export class Repository {
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS selection_candidate_unique ON selectionEvents(candidateId);CREATE UNIQUE INDEX IF NOT EXISTS selection_checkpoint_unique ON selectionEvents(checkpointKey)",
     );
+    this.applyIndexDdl(`CREATE INDEX IF NOT EXISTS bindings_artist_idx ON bindings(artistId, accountId);
+      CREATE INDEX IF NOT EXISTS bindings_account_idx ON bindings(accountId, artistId);
+      CREATE INDEX IF NOT EXISTS revisions_work_idx ON revisions(workId);
+      CREATE INDEX IF NOT EXISTS units_submitted_user_report_idx ON units(id)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.remoteOutcome') END='submitted'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.receipt.source') END='user_report';
+      CREATE INDEX IF NOT EXISTS operations_dispatching_idx ON operations(id)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='dispatching';
+      CREATE INDEX IF NOT EXISTS operations_tme_submission_job_phase_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.jobId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.phase') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_ai_submission';
+      CREATE INDEX IF NOT EXISTS operations_tme_prepare_job_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.jobId') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_ai_prepare';
+      CREATE INDEX IF NOT EXISTS operations_tme_submission_family_phase_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.familyKey') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.phase') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_ai_submission';
+      CREATE INDEX IF NOT EXISTS operations_tme_submission_audio_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.receiptScope.sourceAudioSha') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_ai_submission'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.phase') END='submit';
+      CREATE INDEX IF NOT EXISTS operations_turn_unknown_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.turnId') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown';
+      CREATE INDEX IF NOT EXISTS operations_provider_risk_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.provider') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown';
+      CREATE INDEX IF NOT EXISTS operations_evidence_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.result.evidenceId') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.result.evidenceId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS operations_kind_state_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END);
+      CREATE INDEX IF NOT EXISTS operations_kind_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END);
+      CREATE INDEX IF NOT EXISTS operations_unsettled_idx ON operations(id)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown';
+      CREATE INDEX IF NOT EXISTS operations_kind_request_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.requestId') END);
+      CREATE INDEX IF NOT EXISTS operations_kind_draft_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.draftId') END);
+      CREATE INDEX IF NOT EXISTS operations_kind_attempt_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.attemptId') END);
+      CREATE INDEX IF NOT EXISTS operations_kind_run_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.runId') END);
+      CREATE INDEX IF NOT EXISTS operations_kind_run_task_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.runId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.taskType') END);
+      CREATE INDEX IF NOT EXISTS operations_work_kind_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END);
+      CREATE INDEX IF NOT EXISTS operations_unit_budget_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.budgetScope') END);
+      CREATE INDEX IF NOT EXISTS operations_kind_song_ids_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.songIds[0]') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.songIds[1]') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='music';
+      CREATE INDEX IF NOT EXISTS candidates_draft_idx
+        ON candidates(CASE WHEN json_valid(data) THEN json_extract(data, '$.draftId') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.draftId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS candidates_operation_output_idx
+        ON candidates(CASE WHEN json_valid(data) THEN json_extract(data, '$.operationId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.providerOutputId') END);
+      CREATE INDEX IF NOT EXISTS candidates_plan_state_idx
+        ON candidates(CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS candidates_series_state_idx
+        ON candidates(CASE WHEN json_valid(data) THEN json_extract(data, '$.seriesId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.seriesId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS drafts_series_revision_idx
+        ON drafts(CASE WHEN json_valid(data) THEN json_extract(data, '$.seriesId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.seriesBaseRevision') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.seriesId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS occurrences_plan_budget_idx
+        ON occurrences(CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.budgetDate') END);
+      CREATE INDEX IF NOT EXISTS occurrences_plan_state_idx
+        ON occurrences(CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END);
+      CREATE INDEX IF NOT EXISTS operations_account_risk_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.accountRef') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown';
+      CREATE INDEX IF NOT EXISTS operations_profile_risk_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.profileId') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown';
+      CREATE INDEX IF NOT EXISTS operations_provider_account_state_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.provider') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.accountRef') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END);
+      CREATE INDEX IF NOT EXISTS operations_account_state_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.accountRef') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END);
+      CREATE INDEX IF NOT EXISTS operations_profile_state_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.profileId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END);
+      CREATE INDEX IF NOT EXISTS operations_unit_plan_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END);
+      CREATE INDEX IF NOT EXISTS operations_work_kind_phase_idx
+        ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.phase') END);
+      CREATE INDEX IF NOT EXISTS units_batch_json_idx ON units(CASE WHEN json_valid(data) THEN json_extract(data, '$.batchId') END);
+      CREATE INDEX IF NOT EXISTS units_recovery_state_idx
+        ON units(CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IN
+          ('COMMITTING','READY','PREPARING','UPLOADING','UPLOADED','RETRY_WAIT');
+      CREATE INDEX IF NOT EXISTS units_binding_revocable_idx
+        ON units(CASE WHEN json_valid(data) THEN json_extract(data, '$.bindingId') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IS NULL
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END NOT IN
+            ('SUBMITTED','SUBMISSION_UNKNOWN','CANCELLED');
+      CREATE INDEX IF NOT EXISTS units_tme_batch_idx
+        ON units(CASE WHEN json_valid(data) THEN json_extract(data, '$.batchId') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_uia';
+      CREATE INDEX IF NOT EXISTS account_local_artists_account_idx
+        ON accountLocalArtists(CASE WHEN json_valid(data) THEN json_extract(data, '$.accountId') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.accountId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS targets_batch_json_idx ON targets(CASE WHEN json_valid(data) THEN json_extract(data, '$.batchId') END);
+      CREATE INDEX IF NOT EXISTS exceptions_state_rowid_idx ON exceptions(CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END);
+      CREATE INDEX IF NOT EXISTS buckets_kind_json_idx ON buckets(CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END);
+      CREATE INDEX IF NOT EXISTS completions_active_json_idx ON completions(CASE WHEN json_valid(data) THEN json_extract(data, '$.active') END) WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.active') END=1;
+      CREATE INDEX IF NOT EXISTS settings_unified_publication_work_idx ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.workId') END, id) WHERE id GLOB 'unified-publication:v1:*';
+      CREATE INDEX IF NOT EXISTS settings_unified_publication_submission_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.submissionJobId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.value.workId') END)
+        WHERE id GLOB 'unified-publication:v1:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.submissionJobId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS settings_tme_ai_submission_client_idx
+        ON settings(id)
+        WHERE id GLOB 'tme-ai-submission:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.submissionByClient') END=1;
+      CREATE INDEX IF NOT EXISTS settings_plan_fanqie_history_receipt_idx
+        ON settings(id)
+        WHERE id GLOB 'plan-fanqie:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('uploaded','unknown');
+      CREATE INDEX IF NOT EXISTS settings_tme_observation_account_idx ON settings(json_extract(data, '$.observation.accountId'), json_extract(data, '$.observation.observedAt') DESC) WHERE id GLOB 'tme-observation:*';
+      CREATE INDEX IF NOT EXISTS settings_tme_observation_evidence_idx ON settings(json_extract(data, '$.evidenceKey')) WHERE id GLOB 'tme-observation:*';
+      CREATE INDEX IF NOT EXISTS settings_plan_dot_request_external_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.request.expectedExternalItemId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.request.channelId') END)
+        WHERE id GLOB 'plan-dot:request:*';
+      CREATE INDEX IF NOT EXISTS settings_plan_center_item_work_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.workId') END)
+        WHERE id GLOB 'plan-center:item:*';
+      CREATE INDEX IF NOT EXISTS settings_plan_center_item_run_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END)
+        WHERE id GLOB 'plan-center:item:*';
+      CREATE INDEX IF NOT EXISTS settings_plan_center_stage_run_item_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.value.itemId') END)
+        WHERE id GLOB 'plan-center:stage:*';
+      CREATE INDEX IF NOT EXISTS settings_plan_center_publish_run_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END)
+        WHERE id GLOB 'plan-center:publish:*';
+      CREATE INDEX IF NOT EXISTS settings_plan_center_album_run_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdByRunId') END)
+        WHERE id GLOB 'plan-center:album:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdByRunId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS text_candidates_dot_identity_idx
+        ON textCandidates(CASE WHEN json_valid(data) THEN json_extract(data, '$.source.channelId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.externalItemId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.externalRevision') END)
+        WHERE json_valid(data)
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.source.verification') END='local_channel';
+      CREATE INDEX IF NOT EXISTS text_candidates_inbox_identity_idx
+        ON textCandidates(CASE WHEN json_valid(data) THEN json_extract(data, '$.source.channelId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.externalItemId') END);
+      CREATE INDEX IF NOT EXISTS text_candidates_current_page_idx
+        ON textCandidates(CASE WHEN json_valid(data) THEN json_extract(data, '$.isCurrent') END);
+      CREATE INDEX IF NOT EXISTS text_candidates_inbox_eval_idx
+        ON textCandidates(CASE WHEN json_valid(data) THEN json_extract(data, '$.artistId') END,
+          itemKey)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.isCurrent') END=1
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.lineageState') END='complete'
+          AND COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.localCheck.status') END, '')!='failed'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.evaluation.runId') END IS NULL;
+      CREATE INDEX IF NOT EXISTS evaluations_draft_pair_idx
+        ON evaluations(CASE WHEN json_valid(data) THEN json_extract(data, '$.draftId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.pairHash') END);
+      CREATE INDEX IF NOT EXISTS workflow_ledger_operation_idx
+        ON workflowLedger(CASE WHEN json_valid(data) THEN json_extract(data, '$.operationId') END);
+      CREATE INDEX IF NOT EXISTS workflow_ledger_date_unit_idx
+        ON workflowLedger(CASE WHEN json_valid(data) THEN json_extract(data, '$.date') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END);
+      CREATE INDEX IF NOT EXISTS workflow_ledger_budget_idx
+        ON workflowLedger(COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.budgetScope') END,
+            CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END),
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.date') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END);
+      CREATE INDEX IF NOT EXISTS assets_sha256_idx ON assets(json_extract(data, '$.sha256'));
+      CREATE INDEX IF NOT EXISTS assets_kind_idx ON assets(json_extract(data, '$.kind'));
+      CREATE INDEX IF NOT EXISTS assets_derived_key_idx ON assets(json_extract(data, '$.derivedKey'));
+      CREATE INDEX IF NOT EXISTS works_material_job_idx ON works(json_extract(data, '$.materialGenerationJobId'));
+      CREATE INDEX IF NOT EXISTS works_production_run_idx ON works(json_extract(data, '$.productionFlowRunId'));
+      CREATE INDEX IF NOT EXISTS works_cover_asset_idx ON works(json_extract(data, '$.assets.cover'));
+      CREATE INDEX IF NOT EXISTS works_cover_b_asset_idx ON works(json_extract(data, '$.assets.cover_B'))`);
+    this.applyIndexDdl(`CREATE INDEX IF NOT EXISTS runs_legacy_active_plan_idx
+      ON runs(planId)
+      WHERE COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END, '') NOT IN ('succeeded','cancelled')`);
+    this.applyIndexDdl([
+      "CREATE INDEX IF NOT EXISTS lyric_jobs_dispatching_idx ON lyricJobs(CASE WHEN json_valid(data) THEN json_extract(data, '$.createdAt') END) WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='dispatching'",
+      "CREATE INDEX IF NOT EXISTS lyric_jobs_ready_idx ON lyricJobs(CASE WHEN json_valid(data) THEN json_extract(data, '$.createdAt') END) WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='ready'",
+      "CREATE INDEX IF NOT EXISTS inspiration_jobs_dispatching_idx ON inspirationJobs(CASE WHEN json_valid(data) THEN json_extract(data, '$.createdAt') END) WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='dispatching'",
+      "CREATE INDEX IF NOT EXISTS inspiration_jobs_ready_idx ON inspirationJobs(CASE WHEN json_valid(data) THEN json_extract(data, '$.createdAt') END) WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='ready'",
+      "CREATE INDEX IF NOT EXISTS lyric_jobs_created_at_idx ON lyricJobs(CASE WHEN json_valid(data) THEN json_extract(data, '$.createdAt') END)",
+      "CREATE INDEX IF NOT EXISTS inspiration_jobs_created_at_idx ON inspirationJobs(CASE WHEN json_valid(data) THEN json_extract(data, '$.createdAt') END)",
+    ].join(";"));
+    // Legacy scheduling only needs explicitly enabled plans; avoid decoding every
+    // plan row on each scheduler tick when the library grows.
+    this.applyIndexDdl(`CREATE INDEX IF NOT EXISTS plans_legacy_enabled_schedule_idx ON plans(id)
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.enabled') END=1`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS works_title_keys(workId TEXT PRIMARY KEY, titleKey TEXT NOT NULL, sourceRowId INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS works_title_meta(id INTEGER PRIMARY KEY CHECK(id=1), lastRowId INTEGER NOT NULL, complete INTEGER NOT NULL);
+      INSERT OR IGNORE INTO works_title_meta(id,lastRowId,complete) VALUES(1,0,0)`);
+    this.applyIndexDdl("CREATE INDEX IF NOT EXISTS works_title_key_idx ON works_title_keys(titleKey)");
+    // The scheduler asks for a small, fixed set of live Plan Center runs on
+    // every tick. Keep only those run keys in this partial index so the hot
+    // read does not scan and JSON-parse the full settings history.
+    this.applyIndexDdl(`CREATE INDEX IF NOT EXISTS settings_active_plan_run_plan_idx
+      ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END, id)
+      WHERE id GLOB 'plan-center:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('running','waiting','blocked','stopping');
+      CREATE INDEX IF NOT EXISTS settings_latest_plan_run_idx
+      ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END,
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdAt') END DESC)
+      WHERE id GLOB 'plan-center:run:*';
+      CREATE INDEX IF NOT EXISTS settings_plan_center_run_request_idx
+      ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.requestId') END)
+      WHERE id GLOB 'plan-center:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.requestId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS settings_plan_center_creation_plan_idx ON settings(id)
+      WHERE id GLOB 'plan-center:plan:*'
+        AND CASE WHEN json_valid(data) THEN json_type(data, '$.value.creationDraft') END='object';
+      CREATE INDEX IF NOT EXISTS settings_plan_center_creation_run_idx
+      ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END,
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdAt') END DESC)
+      WHERE id GLOB 'plan-center:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.snapshot.material.source') END='creation'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS settings_cover_inbox_waiting_item_idx
+      ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planItemId') END)
+      WHERE id GLOB 'cover-inbox:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END='waiting'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planItemId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS settings_active_publication_task_run_task_idx
+      ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.taskId') END, id)
+      WHERE id GLOB 'publication-task:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('running','waiting','action_required');
+      CREATE INDEX IF NOT EXISTS settings_latest_publication_task_run_idx
+      ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.taskId') END,
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.value.startedAt') END DESC)
+      WHERE id GLOB 'publication-task:run:*';
+      CREATE INDEX IF NOT EXISTS settings_manual_publication_task_request_idx
+      ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.requestId') END,
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.value.startedAt') END DESC)
+      WHERE id GLOB 'publication-task:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.source') END='manual';
+      CREATE INDEX IF NOT EXISTS settings_publication_task_definition_active_idx
+      ON settings(COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.deleted') END, 0))
+      WHERE id GLOB 'publication-task:definition:*';
+      CREATE INDEX IF NOT EXISTS settings_publication_task_definition_enabled_idx ON settings(id)
+        WHERE id GLOB 'publication-task:definition:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.enabled') END=1
+          AND COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.deleted') END, 0)=0;
+      CREATE INDEX IF NOT EXISTS settings_plan_publication_run_idx
+      ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END)
+      WHERE id GLOB 'plan-publication:v1:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS settings_plan_center_definition_created_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdAt') END DESC)
+        WHERE id GLOB 'plan-center:plan:*'`);
+    this.applyIndexDdl(`CREATE INDEX IF NOT EXISTS settings_plan_album_operation_run_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END)
+        WHERE id GLOB 'plan-albums:v1:operation:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS settings_plan_album_operation_state_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END)
+        WHERE id GLOB 'plan-albums:v1:operation:*';
+      CREATE INDEX IF NOT EXISTS settings_plan_album_binding_run_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdByRunId') END)
+        WHERE id GLOB 'plan-albums:v1:binding:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdByRunId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS settings_plan_album_binding_selection_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.value.familyKey') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.value.selectionHash') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.value.scope.accountId') END)
+        WHERE id GLOB 'plan-albums:v1:binding:*';
+      CREATE INDEX IF NOT EXISTS settings_plan_album_catalog_scope_idx
+        ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.scope.platform') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.value.scope.accountId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.value.scope.accountFingerprint') END)
+        WHERE id GLOB 'plan-albums:v1:catalog:*'`);
+    // Track needs one work's active legacy run, not the entire run history on
+    // every workspace snapshot. The guarded expression keeps old/corrupt rows
+    // from making this additive index fail during database open.
+    this.applyIndexDdl(`CREATE INDEX IF NOT EXISTS runs_work_id_idx
+      ON runs(CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END)
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS steps_run_id_idx
+        ON steps(CASE WHEN json_valid(data) THEN json_extract(data, '$.runId') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.runId') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS exceptions_entity_code_scope_idx
+        ON exceptions(CASE WHEN json_valid(data) THEN json_extract(data, '$.entityId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.code') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END);
+      CREATE INDEX IF NOT EXISTS completions_work_plan_idx
+        ON completions(CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.planKey') END)`);
+    // Large work libraries are read through bounded pages rather than parsed
+    // as one workspace snapshot. Keep common filters indexable on old DBs.
+    this.applyIndexDdl(`CREATE INDEX IF NOT EXISTS works_artist_idx ON works(artistId);
+      CREATE INDEX IF NOT EXISTS works_audio_a_idx
+        ON works(CASE WHEN json_valid(data) THEN json_extract(data, '$.assets.audio_A') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.assets.audio_A') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS works_audio_b_idx
+        ON works(CASE WHEN json_valid(data) THEN json_extract(data, '$.assets.audio_B') END)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.assets.audio_B') END IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS works_title_exact_idx ON works(json_extract(data, '$.title'))`);
     this.db.pragma("user_version=3");
+    this.initializeWorkSearchIndex();
+    this.initializeWorkTitleIndex();
+    this.startDeferredIndexMigration();
+  }
+  private prepare(sql: string) {
+    const availableSql = this.deferredIndexes.size
+      ? sql.replace(/\bINDEXED\s+BY\s+([A-Za-z_][A-Za-z0-9_]*)/gi, (hint, name: string) =>
+          this.deferredIndexes.has(name) ? "" : hint,
+        )
+      : sql;
+    return this.db.prepare(availableSql);
+  }
+  private applyIndexDdl(sql: string) {
+    for (const statement of sql.split(";").map((part) => part.trim()).filter(Boolean)) {
+      const index = /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)\s+ON\s+([A-Za-z_][A-Za-z0-9_]*)/i.exec(statement);
+      if (!index) {
+        this.db.exec(statement);
+        continue;
+      }
+      const [, name, table] = index;
+      if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name)) continue;
+      let rowCount = this.indexRowCounts.get(table);
+      if (rowCount === undefined) {
+        const result = this.db.prepare(`SELECT count(*) AS total FROM "${table}"`).get() as { total: number } | undefined;
+        rowCount = Number(result?.total ?? 0);
+        this.indexRowCounts.set(table, rowCount);
+      }
+      if (rowCount >= LARGE_INDEX_ASYNC_THRESHOLD) {
+        this.deferredIndexes.add(name);
+        this.deferredIndexStatements.push({ name, sql: statement });
+      } else {
+        this.db.exec(statement);
+      }
+    }
+  }
+  private startDeferredIndexMigration() {
+    if (!this.deferredIndexStatements.length || this.filename === ":memory:" || this.filename.startsWith("file::memory:")) return;
+    const filename = path.resolve(this.filename);
+    const key = process.platform === "win32" ? filename.toLocaleLowerCase() : filename;
+    const receive = (message: IndexMigrationMessage) => {
+      if (message.type === "ready") this.deferredIndexes.delete(message.name);
+      else if (message.type === "error") process.emitWarning(`Deferred SQLite index migration failed: ${message.message.split(/\r?\n/u)[0]}`);
+    };
+    const existing = indexMigrations.get(key);
+    if (existing) {
+      for (const name of this.deferredIndexes) if (!existing.pending.has(name)) this.deferredIndexes.delete(name);
+      existing.listeners.add(receive);
+      this.deferredIndexMigrationState = existing;
+      this.unsubscribeIndexMigration = () => existing.listeners.delete(receive);
+      return;
+    }
+    const anchors = [
+      typeof __filename === "string" ? __filename : undefined,
+      process.argv[1] ? path.resolve(process.argv[1]) : undefined,
+      path.join(process.cwd(), "package.json"),
+      (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+        ? path.join((process as NodeJS.Process & { resourcesPath?: string }).resourcesPath!, "app", "package.json")
+        : undefined,
+    ].filter((value): value is string => Boolean(value));
+    let sqliteModulePath: string | undefined;
+    for (const anchor of anchors) {
+      try {
+        sqliteModulePath = createRequire(path.resolve(anchor)).resolve("better-sqlite3");
+        break;
+      } catch {
+        // Keep trying the runtime's other known module roots.
+      }
+    }
+    if (!sqliteModulePath) {
+      process.emitWarning("Deferred SQLite index migration skipped: better-sqlite3 could not be resolved from the runtime.");
+      return;
+    }
+    let worker: Worker;
+    try {
+      worker = new Worker(indexMigrationWorkerSource, {
+        eval: true,
+        workerData: {
+          filename,
+          sqliteModulePath,
+          indexes: this.deferredIndexStatements,
+        },
+      });
+    } catch (error) {
+      process.emitWarning(`Deferred SQLite index migration could not start: ${String(error)}`);
+      return;
+    }
+    let resolveCompletion!: () => void;
+    const completion = new Promise<void>((resolve) => { resolveCompletion = resolve; });
+    const state: IndexMigrationState = {
+      worker,
+      pending: new Set(this.deferredIndexStatements.map((item) => item.name)),
+      listeners: new Set([receive]),
+      completion,
+      resolveCompletion,
+    };
+    indexMigrations.set(key, state);
+    this.deferredIndexMigrationState = state;
+    this.unsubscribeIndexMigration = () => state.listeners.delete(receive);
+    worker.on("message", (message: IndexMigrationMessage) => {
+      if (message.type === "ready") state.pending.delete(message.name);
+      if (message.type === "error") process.emitWarning(`Deferred SQLite index migration failed: ${message.message.split(/\r?\n/u)[0]}`);
+      for (const listener of state.listeners) listener(message);
+    });
+    worker.on("error", (error) => process.emitWarning(`Deferred SQLite index worker failed: ${String(error)}`));
+    worker.on("exit", () => {
+      if (indexMigrations.get(key) === state) indexMigrations.delete(key);
+      state.listeners.clear();
+      state.resolveCompletion();
+    });
+    worker.unref();
   }
   all(table: Table): Row[] {
-    const rows = (
-      this.db
-        .prepare(`SELECT data FROM ${this.check(table)} ORDER BY rowid`)
-        .all() as { data: string }[]
-    ).map((x) => JSON.parse(x.data));
+    const startedAt = performance.now();
+    const rawRows = this.db
+      .prepare(`SELECT data FROM ${this.check(table)} ORDER BY rowid`)
+      .all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map((x) => JSON.parse(x.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: `all.${table}`, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rawRows.length });
     return table === "accounts" ? rows.filter(row => !row.deleted) : rows;
+  }
+  unitsNeedingRecovery(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM units INDEXED BY units_recovery_state_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IN
+        ('COMMITTING','READY','PREPARING','UPLOADING','UPLOADED','RETRY_WAIT')
+      ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "units.needing-recovery", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  unitsForBindingRevocation(bindingId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM units INDEXED BY units_binding_revocable_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.bindingId') END=?
+        AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IS NULL
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END NOT IN
+            ('SUBMITTED','SUBMISSION_UNKNOWN','CANCELLED'))
+      ORDER BY rowid`).all(bindingId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "units.for-binding-revocation", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  tmeUiaUnits(batchId?: string): Row[] {
+    const startedAt = performance.now();
+    const batchExpression = "CASE WHEN json_valid(data) THEN json_extract(data, '$.batchId') END";
+    const kindExpression = "CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END";
+    const query = batchId
+      ? this.prepare(`SELECT data FROM units INDEXED BY units_tme_batch_idx
+          WHERE ${kindExpression}='tme_uia' AND ${batchExpression}=? ORDER BY rowid`)
+      : this.prepare(`SELECT data FROM units INDEXED BY units_tme_batch_idx
+          WHERE ${kindExpression}='tme_uia' ORDER BY rowid`);
+    const rawRows = (batchId ? query.all(batchId) : query.all()) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: batchId ? "units.tme-uia.for-batch" : "units.tme-uia.all", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  accountLocalArtistsByAccount(accountId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM accountLocalArtists INDEXED BY account_local_artists_account_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.accountId') END=? ORDER BY rowid`).all(accountId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "account-local-artists.for-account", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  lyricWritingJobsByState(state: "ready" | "dispatching"): Row[] {
+    const startedAt = performance.now();
+    const rawRows = (["lyricJobs", "inspirationJobs"] as const).flatMap(table => {
+      const index = table === "lyricJobs"
+        ? state === "ready" ? "lyric_jobs_ready_idx" : "lyric_jobs_dispatching_idx"
+        : state === "ready" ? "inspiration_jobs_ready_idx" : "inspiration_jobs_dispatching_idx";
+      return this.prepare("SELECT data FROM " + table + " INDEXED BY " + index +
+        " WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='" + state + "' ORDER BY rowid")
+        .all() as { data: string }[];
+    });
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "lyric-writing.jobs-by-state." + state, operation: "read",
+      durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  lyricWritingJobsPage(limit: number, cursor: LyricJobHistoryCursor | null): LyricWritingJobPage {
+    const startedAt = performance.now();
+    const tableOrder = { inspirationJobs: 0, lyricJobs: 1 } as const;
+    const rawRows = (["lyricJobs", "inspirationJobs"] as const).flatMap(table => {
+      const rank = tableOrder[table];
+      const index = table === "lyricJobs" ? "lyric_jobs_created_at_idx" : "inspiration_jobs_created_at_idx";
+      const createdAt = "CASE WHEN json_valid(data) THEN json_extract(data, '$.createdAt') END";
+      let after = "";
+      let params: (string | number)[] = [];
+      if (cursor) {
+        const cursorRank = tableOrder[cursor.table];
+        if (rank < cursorRank) {
+          after = " AND " + createdAt + " < ?";
+          params = [cursor.createdAt];
+        } else if (rank > cursorRank) {
+          after = " AND " + createdAt + " <= ?";
+          params = [cursor.createdAt];
+        } else {
+          after = " AND (" + createdAt + " < ? OR (" + createdAt + " = ? AND rowid < ?))";
+          params = [cursor.createdAt, cursor.createdAt, cursor.rowId];
+        }
+      }
+      const sql = "SELECT data, rowid AS rowId, " + createdAt + " AS createdAt FROM " + table +
+        " INDEXED BY " + index + " WHERE " + createdAt + " IS NOT NULL" + after +
+        " ORDER BY " + createdAt + " DESC, rowid DESC LIMIT ?";
+      const rows = this.prepare(sql).all(...params, limit + 1) as { data: string; rowId: number; createdAt: string }[];
+      return rows.map(row => ({ ...row, table }));
+    });
+    rawRows.sort((a, b) => b.createdAt.localeCompare(a.createdAt) ||
+      tableOrder[a.table] - tableOrder[b.table] || b.rowId - a.rowId);
+    const hasMore = rawRows.length > limit;
+    const selected = rawRows.slice(0, limit);
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = selected.map(row => ({
+      job: JSON.parse(row.data),
+      cursor: { createdAt: row.createdAt, table: row.table, rowId: row.rowId },
+    }));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "lyric-writing.jobs-page", operation: "read",
+      durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return { rows, hasMore, nextCursor: hasMore ? rows.at(-1)?.cursor ?? null : null };
+  }
+  enabledLegacySchedulePlans(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM plans INDEXED BY plans_legacy_enabled_schedule_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.enabled') END=1 ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "plans.legacy-schedule-enabled", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  submittedUserReportUnits(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM units INDEXED BY units_submitted_user_report_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.remoteOutcome') END='submitted'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.receipt.source') END='user_report'
+      ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "units.submitted-user-report", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  private decodeOperationRows(name: string, rawRows: { data: string }[], startedAt: number, sqlMs: number) {
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  operationByKey(operationKey: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare("SELECT data FROM operations WHERE operationKey=? LIMIT 1").get(operationKey) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "operations.by-key", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  operationByEvidenceId(evidenceId: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM operations INDEXED BY operations_evidence_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.result.evidenceId') END=? ORDER BY rowid LIMIT 1`).get(evidenceId) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "operations.by-evidence-id", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  operationsByKind(kind: string, state?: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = state === undefined
+      ? this.prepare(`SELECT data FROM operations INDEXED BY operations_kind_idx
+          WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END=? ORDER BY rowid`).all(kind) as { data: string }[]
+      : this.prepare(`SELECT data FROM operations INDEXED BY operations_kind_state_idx
+          WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END=?
+            AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END=? ORDER BY rowid`).all(kind, state) as { data: string }[];
+    return this.decodeOperationRows(`operations.${kind}${state ? `.state-${state}` : ""}`, rawRows, startedAt, performance.now() - startedAt);
+  }
+  operationsByKindStates(kind: string, states: string[]): Row[] {
+    const uniqueStates = [...new Set(states)];
+    if (!uniqueStates.length) return [];
+    const startedAt = performance.now();
+    const placeholders = uniqueStates.map(() => "?").join(",");
+    const rawRows = this.prepare(`SELECT data FROM operations INDEXED BY operations_kind_state_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IN (${placeholders}) ORDER BY rowid`).all(kind, ...uniqueStates) as { data: string }[];
+    return this.decodeOperationRows(`operations.${kind}.states`, rawRows, startedAt, performance.now() - startedAt);
+  }
+  operationsWithUnsettledRisk(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM operations INDEXED BY operations_unsettled_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+        OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown' ORDER BY rowid`).all() as { data: string }[];
+    return this.decodeOperationRows("operations.unsettled-risk", rawRows, startedAt, performance.now() - startedAt);
+  }
+  operationByKindRequest(kind: string, requestId: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM operations INDEXED BY operations_kind_request_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.requestId') END=? ORDER BY rowid LIMIT 1`).get(kind, requestId) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: `operations.${kind}.by-request`, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  musicOperationsByDraft(draftId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM operations INDEXED BY operations_kind_draft_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='music'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.draftId') END=? ORDER BY rowid`).all(draftId) as { data: string }[];
+    return this.decodeOperationRows("operations.music.by-draft", rawRows, startedAt, performance.now() - startedAt);
+  }
+  candidatesByDraft(draftId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM candidates INDEXED BY candidates_draft_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.draftId') END=? ORDER BY rowid`).all(draftId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "candidates.by-draft", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  textCandidateByItemKey(itemKey: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare("SELECT data FROM textCandidates WHERE itemKey=? LIMIT 1").get(itemKey) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "text-candidates.by-item-key", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  textCandidatesByInboxExternalItem(channelId: string, externalItemId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM textCandidates INDEXED BY text_candidates_inbox_identity_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.source.channelId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.externalItemId') END=? ORDER BY rowid`).all(channelId, externalItemId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(raw => JSON.parse(raw.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "text-candidates.inbox-by-external-item", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  textCandidatesPage(input: { currentOnly?: boolean; query?: string; before?: number; limit?: number }) {
+    const limit = Math.max(1, Math.min(100, Math.floor(input.limit ?? 50)));
+    const where = ["json_valid(candidate.data)"];
+    const params: Array<string | number | null> = [];
+    if (input.currentOnly !== false) {
+      where.push("CASE WHEN json_valid(candidate.data) THEN json_extract(candidate.data, '$.isCurrent') END=1");
+    }
+    if (input.before !== undefined) {
+      where.push("candidate.rowid < ?");
+      params.push(input.before);
+    }
+    const query = (input.query ?? "").trim().toLocaleLowerCase();
+    if (query) {
+      const escaped = query.replace(/[\\%_]/gu, "\\$&");
+      const pattern = `%${escaped}%`;
+      where.push(`(
+        lower(CASE WHEN json_valid(candidate.data) THEN json_extract(candidate.data, '$.externalItemId') END) LIKE ? ESCAPE '\\'
+        OR lower(CASE WHEN json_valid(draft.data) THEN json_extract(draft.data, '$.draft.title') END) LIKE ? ESCAPE '\\'
+      )`);
+      params.push(pattern, pattern);
+    }
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT candidate.rowid AS cursor, candidate.data AS candidateData,
+        CASE WHEN json_valid(draft.data) THEN draft.data ELSE NULL END AS draftData
+      FROM textCandidates AS candidate${input.currentOnly !== false ? " INDEXED BY text_candidates_current_page_idx" : ""}
+      LEFT JOIN drafts AS draft ON draft.id=CASE WHEN json_valid(candidate.data) THEN json_extract(candidate.data, '$.draftId') END
+      WHERE ${where.join(" AND ")} ORDER BY candidate.rowid DESC LIMIT ?`)
+      .all(...params, limit + 1) as { cursor: number; candidateData: string; draftData: string | null }[];
+    const sqlMs = performance.now() - startedAt;
+    const selected = rawRows.slice(0, limit);
+    const jsonStartedAt = performance.now();
+    const items = selected.map(row => {
+      const candidate = JSON.parse(row.candidateData) as Row;
+      const draftRow = row.draftData ? JSON.parse(row.draftData) as Row : null;
+      return { ...candidate, draft: draftRow?.draft ?? null };
+    });
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "text-candidates.page", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rawRows.length });
+    return {
+      items,
+      nextCursor: rawRows.length > limit ? selected.at(-1)?.cursor ?? null : null,
+    };
+  }
+  textCandidatesReadyForInboxEvaluation(artistId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM textCandidates INDEXED BY text_candidates_inbox_eval_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.artistId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.isCurrent') END=1
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.lineageState') END='complete'
+        AND COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.localCheck.status') END, '')!='failed'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.evaluation.runId') END IS NULL
+      ORDER BY rowid`).all(artistId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(raw => JSON.parse(raw.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "text-candidates.ready-for-inbox-evaluation", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  evaluationByDraftPairHash(draftId: string, pairHash: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM evaluations INDEXED BY evaluations_draft_pair_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.draftId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.pairHash') END=? ORDER BY rowid LIMIT 1`).get(draftId, pairHash) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "evaluations.by-draft-pair", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  workflowLedgerByOperationIds(operationIds: readonly string[]): Row[] {
+    const ids = [...new Set(operationIds.filter(id => typeof id === "string" && id.length > 0))];
+    if (!ids.length) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM workflowLedger INDEXED BY workflow_ledger_operation_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.operationId') END
+        IN (SELECT value FROM json_each(?)) ORDER BY rowid`).all(JSON.stringify(ids)) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(raw => JSON.parse(raw.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "workflow-ledger.by-operation-ids", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  workflowLedgerByDateUnit(date: string, unit: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM workflowLedger INDEXED BY workflow_ledger_date_unit_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.date') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END=? ORDER BY rowid`).all(date, unit) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(raw => JSON.parse(raw.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "workflow-ledger.by-date-unit", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  workflowLedgerByBudget(budgetScope: string, date: string, unit: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM workflowLedger INDEXED BY workflow_ledger_budget_idx
+      WHERE COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.budgetScope') END,
+          CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END)=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.date') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END=? ORDER BY rowid`).all(budgetScope, date, unit) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(raw => JSON.parse(raw.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "workflow-ledger.by-budget", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  candidateByOutputIdentity(outputIdentity: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare("SELECT data FROM candidates WHERE outputIdentity=? LIMIT 1").get(outputIdentity) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "candidates.by-output-identity", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  candidateByOperationOutput(operationId: string, providerOutputId: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM candidates INDEXED BY candidates_operation_output_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.operationId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.providerOutputId') END=?
+      ORDER BY rowid LIMIT 1`).get(operationId, providerOutputId) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "candidates.by-operation-output", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  candidatesByOperation(operationId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM candidates INDEXED BY candidates_operation_output_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.operationId') END=? ORDER BY rowid`).all(operationId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "candidates.by-operation", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  candidatesBySeries(seriesId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM candidates INDEXED BY candidates_series_state_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.seriesId') END=? ORDER BY rowid`).all(seriesId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "candidates.by-series", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  candidatesForSelectionSiblings(draftId: string, seriesId: string | null, seriesBaseRevision: number): Row[] {
+    const startedAt = performance.now();
+    const rowsById = new Map(this.candidatesByDraft(draftId).map(row => [row.id, row]));
+    let sqlMs = 0;
+    let jsonMs = 0;
+    if (seriesId) {
+      const queryStartedAt = performance.now();
+      const rawRows = this.prepare(`SELECT candidates.data FROM drafts INDEXED BY drafts_series_revision_idx
+        JOIN candidates INDEXED BY candidates_draft_idx
+          ON CASE WHEN json_valid(candidates.data) THEN json_extract(candidates.data, '$.draftId') END=drafts.id
+        WHERE CASE WHEN json_valid(drafts.data) THEN json_extract(drafts.data, '$.seriesId') END=?
+          AND COALESCE(CASE WHEN json_valid(drafts.data) THEN json_extract(drafts.data, '$.seriesBaseRevision') END, 0)=?
+        ORDER BY candidates.rowid`).all(seriesId, seriesBaseRevision) as { data: string }[];
+      sqlMs = performance.now() - queryStartedAt;
+      const jsonStartedAt = performance.now();
+      for (const raw of rawRows) {
+        const row = JSON.parse(raw.data) as Row;
+        rowsById.set(row.id, row);
+      }
+      jsonMs = performance.now() - jsonStartedAt;
+    }
+    const rows = [...rowsById.values()];
+    this.reportQuery({ name: "candidates.selection-siblings", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  candidatesPendingSelection(planId: string, seriesId: string | null, seriesBaseRevision = 0): Row[] {
+    const startedAt = performance.now();
+    const rowsById = new Map<string, Row>();
+    const states = "'ready','pending','downloading','download_failed'";
+    const common = `CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IN (${states})
+      AND CASE WHEN json_valid(data) THEN json_extract(data, '$.selectedAt') END IS NULL
+      AND COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.selectionDisposition') END, '')!='superseded'
+      ${seriesId ? `AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.draftId') END IS NULL OR COALESCE((
+        SELECT CASE WHEN json_valid(drafts.data) THEN json_extract(drafts.data, '$.seriesBaseRevision') END
+        FROM drafts WHERE drafts.id=CASE WHEN json_valid(candidates.data) THEN json_extract(candidates.data, '$.draftId') END
+      ), 0)>=?)` : ""}`;
+    let sqlMs = 0;
+    let jsonMs = 0;
+    const planStartedAt = performance.now();
+    const planRows = this.prepare(`SELECT data FROM candidates INDEXED BY candidates_plan_state_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END=? AND ${common} ORDER BY rowid`).all(planId, ...(seriesId ? [seriesBaseRevision] : [])) as { data: string }[];
+    sqlMs += performance.now() - planStartedAt;
+    const planJsonStartedAt = performance.now();
+    for (const raw of planRows) {
+      const row = JSON.parse(raw.data) as Row;
+      rowsById.set(row.id, row);
+    }
+    jsonMs += performance.now() - planJsonStartedAt;
+    if (seriesId) {
+      const seriesStartedAt = performance.now();
+      const seriesRows = this.prepare(`SELECT data FROM candidates INDEXED BY candidates_series_state_idx
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.seriesId') END=? AND ${common} ORDER BY rowid`).all(seriesId, seriesBaseRevision) as { data: string }[];
+      sqlMs += performance.now() - seriesStartedAt;
+      const seriesJsonStartedAt = performance.now();
+      for (const raw of seriesRows) {
+        const row = JSON.parse(raw.data) as Row;
+        rowsById.set(row.id, row);
+      }
+      jsonMs += performance.now() - seriesJsonStartedAt;
+    }
+    const rows = [...rowsById.values()];
+    this.reportQuery({ name: "candidates.pending-selection", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  selectionEventByRequestId(requestId: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare("SELECT data FROM selectionEvents WHERE requestId=? LIMIT 1").get(requestId) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "selection-events.by-request", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  occurrenceExists(occurrenceKey: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare("SELECT 1 FROM occurrences WHERE occurrenceKey=? LIMIT 1").get(occurrenceKey);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "occurrences.by-key", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  occurrencesWithRunsForPlanDate(planId: string, budgetDate: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM occurrences INDEXED BY occurrences_plan_budget_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.budgetDate') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.runId') END IS NOT NULL ORDER BY rowid`).all(planId, budgetDate) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "occurrences.by-plan-date-with-run", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  hasRunningOccurrence(planId: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM occurrences INDEXED BY occurrences_plan_state_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='running' LIMIT 1`).get(planId);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "occurrences.has-running-for-plan", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  musicOperationsByAttempt(attemptId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM operations INDEXED BY operations_kind_attempt_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='music'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.attemptId') END=? ORDER BY rowid`).all(attemptId) as { data: string }[];
+    return this.decodeOperationRows("operations.music.by-attempt", rawRows, startedAt, performance.now() - startedAt);
+  }
+  productionFlowOperationsByRun(runId: string, taskType?: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = taskType === undefined
+      ? this.prepare(`SELECT data FROM operations INDEXED BY operations_kind_run_idx
+          WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='production_flow'
+            AND CASE WHEN json_valid(data) THEN json_extract(data, '$.runId') END=? ORDER BY rowid`).all(runId) as { data: string }[]
+      : this.prepare(`SELECT data FROM operations INDEXED BY operations_kind_run_task_idx
+          WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='production_flow'
+            AND CASE WHEN json_valid(data) THEN json_extract(data, '$.runId') END=?
+            AND CASE WHEN json_valid(data) THEN json_extract(data, '$.taskType') END=? ORDER BY rowid`).all(runId, taskType) as { data: string }[];
+    return this.decodeOperationRows("operations.production-flow.by-run", rawRows, startedAt, performance.now() - startedAt);
+  }
+  hasOperationsForBudget(unit: string, budgetScope: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_unit_budget_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.budgetScope') END=? LIMIT 1`).get(unit, budgetScope)
+      ?? this.prepare(`SELECT 1 FROM operations INDEXED BY operations_unit_plan_idx
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END=?
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END=?
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.budgetScope') END IS NULL LIMIT 1`).get(unit, budgetScope);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.by-budget", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  operationsByBudget(unit: string, budgetScope: string): Row[] {
+    const startedAt = performance.now();
+    const rows = this.prepare(`SELECT data FROM operations INDEXED BY operations_unit_budget_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.budgetScope') END=? ORDER BY rowid`).all(unit, budgetScope) as { data: string }[];
+    const legacy = this.prepare(`SELECT data FROM operations INDEXED BY operations_unit_plan_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.unit') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.planId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.budgetScope') END IS NULL ORDER BY rowid`).all(unit, budgetScope) as { data: string }[];
+    const byId = new Map<string, { data: string }>();
+    for (const row of [...rows, ...legacy]) byId.set(JSON.parse(row.data).id, row);
+    return this.decodeOperationRows("operations.by-budget", [...byId.values()], startedAt, performance.now() - startedAt);
+  }
+  hasProfileRiskOperation(profileId: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_account_risk_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.accountRef') END=?
+        AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown') LIMIT 1`).get(profileId)
+      ?? this.prepare(`SELECT 1 FROM operations INDEXED BY operations_profile_risk_idx
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.profileId') END=?
+          AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+            OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown') LIMIT 1`).get(profileId);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.profile-risk", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  operationsForProfileRisk(profileId: string): Row[] {
+    const startedAt = performance.now();
+    const accountRows = this.prepare(`SELECT data FROM operations INDEXED BY operations_account_risk_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.accountRef') END=?
+        AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown') ORDER BY rowid`).all(profileId) as { data: string }[];
+    const profileRows = this.prepare(`SELECT data FROM operations INDEXED BY operations_profile_risk_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.profileId') END=?
+        AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown') ORDER BY rowid`).all(profileId) as { data: string }[];
+    const unique = new Map<string, { data: string }>();
+    for (const row of [...accountRows, ...profileRows]) unique.set(JSON.parse(row.data).id, row);
+    return this.decodeOperationRows("operations.profile-risk", [...unique.values()], startedAt, performance.now() - startedAt);
+  }
+  hasProfileDispatchingOperation(profileId: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_account_state_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.accountRef') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='dispatching' LIMIT 1`).get(profileId)
+      ?? this.prepare(`SELECT 1 FROM operations INDEXED BY operations_profile_state_idx
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.profileId') END=?
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='dispatching' LIMIT 1`).get(profileId);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.profile-dispatching", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  hasAccountProviderRiskOperation(provider: string, accountRef: string, kind?: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_provider_risk_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.provider') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.accountRef') END=?
+        AND (? IS NULL OR CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END=?)
+        AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown') LIMIT 1`).get(provider, accountRef, kind ?? null, kind ?? null);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.account-provider-risk", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  hasAccountProviderDispatchingOperation(provider: string, accountRef: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_provider_account_state_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.provider') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.accountRef') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='dispatching' LIMIT 1`).get(provider, accountRef);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.account-provider-dispatching", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  musicOperationsBySongIds(songIds: string[]): Row[] {
+    if (songIds.length !== 2) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM operations INDEXED BY operations_kind_song_ids_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='music'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.songIds[0]') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.songIds[1]') END=? ORDER BY rowid`).all(songIds[0], songIds[1]) as { data: string }[];
+    return this.decodeOperationRows("operations.music.by-song-ids", rawRows, startedAt, performance.now() - startedAt);
+  }
+  hasTmeOperationForWork(workId: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_work_kind_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END IN ('tme_ai_prepare','tme_ai_submission') LIMIT 1`).get(workId);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.tme.by-work", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  hasTmeSubmissionForWork(workId: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_work_kind_phase_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_ai_submission'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.phase') END='submit' LIMIT 1`).get(workId);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.tme-submission.by-work", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  operationsByTurnId(turnId: string, state?: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = state === "unknown"
+      ? this.prepare(`SELECT data FROM operations INDEXED BY operations_turn_unknown_idx
+          WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.turnId') END=?
+            AND CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown' ORDER BY rowid`).all(turnId) as { data: string }[]
+      : this.prepare(`SELECT data FROM operations WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.turnId') END=? ORDER BY rowid`).all(turnId) as { data: string }[];
+    return this.decodeOperationRows("operations.by-turn", rawRows, startedAt, performance.now() - startedAt);
+  }
+  hasProviderRiskOperation(provider: string | null | undefined): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_provider_risk_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.provider') END IS ?
+        AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='unknown'
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.costState') END='unknown') LIMIT 1`).get(provider ?? null);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.provider-risk", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  dispatchingOperations(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM operations INDEXED BY operations_dispatching_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='dispatching' ORDER BY rowid`).all() as { data: string }[];
+    return this.decodeOperationRows("operations.dispatching", rawRows, startedAt, performance.now() - startedAt);
+  }
+  tmeAiOperationsByJob(kind: "tme_ai_submission" | "tme_ai_prepare", jobId: string, phase?: string): Row[] {
+    const startedAt = performance.now();
+    let rawRows: { data: string }[];
+    if (kind === "tme_ai_submission") {
+      const query = this.prepare(`SELECT data FROM operations INDEXED BY operations_tme_submission_job_phase_idx
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_ai_submission'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.jobId') END=?
+          AND (? IS NULL OR CASE WHEN json_valid(data) THEN json_extract(data, '$.phase') END=?) ORDER BY rowid`);
+      rawRows = query.all(jobId, phase ?? null, phase ?? null) as { data: string }[];
+    } else {
+      rawRows = this.prepare(`SELECT data FROM operations INDEXED BY operations_tme_prepare_job_idx
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_ai_prepare'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.jobId') END=? ORDER BY rowid`)
+        .all(jobId) as { data: string }[];
+    }
+    return this.decodeOperationRows(`operations.${kind}.by-job`, rawRows, startedAt, performance.now() - startedAt);
+  }
+  hasTmeSubmissionForFamily(familyKey: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_tme_submission_family_phase_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_ai_submission'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.familyKey') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.phase') END='submit' LIMIT 1`).get(familyKey);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.tme-submission.by-family", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  hasTmeSubmissionForAudioSha(audioSha: string): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM operations INDEXED BY operations_tme_submission_audio_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='tme_ai_submission'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.phase') END='submit'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.receiptScope.sourceAudioSha') END=? LIMIT 1`).get(audioSha);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "operations.tme-submission.by-audio-sha", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  count(table: Table) {
+    const startedAt = performance.now();
+    const result = this.prepare(`SELECT count(*) AS total FROM ${this.check(table)}`).get() as { total: number };
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: `count.${table}`, operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: result.total });
+    return result.total;
+  }
+  hasAny(table: Table): boolean {
+    const startedAt = performance.now();
+    const found = this.prepare(`SELECT 1 FROM ${this.check(table)} LIMIT 1`).get();
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: `has-any.${table}`, operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  latest(table: Table, limit: number) {
+    const boundedLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM ${this.check(table)} ORDER BY rowid DESC LIMIT ?`).all(boundedLimit) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: `latest.${table}`, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return table === "accounts" ? rows.filter(row => !row.deleted) : rows;
+  }
+  rowsForBatch(table: "units" | "targets", batchId: string) {
+    const index = table === "units" ? "units_batch_json_idx" : "targets_batch_json_idx";
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM ${this.check(table)} INDEXED BY ${index}
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.batchId') END=? ORDER BY rowid`).all(batchId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: `${table}.for-batch`, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  submissionBuckets() {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM buckets INDEXED BY buckets_kind_json_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END GLOB 'submission*' ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "buckets.submissions", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  activeCompletionCount() {
+    const startedAt = performance.now();
+    const row = this.prepare(`SELECT count(*) AS total FROM completions INDEXED BY completions_active_json_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.active') END=1`).get() as { total: number };
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "completions.active-count", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: row.total });
+    return row.total;
+  }
+  unresolvedExceptions(limit: number) {
+    const boundedLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM exceptions INDEXED BY exceptions_state_rowid_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IS NULL
+        OR CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END!='resolved'
+      ORDER BY rowid DESC LIMIT ?`).all(boundedLimit) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "exceptions.recent-unresolved", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  unresolvedExceptionSummary() {
+    const startedAt = performance.now();
+    const total = this.prepare(`SELECT count(*) AS total FROM exceptions INDEXED BY exceptions_state_rowid_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IS NULL
+        OR CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END!='resolved'`).get() as { total: number };
+    const rawRows = this.prepare(`SELECT data FROM exceptions INDEXED BY exceptions_state_rowid_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IS NULL
+        OR CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END!='resolved'
+      ORDER BY rowid DESC LIMIT 3`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const recent = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "exceptions.summary", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: recent.length + 1 });
+    return { total: total.total, recent };
+  }
+  byIds(table: Table, ids: readonly string[]): Row[] {
+    const uniqueIds = [...new Set(ids.filter(id => typeof id === "string" && id.length > 0))];
+    if (uniqueIds.length === 0) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(
+      `SELECT data FROM ${this.check(table)} WHERE id IN (SELECT value FROM json_each(?)) ORDER BY rowid`,
+    ).all(JSON.stringify(uniqueIds)) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: `ids.${table}`, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rawRows.length });
+    return table === "accounts" ? rows.filter(row => !row.deleted) : rows;
+  }
+  bindingsForArtist(artistId: string) {
+    const startedAt = performance.now();
+    const rawRows = this.prepare("SELECT data FROM bindings INDEXED BY bindings_artist_idx WHERE artistId=? ORDER BY rowid").all(artistId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "bindings.for-artist", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  bindingsForAccountAndArtist(accountId: string, artistId: string) {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM bindings INDEXED BY bindings_account_idx
+      WHERE accountId=? AND artistId=? ORDER BY rowid`).all(accountId, artistId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "bindings.for-account-artist", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  revisionsForWork(workId: string) {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM revisions INDEXED BY revisions_work_idx
+      WHERE workId=? ORDER BY rowid`).all(workId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "revisions.for-work", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  workByExactTitle(title: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM works INDEXED BY works_title_exact_idx
+      WHERE json_extract(data, '$.title')=? ORDER BY rowid LIMIT 1`).get(title) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "works.by-exact-title", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: raw ? 1 : 0 });
+    return row;
+  }
+  workTitleExistsNormalized(title: string) {
+    const titleKey = normalizedWorkTitle(title);
+    if (!titleKey) return false;
+    const startedAt = performance.now();
+    const indexed = this.prepare(`SELECT 1 FROM works_title_keys INDEXED BY works_title_key_idx WHERE titleKey=? LIMIT 1`).get(titleKey);
+    let sqlMs = performance.now() - startedAt;
+    let jsonMs = 0;
+    let found = !!indexed;
+    if (!found) {
+      const state = this.prepare("SELECT lastRowId,complete FROM works_title_meta WHERE id=1").get() as { lastRowId: number; complete: number };
+      if (!state.complete) {
+        const fallbackStartedAt = performance.now();
+        const rows = this.prepare("SELECT data FROM works WHERE rowid>? ORDER BY rowid").all(state.lastRowId) as { data: string }[];
+        sqlMs += performance.now() - fallbackStartedAt;
+        const parseStartedAt = performance.now();
+        found = rows.some(row => normalizedWorkTitle(JSON.parse(row.data).title ?? "") === titleKey);
+        jsonMs += performance.now() - parseStartedAt;
+      }
+    }
+    this.reportQuery({ name: "works.title-key-exists", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: found ? 1 : 0 });
+    return found;
+  }
+  assetBySha256(sha256: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM assets INDEXED BY assets_sha256_idx
+      WHERE json_extract(data, '$.sha256')=? ORDER BY rowid LIMIT 1`).get(sha256) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "asset.by-sha256", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: raw ? 1 : 0 });
+    return row;
+  }
+  assetsBySha256(sha256: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM assets INDEXED BY assets_sha256_idx
+      WHERE json_extract(data, '$.sha256')=? ORDER BY rowid`).all(sha256) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "assets.by-sha256", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  assetByDerivedKey(derivedKey: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM assets INDEXED BY assets_derived_key_idx
+      WHERE json_extract(data, '$.derivedKey')=? ORDER BY rowid LIMIT 1`).get(derivedKey) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "asset.by-derived-key", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: raw ? 1 : 0 });
+    return row;
+  }
+  assetsByDerivedKey(derivedKey: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM assets INDEXED BY assets_derived_key_idx
+      WHERE json_extract(data, '$.derivedKey')=? ORDER BY rowid`).all(derivedKey) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "assets.by-derived-key", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  assetsByIds(ids: readonly string[]) { return this.byIds("assets", ids); }
+  assetsPage(input: { kind: "audio" | "image" | "video" | "document"; limit: number; before?: number }) {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT rowid AS cursor, data FROM assets INDEXED BY assets_kind_idx
+      WHERE json_extract(data, '$.kind')=? AND (? IS NULL OR rowid < ?)
+      ORDER BY rowid DESC LIMIT ?`).all(input.kind, input.before ?? null, input.before ?? null, input.limit + 1) as { cursor: number; data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const selected = rawRows.slice(0, input.limit);
+    const jsonStartedAt = performance.now();
+    const items = selected.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "assets.page", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rawRows.length });
+    return { items, nextCursor: rawRows.length > input.limit ? selected.at(-1)?.cursor ?? null : null };
+  }
+  workByMaterialJobId(jobId: string): Row | null {
+    return this.oneWorkByIndexedJsonField("works_material_job_idx", "materialGenerationJobId", jobId, "works.by-material-job");
+  }
+  workByProductionRunId(runId: string): Row | null {
+    return this.oneWorkByIndexedJsonField("works_production_run_idx", "productionFlowRunId", runId, "works.by-production-run");
+  }
+  workHasCoverSha256(sha256: string, excludeWorkId: string, includeAlternate: boolean) {
+    const startedAt = performance.now();
+    const alternateClause = includeAlternate
+      ? "OR json_extract(works.data, '$.assets.cover_B') IN (SELECT id FROM assets INDEXED BY assets_sha256_idx WHERE json_extract(data, '$.sha256')=?)"
+      : "";
+    const params = includeAlternate ? [excludeWorkId, sha256, sha256] : [excludeWorkId, sha256];
+    const found = this.prepare(`SELECT 1 FROM works WHERE id<>? AND (
+      json_extract(works.data, '$.assets.cover') IN (SELECT id FROM assets INDEXED BY assets_sha256_idx WHERE json_extract(data, '$.sha256')=?)
+      ${alternateClause}) LIMIT 1`).get(...params);
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "works.has-cover-sha256", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: found ? 1 : 0 });
+    return !!found;
+  }
+  private oneWorkByIndexedJsonField(index: "works_material_job_idx" | "works_production_run_idx", field: "materialGenerationJobId" | "productionFlowRunId", value: string, name: string) {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM works INDEXED BY ${index}
+      WHERE json_extract(data, '$.${field}')=? ORDER BY rowid LIMIT 1`).get(value) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: raw ? 1 : 0 });
+    return row;
+  }
+  workPage(input: { limit: number; before?: number; artistId?: string; query?: string; audioOnly?: boolean }) {
+    const where = ["rowid > 0"];
+    const params: Array<string | number> = [];
+    const matchParams: Array<string | number> = [];
+    if (input.before !== undefined) { where.push("rowid < ?"); params.push(input.before); }
+    if (input.artistId) {
+      where.push("(artistId = ? OR CASE WHEN json_valid(data) THEN json_extract(data, '$.artistId') END = ?)");
+      params.push(input.artistId, input.artistId);
+    }
+    if (input.audioOnly) {
+      where.push(`(CASE WHEN json_valid(data) THEN json_extract(data, '$.assets.audio_A') END IS NOT NULL
+        OR CASE WHEN json_valid(data) THEN json_extract(data, '$.assets.audio_B') END IS NOT NULL)`);
+    }
+    const query = input.query?.trim();
+    const queryChars = query ? [...query] : [];
+    const shortIndexedQuery = !!query && queryChars.length < 3 && queryChars.length > 0
+      && queryChars.every(char => /^[\p{L}\p{N}]$/u.test(char)) && this.workSearchEnabled;
+    const indexedQuery = !!query && queryChars.length >= 3 && this.workSearchEnabled;
+    let matchRowsSql = "";
+    if (query && (indexedQuery || shortIndexedQuery)) {
+      const state = this.prepare("SELECT complete, lastRowId FROM work_search_meta WHERE id=1").get() as { complete: number; lastRowId: number };
+      const phrase = `"${query.replaceAll('"', '""')}"`;
+      const searchTable = shortIndexedQuery ? "works_search_short" : "works_search";
+      const searchTerm = shortIndexedQuery ? `"${query.replaceAll('"', '""').toLocaleLowerCase()}"` : phrase;
+      if (state.complete) {
+        matchRowsSql = `SELECT rowid FROM ${searchTable} WHERE ${searchTable} MATCH ?`;
+        matchParams.push(searchTerm);
+      } else if (state.lastRowId > 0) {
+        const pattern = `%${query.toLocaleLowerCase()}%`;
+        matchRowsSql = `SELECT rowid FROM ${searchTable} WHERE ${searchTable} MATCH ? AND rowid <= ?
+          UNION ALL
+          SELECT rowid FROM works WHERE rowid > ? AND
+            (lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.title') END) LIKE ?
+            OR lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.alternateTitle') END) LIKE ?)`;
+        matchParams.push(searchTerm, state.lastRowId, state.lastRowId, pattern, pattern);
+      } else {
+        where.push(`(lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.title') END) LIKE ?
+          OR lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.alternateTitle') END) LIKE ?)`);
+        const pattern = `%${query.toLocaleLowerCase()}%`;
+        params.push(pattern, pattern);
+      }
+    } else if (query) {
+      where.push(`(lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.title') END) LIKE ?
+        OR lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.alternateTitle') END) LIKE ?)`);
+      const pattern = `%${query.toLocaleLowerCase()}%`;
+      params.push(pattern, pattern);
+    }
+    const startedAt = performance.now();
+    const finalWhere = matchRowsSql ? where.map(clause => clause.replace(/\browid\b/gu, "works.rowid")) : where;
+    const sql = matchRowsSql
+      ? `WITH matched_rows(rowid) AS (${matchRowsSql})
+        SELECT works.rowid AS cursor, works.data FROM matched_rows JOIN works ON works.rowid=matched_rows.rowid
+        WHERE ${finalWhere.join(" AND ")} ORDER BY works.rowid DESC LIMIT ?`
+      : `SELECT rowid AS cursor, data FROM works
+        WHERE ${where.join(" AND ")} ORDER BY rowid DESC LIMIT ?`;
+    const rawRows = this.prepare(sql).all(...(matchRowsSql ? [...matchParams, ...params] : params), input.limit + 1) as { cursor: number; data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const selected = rawRows.slice(0, input.limit);
+    const jsonStartedAt = performance.now();
+    const items = selected.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "works.page", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rawRows.length });
+    return { items, nextCursor: rawRows.length > input.limit ? selected.at(-1)?.cursor ?? null : null };
+  }
+  async waitForWorkSearchIndex() {
+    await this.workSearchBackfillPromise;
+    await this.workTitleBackfillPromise;
+  }
+  workSummary() {
+    const startedAt = performance.now();
+    const counts = this.prepare(`SELECT count(*) AS total,
+      (SELECT count(*) FROM works INDEXED BY works_audio_a_idx
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.assets.audio_A') END IS NOT NULL) AS audioA
+      FROM works`).get() as { total: number; audioA: number };
+    const sqlMs = performance.now() - startedAt;
+    const recentStartedAt = performance.now();
+    const rawRows = this.prepare("SELECT data FROM works ORDER BY rowid DESC LIMIT 3").all() as { data: string }[];
+    const recentSqlMs = performance.now() - recentStartedAt;
+    const jsonStartedAt = performance.now();
+    const recent = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "works.summary", operation: "read", durationMs: performance.now() - startedAt, sqlMs: sqlMs + recentSqlMs, jsonMs, rows: recent.length + 1 });
+    return { ...counts, recent };
+  }
+  runForWork(workId: string): Row | null {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM runs INDEXED BY runs_work_id_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END = ?
+        AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IS NULL
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END != 'succeeded')
+      ORDER BY rowid LIMIT 1`).all(workId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = rawRows[0] ? JSON.parse(rawRows[0].data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "runs.for-work", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rawRows.length });
+    return row;
+  }
+  firstRunForWork(workId: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM runs INDEXED BY runs_work_id_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END=?
+      ORDER BY rowid LIMIT 1`).get(workId) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "runs.first-for-work", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  runsByWork(workId: string, excludeSucceeded = false): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM runs INDEXED BY runs_work_id_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END=?
+        ${excludeSucceeded ? `AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IS NULL
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END!='succeeded')` : ""}
+      ORDER BY rowid`).all(workId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "runs.by-work", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  stepsByRunId(runId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM steps INDEXED BY steps_run_id_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.runId') END=? ORDER BY rowid`).all(runId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "steps.by-run", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  exceptionsByEntityCode(entityId: string, code: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM exceptions INDEXED BY exceptions_entity_code_scope_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.entityId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.code') END=? ORDER BY rowid`).all(entityId, code) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "exceptions.by-entity-code", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  activeExceptionForScope(kind: string, entityId: string, code: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM exceptions INDEXED BY exceptions_entity_code_scope_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.entityId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.code') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END=?
+        AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END IS NULL
+          OR CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END!='resolved')
+      ORDER BY rowid LIMIT 1`).get(entityId, code, kind) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "exceptions.active-by-scope", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  completionForWorkPlan(workId: string, planKey: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM completions INDEXED BY completions_work_plan_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.planKey') END=?
+      ORDER BY rowid LIMIT 1`).get(workId, planKey) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "completions.by-work-plan", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  legacyScheduleRunStatus(planId: string, date: string) {
+    const startedAt = performance.now();
+    const row = this.prepare(`SELECT
+      EXISTS(SELECT 1 FROM runs WHERE planId=? AND date=? LIMIT 1) AS scheduled,
+      EXISTS(SELECT 1 FROM runs INDEXED BY runs_legacy_active_plan_idx
+        WHERE planId=?
+          AND COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END, '') NOT IN ('succeeded','cancelled')
+        LIMIT 1) AS active`).get(planId, date, planId) as { scheduled: number; active: number };
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "runs.legacy-schedule-status", operation: "read", durationMs: sqlMs,
+      sqlMs, jsonMs: 0, rows: Number(row.scheduled) + Number(row.active) });
+    return { scheduled: row.scheduled === 1, active: row.active === 1 };
+  }
+  changeVersion() {
+    const external = this.db.pragma("data_version", { simple: true }) as number;
+    const internal = this.prepare("SELECT total_changes() AS value").get() as { value: number };
+    return `${external}:${internal.value}`;
   }
   settingsByPrefix(prefix: string, filter?: { path: string; values: readonly string[] }): Row[] {
     if (filter?.values.length === 0) return [];
     const pattern = prefix.replace(/[\[*?]/g, char => `[${char}]`) + "*";
+    const startedAt = performance.now();
     const rows = filter
-      ? this.db.prepare(`SELECT data FROM settings WHERE id GLOB ?
+      ? this.prepare(`SELECT data FROM settings WHERE id GLOB ?
           AND json_extract(data, ?) IN (SELECT value FROM json_each(?)) ORDER BY rowid`)
           .all(pattern, filter.path, JSON.stringify(filter.values))
-      : this.db.prepare("SELECT data FROM settings WHERE id GLOB ? ORDER BY rowid").all(pattern);
-    return (rows as { data: string }[]).map(row => JSON.parse(row.data));
+      : this.prepare("SELECT data FROM settings WHERE id GLOB ? ORDER BY rowid").all(pattern);
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const parsed = (rows as { data: string }[]).map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "prefix.settings", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: parsed.length });
+    return parsed;
+  }
+  planCenterCreationPlans(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_center_creation_plan_idx
+      WHERE id GLOB 'plan-center:plan:*'
+        AND CASE WHEN json_valid(data) THEN json_type(data, '$.value.creationDraft') END='object'
+      ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    this.reportQuery({ name: "plan-center.creation-plans", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: rows.length });
+    return rows;
+  }
+  latestPlanCenterCreationRuns(planIds: readonly string[]): Row[] {
+    const ids = [...new Set(planIds)];
+    if (!ids.length) return [];
+    const startedAt = performance.now();
+    const query = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_center_creation_run_idx
+      WHERE id GLOB 'plan-center:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.snapshot.material.source') END='creation'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END=?
+      ORDER BY CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdAt') END DESC, rowid DESC
+      LIMIT 1`);
+    const rawRows = ids.flatMap(planId => {
+      const row = query.get(planId) as { data: string } | undefined;
+      return row ? [row] : [];
+    });
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    this.reportQuery({ name: "plan-center.creation-latest-runs", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: rows.length });
+    return rows;
+  }
+  waitingCoverInboxByPlanItems(itemIds: readonly string[]): Row[] {
+    const ids = [...new Set(itemIds)];
+    if (!ids.length) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_cover_inbox_waiting_item_idx
+      WHERE id GLOB 'cover-inbox:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END='waiting'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planItemId') END IN (SELECT value FROM json_each(?))
+      ORDER BY rowid`).all(JSON.stringify(ids)) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    this.reportQuery({ name: "cover-inbox.waiting-by-plan-items", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: rows.length });
+    return rows;
+  }
+  planAlbumRowsByRunId(kind: "binding" | "operation", runId: string): Row[] {
+    const config = kind === "binding"
+      ? { idGlob: "plan-albums:v1:binding:*", path: "$.value.createdByRunId", index: "settings_plan_album_binding_run_idx" }
+      : { idGlob: "plan-albums:v1:operation:*", path: "$.value.runId", index: "settings_plan_album_operation_run_idx" };
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY ${config.index}
+      WHERE id GLOB '${config.idGlob}' AND CASE WHEN json_valid(data) THEN json_extract(data, '${config.path}') END=?
+      ORDER BY rowid`).all(runId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    this.reportQuery({ name: `plan-albums.${kind}-by-run`, operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: rows.length });
+    return rows;
+  }
+  enabledPublicationTaskDefinitions(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_publication_task_definition_enabled_idx
+      WHERE id GLOB 'publication-task:definition:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.enabled') END=1
+        AND COALESCE(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.deleted') END, 0)=0
+      ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "publication-tasks.enabled-definitions", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  planAlbumOperationsByState(state: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_album_operation_state_idx
+      WHERE id GLOB 'plan-albums:v1:operation:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END=?
+      ORDER BY rowid`).all(state) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    this.reportQuery({ name: "plan-albums.operations-by-state", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: rows.length });
+    return rows;
+  }
+  planAlbumBindingsBySelection(input: {
+    planId: string;
+    familyKey: string;
+    selectionHash: string;
+    accountId?: string;
+  }): Row[] {
+    const startedAt = performance.now();
+    const accountClause = input.accountId === undefined ? "" :
+      "AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.scope.accountId') END=?";
+    const params = input.accountId === undefined
+      ? [input.planId, input.familyKey, input.selectionHash]
+      : [input.planId, input.familyKey, input.selectionHash, input.accountId];
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_album_binding_selection_idx
+      WHERE id GLOB 'plan-albums:v1:binding:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.familyKey') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.selectionHash') END=?
+        ${accountClause}
+      ORDER BY rowid`).all(...params) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    this.reportQuery({ name: "plan-albums.bindings-by-selection", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: rows.length });
+    return rows;
+  }
+  latestPlanAlbumCatalog(input: { platform: string; accountId: string; accountFingerprint: string }): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_album_catalog_scope_idx
+      WHERE id GLOB 'plan-albums:v1:catalog:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.scope.platform') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.scope.accountId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.scope.accountFingerprint') END=?
+      ORDER BY rowid DESC LIMIT 1`).get(input.platform, input.accountId, input.accountFingerprint) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : null;
+    this.reportQuery({ name: "plan-albums.catalog-by-scope", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: row ? 1 : 0 });
+    return row;
+  }
+  submittedWorkflowQishuiJobs(): Array<{ runId: string; job: Row }> {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END AS runId,
+        job.value AS job
+      FROM settings AS publication, json_each(publication.data, '$.value.qishui') AS job
+      WHERE publication.id GLOB 'plan-workflow-publication:*'
+        AND json_valid(publication.data)
+        AND json_extract(job.value, '$.submitted')=1
+      ORDER BY publication.rowid, CAST(job.key AS INTEGER)`).all() as Array<{ runId: string; job: string }>;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.flatMap(row => {
+      if (typeof row.runId !== "string" || !row.runId || typeof row.job !== "string") return [];
+      try {
+        const job = JSON.parse(row.job);
+        return job && typeof job === "object" && !Array.isArray(job) ? [{ runId: row.runId, job }] : [];
+      } catch { return []; }
+    });
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "workflow-publication.submitted-qishui", operation: "read",
+      durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  clientTmeSubmissionRows(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_tme_ai_submission_client_idx
+      WHERE id GLOB 'tme-ai-submission:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.submissionByClient') END=1
+      ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "tme-ai-submission.client-receipts", operation: "read",
+      durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  planFanqieHistoryRows(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_fanqie_history_receipt_idx
+      WHERE id GLOB 'plan-fanqie:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('uploaded','unknown')
+      ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "publication-history.fanqie-receipts", operation: "read",
+      durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  settingsByIds(ids: readonly string[]): Row[] {
+    if (!ids.length) return [];
+    const startedAt = performance.now();
+    // This lookup is shared by all Plan Center entity types. The created-at
+    // index is partial to plan definitions, so forcing it here makes run/item
+    // lookups fail with SQLITE_ERROR: no query solution.
+    const rawRows = this.prepare(`SELECT data FROM settings
+      WHERE id IN (SELECT value FROM json_each(?)) ORDER BY rowid`).all(JSON.stringify([...new Set(ids)])) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "settings.by-ids", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  publicationTaskDefinitionPage(query: string, offset: number, limit: number): { rows: Row[]; total: number } {
+    const normalized = query.trim();
+    const escaped = normalized.replace(/[\\%_]/gu, value => "\\" + value);
+    const pattern = `%${escaped}%`;
+    const activePredicate = `COALESCE(CASE WHEN json_valid(task.data) THEN json_extract(task.data, '$.value.deleted') END, 0)=0`;
+    const predicate = normalized ? `AND (
+      lower(COALESCE(json_extract(task.data, '$.value.title'), '')) LIKE ? ESCAPE '\\'
+      OR EXISTS (
+        SELECT 1 FROM json_each(task.data, '$.value.steps[0].planIds') AS linked
+        JOIN settings AS plan ON plan.id='plan-center:plan:' || linked.value
+        WHERE lower(COALESCE(json_extract(plan.data, '$.value.title'), '')) LIKE ? ESCAPE '\\'
+      )
+    )` : "";
+    const startedAt = performance.now();
+    const countSql = `SELECT count(*) AS total FROM settings AS task INDEXED BY settings_publication_task_definition_active_idx
+      WHERE task.id GLOB 'publication-task:definition:*'
+        AND ${activePredicate} ${predicate}`;
+    const countArgs = normalized ? [pattern, pattern] : [];
+    const total = (this.prepare(countSql).get(...countArgs) as { total: number }).total;
+    const pageSql = `SELECT task.data FROM settings AS task INDEXED BY settings_publication_task_definition_active_idx
+      WHERE task.id GLOB 'publication-task:definition:*'
+        AND ${activePredicate} ${predicate}
+      ORDER BY task.rowid LIMIT ? OFFSET ?`;
+    const rawRows = this.prepare(pageSql).all(...countArgs, Math.max(1, Math.min(50_000, Math.floor(limit))), Math.max(0, Math.floor(offset))) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "publication-task.definitions-page", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return { rows, total };
+  }
+  planPublicationLinksByRunId(runId: string): Row[] {
+    if (!runId) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_publication_run_idx
+      WHERE id GLOB 'plan-publication:v1:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END IS NOT NULL
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END=?
+      ORDER BY rowid`).all(runId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "plan-publication.by-run", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  settingsPageByPrefix(prefix: "publication-task:run:" | "publication-task:execution-log:" | "plan-center:activity:", afterId: string, limit: number): Row[] {
+    const upperBound = prefix.slice(0, -1) + ";";
+    const cursor = afterId >= prefix ? afterId : prefix;
+    const pageLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings
+      WHERE id>=? AND id<? AND id>?
+      ORDER BY id LIMIT ?`).all(prefix, upperBound, cursor, pageLimit) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    const label = prefix === "publication-task:run:" ? "task-runs"
+      : prefix === "publication-task:execution-log:" ? "task-logs" : "plan-activities";
+    this.reportQuery({ name: `retention.${label}.page`, operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  planCenterRowsByRunIds(kind: "item" | "stage" | "publish" | "album", runIds: readonly string[]): Row[] {
+    const uniqueIds = [...new Set(runIds.filter(id => typeof id === "string" && id.length > 0))];
+    if (!uniqueIds.length) return [];
+    const scope = {
+      item: { prefix: "plan-center:item:", index: "settings_plan_center_item_run_idx", expression: "CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END" },
+      stage: { prefix: "plan-center:stage:", index: "settings_plan_center_stage_run_item_idx", expression: "CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END" },
+      publish: { prefix: "plan-center:publish:", index: "settings_plan_center_publish_run_idx", expression: "CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END" },
+      album: { prefix: "plan-center:album:", index: "settings_plan_center_album_run_idx", expression: "CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdByRunId') END" },
+    }[kind];
+    const startedAt = performance.now();
+    const rows: { rowid: number; data: string }[] = [];
+    // Keep each statement comfortably below SQLite builds with the traditional 999 bind limit.
+    for (let offset = 0; offset < uniqueIds.length; offset += 500) {
+      const chunk = uniqueIds.slice(offset, offset + 500);
+      const placeholders = chunk.map(() => "?").join(",");
+      rows.push(...this.prepare(`SELECT rowid, data FROM settings INDEXED BY ${scope.index}
+        WHERE id GLOB '${scope.prefix}*' AND ${scope.expression} IN (${placeholders}) ORDER BY rowid`)
+        .all(...chunk) as { rowid: number; data: string }[]);
+    }
+    rows.sort((a, b) => a.rowid - b.rowid);
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const parsed = rows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: `plan-center.${kind}.by-runs`, operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: parsed.length });
+    return parsed;
+  }
+  planCenterStageRowsByRunItem(runId: string, itemId: string): Row[] {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT rowid, data FROM settings INDEXED BY settings_plan_center_stage_run_item_idx
+      WHERE id GLOB 'plan-center:stage:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.runId') END = ?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.itemId') END = ?
+      ORDER BY rowid`).all(runId, itemId) as { rowid: number; data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = raw.map(row => JSON.parse(row.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "plan-center.stage.by-run-item", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  planCenterItemForWork(workId: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_center_item_work_idx
+      WHERE id GLOB 'plan-center:item:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.workId') END = ?
+      ORDER BY rowid LIMIT 1`).get(workId) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "plan-center.item-by-work", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  planCenterPromptTemplates(workIds: readonly string[], runIds: readonly string[]) {
+    const works = [...new Set(workIds.filter(id => typeof id === "string" && id.length > 0))];
+    const runs = [...new Set(runIds.filter(id => typeof id === "string" && id.length > 0))];
+    if (!works.length && !runs.length) return [];
+    const startedAt = performance.now();
+    const rows: { workId: string | null; runId: string | null; name: string | null }[] = [];
+    const query = this.prepare(`WITH requested_work(id) AS (SELECT value FROM json_each(?)),
+        requested_run(id) AS (SELECT value FROM json_each(?))
+      SELECT json_extract(item.data, '$.value.workId') AS workId,
+        json_extract(item.data, '$.value.runId') AS runId,
+        CASE WHEN json_valid(run.data) THEN json_extract(run.data, '$.value.snapshot.workflowSnapshot.template.name') END AS name
+      FROM settings AS item INDEXED BY settings_plan_center_item_work_idx
+      JOIN settings AS run ON run.id='plan-center:run:' || CASE WHEN json_valid(item.data) THEN json_extract(item.data, '$.value.runId') END
+      WHERE item.id GLOB 'plan-center:item:*'
+        AND CASE WHEN json_valid(item.data) THEN json_extract(item.data, '$.value.workId') END IN (SELECT id FROM requested_work)
+      UNION ALL
+      SELECT NULL AS workId, requested_run.id AS runId,
+        CASE WHEN json_valid(run.data) THEN json_extract(run.data, '$.value.snapshot.workflowSnapshot.template.name') END AS name
+      FROM requested_run JOIN settings AS run ON run.id='plan-center:run:' || requested_run.id
+      WHERE run.id GLOB 'plan-center:run:*'`);
+    for (let offset = 0; offset < Math.max(works.length, runs.length); offset += 500) {
+      rows.push(...query.all(JSON.stringify(works.slice(offset, offset + 500)), JSON.stringify(runs.slice(offset, offset + 500))) as typeof rows);
+    }
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "plan-center.prompt-templates.by-works", operation: "read", durationMs: sqlMs,
+      sqlMs, jsonMs: 0, rows: rows.length });
+    return rows;
+  }
+  tmeObservationByEvidenceKey(evidenceKey: string): Row | null {
+    const startedAt = performance.now();
+    const row = this.prepare(`SELECT data FROM settings INDEXED BY settings_tme_observation_evidence_idx
+      WHERE id GLOB 'tme-observation:*' AND json_extract(data, '$.evidenceKey')=? ORDER BY rowid LIMIT 1`)
+      .get(evidenceKey) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const parsed = row ? JSON.parse(row.data) as Row : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "tme-observation.by-evidence", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: parsed ? 1 : 0 });
+    return parsed;
+  }
+  planDotRequestsByExternalItems(externalItemIds: readonly string[]) {
+    const ids = [...new Set(externalItemIds.filter(id => typeof id === "string" && id.length > 0))];
+    if (!ids.length) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_dot_request_external_idx
+      WHERE id GLOB 'plan-dot:request:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.request.expectedExternalItemId') END
+          IN (SELECT value FROM json_each(?))
+      ORDER BY rowid`).all(JSON.stringify(ids)) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "plan-dot.requests-by-external-items", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  textCandidatesByDotItems(channelId: string, externalItemIds: readonly string[]) {
+    const ids = [...new Set(externalItemIds.filter(id => typeof id === "string" && id.length > 0))];
+    if (!ids.length) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM textCandidates INDEXED BY text_candidates_dot_identity_idx
+      WHERE json_valid(data)
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.source.verification') END='local_channel'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.source.channelId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.externalItemId') END
+          IN (SELECT value FROM json_each(?))
+      ORDER BY rowid`).all(channelId, JSON.stringify(ids)) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "text-candidates.by-dot-items", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  tmeObservations(input: { accountId?: string; workId?: string; limit: number; offset: number }) {
+    const limit = Math.max(1, Math.min(200, Math.floor(input.limit)));
+    const where = ["settings.id GLOB 'tme-observation:*'", "json_extract(settings.data, '$.kind')='tme-official-observation'"];
+    const parameters: (string | number)[] = [];
+    if (input.accountId) {
+      where.push("json_extract(settings.data, '$.observation.accountId')=?");
+      parameters.push(input.accountId);
+    }
+    if (input.workId) {
+      where.push("json_extract(settings.data, '$.observation.workId')=?");
+      parameters.push(input.workId);
+    }
+    const source = input.accountId
+      ? "settings INDEXED BY settings_tme_observation_account_idx"
+      : "settings";
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT settings.data FROM ${source}
+      WHERE ${where.join(" AND ")}
+      ORDER BY json_extract(settings.data, '$.observation.observedAt') DESC LIMIT ? OFFSET ?`)
+      .all(...parameters, limit, Math.max(0, Math.floor(input.offset))) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data).observation);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "tme-observations.scoped", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  unifiedPublicationRowsForWorks(workIds: readonly string[]) {
+    const uniqueIds = [...new Set(workIds.filter(id => typeof id === "string" && id.length > 0))].slice(0, 100);
+    if (!uniqueIds.length) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`WITH requested(work_id) AS (SELECT value FROM json_each(?))
+      SELECT settings.data FROM settings INDEXED BY settings_unified_publication_work_idx
+      JOIN requested ON CASE WHEN json_valid(settings.data) THEN json_extract(settings.data, '$.value.workId') END=requested.work_id
+      WHERE settings.id GLOB 'unified-publication:v1:*' ORDER BY settings.rowid`).all(JSON.stringify(uniqueIds)) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "publication-pipeline.by-works", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  unifiedPublicationRowsForSubmissions(links: readonly { submissionJobId: string; workId: string }[]) {
+    const uniqueLinks = [...new Map(links
+      .filter(link => typeof link.submissionJobId === "string" && link.submissionJobId.length > 0 &&
+        typeof link.workId === "string" && link.workId.length > 0)
+      .map(link => [`${link.submissionJobId}\u0000${link.workId}`, link])).values()];
+    if (!uniqueLinks.length) return [];
+    const startedAt = performance.now();
+    const rawRows: { rowid: number; data: string }[] = [];
+    const query = this.prepare(`WITH requested(submission_id, work_id) AS (
+        SELECT json_extract(value, '$.submissionJobId'), json_extract(value, '$.workId') FROM json_each(?)
+      )
+      SELECT settings.rowid, settings.data FROM settings INDEXED BY settings_unified_publication_submission_idx
+      JOIN requested
+        ON CASE WHEN json_valid(settings.data) THEN json_extract(settings.data, '$.value.submissionJobId') END=requested.submission_id
+        AND CASE WHEN json_valid(settings.data) THEN json_extract(settings.data, '$.value.workId') END=requested.work_id
+      WHERE settings.id GLOB 'unified-publication:v1:*'
+        AND CASE WHEN json_valid(settings.data) THEN json_extract(settings.data, '$.value.submissionJobId') END IS NOT NULL
+      ORDER BY settings.rowid`);
+    for (let offset = 0; offset < uniqueLinks.length; offset += 500) {
+      rawRows.push(...query.all(JSON.stringify(uniqueLinks.slice(offset, offset + 500))) as typeof rawRows);
+    }
+    rawRows.sort((a, b) => a.rowid - b.rowid);
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "publication-pipeline.by-submissions", operation: "read",
+      durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  activePlanCenterRuns(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_active_plan_run_plan_idx
+      WHERE id GLOB 'plan-center:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('running','waiting','blocked','stopping')`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "active.plan-center-runs", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  planCenterRunByRequestId(requestId: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM settings INDEXED BY settings_plan_center_run_request_idx
+      WHERE id GLOB 'plan-center:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.requestId') END=?
+      ORDER BY rowid LIMIT 1`).get(requestId) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "plan-center.run.by-request-id", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  activePlanCenterRunsByPlanId(planId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_active_plan_run_plan_idx
+      WHERE id GLOB 'plan-center:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('running','waiting','blocked','stopping')
+      ORDER BY rowid`).all(planId) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "plan-center.active-runs.by-plan", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  planCenterDashboardRuns(planIds: readonly string[]): Row[] {
+    if (!planIds.length) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`WITH requested(plan_id) AS (SELECT value FROM json_each(?)),
+      latest_ids(id) AS (
+        SELECT (SELECT id FROM settings INDEXED BY settings_latest_plan_run_idx
+          WHERE id GLOB 'plan-center:run:*'
+            AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END=requested.plan_id
+          ORDER BY CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdAt') END DESC LIMIT 1)
+        FROM requested
+      ),
+      active_ids(id) AS (
+        SELECT id FROM settings INDEXED BY settings_active_plan_run_plan_idx
+        WHERE id GLOB 'plan-center:run:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('running','waiting','blocked','stopping')
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END IN (SELECT plan_id FROM requested)
+      )
+      SELECT data FROM settings WHERE id IN (
+        SELECT id FROM latest_ids WHERE id IS NOT NULL
+        UNION SELECT id FROM active_ids
+      )`).all(JSON.stringify(planIds)) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "plan-center.dashboard-runs", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  planCenterDefinitionPage(query: string, page: number, limit: number): { rows: Row[]; page: number; total: number } {
+    const normalizedQuery = query.trim();
+    const safePage = Math.max(1, Math.min(1_000_000, Math.floor(page)));
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const predicate = normalizedQuery
+      ? "AND instr(lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.title') END), lower(?))>0"
+      : "";
+    const startedAt = performance.now();
+    const count = this.prepare(`SELECT count(*) AS total FROM settings INDEXED BY settings_plan_center_definition_created_idx
+      WHERE id GLOB 'plan-center:plan:*' ${predicate}`)
+      .get(...(normalizedQuery ? [normalizedQuery] : [])) as { total: number };
+    const sqlMs = performance.now() - startedAt;
+    const total = Number(count.total);
+    const actualPage = Math.min(safePage, Math.max(1, Math.ceil(total / safeLimit)));
+    const safeOffset = (actualPage - 1) * safeLimit;
+    const pageStartedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings
+      WHERE id GLOB 'plan-center:plan:*' ${predicate}
+      ORDER BY CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdAt') END DESC, rowid ASC
+      LIMIT ? OFFSET ?`).all(...(normalizedQuery ? [normalizedQuery, safeLimit, safeOffset] : [safeLimit, safeOffset])) as { data: string }[];
+    const pageSqlMs = performance.now() - pageStartedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "plan-center.definition-page", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs: sqlMs + pageSqlMs, jsonMs, rows: rows.length });
+    return { rows, page: actualPage, total };
+  }
+  activePublicationTaskRuns(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_active_publication_task_run_task_idx
+      WHERE id GLOB 'publication-task:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('running','waiting','action_required')`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "active.publication-task-runs", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  publicationTaskRunsByTaskId(taskId: string): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT rowid, data FROM settings INDEXED BY settings_latest_publication_task_run_idx
+      WHERE id GLOB 'publication-task:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.taskId') END=?
+      ORDER BY CASE WHEN json_valid(data) THEN json_extract(data, '$.value.startedAt') END DESC, rowid DESC`).all(taskId) as { rowid: number; data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "publication-task.runs-by-task", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  publicationTaskRunByRequestId(requestId: string): Row | null {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM settings INDEXED BY settings_manual_publication_task_request_idx
+      WHERE id GLOB 'publication-task:run:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.source') END='manual'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.requestId') END=?
+      ORDER BY CASE WHEN json_valid(data) THEN json_extract(data, '$.value.startedAt') END DESC, rowid DESC LIMIT 1`).get(requestId) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : null;
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "publication-task.run-by-request", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: row ? 1 : 0 });
+    return row;
+  }
+  publicationTaskDashboardRuns(taskIds: readonly string[]): Row[] {
+    if (!taskIds.length) return [];
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`WITH requested(task_id) AS (SELECT value FROM json_each(?)),
+      latest_ids(id) AS (
+        SELECT (SELECT id FROM settings INDEXED BY settings_latest_publication_task_run_idx
+          WHERE id GLOB 'publication-task:run:*'
+            AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.taskId') END=requested.task_id
+          ORDER BY CASE WHEN json_valid(data) THEN json_extract(data, '$.value.startedAt') END DESC LIMIT 1)
+        FROM requested
+      ),
+      active_ids(id) AS (
+        SELECT id FROM settings INDEXED BY settings_active_publication_task_run_task_idx
+        WHERE id GLOB 'publication-task:run:*'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('running','waiting','action_required')
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.taskId') END IN (SELECT task_id FROM requested)
+      )
+      SELECT data FROM settings WHERE id IN (
+        SELECT id FROM latest_ids WHERE id IS NOT NULL
+        UNION SELECT id FROM active_ids
+      )`).all(JSON.stringify(taskIds)) as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "publication-task.dashboard-runs", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
   }
   get(table: Table, id: string): Row {
+    const startedAt = performance.now();
     const r = this.db
       .prepare(`SELECT data FROM ${this.check(table)} WHERE id=?`)
       .get(id) as { data: string } | undefined;
-    if (!r) throw Error("NOT_FOUND");
+    const sqlMs = performance.now() - startedAt;
+    if (!r) {
+      this.reportQuery({ name: `get.${table}`, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs: 0, rows: 0 });
+      throw Error("NOT_FOUND");
+    }
+    const jsonStartedAt = performance.now();
     const row = JSON.parse(r.data);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: `get.${table}`, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: 1 });
     if (table === "accounts" && row.deleted) throw Error("NOT_FOUND");
     return row;
   }
@@ -183,6 +2544,10 @@ export class Repository {
   save(table: Table, row: Row): Row {
     const cols = columns[table] || [];
     const names = ["id", "data", ...cols];
+    const jsonStartedAt = performance.now();
+    const data = JSON.stringify(row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    const sqlStartedAt = performance.now();
     this.db
       .prepare(
         `INSERT INTO ${this.check(table)}(${names.join(",")}) VALUES(${names.map(() => "?").join(",")}) ON CONFLICT(id) DO UPDATE SET ${names
@@ -190,7 +2555,21 @@ export class Repository {
           .map((x) => `${x}=excluded.${x}`)
           .join(",")}`,
       )
-      .run(row.id, JSON.stringify(row), ...cols.map((c) => row[c] ?? null));
+      .run(row.id, data, ...cols.map((c) => row[c] ?? null));
+    if (table === "accounts" || table === "artists" || table === "works" || table === "units" ||
+      (table === "settings" && /^(?:plan-fanqie:|plan-workflow-publication:|tme-ai-submission:|external-publication:tme:)/u.test(row.id))) {
+      this.publicationHistoryRevision++;
+    }
+    let sqlMs = performance.now() - sqlStartedAt;
+    if (table === "works") {
+      const indexStartedAt = performance.now();
+      const rowId = this.prepare("SELECT rowid FROM works WHERE id=?").get(row.id) as { rowid: number };
+      this.prepare(`INSERT INTO works_title_keys(workId,titleKey,sourceRowId) VALUES(?,?,?)
+        ON CONFLICT(workId) DO UPDATE SET titleKey=excluded.titleKey,sourceRowId=excluded.sourceRowId`)
+        .run(row.id, normalizedWorkTitle(String(row.title ?? "")), rowId.rowid);
+      sqlMs += performance.now() - indexStartedAt;
+    }
+    this.reportQuery({ name: `save.${table}`, operation: "write", durationMs: jsonMs + sqlMs, sqlMs, jsonMs, rows: 1 });
     return row;
   }
   append(table: Table, row: Row) {
@@ -200,6 +2579,7 @@ export class Repository {
   transaction<T>(fn: () => T): T {
     return this.db.transaction(fn).immediate();
   }
+  invalidatePublicationHistory() { this.publicationHistoryRevision++; }
   audit(type: string, entityId: string, details: Row = {}) {
     const last = this.db
       .prepare("SELECT data FROM audit ORDER BY rowid DESC LIMIT 1")
@@ -216,10 +2596,146 @@ export class Repository {
     return this.save("audit", { ...row, hash: hash(row) });
   }
   close() {
+    this.unsubscribeIndexMigration?.();
+    this.unsubscribeIndexMigration = undefined;
+    this.workSearchBackfillStopped = true;
+    if (this.workSearchBackfillImmediate) clearImmediate(this.workSearchBackfillImmediate);
+    if (this.workSearchBackfillTimer) clearTimeout(this.workSearchBackfillTimer);
+    this.workSearchBackfillResolve?.();
+    this.workSearchBackfillImmediate = undefined;
+    this.workSearchBackfillTimer = undefined;
+    this.workTitleBackfillStopped = true;
+    if (this.workTitleBackfillImmediate) clearImmediate(this.workTitleBackfillImmediate);
+    if (this.workTitleBackfillTimer) clearTimeout(this.workTitleBackfillTimer);
+    this.workTitleBackfillResolve?.();
+    this.workTitleBackfillImmediate = undefined;
+    this.workTitleBackfillTimer = undefined;
     if (this.db.open) this.db.close();
+  }
+  waitForDeferredIndexMigration() {
+    this.deferredIndexMigrationState?.worker.ref();
+    return this.deferredIndexMigrationState?.completion ?? Promise.resolve();
   }
   private check(t: Table) {
     if (!tables.includes(t)) throw Error("TABLE");
     return t;
+  }
+  private initializeWorkSearchIndex() {
+    const startedAt = performance.now();
+    try {
+      this.db.function("work_search_tokens", { deterministic: true }, (title: string, alternateTitle: string) =>
+        workSearchTokens(title ?? "", alternateTitle ?? ""));
+      this.db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS works_search USING fts5(title, alternateTitle, tokenize='trigram');
+        CREATE VIRTUAL TABLE IF NOT EXISTS works_search_short USING fts5(tokens, tokenize='unicode61');
+        CREATE TABLE IF NOT EXISTS work_search_meta(id INTEGER PRIMARY KEY CHECK(id=1), complete INTEGER NOT NULL, lastRowId INTEGER NOT NULL);
+        INSERT OR IGNORE INTO work_search_meta(id, complete, lastRowId) VALUES(1, 0, 0);
+        CREATE TRIGGER IF NOT EXISTS works_search_insert AFTER INSERT ON works BEGIN
+          INSERT OR REPLACE INTO works_search(rowid, title, alternateTitle) VALUES(NEW.rowid,
+            CASE WHEN json_valid(NEW.data) THEN COALESCE(json_extract(NEW.data, '$.title'), '') ELSE '' END,
+            CASE WHEN json_valid(NEW.data) THEN COALESCE(json_extract(NEW.data, '$.alternateTitle'), '') ELSE '' END);
+          INSERT OR REPLACE INTO works_search_short(rowid, tokens) VALUES(NEW.rowid,
+            work_search_tokens(CASE WHEN json_valid(NEW.data) THEN COALESCE(json_extract(NEW.data, '$.title'), '') ELSE '' END,
+              CASE WHEN json_valid(NEW.data) THEN COALESCE(json_extract(NEW.data, '$.alternateTitle'), '') ELSE '' END));
+        END;
+        CREATE TRIGGER IF NOT EXISTS works_search_update AFTER UPDATE ON works BEGIN
+          DELETE FROM works_search WHERE rowid=OLD.rowid;
+          DELETE FROM works_search_short WHERE rowid=OLD.rowid;
+          INSERT OR REPLACE INTO works_search(rowid, title, alternateTitle) VALUES(NEW.rowid,
+            CASE WHEN json_valid(NEW.data) THEN COALESCE(json_extract(NEW.data, '$.title'), '') ELSE '' END,
+            CASE WHEN json_valid(NEW.data) THEN COALESCE(json_extract(NEW.data, '$.alternateTitle'), '') ELSE '' END);
+          INSERT OR REPLACE INTO works_search_short(rowid, tokens) VALUES(NEW.rowid,
+            work_search_tokens(CASE WHEN json_valid(NEW.data) THEN COALESCE(json_extract(NEW.data, '$.title'), '') ELSE '' END,
+              CASE WHEN json_valid(NEW.data) THEN COALESCE(json_extract(NEW.data, '$.alternateTitle'), '') ELSE '' END));
+        END;
+        CREATE TRIGGER IF NOT EXISTS works_search_delete AFTER DELETE ON works BEGIN
+          DELETE FROM works_search WHERE rowid=OLD.rowid;
+          DELETE FROM works_search_short WHERE rowid=OLD.rowid;
+        END`);
+      this.workSearchEnabled = true;
+      const state = this.prepare("SELECT complete FROM work_search_meta WHERE id=1").get() as { complete: number };
+      if (state.complete) return;
+      this.startWorkSearchBackfill();
+      this.reportQuery({ name: "works.search-index-init", operation: "write", durationMs: performance.now() - startedAt, sqlMs: performance.now() - startedAt, jsonMs: 0, rows: 0 });
+    } catch {
+      // FTS5 may be unavailable in an older SQLite runtime. Keep the app usable
+      // with the bounded LIKE fallback instead of failing database startup.
+      this.workSearchEnabled = false;
+      this.reportQuery({ name: "works.search-index-unavailable", operation: "read", durationMs: performance.now() - startedAt, sqlMs: performance.now() - startedAt, jsonMs: 0, rows: 0 });
+    }
+  }
+  private startWorkSearchBackfill() {
+    this.workSearchBackfillPromise = new Promise(resolve => { this.workSearchBackfillResolve = resolve; });
+    const schedule = () => {
+      if (this.workSearchBackfillStopped || !this.db.open) { this.workSearchBackfillResolve?.(); return; }
+      this.workSearchBackfillImmediate = setImmediate(() => {
+        this.workSearchBackfillImmediate = undefined;
+        if (this.workSearchBackfillStopped || !this.db.open) { this.workSearchBackfillResolve?.(); return; }
+        try {
+          const complete = this.db.transaction(() => {
+            const state = this.prepare("SELECT complete, lastRowId FROM work_search_meta WHERE id=1").get() as { complete: number; lastRowId: number };
+            if (state.complete) return true;
+            const rows = this.prepare(`SELECT rowid, CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.title'), '') ELSE '' END AS title,
+                CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.alternateTitle'), '') ELSE '' END AS alternateTitle
+              FROM works WHERE rowid > ? ORDER BY rowid LIMIT 500`).all(state.lastRowId) as { rowid: number; title: string; alternateTitle: string }[];
+            if (!rows.length) {
+              this.prepare("UPDATE work_search_meta SET complete=1 WHERE id=1").run();
+              return true;
+            }
+            const insert = this.prepare("INSERT OR REPLACE INTO works_search(rowid, title, alternateTitle) VALUES(?, ?, ?)");
+            const insertShort = this.prepare("INSERT OR REPLACE INTO works_search_short(rowid, tokens) VALUES(?, ?)");
+            for (const row of rows) {
+              insert.run(row.rowid, row.title, row.alternateTitle);
+              insertShort.run(row.rowid, workSearchTokens(row.title, row.alternateTitle));
+            }
+            this.prepare("UPDATE work_search_meta SET lastRowId=? WHERE id=1").run(rows.at(-1)!.rowid);
+            return false;
+          }).immediate();
+          if (complete) { this.workSearchBackfillResolve?.(); return; }
+          schedule();
+        } catch {
+          this.workSearchBackfillTimer = setTimeout(schedule, 1000);
+        }
+      });
+    };
+    schedule();
+  }
+  private initializeWorkTitleIndex() {
+    const state = this.prepare("SELECT complete FROM works_title_meta WHERE id=1").get() as { complete: number };
+    if (!state.complete) this.startWorkTitleBackfill();
+  }
+  private startWorkTitleBackfill() {
+    this.workTitleBackfillPromise = new Promise(resolve => { this.workTitleBackfillResolve = resolve; });
+    const schedule = () => {
+      if (this.workTitleBackfillStopped || !this.db.open) { this.workTitleBackfillResolve?.(); return; }
+      this.workTitleBackfillImmediate = setImmediate(() => {
+        this.workTitleBackfillImmediate = undefined;
+        if (this.workTitleBackfillStopped || !this.db.open) { this.workTitleBackfillResolve?.(); return; }
+        try {
+          const complete = this.db.transaction(() => {
+            const state = this.prepare("SELECT complete,lastRowId FROM works_title_meta WHERE id=1").get() as { complete: number; lastRowId: number };
+            if (state.complete) return true;
+            const rows = this.prepare("SELECT rowid,id,data FROM works WHERE rowid>? ORDER BY rowid LIMIT 500")
+              .all(state.lastRowId) as { rowid: number; id: string; data: string }[];
+            if (!rows.length) {
+              this.prepare("UPDATE works_title_meta SET complete=1 WHERE id=1").run();
+              return true;
+            }
+            const upsert = this.prepare(`INSERT INTO works_title_keys(workId,titleKey,sourceRowId) VALUES(?,?,?)
+              ON CONFLICT(workId) DO UPDATE SET titleKey=excluded.titleKey,sourceRowId=excluded.sourceRowId`);
+            for (const row of rows) upsert.run(row.id, normalizedWorkTitle(JSON.parse(row.data).title ?? ""), row.rowid);
+            this.prepare("UPDATE works_title_meta SET lastRowId=? WHERE id=1").run(rows.at(-1)!.rowid);
+            return false;
+          }).immediate();
+          if (complete) { this.workTitleBackfillResolve?.(); return; }
+          this.workTitleBackfillTimer = setTimeout(schedule, 1000);
+        } catch {
+          this.workTitleBackfillTimer = setTimeout(schedule, 1000);
+        }
+      });
+    };
+    schedule();
+  }
+  private reportQuery(sample: RepositoryQuerySample) {
+    try { this.onQuery?.(sample); } catch { /* Diagnostics must not interrupt repository work. */ }
   }
 }
