@@ -18,6 +18,7 @@ import type { CredentialVault } from "./credentials";
 import { COVER_API_IMAGE_MAX_BYTES as maxCoverBytes, COVER_RESOLUTION_MIN } from "../shared/cover-handoff";
 import {credentialFailureCode,credentialFailureMessages} from '../shared/credential-errors';
 import { imageCredentialCheckEndpoints } from "../shared/platform-image";
+import { httpsFailureCode } from "../shared/https-failure";
 import type { HttpTransport } from "../core/workflow/yourmusic";
 import {YourMusicAdapter} from '../core/workflow/yourmusic';
 import {DeepSeekAdapter} from '../core/workflow/deepseek';
@@ -90,11 +91,13 @@ type Options = {
 function connectionFailure(error: unknown): NonNullable<ApiConnectionCheck["failureCode"]> {
   const e = error as { code?: unknown; message?: unknown } | null;
   const code = typeof e?.code === "string" ? e.code : "";
-  if (["ENOTFOUND", "EAI_AGAIN"].includes(code)) return "HTTP_DNS_FAILED";
-  if (["CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "SELF_SIGNED_CERT_IN_CHAIN", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"].includes(code) || code.startsWith("ERR_TLS_") || code.startsWith("ERR_SSL_")) return "HTTP_TLS_FAILED";
+  const networkCode = httpsFailureCode(error);
+  if (networkCode) return networkCode;
   if (["ERR_INVALID_CHAR", "ERR_HTTP_INVALID_HEADER_VALUE"].includes(code)) return "CREDENTIAL_FORMAT_INVALID";
   if (["EACCES", "EPERM"].includes(code)) return "HTTP_ACCESS_DENIED";
   if (e?.message === "HTTP_ADDRESS_REJECTED") return "HTTP_ADDRESS_REJECTED";
+  if (e?.message === "HTTP_TLS_FAILED") return "HTTP_TLS_FAILED";
+  if (e?.message === "HTTP_CONNECT_TIMEOUT") return "HTTP_CONNECT_TIMEOUT";
   if (e?.message === "HTTP_TIMEOUT") return "HTTP_TIMEOUT";
   if (e?.message === "HTTP_SIZE_LIMIT") return "HTTP_SIZE_LIMIT";
   return "HTTP_REQUEST_FAILED";
@@ -409,7 +412,10 @@ export class ApiCredentials {
       const results=response.body?.data;
       if(zhipu){
         const url=zhipuDownloadUrl(Array.isArray(results)&&results.length===1?results[0]?.url:undefined);
-        const image=await request({method:'GET',url,binary:true,assertActive:guard});
+        const image=await request({method:'GET',url,binary:true,assertActive:guard}).catch(cause=>{
+          guard();
+          throw Error('IMAGE_DOWNLOAD_FAILED',{cause});
+        });
         guard();
         if(image.status!==200)throw Error('IMAGE_DOWNLOAD_FAILED');
         const bytes=image.body;

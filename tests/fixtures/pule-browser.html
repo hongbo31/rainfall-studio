@@ -88,6 +88,7 @@
   let submittedAt = 0;
   let renameTarget;
   let sessionReady = !config.expired && !config.restoringSession;
+  if (config.readyCreationShell) document.querySelector("#creation-area").hidden = false;
   if (config.currentForm) {
     const title = document.createElement("input");
     title.id = songTitle.id;

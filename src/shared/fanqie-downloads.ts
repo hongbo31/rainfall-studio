@@ -3,6 +3,7 @@ import type { ArtistMusicType, ArtistSongAttribute } from "./local-artist";
 import type { FanqieAuthorizationPreference } from "./fanqie";
 
 export const fanqieDownloadBatchLimit = 200;
+export const fanqieRecycledRejectionIssue = "FANQIE_SUBMISSION_VALIDATION_REJECTED";
 export const fanqieOriginalSingerSchema = z.string().trim().min(1).max(40);
 export const fanqieOriginalWorkIdSchema = z.string().trim().regex(/^[1-9]\d{4,24}$/u);
 export const fanqieDirectoryPreferencesSchema = z.strictObject({
@@ -95,7 +96,9 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_SINGER_ID_UNVERIFIED: "番茄页面显示了歌手候选，但未能确认其艺人 ID 与本批核对结果一致；请核对该歌曲署名和番茄艺人列表。",
   FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS: "官网在本次上传后出现同名新作品，尚不能确认是否为这份音频；请核对投稿回执。",
   FANQIE_RECONCILIATION_REQUIRED: "歌曲的上传状态未能安全核对，已暂停以避免重复投稿；请查看执行日志中的歌曲名称和失败阶段，并核对番茄官网。",
+  FANQIE_PREPARED_MATERIAL_EXPIRED: "上传临时素材已过期。请先核对番茄官网作品记录；确认上传后的未知结果不会自动重投。",
   FANQIE_UPLOAD_EDITOR_OPEN: "该账号仍有上传编辑页打开。请先核对原页面，处理未提交草稿后关闭编辑页，再核对投稿状态；不会自动重复上传。",
+  FANQIE_VISIBLE_EDITOR_OPEN: "番茄工作窗口仍有登录、上传或签约页面。请先处理该页面，再运行后台自动化。",
   FANQIE_AUDIO_JOB_PENDING: "同一账号下检测到这份音频的未决上传记录。请核对这份音频的投稿状态；歌名重复本身不会触发此拦截。",
   FANQIE_DUPLICATE_AUDIO_PENDING: "检测到同一账号、同一份音频的未决上传任务，请核对原任务和官网记录；不同音频即使歌名相同仍可上传。",
   FANQIE_RETRY_SCOPE_CHANGED: "歌曲或原任务状态已变化，未重新上传；请重新核对官网投稿记录。",
@@ -158,7 +161,7 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_SUBMISSION_REJECTION_UNMAPPED: "番茄提示作品信息提交失败，但歌名无法唯一匹配到本批歌曲；已暂停并保留页面，请查看执行日志。",
   FANQIE_SUBMISSION_REJECTION_RETRIES_EXHAUSTED: "番茄连续拒绝了多首作品，自动剔除和复核已达到 7 次上限；已暂停并保留页面，请人工检查剩余歌曲。",
   FANQIE_ALL_SONGS_REJECTED: "本批歌曲都被番茄拒绝，未进入签约或归档；已回收拒绝歌曲的本地音频、歌词和封面。",
-  FANQIE_SUBMISSION_VALIDATION_REJECTED: "番茄拒绝了这首作品；对应的本地音频、歌词和封面已移入系统回收站。",
+  [fanqieRecycledRejectionIssue]: "番茄拒绝了这首作品；对应的本地音频、歌词和封面已移入系统回收站。",
   FANQIE_REJECTED_MATERIALS_CLEANUP_FAILED: "番茄已拒绝这首作品，但本地素材未能全部安全移入回收站；批次已暂停，请查看执行日志后处理。",
   FANQIE_DIRECTORY_REPAIR_LIMIT: "这首歌重试后仍有字段报错，请查看执行日志中的歌曲序号和截图。",
   FANQIE_DIRECTORY_DELETE_UNVERIFIED: "未能核对出错歌曲卡片的删除入口，请查看截图。",
@@ -187,6 +190,14 @@ export type FanqieDownloadBatchItem = FanqieDownloadSong & {
   round?: number;
 };
 
+export function isFanqieRecycledRejection(item: FanqieDownloadBatchItem) {
+  return item.state === "failed" && item.issue === fanqieRecycledRejectionIssue;
+}
+
+export function isFanqieDownloadItemSettled(item: FanqieDownloadBatchItem) {
+  return item.state === "uploaded" || item.state === "skipped" || isFanqieRecycledRejection(item);
+}
+
 export type FanqieSignatureStage = "manual_confirmation" | "generating" | "open_signing_page" | "open_existing_contract" | "verify_generated_contract" | "complete_signing";
 
 export type FanqieDownloadBatch = {
@@ -200,6 +211,7 @@ export type FanqieDownloadBatch = {
   hasDiagnostics?: boolean;
   cleanupPending?: true;
   signatureStage?: FanqieSignatureStage;
+  signingWindowRequired?: boolean;
   prepareContracts?: true;
 };
 

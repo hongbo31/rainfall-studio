@@ -11,6 +11,9 @@ function confirmedUnsentReason(error:unknown){
  if(message==='OFFLINE_ACCEPTANCE_NETWORK_DISABLED')return 'TEXT_NETWORK_DISABLED';
  if(message==='HTTP_HOST_REJECTED')return 'TEXT_ENDPOINT_REJECTED';
  if(message==='HTTP_ADDRESS_REJECTED')return 'TEXT_DNS_ADDRESS_REJECTED';
+ if(message==='HTTP_TLS_FAILED')return 'TEXT_TLS_FAILED_BEFORE_DISPATCH';
+ if(message==='HTTP_CONNECT_TIMEOUT'||message==='HTTP_TIMEOUT')return 'TEXT_CONNECT_TIMEOUT_BEFORE_DISPATCH';
+ if(message==='HTTP_REQUEST_FAILED')return 'TEXT_CONNECT_FAILED_BEFORE_DISPATCH';
  if(code==='EAI_AGAIN')return 'TEXT_DNS_TEMPORARY_FAILURE';
  if(['ENOTFOUND','EAI_NONAME','EAI_FAIL'].includes(code))return 'TEXT_DNS_LOOKUP_FAILED';
  if(message==='SECURE_STORAGE_UNAVAILABLE')return 'TEXT_SECURE_STORAGE_UNAVAILABLE';
@@ -31,11 +34,17 @@ function unknownDispatchReason(error:unknown){
 }
 export class ProviderTextAdapter{
  constructor(private options:Options){}
- async invoke(raw:ProviderTextRequest,assertDispatch?:()=>Promise<void>):Promise<ProviderTextResult>{
+ async invoke(raw:ProviderTextRequest,assertDispatch?:()=>Promise<void>,onDispatched?:()=>void,
+  onNetworkPhase?:(phase:'connected'|'dispatch_allowed'|'write_finished'|'response_headers'|'response_complete',elapsedMs:number)=>void):Promise<ProviderTextResult>{
   const input=ProviderTextRequestSchema.parse(raw);
   const base:ProviderTextResult={operationId:input.operationId,providerId:input.providerId,requestedModelId:input.modelId,status:'unknown',providerRequestId:null,providerModel:null,finishReason:null,httpStatus:null,usage:null,content:null,reason:'TEXT_OUTCOME_UNKNOWN'};
   for(const field of ['providerId','profileId','profileRevision','modelId'] as const)if(this.options[field]!==undefined&&this.options[field]!==input[field])return{...base,status:'confirmed_unsent',reason:'TEXT_CREDENTIAL_SCOPE'};
   let response,blocked=false,dispatched=false,dnsRetryCount=0;
+  let startedAt=performance.now();
+  const networkPhase=(phase:'connected'|'dispatch_allowed'|'write_finished'|'response_headers'|'response_complete',elapsedMs:number)=>{
+   base.transport={stage:phase,elapsedMs};
+   try{onNetworkPhase?.(phase,elapsedMs);}catch{/* Observability must not affect dispatch. */}
+  };
   const checkDispatch=async()=>{
    try{await assertDispatch?.();}catch(error){
     blocked=error instanceof Error&&error.message==='TEXT_DISPATCH_BLOCKED';
@@ -44,8 +53,12 @@ export class ProviderTextAdapter{
   };
   try{this.options.assertActive?.();const credential=await this.options.credential();this.options.assertActive?.();await checkDispatch();this.options.assertActive?.();
    if(!credential||/[\r\n]/.test(credential))return{...base,status:'confirmed_unsent',reason:'TEXT_CREDENTIAL_FORMAT'};
-   const request={method:'POST' as const,url:textProviderBaseUrls[input.providerId]+'/chat/completions',headers:{Authorization:'Bearer '+credential,'Content-Type':'application/json',Accept:'application/json'},body:{model:input.modelId,messages:input.messages,thinking:{type:'disabled'},response_format:{type:'json_object'},max_tokens:input.maxOutputTokens,stream:false},assertActive:this.options.assertActive,assertDispatch:checkDispatch,onDispatch:()=>{dispatched=true;}};
+   const request={method:'POST' as const,url:textProviderBaseUrls[input.providerId]+'/chat/completions',purpose:'provider_text' as const,textPhase:input.phase,headers:{Authorization:'Bearer '+credential,'Content-Type':'application/json',Accept:'application/json'},body:{model:input.modelId,messages:input.messages,thinking:{type:'disabled'},response_format:{type:'json_object'},max_tokens:input.maxOutputTokens,stream:false},assertActive:this.options.assertActive,assertDispatch:checkDispatch,onNetworkPhase:networkPhase,onDispatch:()=>{
+    dispatched=true;
+    try{onDispatched?.();}catch{/* Observing the transport must not prevent dispatch. */}
+   }};
    for(;;){
+    startedAt=performance.now();base.transport={stage:'preflight',elapsedMs:0};
     try{response=await this.options.request(request);break;}
     catch(error){
      // DNS EAI_AGAIN happens before HttpTransport.onDispatch. One bounded retry is safe:
@@ -57,6 +70,7 @@ export class ProviderTextAdapter{
     }
    }
   }catch(error){
+   if(base.transport)base.transport={...base.transport,elapsedMs:Math.min(3_600_000,Math.max(0,performance.now()-startedAt))};
    if(blocked)return{...base,status:'confirmed_unsent',reason:'TEXT_DISPATCH_BLOCKED'};
    if(!dispatched)return{...base,status:'confirmed_unsent',reason:confirmedUnsentReason(error)};
    return{...base,reason:unknownDispatchReason(error)};

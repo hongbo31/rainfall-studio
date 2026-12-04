@@ -60,6 +60,28 @@ test('application catalog bridge persists only account-scoped public rows and pr
  assert.equal(f.probes.length,1);assert.equal(f.probes[0].closed,true);assert.equal(f.editor.url(),catalogUrl+'/uploadProduct');
  const saved=fs.readFileSync(path.join(f.root,'production/fanqie/catalog.json'),'utf8');assert(!saved.includes('123456789012345"'));assert.deepEqual(JSON.parse(saved),result.report);
 });
+test('Fanqie opens an automation profile headless and reopens it visibly for manual login',async()=>{
+ const root=fs.mkdtempSync(path.join(dir,'mode-')),launches=[],closed=[];
+ let visiblePage='https://www.novelfm.com/creator/music/home';
+ const sessions=new FanqieAccountSessions({root,available:()=>true,generation:()=>1,pickBundle:async()=>null,
+  getBrowserMode:()=> 'background',launch:async(profile,headless)=>{
+   const index=launches.push({profile,headless});let onClose;
+   const page={isClosed:()=>false,url:()=>visiblePage,bringToFront:async()=>{}};
+   return {pages:()=>[page],setDefaultTimeout:()=>{},setDefaultNavigationTimeout:()=>{},on:(_name,listener)=>{onClose=listener;},
+    close:async()=>{closed.push(index);onClose();}};
+  }});
+ const {catalog}=sessions.get();
+ await Promise.all([catalog.ensureOpen(),catalog.ensureOpen()]);
+ assert.deepEqual(launches.map(launch=>launch.headless),[true]);
+ await catalog.ui('open');
+ assert.deepEqual(launches.map(launch=>launch.headless),[true,false]);
+ assert.deepEqual(closed,[1]);
+ assert.equal(launches[0].profile,launches[1].profile);
+ visiblePage=catalogUrl+'/uploadProduct';
+ await assert.rejects(catalog.ensureOpen(),/FANQIE_VISIBLE_EDITOR_OPEN/);
+ assert.deepEqual(closed,[1]);
+ await sessions.close();
+});
 test('application catalog bridge refuses account switch without storing a report',async()=>{
  const f=catalogSessionFixture();f.options.catalog=async()=>{f.setUid('987654321000001');return f.catalog};
  const session=new FanqieCatalogSession(f.options);await session.ui('open');await assert.rejects(session.ui('read'),/SCOPE_CHANGED/);

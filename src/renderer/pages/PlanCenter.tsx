@@ -13,15 +13,19 @@ import PlanWorkflowForm, {PlanWorkflowSummary, planWorkflowLabel} from '../compo
 import PlanLyricReview from '../components/PlanLyricReview';
 import QishuiPublisher from '../components/QishuiPublisher';
 import LoadingIndicator from '../components/LoadingIndicator';
+import {MiguFailureScreenshotDetails} from '../components/MiguAutomation';
+import {AutomationRunScreenshot} from '../components/AutomationScreenshotButton';
 import {usePlanCenterData} from '../use-plan-center-data';
+import {usePublicationPlatforms} from '../use-publication-platforms';
 import {useWorkCatalog} from '../use-works';
 import type {PlanWorkflowPublicationStatus} from '../../shared/plan-workflow-publication';
 import {musicAssetProgressLabel,needsOutcomeCheck,noStageReason,planExecutionMessage as message,planStageLabels as stageLabels,
- planStageStatus,showsStageDiagnostics,textProviderCreditsRequired} from '../plan-execution-labels';
-import {isLocalPublicationWorkflow,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
+ planStageStatus,showsStageDiagnostics,sunoWavFailureMessage,textProviderCreditsRequired} from '../plan-execution-labels';
+import {isLocalPublicationWorkflow,localPublicationPlatform,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
 import {browserMusicProviders,workflowBrowserMusic} from '../../shared/plan-workflow-fields';
-import {planDashboardPageSize,planGenerationCountLimit,planRunActive} from '../../shared/plan-center';
+import {planDashboardPageSize,planGenerationCountLimit,planHistoryPageSize,planRunActive} from '../../shared/plan-center';
 import {canResumeLyricResponse} from '../../shared/lyric-writing';
+import {downloadArchiveFolderParts} from '../../shared/download-archive';
 import {workflowNodesCatalog} from '../../shared/platform-directory';
 import type {PlanCenterPlan, PlanCenterPlanInput, PlanCenterReconcileObservation, PlanCenterRunDetail, PlanCenterRun, PlanCenterStageAttempt, PlanRunSummary} from '../../shared/plan-center';
 
@@ -85,7 +89,9 @@ function stageDiagnostics(createdAt:string,updatedAt:string,taskId?:string,local
   Number.isFinite(updated)&&`本地记录更新 ${formatTime(updatedAt)}`,
  ].filter(Boolean).join(' · ');
 }
-const archiveSetupIssues = ['DOWNLOAD_ROOT_REQUIRED','DOWNLOAD_ROOT_INVALID','DOWNLOAD_ROOT_UNAVAILABLE','DOWNLOAD_ROOT_CHANGED'];
+const archiveSetupIssues = ['DOWNLOAD_ROOT_REQUIRED','DOWNLOAD_ROOT_INVALID','DOWNLOAD_ROOT_UNAVAILABLE','DOWNLOAD_ROOT_CHANGED',
+ 'MIGU_MATERIALS_INCOMPLETE','MIGU_PATH_REQUIRED','MIGU_PATH_INVALID'];
+const miguAccountIssues = ['MIGU_ACCOUNT_REQUIRED','MIGU_ACCOUNT_CHANGED','MIGU_LOGIN_REQUIRED','MIGU_TEMPLATE_REQUIRED','MIGU_BROWSER_UNAVAILABLE'];
 const modelSetupIssues = ['TEXT_ROUTE_REQUIRED','IMAGE_ROUTE_REQUIRED','MUSIC_ROUTE_REQUIRED','TEXT_PROFILE_OR_PRICE_REQUIRED','WORKFLOW_TEXT_PROVIDER_REQUIRED','WORKFLOW_MUSIC_PROVIDER_REQUIRED'];
 type RetryConfirmation = {plan:PlanCenterPlan; run:PlanCenterRun; attempt:PlanCenterStageAttempt};
 type SunoRegenerationConfirmation = {plan:PlanCenterPlan; runId:string; reason:string};
@@ -95,15 +101,16 @@ const providerTextNeedsNewRun=(run:PlanCenterRun,attempt:PlanCenterStageAttempt)
  run.snapshot.material.source==='provider'&&['text_generate','text_score'].includes(attempt.stage);
 const lyricScoreFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&attempt.reason==='LYRIC_SCORE_BELOW_THRESHOLD';
 const lyricReviewRetryReasons=new Set(['LYRIC_REVIEW_INVALID','LYRIC_REVIEW_RETRY_EXHAUSTED','LYRIC_REVIEW_RETRY_BUDGET_INSUFFICIENT']);
-const lyricTitleRetryReasons=new Set(['LYRIC_TITLE_DUPLICATE_EXHAUSTED','LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT']);
+const lyricTitleRetryReasons=new Set(['LYRIC_TITLE_REPAIR_REQUIRED','LYRIC_TITLE_DUPLICATE_EXHAUSTED','LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT']);
 const lyricLocalSetupRetryReasons=new Set(['TEXT_CONFIGURATION_REQUIRED','LYRIC_PLAN_SNAPSHOT_INCOMPLETE',
  'LYRIC_JOB_SETUP_VALIDATION_FAILED','LYRIC_JOB_SETUP_RUNTIME_FAILED','LYRIC_JOB_SETUP_FAILED']);
 const lyricReviewFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&lyricReviewRetryReasons.has(attempt.reason??'')&&!!attempt.externalTaskId;
-const lyricTitleFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&lyricTitleRetryReasons.has(attempt.reason??'')&&!!attempt.externalTaskId;
+const lyricTitleFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&lyricTitleRetryReasons.has(attempt.reason??'');
 const lyricResponseFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&!lyricReviewFailure(attempt)&&!lyricTitleFailure(attempt)&&!!attempt.externalTaskId&&canResumeLyricResponse(attempt.reason);
 function retryStageLabel(run:PlanCenterRun,attempt:PlanCenterStageAttempt){
+ if(attempt.stage==='music_assets'&&workflowBrowserMusic(run.snapshot.workflow)?.provider==='suno_cn')return '重试下载原曲';
  if(lyricReviewFailure(attempt))return '重新评分（按服务计费）';
- if(lyricTitleFailure(attempt))return '重新生成歌名（按服务计费）';
+ if(lyricTitleFailure(attempt))return attempt.reason==='LYRIC_TITLE_REPAIR_REQUIRED'&&attempt.externalTaskId?'继续补歌名':'重试作词阶段';
  if(lyricResponseFailure(attempt))return '继续作词（按服务计费）';
  if(lyricScoreFailure(attempt))return '采用最高分稿并继续（按服务计费）';
  if(attempt.stage==='lyric_write'&&!attempt.externalTaskId&&lyricLocalSetupRetryReasons.has(attempt.reason??''))return '重试（可能产生费用）';
@@ -113,6 +120,10 @@ function retryStageLabel(run:PlanCenterRun,attempt:PlanCenterStageAttempt){
 function isLatestFailedStage(attempt:PlanCenterStageAttempt,attempts:PlanCenterStageAttempt[]){
  return attempt.state==='failed'&&!attempts.some(other=>
   other.itemId===attempt.itemId&&other.stage===attempt.stage&&(other.ordinal>attempt.ordinal||other.state==='succeeded'));
+}
+function coverRecoveryRequestId(attempt?:PlanCenterStageAttempt){
+ const requestId=attempt?.result?.coverRequestId;
+ return attempt?.stage==='cover'&&['failed','unknown'].includes(attempt.state)&&typeof requestId==='string'?requestId:undefined;
 }
 const sunoRepeatablePostGenerationFailures=new Set(['SUNO_CN_RENAME_MENU_UNAVAILABLE','SUNO_CN_RENAME_UNCONFIRMED']);
 function sunoRegenerationFailure(detail:PlanCenterRunDetail,runId:string){
@@ -129,6 +140,7 @@ function artistIdentity(artistId:string,catalog:any){return Object.entries(catal
 export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const {data,notify,go}=useStudio();
  const call=useStudioRequest();
+ const publicationPlatforms=usePublicationPlatforms();
  const workflowCatalog:typeof workflowNodesCatalog=data.platformWorkflow?.nodes??workflowNodesCatalog;
  const platformLabel=(platform:string)=>workflowCatalog.find(node=>node.id==='publish:'+platform)?.label??names[platform]??platform;
  const [editing,setEditing]=useState<PlanCenterPlan|null>(null),[catalog,setCatalog]=useState<any>();
@@ -138,6 +150,8 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const [search,setSearch]=useState('');
  const [listPage,setListPage]=useState(1);
  const [detail,setDetail]=useState<PlanCenterPlan|null>(null);
+ const [historyPosition,setHistoryPosition]=useState<{id:string;page:number}>();
+ const [legacyOpenId,setLegacyOpenId]=useState<string>();
  const [deleting,setDeleting]=useState<PlanCenterPlan|null>(null);
  const [retryConfirm,setRetryConfirm]=useState<RetryConfirmation|null>(null);
  const [sunoRegenerationConfirm,setSunoRegenerationConfirm]=useState<SunoRegenerationConfirmation|null>(null);
@@ -145,7 +159,11 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const startRequests=useRef(new Map<string,{summaryHash:string;requestId:string}>());
  const detailDialog=useRef<HTMLElement>(null);
  const detailBody=useRef<HTMLDivElement>(null);
- const {dashboard,history,run:runQuery,refresh}=usePlanCenterData(detail?.id,selected,listPage,search.trim());
+ const detailId=detail?.id;
+ const requestedHistoryPage=historyPosition&&historyPosition.id===detailId?historyPosition.page:1;
+ const legacyOpen=!!detailId&&legacyOpenId===detailId;
+ const {dashboard,history,legacy,run:runQuery,refresh}=usePlanCenterData(detailId,selected,listPage,search.trim(),
+  requestedHistoryPage,legacyOpen);
  const runDetail=runQuery.value;
  const problem=actionError||errorCode(dashboard.error);
  const error=message(problem);
@@ -212,7 +230,11 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const execution=runDetail?.execution;
  const currentBrowserMusic=workflowBrowserMusic(currentRun?.snapshot.workflow);
  const taskExecution=currentRun?.source==='publication_task';
- const localRun=isLocalPublicationWorkflow(currentRun?.snapshot.workflow?.graph);
+ const localPlatform=localPublicationPlatform(currentRun?.snapshot.workflow?.graph);
+ const localRun=!!localPlatform;
+ const miguRun=currentRun?.miguPublication;
+ const miguCounts=[miguRun?.publishedCount===undefined?'':`已提交 ${miguRun.publishedCount} 首`,
+  miguRun?.failedCount===undefined?'':`失败 ${miguRun.failedCount} 首`].filter(Boolean).join(' · ');
  const workflowPublication:PlanWorkflowPublicationStatus|undefined=execution?.workflowPublications?.find((entry:PlanWorkflowPublicationStatus)=>entry.runId===selected);
  const graphFanqieIds=new Set(workflowPublication?.dispatch?.fanqieIds??[]);
  const fanqieBatch=execution?.fanqie?.filter((job:any)=>(job.runId===selected||graphFanqieIds.has(job.id))&&job.batchSize)??[];
@@ -264,7 +286,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
   setDetail(confirmation.plan);
   viewRun(confirmation.run.id);
   setRetryConfirm(null);
- },{refreshScope:'dashboard-history'});
+ });
  const startExecution=(plan:PlanCenterPlan)=>act(async()=>{
   const preview:{planRevision:number;summaryHash:string;summary:{routeIssue?:string}}=await call('planCenter.preview',{id:plan.id});
   if(preview.planRevision!==plan.revision){
@@ -309,7 +331,13 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
    retrySunoRunId:confirmation.runId,confirmSunoRegeneration:true});
   setSunoRegenerationConfirm(null);setDetail(confirmation.plan);viewRun(run.id);
  },{refreshScope:'dashboard-history'});
- const addTarget=()=>{if(!editing)return;patch({publishTargets:[...editing.publishTargets,{platform:'qqmusic',accountId:'',enabled:true,album:{mode:'new',title:''}}]})};
+ const albumPlatform=(id:string)=>catalog?.platforms.find((p:any)=>p.id===id);
+ const addablePlatforms=publicationPlatforms.filter(({id})=>albumPlatform(id)?.albumAdapterImplemented);
+ const addTarget=()=>{
+   const platform=addablePlatforms.find(({id})=>id==='qqmusic')?.id??addablePlatforms[0]?.id;
+   if(!editing||!platform)return;
+   patch({publishTargets:[...editing.publishTargets,{platform,accountId:'',enabled:true,album:{mode:'new',title:''}}]});
+ };
  const pageSize=dashboard.value?.pageSize??planDashboardPageSize;
  const totalPlans=dashboard.value?.total??0;
  const pageCount=Math.max(1,Math.ceil(totalPlans/pageSize));
@@ -324,21 +352,28 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
   (listedDetail.revision===detail.revision&&(listedDetail.artistSnapshot?.revision??0)>(detail.artistSnapshot?.revision??0)));
  const detailPlan=useListedDetail?listedDetail:detail;
  const detailRuns=history.value?.runs??[];
- const runIndex=detailRuns.findIndex(run=>run.id===selected);
+ const historyPage=history.value?.page??requestedHistoryPage;
+ const historyTotal=history.value?.total??0;
+ const historyPageCount=Math.max(1,Math.ceil(historyTotal/planHistoryPageSize));
+ useEffect(()=>{
+  const page=history.value?.page;
+  if(detailId&&page!==undefined&&page!==requestedHistoryPage)setHistoryPosition({id:detailId,page});
+ },[detailId,history.value?.page,requestedHistoryPage]);
  const detailActive=detailRow?.active;
  const deletionRow=dashboard.value?.rows.find(({plan})=>plan.id===deleting?.id);
  const deleteHasActive=deletionRow?.deleteBlocked;
  const deleteStopsRun=deletionRow?.stopsOnDelete;
- const legacyHistory=Object.entries(history.value?.legacyHistory??{})
+ const legacyHistory=Object.entries(legacy.value??{})
   .filter(([,records])=>Array.isArray(records)&&records.length>0);
  const errorNotice=error&&<div role="alert" className="plan-error">
   <span>{error}</span>
   {archiveSetupIssues.includes(problem)&&<button type="button" onClick={()=>go('accounts','inbox')}>打开下载目录</button>}
   {problem==='DOWNLOAD_ACCOUNT_REQUIRED'&&<button type="button" onClick={()=>go('platform-accounts')}>打开账号管理</button>}
+  {miguAccountIssues.includes(problem)&&<button type="button" onClick={()=>go('platform-accounts','migu')}>管理咪咕账号</button>}
   {modelSetupIssues.includes(problem)&&<button type="button" onClick={()=>go('accounts','models')}>打开模型 API</button>}
  </div>;
- const viewRun=(id:string)=>{setSelected(id);setDotExport(null);setError('');};
- const closeDetail=()=>{setDetail(null);viewRun('');};
+ const viewRun=(id:string)=>{setSelected(id);setDotExport(null);setError('');if(id)setLegacyOpenId(undefined);};
+ const closeDetail=()=>{setDetail(null);setHistoryPosition(undefined);setLegacyOpenId(undefined);viewRun('');};
  const leaveRun=()=>{if(taskExecution)go('publish');else viewRun('');};
  const openDelete=(plan:PlanCenterPlan)=>{setError('');setDeleting(plan);};
  const cancelDelete=()=>{setError('');setDeleting(null);};
@@ -423,22 +458,31 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
      {!!detailPlan.needsConfiguration.length&&<p className="plan-warning">{detailPlan.needsConfiguration.map(message).join(' · ')}</p>}
      <div className="plan-detail-history">
       <div className="section-title">
-       <h3>执行记录（共 {detailRuns.length} 次）</h3>
+       <h3>{history.value?`执行记录（共 ${historyTotal} 次）`:'执行记录'}</h3>
        {detailActive&&stopButton(detailActive)}
       </div>
       {history.loading?<p role="status"><LoadingIndicator label="正在读取执行记录…" /></p>:
        history.error?<p role="alert">执行记录读取失败 <button type="button" onClick={()=>void history.refresh()}>重试</button></p>:
        detailRuns.length===0?<p className="muted">暂无执行记录</p>:<ol className="plan-run-list">
        {detailRuns.map((run,index)=><li key={run.id}><button type="button" className="plan-history" disabled={busy} onClick={()=>viewRun(run.id)}>
-         <strong>第 {detailRuns.length-index} 次执行</strong>
+         <strong>第 {historyTotal-(historyPage-1)*planHistoryPageSize-index} 次执行</strong>
          <span className={`plan-run-status is-${run.state}`}>{message(run.state)}</span>
          <time dateTime={run.createdAt}>{formatTime(run.createdAt)}</time>
          <span className="muted">{runSources[run.source]}{run.local?' · 目录上传':` · 已完成 ${run.completed}/${run.count}`}</span>
         </button></li>)}
       </ol>}
-      {legacyHistory.length>0&&<details className="plan-migration">
+      {historyPageCount>1&&<nav aria-label="执行记录分页" className="button-row plan-list-pagination">
+       <span>第 {historyPage}/{historyPageCount} 页</span>
+       <button type="button" disabled={historyPage<=1} onClick={()=>setHistoryPosition({id:detailPlan.id,page:historyPage-1})}>上一页</button>
+       <button type="button" disabled={historyPage>=historyPageCount} onClick={()=>setHistoryPosition({id:detailPlan.id,page:historyPage+1})}>下一页</button>
+      </nav>}
+      {(history.value?.hasLegacyHistory||legacyOpen)&&<details className="plan-migration" open={legacyOpen}
+       onToggle={event=>setLegacyOpenId(event.currentTarget.open?detailPlan.id:undefined)}>
        <summary>迁移前的记录</summary>
-       {legacyHistory.map(([kind,records])=><details key={kind}>
+       {legacy.loading&&<p role="status"><LoadingIndicator label="正在读取迁移记录…" /></p>}
+       {!!legacy.error&&<p role="alert">迁移记录读取失败 <button type="button" onClick={()=>void legacy.refresh()}>重试</button></p>}
+       {legacy.value&&legacyHistory.length===0&&<p className="muted">暂无迁移记录</p>}
+       {legacyOpen&&legacyHistory.map(([kind,records])=><details key={kind}>
         <summary>{({runs:'计划执行',steps:'执行步骤',occurrences:'触发记录',records:'生产记录'} as Record<string,string>)[kind]??kind}（{records.length}）</summary>
         <pre>{JSON.stringify(records,null,2)}</pre>
        </details>)}
@@ -455,7 +499,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
     {selected&&!!runQuery.error&&<p role="alert">执行结果读取失败 <button type="button" onClick={()=>void runQuery.refresh()}>重试</button></p>}
     {currentRun&&<section className="plan-run-detail" aria-label="执行结果" key={currentRun.id}>
      <div className="section-title">
-      <h3>{taskExecution?'任务执行记录':runIndex<0?'执行记录':`第 ${detailRuns.length-runIndex} 次执行`}</h3>
+      <h3>{taskExecution?'任务执行记录':runDetail?.executionNumber===undefined?'执行记录':`第 ${runDetail.executionNumber} 次执行`}</h3>
       {!taskExecution&&planRunActive(currentRun)&&stopButton(currentRun)}
      </div>
      <p className="plan-detail-meta">
@@ -465,6 +509,17 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
      {cleanupNote?<p role="status">{message(cleanupNote)}</p>:lastFailureReason?<p>上次失败原因：{message(lastFailureReason)}</p>:currentRun.reason?<p>{message(currentRun.reason)}</p>:
       ['blocked','failed'].includes(currentRun.state)&&<p>{noStageReason}</p>}
      {currentRun.reasonDetail&&<p role="status">{currentRun.reasonDetail}</p>}
+     {currentBrowserMusic&&['blocked','failed'].includes(currentRun.state)&&
+      <AutomationRunScreenshot runId={currentRun.id} platform={currentBrowserMusic.provider}/>}
+     {miguRun&&<section className="migu-feedback" aria-label="咪咕发布结果">
+      {miguRun.detail&&miguRun.detail!==currentRun.reasonDetail&&miguRun.detail!==message(currentRun.reason)&&
+       <p role="status">{message(miguRun.detail)}</p>}
+      {miguCounts&&<p>{miguCounts}</p>}
+       {miguRun.screenshot&&<MiguFailureScreenshotDetails key={currentRun.id} screenshot={miguRun.screenshot}/>}
+      {miguRun.diagnosticsPath&&<details><summary>诊断日志</summary><code>{miguRun.diagnosticsPath}</code></details>}
+     </section>}
+     {localPlatform==='migu'&&currentRun.reason&&miguAccountIssues.includes(currentRun.reason)&&
+      <button type="button" onClick={()=>go('platform-accounts','migu')}>管理咪咕账号</button>}
      {runDetail?.fanqieDiagnostics&&
       <button type="button" disabled={busy} onClick={()=>void act(()=>call('planCenter.openFanqieDiagnostics',{runId:currentRun.id}),{refreshScope:'none'})}>
        打开执行日志
@@ -475,7 +530,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
       <button type="button" disabled={busy} onClick={()=>void act(()=>call('planCenter.retryFanqieCleanup',{runId:currentRun.id}),{pending:{kind:'retry-cleanup'}})}>
        {pending?.kind==='retry-cleanup'?<LoadingIndicator label="正在移入回收站…" />:'重试回收'}
       </button>}
-     {localRun&&currentRun.state==='blocked'&&!currentRun.stopRequested&&
+     {localPlatform==='fanqie'&&currentRun.state==='blocked'&&!currentRun.stopRequested&&
       (currentRun.reason==='FANQIE_AUDIO_JOB_PENDING'||
        currentRun.reasonDetail?.includes('可释放的未决回执：')||
        currentRun.reasonDetail?.includes('未决投稿歌曲待核对：'))&&
@@ -486,7 +541,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
       }}>
        {pending?.kind==='release-pending'?<LoadingIndicator label="正在释放回执…" />:'释放未决回执'}
       </button>}
-     {localRun&&!fanqieCleanup&&!currentRun.stopRequested&&['waiting','blocked'].includes(currentRun.state)&&
+     {localPlatform==='fanqie'&&!fanqieCleanup&&!currentRun.stopRequested&&['waiting','blocked'].includes(currentRun.state)&&
       currentRun.reason!=='FANQIE_PENDING_RECEIPT_RELEASED_FOR_RETRY'&&
       <button type="button" disabled={busy} onClick={()=>void act(()=>call('planCenter.retryFanqieDirectory',{runId:currentRun.id}))}>
        核对番茄回执并继续
@@ -525,14 +580,23 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
        </>}
       </div>}
       {currentRun.downloadFolders?.map(folder => <p key={folder.accountId + ":" + (folder.audioVersion ?? folder.name)}>
-       下载目录 · <code>{folder.root.replace(/[\\/]+$/u,'')}{folder.root.includes('\\')?'\\':'/'}{folder.name}</code>
+       下载目录 · <code>{[folder.root.replace(/[\\/]+$/u,''), ...downloadArchiveFolderParts(folder)].join(folder.root.includes('\\')?'\\':'/')}</code>
       </p>)}
       <code>{item.expectedExternalItemId}</code><pre>{JSON.stringify({artistSnapshot:currentRun.snapshot.artistSnapshot,storyContext:currentRun.snapshot.storyContext,routeSnapshot:currentRun.snapshot.routeSnapshot,theme:currentRun.snapshot.theme,styleTemplate:currentRun.snapshot.styleTemplate,independentThemeOrdinal:item.ordinal,outputs:currentRun.snapshot.outputs,externalItemId:item.expectedExternalItemId},null,2)}</pre><p>渠道：{currentRun.snapshot.material.source} · {currentRun.snapshot.material.channel||'待配置'}</p>{!!item.material?.finalDraftId&&<><h4>模型评估对应稿件</h4><p>{String(item.material.title??'')} · {String(item.material.finalDraftId)}</p><pre>{String(item.material.lyrics??'')}</pre></>}{item.versions.map(v=><p key={v.version}>版本 {v.version} · {v.assetId??v.externalId??'待返回'}</p>)}</details>{runDetail?.stageAttempts.filter(a=>a.itemId===item.id).map(a=>{
      const reviewFailure=lyricReviewFailure(a)||lyricResponseFailure(a);
-     const reviewAvailable=a.stage==='lyric_write'&&currentRun.snapshot.songType!=='instrumental'&&
-      (reviewFailure||lyricScoreFailure(a)||a.state==='succeeded'||a.state==='unknown'||a.reason==='TEXT_CONTENT_FILTERED');
-       const mayRetry=!currentRun.stopRequested&&isLatestFailedStage(a,runDetail.stageAttempts);
+     const reviewAvailable=a.stage==='lyric_write'&&
+      (a.state==='unknown'||currentRun.snapshot.songType!=='instrumental'&&
+       (reviewFailure||lyricScoreFailure(a)||a.state==='succeeded'||a.reason==='TEXT_CONTENT_FILTERED'));
+       const coverRecovery=coverRecoveryRequestId(a);
+       const mayRetry=!coverRecovery&&!currentRun.stopRequested&&isLatestFailedStage(a,runDetail.stageAttempts);
        const assetProgress=a.stage==='music_assets'&&a.state==='waiting'&&musicAssetProgressLabel(a.reason);
+       const titleA=typeof item.material?.title==='string'?item.material.title:currentRun.snapshot.creationDraft?.title;
+       const assetFailure=a.stage==='music_assets'&&sunoWavFailureMessage(a.reason,
+        titleA,typeof item.material?.alternateTitle==='string'&&item.material.alternateTitle.trim()?item.material.alternateTitle:titleA);
+       const assetHashes=a.stage==='music_assets'&&a.state==='failed'&&a.result?.sunoWavs
+        ? (a.result.sunoWavs as {sha256?:unknown}).sha256 : undefined;
+       const verifiedWavs=Array.isArray(assetHashes)?['A','B'].filter((_,index)=>
+        typeof assetHashes[index]==='string'&&/^[a-f0-9]{64}$/u.test(assetHashes[index])):[];
        const checkOutcome=needsOutcomeCheck(a.state,a.reason)||a.reason==='TEXT_USAGE_UNKNOWN';
        const creditsRequired=a.reason===textProviderCreditsRequired;
        const setupRecord=a.result?.localSetupDiagnostic;
@@ -552,7 +616,8 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
        return <React.Fragment key={a.id}>
         <div className="plan-stage-row">
          <span>{stageLabels[a.stage]??a.stage} · <span className={checkOutcome?'plan-stage-check':undefined}>{assetProgress||planStageStatus(a.state,a.reason)}</span>
-          {!assetProgress&&!creditsRequired&&a.reason&&` · ${message(a.reason)}`}
+          {!assetProgress&&!creditsRequired&&a.reason&&` · ${assetFailure||message(a.reason)}`}
+          {!!verifiedWavs.length&&` · ${verifiedWavs.join('、')} 版原 WAV 已校验`}
           {!diagnostics&&a.externalTaskId&&` · ${a.stage==='lyric_write'?'作词任务':'外部任务'} ${a.externalTaskId}`}</span>
          {creditsRequired&&<div className="plan-error plan-credit-alert" role="alert">
           <p>{message(a.reason)}</p>
@@ -561,7 +626,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
          {mayRetry&&(providerTextNeedsNewRun(currentRun,a)
           ? <HelpNote label="重新执行">停止本次计划后重新执行。文本阶段暂不支持单独重试，新执行需重新核对额度。</HelpNote>
           : <button disabled={busy} onClick={()=>{
-           if(reviewFailure){setError('');setRetryConfirm({plan:detailPlan,run:currentRun,attempt:a});}
+           if(reviewFailure||lyricTitleFailure(a)){setError('');setRetryConfirm({plan:detailPlan,run:currentRun,attempt:a});}
            else void act(()=>call('planCenter.retry',{attemptId:a.id}));
           }}>
           {retryStageLabel(currentRun,a)}</button>)}
@@ -580,9 +645,10 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
          {typeof a.result?.browserError==='string'&&<p>{message(a.result.browserError)}</p>}
          {!!a.observations?.length&&<StageReconciliationObservations observations={a.observations}/>}
         </details>}
-        {checkOutcome&&['unknown','dispatching','waiting'].includes(a.state)&&<ManualReconciliationEntry busy={busy}
+        {!coverRecovery&&checkOutcome&&['unknown','dispatching','waiting'].includes(a.state)&&<ManualReconciliationEntry busy={busy}
          onSave={(status,reason)=>void act(()=>call('planCenter.recordReconciliation',{attemptId:a.id,status,reason}))}/>}
-      {reviewAvailable&&a.externalTaskId&&<PlanLyricReview jobId={a.externalTaskId}/>}
+      {reviewAvailable&&a.externalTaskId&&<PlanLyricReview jobId={a.externalTaskId}
+       diagnosticsOnly={currentRun.snapshot.songType==='instrumental'}/>}
        </React.Fragment>;
       })}{runDetail?.publishAttempts.filter(a=>a.itemId===item.id).map(a=>{
        const checkOutcome=needsOutcomeCheck(a.state,a.reason);
@@ -594,7 +660,8 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
          <p>{diagnostics}</p>{!a.reason&&<p>{noStageReason}</p>}
         </details>}
        </React.Fragment>;
-      })}<ProviderPlanStatus status={execution?.providerText?.find((job:any)=>job.itemId===item.id)}/><PlanRunAssets item={item} run={currentRun} catalog={runDetail?.catalog} workPicker={workPicker} status={execution} busy={busy} act={act}/></div>)}
+      })}<ProviderPlanStatus status={execution?.providerText?.find((job:any)=>job.itemId===item.id)}/><PlanRunAssets item={item} run={currentRun} catalog={runDetail?.catalog} workPicker={workPicker} status={execution} busy={busy} act={act}
+       coverRequestId={coverRecoveryRequestId(runDetail?.stageAttempts.findLast(attempt=>attempt.itemId===item.id&&attempt.stage==='cover'))}/></div>)}
      {currentRun.snapshot.material.source==='dot'&&<div className="plan-dot-export">
       <button disabled={busy} onClick={()=>void act(async()=>setDotExport(await call('planCenter.exportDotRequests')),{refreshScope:'none'})}>导出 dot 请求清单</button>
       {dotExport&&<p role="status">本地请求清单：<code>{dotExport.file}</code> · {dotExport.requestCount} 项 · 桥投影 {dotExport.bridgeProjection?.state??'未配置'}</p>}
@@ -647,7 +714,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
    }}>{promptMode&&<option value="pule_prompt">谱乐 · 快速生成（旧计划）</option>}<option value="provider">文本提供商生成</option><option value="dot">dot · Drive 素材交付</option><option value="manual">手动导入</option></select></label><label hidden={editing.material.source==='provider'||promptMode}>收件通道<input aria-label="收件通道" value={editing.material.channel} onChange={e=>patch({material:{...editing.material,channel:e.target.value}})}/></label><label hidden={editing.material.source==='provider'||promptMode}>收件艺人身份<select aria-label="收件艺人身份" value={editing.material.identity} onChange={e=>patch({material:{...editing.material,identity:e.target.value}})}><option value="">请选择配置中的身份</option>{Object.entries(catalog?.dot?.artistRefs??{}).filter(([,artist])=>artist===editing.artistId).map(([ref])=><option key={ref} value={ref}>{ref}</option>)}</select></label></div>{editing.material.source!=='provider'&&!promptMode&&<HelpNote label="dot 桥接">客户端目前不能直接触发外部 dot 任务。执行后会显示准确请求 ID；由所选 dot 渠道生成并写入已授权 incoming，再通过 receipts 确认。不会替换成 Work 生成。</HelpNote>}</fieldset>
    {!promptMode&&!instrumental&&<fieldset><legend>自动质量评估</legend><div className="form-grid"><label hidden={!!editing.routing}>文本模型配置<select aria-label="文本模型配置" value={editing.text.profileId??''} onChange={e=>{const p=catalog?.profiles.find((p:any)=>p.id===e.target.value);patch({text:{...editing.text,profileId:p?.id,profileRevision:p?.revision,modelId:p?.modelId??undefined,maxOutputTokens:2048,consent:false},authorization:{...editing.authorization,text:false}})}}><option value="">待配置</option>{catalog?.profiles.filter((p:any)=>p.kind==='text'&&(editing.material.source==='provider'?['deepseek','doubao'].includes(p.providerId):p.providerId==='deepseek')).map((p:any)=><option key={p.id} value={p.id}>{p.label} · {p.modelId??'未选模型'}</option>)}</select></label><label>及格分<input aria-label="及格分" type="number" min={0} max={100} value={editing.text.threshold} onChange={e=>patch({text:{...editing.text,threshold:Number(e.target.value)}})}/></label><label>最多改写<input aria-label="最多改写" type="number" min={0} max={2} value={editing.text.maxRewrites} onChange={e=>patch({text:{...editing.text,maxRewrites:Number(e.target.value)}})}/></label><label>评分错误重试<input aria-label="评分错误重试" type="number" min={0} max={2} value={editing.text.maxScoreRetries} onChange={e=>patch({text:{...editing.text,maxScoreRetries:Number(e.target.value)}})}/></label><label>{editing.material.source==='provider'?'本次计划总额度（'+(catalog?.profiles.find((p:any)=>p.id===editing.text.profileId)?.textPricing?.currency??'配置币种未设置')+'，所有歌曲共享）':'每日文本总额度（USD 估算）'}<input aria-label="文本额度" type="number" min={0.000001} max={100} step={0.000001} value={editing.text.budgetMicros?editing.text.budgetMicros/1e6:''} onChange={e=>patch({text:{...editing.text,budgetMicros:e.target.value?Math.round(Number(e.target.value)*1e6):undefined,consent:false},authorization:{...editing.authorization,text:false}})}/></label></div><label className="check"><input aria-label="授权文本模型额度" type="checkbox" checked={editing.authorization.text} onChange={e=>patch({text:{...editing.text,consent:e.target.checked},authorization:{...editing.authorization,text:e.target.checked}})}/>{editing.material.source==='provider'?'允许所选文本提供商在本次计划共享额度内生成歌词、提示词、评分和有限改写':'允许导入歌词在此每日额度内自动评分和有限改写'}</label><HelpNote label="评分范围">歌词40%、曲风提示词30%、两者一致性30%。结构规则与模型质量分分开。模型分是自动意见，不是客观保证，也不评价音频审美或代替平台审核。改写不覆盖原稿，封面将标记需更新。</HelpNote></fieldset>}
    {editing.outputs.music&&<PlanMusicFields plan={editing} catalog={catalog} patch={changes=>{if(editing.routing&&changes.music?.profileId&&changes.music.profileId!==editing.music.profileId)patch({...changes,routing:{...editing.routing,music:{source:'override',profileId:changes.music.profileId}}});else patch(changes)}} busy={busy} refreshModels={()=>void act(async()=>{await call('planCenter.refreshModels',{profileId:editing.music.profileId,expectedRevision:editing.music.profileRevision});setCatalog(await readEditorCatalog());notify('账号历史证据已刷新；当前可用性仍待供应商确认')},{refreshScope:'none'})}/>}
-   <PlanFanqieFields key={data.mode + ":" + editing.id} plan={editing} patch={patch}/><details><summary>其他平台设置</summary><fieldset><legend>平台发布</legend><label className="check"><input aria-label="自动发布" type="checkbox" checked={editing.authorization.publish} onChange={e=>patch({authorization:{...editing.authorization,publish:e.target.checked}})}/>自动发布</label><HelpNote label="发布要求">按平台及账号核对专辑目录与能力；追加准备复用原发布队列，版权、条款与正式提交仍在原流程确认。缺少校准合同或账号会话时展示具体原因。</HelpNote>{editing.publishTargets.map((target,index)=>{const pc=catalog?.platforms.find((p:any)=>p.id===target.platform);const update=(changes:any)=>patch({publishTargets:editing.publishTargets.map((t,i)=>i===index?{...t,...changes}:t)});return <div className="plan-publish-target" key={index}><div className="form-grid"><label>发布平台<select aria-label={`发布平台 ${index+1}`} value={target.platform} onChange={e=>update({platform:e.target.value,accountId:'',album:{mode:'new',title:''}})}>{catalog?.platforms.map((p:any)=><option key={p.id} value={p.id} disabled={p.albumAdapterImplemented===false}>{p.label}{p.albumAdapterImplemented===false?' · 未实现，已禁用':''}{p.delivery==='video'?' · 视频':''}</option>)}</select></label><label>平台账号<select aria-label={`平台账号 ${index+1}`} required value={target.accountId} onChange={e=>update({accountId:e.target.value,album:{mode:'new',title:''}})}><option value="">请选择</option>{catalog?.accounts.filter((a:any)=>pc?.accountProviders.includes(a.provider)).map((a:any)=><option key={a.id} value={a.id}>{a.label} · {a.authStatus??'状态待核实'}</option>)}</select></label><label>远端艺人身份映射<select aria-label={`身份映射 ${index+1}`} value={target.identityBindingId??''} onChange={e=>update({identityBindingId:e.target.value||undefined})}><option value="">未绑定 · 自动发布保持阻塞</option>{catalog?.identityBindings?.filter((b:any)=>b.artistId===editing.artistId&&b.accountId===target.accountId&&b.bindingState==='bound').map((b:any)=><option key={b.id} value={b.id}>{b.artistDisplayName} · {b.remoteArtistId} · {b.loginState==='valid'?'近期核对有效':'登录待核对'}</option>)}</select></label></div>{pc?.albumAdapterImplemented===false&&<p className="plan-warning" role="status">此平台专辑适配器尚未实现，查询、新建和追加均已禁用。</p>}<PlanAlbumFields target={target} index={index} update={update} busy={busy}/><button type="button" onClick={()=>patch({publishTargets:editing.publishTargets.filter((_,i)=>i!==index)})}>移除此账号</button></div>})}<button type="button" onClick={addTarget}>＋ 添加平台账号与专辑</button></fieldset></details>
+   <PlanFanqieFields key={data.mode + ":" + editing.id} plan={editing} patch={patch}/><details><summary>其他平台设置</summary><fieldset><legend>平台发布</legend><label className="check"><input aria-label="自动发布" type="checkbox" checked={editing.authorization.publish} onChange={e=>patch({authorization:{...editing.authorization,publish:e.target.checked}})}/>自动发布</label><HelpNote label="发布要求">按平台及账号核对专辑目录与能力；追加准备复用原发布队列，版权、条款与正式提交仍在原流程确认。缺少校准合同或账号会话时展示具体原因。</HelpNote>{editing.publishTargets.map((target,index)=>{const pc=albumPlatform(target.platform);const update=(changes:any)=>patch({publishTargets:editing.publishTargets.map((t,i)=>i===index?{...t,...changes}:t)});return <div className="plan-publish-target" key={index}><div className="form-grid"><label>发布平台<select aria-label={`发布平台 ${index+1}`} value={target.platform} onChange={e=>update({platform:e.target.value,accountId:'',album:{mode:'new',title:''}})}>{publicationPlatforms.map(({id,label})=><option key={id} value={id} disabled={!albumPlatform(id)?.albumAdapterImplemented}>{label}</option>)}</select></label><label>平台账号<select aria-label={`平台账号 ${index+1}`} required value={target.accountId} onChange={e=>update({accountId:e.target.value,album:{mode:'new',title:''}})}><option value="">请选择</option>{catalog?.accounts.filter((a:any)=>pc?.accountProviders.includes(a.provider)).map((a:any)=><option key={a.id} value={a.id}>{a.label} · {a.authStatus??'状态待核实'}</option>)}</select></label><label>远端艺人身份映射<select aria-label={`身份映射 ${index+1}`} value={target.identityBindingId??''} onChange={e=>update({identityBindingId:e.target.value||undefined})}><option value="">未绑定 · 自动发布保持阻塞</option>{catalog?.identityBindings?.filter((b:any)=>b.artistId===editing.artistId&&b.accountId===target.accountId&&b.bindingState==='bound').map((b:any)=><option key={b.id} value={b.id}>{b.artistDisplayName} · {b.remoteArtistId} · {b.loginState==='valid'?'近期核对有效':'登录待核对'}</option>)}</select></label></div>{!pc?.albumAdapterImplemented&&<p className="plan-warning" role="status">此平台专辑适配器尚未实现，查询、新建和追加均已禁用。</p>}<PlanAlbumFields target={target} index={index} update={update} busy={busy}/><button type="button" onClick={()=>patch({publishTargets:editing.publishTargets.filter((_,i)=>i!==index)})}>移除此账号</button></div>})}<button type="button" disabled={!addablePlatforms.length} onClick={addTarget}>＋ 添加平台账号与专辑</button></fieldset></details>
    {errorNotice}
    <div className="plan-editor-footer"><button type="button" disabled={busy} onClick={()=>setEditing(null)}>取消</button><button className="primary" disabled={busy||!editing.artistId} aria-busy={saving} type="submit">{saving?<LoadingIndicator label="正在保存…" />:'保存计划'}</button></div>
   </form></section></div>}
@@ -671,7 +738,6 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
     <h3>{retryConfirm.plan.title}</h3>
     <p>{stageLabels[retryConfirm.attempt.stage]??retryConfirm.attempt.stage} · {message(retryConfirm.attempt.reason??retryConfirm.attempt.state)}</p>
     {lyricReviewFailure(retryConfirm.attempt)&&<p>将使用已保存的歌词重新评分。</p>}
-    {lyricTitleFailure(retryConfirm.attempt)&&<p>将刷新同一提示词引擎的 500 首标题历史，再次生成并检查歌名。</p>}
     {lyricResponseFailure(retryConfirm.attempt)&&<p>从本次失败的作词步骤继续，保留已有稿件和评分。</p>}
     {(retryConfirm.run.snapshot.authorization.text||retryConfirm.run.snapshot.authorization.music||
       retryConfirm.run.snapshot.routeSnapshot?.image.capability==='image_api')&&<p>继续执行可能产生服务费用。</p>}

@@ -28,6 +28,7 @@ const { outputFiles } = await build({
     export { resolveFanqieWork } from './src/core/fanqie-work';
     export { tickPlanLyrics } from './src/core/plan-workflow';
     export { callPublicationTasks, tickPublicationTasks } from './src/core/publication-task-integration';
+    export { coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox } from './src/core/cover-inbox';
   ` },
   bundle: true, write: false, platform: "node", format: "cjs", packages: "external",
 });
@@ -38,7 +39,8 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
 const { Repository, PlanCenterService, LyricWritingService, saveAccountLocalArtist, ProviderTextAdapter, saveGenerationConfig, executePlanCenter,
   tickPlanCenter, planPuleAction, createPlanPuleRunner, preparePlanDownloads, setDownloadDirectory,
   CenterStore, planFanqieAction, planFanqieJobs, createPlanFanqiePublisher, readWorkflowPublication, recordWorkflowQishuiSubmission,
-  syncWorkflowPublications, workflowQishuiScope, resolveFanqieWork, tickPlanLyrics, callPublicationTasks, tickPublicationTasks } = compiled.exports;
+  syncWorkflowPublications, workflowQishuiScope, resolveFanqieWork, tickPlanLyrics, callPublicationTasks, tickPublicationTasks,
+  coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox } = compiled.exports;
 
 function fixture(t, { secondSinger, instrumental = false, vocalGender = "female", configure = true, archive = true, root } = {}) {
   const repo = new Repository(":memory:");
@@ -75,7 +77,7 @@ function fixture(t, { secondSinger, instrumental = false, vocalGender = "female"
       verify();
       const id = randomUUID(), extension = path.extname(file), saved = path.join(root, id + extension);
       fs.copyFileSync(file, saved);
-      return repo.save("assets", { id, file: saved, ext: extension.slice(1), sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex") });
+      return repo.save("assets", { id, file: saved, ext: extension === ".audio" ? "wav" : extension.slice(1), sha256: await fixtureAudioDigest(file) });
     } };
   const rpc = (method, input) => executePlanCenter(studio, "planCenter." + method, input);
   const draft = { id: randomUUID(), title: "灯下计划", artistId, count: 2, enabled: false,
@@ -589,9 +591,16 @@ test("a plan blocked on an old rewrite response can retry from its saved 76-poin
   const { center, repo, draft, rpc, startInput, studio, lyrics } = fixture(t);
   const plan = rpc("save", { plan: { ...draft, count: 1 }, expectedRevision: null });
   const run = rpc("run", { ...startInput(plan), confirmGeneration: true });
+  const store = new CenterStore(repo);
+  const fullReads = [];
+  const prefixes = repo.settingsByPrefix.bind(repo);
+  const scopedReadCheck = t.mock.method(repo, "settingsByPrefix", (prefix, filter) => {
+    if (!filter && /^plan-center:(plan|run|item|stage|publish|album|occurrence):$/.test(prefix)) fullReads.push(prefix);
+    return prefixes(prefix, filter);
+  });
   const tick = () => {
     const next = center.next({ runId: run.id });
-    if (next?.stage === "lyric_write") tickPlanLyrics(studio, run, center.list().items[0], next);
+    if (next?.stage === "lyric_write") tickPlanLyrics(studio, run, store.get("item", next.itemId), next);
   };
   const claim = () => lyrics.claim(lyrics.ready()[0].id);
   const record = (request, output) => lyrics.record({ id: request.jobId, operationId: request.operationId, result: {
@@ -606,7 +615,7 @@ test("a plan blocked on an old rewrite response can retry from its saved 76-poin
   const old = repo.get("lyricJobs", scored.id);
   repo.save("lyricJobs", { ...old, state: "blocked", reason: "TEXT_RESPONSE_METADATA_INVALID" });
   tick();
-  const [failed] = center.list().stageAttempts;
+  const [failed] = store.stagesForRunItem(run.id, center.next({ runId: run.id }).itemId);
   assert.equal(failed.reason, "TEXT_RESPONSE_METADATA_INVALID");
   rpc("retry", { attemptId: failed.id });
   tick();
@@ -617,12 +626,14 @@ test("a plan blocked on an old rewrite response can retry from its saved 76-poin
   record(resumed, { lyrics: "我撑着伞站在家门前" });
   record(claim(), { score: 96, languageMatches: true, findings: ["动作与气口清楚"] });
   tick();
+  scopedReadCheck.mock.restore();
   assert.equal(center.next({ runId: run.id }).stage, "music_submit");
   assert.deepEqual(center.list().stageAttempts[0], failed);
   assert.equal(lyrics.read(scored.id).spentMicros, scored.spentMicros);
+  assert.deepEqual(fullReads, [], "lyric wait, retry and completion read only the current plan item");
 });
 
-function publicationFixture(t, viaTask = false, prepareContract, fanqieBatch, unbound = false) {
+function publicationFixture(t, { viaTask = false, legacyChoice, fanqieBatch, unbound = false } = {}) {
   const x = fixture(t);
   const { center, repo, draft, rpc, startInput, studio } = x;
   const fanqieId = randomUUID(), qishuiId = randomUUID(), imageId = randomUUID();
@@ -641,13 +652,21 @@ function publicationFixture(t, viaTask = false, prepareContract, fanqieBatch, un
     { platform: "qishui", accountId: qishuiId },
   ] };
   const plan = rpc("save", { plan: { ...draft, workflow, outputs: { ...draft.outputs, cover: true } }, expectedRevision: null });
-  const startTask = (contract = prepareContract) => {
+  const startTask = (contract = legacyChoice) => {
     const task = callPublicationTasks(studio, "publicationTasks.save", { expectedRevision: null, task: {
       id: randomUUID(), title: "执行关联计划", execution: { kind: "manual" }, consent: true,
-      ...(contract === undefined ? {} : { prepareContract: contract }),
       steps: [{ kind: "plans", planIds: [plan.id] }],
     } });
-    const run = callPublicationTasks(studio, "publicationTasks.start", { id: task.id, expectedRevision: task.revision, requestId: randomUUID() });
+    const requestId = randomUUID();
+    if (contract !== undefined) {
+      const id = randomUUID(), at = studio.now().toISOString();
+      const plans = callPublicationTasks(studio, "publicationTasks.plansByIds", { ids: [plan.id] });
+      repo.save("settings", { id: `publication-task:run:${id}`, value: {
+        id, taskId: task.id, requestId, source: "manual", state: "running", detail: "任务已启动",
+        startedAt: at, updatedAt: at, logs: [], linked: [], plans, snapshot: { ...task, prepareContract: contract },
+      } });
+    }
+    const run = callPublicationTasks(studio, "publicationTasks.start", { id: task.id, expectedRevision: task.revision, requestId });
     tickPublicationTasks(studio);
     return () => callPublicationTasks(studio, "publicationTasks.history", { id: task.id }).find(row => row.id === run.id);
   };
@@ -679,7 +698,7 @@ function publicationFixture(t, viaTask = false, prepareContract, fanqieBatch, un
 
 test("a connected Fanqie node can execute with just the selected account and automatically bind it at dispatch", async t => {
   const { center, studio, repo, run, items, archiveItem, fanqieId, accountKey, configurationHash } =
-    publicationFixture(t, false, undefined, { limit: 1, signContract: false }, true);
+    publicationFixture(t, { fanqieBatch: { limit: 1, signContract: false }, unbound: true });
   assert.equal(run.snapshot.workflow.publications[0].accountKey, undefined);
   assert.deepEqual(planFanqieAction(studio, "listWorkflowAccounts", {}), []);
   for (const item of items) archiveItem(item);
@@ -714,7 +733,7 @@ test("a connected Fanqie node can execute with just the selected account and aut
 });
 
 test("a publication task uses its linked plan's publishers and waits for their receipts once", t => {
-  const { center, studio, repo, run, items, archiveItem, accountKey, fanqieId, qishuiId, taskRun } = publicationFixture(t, true);
+  const { center, studio, repo, run, items, archiveItem, accountKey, fanqieId, qishuiId, taskRun } = publicationFixture(t, { viaTask: true });
   assert.equal(run.source, "publication_task");
   assert.equal(run.snapshot.authorization.publish, true);
   const first = archiveItem(items[0]);
@@ -760,9 +779,9 @@ test("a publication task uses its linked plan's publishers and waits for their r
   assert.equal(planFanqieJobs(studio).length, 2);
 });
 
-test("a task that declines signing completes the Fanqie upload without claiming a submission", t => {
+test("an in-flight legacy task that opted out of signing completes the Fanqie upload without claiming a submission", t => {
   const { studio, repo, run, items, archiveItem, fanqieId, qishuiId, taskRun } =
-    publicationFixture(t, true, false, { limit: 2, signContract: false });
+    publicationFixture(t, { viaTask: true, legacyChoice: false, fanqieBatch: { limit: 2, signContract: false } });
   assert.equal(taskRun().snapshot.prepareContract, false);
   assert.equal(run.prepareContract, false);
   const works = items.map(archiveItem);
@@ -793,8 +812,9 @@ test("a task that declines signing completes the Fanqie upload without claiming 
 for (const signContract of [true, false]) {
   test(`Fanqie plan batch settings cap each batch and wait for ${signContract ? "signed" : "generated"} contracts`, t => {
     const settings = { limit: 1, signContract };
-    const { studio, center, repo, run, items, archiveItem, accountKey, fanqieId, qishuiId } =
-      publicationFixture(t, false, undefined, settings);
+    const { studio, center, repo, run, items, archiveItem, accountKey, fanqieId, qishuiId, taskRun } =
+      publicationFixture(t, { viaTask: true, fanqieBatch: settings });
+    assert.equal(run.prepareContract, undefined);
     assert.deepEqual(run.snapshot.workflow.publications[0].fanqieBatch, settings);
     const works = items.map(archiveItem);
     syncWorkflowPublications(studio);
@@ -813,6 +833,10 @@ for (const signContract of [true, false]) {
       createdAtText: "", publishedAtText: "" };
     planFanqieAction(studio, "recordBatch", { ...first,
       receipts: [{ workId: works[0].id, record, authorization: "awaiting_signature" }] });
+    syncWorkflowPublications(studio);
+    tickPublicationTasks(studio);
+    assert.equal(taskRun().state, "action_required");
+    assert.equal(taskRun().planFailures, undefined);
     assert.deepEqual(available(), []);
     const generated = { ...record, contract: { state: "awaiting_signature", id: "14100" } };
     const observe = record => planFanqieAction(studio, "observeAuthorization", { accountId: fanqieId, accountKey, records: [record] });
@@ -821,6 +845,9 @@ for (const signContract of [true, false]) {
     observe(generated);
     if (signContract) {
       assert.deepEqual(available(), []);
+      syncWorkflowPublications(studio);
+      tickPublicationTasks(studio);
+      assert.equal(taskRun().state, "action_required");
       observe({ ...record, stage: "reviewing", officialStatus: "审核中" });
     }
     assert.deepEqual(available(), [second.runId]);
@@ -831,6 +858,8 @@ for (const signContract of [true, false]) {
     syncWorkflowPublications(studio);
     for (const work of works) recordWorkflowQishuiSubmission(studio, { runId: run.id, accountId: qishuiId, workId: work.id, confirmed: true });
     assert.equal(center.list().runs.find(row => row.id === run.id).state, "completed");
+    tickPublicationTasks(studio);
+    assert.equal(taskRun().state, "completed");
     if (!signContract) {
       assert.match(readWorkflowPublication(repo, run.id).detail, /已生成待签合同/);
       assert.equal(planFanqieJobs(studio).find(job => job.runId === first.runId).record.stage, "contract_pending");
@@ -839,8 +868,29 @@ for (const signContract of [true, false]) {
   });
 }
 
+test("an unknown Fanqie upload keeps its receipt without holding the task in the signing state", t => {
+  const { studio, run, items, archiveItem, taskRun } = publicationFixture(t, {
+    viaTask: true, fanqieBatch: { limit: 1, signContract: false },
+  });
+  const works = items.map(archiveItem);
+  syncWorkflowPublications(studio);
+  const batches = works.map(work => planFanqieJobs(studio).find(job => job.workId === work.id));
+  const [first, second] = batches.map(job => ({ runId: job.runId }));
+  planFanqieAction(studio, "claimBatch", first);
+  planFanqieAction(studio, "recordBatch", { ...first, receipts: [{ workId: works[0].id,
+    record: { id: "14101", title: "归档 B", stage: "contract_pending", contract: { state: "awaiting_signature", id: "15101" } },
+    authorization: "awaiting_signature" }] });
+  planFanqieAction(studio, "claimBatch", second);
+  planFanqieAction(studio, "recordBatch", { ...second, receipts: [], reason: "FANQIE_SAVED_WORK_READBACK_REQUIRED" });
+  syncWorkflowPublications(studio);
+  tickPublicationTasks(studio);
+  assert.equal(taskRun().state, "failed");
+  assert.deepEqual(taskRun().planFailures.map(failure => failure.planId), [run.planId]);
+  assert.deepEqual(planFanqieJobs(studio).map(job => [job.state, job.record?.id]), [["uploaded", "14101"], ["unknown", undefined]]);
+});
+
 test("a publication preparation error is recorded on its linked plan before any dispatch", t => {
-  const { center, studio, repo, run, items, archiveItem, taskRun } = publicationFixture(t, true);
+  const { center, studio, repo, run, items, archiveItem, taskRun } = publicationFixture(t, { viaTask: true });
   const archived = items.map(archiveItem);
   const work = repo.get("works", archived[0].id);
   repo.save("works", { ...work, selectedAudioVariant: archived[0].variant === "A" ? "B" : "A" });
@@ -859,21 +909,20 @@ test("a publication preparation error is recorded on its linked plan before any 
   assert.equal(taskRun().state, "failed");
 });
 
-test("an upload-only task keeps its contract setting while the independent plan is active", t => {
+test("an in-flight legacy task leaves a reused independent plan's snapshot intact", t => {
   const { center, run, startTask } = publicationFixture(t);
   const uploadOnly = startTask(false);
   assert.equal(uploadOnly().state, "waiting");
   assert.equal(uploadOnly().linked.length, 1);
   assert.equal(uploadOnly().planFailures, undefined);
-  const [fresh] = uploadOnly().linked;
-  assert.equal(fresh.owned, true);
-  assert.notEqual(fresh.id, run.id);
+  const [active] = uploadOnly().linked;
+  assert.equal(active.owned, false);
+  assert.equal(active.id, run.id);
+  assert.equal(uploadOnly().snapshot.prepareContract, false);
   const { runs } = center.list();
   assert.deepEqual(runs.find(row => row.id === run.id), run);
-  const child = runs.find(row => row.id === fresh.id);
-  assert.equal(child.prepareContract, false);
-  assert.equal(child.source, "publication_task");
-  assert.equal(center.next({ runId: fresh.id }).stage, "lyric_write");
+  assert.equal(run.prepareContract, undefined);
+  assert.equal(runs.length, 1);
 });
 
 test("stopping the parent plan prevents later publication steps after dispatch is queued", t => {
@@ -955,7 +1004,7 @@ test("a graph can run through a separately authorized publication task, but a di
 });
 
 function musicFixture(t, { secondSinger, instrumental, vocalGender, count, graph, browser, cover = false,
-  sunoCn = false, taskOwned = false, query, taskWithTail = false }) {
+  sunoCn = false, taskOwned = false, query, taskWithTail = false, downloadOriginalToFile, observeAssets }) {
   const parent = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(parent, "rainfall-plan-fixture-"));
   t.after(() => {
@@ -1025,16 +1074,21 @@ function musicFixture(t, { secondSinger, instrumental, vocalGender, count, graph
     async query(ids) { return query ? query(ids) : { state: "known", songs: ids.map(id => ({ id,
       status: originalsReady ? "succeeded" : "processing", title: "model title", lyric: instrumental ? "" : "returned words",
       audio_url: "https://fixture.invalid/" + id, audio_delivery_status: "original", has_watermark: false })) }; },
-    async download(url) { const id = new URL(url).pathname.slice(1); downloads.push(id); return { bytes: Buffer.from(id), mime: "audio/wav" }; },
+    ...(downloadOriginalToFile ? { downloadToFile: downloadOriginalToFile } : {}),
+    async download(url) {
+      if (downloadOriginalToFile) throw Error("UNEXPECTED_BUFFER_DOWNLOAD");
+      const id = new URL(url).pathname.slice(1); downloads.push(id); return { bytes: Buffer.from(id), mime: "audio/wav" };
+    },
   };
   const makeRunner = () => createPlanPuleRunner({ available: () => true, generation: () => 1,
-    ...(browser ? { browser: browser(root, puleAccountId) } : {}),
+    ...(browser ? { browser: browser(root, puleAccountId) } : downloadOriginalToFile ? { browser: { stagingDirectory: path.join(root, "staging") } } : {}),
     credentials: { apiCredentialStatus: async identity => {
       if (sunoCn) assert.equal(identity.profileId, imageId);
       else assert.ok(!puleAccountId, "browser generation must use the selected account");
       return { configured: true };
     }, withMusicAdapter: async (_scope, f) => f(adapter) },
     rpc: async (method, raw) => {
+      if (method === "internal.planPule.assets") observeAssets?.(raw.songs);
       try { return { ok: true, value: await planPuleAction(x.studio, method.split(".").at(-1), raw) }; }
       catch (error) { fixtureErrors.push(error.message); return { ok: false, error: { code: error.message } }; }
     } });
@@ -1060,6 +1114,547 @@ function musicFixture(t, { secondSinger, instrumental, vocalGender, count, graph
     pump: () => runner.pump(), restartRunner: () => { runner = makeRunner(); },
     originals: ready => { originalsReady = ready; }, loseReceipt: () => { lostReceipt = true; } };
 }
+
+const checkpointWave = version => {
+  const bytes = Buffer.from("524946462600000057415645666d74201000000001000100401f0000803e00000200100064617461020000000000", "hex");
+  bytes.writeInt16LE(version === "A" ? 1 : 2, 44);
+  return bytes;
+};
+const checkpointHash = version => createHash("sha256").update(checkpointWave(version)).digest("hex");
+
+function writePlanAudio(file, version, bytes) {
+  const wave = checkpointWave(version);
+  wave.writeUInt32LE(bytes - 8, 4);
+  wave.writeUInt32LE(bytes - 44, 40);
+  const handle = fs.openSync(file, "wx");
+  try {
+    fs.writeFileSync(handle, wave);
+    fs.ftruncateSync(handle, bytes);
+  } finally {
+    fs.closeSync(handle);
+  }
+}
+
+async function fixtureAudioDigest(file) {
+  const digest = createHash("sha256");
+  for await (const chunk of fs.createReadStream(file)) digest.update(chunk);
+  return digest.digest("hex");
+}
+
+test("Suno plan archives two 250 MB WAVs and resumes B only after the first oversized B", { timeout: 45_000 }, async t => {
+  const downloads = [], wire = [];
+  let submissions = 0;
+  const x = musicFixture(t, {
+    count: 1, cover: true, sunoCn: true, secondSinger: { name: "歌手乙" },
+    observeAssets: songs => wire.push(songs),
+    browser: root => ({
+      stagingDirectory: path.join(root, "staging"),
+      async withTaskPage(_scope, _signal, run) { return run({}); },
+      async runSuno(_page, input, hooks, { prepareOnly, versions }) {
+        const ids = [input.requestId + ":A", input.requestId + ":B"];
+        if (prepareOnly) {
+          await hooks.beforeGeneration();
+          await hooks.beforeCharge("generation");
+          submissions++;
+          await hooks.identify(ids, [
+            { title: input.title, providerId: "large-fixture-a" },
+            { title: input.alternateTitle, providerId: "large-fixture-b" },
+          ]);
+          return;
+        }
+        for (const version of versions) {
+          const index = version === "A" ? 0 : 1;
+          const oversized = index && downloads.length === 1;
+          downloads.push(version);
+          await hooks.saveWave(version, ids[index], {
+            async saveAs(file) { writePlanAudio(file, version, 250_000_000 + oversized); },
+          }, index ? input.alternateTitle : input.title);
+        }
+      },
+    }),
+  });
+  x.tick();
+  x.writeLyrics(1);
+  await x.pump();
+  await x.pump();
+  const first = x.center.list().stageAttempts.find(row => row.stage === "music_assets");
+  assert.equal(first.reason, "MUSIC_DOWNLOAD_SIZE_LIMIT");
+  assert.deepEqual(downloads, ["A", "B"]);
+  assert.match(first.result.sunoWavs.sha256[0], /^[0-9a-f]{64}$/u);
+  assert.equal(first.result.sunoWavs.sha256[1], null);
+  x.rpc("retry", { attemptId: first.id });
+  x.advance();
+  x.restartRunner();
+  await x.pump();
+  assert.deepEqual(downloads, ["A", "B", "B"]);
+  assert.equal(submissions, 1);
+  assert.equal(wire.length, 1);
+  assert.deepEqual(wire[0].map(song => song.file.bytes), [250_000_000, 250_000_000]);
+  assert.ok(wire[0].every(song => !("bytes" in song) && !("path" in song.file)));
+  const [work] = x.repo.all("works");
+  const assets = ["A", "B"].map(version => x.repo.get("assets", work.assets["audio_" + version]));
+  assert.deepEqual(assets.map(asset => fs.statSync(asset.file).size), [250_000_000, 250_000_000]);
+  assert.deepEqual(assets.map(asset => asset.sha256), wire[0].map(song => song.file.sha256));
+  assert.notEqual(assets[0].sha256, assets[1].sha256);
+});
+
+
+test("Plan Pule browser archives original WAVs over 80 MiB by file reference", { timeout: 30_000 }, async t => {
+  const staged = [], wire = [];
+  const x = musicFixture(t, {
+    count: 1, secondSinger: { name: "歌手乙" }, observeAssets: songs => wire.push(songs),
+    browser: root => ({
+      stagingDirectory: path.join(root, "staging"),
+      async withTaskPage(_scope, _signal, run) { return run({}); },
+      async run(_page, input, hooks, _timeouts, phase) {
+        const ids = ["pule-large-a", "pule-large-b"];
+        if (phase.kind === "submit") {
+          await hooks.beforeGeneration();
+          await hooks.beforeCharge("generation", 1, []);
+          await hooks.identify(ids);
+          return;
+        }
+        for (const version of phase.versions) {
+          const index = version === "A" ? 0 : 1;
+          await hooks.saveWave(version, ids[index], {
+            async saveAs(file) { staged.push(version); writePlanAudio(file, version, 90_000_000); },
+          }, index ? input.alternateTitle : input.title);
+        }
+      },
+    }),
+  });
+  x.tick();
+  x.writeLyrics(1);
+  await x.pump();
+  await x.pump();
+  assert.deepEqual(staged, ["A", "B"]);
+  assert.equal(wire.length, 1);
+  assert.ok(wire[0].every(song => !("bytes" in song) && song.file.bytes === 90_000_000));
+  const [work] = x.repo.all("works");
+  assert.deepEqual(work.providerSongIds, ["pule-large-a", "pule-large-b"]);
+  assert.deepEqual(["A", "B"].map((version, index) => {
+    const asset = x.repo.get("assets", work.assets["audio_" + version]);
+    assert.equal(fs.statSync(asset.file).size, 90_000_000);
+    return asset.sha256 === wire[0][index].file.sha256;
+  }), [true, true]);
+  const runFolder = path.join(x.studio.root, "staging", "plan-pule-assets", x.run.id);
+  assert.deepEqual(fs.readdirSync(runFolder), []);
+});
+
+for (const tampered of [false, true]) test(
+  "Plan API downloads pass scoped file metadata to Core and " + (tampered ? "reject mismatched hashes" : "archive original files"), async t => {
+  const filenames = [], wire = [];
+  const x = musicFixture(t, {
+    count: 1, secondSinger: { name: "歌手乙" }, observeAssets: songs => wire.push(songs),
+    async downloadOriginalToFile(url, destination, options) {
+      assert.ok(options.signal instanceof AbortSignal);
+      const id = new URL(url).pathname.slice(1);
+      filenames.push(destination);
+      writePlanAudio(destination, id.endsWith("-A") ? "A" : "B", 4_096);
+      return { bytes: 4_096, sha256: tampered && id.endsWith("-A") ? "0".repeat(64) : await fixtureAudioDigest(destination), mime: "audio/wav" };
+    },
+  });
+  x.tick();
+  x.writeLyrics(1);
+  x.originals(true);
+  await x.pump();
+  await x.pump();
+  assert.equal(filenames.length, 2);
+  assert.equal(wire.length, 1);
+  assert.ok(wire[0].every(song => !("bytes" in song) && song.file.bytes === 4_096));
+  assert.ok(filenames.every(name => {
+    const relative = path.relative(path.join(x.studio.root, "staging", "plan-pule-assets", x.run.id), name);
+    return /^[a-f0-9]{64}[\\/][AB]\.audio$/u.test(relative);
+  }));
+  const stage = x.center.list().stageAttempts.find(row => row.stage === "music_assets");
+  if (tampered) {
+    assert.equal(x.repo.all("works").length, 0);
+    assert.equal(x.repo.all("assets").length, 0);
+    assert.equal(stage.reason, "PLAN_MUSIC_STAGING_INVALID");
+  } else {
+    const [work] = x.repo.all("works");
+    assert.equal(stage.state, "succeeded");
+    assert.deepEqual(["A", "B"].map(version => x.repo.get("assets", work.assets["audio_" + version]).sha256),
+      wire[0].map(song => song.file.sha256));
+  }
+  assert.ok(filenames.every(filename => !fs.existsSync(filename)));
+});
+
+
+test("Suno receipt checkpoints preserve verified rows and WAV hashes through the terminal write", t => {
+  const x = musicFixture(t, { count: 1, cover: true, sunoCn: true, browser: () => ({}) });
+  x.tick();
+  x.writeLyrics(1);
+  const [item] = x.center.list().items;
+  const scope = { runId: x.run.id, itemId: item.id, stage: "music_submit" };
+  const { attemptId } = planPuleAction(x.studio, "claim", scope);
+  const requestId = randomUUID();
+  const basic = { trackingId: "suno-cn:" + requestId, songIds: [requestId + ":A", requestId + ":B"] };
+  const sunoRows = [
+    { title: "已改名 A", providerId: "fixture-a", createdAt: "2026-11-20 15:00" },
+    { title: "平台原名 B", providerId: "fixture-b" },
+  ];
+  const store = receipt => planPuleAction(x.studio, "checkpointSunoReceipt", { ...scope, attemptId, receipt });
+  const saved = store({ ...basic, sunoRows, sunoWavs: { requestId, sha256: [checkpointHash("A"), null] } });
+  assert.deepEqual(saved.result.sunoRows, sunoRows);
+
+  const differentRequest = randomUUID();
+  assert.throws(() => store({ trackingId: "suno-cn:" + differentRequest, songIds: [differentRequest + ":A", differentRequest + ":B"] }),
+    /MUSIC_RECEIPT_INVALID/u);
+  assert.throws(() => store({ ...basic, sunoRows: [{ ...sunoRows[0], providerId: "different-a" }, sunoRows[1]] }),
+    /MUSIC_RECEIPT_INVALID/u);
+  assert.throws(() => store({ ...basic, sunoWavs: { requestId, sha256: ["3".repeat(64), null] } }),
+    /MUSIC_RECEIPT_INVALID/u);
+
+  const renamed = { ...sunoRows[1], title: "已改名 B" };
+  store({
+    ...basic,
+    sunoRows: [{ title: sunoRows[0].title, createdAt: sunoRows[0].createdAt }, renamed],
+    sunoWavs: { requestId, sha256: [null, checkpointHash("B")] },
+  });
+  const finalized = planPuleAction(x.studio, "record", { ...scope, attemptId, status: "succeeded", receipt: basic });
+  assert.deepEqual(finalized.result, {
+    ...basic,
+    sunoRows: [sunoRows[0], renamed],
+    sunoWavs: { requestId, sha256: [checkpointHash("A"), checkpointHash("B")] },
+  });
+});
+
+for (const failedVersion of ["A", "B"]) test(`Suno receipt checkpoints resume the original pair after a rename error and only retry missing ${failedVersion} WAV`, async t => {
+  const writes = [];
+  const visits = [];
+  const readyVersion = failedVersion === "A" ? "B" : "A";
+  const failure = `SUNO_CN_WAV_PROVIDER_TIMEOUT_${failedVersion}`;
+  let submissions = 0;
+  let requestId;
+  let originalRows;
+  const x = musicFixture(t, {
+    count: 1, cover: true, sunoCn: true, secondSinger: { name: "歌手乙" },
+    browser: root => ({
+      stagingDirectory: path.join(root, "staging"),
+      async withTaskPage(_scope, _signal, run) { return run({}); },
+      async runSuno(_page, input, hooks, { prepareOnly, versions, resumeRows }) {
+        const ids = [input.requestId + ":A", input.requestId + ":B"];
+        if (prepareOnly) {
+          requestId = input.requestId;
+          originalRows = [
+            { title: input.title, providerId: "original-a" },
+            { title: "Original unrenamed B", providerId: "original-b" },
+          ];
+          await hooks.beforeGeneration();
+          await hooks.beforeCharge("generation");
+          submissions++;
+          await hooks.identify(ids, originalRows);
+          await hooks.identify(ids);
+          throw Error("SUNO_CN_RENAME_MENU_UNAVAILABLE");
+        }
+        assert.equal(input.requestId, requestId);
+        assert.deepEqual(resumeRows, originalRows);
+        await assert.rejects(hooks.beforeCharge("generation"), /SUNO_CN_WAV_RECOVERY_REQUIRED/u);
+        visits.push(versions);
+        for (const version of versions) {
+          if (version === failedVersion && visits.length === 1) continue;
+          const index = version === "A" ? 0 : 1;
+          await hooks.saveWave(version, ids[index], { async saveAs(file) {
+            writes.push(version);
+            fs.writeFileSync(file, checkpointWave(version));
+          } }, version === "A" ? input.title : input.alternateTitle);
+        }
+        if (visits.length === 1) throw Error(failure);
+      },
+    }),
+  });
+  x.tick();
+  x.writeLyrics(1);
+  await x.pump();
+  const submit = x.center.list().stageAttempts.find(row => row.stage === "music_submit");
+  assert.equal(submit.state, "succeeded");
+  assert.deepEqual(submit.result.sunoRows, originalRows);
+
+  await x.pump();
+  const failed = x.center.list().stageAttempts.find(row => row.stage === "music_assets");
+  assert.equal(failed.reason, failure);
+  assert.deepEqual(failed.result.sunoWavs.sha256, ["A", "B"].map(version => version === failedVersion ? null : checkpointHash(version)));
+  x.rpc("retry", { attemptId: failed.id });
+  x.advance();
+  x.restartRunner();
+  await x.pump();
+  assert.deepEqual(visits, [["A", "B"], [failedVersion]]);
+  assert.deepEqual(writes, [readyVersion, failedVersion]);
+  assert.equal(submissions, 1);
+  const [work] = x.repo.all("works");
+  assert.deepEqual(work.providerSongIds, submit.result.songIds);
+  assert.equal(x.repo.get("assets", work.assets.audio_A).sha256, checkpointHash("A"));
+  assert.equal(x.repo.get("assets", work.assets.audio_B).sha256, checkpointHash("B"));
+});
+
+for (const complete of [true, false]) test(
+  "Suno receipt checkpoints verify staged WAVs when the old receipt " + (complete ? "has both hashes" : "is missing a version"),
+  async t => {
+    let opened = 0;
+    const x = musicFixture(t, {
+      count: 1, cover: true, sunoCn: true, secondSinger: { name: "歌手乙" },
+      browser: root => ({
+        stagingDirectory: path.join(root, "staging"),
+        async withTaskPage() { opened++; throw Error("UNEXPECTED_BROWSER_OPEN"); },
+      }),
+    });
+    x.tick();
+    x.writeLyrics(1);
+    const [item] = x.center.list().items;
+    const scope = { runId: x.run.id, itemId: item.id, stage: "music_submit" };
+    const { attemptId } = planPuleAction(x.studio, "claim", scope);
+    const requestId = randomUUID();
+    const receipt = {
+      trackingId: "suno-cn:" + requestId,
+      songIds: [requestId + ":A", requestId + ":B"],
+      sunoWavs: { requestId, sha256: [checkpointHash("A"), complete ? checkpointHash("B") : null] },
+    };
+    const folder = path.join(x.studio.root, "staging", "suno-cn", requestId);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "A.wav"), checkpointWave("A"));
+    if (complete) fs.writeFileSync(path.join(folder, "B.wav"), checkpointWave("B"));
+    planPuleAction(x.studio, "checkpointSunoReceipt", { ...scope, attemptId, receipt });
+    const restart = new PlanCenterService(x.repo, x.center.options);
+    assert.equal(restart.list().stageAttempts.find(row => row.id === attemptId).state, "succeeded");
+    await x.pump();
+    assert.equal(opened, 0);
+    const assets = x.center.list().stageAttempts.find(row => row.stage === "music_assets");
+    const [work] = x.repo.all("works");
+    if (complete) {
+      assert.equal(assets.state, "succeeded");
+      assert.equal(x.repo.get("assets", work.assets.audio_A).sha256, checkpointHash("A"));
+      assert.equal(x.repo.get("assets", work.assets.audio_B).sha256, checkpointHash("B"));
+    } else {
+      assert.equal(assets.reason, "SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING");
+      assert.equal(work, undefined);
+      assert.equal(fs.existsSync(path.join(folder, "A.wav")), true);
+    }
+  },
+);
+
+const structureLyrics = [
+  "[Verse 1 | 慢板 | 中阮 | 弱]",
+  "这一针扎进指尖~",
+  "",
+  "[Interlude · 中阮过门]",
+  "",
+  "[Pre-Chorus | 蓄势]",
+  "> 你欠的那声回来‿",
+  "还是你走得太快∧",
+  "衣角收口那一针...",
+  "（收声）",
+].join("\n");
+
+for (const sunoCn of [true, false]) {
+  test(`structured plan lyrics survive a new ${sunoCn ? "Suno CN" : "Pule"} browser submission and archive`, async t => {
+    const x = musicFixture(t, { count: 1, cover: sunoCn, sunoCn, secondSinger: { name: "歌手乙" },
+      browser: () => ({}) });
+    x.tick();
+    const original = structureLyrics.replaceAll("\n", "\r\n");
+    x.writeLyrics(1, original);
+    const [item] = x.center.list().items;
+    const scope = { runId: x.run.id, itemId: item.id, stage: "music_submit" };
+    const submission = planPuleAction(x.studio, "claim", scope);
+    assert.equal(item.material.lyrics, original);
+    assert.equal(submission.custom.lyrics, original);
+    const requestId = randomUUID();
+    const receipt = sunoCn
+      ? { trackingId: "suno-cn:" + requestId, songIds: [requestId + ":A", requestId + ":B"],
+        sunoRows: [{ title: submission.custom.title, providerId: "new-a" }, { title: submission.custom.alternateTitle, providerId: "new-b" }] }
+      : { trackingId: "pule-browser:new-a", songIds: ["new-a", "new-b"] };
+    planPuleAction(x.studio, "record", { ...scope, attemptId: submission.attemptId, status: "succeeded", receipt });
+    const submitted = x.center.list().stageAttempts.find(row => row.id === submission.attemptId);
+    assert.equal(x.repo.get("settings", "plan-center:music-lyrics-format:" + submitted.id).value, "structured-v2");
+    assert.deepEqual(submitted.result, receipt);
+
+    const assetsScope = { ...scope, stage: "music_assets" };
+    const assetTask = planPuleAction(x.studio, "claim", assetsScope);
+    assert.deepEqual(assetTask.receipt, receipt);
+    assert.equal(assetTask.custom.lyrics, original);
+    const songs = receipt.songIds.map((id, i) => ({ id, title: i ? submission.custom.alternateTitle : submission.custom.title,
+      lyrics: "", mime: "audio/wav", bytes: Buffer.from(id) }));
+    await planPuleAction(x.studio, "assets", { ...assetsScope, attemptId: assetTask.attemptId, songs });
+    const [work] = x.repo.all("works");
+    assert.equal(work.lyrics, original);
+    assert.ok(work.assets.audio_A && work.assets.audio_B);
+  });
+}
+
+test("a plan title repair keeps the original attempt and submits the original lyric with its final A/B titles", t => {
+  const x = musicFixture(t, { count: 1, browser: () => ({}) });
+  x.tick();
+  const [ready] = x.lyrics.ready();
+  const [originalAttempt] = x.center.list().stageAttempts;
+  const [item] = x.center.list().items;
+  assert.equal(originalAttempt.externalTaskId, ready.id);
+  const stored = x.repo.get("lyricJobs", ready.id);
+  const draft = { title: "风停在月台", alternateTitle: "雨滴和车窗", style: "Acoustic guitar, soft piano",
+    lyrics: structureLyrics.replaceAll("\n", "\r\n"), language: "中文" };
+  x.repo.save("lyricJobs", { ...stored, id: randomUUID(), createdAt: "2026-11-19T00:00:00Z", state: "complete",
+    versions: [{ id: randomUUID(), title: "站台月光", alternateTitle: draft.title, style: draft.style, review: null }] });
+  const record = (request, output) => x.lyrics.record({ id: request.jobId, operationId: request.operationId, result: {
+    operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
+    providerRequestId: "fixture-" + request.operationId, providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
+    usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0 },
+    content: JSON.stringify(output), status: "complete", reason: null,
+  } });
+
+  const generate = x.lyrics.claim(ready.id);
+  const pending = record(generate, draft);
+  assert.deepEqual(pending.versions, []);
+  x.tick();
+  const repair = x.lyrics.claim(ready.id);
+  const payload = JSON.parse(repair.messages[1].content);
+  assert.equal(payload.purpose, "title_repair");
+  assert.deepEqual(payload.requestedTitles, ["title"]);
+  assert.equal(payload.draft.lyrics, draft.lyrics);
+  const waiting = x.center.list().stageAttempts;
+  assert.deepEqual(waiting.map(row => row.id), [originalAttempt.id]);
+  assert.equal(waiting[0].reason, "LYRIC_TITLE_REPAIRING");
+  assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
+  const restored = record(repair, { title: ["给窗边的一封信"] });
+  assert.equal(restored.versions[0].lyrics, draft.lyrics);
+  assert.equal(restored.versions[0].style, draft.style);
+  x.tick();
+  const [scoringStage] = x.center.list().stageAttempts;
+  assert.equal(scoringStage.id, originalAttempt.id);
+  assert.equal(scoringStage.reason, undefined);
+  const score = x.lyrics.claim(ready.id);
+  assert.equal(score.phase, "score");
+  assert.equal(score.revisionId, restored.versions[0].id);
+  assert.equal(record(score, { revisionId: score.revisionId, score: 98, languageMatches: true, findings: ["沿用原稿"] }).state, "complete");
+  x.tick();
+
+  const succeeded = x.center.list().stageAttempts;
+  assert.deepEqual(succeeded.map(row => row.id), [originalAttempt.id]);
+  assert.equal(succeeded[0].state, "succeeded");
+  assert.equal(succeeded[0].reason, "LYRIC_TITLE_REPAIRED");
+  const [task] = planPuleAction(x.studio, "list", {});
+  assert.deepEqual(task, { runId: x.run.id, itemId: item.id, stage: "music_submit" });
+  const submission = planPuleAction(x.studio, "claim", task);
+  assert.equal(submission.custom.title, draft.alternateTitle);
+  assert.equal(submission.custom.alternateTitle, "给窗边的一封信");
+  assert.equal(submission.custom.lyrics, draft.lyrics);
+  assert.equal(submission.custom.style, "Acoustic guitar soft piano");
+  const receipt = { trackingId: "pule-browser:title-a", songIds: ["title-a", "title-b"] };
+  planPuleAction(x.studio, "record", { ...task, attemptId: submission.attemptId, status: "succeeded", receipt });
+  assert.ok(planPuleAction(x.studio, "list", {}).every(row => row.stage !== "music_submit"));
+});
+
+test("a plan title repair retry continues its preserved instrumental draft after exhausting automatic attempts", t => {
+  const x = musicFixture(t, { count: 1, instrumental: true, browser: () => ({}) });
+  x.tick();
+  const [job] = x.lyrics.ready();
+  const [originalAttempt] = x.center.list().stageAttempts;
+  const stored = x.repo.get("lyricJobs", job.id);
+  const draft = { title: "窗外的薄雾", alternateTitle: "深夜的第一班车", style: "♩=60" };
+  x.repo.save("lyricJobs", { ...stored, id: randomUUID(), state: "complete", createdAt: "2026-11-19T00:00:00Z",
+    versions: [{ ...draft, alternateTitle: "另一侧的薄雾", id: randomUUID(), review: null }] });
+  const record = (request, output) => x.lyrics.record({ id: request.jobId, operationId: request.operationId, result: {
+    operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
+    providerRequestId: "fixture-" + request.operationId, providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
+    usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0 }, content: JSON.stringify(output), status: "complete", reason: null,
+  } });
+  record(x.lyrics.claim(job.id), draft);
+  for (let n = 0; n < 2; n++) {
+    const repair = x.lyrics.claim(job.id);
+    const payload = JSON.parse(repair.messages[1].content);
+    assert.equal(payload.purpose, "title_repair");
+    if (n === 1) assert.ok(payload.rejectedTitles.includes(draft.title + "2026"));
+    record(repair, { title: [draft.title + "2026"] });
+  }
+  const failedJob = x.lyrics.read(job.id);
+  assert.equal(failedJob.reason, "LYRIC_TITLE_REPAIR_REQUIRED");
+  assert.equal(failedJob.titleRepairPending, true);
+  x.tick();
+
+  const [failed] = x.center.list().stageAttempts;
+  assert.equal(failed.id, originalAttempt.id);
+  assert.equal(failed.reason, "LYRIC_TITLE_REPAIR_REQUIRED");
+  assert.equal(failed.state, "failed");
+  assert.deepEqual(x.lyrics.ready(), []);
+  assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
+  x.rpc("retry", { attemptId: failed.id });
+  x.tick();
+
+  const continued = x.lyrics.claim(x.lyrics.ready()[0].id);
+  const payload = JSON.parse(continued.messages[1].content);
+  assert.equal(payload.purpose, "title_repair");
+  assert.deepEqual(payload.requestedTitles, ["title"]);
+  assert.equal(payload.retainedTitles.alternateTitle, draft.alternateTitle);
+  assert.equal(payload.draft.style, draft.style);
+  const completed = record(continued, { title: ["路边停着一盏灯"] });
+  assert.equal(completed.state, "complete");
+  assert.equal(completed.versions[0].style, draft.style);
+  assert.deepEqual(x.lyrics.read(job.id), failedJob);
+  x.tick();
+  const [preserved, next] = x.center.list().stageAttempts;
+  assert.deepEqual(preserved, failed);
+  assert.equal(next.runId, failed.runId);
+  assert.equal(next.itemId, failed.itemId);
+  assert.equal(next.state, "succeeded");
+  assert.equal(x.center.next({ runId: failed.runId }).stage, "music_submit");
+});
+
+for (const reason of ["LYRIC_TITLE_DUPLICATE_EXHAUSTED", "LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT"]) {
+  test("an old plan title failure without a saved draft still starts fresh after explicit retry (" + reason + ")", t => {
+    const x = musicFixture(t, { count: 1, browser: () => ({}) });
+    x.tick();
+    const [job] = x.lyrics.ready();
+    const [stage] = x.center.list().stageAttempts;
+    const original = { ...x.repo.get("lyricJobs", job.id), state: "blocked", reason, versions: [] };
+    x.repo.save("lyricJobs", original);
+    x.tick();
+    assert.equal(x.center.list().runs[0].state, "blocked");
+    assert.deepEqual(x.lyrics.ready(), []);
+    x.rpc("retry", { attemptId: stage.id });
+    x.tick();
+
+    const retry = x.lyrics.claim(x.lyrics.ready()[0].id);
+    assert.equal(retry.phase, "generate");
+    assert.notEqual(retry.jobId, job.id);
+    assert.notEqual(JSON.parse(retry.messages[1].content).purpose, "title_repair");
+    assert.deepEqual(x.repo.get("lyricJobs", job.id), original);
+    const [oldAttempt, newAttempt] = x.center.list().stageAttempts;
+    assert.equal(oldAttempt.id, stage.id);
+    assert.equal(oldAttempt.reason, reason);
+    assert.equal(newAttempt.runId, stage.runId);
+    assert.equal(newAttempt.itemId, stage.itemId);
+    assert.equal(newAttempt.externalTaskId, retry.jobId);
+  });
+}
+
+test("structured plan lyrics send the selected AI lyric to the music API verbatim", async t => {
+  const x = musicFixture(t, { count: 1 });
+  x.tick();
+  const original = structureLyrics.replaceAll("\n", "\r\n");
+  x.writeLyrics(1, original);
+  await x.pump();
+  assert.deepEqual(x.fixtureErrors, []);
+  assert.deepEqual(x.calls.map(call => call.lyrics), [original]);
+});
+
+test("structured plan lyrics use the final original when a failed browser submission is explicitly retried", t => {
+  for (const format of [undefined, "structured-v1", "structured-v2"]) {
+    const x = musicFixture(t, { count: 1, browser: () => ({}) });
+    x.tick();
+    const original = structureLyrics.replaceAll("\n", "\r\n");
+    x.writeLyrics(1, original);
+    const [item] = x.center.list().items;
+    const scope = { runId: x.run.id, itemId: item.id, stage: "music_submit" };
+    const attemptId = format === "structured-v2" ? planPuleAction(x.studio, "claim", scope).attemptId : x.center.claim(scope).id;
+    if (format === "structured-v1") x.repo.save("settings", { id: "plan-center:music-lyrics-format:" + attemptId, value: format });
+    planPuleAction(x.studio, "record", { ...scope, attemptId, status: "failed", reason: "FIXTURE_PRE_DISPATCH_ERROR" });
+    const retry = x.rpc("retry", { attemptId });
+    assert.equal(retry.ordinal, 2);
+    const claimed = planPuleAction(x.studio, "claim", scope);
+    assert.equal(claimed.attemptId, retry.id);
+    assert.equal(claimed.custom.lyrics, original);
+    assert.equal(x.repo.get("settings", "plan-center:music-lyrics-format:" + retry.id).value, "structured-v2");
+    assert.equal(x.repo.maybe("settings", "plan-center:music-lyrics-format:" + attemptId)?.value, format);
+  }
+});
 
 test("API originals become available after polling and keep the paid receipt", async t => {
   const x = musicFixture(t, { count: 1 });
@@ -1330,7 +1925,7 @@ test("a task and an independent run of the same Suno plan open separate windows 
   const releaseFirst = Promise.withResolvers();
   const x = musicFixture(t, { count: 1, cover: true, sunoCn: true, taskOwned: true,
     secondSinger: { name: "歌手乙" }, browser: (root, accountId) => ({
-      stagingDirectory: root,
+      stagingDirectory: path.join(root, "staging"),
       async withTaskPage(scope, _signal, run) {
         assert.equal(scope.accountId, accountId);
         assert.equal(scope.provider, "suno_cn");
@@ -1391,7 +1986,7 @@ test("a task and an independent run of the same Suno plan open separate windows 
 test("Suno CN workflow passes inherited artist values and imports the staged pair without a second submission", async t => {
   let submission, opened = 0;
   const x = musicFixture(t, { count: 1, cover: true, sunoCn: true, secondSinger: { name: "歌手乙" }, browser: (root, accountId) => ({
-    stagingDirectory: root,
+    stagingDirectory: path.join(root, "staging"),
     async withTaskPage(scope, _signal, run) {
       assert.equal(scope.accountId, accountId);
       assert.equal(scope.provider, "suno_cn");
@@ -1426,7 +2021,7 @@ test("Suno CN workflow passes inherited artist values and imports the staged pai
     ["夜归 1", "窗灯 1", "吉他民谣", "灯下等你 1"]);
   assert.deepEqual([submission.gender, submission.timbre, submission.timbreWeight, submission.styleWeight], ["female", "低音", 14, 54]);
   const receipt = x.center.list().stageAttempts.find(row => row.stage === "music_submit").result;
-  const staged = path.join(x.studio.root, "suno-cn", submission.requestId);
+  const staged = path.join(x.studio.root, "staging", "suno-cn", submission.requestId);
   assert.equal(receipt.sunoWavs.requestId, submission.requestId);
   assert.equal(fs.readFileSync(path.join(staged, "B.wav"))[44], 2);
   await x.pump();
@@ -1452,7 +2047,7 @@ for (const sunoCn of [true, false]) {
     };
     const x = musicFixture(t, { count: 1, vocalGender: "male", sunoCn, cover: sunoCn, taskOwned: true,
       browser: root => ({
-        stagingDirectory: root,
+        stagingDirectory: path.join(root, "staging"),
         async withTaskPage(_scope, _signal, run) { return run({}); },
         runSuno: capture,
         run: capture,
@@ -1476,7 +2071,7 @@ for (const sunoCn of [true, false]) {
 test("Suno CN continues to archive a fully saved pair after a page interruption", async t => {
   let submissions = 0;
   const x = musicFixture(t, { count: 1, cover: true, sunoCn: true, secondSinger: { name: "歌手乙" }, browser: root => ({
-    stagingDirectory: root,
+    stagingDirectory: path.join(root, "staging"),
     async withTaskPage(_scope, _signal, run) { return run({}); },
     async runSuno(_page, input, hooks, { versions }) {
       await hooks.beforeGeneration();
@@ -1512,7 +2107,7 @@ test("Suno CN continues to archive a fully saved pair after a page interruption"
 test("Suno CN keeps the saved original and the actual transfer error when the second WAV fails", async t => {
   let input, charges = 0;
   const x = musicFixture(t, { count: 1, cover: true, sunoCn: true, secondSinger: { name: "歌手乙" }, browser: root => ({
-    stagingDirectory: root,
+    stagingDirectory: path.join(root, "staging"),
     async withTaskPage(_scope, _signal, run) { return run({}); },
     async runSuno(_page, request, hooks) {
       input = request;
@@ -1540,7 +2135,7 @@ test("Suno CN keeps the saved original and the actual transfer error when the se
   assert.equal(attempt.result.sunoWavs.requestId, input.requestId);
   assert.match(attempt.result.sunoWavs.sha256[0], /^[a-f0-9]{64}$/u);
   assert.equal(attempt.result.sunoWavs.sha256[1], null);
-  assert.ok(fs.existsSync(path.join(x.studio.root, "suno-cn", input.requestId, "A.wav")));
+  assert.ok(fs.existsSync(path.join(x.studio.root, "staging", "suno-cn", input.requestId, "A.wav")));
   assert.equal(charges, 1);
 });
 
@@ -1550,7 +2145,7 @@ test("mapped 谱乐 fields run on the chosen browser account and retry only the 
   let lastProgress;
   let wrongTitle = true;
   const x = musicFixture(t, { count: 1, secondSinger: { name: "歌手乙" }, browser: (root, accountId) => ({
-    stagingDirectory: root,
+    stagingDirectory: path.join(root, "staging"),
     async withTaskPage(scope, _signal, operation) {
       assert.equal(scope.accountId, accountId);
       assert.equal(scope.provider, "yourmusic");
@@ -1621,7 +2216,7 @@ test("browser plan downloads retry each missing recording up to three times from
   const versionAttempts = { A: 0, B: 0 };
   const ids = ["existing-a", "existing-b"];
   const x = musicFixture(t, { count: 1, secondSinger: { name: "歌手乙" }, browser: (root, accountId) => ({
-    stagingDirectory: root,
+    stagingDirectory: path.join(root, "staging"),
     async withTaskPage(scope, _signal, operation) {
       assert.equal(scope.accountId, accountId);
       pageEvents.push("open");
@@ -1667,7 +2262,7 @@ test("browser plan downloads retry each missing recording up to three times from
 test("pure music publishes three upstream fields and the browser generation switch is enabled", async t => {
   const submitted = [];
   const x = musicFixture(t, { count: 1, instrumental: true, browser: (root, accountId) => ({
-    stagingDirectory: root,
+    stagingDirectory: path.join(root, "staging"),
     async withTaskPage(scope, _signal, operation) { assert.equal(scope.accountId, accountId); return operation({}); },
     async run(_page, input, hooks) {
       submitted.push(input);
@@ -1703,7 +2298,7 @@ test("a lost browser receipt is recovered from the same account and preserves th
   let submits = 0;
   const reads = [], originalPair = ["pule-original-a", "pule-original-b"], downloads = [];
   const x = musicFixture(t, { count: 1, secondSinger: { name: "歌手乙" }, browser: (root, accountId) => ({
-    stagingDirectory: root,
+    stagingDirectory: path.join(root, "staging"),
     async withTaskPage(scope, _signal, operation) { assert.equal(scope.accountId, accountId); return operation({}); },
     async withHistoryPage(id, _signal, operation) { assert.equal(id, accountId); return operation({}); },
     async readReceipt(_page, match) {
@@ -1760,7 +2355,7 @@ test("a lost browser receipt is recovered from the same account and preserves th
 test("a legacy unknown Pule receipt without a baseline is preserved without opening an account or replaying", async t => {
   let submits = 0;
   const x = musicFixture(t, { count: 1, taskOwned: true, browser: root => ({
-    stagingDirectory: root,
+    stagingDirectory: path.join(root, "staging"),
     async withTaskPage(_scope, _signal, operation) { return operation({}); },
     async withHistoryPage() { assert.fail("a legacy row cannot be matched by title alone"); },
     async run(_page, _input, hooks) {
@@ -1784,7 +2379,7 @@ test("a legacy unknown Pule receipt without a baseline is preserved without open
 test("unconfirmed browser receipts keep their evidence when background checks run out", async t => {
   let submits = 0, checks = 0;
   const x = musicFixture(t, { count: 1, taskOwned: true, browser: root => ({
-    stagingDirectory: root,
+    stagingDirectory: path.join(root, "staging"),
     async withTaskPage(_scope, _signal, operation) { return operation({}); },
     async withHistoryPage(_id, _signal, operation) { return operation({}); },
     async readReceipt() { checks++; return { state: "ambiguous" }; },
@@ -1910,6 +2505,147 @@ test("a plan archives songs and lyrics while a cover is pending and saves all ma
     assert.deepEqual(extensionsIn(path.join(newRoot, folder)), [".png", ".txt", ".wav"]);
   }
   assert.equal(x.calls.length, 1);
+});
+
+async function sunoCoverFixture(t, taskWithTail = false) {
+  let submissions = 0;
+  const x = musicFixture(t, { count: 2, cover: true, sunoCn: true, secondSinger: { name: "歌手乙" }, taskWithTail,
+    browser: root => ({
+      stagingDirectory: path.join(root, "staging"),
+      async withTaskPage(_scope, _signal, run) { return run({}); },
+      async runSuno(_page, input, hooks, { prepareOnly, versions, resumeRows }) {
+        const songIds = [input.requestId + ":A", input.requestId + ":B"];
+        if (prepareOnly) {
+          await hooks.beforeGeneration();
+          await hooks.beforeCharge("generation");
+          submissions++;
+          await hooks.identify(songIds, [
+            { title: input.title, providerId: "fixture-A" },
+            { title: input.alternateTitle, providerId: "fixture-B" },
+          ]);
+          return;
+        }
+        assert.deepEqual(resumeRows.map(row => row.providerId), ["fixture-A", "fixture-B"]);
+        for (const version of versions) {
+          await hooks.saveWave(version, input.requestId + ":" + version, { async saveAs(file) {
+            const bytes = Buffer.from("524946462600000057415645666d74201000000001000100401f0000803e00000200100064617461020000000000", "hex");
+            bytes.writeInt16LE(version === "A" ? 1 : 2, 44);
+            fs.writeFileSync(file, bytes);
+          } }, version === "A" ? input.title : input.alternateTitle);
+        }
+      },
+    }),
+  });
+  const requests = new Map();
+  x.studio.coverHandoff = () => ({
+    request(input) {
+      const work = x.repo.get("works", input.workId);
+      const generationRoute = x.run.snapshot.routeSnapshot.image;
+      const request = { id: input.requestId, workId: work.id, generationRoute, provider: generationRoute.providerId,
+        context: { title: work.title }, prompt: "夹具封面" };
+      requests.set(request.id, request);
+      return request;
+    },
+    get: id => requests.get(id),
+    exportRequest: id => requests.get(id),
+    verifiedSelectedReceipt: () => ({ receipt: { generationVerified: false } }),
+    async receiveFile(file, workId, requestId, _kind, _generated, assertWaiting) {
+      assert.equal(requests.get(requestId)?.workId, workId);
+      assertWaiting();
+      const asset = await x.studio.importFile(file, "cover", workId, assertWaiting);
+      x.repo.save("assets", { ...asset, kind: "image" });
+      return { id: randomUUID(), assetId: asset.id };
+    },
+  });
+  x.studio.call = async (method, { workId, assetId, role }) => {
+    assert.equal(method, "work.selectAsset");
+    const work = x.repo.get("works", workId);
+    x.repo.save("works", { ...work, assets: { ...work.assets, [role]: assetId } });
+  };
+  x.tick();
+  x.writeLyrics(1);
+  await x.pump();
+  await x.pump();
+  x.tick();
+  assert.equal(submissions, 1);
+  const [item, nextItem] = x.center.list().items.filter(item => item.runId === x.run.id).sort((a, b) => a.ordinal - b.ordinal);
+  assert.ok(item.workId, JSON.stringify({ item, errors: x.fixtureErrors }));
+  const work = x.repo.get("works", item.workId);
+  assert.ok(work.assets.audio_A && work.assets.audio_B);
+  const [entry] = coverInboxStatus(x.studio, work.id);
+  assert.equal(entry.planItemId, item.id);
+  const run = () => x.center.list().runs.find(run => run.id === x.run.id);
+  const next = () => x.center.next({ runId: x.run.id, itemId: item.id });
+  const cover = (action, input = {}) => planCoverImage(x.studio, action, input);
+  return { ...x, originalRun: x.run, run, item, nextItem, next, work, entry, cover, submissions: () => submissions };
+}
+
+test("Suno A/B cover failure settles the task plan and confirmation retries its original request", async t => {
+  const x = await sunoCoverFixture(t, true);
+  assert.equal(x.next().reason, "COVER_REQUIRED");
+  assert.equal(x.taskProgress().linked.length, 1);
+  const { requestId } = x.entry;
+  const attemptId = x.next().attemptId;
+  // A request written by an older version has no plan-stage failure record.
+  x.repo.save("settings", { id: "cover-inbox:" + requestId, value: { ...x.entry,
+    generation: { state: "failed", reason: "HTTP_ADDRESS_REJECTED" } } });
+  x.tick();
+  assert.deepEqual([x.next().state, x.next().reason, x.run().state], ["failed", "HTTP_ADDRESS_REJECTED", "blocked"]);
+  assert.equal(x.center.next({ itemId: x.nextItem.id }).reason, "PREVIOUS_WORKFLOW_PENDING");
+  assert.deepEqual(x.cover("list"), []);
+  tickPublicationTasks(x.studio);
+  tickPublicationTasks(x.studio);
+  assert.deepEqual(x.taskProgress().linked.map(link => link.planId), [x.plan.id, x.tail.id]);
+  assert.deepEqual(x.taskProgress().planFailures, [{ planId: x.plan.id, reason: "HTTP_ADDRESS_REJECTED" }]);
+  assert.throws(() => x.rpc("retry", { attemptId }), /COVER_IMAGE_RETRY_REQUIRED/);
+  assert.throws(() => x.cover("retryImage", { workId: x.work.id, requestId }), /IMAGE_MODEL_CONFIRMATION_REQUIRED/);
+  x.cover("retryImage", { workId: x.work.id, requestId, confirmedModelId: x.originalRun.snapshot.routeSnapshot.image.modelId });
+  assert.equal(x.run().state, "waiting");
+  assert.equal(x.next().reason, "COVER_REQUIRED");
+  assert.deepEqual(x.cover("list").map(task => task.requestId), [requestId]);
+  assert.deepEqual(x.repo.get("works", x.work.id).assets, x.work.assets);
+  x.cover("dispatch", { requestId });
+  x.cover("receive", { requestId, bytes: new Uint8Array(Buffer.from("fixture image bytes")) });
+  const file = path.join(x.entry.directory, "generated.jpg");
+  const written = new Date(Date.now() - 10_000);
+  fs.utimesSync(file, written, written);
+  await scanCoverInbox(x.studio);
+  x.tick();
+  x.tick();
+  assert.equal(x.center.list().items.find(item => item.id === x.item.id).state, "completed");
+  const nextRound = x.center.next({ itemId: x.nextItem.id });
+  assert.equal(nextRound.stage, "lyric_write");
+  const nextLyricJobId = new CenterStore(x.repo).get("stage", nextRound.attemptId).externalTaskId;
+  assert.ok(x.lyrics.ready().some(job => job.id === nextLyricJobId));
+  assert.equal(x.submissions(), 1);
+});
+
+test("interrupted cover dispatch stays unknown and manual import advances the original A/B workflow", async t => {
+  const x = await sunoCoverFixture(t);
+  const { requestId, directory } = x.entry;
+  x.cover("dispatch", { requestId });
+  recoverCoverImages(x.studio);
+  x.tick();
+  assert.deepEqual([x.next().state, x.next().reason, x.run().state], ["unknown", "IMAGE_OUTCOME_UNKNOWN", "blocked"]);
+  assert.deepEqual(x.cover("list"), []);
+  assert.equal(x.lyrics.ready().length, 0);
+  const file = path.join(directory, "cover.png");
+  fs.writeFileSync(file, "offline cover image");
+  const written = new Date(Date.now() - 10_000);
+  fs.utimesSync(file, written, written);
+  await scanCoverInbox(x.studio);
+  x.tick();
+  x.tick();
+  assert.equal(x.center.list().items.find(item => item.id === x.item.id).state, "completed");
+  assert.equal(x.lyrics.ready().length, 1);
+  assert.equal(x.submissions(), 1);
+  const { cover, ...recordings } = x.repo.get("works", x.work.id).assets;
+  assert.ok(cover);
+  assert.deepEqual(recordings, x.work.assets);
+  const [received] = coverInboxStatus(x.studio, x.work.id);
+  assert.equal(received.requestId, requestId);
+  assert.equal(received.state, "received");
+  assert.equal(received.generation.state, "unknown");
 });
 
 test("removing a recording before archiving blocks completion of that round", async t => {

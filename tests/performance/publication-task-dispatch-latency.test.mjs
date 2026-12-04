@@ -29,6 +29,8 @@ test("publication tasks hand off after completed, failed, stopped, and blocked p
   const handoffMs = [];
   const settlementJobs = [];
   let previousSettledAt;
+  let schedulerTick = 0;
+  let previousSettledTick;
   let requestStartedAt;
   let firstStartMs;
   let resolveAllStarted;
@@ -44,7 +46,8 @@ test("publication tasks hand off after completed, failed, stopped, and blocked p
       else {
         const previous = childRuns.at(-1);
         assert.ok(["completed", "failed", "stopped", "blocked"].includes(previous.state), "a task must remain sequential and accept every returned terminal state");
-        handoffMs.push({ state: previous.state, durationMs: startedAt - previousSettledAt });
+        handoffMs.push({ state: previous.state, durationMs: startedAt - previousSettledAt,
+          ticks: schedulerTick - previousSettledTick });
       }
       const child = { id: randomUUID(), planId: plan.id, requestId, state: "running" };
       const outcome = outcomes[childRuns.length];
@@ -54,12 +57,14 @@ test("publication tasks hand off after completed, failed, stopped, and blocked p
           child.state = outcome;
           if (outcome === "failed") child.failure = "SYNTHETIC_PLAN_FAILURE";
           previousSettledAt = performance.now();
+          previousSettledTick = schedulerTick;
           resolve();
         }, "planCenter.stage-finish").catch(reject);
       })));
       if (childRuns.length === plans.length) resolveAllStarted();
       return child.id;
     },
+    observePlanState(id) { return childRuns.find(row => row.id === id)?.state; },
     observePlan(id) { return childRuns.find(row => row.id === id); },
     stopPlan() {},
     observePublication() { throw Error("unexpected publication dispatch"); },
@@ -71,7 +76,10 @@ test("publication tasks hand off after completed, failed, stopped, and blocked p
   }, expectedRevision: null });
   let intervalError;
   const timer = setInterval(() => {
-    void queue.tick(() => service.tick(), "studio.tick").catch(error => {
+    void queue.tick(() => {
+      schedulerTick++;
+      service.tick();
+    }, "studio.tick").catch(error => {
       intervalError = error;
       rejectAllStarted(error);
     });
@@ -94,6 +102,7 @@ test("publication tasks hand off after completed, failed, stopped, and blocked p
     assert.ok(firstStartMs <= 1_000, `first plan start took ${firstStartMs.toFixed(1)}ms`);
     assert.equal(handoffMs.length, plans.length - 1);
     assert.deepEqual(handoffMs.map(row => row.state), outcomes.slice(0, -1), "every persisted outcome must release the next plan");
+    assert.deepEqual(handoffMs.map(row => row.ticks), [1, 1, 1, 1], "every settled outcome releases the next plan on the first tick");
     const maxHandoffMs = Math.max(...handoffMs.map(row => row.durationMs));
     const p95HandoffMs = percentile95(handoffMs.map(row => row.durationMs));
     t.diagnostic(`synthetic task plans on ${coreTickIntervalMs}ms tick: first dispatch ${firstStartMs.toFixed(1)}ms; outcomes ${handoffMs.map(row => row.state).join(", ")}; handoff P95 ${p95HandoffMs.toFixed(1)}ms; max ${maxHandoffMs.toFixed(1)}ms`);

@@ -97,6 +97,7 @@ test("correlates Core database samples with their RPC trace and reports non-data
     jsonP95Ms: 15,
     queryCountP95: 5,
     rowsP95: 40,
+    rowsMax: 40,
     nonDatabaseP95Ms: 80,
   });
 });

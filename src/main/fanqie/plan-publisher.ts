@@ -126,7 +126,7 @@ export function createPlanFanqiePublisher(o:Options){
    const current=()=>o.available()&&generation===o.generation();
    const [waiting,jobs]:[ {runId:string;accountId:string}[],any[] ]=await Promise.all([
     o.resolveWorkflowAccount?rpc('listWorkflowAccounts').catch(()=>[]):Promise.resolve([]),
-    rpc('list'),
+    rpc('list',{pendingOnly:true}),
    ]);
    if(!current())return;
    const activeRuns=new Set(waiting.map(job=>job.runId));

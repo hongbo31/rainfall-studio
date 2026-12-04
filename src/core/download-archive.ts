@@ -4,21 +4,28 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   DownloadArchiveAccountSchema, DownloadArchiveDirectorySchema, DownloadArchiveFolderSchema,
-  type DownloadArchiveFolder, type DownloadArchiveSettings,
+  downloadArchiveFolderParts, FanqieArchiveAudioSchema, type DownloadArchiveFolder, type DownloadArchiveSettings,
+  type FanqieArchiveAudio, type FanqieArchiveAudioAttribution,
 } from "../shared/download-archive";
 import type { PlanCenterPlan, PlanCenterRun } from "../shared/plan-center";
+import type { MiguTemplate } from "../shared/migu";
 import { defaultFanqieAccountId } from "../shared/platform-accounts";
 import { safeWorkFilenameStem } from "../shared/work-analysis";
 import { workVersionTitle } from "../shared/work-versions";
-import { digest as fileDigest } from "./assets";
+import { digest as fileDigest, digestAsync as fileDigestAsync, locateAsync as locateArchiveAssetAsync } from "./assets";
 import type { Repository, Row } from "./database";
-import { downloadSupportFolders, ensureDownloadSubfolder } from "./download-filenames";
+import { downloadSupportFolders, ensureDownloadSubfolder, fanqieArchiveDirectory, fanqieArchiveParts, isDownloadFolderPart,
+  miguArchiveDirectory, miguArchiveParts, publicationDirectoryPart, safeDownloadLabel as safeName, snapshotDownloadFile, songDownloadCollisionStem, type DownloadFileSnapshot } from "./download-filenames";
+import { requireMiguTemplate } from "./migu-templates";
+import { readMiguWorkScope } from "./migu-creation-work";
 import { listPlatformConfigurations } from "./platform-config";
 import { CenterStore } from "./plan-center/storage";
 import type { Studio } from "./studio";
 
 const configurationKey = "download-archive:configuration";
 const workKey = (id: string) => "download-archive:work:" + id;
+const fanqieArchiveAudioKey = (file: string) => "download-archive:fanqie-audio-v1:" + digest(comparePath(file));
+const storedFanqieArchiveAudio = FanqieArchiveAudioSchema.extend({ identity: z.string() });
 type Configuration = DownloadArchiveSettings & { rootIdentity: string | null };
 type Placement = { subfolder: string; contents: Record<string, string> };
 type WorkArchive = {
@@ -33,28 +40,33 @@ const archiveRoles = {
   audio_A: "A", audio_B: "B", cover: "封面", cover_B: "封面 B", ...downloadSupportFolders, lyrics: "歌词",
 } as const;
 type ArchiveRole = keyof typeof archiveRoles;
-type ArchiveFile = { ext: string; sha256: string; write: (target: string) => void };
+type ArchiveFile = { ext: string; sha256: string } & ({ assetId: string } | { text: Buffer });
+type ArchiveFileOperation =
+  | { kind: "digest"; file: string; folder: DownloadArchiveFolder }
+  | { kind: "write"; target: string; material: ArchiveFile; folder: DownloadArchiveFolder };
+type ArchiveSteps<T> = Generator<ArchiveFileOperation, T, string | undefined>;
+export type PlanArchiveCheckpoint = <T>(step: () => T) => Promise<T>;
+const activeArchiveWorks = new WeakMap<Studio, Map<string, Promise<void>>>();
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const config = (repo: Repository): Configuration => repo.maybe("settings", configurationKey)?.value ?? initial;
 const comparePath = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
 
-function archiveTitleForMaterials(directory: string, baseTitle: string,
-  materials: { role: ArchiveRole; file: ArchiveFile }[]) {
+function* archiveTitleForMaterials(directory: string, folder: DownloadArchiveFolder, baseTitle: string,
+  materials: { role: ArchiveRole; file: ArchiveFile }[]): ArchiveSteps<string> {
   for (let suffix = 1; suffix < 10_000; suffix++) {
     const title = suffix === 1 ? baseTitle : `${baseTitle} (${suffix})`;
-    const conflict = materials.some(({ role, file }) => {
+    let conflict = false;
+    for (const { role, file } of materials) {
       const support = downloadSupportFolders[role as keyof typeof downloadSupportFolders];
       const target = path.join(support ? path.join(directory, support) : directory, `${title}.${file.ext}`);
-      return fs.existsSync(target) && fileDigest(target) !== file.sha256;
-    });
+      if (fs.existsSync(target) && (yield { kind: "digest", file: target, folder }) !== file.sha256) {
+        conflict = true;
+        break;
+      }
+    }
     if (!conflict) return title;
   }
   throw Error("DOWNLOAD_FILENAME_COLLISION_LIMIT");
-}
-
-function safeName(value: string, fallback: string, limit = 55) {
-  const cleaned = value.normalize("NFC").trim().replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "-");
-  return cleaned.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "").replace(/[. ]+$/u, "") || fallback;
 }
 
 export const downloadAccountPart = (account: string) => safeName(account, "音乐人账号");
@@ -81,6 +93,10 @@ export function workArchivePromptEngine(repo: Repository, workId: string, accoun
   const folders = (archive?.folders ?? []).filter(folder => folder.accountId === accountId);
   const first = folders.find(folder => folder.audioVersion === "A");
   const prompts = new Set(folders.flatMap(folder => {
+    if (folder.parents) {
+      return folder.parents[0] === fanqieArchiveDirectory && folder.promptEngine &&
+        comparePath(folder.name) === comparePath(publicationDirectoryPart(singer)) ? [folder.promptEngine] : [];
+    }
     const name = folder.audioVersion === "B" && first && comparePath(folder.name) === comparePath(first.name + "_B")
       ? first.name : folder.name;
     const prompt = downloadPromptFromFolder(name, account, singer);
@@ -115,13 +131,21 @@ export function readDownloadArchive(repo: Repository): DownloadArchiveSettings {
 }
 
 export function resolveDownloadArchiveRoot(repo: Repository) {
-  const settings = config(repo);
+  return resolveConfiguredDownloadArchiveRoot(readDownloadArchiveRootConfiguration(repo));
+}
+
+export function readDownloadArchiveRootConfiguration(repo: Repository) {
+  const { root, rootIdentity, revision } = config(repo);
+  return { root, rootIdentity, revision };
+}
+
+export function resolveConfiguredDownloadArchiveRoot(settings: Pick<Configuration, "root" | "rootIdentity">) {
   if (!settings.root) return null;
   const folder = configuredRoot(settings);
   return checkRoot(folder.root, folder.rootIdentity).root;
 }
 
-export async function saveConfiguredDownload<T extends object>(repo: Repository, filename: string, prepare: (file: string) => T | Promise<T>, folderName?: string) {
+export async function saveConfiguredDownload<T extends object>(repo: Repository, filename: string, prepare: (file: string) => T | Promise<T>, folderName?: string | readonly string[]) {
   const requireRoot = () => {
     const root = resolveDownloadArchiveRoot(repo);
     if (!root) throw Error("DOWNLOAD_ROOT_REQUIRED");
@@ -136,7 +160,8 @@ export async function saveConfiguredDownload<T extends object>(repo: Repository,
   try {
     const result = await prepare(temporary);
     const destinationRoot = requireRoot();
-    const outputRoot = folderName ? ensureDownloadSubfolder(destinationRoot, folderName) : destinationRoot;
+    const parts = typeof folderName === "string" ? [folderName].filter(Boolean) : folderName ?? [];
+    const outputRoot = parts.reduce(ensureDownloadSubfolder, destinationRoot);
     let target = path.join(outputRoot, filename);
     try { fs.copyFileSync(temporary, target, fs.constants.COPYFILE_EXCL); }
     catch (error) {
@@ -218,15 +243,61 @@ function recordingArchiveFolders(repo: Repository, accountName: string, artist: 
   };
 }
 
-function recordingFolders(repo: Repository, settings: Configuration, accountId: string, artist: Row): DownloadArchiveFolder[] {
+function publicationAccount(repo: Repository, accountId: string, provider: "fanqie" | "migu") {
   const account = repo.maybe("accounts", accountId);
-  if (!account?.name?.trim()) throw Error("DOWNLOAD_ACCOUNT_REQUIRED");
-  const names = recordingArchiveFolders(repo, account.name, artist);
-  const base = { accountId, ...configuredRoot(settings) };
+  if (account?.provider !== provider || !account.name?.trim()) throw Error("DOWNLOAD_ACCOUNT_REQUIRED");
+  const label = comparePath(publicationDirectoryPart(account.name));
+  if (repo.all("accounts").some(other => other.id !== accountId && other.provider === provider &&
+      other.name?.trim() && comparePath(publicationDirectoryPart(other.name)) === label))
+    throw Error(provider === "migu" ? "MIGU_ACCOUNT_FOLDER_AMBIGUOUS" : "DOWNLOAD_ACCOUNT_AMBIGUOUS");
+  return account;
+}
+
+function fanqieRecordingNames(first: string, second = first) {
+  const names = { A: publicationDirectoryPart(first), B: publicationDirectoryPart(second) };
+  if (comparePath(names.A) === comparePath(names.B) && first.normalize("NFC").trim() !== second.normalize("NFC").trim())
+    throw Error("DOWNLOAD_FOLDER_INVALID");
+  return names;
+}
+
+function versionFolders(base: Omit<DownloadArchiveFolder, "name" | "audioVersion">, names: { A: string; B: string }): DownloadArchiveFolder[] {
   return [
     { ...base, name: names.A, audioVersion: "A" },
     { ...base, name: names.B, audioVersion: "B" },
   ];
+}
+
+function miguRecordingFolders(accountName: string, template: Pick<MiguTemplate, "name" | "aName" | "bName">) {
+  return { parents: miguArchiveParts(accountName, template.name),
+    names: { A: publicationDirectoryPart(template.aName), B: publicationDirectoryPart(template.bName) } };
+}
+
+function frozenMiguFolders(settings: Configuration, plan: PlanCenterPlan) {
+  const snapshot = plan.workflowSnapshot;
+  const template = snapshot?.miguCreation;
+  if (!template) return;
+  const { parents, names } = miguRecordingFolders(snapshot.accountName, { ...template, name: template.templateName });
+  return versionFolders({ accountId: template.accountId, ...configuredRoot(settings), parents }, names);
+}
+
+function fanqieRecordingFolders(repo: Repository, settings: Configuration, accountId: string,
+  first: string, second?: string, promptEngine?: string, artistId?: string) {
+  const account = publicationAccount(repo, accountId, "fanqie");
+  return versionFolders({
+    accountId, ...configuredRoot(settings), parents: fanqieArchiveParts(account.name),
+    ...(promptEngine ? { promptEngine } : {}), ...(artistId ? { artistId } : {}),
+  }, fanqieRecordingNames(first, second));
+}
+
+function recordingFolders(repo: Repository, settings: Configuration, accountId: string, artist: Row): DownloadArchiveFolder[] {
+  const account = repo.maybe("accounts", accountId);
+  if (!account?.name?.trim()) throw Error("DOWNLOAD_ACCOUNT_REQUIRED");
+  if (account.provider === "fanqie") {
+    const prompt = artist.promptTemplateId ? repo.maybe("promptTemplates", artist.promptTemplateId)?.name : undefined;
+    return fanqieRecordingFolders(repo, settings, accountId, primarySinger(artist), artist.secondSinger?.name?.trim() || undefined,
+      prompt, artist.accountId === accountId ? artist.id : undefined);
+  }
+  return versionFolders({ accountId, ...configuredRoot(settings) }, recordingArchiveFolders(repo, account.name, artist));
 }
 
 export function resolveWorkDownloadFolder(repo: Repository, workId: string, version: "A" | "B" = "A") {
@@ -234,12 +305,22 @@ export function resolveWorkDownloadFolder(repo: Repository, workId: string, vers
   if (!settings.root) return undefined;
   const work = repo.maybe("works", workId);
   if (!work) return undefined;
+  const migu = readMiguWorkScope(repo, work);
+  const archive: WorkArchive | undefined = repo.maybe("settings", workKey(workId))?.value;
+  const saved = archive?.folders.findLast(folder => folder.audioVersion === version || !folder.audioVersion);
+  if (saved) return downloadArchiveFolderParts(saved);
+  if (migu) {
+    const folder = migu.run.downloadFolders?.find(entry => entry.audioVersion === version) ??
+      frozenMiguFolders(settings, migu.run.snapshot)?.find(entry => entry.audioVersion === version);
+    return folder && downloadArchiveFolderParts(folder);
+  }
   const artist = repo.maybe("accountLocalArtists", work.artistId) ?? repo.maybe("artists", work.artistId);
   if (!artist) return undefined;
   const accountId = artist.accountId && repo.maybe("accounts", artist.accountId)
     ? artist.accountId : accountFallback(repo, settings);
   if (!accountId) return undefined;
-  return recordingFolders(repo, settings, accountId, artist).find(folder => folder.audioVersion === version)?.name;
+  const folder = recordingFolders(repo, settings, accountId, artist).find(folder => folder.audioVersion === version);
+  return folder && downloadArchiveFolderParts(folder);
 }
 
 export function resolveNamedDownloadFolder(repo: Repository, musicianName: string | null, templateName: string | null) {
@@ -254,8 +335,50 @@ export function resolveNamedDownloadFolder(repo: Repository, musicianName: strin
     return singer === musicianName.trim().normalize("NFC") && (template?.name ?? null) === templateName;
   });
   if (matches.length !== 1) return undefined;
-  const artist = matches[0];
-  return recordingFolders(repo, settings, accountId, artist)[0]?.name;
+  const [folder] = recordingFolders(repo, settings, accountId, matches[0]);
+  return folder && downloadArchiveFolderParts(folder);
+}
+
+function rememberFanqieArchiveAudio(repo: Repository, value: FanqieArchiveAudio) {
+  if (!value.promptEngine && !value.artistId) return;
+  const audio = snapshotDownloadFile(value.audioFile);
+  const id = fanqieArchiveAudioKey(audio.file);
+  const prior = storedFanqieArchiveAudio.safeParse(repo.maybe("settings", id)?.value).data;
+  if (prior?.identity === audio.identity && prior.accountId === value.accountId) {
+    if (prior.promptEngine || !value.promptEngine) return;
+    value = { ...prior, promptEngine: value.promptEngine };
+  }
+  repo.save("settings", { id, value: { ...value, identity: audio.identity } });
+}
+
+export function readFanqieArchiveAudio(repo: Pick<Repository, "settingsByIds">, files: string[]) {
+  return new Map(repo.settingsByIds(files.map(fanqieArchiveAudioKey)).flatMap(row => {
+    const proof = storedFanqieArchiveAudio.safeParse(row.value).data;
+    return proof ? [[comparePath(proof.audioFile), proof] as const] : [];
+  }));
+}
+
+export function fanqieArchiveAudioAttribution(evidence: ReturnType<typeof readFanqieArchiveAudio>, audio: DownloadFileSnapshot, accountId: string) {
+  const proof = evidence.get(comparePath(audio.file));
+  return proof?.accountId === accountId && proof.identity === audio.identity ? proof : undefined;
+}
+
+export function recordFanqieArchiveAudio(studio: Pick<Studio, "mode" | "repo">, raw: unknown) {
+  if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+  const evidence = FanqieArchiveAudioSchema.parse(raw);
+  const { audioFile, accountId } = evidence;
+  const root = resolveDownloadArchiveRoot(studio.repo);
+  if (!root) throw Error("DOWNLOAD_ROOT_REQUIRED");
+  const account = publicationAccount(studio.repo, accountId, "fanqie");
+  const recording = path.parse(audioFile);
+  const [platform, accountPart, singerPart, collisionPart, ...extra] = path.relative(root, recording.dir).split(path.sep);
+  if (!path.isAbsolute(audioFile) || comparePath(audioFile) !== comparePath(path.resolve(audioFile)) ||
+      comparePath(platform) !== comparePath(fanqieArchiveDirectory) ||
+      comparePath(accountPart ?? "") !== comparePath(publicationDirectoryPart(account.name)) ||
+      !singerPart || !isDownloadFolderPart(singerPart) || extra.length ||
+      (collisionPart && songDownloadCollisionStem(collisionPart) !== recording.name) || recording.ext.toLowerCase() !== ".wav")
+    throw Error("DOWNLOAD_FOLDER_INVALID");
+  rememberFanqieArchiveAudio(studio.repo, evidence);
 }
 
 export function findRecordingArchiveArtist(repo: Repository, folders: { A: string; B: string }) {
@@ -268,7 +391,8 @@ export function findRecordingArchiveArtist(repo: Repository, folders: { A: strin
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-export function resolvePuleDownloadArchive(repo: Repository, puleAccount: Row, selectedArtist: Row, publishingAccount?: Row) {
+export function resolvePuleDownloadArchive(repo: Repository, puleAccount: Row, selectedArtist: Row, publishingAccount?: Row,
+  miguTemplate?: MiguTemplate) {
   let account = publishingAccount;
   let artist = selectedArtist;
   if (!account) {
@@ -278,19 +402,34 @@ export function resolvePuleDownloadArchive(repo: Repository, puleAccount: Row, s
     artist = puleArchiveArtist(repo, account.id, selectedArtist);
   }
   const accountName = account.name?.trim() || puleAccount.name;
-  return {
+  const archive = {
     archiveRoot: resolveDownloadArchiveRoot(repo),
     archiveFolderNames: recordingArchiveFolders(repo, accountName, artist),
   };
+  if (miguTemplate) {
+    if (miguTemplate.accountId !== account.id) throw Error("MIGU_TEMPLATE_REQUIRED");
+    const { parents, names } = miguRecordingFolders(publicationAccount(repo, account.id, "migu").name, miguTemplate);
+    return { ...archive, archiveFolderParts: { A: [...parents, names.A], B: [...parents, names.B] } };
+  }
+  if (account.provider !== "fanqie") return archive;
+  const parents = fanqieArchiveParts(publicationAccount(repo, account.id, "fanqie").name);
+  const names = fanqieRecordingNames(primarySinger(artist), artist.secondSinger?.name?.trim() || undefined);
+  const prompt = artist.promptTemplateId ? repo.maybe("promptTemplates", artist.promptTemplateId)?.name : undefined;
+  const archiveAttribution: FanqieArchiveAudioAttribution = { accountId: account.id,
+    ...(artist.accountId === account.id ? { artistId: artist.id } : {}), ...(prompt ? { promptEngine: prompt } : {}),
+  };
+  return { ...archive, archiveAttribution, archiveFolderParts: {
+    A: [...parents, names.A], B: [...parents, names.B],
+  } };
 }
 
-function configuredRoot(settings: Configuration) {
+function configuredRoot(settings: Pick<Configuration, "root" | "rootIdentity">) {
   if (!settings.root || !settings.rootIdentity) throw Error("DOWNLOAD_ROOT_UNAVAILABLE");
   return { root: settings.root, rootIdentity: settings.rootIdentity };
 }
 
 function workflowFolders(settings: Configuration, accountId: string, snapshot: PlanCenterPlan["workflowSnapshot"]): DownloadArchiveFolder[] {
-  if (!snapshot) throw Error("DOWNLOAD_ARTIST_REQUIRED");
+  if (!snapshot?.artist) throw Error("DOWNLOAD_ARTIST_REQUIRED");
   const { accountName, artist, secondSinger, template } = snapshot;
   const primaryName = downloadFolderName(accountName, artist.singer, template?.name);
   const primary = { accountId, ...configuredRoot(settings), name: primaryName };
@@ -302,10 +441,10 @@ function workflowFolders(settings: Configuration, accountId: string, snapshot: P
   ];
 }
 
-function ensureFolder(raw: DownloadArchiveFolder) {
+function ensureFolderRoot(raw: DownloadArchiveFolder) {
   const folder = DownloadArchiveFolderSchema.parse(raw);
   const { root } = checkRoot(folder.root, folder.rootIdentity);
-  if (folder.name === "." || folder.name === ".." || /[<>:"/\\|?*\u0000-\u001f]/u.test(folder.name))
+  if (!downloadArchiveFolderParts(folder).every(isDownloadFolderPart))
     throw Error("DOWNLOAD_FOLDER_INVALID");
   try {
     const info = fs.lstatSync(root);
@@ -319,21 +458,58 @@ function ensureFolder(raw: DownloadArchiveFolder) {
   }
 }
 
+function ensureFolder(folder: DownloadArchiveFolder) {
+  const root = ensureFolderRoot(folder);
+  try { return downloadArchiveFolderParts(folder).reduce(ensureDownloadSubfolder, root); }
+  catch (error) {
+    if (error instanceof Error && error.message === "DOWNLOAD_FOLDER_INVALID") throw error;
+    throw Error("DOWNLOAD_FOLDER_UNAVAILABLE");
+  }
+}
+
 export function preparePlanDownloads(repo: Repository, plan: PlanCenterPlan): DownloadArchiveFolder[] {
   const settings = config(repo);
   if (!settings.root) {
-    if (plan.workflow?.graph || plan.material.source === "pule_prompt" ||
+    if (plan.workflow?.downloadTarget || plan.workflow?.graph || plan.material.source === "pule_prompt" ||
         (plan.material.source === "creation" && (plan.outputs.music || plan.outputs.cover)))
       throw Error("DOWNLOAD_ROOT_REQUIRED");
     return [];
   }
-  if (plan.workflow?.graph) {
-    const folders = workflowFolders(settings, plan.workflow.accountId, plan.workflowSnapshot);
+  const workflow = plan.workflow;
+  const target = workflow?.downloadTarget;
+  if (target?.platform === "migu") {
+    const account = publicationAccount(repo, target.accountId, "migu");
+    const frozen = frozenMiguFolders(settings, plan);
+    if (frozen) {
+      for (const folder of frozen) ensureFolder(folder);
+      return frozen;
+    }
+    const template = requireMiguTemplate(repo, target.accountId, target.templateId);
+    const { parents, names } = miguRecordingFolders(account.name, template);
+    const folders = versionFolders({ accountId: account.id, ...configuredRoot(settings),
+      parents }, names);
     for (const folder of folders) ensureFolder(folder);
     return folders;
   }
+  const fanqieAccountId = target?.platform === "fanqie" ? target.accountId :
+    workflow?.publications?.find(publication => publication.platform === "fanqie")?.accountId ??
+    (workflow?.graph && repo.maybe("accounts", workflow.accountId)?.provider === "fanqie" ? workflow.accountId : undefined);
+  if (fanqieAccountId) {
+    const snapshot = plan.workflowSnapshot;
+    if (!snapshot?.artist) throw Error("DOWNLOAD_ARTIST_REQUIRED");
+    const artist = repo.maybe("accountLocalArtists", plan.artistId);
+    const folders = fanqieRecordingFolders(repo, settings, fanqieAccountId, snapshot.artist.singer, snapshot.secondSinger?.name,
+      snapshot.template?.name, artist?.accountId === fanqieAccountId ? artist.id : undefined);
+    for (const folder of folders) ensureFolder(folder);
+    return folders;
+  }
+  if (workflow?.graph) {
+    const folders = workflowFolders(settings, workflow.accountId, plan.workflowSnapshot);
+    for (const folder of folders) ensureFolderRoot(folder);
+    return folders;
+  }
   const accountIds = new Set(plan.publishTargets.filter(target => target.enabled).map(target => target.accountId));
-  if (plan.workflow) accountIds.add(plan.workflow.accountId);
+  if (workflow) accountIds.add(workflow.accountId);
   if (plan.fanqie) accountIds.add(plan.fanqie.accountId ?? defaultFanqieAccountId);
   if (!accountIds.size) {
     const artistAccountId = repo.maybe("accountLocalArtists", plan.artistId)?.accountId;
@@ -347,15 +523,95 @@ export function preparePlanDownloads(repo: Repository, plan: PlanCenterPlan): Do
     if (!artist) throw Error("DOWNLOAD_ARTIST_REQUIRED");
     return recordingFolders(repo, settings, accountId, artist);
   });
-  for (const folder of folders) ensureFolder(folder);
+  for (const folder of folders) {
+    if (folder.parents) ensureFolder(folder);
+    else ensureFolderRoot(folder);
+  }
   return folders;
 }
 
-function writeOnce(file: string, sha256: string, write: () => void) {
-  try { write(); }
+function* writeOnce(target: string, material: ArchiveFile, folder: DownloadArchiveFolder): ArchiveSteps<void> {
+  try { yield { kind: "write", target, material, folder }; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw Error("DOWNLOAD_WRITE_FAILED"); }
-  const info = fs.lstatSync(file);
-  if (!info.isFile() || info.isSymbolicLink() || fileDigest(file) !== sha256) throw Error("DOWNLOAD_FILE_CONFLICT");
+  const info = fs.lstatSync(target);
+  if (!info.isFile() || info.isSymbolicLink() ||
+    (yield { kind: "digest", file: target, folder }) !== material.sha256) throw Error("DOWNLOAD_FILE_CONFLICT");
+}
+
+// The writer keeps ownership of archive checkpoints. Only file effects yield,
+// so both the transactional callers and async RPCs share the same recovery logic.
+function runArchiveSteps<T>(s: Studio, steps: ArchiveSteps<T>) {
+  let next = steps.next();
+  while (!next.done) {
+    let digest: string | undefined;
+    try {
+      const operation = next.value;
+      if (operation.kind === "digest") digest = fileDigest(operation.file);
+      else {
+        const { target, material } = operation;
+        if ("assetId" in material) fs.copyFileSync(s.locate(material.assetId).file, target, fs.constants.COPYFILE_EXCL);
+        else fs.writeFileSync(target, material.text, { flag: "wx" });
+      }
+    } catch (error) {
+      next = steps.throw(error);
+      continue;
+    }
+    next = steps.next(digest);
+  }
+  return next.value;
+}
+
+async function runArchiveStepsAsync<T>(s: Studio, steps: ArchiveSteps<T>, resume: PlanArchiveCheckpoint, complete?: () => void) {
+  const advance = (step: () => IteratorResult<ArchiveFileOperation, T>) => resume(() => {
+    const result = step();
+    if (result.done) complete?.();
+    return result;
+  });
+  let next = await advance(() => steps.next());
+  while (!next.done) {
+    let digest: string | undefined;
+    try {
+      const operation = next.value;
+      if (operation.kind === "digest") {
+        const { file, folder } = operation;
+        assertArchiveParent(file, folder);
+        const before = fs.lstatSync(file, { bigint: true });
+        if (!before.isFile() || before.isSymbolicLink()) throw Error("DOWNLOAD_FILE_CONFLICT");
+        digest = await fileDigestAsync(file);
+        assertArchiveParent(file, folder);
+        const after = fs.lstatSync(file, { bigint: true });
+        if (!after.isFile() || after.isSymbolicLink() || before.dev !== after.dev || before.ino !== after.ino ||
+          before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs)
+          throw Error("DOWNLOAD_FILE_CONFLICT");
+      } else {
+        const { target, material, folder } = operation;
+        const source = "assetId" in material ? await locateArchiveAssetAsync(s, material.assetId) : undefined;
+        const { writing } = await resume(() => {
+          assertArchiveParent(target, folder);
+          // Submit the write under the checked scope and await it outside the Core writer.
+          const writing = "text" in material
+            ? fs.promises.writeFile(target, material.text, { flag: "wx" })
+            : fs.promises.copyFile(source!.file, target, fs.constants.COPYFILE_EXCL);
+          return { writing };
+        });
+        await writing;
+        assertArchiveParent(target, folder);
+      }
+    } catch (error) {
+      next = await advance(() => steps.throw(error));
+      continue;
+    }
+    next = await advance(() => steps.next(digest));
+  }
+  return next.value;
+}
+
+function assertArchiveParent(file: string, folder: DownloadArchiveFolder) {
+  checkRoot(folder.root, folder.rootIdentity);
+  const parent = path.dirname(file);
+  const info = fs.lstatSync(parent);
+  if (!info.isDirectory() || info.isSymbolicLink() || comparePath(fs.realpathSync.native(parent)) !== comparePath(parent))
+    throw Error("DOWNLOAD_FOLDER_INVALID");
 }
 
 function archiveFiles(s: Studio, work: Row) {
@@ -365,21 +621,24 @@ function archiveFiles(s: Studio, work: Row) {
     if (!id) continue;
     const asset = s.get("assets", id);
     if (!/^[a-z0-9]{1,10}$/u.test(asset.ext) || !/^[a-f0-9]{64}$/u.test(asset.sha256)) throw Error("DOWNLOAD_ASSET_INVALID");
-    files.set(role, { ext: asset.ext, sha256: asset.sha256,
-      write: target => fs.copyFileSync(s.locate(id).file, target, fs.constants.COPYFILE_EXCL) });
+    files.set(role, { ext: asset.ext, sha256: asset.sha256, assetId: id });
   }
   const companionText = work.parameters?.voice === "instrumental" ? work.prompt : work.lyrics;
   if (typeof companionText === "string" && companionText.trim()) {
     const text = Buffer.from("\uFEFF" + companionText.replace(/\r\n?|\n/gu, "\r\n"), "utf8");
-    files.set("lyrics", { ext: "txt", sha256: digest(text),
-      write: target => fs.writeFileSync(target, text, { flag: "wx" }) });
+    files.set("lyrics", { ext: "txt", sha256: digest(text), text });
   }
   return files;
 }
 
 const archiveFolderKey = (folder: DownloadArchiveFolder) => digest([
   comparePath(folder.root), folder.rootIdentity, folder.accountId, folder.audioVersion ?? "",
+  ...(folder.parents ? [comparePath(downloadArchiveFolderParts(folder).join("/"))] : []),
 ].join("\0"));
+
+const archiveDestinationKey = (folder: DownloadArchiveFolder) => [
+  comparePath(downloadArchiveFolderParts(folder).join("/")), folder.accountId, folder.audioVersion ?? "",
+].join("\0");
 
 function archiveVersions(work: Row, specific: DownloadArchiveFolder["audioVersion"]): ("A" | "B")[] {
   if (specific) {
@@ -397,18 +656,96 @@ function currentFolders(settings: Configuration, folders: DownloadArchiveFolder[
   if (!settings.root) throw Error("DOWNLOAD_ROOT_REQUIRED");
   const location = configuredRoot(settings);
   return [...new Map(folders.map(folder => [
-    comparePath(folder.name) + "\0" + folder.accountId, { ...folder, ...location },
+    archiveDestinationKey(folder), { ...folder, ...location },
   ])).values()];
 }
 
 export function archivePlanWorkDownloads(s: Studio, run: PlanCenterRun, workId: string, verifyExisting = false) {
+  return runArchiveSteps(s, archivePlanSteps(s, run, workId, verifyExisting));
+}
+
+/** Only expose the exact recording and sidecars produced for this run's A/B folders. */
+export function miguGeneratedArchive(s: Studio, run: PlanCenterRun, workId: string) {
+  const work = s.get("works", workId);
+  const archived: WorkArchive | undefined = s.repo.maybe("settings", workKey(workId))?.value;
+  const files = archiveFiles(s, work);
+  return (run.downloadFolders ?? []).flatMap(folder => {
+    if (folder.parents?.[0] !== miguArchiveDirectory || !folder.audioVersion) return [];
+    const directory = path.join(folder.root, ...downloadArchiveFolderParts(folder));
+    const audio = files.get(folder.audioVersion === "B" ? "audio_B" : "audio_A");
+    if (!audio) return [];
+    const cover = folder.audioVersion === "B" ? files.get("cover_B") ?? files.get("cover") : files.get("cover");
+    const lyrics = files.get("lyrics");
+    const materials = new Map([audio, cover, lyrics].flatMap(file => file ? [[file.ext, file.sha256] as const] : []));
+    const result = (archived?.files ?? []).flatMap(file => {
+      if (comparePath(path.dirname(file)) !== comparePath(directory)) return [];
+      const sha256 = materials.get(path.extname(file).slice(1).toLowerCase());
+      return sha256 ? [{ file, sha256 }] : [];
+    });
+    if (!result.some(file => file.sha256 === audio.sha256)) throw Error("MIGU_WORKFLOW_MATERIALS_CHANGED");
+    return result;
+  });
+}
+
+async function withArchiveWork<T>(s: Studio, workId: string, run: () => Promise<T>) {
+  const active = activeArchiveWorks.get(s) ?? new Map<string, Promise<void>>();
+  activeArchiveWorks.set(s, active);
+  let occupied: Promise<void> | undefined;
+  while ((occupied = active.get(workId))) await occupied;
+  if (s.closing) throw Error("DOWNLOAD_ARCHIVE_CHANGED");
+  let release!: () => void;
+  active.set(workId, new Promise<void>(resolve => { release = resolve; }));
+  try { return await run(); }
+  finally {
+    active.delete(workId);
+    release();
+  }
+}
+
+export async function archivePlanWorkDownloadsAsync(s: Studio, run: PlanCenterRun, workId: string,
+  verifyExisting: boolean, checkpoint: PlanArchiveCheckpoint, assertOwner: () => void, complete?: () => void) {
+  return withArchiveWork(s, workId, () => {
+    const guard = guardArchiveWork(s, workId, checkpoint, assertOwner);
+    return runArchiveStepsAsync(s, archivePlanSteps(s, run, workId, verifyExisting, true), guard.resume, complete);
+  });
+}
+
+function guardArchiveWork(s: Studio, workId: string, checkpoint: PlanArchiveCheckpoint, assertOwner: () => void,
+  scope?: (work: Row) => unknown) {
+  let expectedInputs: string | undefined;
+  let expectedArchive: string | undefined;
+  const archiveStamp = () => digest(JSON.stringify(s.repo.maybe("settings", workKey(workId))?.value ?? null));
+  const assertCurrent = () => {
+    if (s.closing) throw Error("DOWNLOAD_ARCHIVE_CHANGED");
+    assertOwner();
+    const work = s.get("works", workId);
+    const files = [...archiveFiles(s, work)].map(([role, file]) => [role, file.sha256, file.ext, "assetId" in file ? file.assetId : undefined]);
+    const inputs = digest(JSON.stringify([config(s.repo), work.artistId, work.title, work.alternateTitle, files, scope?.(work)]));
+    if (expectedInputs !== undefined && (inputs !== expectedInputs || archiveStamp() !== expectedArchive))
+      throw Error("DOWNLOAD_ARCHIVE_CHANGED");
+    expectedInputs ??= inputs;
+  };
+  const resume: PlanArchiveCheckpoint = step => checkpoint(() => {
+    assertCurrent();
+    const result = step();
+    expectedArchive = archiveStamp();
+    return result;
+  });
+  return { resume, assertCurrent };
+}
+
+function* archivePlanSteps(s: Studio, run: PlanCenterRun, workId: string, verifyExisting: boolean, ownsArchive = false): ArchiveSteps<string[]> {
   if (s.mode !== "production") return [];
+  if (run.snapshot.workflowSnapshot?.miguCreation) {
+    const scope = readMiguWorkScope(s.repo, s.get("works", workId));
+    if (scope?.run.id !== run.id) throw Error("PLAN_WORK_SCOPE");
+  }
   const settings = config(s.repo);
   const folders = run.downloadFolders?.length
     ? currentFolders(settings, run.downloadFolders)
-    : preparePlanDownloads(s.repo, run.snapshot);
+    : frozenMiguFolders(settings, run.snapshot) ?? preparePlanDownloads(s.repo, run.snapshot);
   if (!folders.length) return [];
-  const files = archiveWorkDownloads(s, workId, folders, verifyExisting);
+  const files = yield* archiveWorkSteps(s, workId, folders, verifyExisting, ownsArchive);
   if (!run.downloadFolders?.length || run.downloadFolders.some(folder => !usesConfiguredRoot(folder, settings))) {
     const store = new CenterStore(s.repo);
     const current = store.get("run", run.id);
@@ -418,19 +755,27 @@ export function archivePlanWorkDownloads(s: Studio, run: PlanCenterRun, workId: 
 }
 
 export function archiveWorkDownloads(s: Studio, workId: string, folders: DownloadArchiveFolder[] = [], verifyExisting = false) {
+  return runArchiveSteps(s, archiveWorkSteps(s, workId, folders, verifyExisting));
+}
+
+function* archiveWorkSteps(s: Studio, workId: string, folders: DownloadArchiveFolder[],
+  verifyExisting = false, ownsArchive = false): ArchiveSteps<string[]> {
   if (s.mode !== "production") return [];
+  if (!ownsArchive && activeArchiveWorks.get(s)?.has(workId)) throw Error("DOWNLOAD_ARCHIVE_BUSY");
   const previous: WorkArchive | undefined = s.repo.maybe("settings", workKey(workId))?.value;
   const destinations = currentFolders(config(s.repo), folders.length ? folders : previous?.folders ?? []);
   if (!destinations.length) return [];
   const associated = [...new Map(
-    [...(previous?.folders ?? []), ...destinations].map(folder => [comparePath(path.join(folder.root, folder.name)) + "\0" + folder.accountId, folder]),
+    [...(previous?.folders ?? []), ...destinations].map(folder => [
+      comparePath(folder.root) + "\0" + archiveDestinationKey(folder), folder,
+    ]),
   ).values()];
   const work = s.get("works", workId);
   const assets = archiveFiles(s, work);
   const fingerprint = digest(JSON.stringify([destinations, work.title, work.alternateTitle,
     [...assets].map(([role, { ext, sha256 }]) => [role, ext, sha256])]));
   const directories = [...new Map(destinations.map(folder => {
-    const directory = ensureDownloadSubfolder(ensureFolder(folder), folder.name);
+    const directory = ensureFolder(folder);
     return [comparePath(directory) + "\0" + (folder.audioVersion ?? ""), { directory, folder }];
   })).values()];
   if (!verifyExisting && previous?.fingerprint === fingerprint && previous.files.every(file => fs.existsSync(file)))
@@ -440,38 +785,46 @@ export function archiveWorkDownloads(s: Studio, workId: string, folders: Downloa
   const files: string[] = [];
   const persist = (mark = "") => s.repo.save("settings", { id: workKey(workId),
     value: { folders: associated, fingerprint: mark, files, placements, legacyFolders: [...legacyFolders] } satisfies WorkArchive });
-  const save = (file: ArchiveFile, target: string) => {
-    writeOnce(target, file.sha256, () => file.write(target));
+  function* save(file: ArchiveFile, target: string, folder: DownloadArchiveFolder): ArchiveSteps<string> {
+    yield* writeOnce(target, file, folder);
     files.push(target);
-  };
-  const saveFlatOrReuse = (file: ArchiveFile, target: string) => {
-    if (fs.existsSync(target) && fileDigest(target) === file.sha256) {
+    return target;
+  }
+  const placementKey = (folderKey: string, version: "A" | "B", title: string) =>
+    digest(JSON.stringify([folderKey, version, title]));
+  function* saveFlatOrReuse(file: ArchiveFile, target: string, folder: DownloadArchiveFolder,
+    usesVersionPlacement?: (path: string) => boolean): ArchiveSteps<string> {
+    if (fs.existsSync(target) && (yield { kind: "digest", file: target, folder }) === file.sha256) {
       files.push(target);
-      return;
+      return target;
     }
     // A/B singer folders each need their own companion files, even when the content hash matches.
     const targetDirectory = comparePath(path.resolve(path.dirname(target)));
-    const old = previous?.files.find(candidate =>
-      comparePath(path.resolve(path.dirname(candidate))) === targetDirectory &&
-      path.extname(candidate).slice(1).toLowerCase() === file.ext &&
-      fs.existsSync(candidate) && fileDigest(candidate) === file.sha256);
-    if (old) {
-      files.push(old);
-      return;
+    for (const candidate of previous?.files ?? []) {
+      if (comparePath(path.resolve(path.dirname(candidate))) === targetDirectory &&
+        path.extname(candidate).slice(1).toLowerCase() === file.ext &&
+        (!usesVersionPlacement || usesVersionPlacement(candidate)) &&
+        fs.existsSync(candidate) && (yield { kind: "digest", file: candidate, folder }) === file.sha256) {
+        files.push(candidate);
+        return candidate;
+      }
     }
     if (fs.existsSync(target)) {
       const parsed = path.parse(target);
       target = path.join(parsed.dir, `${parsed.name} ${file.sha256.slice(0, 8)}${parsed.ext}`);
     }
-    save(file, target);
-  };
+    return yield* save(file, target, folder);
+  }
   persist();
   for (const { directory, folder } of directories) {
     const folderKey = archiveFolderKey(folder);
+    // Migu's lyric intake must not treat a generation style description as the song's lyrics.
+    const archiveLyricCompanion = folder.parents?.[0] !== miguArchiveDirectory || work.parameters?.voice !== "instrumental";
     if (legacyFolders.has(folderKey)) {
       const title = safeName(work.title, "作品", 100);
       const targets: { role: ArchiveRole; file: ArchiveFile; target: string }[] = [];
       for (const [role, file] of assets) {
+        if (role === "lyrics" && !archiveLyricCompanion) continue;
         if (folder.audioVersion && (role === "audio_A" || role === "audio_B") && role !== "audio_" + folder.audioVersion) continue;
         const target = path.join(directory, title + "_" + archiveRoles[role] + "_" + file.sha256.slice(0, 12) + "." + file.ext);
         targets.push({ role, file, target });
@@ -481,35 +834,43 @@ export function archiveWorkDownloads(s: Studio, workId: string, folders: Downloa
         : targets.some(({ target }) => fs.existsSync(target));
       // Reuse the paths referenced by existing recordings. Restored downloads use their own song titles.
       if (hasLegacyFiles) {
-        for (const { file, target } of targets) save(file, target);
+        for (const { file, target } of targets) yield* save(file, target, folder);
         continue;
       }
       legacyFolders.delete(folderKey);
     }
     for (const version of archiveVersions(work, folder.audioVersion)) {
+      const usesVersionPlacement = folder.parents ? (candidate: string) =>
+        !!previous?.placements?.[placementKey(folderKey, version, path.parse(candidate).name)] : undefined;
       const audio: ArchiveRole = version === "A" ? "audio_A" : "audio_B";
       const cover: ArchiveRole = version === "B" && assets.has("cover_B") ? "cover_B" : "cover";
       const roles: ArchiveRole[] = [audio, cover, "certificate", "rights", "video", "lyrics"];
       const materials = roles.flatMap(role => {
+        if (role === "lyrics" && !archiveLyricCompanion) return [];
         const file = assets.get(role);
         return file ? [{ role, file }] : [];
       });
       if (!materials.length) continue;
       const baseTitle = safeWorkFilenameStem(workVersionTitle({ title: work.title, alternateTitle: work.alternateTitle }, audio));
-      const title = archiveTitleForMaterials(directory, baseTitle, materials);
-      const key = digest(JSON.stringify([folderKey, version, title]));
-      const existing = placements[key];
+      const title = yield* archiveTitleForMaterials(directory, folder, baseTitle, materials);
+      const key = placementKey(folderKey, version, title);
       const contents = Object.fromEntries(materials.map(({ role, file }) => [role === cover ? "cover" : role, file.ext + ":" + file.sha256]));
-      // Each recording version and its companions share the account/singer/template directory.
+      // Each recording version and its companions share their resolved publication directory.
       // writeOnce reuses identical content and fails closed on an unexpected conflict.
       const output = directory;
       placements[key] = { subfolder: "", contents };
       persist();
+      let audioFile: string | undefined;
       for (const { role, file } of materials) {
         const support = downloadSupportFolders[role as keyof typeof downloadSupportFolders];
         const target = support ? ensureDownloadSubfolder(output, support) : output;
-        saveFlatOrReuse(file, path.join(target, title + "." + file.ext));
+        const saved = yield* saveFlatOrReuse(file, path.join(target, title + "." + file.ext), folder, usesVersionPlacement);
+        if (role === audio) audioFile = saved;
       }
+      if (audioFile && folder.parents?.[0] === fanqieArchiveDirectory)
+        rememberFanqieArchiveAudio(s.repo, { audioFile, accountId: folder.accountId,
+          ...(folder.promptEngine ? { promptEngine: folder.promptEngine } : {}),
+          ...(folder.artistId ? { artistId: folder.artistId } : {}) });
     }
   }
   persist(fingerprint);
@@ -521,31 +882,85 @@ function usesConfiguredRoot(folder: DownloadArchiveFolder, settings: Configurati
 }
 
 export function archivePublicationDownloads(s: Studio, selections: { workId: string; accountId: string | null }[]) {
+  runArchiveSteps(s, archivePublicationSteps(s, selections));
+}
+
+function* archivePublicationSteps(s: Studio, selections: { workId: string; accountId: string | null }[]): ArchiveSteps<void> {
   const settings = config(s.repo);
   if (s.mode !== "production" || !settings.root) return;
   for (const { workId, accountId } of selections) {
     if (!accountId) continue;
-    const work = s.get("works", workId);
-    const previous: WorkArchive | undefined = s.repo.maybe("settings", workKey(workId))?.value;
-    const known = previous?.folders.filter(folder => folder.accountId === accountId) ?? [];
-    const current = known.filter(folder => usesConfiguredRoot(folder, settings));
-    // Retain the singer names from the plan when the download directory changes.
-    const singers = new Map([...known, ...current].flatMap(folder => folder.audioVersion ? [[folder.audioVersion, folder] as const] : []));
-    let folders: DownloadArchiveFolder[];
-    if (singers.size) folders = [...singers.values()].map(folder => ({ ...folder, ...configuredRoot(settings) }));
-    else {
-      const artist = s.repo.maybe("accountLocalArtists", work.artistId) ?? s.repo.maybe("artists", work.artistId);
-      if (!artist) continue;
-      folders = recordingFolders(s.repo, settings, accountId, artist);
-    }
-    archiveWorkDownloads(s, workId, folders);
+    yield* archivePublicationWork(s, settings, workId, accountId);
   }
 }
 
-export function archiveFanqieDownloads(s: Studio, raw: unknown) {
+function publicationFolders(s: Studio, settings: Configuration, workId: string, accountId: string) {
+  const work = s.get("works", workId);
+  const previous: WorkArchive | undefined = s.repo.maybe("settings", workKey(workId))?.value;
+  const known = previous?.folders.filter(folder => folder.accountId === accountId) ?? [];
+  const current = known.filter(folder => usesConfiguredRoot(folder, settings));
+  // Retain the singer names from the plan when the download directory changes.
+  const singers = new Map([...known, ...current].flatMap(folder => folder.audioVersion ? [[folder.audioVersion, folder] as const] : []));
+  if (singers.size) return [...singers.values()].map(folder => ({ ...folder, ...configuredRoot(settings) }));
+  const frozen = current.at(-1) ?? known.at(-1);
+  if (frozen) return [{ ...frozen, ...configuredRoot(settings) }];
+  const artist = s.repo.maybe("accountLocalArtists", work.artistId) ?? s.repo.maybe("artists", work.artistId);
+  if (artist) return recordingFolders(s.repo, settings, accountId, artist);
+}
+
+function* archivePublicationWork(s: Studio, settings: Configuration, workId: string, accountId: string, ownsArchive = false): ArchiveSteps<void> {
+  const folders = publicationFolders(s, settings, workId, accountId);
+  if (folders?.length) yield* archiveWorkSteps(s, workId, folders, false, ownsArchive);
+}
+
+export async function archiveFanqieDownloads(s: Studio, raw: unknown, checkpoint: PlanArchiveCheckpoint) {
   const { accountId, workIds } = z.strictObject({ accountId: z.uuid(), workIds: z.array(z.uuid()).min(1).max(50) }).parse(raw);
-  archivePublicationDownloads(s, workIds.map(workId => ({ workId, accountId })));
+  const assertCurrent = await archivePublicationDownloadsAsync(s, workIds.map(workId => ({ workId, accountId })), checkpoint);
+  await checkpoint(assertCurrent);
   return true;
+}
+
+export async function archivePublicationDownloadsAsync(s: Studio, selections: { workId: string; accountId: string | null }[],
+  checkpoint: PlanArchiveCheckpoint, guards?: { beforeArchive: () => void; work: (work: Row) => void }) {
+  const selected = new Map<string, { workId: string; accountId: string }>();
+  for (const { workId, accountId } of selections)
+    if (accountId) selected.set(workId + ":" + accountId, { workId, accountId });
+  const accountIds = [...new Set([...selected.values()].map(selection => selection.accountId))];
+  const getScope = () => {
+    if (s.closing) throw Error("DOWNLOAD_ARCHIVE_CHANGED");
+    const accounts = accountIds.map(id => {
+      const account = s.repo.maybe("accounts", id);
+      return { id, name: account?.name, provider: account?.provider };
+    });
+    return { settings: config(s.repo), accounts };
+  };
+  const batch = await checkpoint(() => {
+    guards?.beforeArchive();
+    return getScope();
+  });
+  const batchStamp = digest(JSON.stringify(batch));
+  const assertBatch = () => {
+    if (digest(JSON.stringify(getScope())) !== batchStamp) throw Error("DOWNLOAD_ARCHIVE_CHANGED");
+  };
+  if (s.mode !== "production" || !batch.settings.root) return assertBatch;
+  const completed = new Map<string, () => void>();
+  for (const { workId, accountId } of selected.values()) {
+    await withArchiveWork(s, workId, async () => {
+      const accountName = batch.accounts.find(account => account.id === accountId)?.name ?? "";
+      const scope = (work: Row) => {
+        guards?.work(work);
+        const artist = s.repo.maybe("accountLocalArtists", work.artistId) ?? s.repo.maybe("artists", work.artistId);
+        return artist && recordingArchiveFolders(s.repo, accountName, artist);
+      };
+      const guard = guardArchiveWork(s, workId, checkpoint, assertBatch, scope);
+      await runArchiveStepsAsync(s, archivePublicationWork(s, batch.settings, workId, accountId, true), guard.resume);
+      completed.set(workId, guard.assertCurrent);
+    });
+  }
+  return () => {
+    assertBatch();
+    for (const assertCurrent of completed.values()) assertCurrent();
+  };
 }
 
 export function archiveImportedCertificate(s: Studio, workId: string) {
@@ -553,9 +968,9 @@ export function archiveImportedCertificate(s: Studio, workId: string) {
   const settings = config(s.repo);
   if (!settings.root) return [];
   const previous: WorkArchive | undefined = s.repo.maybe("settings", workKey(workId))?.value;
-  const savedVersionFolders = previous?.folders.filter(folder => folder.audioVersion) ?? [];
-  if (savedVersionFolders.length) return archiveWorkDownloads(s, workId, savedVersionFolders.map(folder => ({ ...folder, ...configuredRoot(settings) })));
-  const accountId = previous?.folders[0]?.accountId ?? accountFallback(s.repo, settings);
+  const savedFolders = previous?.folders ?? [];
+  if (savedFolders.length) return archiveWorkDownloads(s, workId, savedFolders.map(folder => ({ ...folder, ...configuredRoot(settings) })));
+  const accountId = accountFallback(s.repo, settings);
   if (!accountId) return [];
   const { artistId } = s.get("works", workId);
   const artist = s.repo.maybe("accountLocalArtists", artistId) ?? s.repo.maybe("artists", artistId);

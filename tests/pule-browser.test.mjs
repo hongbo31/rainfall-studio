@@ -3,7 +3,7 @@ import filesystem from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,8 +17,9 @@ import { headlessChromiumOptions, launchHeadlessChromium } from "../scripts/lib/
 const output = path.resolve("output/pule-browser-test/automation.cjs");
 await build({
   stdin: { resolveDir: process.cwd(), contents: [
-    'export { createPuleBrowserJobs, readPlanPuleWave } from "./src/main/pule-browser";',
+    'export { createPuleBrowserJobs, stagePlanPuleWave } from "./src/main/pule-browser";',
     'export { runPuleBrowser, readPuleBrowserReceipt } from "./src/main/pule-browser-page";',
+    'export { receivePuleWave } from "./src/main/pule-wav-transfer";',
     'export { PlatformBrowserSessions, accountBrowserDirectory } from "./src/main/browser-accounts";',
     'export { ApiCredentials } from "./src/main/api-credentials";',
     'export { puleCreateUrl } from "./src/shared/pule-browser";',
@@ -26,7 +27,7 @@ await build({
   ].join("\n") },
   outfile: output, bundle: true, platform: "node", format: "cjs", packages: "external",
 });
-const { createPuleBrowserJobs, readPlanPuleWave, runPuleBrowser, readPuleBrowserReceipt, puleCreateUrl, PlatformBrowserSessions, accountBrowserDirectory,
+const { createPuleBrowserJobs, stagePlanPuleWave, receivePuleWave, runPuleBrowser, readPuleBrowserReceipt, puleCreateUrl, PlatformBrowserSessions, accountBrowserDirectory,
   ApiCredentials, platformAccountLoginUrl, platformPageUrls }
   = createRequire(import.meta.url)(output);
 const html = await fs.readFile(new URL("./fixtures/pule-browser.html", import.meta.url), "utf8");
@@ -86,8 +87,41 @@ async function waitFor(read, description) {
   assert.fail("timed out waiting for " + description);
 }
 
+for (const instrumental of [false, true]) {
+  test(`谱乐直启结构歌词 ${instrumental ? "instrumental" : "vocal"}`, async t => {
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const f = await fixture(t, browser, { readyCreationShell: true, noGenerationPrice: true, pairPromptDelay: 220 });
+    const lyrics = "[Verse 1 | 慢板 | 中阮 | 弱]\n歌词~‿∧\n\n[Interlude · 过门]\n（收声）\n> 还有一行...";
+    const request = { ...f.input, title: "《雨夜未归人》", alternateTitle: "《夜灯》", style: "复古民谣，木吉他",
+      lyrics: lyrics.replaceAll("\n", "\r\n"), instrumental };
+    await f.jobs.start(request);
+    await f.jobs.start(request);
+    await waitFor(() => {
+      const job = f.jobs.status()[0];
+      assert.ok(["running", "completed"].includes(job.status), JSON.stringify({ job, events: f.events }));
+      return f.events.some(event => event.startsWith("generate:"));
+    }, "fixture generation click").catch(error => {
+      assert.fail(error.message + ": " + JSON.stringify({ job: f.jobs.status()[0], events: f.events }));
+    });
+    const sent = instrumental ? "" : lyrics;
+    assert.deepEqual(f.events.filter(event => event.startsWith("generate:")), [
+      `generate:雨夜未归人|${sent}|复古民谣 木吉他|${instrumental ? "instrumental" : "vocal"}`,
+    ]);
+    const completed = await f.wait("completed");
+    assert.equal(f.opened, 1);
+    assert.deepEqual(completed.chargeAttempts, [{ kind: "generation" }]);
+    assert.equal(f.events.filter(event => event === "make-click").length, 1);
+    assert.equal(f.events.filter(event => event === "pair-confirmed").length, 1);
+    assert.deepEqual(completed.files.map(file => file.name), ["雨夜未归人.wav", "夜灯.wav"]);
+    const archived = Buffer.from(instrumental ? "复古民谣 木吉他" : request.lyrics, "utf8");
+    assert.deepEqual(await Promise.all(completed.files.map(file => fs.readFile(file.lyrics.path))), [archived, archived]);
+  });
+}
+
 async function fixture(t, browser, options = {}) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "rainfall-pule-"));
+  const temp = await fs.realpath(os.tmpdir());
+  const root = await fs.mkdtemp(path.join(temp, "rainfall-pule-"));
   const audioPath = path.join(root, "cover.wav");
   const downloadRoot = path.join(root, "configured-downloads");
   const singers = { A: "陈白狐", B: "小川" };
@@ -189,10 +223,12 @@ async function fixture(t, browser, options = {}) {
       return { accountName: "谱乐测试账号", gender: options.scopeGender ?? "female",
         timbre: options.missingVoice ? "未配置的音色" : "小川",
         archiveRoot: options.noDownloadDirectory ? null : downloadRoot, archiveFolderNames, singers,
+        archiveFolderParts: options.archiveFolderParts, archiveAttribution: options.archiveAttribution, songType: options.songType,
         coverProfile: options.noCoverProfile ? null : { ...coverProfile, ...(coverImage && { modelId: coverImage.modelId }) },
         coverResolution: options.coverResolution };
     },
     credentials,
+    recordFanqieAudio: options.recordFanqieAudio,
     withPage: async (accountId, signal, run) => {
       opened++;
       const taskPage = await context.newPage();
@@ -227,7 +263,7 @@ async function fixture(t, browser, options = {}) {
   t.after(async () => {
     await jobs.close();
     await context.close();
-    assert.equal(path.dirname(root), path.resolve(os.tmpdir()));
+    assert.equal(path.dirname(root), temp);
     await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
   });
   const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(),
@@ -258,6 +294,48 @@ async function fixture(t, browser, options = {}) {
     changeWorkspace() { workspace++; },
   };
 }
+
+test("谱乐直启把两版纯音乐保存到番茄账号下的同一歌手目录", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const archivedAudio = [];
+  const archiveAttribution = { accountId: randomUUID(), artistId: randomUUID(), promptEngine: "运行时提示词" };
+  const parts = ["番茄音乐", "素素", "陈白狐"];
+  const f = await fixture(t, browser, { readyCreationShell: true, noGenerationPrice: true, pairPromptDelay: 220,
+    archiveFolderParts: { A: parts, B: parts }, archiveAttribution,
+    recordFanqieAudio: async recording => { archivedAudio.push(recording); } });
+  await f.jobs.start({ ...f.input, lyrics: "", alternateTitle: "夜灯", instrumental: true });
+  const completed = await f.wait("completed");
+  const directory = path.join(f.downloadRoot, ...parts);
+  assert.deepEqual(completed.files.map(file => file.path), [
+    path.join(directory, "雨夜未归人.wav"), path.join(directory, "夜灯.wav"),
+  ]);
+  assert.deepEqual(archivedAudio, completed.files.map(file => ({ ...archiveAttribution, audioFile: file.path })));
+  assert.ok(completed.files.every(file => path.dirname(file.cover.path) === directory && path.dirname(file.lyrics.path) === directory));
+});
+
+test("谱乐直启按咪咕模板分开保存两版录音，并拦截已变动的曲目类型", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const parents = ["咪咕音乐", "发布账号", "纯音乐模板"];
+  const archiveFolderParts = { A: [...parents, "第一版目录"], B: [...parents, "第二版目录"] };
+  const f = await fixture(t, browser, { readyCreationShell: true, noGenerationPrice: true, pairPromptDelay: 220,
+    songType: "instrumental", archiveFolderParts });
+  const publication = { platform: "migu", accountId: randomUUID(), templateId: randomUUID() };
+  await assert.rejects(f.jobs.start({ ...f.input, publication }), /MIGU_TEMPLATE_CHANGED/);
+  assert.equal(f.opened, 0);
+  await f.jobs.start({ ...f.input, publication, instrumental: true, lyrics: "", alternateTitle: "夜灯" });
+  const completed = await f.wait("completed");
+  assert.deepEqual(completed.files.map(file => file.path), [
+    path.join(f.downloadRoot, ...archiveFolderParts.A, "雨夜未归人.wav"),
+    path.join(f.downloadRoot, ...archiveFolderParts.B, "夜灯.wav"),
+  ]);
+  assert.ok(completed.files.every(file => path.dirname(file.cover.path) === path.dirname(file.path)));
+  for (const file of completed.files) {
+    assert.equal(file.lyrics, undefined);
+    await assert.rejects(fs.stat(file.path.replace(/\.wav$/u, ".txt")), { code: "ENOENT" });
+  }
+});
 
 test("谱乐新版制作表单填写标题、保留正确声线并完成一轮", async t => {
   const browser = await launchHeadlessChromium(chromium);
@@ -442,43 +520,96 @@ test("谱乐拒绝 WAV 下载额度时保留原回执并停止自动重试", asy
   assert.deepEqual(f.requests, []);
 });
 
-test("任务中心 WAV 导入使用谱乐浏览器的 80 MiB 上限", async t => {
+test("谱乐内嵌播放响应按块写入原始 WAV", async t => {
+  const parent = await fs.realpath(os.tmpdir());
+  const root = await fs.mkdtemp(path.join(parent, "rainfall-inline-wave-"));
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(async () => {
+    await browser.close();
+    assert.equal(path.dirname(await fs.realpath(root)), parent);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const context = await browser.newContext({ acceptDownloads: true });
+  const page = await context.newPage();
+  const origin = new URL(puleCreateUrl).origin;
+  const media = "https://storage.googleapis.com/fixture-original.wav";
+  const pcm = Buffer.alloc(2 * 1024 * 1024 + 48, 0x5a);
+  wave(100).copy(pcm);
+  pcm.writeUInt32LE(pcm.length - 8, 4);
+  pcm.writeUInt32LE(pcm.length - 44, 40);
+  await context.route("**/*", route => {
+    const request = route.request();
+    if (request.url() === puleCreateUrl) return route.fulfill({ contentType: "text/html", body: "<html></html>" });
+    if (request.method() === "POST" && request.url() === origin + "/api/music/v2/wav/make")
+      return route.fulfill({ json: { code: 200, data: media } });
+    if (request.url() === media) return route.fulfill({ contentType: "audio/wav", body: pcm });
+    return route.abort();
+  });
+  await page.goto(puleCreateUrl);
+  const target = path.join(root, "original.wav");
+  let proof;
+  await receivePuleWave(page, {
+    songId: "original-a", preparedSongId: "original-a", deadline: performance.now() + 10_000, poll: 20,
+    guard: () => {}, receiving: () => {},
+    click: () => page.evaluate(async () => {
+      const response = await fetch("/api/music/v2/wav/make", { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ songId: "original-a" }) });
+      const { data } = await response.json();
+      window.open(data, "_blank");
+    }),
+    async save(file) { proof = await stagePlanPuleWave(file, target, () => {}); },
+  });
+  assert.deepEqual(proof, { bytes: pcm.length, sha256: createHash("sha256").update(pcm).digest("hex") });
+  assert.deepEqual(await fs.readFile(target), pcm);
+  assert.deepEqual(await fs.readdir(root), ["original.wav"]);
+});
+
+test("任务中心原始 WAV 以文件方式接收到 250 MB", async t => {
   const parent = await fs.realpath(os.tmpdir());
   const root = await fs.mkdtemp(path.join(parent, "rainfall-plan-wave-size-"));
   t.after(async () => {
     assert.equal(path.dirname(await fs.realpath(root)), parent);
     await fs.rm(root, { recursive: true, force: true });
   });
-  const readWave = (size, guard) => readPlanPuleWave({
+  const stageWave = (size, target, guard) => stagePlanPuleWave({
     async saveAs(file) {
       const prefix = wave(100);
-      prefix.writeUInt32LE(size - 8, 4);
+      const riffEnd = size - size % 2;
+      prefix.writeUInt32LE(riffEnd - 8, 4);
       prefix.writeUInt16LE(2, 22);
       prefix.writeUInt32LE(48_000, 24);
       prefix.writeUInt32LE(192_000, 28);
       prefix.writeUInt16LE(4, 32);
-      prefix.writeUInt32LE(size - 44, 40);
+      prefix.writeUInt32LE(riffEnd - 44, 40);
       await fs.writeFile(file, prefix, { flag: "wx" });
       await fs.truncate(file, size);
     },
-  }, root, guard);
+  }, target, guard);
 
-  await t.test("接受超过 50 MiB 的 275 秒立体声 WAV", async () => {
-    const size = 44 + 275 * 192_000;
-    const bytes = await readWave(size, async () => {});
-    assert.equal(bytes.length, size);
-    assert.equal(bytes.readInt16LE(44), 100);
+  const accepted = path.join(root, "accepted.wav");
+  await t.test("接收正好 250,000,000 字节的 WAV 并核对内容哈希", async () => {
+    const size = 250_000_000;
+    const proof = await stageWave(size, accepted, async () => {});
+    assert.equal((await fs.stat(accepted)).size, size);
+    const hash = createHash("sha256");
+    for await (const chunk of filesystem.createReadStream(accepted)) hash.update(chunk);
+    assert.deepEqual(proof, { bytes: size, sha256: hash.digest("hex") });
+    const file = await fs.open(accepted, "r");
+    try {
+      const prefix = Buffer.alloc(46);
+      await file.read(prefix);
+      assert.equal(prefix.readInt16LE(44), 100);
+    } finally { await file.close(); }
   });
 
-  await t.test("拒绝超过 80 MiB 的 WAV", async () => {
-    await assert.rejects(readWave(80 * 1024 * 1024 + 4, () => assert.fail("超限 WAV 不应进入导入")), {
-      message: "PULE_AUDIO_SIZE",
-    });
+  await t.test("拒绝比 250 MB 多一字节的 WAV 并清理临时文件", async () => {
+    await assert.rejects(stageWave(250_000_001, path.join(root, "rejected.wav"),
+      () => assert.fail("超限 WAV 不应进入导入")), { message: "MUSIC_DOWNLOAD_SIZE_LIMIT" });
+    assert.deepEqual(await fs.readdir(root), ["accepted.wav"]);
   });
-  assert.deepEqual(await fs.readdir(root), []);
 });
 
-test("a stalled WAV transfer times out after ten minutes even if cancellation never settles", async t => {
+test("a stalled WAV transfer times out after twenty minutes even if cancellation never settles", async t => {
   const parent = await fs.realpath(os.tmpdir());
   const root = await fs.mkdtemp(path.join(parent, "rainfall-pule-transfer-"));
   t.after(async () => {
@@ -487,13 +618,13 @@ test("a stalled WAV transfer times out after ten minutes even if cancellation ne
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let temporary, finish, cancelled = 0;
-  const transfer = readPlanPuleWave({
+  const transfer = stagePlanPuleWave({
     saveAs: file => { temporary = file; return new Promise(resolve => { finish = resolve; }); },
     cancel: () => { cancelled++; return new Promise(() => {}); },
-  }, root, () => assert.fail("a timed out transfer cannot be imported"));
+  }, path.join(root, "expired.wav"), () => assert.fail("a timed out transfer cannot be imported"));
   const outcome = transfer.then(() => "saved", error => error.message);
   await Promise.resolve();
-  t.mock.timers.tick(10 * 60_000 - 1);
+  t.mock.timers.tick(20 * 60_000 - 1);
   await Promise.resolve();
   assert.equal(cancelled, 0);
   t.mock.timers.tick(1);
@@ -1040,7 +1171,8 @@ test("谱乐 uses the selected publishing account and artist independently of it
   await build({
     entryPoints: ["src/core/index.ts"], outfile: coreFile, bundle: true, platform: "node", format: "cjs", packages: "external",
   });
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "rainfall-pule-scope-"));
+  const temp = await fs.realpath(os.tmpdir());
+  const root = await fs.mkdtemp(path.join(temp, "rainfall-pule-scope-"));
   const core = new Worker(`
     const { parentPort, workerData } = require("node:worker_threads");
     process.argv[2] = workerData.root;
@@ -1053,17 +1185,22 @@ test("谱乐 uses the selected publishing account and artist independently of it
   `, { eval: true, workerData: { root, coreFile } });
   t.after(async () => {
     await core.terminate();
-    assert.equal(path.dirname(root), path.resolve(os.tmpdir()));
+    assert.equal(path.dirname(root), temp);
     await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
   });
   assert.deepEqual(await once(core, "message"), [{ ready: true }]);
   async function request(method, input = {}) {
     const id = randomUUID();
-    const response = once(core, "message");
+    const response = new Promise(resolve => {
+      const receive = message => {
+        if (message.id !== id) return;
+        core.off("message", receive);
+        resolve(message.result);
+      };
+      core.on("message", receive);
+    });
     core.postMessage({ id, method, input });
-    const [message] = await response;
-    assert.equal(message.id, id);
-    return message.result;
+    return response;
   }
   const call = async (method, input) => {
     const result = await request(method, input);
@@ -1093,6 +1230,7 @@ test("谱乐 uses the selected publishing account and artist independently of it
     assert.equal(scope.coverResolution, 1440);
     assert.deepEqual(scope.singers, { A: "陈白狐", B: "陈天狐" });
     assert.deepEqual(scope.archiveFolderNames, { A: "素素_陈白狐_未关联提示词", B: "素素_陈天狐_未关联提示词" });
+    assert.deepEqual(scope.archiveFolderParts, { A: ["番茄音乐", "素素", "陈白狐"], B: ["番茄音乐", "素素", "陈天狐"] });
   }
   const defaultScope = await call("internal.puleBrowser.scope", { accountId: accounts[0].id, artistId: artist.id });
   assert.deepEqual(defaultScope.singers, { A: "陈白狐", B: "陈天狐" });
@@ -1128,6 +1266,25 @@ test("谱乐 uses the selected publishing account and artist independently of it
   assert.equal((await request("internal.puleBrowser.scope", input)).error?.code, "REVISION_CONFLICT");
   assert.deepEqual((await call("internal.sunoCnBrowser.coverScope", { coverImage: choice })).coverProfile, { ...expected, expectedRevision: 2 });
   assert.equal((await call("generationConfig.read")).roles.image, profile.id);
+  const migu = await addAccount("咪咕:账号", "migu"), otherMigu = await addAccount("另一咪咕账号", "migu");
+  const prompt = await call("promptLibrary.save", { id: randomUUID(), name: "咪咕纯音乐", content: "隔离提示词", expectedRevision: null });
+  const template = await call("migu.templates.save", { accountId: migu.id, name: "器乐", promptTemplateId: prompt.id,
+    language: "中文", instrumental: true, genres: ["流行"], copyrightScope: "全球", copyrightProofPath: null,
+    creatorDeclaration: "AI工具原创生成", aName: "一版", bName: "二版" });
+  const miguPublication = { platform: "migu", accountId: migu.id, templateId: template.id };
+  for (const [method, accountId] of [
+    ["internal.puleBrowser.scope", accounts[0].id], ["internal.sunoCnBrowser.scope", sunoAccount.id],
+  ]) {
+    const scope = await call(method, { accountId, artistId: artist.id, publication: miguPublication });
+    assert.equal(scope.songType, "instrumental");
+    assert.deepEqual(scope.singers, { A: "陈白狐", B: "陈天狐" });
+    assert.deepEqual(scope.archiveFolderParts, {
+      A: ["咪咕音乐", "咪咕-账号", "器乐", "一版"], B: ["咪咕音乐", "咪咕-账号", "器乐", "二版"],
+    });
+    assert.equal((await request(method, { accountId, artistId: artist.id,
+      publication: { ...miguPublication, accountId: otherMigu.id },
+    })).error?.code, "MIGU_TEMPLATE_REQUIRED");
+  }
   const wrongAccount = await request("internal.puleBrowser.scope", { accountId: publication.id, artistId: artist.id });
   assert.equal(wrongAccount.error?.code, "PULE_ACCOUNT_REQUIRED");
   const wrongPlatform = await request("internal.puleBrowser.scope", {

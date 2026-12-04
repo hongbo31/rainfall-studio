@@ -16,9 +16,14 @@ type QueryDemand = {
   timeout?: ReturnType<typeof setTimeout>;
 };
 
-export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: { key?: string; interval?: number }) {
+export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
+  key?: string;
+  interval?: number;
+  keepErrorUntilSuccess?: boolean;
+}) {
   const key = options?.key ?? load;
   const interval = options?.interval ?? 4000;
+  const keepErrorUntilSuccess = options?.keepErrorUntilSuccess ?? false;
   const [result, setResult] = useState<{ key: typeof key; value?: T; error?: unknown }>();
   const trigger = useRef<(() => Promise<void>) | undefined>(undefined);
   useEffect(() => {
@@ -79,7 +84,7 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: { k
       }
       activeReads++;
       demands.add(demand);
-      clearReadError();
+      if (!keepErrorUntilSuccess) clearReadError();
       armTimeout(demand);
       const startedAt = performance.now();
       const scheduled = scheduleRendererQuery(key, load, demand.automatic);
@@ -170,7 +175,7 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: { k
         pending = undefined;
       }
     };
-  }, [key, load, interval]);
+  }, [key, load, interval, keepErrorUntilSuccess]);
   const refresh = useCallback(() => trigger.current?.() ?? Promise.resolve(), []);
   const current = load && result?.key === key ? result : undefined;
   return { value: current?.value, error: current?.error, loading: !!load && current?.value === undefined && !current?.error, refresh };

@@ -45,6 +45,7 @@ export function localMusicians(data: Data, selectedId?: string) {
 }
 export const names: Record<string, string> = {
   fanqie: "番茄音乐",
+  migu: "咪咕音乐",
   netease: "网易云音乐",
   qishui: "汽水音乐",
   qqmusic: "QQ 音乐",

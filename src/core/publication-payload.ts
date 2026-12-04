@@ -26,7 +26,7 @@ export function publicationPayload(s: Studio, w: Row) {
   };
   const audio = asset(w.selectedAudioVariant==="B"?"audio_B":"audio_A", "AUDIO"),
     cover = asset("cover", "COVER"),
-    l = s.lyricService().forWork(w);
+    l = s.lyricService().forWork(w, { includeHistory: false });
   if (w.config?.voice !== "instrumental") {
     if (!l.cleaned.trim()) warnings.push("LYRICS_MISSING");
     if (!l.alignmentConfirmed) warnings.push("LYRICS_AUDIO_MATCH_UNCONFIRMED");

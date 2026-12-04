@@ -171,3 +171,89 @@ test("Plan Center tick synchronization re-reads only scheduler-selected runs", t
   assert.deepEqual(snapshot.stageAttempts.map(row => row.id), [stageId]);
   assert.deepEqual(service.synchronizationSnapshot([]), { runs: [], items: [], stageAttempts: [] });
 });
+
+test("cold Plan Center recovery does not decode terminal history", t => {
+  const queries = [];
+  const repo = new Repository(":memory:", sample => queries.push(sample));
+  t.after(() => repo.close());
+  const now = "2026-12-02T00:00:00.000Z";
+  const service = new PlanCenterService(repo, { now: () => now, recoverDispatching: false });
+  const plan = service.save({ plan: {
+    id: randomUUID(), title: "Synthetic recovery plan", artistId: randomUUID(), enabled: false,
+    schedule: { kind: "daily", localTime: "09:00" }, count: 1, theme: "synthetic",
+    material: { source: "manual" }, text: {},
+    music: { route: "manual", versionPolicy: "first" }, publishTargets: [],
+  }, expectedRevision: null });
+
+  const insert = repo.db.prepare("INSERT INTO settings(id,data) VALUES(?,?)");
+  const add = (kind, value) => {
+    const id = `plan-center:${kind}:${value.id}`;
+    insert.run(id, JSON.stringify({ id, value }));
+  };
+  const historyCount = 10_000;
+  repo.transaction(() => {
+    for (let index = 0; index < historyCount; index++) {
+      const runId = `recovered-history-${index}`;
+      const itemId = `${runId}:item`;
+      add("run", { id: runId, planId: plan.id, planRevision: plan.revision, snapshot: plan,
+        summaryHash: "fixture", requestId: runId, source: "manual", state: "completed",
+        stopRequested: false, createdAt: now, updatedAt: now });
+      add("stage", { id: `${runId}:stage`, runId, itemId, stage: "materials", ordinal: 1,
+        idempotencyKey: runId, requestHash: runId, state: "succeeded", createdAt: now, updatedAt: now });
+      add("publish", { id: `${runId}:publish`, runId, itemId, platform: "fixture",
+        accountId: "account", bindingId: "binding", ordinal: 1, idempotencyKey: runId,
+        requestHash: runId, state: "published", createdAt: now, updatedAt: now });
+      add("album", { id: `${runId}:album`, planId: plan.id, createdByRunId: runId,
+        platform: "fixture", accountId: "account", selectionHash: runId,
+        selection: { mode: "new", title: "Synthetic album" }, state: "bound", createdAt: now, updatedAt: now });
+    }
+  });
+
+  queries.length = 0;
+  const startedAt = performance.now();
+  new PlanCenterService(repo, { now: () => now });
+  const decoded = queries.reduce((total, sample) => total + sample.rows, 0);
+  t.diagnostic(`Cold recovery decoded ${decoded} rows in ${(performance.now() - startedAt).toFixed(2)}ms against ${historyCount} terminal runs and ${historyCount * 3} associated records`);
+  assert.equal(decoded, 0, "terminal history cannot affect recovery");
+});
+
+test("cold recovery resumes active local archives and reconciles dispatches for terminal owners", t => {
+  const repo = new Repository(":memory:");
+  t.after(() => repo.close());
+  const now = "2026-12-02T00:00:00.000Z";
+  const service = new PlanCenterService(repo, { now: () => now, recoverDispatching: false });
+  const plan = service.save({ plan: {
+    id: randomUUID(), title: "Legacy recovery plan", artistId: randomUUID(), enabled: false,
+    schedule: { kind: "daily", localTime: "09:00" }, count: 1,
+    material: { source: "manual" }, text: {},
+    music: { route: "manual", versionPolicy: "first" }, publishTargets: [],
+  }, expectedRevision: null });
+  const save = (kind, value) => repo.save("settings", { id: `plan-center:${kind}:${value.id}`, value });
+  const read = (kind, id) => repo.get("settings", `plan-center:${kind}:${id}`).value;
+  const clock = { createdAt: now, updatedAt: now };
+  const run = (id, state, stopRequested = false) => ({ id, planId: plan.id, planRevision: plan.revision,
+    snapshot: plan, summaryHash: "fixture", requestId: id, source: "manual", state, stopRequested, ...clock });
+  save("run", run("active", "waiting"));
+  save("run", run("terminal", "completed"));
+  save("run", run("stopping", "stopping", true));
+  const dispatch = { itemId: "item", ordinal: 1, idempotencyKey: "dispatch", requestHash: "fixture", state: "dispatching", ...clock };
+  save("stage", { ...dispatch, id: "active-archive", runId: "active", stage: "materials" });
+  save("stage", { ...dispatch, id: "terminal-archive", runId: "terminal", stage: "materials" });
+  save("stage", { ...dispatch, id: "lyric-dispatch", runId: "active", stage: "lyric_write" });
+  save("publish", { ...dispatch, id: "publish", runId: "terminal", platform: "fixture",
+    accountId: "account", bindingId: "album" });
+  save("album", { id: "album", planId: plan.id, createdByRunId: "terminal", platform: "fixture",
+    accountId: "account", selectionHash: "fixture", selection: { mode: "new", title: "Synthetic album" },
+    state: "dispatching", ...clock });
+
+  new PlanCenterService(repo, { now: () => now });
+  assert.equal(read("run", "stopping").state, "stopped");
+  assert.equal(read("run", "terminal").state, "completed");
+  assert.equal(read("stage", "active-archive").state, "dispatching");
+  assert.equal(read("stage", "lyric-dispatch").state, "dispatching");
+  for (const [kind, id] of [["stage", "terminal-archive"], ["publish", "publish"], ["album", "album"]]) {
+    const row = read(kind, id);
+    assert.equal(row.state, "unknown");
+    assert.equal(row.reason, "RESTART_RECONCILE_REQUIRED");
+  }
+});

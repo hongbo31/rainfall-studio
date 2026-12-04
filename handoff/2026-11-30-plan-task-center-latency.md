@@ -6,7 +6,7 @@
 
 ## 现场证据
 
-- 用户授权读取本地数据库和数据目录。本轮只读检查的实例为 `http://127.0.0.1:60100/`，通过运行进程确认数据根 `<源码目录>-browser-dev\data`，SQLite 为 `production\library.sqlite`；没有写库、删除或移动数据、重跑任务、操作可见 UI 或重启现有进程。
+- 用户授权读取本地数据库和数据目录。本轮只读检查的实例为 `http://127.0.0.1:60100/`，通过运行进程确认数据根 `../rainfall-studio-browser-dev\data`，SQLite 为 `production\library.sqlite`；没有写库、删除或移动数据、重跑任务、操作可见 UI 或重启现有进程。
 - Plan Center 现场快照约有 26 个计划、369 个 run、918 个 item、1,293 个阶段；Publication Task 有 3 个定义、89 个 run。中心表的定向 SQLite 查询中位耗时为约 0.01–2.60ms，显示 SQL 本身不足以解释用户观察到的数秒等待。
 - 现场共有 106 个 stopped run（其中 90 个带 `stopRequested`）和 67 个 blocked run；原 `tickPlanCenter` 每秒从完整列表中遍历非 completed/failed 的历史记录。旧 stopped/blocked run 会增加解析和筛选负担。
 - Core 使用单一队列串行运行 IPC 和每秒 tick；慢 tick 运行时前台请求不能抢占它。计划任务时间线显示手动启动后约 2.35 秒创建首个子 run、再约 1 秒进入执行阶段；计划间隔为约 0.1 秒，低于 3 秒目标。外部作词、音乐生成和素材核验阶段单次耗时为数分钟，和 UI 响应/调度延迟是不同问题。

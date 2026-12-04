@@ -13,8 +13,10 @@ const { outputFiles } = buildSync({
   bundle: true, write: false, platform: "node", packages: "external", format: "cjs",
 });
 const mod = { exports: {} };
-compileFunction(outputFiles[0].text, ["module", "exports", "require"])(mod, mod.exports, createRequire(import.meta.url));
-const { isFanqieDirectoryDisconnectedBeforeUpload: checkpoint } = mod.exports;
+compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
+  mod, mod.exports, createRequire(import.meta.url), path.join(import.meta.dirname, ".."),
+);
+const { isFanqieDirectoryDisconnectedBeforeUpload: checkpoint, isFanqieDirectoryCleanupOnlyFailure: cleanupOnly } = mod.exports;
 const issue = "FANQIE_BROWSER_CONNECTION_REQUIRED";
 const defaultAccountId = "ea76a486-a79d-4ee7-aa4d-c68e4577f975";
 
@@ -64,8 +66,13 @@ test("accepts a disconnected record for every song in the first upload round", t
 
 test("recognizes a pre-upload disconnect when the batch will generate an unsigned contract", t => {
   const f = fixture(t);
+  delete f.run.prepareContract;
+  f.run.snapshot.workflow.publications[0].fanqieBatch = { limit: 10, signContract: false };
   f.saveBatch({ ...f.batch, prepareContracts: true, requireSecurityVerification: true });
   assert.equal(checkpoint(f.root, f.run), true);
+  f.run.snapshot.workflow.publications[0].fanqieBatch.signContract = true;
+  assert.equal(checkpoint(f.root, f.run), false, "a journal for a different signing preference cannot release the plan");
+  f.run.snapshot.workflow.publications[0].fanqieBatch.signContract = false;
   f.saveJob({ ...f.jobs[0], pending: "first-step:confirm-upload" });
   assert.equal(checkpoint(f.root, f.run), false);
 });
@@ -74,6 +81,25 @@ test("finds legacy default-account journals when plan snapshots lack account has
   const f = fixture(t, { accountId: defaultAccountId, frozenHashes: false });
   f.saveBatch({ ...f.batch, active: { ...f.batch.active, signContract: undefined, contractPrepared: false } });
   assert.equal(checkpoint(f.root, f.run), true);
+});
+
+test("legacy cleanup uses the frozen signing preference and receipt scope from the original round", t => {
+  const f = fixture(t);
+  const target = f.run.snapshot.workflow.publications[0];
+  target.fanqieBatch = { limit: 10, signContract: false };
+  delete f.run.prepareContract;
+  const reason = "FANQIE_DOWNLOAD_CLEANUP_FAILED";
+  const run = { ...f.run, reason };
+  const batch = { ...f.batch, issue: reason, active: { signContract: false },
+    items: [{ state: "uploaded", workId: "70001" }] };
+  f.saveBatch(batch);
+  assert.equal(cleanupOnly(f.root, run), true);
+  f.saveBatch({ ...batch, active: { signContract: true } });
+  assert.equal(cleanupOnly(f.root, run), false);
+  f.saveBatch({ ...batch, configurationHash: "c".repeat(64) });
+  assert.equal(cleanupOnly(f.root, run), false);
+  f.saveBatch({ ...batch, prepareContracts: true });
+  assert.equal(cleanupOnly(f.root, run), false);
 });
 
 test("ignores upload receipts from a different batch or account", t => {

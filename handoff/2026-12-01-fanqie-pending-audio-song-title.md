@@ -154,16 +154,23 @@
 
 ### Trace 定位
 
-- 附件 JSONL 共 81 条事件，扫描 24 首，其中 23 首材料就绪，1 首某首歌曲因缺封面被排除。
+- 附件 JSONL 共 81 条事件，扫描 24 首，其中 23 首材料就绪，1 首《棉被蒙住的呼吸深度睡眠安神催眠曲》因缺封面被排除。
 - 23 首分别在 `directory:materials` 阶段命中 `FANQIE_AUDIO_JOB_PENDING`，每首 `matchingJobCount=1`；没有进入上传表单，`directory:batch-selection.batchSize=0`。
 - 本次没有任何 `directory:pending-receipt:auto-*` 事件。说明这次运行没有执行自动核对/释放分支；旧任务仍由主目录上传 broker 的活动 `uploads/*.json` 读取，尚未归档到 `uploads/opening-history/`。Trace 只给歌曲名和计数，没有写账户状态目录或 job 文件名。
 - 对照当前源码，自动释放分支在新一轮 `start()` 才执行；此日志属于未带该分支/文件 SHA 兜底的运行版本，或未经过新分支的旧执行路径。不能仅凭该 trace 判断 23 首的官网回执都不存在。
 
 ### 本地素材定位
 
-在配置的下载目录确认 23 首素材均有 WAV、TXT 和 JPG 文件。
+使用用户之前给出的 `配置的音乐目录` 只读搜索，23 首素材的 WAV、TXT、JPG 均可找到，分布在：
+
+- 歌手目录 1：15 首，含用户明确列举的前 5 首。
+- 歌手目录 2：1 首该批作品。
+- 歌手目录 3：3 首。
+- 歌手目录 4：3 首。
+- 歌手目录 5：1 首该批作品。
 
 ### 当前不能做的操作
 
 - `%LOCALAPPDATA%\RainfallStudioLauncher\verified-desktop.json` 不存在。项目规则要求通过该指针确定 production `dataRoot`；trace 未包含物理路径，故不能猜测账户 broker 目录或改写活动回执。
 - 未归档任何任务、未启动客户端、未重跑/重传歌曲。需恢复当前 `verified-desktop.json` 后，逐首核对官网回执和 job 范围，再执行安全归档。
+

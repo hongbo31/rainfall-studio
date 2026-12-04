@@ -1,4 +1,4 @@
-import type { FanqieDownloadBatch } from "../../shared/fanqie-downloads";
+import { isFanqieRecycledRejection, type FanqieDownloadBatch } from "../../shared/fanqie-downloads";
 import type { PlanWorkflowPublicationTarget } from "../../shared/plan-center";
 import type { FanqieUploadBroker } from "./upload-broker";
 
@@ -16,6 +16,7 @@ type Options = {
   generation: () => number;
 };
 const emptyReason = "FANQIE_DOWNLOADS_EMPTY";
+const noLocalAudio = "FANQIE_DOWNLOAD_AUDIO_NOT_FOUND";
 const failedReason = "FANQIE_DIRECTORY_RUN_FAILED";
 const cleanupPending = "FANQIE_DOWNLOAD_CLEANUP_PENDING";
 const reasonOf = (error: unknown) => error instanceof Error && /^[A-Z0-9_]{1,120}$/.test(error.message)
@@ -57,11 +58,17 @@ function outcome(batch: FanqieDownloadBatch) {
     return { state: "blocked", reason: pendingReceipts.length ? "FANQIE_AUDIO_JOB_PENDING" : duplicateAudio.length ? "FANQIE_DUPLICATE_AUDIO_PENDING" : batch.issue ?? "FANQIE_RECONCILIATION_REQUIRED", reasonDetail: pendingDetail };
   const review = batch.items.find(item => item.state === "needs_review");
   if (review) return { state: "blocked", reason: pendingReceipts.length ? "FANQIE_AUDIO_JOB_PENDING" : duplicateAudio.length ? "FANQIE_DUPLICATE_AUDIO_PENDING" : review.issue ?? batch.issue ?? "FANQIE_RECONCILIATION_REQUIRED", reasonDetail: pendingDetail };
-  const issue = batch.issue ?? batch.items.find(item => item.state === "failed")?.issue;
-  if (issue || batch.items.some(item => item.state === "failed"))
+  const failed = batch.items.find(item => item.state === "failed" && !isFanqieRecycledRejection(item));
+  const issue = batch.issue ?? failed?.issue;
+  if (issue || failed)
     return { state: "failed", reason: issue ?? failedReason };
-  const hasUploaded = batch.items.some(item => item.state === "uploaded");
-  if (hasUploaded) return { state: "completed", reason: batch.cleanupPending ? cleanupPending : undefined };
+  const uploaded = batch.items.filter(item => item.state === "uploaded").length;
+  const rejected = batch.items.filter(isFanqieRecycledRejection).length;
+  if (uploaded) return {
+    state: "completed", reason: batch.cleanupPending ? cleanupPending : undefined,
+    ...(rejected ? { reasonDetail: `已确认投稿 ${uploaded} 首，番茄拒绝并回收 ${rejected} 首。` } : {}),
+  };
+  if (rejected) return { state: "failed", reason: "FANQIE_ALL_SONGS_REJECTED" };
   return { state: "stopped", reason: emptyReason };
 }
 
@@ -151,7 +158,8 @@ export function createPlanFanqieDirectoryPublisher(options: Options) {
       } catch (error) {
         const reason = reasonOf(error);
         if (["FANQIE_BROWSER_BUSY", "WORKSPACE_CHANGED", "STOP_REQUESTED"].includes(reason)) return;
-        result = { state: reason === emptyReason ? "stopped" : "failed", reason };
+        if (reason === noLocalAudio) result = { state: "completed", reason };
+        else result = { state: reason === emptyReason ? "stopped" : "failed", reason };
       }
       if (current()) await call("record", { ...scope, ...result });
     } catch {/* The next pump retries this run without holding other run queues. */}

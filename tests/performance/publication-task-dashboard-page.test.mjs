@@ -26,10 +26,14 @@ test("task-center page reads 50 of 10k definitions without full-prefix API reads
   for (let index = 0; index < count; index++) {
     const taskId = `task-${String(index).padStart(5, "0")}`;
     const planId = `plan-${String(index).padStart(5, "0")}`;
+    const runId = `task-run-${index}`;
+    const startedAt = "2026-12-02T00:00:00.000Z";
     rows.push(
       { id: `plan-center:plan:${planId}`, value: { id: planId, title: index === count - 1 ? "唯一关联计划词条" : `合成计划 ${index}` } },
       { id: `publication-task:definition:${taskId}`, value: { id: taskId, title: `合成任务 ${String(index).padStart(5, "0")}`,
         enabled: true, deleted: false, steps: [{ kind: "plans", planIds: [planId] }] } },
+      { id: `publication-task:run:${runId}`, value: { id: runId, taskId, startedAt, updatedAt: startedAt,
+        state: index % 2 === 0 ? "completed" : "failed", linked: [], logs: [] } },
     );
   }
   rows.push({ id: `publication-task:definition:task-${count}`, value: {
@@ -43,7 +47,8 @@ test("task-center page reads 50 of 10k definitions without full-prefix API reads
 
   const service = new PublicationTaskService(repo, {
     now: () => new Date("2026-12-02T00:00:00.000Z"), plans: () => [], scheduledPlanConflicts: () => [],
-    startPlan: () => null, observePlan: () => undefined, stopPlan: () => {}, observePublication: () => ({ state: "completed", detail: "" }),
+    startPlan: () => null, observePlanState: () => undefined, observePlan: () => undefined,
+    stopPlan: () => {}, observePublication: () => ({ state: "completed", detail: "" }),
   });
   const legacy = repo.settingsByPrefix("publication-task:definition:");
   assert.equal(legacy.length, count + 1, "the compatibility prefix read still includes the deleted definition");
@@ -72,6 +77,36 @@ test("task-center page reads 50 of 10k definitions without full-prefix API reads
   assert.equal(match.total, 1);
   assert.equal(match.tasks[0].task.id, "task-09999");
   assert.equal(definitionPrefixReads, 0);
+
+  const reads = [];
+  t.mock.method(repo, "reportQuery", observation => reads.push(observation));
+  const filteredStartedAt = performance.now();
+  const filtered = service.listPage({ query: "", status: "completed", page: 200, pageSize: 50 });
+  const filteredElapsed = performance.now() - filteredStartedAt;
+  const filteredRows = reads.reduce((sum, sample) => sum + sample.rows, 0);
+  assert.equal(filtered.total, 5_000);
+  assert.equal(filtered.page, 100);
+  assert.equal(filtered.tasks.length, 50);
+  assert.equal(filtered.tasks[0].task.id, "task-09900");
+  assert.equal(filtered.tasks.at(-1).task.id, "task-09998");
+  assert.ok(filtered.tasks.every(row => row.run.state === "completed"));
+  t.diagnostic(`synthetic 10k task definitions/runs, completed filter: Core ${filteredElapsed.toFixed(2)}ms, decoded ${filteredRows} rows`);
+  assert.equal(filteredRows, 100, "the status filter should decode just 50 definitions and their selected runs");
+
+  repo.save("settings", { id: "plan-center:run:unrelated-active", value: {
+    id: "unrelated-active", planId: "unrelated-plan", state: "running", stopRequested: false,
+  } });
+  const activeSamples = [];
+  for (let sample = 0; sample < 7; sample++) {
+    reads.length = 0;
+    const started = performance.now();
+    const page = service.listPage({ query: "", status: "completed", page: 100, pageSize: 50 });
+    activeSamples.push(performance.now() - started);
+    assert.equal(page.total, 5000);
+    assert.equal(page.tasks[0].task.id, "task-09900");
+    assert.equal(reads.reduce((sum, sample) => sum + sample.rows, 0), 100);
+  }
+  t.diagnostic(`with an unrelated active plan: status-page median ${activeSamples.sort((a, b) => a - b)[3].toFixed(2)}ms, 100 decoded rows`);
 
   const pageSamples = [];
   const legacySamples = [];

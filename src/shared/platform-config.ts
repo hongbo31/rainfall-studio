@@ -8,6 +8,7 @@ export const publicationPlatforms = [
   { id: "kugou", label: "酷狗音乐", handler: "tme" },
   { id: "douyin", label: "抖音视频", handler: undefined },
   { id: "fanqie", label: "番茄音乐", handler: "fanqie" },
+  { id: "migu", label: "咪咕音乐", handler: "migu" },
 ] as const;
 export type PlatformTarget = (typeof publicationPlatforms)[number]["id"];
 export const platformTargets: readonly PlatformTarget[] = publicationPlatforms.map(platform => platform.id);

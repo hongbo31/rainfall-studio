@@ -9,6 +9,7 @@ import { assertVersionCover, digest } from "./assets";
 import { inboxHash } from "./inbox/service";
 import {assertPlanCoverWork} from './plan-cover-work';
 import {CenterStore} from './plan-center/storage';
+import {planWorkMatches, readMiguWorkScope} from './migu-creation-work';
 import {paidCoverModelId,supportsImageApiModel,supportsManualCover,type PaidCoverModelId} from '../shared/api-profiles';
 import {frozenRouteModelMatches} from '../shared/generation-config';
 import {
@@ -40,15 +41,16 @@ export class CoverHandoff {
     return rows.filter((row) => row.kind === kind);
   }
   private context(workId: string, variant?: CoverVariant) {
-    const w = this.s.get("works", workId),
-      a = this.s.get("artists", w.artistId);
+    const w = this.s.get("works", workId);
+    const currentArtist = readMiguWorkScope(this.s.repo, w) ? undefined : this.s.get("artists", w.artistId);
+    const artist = currentArtist && (w.artistSnapshot?.name ?? currentArtist.name);
     if (variant === "B" && !w.assets?.audio_B) throw Error("COVER_VERSION_AUDIO_REQUIRED");
     const resolution = coverResolutionSchema.safeParse((w.artistSnapshot?.defaults ?? w.config)?.coverResolution);
     return {
       workId,
       title: variant === "B" ? w.alternateTitle?.trim() || w.title : w.title,
       ...(variant ? { variant } : {}),
-      artist: w.artistSnapshot?.name??a.name,
+      ...(artist && { artist }),
       lyrics: w.lyrics,
       story: w.story,
       genre: w.config.genre,
@@ -128,11 +130,12 @@ export class CoverHandoff {
       }
       const planBinding=assertPlanCoverWork(this.s,i.workId);
       if(i.variant&&planBinding)throw Error('COVER_SCOPE_MISMATCH');
-      const centerStore=new CenterStore(this.s.repo),owner=centerStore.itemForWork(i.workId);
+      const centerStore=new CenterStore(this.s.repo);
+      const owner=planBinding ? centerStore.get('item',planBinding.itemId) : centerStore.itemForWork(i.workId);
       const planRunId=planBinding?.runId??owner?.runId;
       const planRun=planRunId?centerStore.get('run',planRunId):undefined;
       if(manualGeneration&&(planBinding||owner))throw Error('PLAN_COVER_GENERATION_REQUIRED');
-      if(planRun&&planRun.snapshot.artistId!==this.s.get('works',i.workId).artistId)throw Error('ARTIST_MISMATCH');
+      if(planRun&&owner&&!planWorkMatches(this.s.get('works',i.workId),{run:planRun,item:owner}))throw Error('ARTIST_MISMATCH');
       const frozenImage=planRun?.snapshot.routeSnapshot?.image;
       let generationRoute=frozenImage??(readGenerationConfig(this.s.repo).roles.image?freezeRoute(this.s.repo,'image',{source:'default'}):undefined);
       if(generationRoute){
@@ -161,7 +164,7 @@ export class CoverHandoff {
         });
       const browserMusic = planRun?.snapshot.workflow?.browserMusic;
       const artist = planRun?.snapshot.workflowSnapshot;
-      const singer = (i.variant === "B" ? artist?.secondSinger?.name : undefined) ?? artist?.artist.singer;
+      const singer = (i.variant === "B" ? artist?.secondSinger?.name : undefined) ?? artist?.artist?.singer;
       const prompt = i.prompt?.trim() ? i.prompt : browserMusic
         ? recordingCoverPrompt({ ...context, artist: singer ?? context.artist }, i.variant ?? "A")
         : songCoverPrompt(context, i.brief, i.variant);

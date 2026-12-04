@@ -6,7 +6,7 @@ import {unifiedPublicationService,savePublicationMetadata} from "./unified-publi
 import fs from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {DirectoryTaskController} from './directory-tasks';
-import {selectPublicationAudio} from './material-integration';
+import {selectPublicationAudio,selectPublicationAudioWithVerifiedAssets} from './material-integration';
 import {MaterialWorkbenchService} from './material-workbench';
 import {ProviderTextService} from './provider-text';
 import path from "node:path";
@@ -14,11 +14,15 @@ import { randomUUID } from "node:crypto";
 import { DateTime } from "luxon";
 import {PlanCenterService,isLegacyOwned} from './plan-center';
 import {assertLegacyScheduleEditable} from './plan-center-ownership';
-import {createPlanCenterService,executePlanCenter,tickPlanCenter} from './plan-center-integration';
+import {createPlanCenterService,executePlanCenter,executePlanCenterRunDetail,tickPlanCenter} from './plan-center-integration';
+import {executePlanMaterialFileAction,isPlanMaterialFileAction} from './plan-center-assets';
+import {selectWorkAsset} from './work-asset-selection';
 import {callPublicationTasks,tickPublicationTasks} from './publication-task-integration';
 import { readPublicationHistory } from "./publication-history";
+import { exportPublicationHistory } from "./publication-history-export";
 import {requestPlanPuleRecovery} from './plan-pule';
 import { readDownloadArchive, setDownloadAccount, setDownloadDirectory } from './download-archive';
+import { deleteMiguTemplate, listMiguTemplates, saveMiguTemplate } from './migu-templates';
 import { Repository, hash, type RepositoryQuerySample, type Row, type Table } from "./database";
 import type {PlanAlbumService} from './plan-albums';
 import {createPlanAlbumService,executePlanAlbums} from './plan-albums-integration';
@@ -53,13 +57,15 @@ import { parseTextProviderProfile } from "../shared/text-providers";
 import { TmeDraftService } from './tme-drafts';
 import { CoverHandoff } from './cover-handoff';
 import { isCoverAssetRole } from '../shared/cover-handoff';
+import { miguWorkOrigin, readMiguWorkScope, type PlanWorkScope } from './migu-creation-work';
 import {watchCoverInbox,coverInboxStatus,scanCoverInbox,requestImageCover,planCoverImage} from './cover-inbox';
 import {assertPlanCoverWork} from './plan-cover-work';
-import {LyricService,candidateLyricOrigin,type LyricOrigin} from './lyrics';
+import {LyricService,candidateLyricOrigin,isLyricFileMethod,type LyricOrigin} from './lyrics';
 import {publicationPayload} from './publication-payload';
 import {listTmeObservations, recordTmeObservation} from './tme-observations';
 import type {MusicAdapter} from './workflow/yourmusic';
-import {liveMusicGrantKey} from '../shared/live-music';
+import {liveMusicGrantKey,liveMusicDownloadDirectoryName,liveMusicDownloadFilename} from '../shared/live-music';
+import { downloadedAudioFileSchema } from './workflow/yourmusic';
 import { defaultFanqieAccountId } from "../shared/platform-accounts";
 import { deletePlatformAccount } from "./platform-accounts";
 import {LiveTextService} from './live-text';
@@ -71,28 +77,40 @@ import {initializePlatformConfigurations,listPlatformConfigurations,savePlatform
 import {publishSelection,savePublishSelection,previewPublication,publishSimple,listSimplePublicationRequests,listPublicationPendingTerms} from './simple-publication';
 import { artistNameFromSinger, baseArtistDefaults as baseDefaults } from "../shared/local-artist";
 export { baseDefaults };
+
+const legacyManualCheckpoints = ["candidate", "cover", "finished"] as const;
+function legacyCheckpointNeedsConfirmation(run: Row, steps: Row[], name: typeof legacyManualCheckpoints[number]) {
+  return run.checkpoints[name] === "manual" && steps.find(step => step.name === name)?.state !== "succeeded";
+}
+
+function hasLegacyCompletionDetails(work: Row) {
+  return work.rights && !work.rights.startsWith("待") && work.ai !== "unknown" &&
+    (work.lyrics || work.config?.voice === "instrumental");
+}
+
 export class Studio {
-  private corePerformanceSamples: Array<{ at:string;kind:string;label:string;queueWaitMs:number;durationMs:number;queueDepth?:number;count?:number;rows?:number;sqlMs?:number;jsonMs?:number;traceId?:string }> = [];
-  private emitCorePerformance?: (sample:{kind:string;name:string;queueWaitMs:number;durationMs:number;sqlMs?:number;jsonMs?:number;rows?:number;at:string;count?:number;traceId?:string})=>void;
+  private corePerformanceSamples: Array<{ at:string;kind:string;label:string;queueWaitMs:number;durationMs:number;queueDepth?:number;count?:number;rows?:number;bytes?:number;sqlMs?:number;jsonMs?:number;traceId?:string }> = [];
+  private emitCorePerformance?: (sample:{kind:string;name:string;queueWaitMs:number;durationMs:number;sqlMs?:number;jsonMs?:number;rows?:number;bytes?:number;at:string;count?:number;traceId?:string})=>void;
   private readonly performanceTrace = new AsyncLocalStorage<{traceId?:string;name:string;count:number;rows:number;sqlMs:number;jsonMs:number;finalized:boolean}>();
-  recordCorePerformance(sample:{kind:string;label:string;queueWaitMs?:number;durationMs:number;queueDepth?:number;count?:number;rows?:number;sqlMs?:number;jsonMs?:number;traceId?:string}) {
+  recordCorePerformance(sample:{kind:string;label:string;queueWaitMs?:number;durationMs:number;queueDepth?:number;count?:number;rows?:number;bytes?:number;sqlMs?:number;jsonMs?:number;traceId?:string}) {
     const at=this.now().toISOString();
     const label=/^[A-Za-z0-9_.:-]{1,120}$/u.test(sample.label)?sample.label:'other';
     const traceId=typeof sample.traceId==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(sample.traceId)?sample.traceId:undefined;
     const queueDepth=Number.isInteger(sample.queueDepth)&&sample.queueDepth!>=0?Math.min(10_000_000,sample.queueDepth!):undefined;
     const count=Number.isInteger(sample.count)&&sample.count!>=0?Math.min(10_000_000,sample.count!):undefined;
     const rows=Number.isInteger(sample.rows)&&sample.rows!>=0?Math.min(10_000_000,sample.rows!):undefined;
+    const byteSample=Number.isSafeInteger(sample.bytes)&&sample.bytes!>=0?{bytes:sample.bytes}:{};
     const sqlMs=Number.isFinite(sample.sqlMs)&&sample.sqlMs!>=0?Math.min(3_600_000,sample.sqlMs!):undefined;
     const jsonMs=Number.isFinite(sample.jsonMs)&&sample.jsonMs!>=0?Math.min(3_600_000,sample.jsonMs!):undefined;
     const roundMs=(value:number)=>Math.round(value*100)/100;
-    const entry={at,kind:sample.kind,label,
+    const entry={at,kind:sample.kind,label,...byteSample,
       queueWaitMs:roundMs(sample.queueWaitMs??0),durationMs:roundMs(sample.durationMs),...(queueDepth!==undefined?{queueDepth}:{}),...(count!==undefined?{count}:{}),...(rows!==undefined?{rows}:{}),...(sqlMs!==undefined?{sqlMs:roundMs(sqlMs)}:{}),...(jsonMs!==undefined?{jsonMs:roundMs(jsonMs)}:{}),...(traceId?{traceId}:{})};
     this.corePerformanceSamples.push(entry);
     if(this.corePerformanceSamples.length>100)this.corePerformanceSamples.splice(0,this.corePerformanceSamples.length-100);
     if(entry.queueWaitMs>=250||entry.durationMs>=250)console.warn('CORE_PERFORMANCE '+JSON.stringify(entry));
     const kind=sample.kind==='request'?'core-request':sample.kind==='tick'?'core-tick':
       sample.kind==='tick-phase'?'core-tick-phase':sample.kind==='tick-error'?'core-tick-error':sample.kind==='query-phase'?'core-query-phase':sample.kind==='database'?'core-database':sample.kind==='database-query'?'core-database-query':undefined;
-    if(kind)try{this.emitCorePerformance?.({kind,name:label,queueWaitMs:entry.queueWaitMs,durationMs:entry.durationMs,at,
+    if(kind)try{this.emitCorePerformance?.({kind,name:label,queueWaitMs:entry.queueWaitMs,durationMs:entry.durationMs,at,...byteSample,
       ...(count!==undefined?{count}:queueDepth!==undefined?{count:queueDepth}:{}),...(rows!==undefined?{rows}:{}),...(sqlMs!==undefined?{sqlMs}:{}),...(jsonMs!==undefined?{jsonMs}:{}),...(traceId?{traceId}:{})});}catch{/* Telemetry must never block Core work. */}
   }
   private recordRepositoryQuery(sample:RepositoryQuerySample) {
@@ -110,8 +128,10 @@ export class Studio {
   }
   recordCorePerformancePhase(label:string,startedAt:number,count?:number) {
     if(!Number.isFinite(startedAt)||startedAt<0)return;
-    const durationMs=Math.max(0,performance.now()-startedAt);
-    if(durationMs<5)return;
+    this.recordCorePerformancePhaseDuration(label,performance.now()-startedAt,count);
+  }
+  recordCorePerformancePhaseDuration(label:string,durationMs:number,count?:number) {
+    if(!Number.isFinite(durationMs)||durationMs<5)return;
     this.recordCorePerformance({kind:'query-phase',label,durationMs,count,traceId:this.performanceTrace.getStore()?.traceId});
   }
   openRepository(filename:string) { return new Repository(filename,sample=>this.recordRepositoryQuery(sample)); }
@@ -144,7 +164,36 @@ export class Studio {
   private providerText?: ProviderTextService;
   private lyricWriting?: LyricWritingService;
   lyricWritingService() {
-    if (this.lyricWriting?.repo !== this.repo) this.lyricWriting = new LyricWritingService(this.repo, this.now);
+    if (this.lyricWriting?.repo !== this.repo) {
+      const repo = this.repo;
+      const notify = this.mode === "production" ? this.options.onLyricWorkReady : undefined;
+      if (!notify) {
+        this.lyricWriting = new LyricWritingService(repo, this.now);
+      } else {
+        const readyJobs = new Map<string, "lyricJobs" | "inspirationJobs">();
+        let notificationScheduled = false;
+        this.lyricWriting = new LyricWritingService(repo, this.now, (jobId, table) => {
+          readyJobs.set(jobId, table);
+          if (notificationScheduled) return;
+          notificationScheduled = true;
+          setImmediate(() => {
+            notificationScheduled = false;
+            try {
+              if (this.closing || this.repo !== repo || this.mode !== "production") return;
+              // Recheck after the enclosing SQLite transaction and any rollback.
+              for (const [id, candidateTable] of readyJobs) {
+                const job = repo.maybe(candidateTable, id);
+                if (job?.state === "ready" && !job.stopRequested) {
+                  notify();
+                  break;
+                }
+              }
+            } catch { /* Main's periodic read remains available when signaling fails. */ }
+            finally { readyJobs.clear(); }
+          });
+        });
+      }
+    }
     return this.lyricWriting;
   }
   private materials?:MaterialWorkbenchService;
@@ -267,23 +316,53 @@ export class Studio {
     }
     return { runId: turn.id };
   }
+  private async importDownloadedMusic(url:string, download:NonNullable<MusicAdapter["downloadToFile"]>, signal:AbortSignal) {
+    const staging=path.join(this.root,"staging");
+    fs.mkdirSync(staging,{recursive:true});
+    const parent=fs.lstatSync(staging);
+    if(!parent.isDirectory()||parent.isSymbolicLink())throw Error("LIVE_AUDIO_DESTINATION_REQUIRED");
+    const directory=path.join(staging,liveMusicDownloadDirectoryName(randomUUID()));
+    fs.mkdirSync(directory);
+    const folder=fs.lstatSync(directory);
+    const file=path.join(directory,liveMusicDownloadFilename);
+    const checkDirectory=()=>{
+      const currentParent=fs.lstatSync(staging),current=fs.lstatSync(directory);
+      if(!currentParent.isDirectory()||currentParent.isSymbolicLink()||currentParent.ino!==parent.ino||currentParent.dev!==parent.dev||
+        !current.isDirectory()||current.isSymbolicLink()||current.ino!==folder.ino||current.dev!==folder.dev)
+        throw Error("LIVE_AUDIO_DESTINATION_CHANGED");
+    };
+    try {
+      const receipt=downloadedAudioFileSchema.parse(await download(url,file,{signal}));
+      checkDirectory();
+      const source=fs.lstatSync(file,{bigint:true});
+      if(!source.isFile()||source.isSymbolicLink()||source.size!==BigInt(receipt.bytes)||
+        await assets.digestAsync(file,signal)!==receipt.sha256)throw Error("LIVE_AUDIO_RECEIPT_MISMATCH");
+      const asset=await this.importFile(file,"audio_A",undefined,()=>{
+        signal.throwIfAborted();
+        checkDirectory();
+        const current=fs.lstatSync(file,{bigint:true});
+        if(!current.isFile()||current.isSymbolicLink()||current.dev!==source.dev||current.ino!==source.ino||
+          current.size!==source.size||current.mtimeNs!==source.mtimeNs||current.ctimeNs!==source.ctimeNs)
+          throw Error("LIVE_AUDIO_RECEIPT_MISMATCH");
+      });
+      if(asset.sha256!==receipt.sha256)throw Error("LIVE_AUDIO_RECEIPT_MISMATCH");
+      return {id:String(asset.id)};
+    } finally {
+      try {checkDirectory();fs.rmSync(file,{force:true});fs.rmdirSync(directory);} catch {/* Preserve replacement paths. */}
+    }
+  }
   musicService() {
-    if (!this.music || this.music.repo !== this.repo)
+    if (!this.music || this.music.repo !== this.repo) {
+      const adapter:MusicAdapter = this.mode === "simulation" ? simulationMusic() : this.options.musicAdapter ?? new YourMusicAdapter({
+        source:"external",credential:async()=>{throw Error("LIVE_EXECUTION_DISABLED");},
+        request:async()=>{throw Error("LIVE_EXECUTION_DISABLED");},
+      });
+      const download=adapter.downloadToFile?.bind(adapter);
       this.music = new MusicService(this.repo, this.mode, {
         now: this.now,
         productionAuthorization: input=>{const g=this.repo.maybe('settings',liveMusicGrantKey);return g&&g.requestId===input.requestId&&g.draftId===input.draftId&&g.pairHash===input.expectedPairHash&&g.profileId===input.accountRef&&input.modelId==='chirp-v6'&&g.creditCap===385&&g.consent===true?{maxCredits:385}:null},
-        adapter:
-          this.mode === "simulation"
-            ? simulationMusic()
-            : this.options.musicAdapter ?? new YourMusicAdapter({
-                source: "external",
-                credential: async () => {
-                  throw Error("LIVE_EXECUTION_DISABLED");
-                },
-                request: async () => {
-                  throw Error("LIVE_EXECUTION_DISABLED");
-                },
-              }),
+        adapter,
+        ...(download?{ingestDownload:(url,signal)=>this.importDownloadedMusic(url,download,signal)}:{}),
         ingest: async (bytes, mime) => {
           const ext: Record<string, string> = {
             "audio/wav": "wav",
@@ -307,6 +386,7 @@ export class Studio {
           }
         },
       });
+    }
     return this.music;
   }
   creationService() {
@@ -325,7 +405,7 @@ export class Studio {
   constructor(
     public root: string,
     public mode: Mode,
-    private options: { now?: () => Date;musicAdapter?:MusicAdapter;accountIdentityAdapter?:AccountIdentityAdapter;albumServiceFactory?:(studio:Studio)=>PlanAlbumService;onCorePerformance?:(sample:{kind:string;name:string;queueWaitMs:number;durationMs:number;sqlMs?:number;jsonMs?:number;rows?:number;at:string;count?:number;traceId?:string})=>void } = {},
+    private options: { now?: () => Date;musicAdapter?:MusicAdapter;accountIdentityAdapter?:AccountIdentityAdapter;albumServiceFactory?:(studio:Studio)=>PlanAlbumService;onLyricWorkReady?:()=>void;onCorePerformance?:Studio["emitCorePerformance"] } = {},
   ) {
     this.now = options.now || (() => new Date());
     this.emitCorePerformance=options.onCorePerformance;
@@ -456,6 +536,11 @@ export class Studio {
   }
   async call(method: string, input: any = {}) {
     if(method.startsWith('planAlbums.'))return executePlanAlbums(this,method.slice('planAlbums.'.length),input);
+    if(method==='planCenter.runDetail')return executePlanCenterRunDetail(this,input);
+    if(isPlanMaterialFileAction(method))return executePlanMaterialFileAction(this,method,input);
+    if(method==='work.selectAudioVersion')return selectPublicationAudioWithVerifiedAssets(this,input);
+    if(method==='work.selectAsset')return selectWorkAsset(this,input);
+    if(isLyricFileMethod(method))return this.lyricService().fileAction(method,input);
     if(method.startsWith('planCenter.'))return executePlanCenter(this,method,input);
     const v: any = validate(method, input);
     if(method.startsWith('publicationTasks.'))return callPublicationTasks(this,method,v);
@@ -477,6 +562,9 @@ export class Studio {
       case 'downloadArchive.read': return readDownloadArchive(this.repo);
       case 'downloadArchive.setAccount': return setDownloadAccount(this.repo,v);
       case 'downloadArchive.clearDirectory': return setDownloadDirectory(this.repo,{ ...v, root: null });
+      case 'migu.templates.list': return listMiguTemplates(this.repo, v);
+      case 'migu.templates.save': return saveMiguTemplate(this.repo, v);
+      case 'migu.templates.delete': return deleteMiguTemplate(this.repo, v);
       case 'generationConfig.save': return saveGenerationConfig(this.repo,v);
       case "promptLibrary.list": return listPrompts(this.repo, v.query);
       case "promptLibrary.get": return getPrompt(this.repo, v.id);
@@ -484,12 +572,15 @@ export class Studio {
       case "promptLibrary.delete": return deletePrompt(this.repo, v);
       case "lyricWriting.start": return this.lyricWritingService().start(v);
       case "lyricWriting.startInspiration": return this.lyricWritingService().startInspiration(v);
+      case "lyricWriting.startMigu": return this.lyricWritingService().startMigu(v);
       case "lyricWriting.list": return this.lyricWritingService().list(
         v.limit !== undefined || v.cursor !== undefined ? v : undefined);
       case "lyricWriting.read": return this.lyricWritingService().read(v.id);
       case "lyricWriting.stop": return this.lyricWritingService().stop(v.id);
+      case "lyricWriting.retryTitle": return this.lyricWritingService().retryTitle(v);
       case "lyricWriting.suggest": return this.lyricWritingService().suggest(v);
       case "accountLocalArtist.list": return listAccountLocalArtists(this.repo, v.accountId);
+      case "accountLocalArtist.read": return this.repo.maybe("accountLocalArtists", v.id) ?? null;
       case "accountLocalArtist.save": return saveAccountLocalArtist(this.repo, v);
       case "accountLocalArtist.assign": return assignAccountLocalArtist(this.repo, v);
       case "accountLocalArtist.copy": return copyAccountLocalArtist(this.repo, v);
@@ -515,8 +606,6 @@ export class Studio {
       case 'tme.observations.record': return recordTmeObservation(this,v);
       case 'tme.observations.list': return listTmeObservations(this,v);
       case "run.forWork": return this.repo.runForWork(v.workId);
-      case 'lyrics.preview': return this.lyricService().preview(v.workId);
-      case 'lyrics.confirm': return this.lyricService().confirm(v);
       case 'publication.payload': return publicationPayload(this,this.get('works',v.workId));
       case 'cover.request': return this.coverHandoff().request(v);
       case 'cover.generate': return requestImageCover(this,v);
@@ -647,6 +736,14 @@ export class Studio {
       case "textConfig.list":
         return this.repo.settingsByPrefix("text-config:")
           .map((r) => r.config);
+      case "configuration.setupStatus": {
+        this.planCenterService(); // Complete the legacy migration before counting plans.
+        const configuredTextProfiles = new Set(this.repo.settingsByPrefix("text-config:")
+          .map(row => row.config).filter(config => config?.modelId).map(config => config.profileId));
+        const profiles = listApiProfiles(this.repo).filter(profile => profile.kind === "text" &&
+          profile.providerId !== "text_pending" && (profile.modelId || configuredTextProfiles.has(profile.id))).length;
+        return { profiles, plans: this.repo.planCenterPlanCount() };
+      }
       case "textConfig.save": {
         const profile = listApiProfiles(this.repo).find(
           (p) => p.id === v.config.profileId,
@@ -737,6 +834,8 @@ export class Studio {
         return this.mode === "production" ? unifiedPublicationService(this).listByIds(v.ids) : [];
       case "publish.history":
         return readPublicationHistory(this, v);
+      case "publish.history.export":
+        return exportPublicationHistory(this, v);
       case "artist.save": return this.repo.transaction(() => {
         const old = v.id ? this.get("artists", v.id) : null;
         if (old?.accountLocalArtist) throw Error("USE_ACCOUNT_LOCAL_ARTIST");
@@ -814,7 +913,6 @@ export class Studio {
       }
       case "work.save":
         return this.saveWork(v);
-      case 'work.selectAudioVersion':return selectPublicationAudio(this,v);
       case 'materials.list':return this.materialWorkbench().list();
       case 'materials.scan':
       case 'materials.previewScan':return this.materialWorkbench().previewScan(v);
@@ -848,29 +946,6 @@ export class Studio {
         });
         this.repo.audit("work.version", w.id, { revisionId: r.id });
         return r;
-      }
-      case "work.selectAsset": {
-        return this.repo.transaction(()=>{
-        const coverBinding=isCoverAssetRole(v.role)?assertPlanCoverWork(this,v.workId):null;
-        if(coverBinding&&v.role==='cover_B')throw Error('COVER_SCOPE_MISMATCH');
-        if(coverBinding)this.coverHandoff().verifiedSelectedReceipt(v.workId,v.assetId);
-        const w = this.get("works", v.workId);
-        const a = this.get("assets", v.assetId);
-        this.locate(a.id);
-        if (!(w.assetHistory || []).includes(a.id))
-          throw Error("ASSET_OWNERSHIP");
-        if (
-          (v.role.startsWith("audio") && a.kind !== "audio") ||
-          (isCoverAssetRole(v.role) && a.kind !== "image") ||
-          (v.role === "video" && a.kind !== "video")
-        )
-          throw Error("ASSET_ROLE");
-        if (isCoverAssetRole(v.role)) assets.assertVersionCover(this,w,v.role,a.sha256);
-        w.assets[v.role] = v.assetId;
-        if (v.role === 'audio_A') w.lyricsConfirmation = null;
-        this.save("works", w);
-        return w;
-        });
       }
       case "series.save": {
         for (const id of v.workIds) this.get("works", id);
@@ -936,10 +1011,11 @@ export class Studio {
         throw Error("RETRY_UNSAFE");
       }
       case "cover.task": {
-        const w = this.get("works", v.workId),
-          a = this.get("artists", w.artistId);
+        const w = this.get("works", v.workId);
+        const artist = readMiguWorkScope(this.repo, w) ? undefined : this.get("artists", w.artistId).name;
+        const artistLine = artist ? `艺名：${artist}\n` : "";
         return {
-          text: `Codex 封面协作任务\n歌名：${w.title}\n艺名：${a.name}\n故事：${w.story}\n歌词：${w.lyrics}\n曲风：${w.config.genre}\n封面风格：${w.config.coverStyle}\n补充：${v.brief}\n请生成无文字方形母版，保留歌名/艺名排版留白。避免他人商标/受保护角色。输出PNG并记录生成来源。\n生成后由用户导入本应用；本应用没有内置免费Codex图像API。`,
+          text: `Codex 封面协作任务\n歌名：${w.title}\n${artistLine}故事：${w.story}\n歌词：${w.lyrics}\n曲风：${w.config.genre}\n封面风格：${w.config.coverStyle}\n补充：${v.brief}\n请生成无文字方形母版，保留${artist ? "歌名/艺名" : "歌名"}排版留白。避免他人商标/受保护角色。输出PNG并记录生成来源。\n生成后由用户导入本应用；本应用没有内置免费Codex图像API。`,
         };
       }
       case "video.prepare":
@@ -971,6 +1047,9 @@ export class Studio {
         today,
         budget.candidateLimit,
       );
+    const [costBalance, candidateBalance, ...submissionBalances] = resources.balances(this, [
+      cost, candidate, ...this.repo.submissionBuckets(),
+    ]);
     return {
       mode: this.mode,
       platformConfigurations: listPlatformConfigurations(this.repo),
@@ -981,10 +1060,9 @@ export class Studio {
       artists: this.all("artists"),
       accounts: this.all("accounts"),
       resources: {
-        cost: this.balance(cost.id),
-        candidate: this.balance(candidate.id),
-        submissions: this.repo.submissionBuckets()
-          .map((b) => this.balance(b.id)),
+        cost: costBalance,
+        candidate: candidateBalance,
+        submissions: submissionBalances,
         finished: this.repo.activeCompletionCount(),
       },
       budget,
@@ -1012,24 +1090,34 @@ export class Studio {
   snapshotRevision() {
     return `${this.repo.changeVersion()}:${Math.floor(this.now().getTime() / 60_000)}`;
   }
-  saveWork(v: any, lyricOrigin?:LyricOrigin) {
+  saveWork(v: any, lyricOrigin?:LyricOrigin, planScope?: PlanWorkScope) {
     const old = v.id ? this.get("works", v.id) : null;
     if (old && v.expected !== old.revision) throw Error("REVISION_CONFLICT");
-    const artist = this.get("artists", v.artistId);
+    const existingMigu = old && readMiguWorkScope(this.repo, old);
+    const scope = existingMigu || planScope;
+    const origin = scope && miguWorkOrigin(scope);
+    const migu = origin && scope?.run.snapshot.workflowSnapshot?.miguCreation;
+    if (origin && (v.artistId || (!existingMigu && (old || planScope?.item.workId)))) throw Error("PLAN_WORK_SCOPE");
+    const miguParameters = migu ? {
+      ...v.parameters, genre: migu.genres.join("、"), language: migu.language,
+      voice: migu.instrumental ? "instrumental" : v.parameters?.voice ?? baseDefaults.voice,
+    } : undefined;
+    const artist = migu ? undefined : this.get("artists", v.artistId);
     const config = defaultsSchema.parse({
-      ...artist.defaults,
-      ...v.parameters,
+      ...(artist?.defaults ?? baseDefaults),
+      ...(miguParameters ?? v.parameters),
     });
     const w = {
       ...old,
       ...v,
+      ...(migu && { artistId: null, miguCreation: origin, parameters: miguParameters }),
       id: v.id || randomUUID(),
       revision: (old?.revision || 0) + 1,
       assets: old?.assets || {},
       assetHistory: old?.assetHistory || [],
       config,
       configHash: hash(config),
-      defaultsRevision: artist.revision,
+      defaultsRevision: migu?.templateRevision ?? artist?.revision,
       createdAt: old?.createdAt || this.now().toISOString(),
       updatedAt: this.now().toISOString(),
     };
@@ -1130,7 +1218,15 @@ export class Studio {
     return run;
   }
 
-  refreshRunForWork(workId: string) {
+  legacyRunMayComplete(work: Row) {
+    return !!hasLegacyCompletionDetails(work) && this.repo.runsByWork(work.id, true).some(run => {
+      const steps = this.repo.stepsByRunId(run.id);
+      return steps.some(step => step.name === "lyrics" && step.state === "succeeded") &&
+        legacyManualCheckpoints.every(name => !legacyCheckpointNeedsConfirmation(run, steps, name));
+    });
+  }
+
+  refreshRunForWork(workId: string, verifyAsset?: (id: string) => void) {
     const w = this.get("works", workId);
     for (const r of this.repo.runsByWork(workId, true)) {
       const steps = this.repo.stepsByRunId(r.id);
@@ -1165,10 +1261,7 @@ export class Studio {
       finish("generation", [w.assets.audio_A]);
       for (const e of this.repo.exceptionsByEntityCode(r.id, "GENERATION_MANUAL_IMPORT"))
         this.save("exceptions", { ...e, state: "resolved" });
-      if (
-        r.checkpoints.candidate === "manual" &&
-        step("candidate").state !== "succeeded"
-      ) {
+      if (legacyCheckpointNeedsConfirmation(r, steps, "candidate")) {
         wait("candidate", "waiting_confirmation");
         continue;
       }
@@ -1177,23 +1270,17 @@ export class Studio {
         wait("cover", "waiting_external");
         continue;
       }
-      if (
-        r.checkpoints.cover === "manual" &&
-        step("cover").state !== "succeeded"
-      ) {
+      if (legacyCheckpointNeedsConfirmation(r, steps, "cover")) {
         wait("cover", "waiting_confirmation");
         continue;
       }
       finish("cover", [w.assets.cover]);
-      if (
-        r.checkpoints.finished === "manual" &&
-        step("finished").state !== "succeeded"
-      ) {
+      if (legacyCheckpointNeedsConfirmation(r, steps, "finished")) {
         wait("finished", "waiting_confirmation");
         continue;
       }
       try {
-        this.complete(w.id, r.planId);
+        this.complete(w.id, r.planId, verifyAsset);
         finish("finished", [w.id]);
         r.state = "succeeded";
         r.step = "publish";
@@ -1222,7 +1309,7 @@ export class Studio {
     return this.get("runs", id);
   }
 
-  complete(workId: string, planId?: string) {
+  complete(workId: string, planId?: string, verifyAsset: (id: string) => void = id => { this.locate(id); }) {
     const w = this.get("works", workId),
       run = this.repo.firstRunForWork(workId),
       effectivePlan = planId || run?.planId;
@@ -1251,14 +1338,11 @@ export class Studio {
     if (
       !w.assets.audio_A ||
       !w.assets.cover ||
-      !w.rights ||
-      w.rights.startsWith("待") ||
-      w.ai === "unknown" ||
-      (!w.lyrics && w.config.voice !== "instrumental")
+      !hasLegacyCompletionDetails(w)
     )
       throw Error("FINISHED_REQUIREMENTS");
-    this.locate(w.assets.audio_A);
-    this.locate(w.assets.cover);
+    verifyAsset(w.assets.audio_A);
+    verifyAsset(w.assets.cover);
     const key = effectivePlan || "manual",
       old = this.repo.completionForWorkPlan(workId, key);
     if (old) return old;
@@ -1319,8 +1403,8 @@ export class Studio {
       if (durationMs >= 100) this.recordCorePerformance({kind:'tick-phase',label:phase,durationMs});
     }
   }
-  async tick() {
-    await this.measureTickPhase('planCenter', () => tickPlanCenter(this));
+  async tick(archiveCheckpoint?: Parameters<typeof tickPlanCenter>[1]) {
+    await this.measureTickPhase('planCenter', () => tickPlanCenter(this, archiveCheckpoint));
     await this.measureTickPhase('publicationTasks', () => tickPublicationTasks(this));
     if(this.mode==='production')await this.measureTickPhase('productionFlow', () => this.productionFlowService().tick());
     if (Date.now() - this.inboxTickAt >= 5000) {
@@ -1408,18 +1492,16 @@ export class Studio {
   locate(id: string) {
     return assets.locate(this, id);
   }
-  backup(destination: string) {
-    return archives.backup(this, destination);
+  backup(destination: string, control?: Parameters<typeof archives.backup>[2]) {
+    return archives.backup(this, destination, control);
   }
-  async restore(source: string) {
-    archives.assertRestoreSafe(this);
-    this.directory?.close();
-    this.inbox?.stop();
-    this.creative?.stop();
-    this.music?.stop();
-    try {
-      return await archives.restore(this, source);
-    } finally {
+  restore(source: string, control?: Parameters<typeof archives.restore>[2]) {
+    return archives.restore(this, source, { ...control, beforeSwap: () => {
+      control?.beforeSwap?.();
+      this.directory?.close();
+      this.inbox?.stop();
+      this.creative?.stop();
+      this.music?.stop();
       this.creative = undefined;
       this.music = undefined;
       this.daily = undefined;
@@ -1427,6 +1509,6 @@ export class Studio {
       this.directory = undefined;
       this.providerText = undefined;
       this.lyricWriting = undefined;
-    }
+    } });
   }
 }

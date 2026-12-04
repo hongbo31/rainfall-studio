@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import { Repository, type Row } from "../database";
 import { hashValue, pairHash } from "../quality/scoring";
 import type { MusicAdapter } from "./yourmusic";
+import { generatedAudioSizeError } from "../../shared/music-download";
 import { MusicRequestSchema } from "../../shared/music";
 export { MusicRequestSchema };
 export class MusicService {
   private active = new Set<string>();
   private stopped = false;
+  private readonly downloadAbort = new AbortController();
   constructor(
     readonly repo: Repository,
     readonly mode: "production" | "simulation",
@@ -17,6 +19,7 @@ export class MusicService {
       dailyLimit?: number;
       productionAuthorization?:(input:z.infer<typeof MusicRequestSchema>)=>{maxCredits:number}|null;
       ingest: (bytes: Buffer, mime: string) => Promise<{ id: string }>;
+      ingestDownload?: (url: string, signal: AbortSignal) => Promise<{ id: string }>;
     },
   ) {
     for (const op of repo.operationsByKind("music", "dispatching"))
@@ -32,6 +35,7 @@ export class MusicService {
   }
   stop() {
     this.stopped = true;
+    this.downloadAbort.abort(Error("STOP_REQUESTED"));
   }
   private patch(id: string, changes: Row) {
     return this.repo.save("operations", {
@@ -356,9 +360,14 @@ export class MusicService {
         };
         this.repo.save("candidates", candidate);
         try {
-          const audio = await this.options.adapter.download(song.audio_url);
-          if (this.stopped || !this.repo.db.open) return;
-          const asset = await this.options.ingest(audio.bytes, audio.mime);
+          let asset: { id: string };
+          if (this.options.ingestDownload) {
+            asset = await this.options.ingestDownload(song.audio_url, this.downloadAbort.signal);
+          } else {
+            const audio = await this.options.adapter.download(song.audio_url);
+            if (this.stopped || !this.repo.db.open) return;
+            asset = await this.options.ingest(audio.bytes, audio.mime);
+          }
           if (this.stopped || !this.repo.db.open) return;
           this.repo.save("candidates", {
             ...candidate,
@@ -368,13 +377,14 @@ export class MusicService {
             readyAt: this.now(),
             providerMetadata:{model:song.model_name??op.modelId,duration:song.duration??null,title:song.title??null,createdAt:song.created_at??null},
           });
-        } catch {
+        } catch (error) {
           if (this.repo.db.open)
             this.repo.save("candidates", {
               ...candidate,
               state: "download_failed",
-              reason: "DOWNLOAD_OR_AUDIO_VALIDATION_FAILED",
+              reason: error instanceof Error && error.message === generatedAudioSizeError ? generatedAudioSizeError : "DOWNLOAD_OR_AUDIO_VALIDATION_FAILED",
             });
+          if (this.stopped || !this.repo.db.open) return;
         }
       }
       const candidates = this.repo.candidatesByOperation(id),

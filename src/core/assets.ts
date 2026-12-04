@@ -1,11 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import sharp from "sharp";
 import type { Studio } from "./studio";
 import type { Row } from "./database";
 import { isCoverAssetRole } from "../shared/cover-handoff";
+import { readMiguWorkScope } from "./migu-creation-work";
 import { linuxMediaToolPath } from "../shared/host-executable-paths";
 // Packaged tools take precedence. Linux also supports an explicitly configured directory or system binaries.
 export function mediaToolPath(tool: "ffmpeg" | "ffprobe", platform = process.platform,
@@ -32,6 +34,12 @@ export function digest(file: string) {
     fs.closeSync(fd);
   }
 }
+export async function digestAsync(file: string, signal?: AbortSignal) {
+  const hash = createHash("sha256");
+  for await (const chunk of fs.createReadStream(file, { highWaterMark: 1024 * 1024, signal }))
+    hash.update(chunk);
+  return hash.digest("hex");
+}
 export function assetPath(s: Studio, a: any) {
   if (!/^[a-f0-9]{64}$/.test(a.sha256) || !/^[a-z0-9]+$/.test(a.ext))
     throw Error("PATH_INVALID");
@@ -43,32 +51,39 @@ export function assetPath(s: Studio, a: any) {
   }
   return path.join(parent, `${a.sha256}.${a.ext}`);
 }
+const probeOptions = { encoding: "utf8", timeout: 15000, maxBuffer: 2 * 1024 * 1024, windowsHide: true } as const;
+const probeArguments = (file: string) => [
+  "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist",
+  "wav,mp3,flac,ogg,mov,matroska,webm,aac,aiff,ape,asf,ac3,amr,caf,dts,wv,tta,tak,au,voc",
+  "-show_format", "-show_streams", "-of", "json", file,
+];
 export function probe(file: string) {
   if (!fs.existsSync(ffprobe)) throw Error("FFPROBE_MISSING");
-  return JSON.parse(
-    execFileSync(
-      ffprobe,
-      [
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-format_whitelist",
-        "wav,mp3,flac,ogg,mov,matroska,webm,aac,aiff,ape,asf,ac3,amr,caf,dts,wv,tta,tak,au,voc",
-        "-show_format",
-        "-show_streams",
-        "-of",
-        "json",
-        file,
-      ],
-      {
-        encoding: "utf8",
-        timeout: 15000,
-        maxBuffer: 2 * 1024 * 1024,
-        windowsHide: true,
-      },
-    ),
-  );
+  return JSON.parse(execFileSync(ffprobe, probeArguments(file), probeOptions));
+}
+const runProbe = promisify(execFile);
+export async function probeAsync(file: string, signal?: AbortSignal) {
+  if (!fs.existsSync(ffprobe)) throw Error("FFPROBE_MISSING");
+  const { stdout } = await runProbe(ffprobe, probeArguments(file), { ...probeOptions, signal });
+  return JSON.parse(stdout);
+}
+export async function inspectImportImage(file: string) {
+  const metadata = await sharp(path.toNamespacedPath(file), { limitInputPixels: 100000000 }).metadata();
+  if (!metadata.format || !["png", "jpeg", "webp"].includes(metadata.format)) throw Error("IMAGE_FORMAT");
+  return { metadata, ext: metadata.format === "jpeg" ? "jpg" : metadata.format, mime: "image/" + metadata.format };
+}
+export function importAudioVideoMetadata(metadata: any, kind: "audio" | "video") {
+  const audio = metadata.streams?.find((x: any) => x.codec_type === "audio");
+  const video = metadata.streams?.find((x: any) => x.codec_type === "video" && !x.disposition?.attached_pic);
+  if (!audio || !Number.isFinite(Number(metadata.format?.duration))) throw Error("AUDIO_INVALID");
+  if (kind === "video" && !video) throw Error("VIDEO_INVALID");
+  const format = metadata.format.format_name;
+  const ext = kind === "video" ? "mp4"
+    : (["wav", "mp3", "flac", "ogg", "mp4"].find(type => format.includes(type)) ?? "");
+  if (!ext) throw Error("UNSUPPORTED_AUDIO");
+  const extension = kind === "audio" && ext === "mp4" ? "m4a" : ext;
+  const mime = kind === "video" ? "video/mp4" : "audio/" + ext;
+  return { metadata, ext: extension, mime };
 }
 export function assertVersionCover(s: Studio, work: Row, role: "cover" | "cover_B", sha256: string) {
   if (role === "cover_B" && !work.assets?.audio_B) throw Error("COVER_VERSION_AUDIO_REQUIRED");
@@ -121,48 +136,18 @@ export async function importFile(
     ext = "pdf";
     mime = "application/pdf";
   } else if (kind === "image" || role === "certificate") {
-    metadata = await sharp(path.toNamespacedPath(real), { limitInputPixels: 100000000 }).metadata();
-    if (!["png", "jpeg", "webp"].includes(metadata.format))
-      throw Error("IMAGE_FORMAT");
-    ext = metadata.format === "jpeg" ? "jpg" : metadata.format;
-    mime = "image/" + metadata.format;
+    ({ metadata, ext, mime } = await inspectImportImage(real));
   } else if (kind === "audio" || kind === "video") {
-    metadata = probe(real);
-    const audio = metadata.streams?.find((x: any) => x.codec_type === "audio");
-    const video = metadata.streams?.find(
-      (x: any) => x.codec_type === "video" && !x.disposition?.attached_pic,
-    );
-    if (!audio || !Number.isFinite(Number(metadata.format?.duration)))
-      throw Error("AUDIO_INVALID");
-    if (kind === "video" && !video) throw Error("VIDEO_INVALID");
-    const format = metadata.format.format_name;
-    ext =
-      kind === "video"
-        ? "mp4"
-        : format.includes("wav")
-          ? "wav"
-          : format.includes("mp3")
-            ? "mp3"
-            : format.includes("flac")
-              ? "flac"
-              : format.includes("ogg")
-                ? "ogg"
-                : format.includes("mp4")
-                  ? "m4a"
-                  : "";
-    if (!ext) throw Error("UNSUPPORTED_AUDIO");
-    mime =
-      kind === "video"
-        ? "video/mp4"
-        : ext === "m4a"
-          ? "audio/mp4"
-          : "audio/" + ext;
+    ({ metadata, ext, mime } = importAudioVideoMetadata(probe(real), kind));
   }
   const persist=()=>{
   const sha256 = digest(real);
   const w = workId ? s.get("works", workId) : null;
   if (w && isCoverAssetRole(role)) assertVersionCover(s, w, role, sha256);
-  let asset = s.repo.assetBySha256(sha256) ?? undefined;
+  const matchingAssets = s.repo.assetsBySha256(sha256);
+  let asset = kind === "audio" || kind === "image"
+    ? matchingAssets.find(previous => previous.kind === kind) ?? matchingAssets[0]
+    : matchingAssets[0];
   if (!asset) {
     asset = {
       id: randomUUID(),
@@ -210,17 +195,43 @@ export async function importFile(
   // Guarded plan-cover imports recheck under the write lock after all image awaits.
   return beforePersist?s.repo.transaction(()=>{beforePersist();return persist();}):persist();
 }
-export function locate(s: Studio, id: string) {
+function locateAssetFile(s: Studio, id: string) {
   const a = s.get("assets", id);
   const file = assetPath(s, a);
   if (
     !fs.existsSync(file) ||
     fs.lstatSync(file).isSymbolicLink() ||
-    fs.statSync(file).size !== a.bytes ||
-    digest(file) !== a.sha256
+    fs.statSync(file).size !== a.bytes
   )
     throw Error("ASSET_MISSING_OR_CORRUPT");
-  return { file, mime: a.mime, bytes: a.bytes };
+  return { file, mime: a.mime, bytes: a.bytes, sha256: a.sha256 };
+}
+
+export function locate(s: Studio, id: string) {
+  const { file, mime, bytes, sha256 } = locateAssetFile(s, id);
+  if (digest(file) !== sha256) throw Error("ASSET_MISSING_OR_CORRUPT");
+  return { file, mime, bytes };
+}
+
+export async function locateAsync(s: Studio, id: string, signal?: AbortSignal) {
+  const expected = locateAssetFile(s, id);
+  if (await digestAsync(expected.file, signal) !== expected.sha256) throw Error("ASSET_MISSING_OR_CORRUPT");
+  const { file, mime, bytes, sha256 } = locateAssetFile(s, id);
+  if (file !== expected.file || sha256 !== expected.sha256) throw Error("ASSET_MISSING_OR_CORRUPT");
+  return { file, mime, bytes };
+}
+
+/** Cheap identity for a request-local verification. A successful digest is still required. */
+export function assetVerificationIdentity(s: Studio, id: string) {
+  const asset = s.repo.maybe("assets", id);
+  if (!asset) return null;
+  let identity: string[] | undefined;
+  try {
+    const state = fs.lstatSync(assetPath(s, asset), { bigint: true });
+    if (state.isFile() && !state.isSymbolicLink())
+      identity = [state.dev, state.ino, state.size, state.mtimeNs, state.ctimeNs].map(String);
+  } catch { /* Missing assets are still represented in the preparation scope. */ }
+  return { asset, identity };
 }
 
 export async function exportManagedAsset(s: Studio, assetId: string, sha256: string, destination: string) {
@@ -334,7 +345,7 @@ export async function exportCover(
   const w = s.get("works", workId);
   if (!w.assets.cover) throw Error("COVER_REQUIRED");
   const a = locate(s, w.assets.cover);
-  const artist = s.get("artists", w.artistId);
+  const artistName: string | undefined = readMiguWorkScope(s.repo, w) ? undefined : s.get("artists", w.artistId).name;
   const size = [1400, 3000].includes(options?.size) ? options.size : 3000;
   const characters = Array.from(w.title);
   const lines =
@@ -350,10 +361,6 @@ export async function exportCover(
     (size * 0.84) /
       (Math.max(...lines.map((x) => Array.from(x).length)) * 1.05),
   );
-  const artistFont = Math.min(
-    size * 0.025,
-    (size * 0.84) / Math.max(1, Array.from(artist.name).length * 1.05),
-  );
   const text = lines
     .map(
       (line, i) =>
@@ -368,7 +375,9 @@ export async function exportCover(
         "</text>",
     )
     .join("");
-  const svg = `<svg width="${size}" height="${size}"><rect y="${size * 0.7}" width="${size}" height="${size * 0.3}" fill="#15101a" fill-opacity=".65"/>${text}<text x="${size * 0.08}" y="${size * 0.94}" font-family="Microsoft YaHei" font-size="${artistFont}" fill="#d8c6e4">${escape(artist.name)}</text></svg>`;
+  const artistFont = Math.min(size * 0.025, (size * 0.84) / Math.max(1, Array.from(artistName ?? "").length * 1.05));
+  const artistText = artistName ? `<text x="${size * 0.08}" y="${size * 0.94}" font-family="Microsoft YaHei" font-size="${artistFont}" fill="#d8c6e4">${escape(artistName)}</text>` : "";
+  const svg = `<svg width="${size}" height="${size}"><rect y="${size * 0.7}" width="${size}" height="${size * 0.3}" fill="#15101a" fill-opacity=".65"/>${text}${artistText}</svg>`;
   const bytes = await sharp(path.toNamespacedPath(a.file))
     .resize(size, size, { fit: "cover" })
     .composite(options?.noText ? [] : [{ input: Buffer.from(svg) }])

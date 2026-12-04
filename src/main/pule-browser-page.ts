@@ -1,4 +1,4 @@
-import type { Download, ElementHandle, Locator, Page } from "playwright-core";
+import type { ElementHandle, Locator, Page } from "playwright-core";
 import {
   puleCreateUrl, puleDownloadRetryLimit, puleDownloadTimeoutMs, puleOrigin,
   type PuleCharge, type PuleScope, type PuleSessionState, type PuleStart, type PuleStep, type PuleVersion,
@@ -6,7 +6,8 @@ import {
 import type { PlanPuleSunoRows, PuleBrowserReceiptLookup, PuleBrowserReceiptMatch } from "../shared/plan-pule";
 import { inspectPuleSession, puleSignInControl, puleSignInDialog } from "./pule-session";
 import { repairPuleCreateDisplay } from "./pule-page-recovery";
-import { preparePuleWave, receivePuleWave } from "./pule-wav-transfer";
+import { preparePuleWave, receivePuleWave, type PuleWaveDownload } from "./pule-wav-transfer";
+import { navigatePlatformPage } from "./browser-navigation";
 
 export type PulePageInput = PuleStart & Pick<PuleScope, "gender" | "timbre" | "timbreWeight" | "styleWeight"> & { audioPath?: string };
 type PuleDownloadPhase = { kind: "download"; songIds: readonly string[]; versions: readonly PuleVersion[]; includeCovers?: true };
@@ -23,7 +24,7 @@ export type PulePageHooks = {
   identify: (ids: string[], sunoRows?: PlanPuleSunoRows) => void | Promise<void>;
   useDownloadRetry?: UseDownloadRetry;
   audioProgress?: (phase: "preparing" | "downloading", version: PuleVersion) => Promise<void>;
-  saveWave: (version: PuleVersion, songId: string, download: Download, title: string, deadline?: number) => Promise<void>;
+  saveWave: (version: PuleVersion, songId: string, download: PuleWaveDownload, title: string, deadline?: number) => Promise<void>;
   generateCover: (version: PuleVersion, songId: string, title: string) => Promise<void>;
 };
 type Timeouts = {
@@ -38,6 +39,7 @@ type Timeouts = {
   download: number;
   poll: number;
 };
+const wavPreparationTimeoutMs = 10 * 60_000;
 const productionTimeouts: Timeouts = {
   control: 15_000, form: 45_000, inputSettle: 600, afterSubmit: 8_000, afterWavClick: 2_000,
   login: 10 * 60_000, processing: 12 * 60_000, generation: 20 * 60_000, download: puleDownloadTimeoutMs, poll: 800,
@@ -53,7 +55,7 @@ const more = /^更多(?:操作)?$/u;
 const generating = /^生成中(?:[.…]+)?$/u;
 const uploading = /^版权歌曲上传中(?:[.…]+)?$/u;
 const retryableDownloadErrors = new Set(["PULE_DOWNLOAD_NOT_STARTED", "PULE_DOWNLOAD_TIMEOUT", "PULE_WAV_LINK_TIMEOUT",
-  "PULE_WAV_LINK_FAILED", "PULE_WAV_TRANSFER_FAILED"]);
+  "PULE_WAV_LINK_FAILED", "PULE_WAV_TRANSFER_FAILED", "PULE_WAV_DNS_FAILED"]);
 const coverFailureCode = /^PULE_COVER_(?:GENERATION_FAILED|GENERATION_UNCONFIRMED|HTTP_4\d\d|INVALID|SAVE_FAILED)$/u;
 
 const visible = (locator: Locator) => locator.filter({ visible: true });
@@ -112,7 +114,7 @@ export async function readPuleBrowserReceipt(page: Page, match: PuleBrowserRecei
   { timeout = 12_000, poll = 800 } = {}): Promise<PuleBrowserReceiptLookup> {
   guard();
   const deadline = performance.now() + timeout;
-  await page.goto(puleCreateUrl, { waitUntil: "domcontentloaded", timeout });
+  await navigatePlatformPage(page, puleCreateUrl, timeout, { platform: "PULE", origin: puleOrigin, guard });
   const results = songList(page);
   const tab = visible(page.getByRole("tab", { name: "自定义模式", exact: true }));
   const busy = visible(page.locator("span").filter({ hasText: generating }));
@@ -255,7 +257,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     }
   };
   const openCreate = async () => {
-    await page.goto(puleCreateUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await navigatePlatformPage(page, puleCreateUrl, 30_000, { platform: "PULE", origin: puleOrigin, guard: hooks.guard });
     await repairPuleCreateDisplay(page, hooks.guard);
   };
   const waitForCreate = async (tab: Locator) => {
@@ -341,7 +343,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     const field = await one(visible(locator), unavailableCode, time.form);
     const expected = value.replace(/\r\n?/gu, "\n");
     await hooks.guard();
-    await field.fill(expected, { timeout: time.form });
+    await field.fill(value, { timeout: time.form });
     await page.waitForTimeout(time.inputSettle);
     await until(async () => await field.count() === 1 && await field.inputValue() === expected ? true : undefined,
       time.form, changedCode);
@@ -646,10 +648,11 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   const useDownloadRetry = hooks.useDownloadRetry ?? downloadRetryBudget();
   const prepareDownload = async (selected: Locator, version: PuleVersion) => {
     const code = "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE";
+    const preparationTimeout = timeouts.download ?? wavPreparationTimeoutMs;
     const startAttempt = async (action: Locator) => {
       await hooks.guard();
-      const deadline = performance.now() + time.download;
-      await action.click({ timeout: Math.min(time.control, time.download) });
+      const deadline = performance.now() + preparationTimeout;
+      await action.click({ timeout: Math.min(time.control, preparationTimeout) });
       return { deadline, checkAfter: performance.now() + time.afterWavClick };
     };
     preparingWav = true;
@@ -685,7 +688,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     await hooks.audioProgress?.("preparing", version);
     if (await downloadDialog.count()) throw Error("PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
     const selected = await openSongAction(song, wavAction, "PULE_DOWNLOAD_UNAVAILABLE");
-    const { control: { confirm, deadline }, preparedSongId } = await preparePuleWave(page, () => prepareDownload(selected, version));
+    const { control: { confirm, deadline: preparationDeadline }, preparedSongId } = await preparePuleWave(page, () => prepareDownload(selected, version));
     if (preparedSongId) {
       const owner = downloadOwners.get(preparedSongId);
       const filename = visible(downloadDialog.getByText(`${song.title}.wav`, { exact: true }));
@@ -694,6 +697,8 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     }
     await hooks.guard();
     await hooks.audioProgress?.("downloading", version);
+    // Explicit overrides keep a single budget for callers that time the whole WAV attempt.
+    const deadline = timeouts.download === undefined ? performance.now() + time.download : preparationDeadline;
     await receivePuleWave(page, {
       songId: song.id, preparedSongId, deadline, poll: time.poll,
       guard: hooks.guard, receiving: () => step("receive"),

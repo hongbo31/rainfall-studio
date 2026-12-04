@@ -38,7 +38,7 @@ export interface PerformanceTelemetryBatch {
 }
 export interface Bridge {
   fanqieCatalog(action:'open'|'read'|'status'|'syncProfile',input?:unknown):Promise<RpcResult>;
-  fanqieUpload(action:'configuration'|'saveConfiguration'|'publishBatch'|'authorizeExisting'|'publishConfigured'|'publishWork'|'status'|'pick'|'selectWork'|'check'|'prepare'|'upload'|'reconcile'|'recoverOpening'|'previewDownloads'|'publishDownloads'|'reconcileDownloads'|'downloadStatus'|'openDownloadDiagnostics',input?:unknown):Promise<RpcResult>;
+  fanqieUpload(action:'configuration'|'saveConfiguration'|'publishBatch'|'authorizeExisting'|'publishConfigured'|'publishWork'|'status'|'pick'|'selectWork'|'check'|'prepare'|'upload'|'reconcile'|'recoverOpening'|'previewDownloads'|'publishDownloads'|'reconcileDownloads'|'openDownloadSigning'|'downloadStatus'|'openDownloadDiagnostics',input?:unknown):Promise<RpcResult>;
   tmeAiSubmission(action:'preflight'|'status'|'authorizeAndSubmit'|'reconcile',input?:unknown):Promise<RpcResult>;
   tmeAiPrepare(action:'inspect'|'register'|'list'|'context'|'start'|'run'|'reconcile'|'resumePicker'|'resumeCrop'|'connectBrowser'|'browserStatus'|'disconnectBrowser',input?:unknown):Promise<RpcResult>;
   productionFlow(action:'savePlan'|'enable'|'disable'|'trigger'|'list'|'context'|'next'|'approve'|'retry'|'capability'|'useManualAssets',input?:unknown):Promise<RpcResult>;

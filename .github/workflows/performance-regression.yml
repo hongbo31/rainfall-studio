@@ -67,6 +67,46 @@ jobs:
       - name: Run focused performance and scheduler tests
         run: node --test --test-concurrency=1 tests/performance/*.test.mjs tests/core-performance.test.mjs tests/lyric-writing-ui.test.mjs tests/renderer-query-scheduler.test.mjs tests/snapshot-refresh.test.mjs
 
+      - name: Verify work detail scoped assets and series reads
+        run: node --test tests/creation-work-detail.test.mjs tests/work-analysis-share.test.mjs
+
+      - name: Verify task scheduling, controls and linked plan reads
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:PERF_REPORT_DIR 'task-integration-temp'
+          New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          node --test tests/publication-tasks.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Task scheduling or control regression.' }
+          node --test tests/publication-scope-ui.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Task plan picker pagination or selection regression.' }
+          node --test tests/plan-center-history-ui.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Plan Center execution history pagination regression.' }
+          node --test tests/plan-workflow-ui.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Plan workflow editor, execution retry or task picker regression.' }
+
+      - name: Verify scoped lyric and cover retries
+        run: node --test --test-concurrency=1 --test-name-pattern="a plan blocked on an old rewrite|a waiting plan can explicitly retry its unfinished" tests/plan-workflow-refactor.test.mjs tests/zhipu-cover.test.mjs
+
+      - name: Check isolated lyric-writing queue concurrency and timing
+        run: node --test --test-name-pattern="lyric workers fill a second slot|overlapping lyric pumps|lyric queue tracks each phase|lyric timing marks a sent request|lyric wake received before|lyric wake retains already queued|existing text adapter runs" tests/lyric-writing.test.mjs
+
+      - name: Verify album claims and offline fixture permissions
+        shell: pwsh
+        run: |
+          $isolated = Join-Path $env:PERF_REPORT_DIR 'album-integration'
+          New-Item -ItemType Directory -Path $isolated -ErrorAction Stop | Out-Null
+          Copy-Item -Path src,tests,scripts -Destination $isolated -Recurse -ErrorAction Stop
+          New-Item -ItemType Junction -Path (Join-Path $isolated 'node_modules') -Target (Join-Path $env:GITHUB_WORKSPACE 'node_modules') -ErrorAction Stop | Out-Null
+          Push-Location $isolated
+          try {
+            node scripts/test-plan-albums-integration.mjs
+            if ($LASTEXITCODE -ne 0) { throw 'Album claim and stop regression.' }
+            node scripts/test-offline-acceptance.mjs
+            if ($LASTEXITCODE -ne 0) { throw 'Offline acceptance permission regression.' }
+          } finally { Pop-Location }
+
       - name: Compare Browser and Electron renderer entry bundles
         shell: pwsh
         run: |
@@ -125,6 +165,20 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Browser renderer journey regressed against the baseline at scale $scale." }
           }
 
+      - name: Benchmark the real Browser HTTP host with isolated synthetic data
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/benchmark-browser-http-journey.mjs'
+          $build = Join-Path $env:PERF_REPORT_DIR 'desktop-build'
+          $report = Join-Path $env:PERF_REPORT_DIR 'candidate-browser-http-10x.json'
+          $scratch = Join-Path $env:PERF_REPORT_DIR 'browser-http-temp'
+          New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          & node $script "--desktop-build=$build" "--output=$report" '--scale=10' '--task-controls' '--plan-picker' '--task-history' '--task-status-filter' '--plan-history' '--work-audio-export' '--materials-export'
+          if ($LASTEXITCODE -ne 0) { throw 'Browser HTTP journey exceeded its budget or did not return the expected data.' }
+
       - name: Benchmark real Electron Main and Core IPC with isolated synthetic data
         shell: pwsh
         run: |
@@ -132,6 +186,10 @@ jobs:
           $compare = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/compare-electron-journey.mjs'
           $baselineBuild = Join-Path $env:PERF_REPORT_DIR 'baseline-desktop-build'
           $candidateBuild = Join-Path $env:PERF_REPORT_DIR 'desktop-build'
+          $scratch = Join-Path $env:PERF_REPORT_DIR 'electron-ipc-temp'
+          New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
           if (Test-Path -LiteralPath $baselineBuild) { throw 'Baseline desktop build output already exists.' }
           $env:RAINFALL_BUILD_OUTPUT_DIR = $baselineBuild
           Push-Location $env:PERF_BASELINE_ROOT
@@ -144,14 +202,100 @@ jobs:
               $baselineReport = Join-Path $env:PERF_REPORT_DIR "baseline-electron-${scale}x-$profile.json"
               $candidateReport = Join-Path $env:PERF_REPORT_DIR "candidate-electron-${scale}x-$profile.json"
               $comparisonReport = Join-Path $env:PERF_REPORT_DIR "comparison-electron-${scale}x-$profile.json"
-              & node $script "--desktop-build=$baselineBuild" "--source-root=$env:PERF_BASELINE_ROOT" "--output=$baselineReport" "--timestamp-profile=$profile" "--scale=$scale"
-              if ($LASTEXITCODE -ne 0) { throw "Baseline Electron Main/Core IPC journey failed at scale $scale for $profile timestamps." }
-              & node $script "--desktop-build=$candidateBuild" "--source-root=$env:GITHUB_WORKSPACE" "--output=$candidateReport" "--timestamp-profile=$profile" "--scale=$scale"
+              $baselineArgs = @()
+              $controls = @()
+              if ($scale -eq '10' -and $profile -eq 'unique') {
+                $baselineArgs += @('--seed-task-history', '--seed-task-status-filter', '--seed-plan-history', '--seed-work-audio-export', '--seed-materials-export')
+                $controls += @('--task-controls', '--plan-picker', '--task-history', '--task-status-filter', '--plan-history', '--work-audio-export', '--materials-export')
+              }
+              & node $script "--desktop-build=$baselineBuild" "--source-root=$env:PERF_BASELINE_ROOT" "--output=$baselineReport" "--timestamp-profile=$profile" "--scale=$scale" @baselineArgs
+              if ($LASTEXITCODE -ne 0) {
+                if ($LASTEXITCODE -ne 1 -or -not (Test-Path -LiteralPath $baselineReport) -or
+                    (Get-Content -LiteralPath $baselineReport -Raw | ConvertFrom-Json).passed -ne $false) {
+                  throw "Baseline Electron Main/Core IPC journey could not produce a valid report at scale $scale for $profile timestamps."
+                }
+              }
+              & node $script "--desktop-build=$candidateBuild" "--source-root=$env:GITHUB_WORKSPACE" "--output=$candidateReport" "--timestamp-profile=$profile" "--scale=$scale" @controls
               if ($LASTEXITCODE -ne 0) { throw "Candidate Electron Main/Core IPC journey exceeded its absolute budget or failed at scale $scale for $profile timestamps." }
               & node $compare $baselineReport $candidateReport $comparisonReport
               if ($LASTEXITCODE -ne 0) { Get-Content $comparisonReport; throw "Electron Main/Core IPC journey regressed at scale $scale for $profile timestamps." }
             }
           }
+
+      - name: Verify 10x workspace backup on Browser HTTP and Electron
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $electron = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/benchmark-electron-journey.mjs'
+          $browser = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/benchmark-browser-http-journey.mjs'
+          $compare = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/compare-electron-journey.mjs'
+          $baselineBuild = Join-Path $env:PERF_REPORT_DIR 'baseline-desktop-build'
+          $build = Join-Path $env:PERF_REPORT_DIR 'desktop-build'
+          $baselineReport = Join-Path $env:PERF_REPORT_DIR 'baseline-backup-electron-10x.json'
+          $electronReport = Join-Path $env:PERF_REPORT_DIR 'candidate-backup-electron-10x.json'
+          $browserReport = Join-Path $env:PERF_REPORT_DIR 'candidate-backup-browser-http-10x.json'
+          $comparison = Join-Path $env:PERF_REPORT_DIR 'comparison-backup-electron-10x.json'
+          $scratch = Join-Path $env:PERF_REPORT_DIR 'workspace-backup-temp'
+          New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          # The plan-history media gate deliberately seeds a corrupt asset. Backups use a separate complete library.
+          & node $electron "--desktop-build=$baselineBuild" "--source-root=$env:PERF_BASELINE_ROOT" "--output=$baselineReport" '--scale=10' '--timestamp-profile=unique' '--seed-backup-export'
+          if ($LASTEXITCODE -ne 0 -and ($LASTEXITCODE -ne 1 -or -not (Test-Path -LiteralPath $baselineReport) -or
+              (Get-Content -LiteralPath $baselineReport -Raw | ConvertFrom-Json).passed -ne $false)) {
+            throw 'Baseline Electron backup fixture did not produce a valid report.'
+          }
+          & node $electron "--desktop-build=$build" "--output=$electronReport" '--scale=10' '--timestamp-profile=unique' '--backup-export'
+          if ($LASTEXITCODE -ne 0) { throw 'Electron workspace backup regression.' }
+          & node $compare $baselineReport $electronReport $comparison
+          if ($LASTEXITCODE -ne 0) { Get-Content $comparison; throw 'Electron backup journey regressed against the baseline.' }
+          & node $browser "--desktop-build=$build" "--output=$browserReport" '--scale=10' '--backup-export'
+          if ($LASTEXITCODE -ne 0) { throw 'Browser workspace backup regression.' }
+
+      - name: Verify 10x workspace restore on Browser HTTP and Electron
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $electron = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/benchmark-electron-journey.mjs'
+          $browser = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/benchmark-browser-http-journey.mjs'
+          $compare = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/compare-electron-journey.mjs'
+          $baselineBuild = Join-Path $env:PERF_REPORT_DIR 'baseline-desktop-build'
+          $build = Join-Path $env:PERF_REPORT_DIR 'desktop-build'
+          $baselineReport = Join-Path $env:PERF_REPORT_DIR 'baseline-restore-electron-10x.json'
+          $electronReport = Join-Path $env:PERF_REPORT_DIR 'candidate-restore-electron-10x.json'
+          $browserReport = Join-Path $env:PERF_REPORT_DIR 'candidate-restore-browser-http-10x.json'
+          $comparison = Join-Path $env:PERF_REPORT_DIR 'comparison-restore-electron-10x.json'
+          $scratch = Join-Path $env:PERF_REPORT_DIR 'workspace-restore-temp'
+          New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          & node $electron "--desktop-build=$baselineBuild" "--source-root=$env:PERF_BASELINE_ROOT" "--output=$baselineReport" '--scale=10' '--timestamp-profile=unique' '--seed-backup-restore'
+          if ($LASTEXITCODE -ne 0 -and ($LASTEXITCODE -ne 1 -or -not (Test-Path -LiteralPath $baselineReport) -or
+              (Get-Content -LiteralPath $baselineReport -Raw | ConvertFrom-Json).passed -ne $false)) {
+            throw 'Baseline Electron restore fixture did not produce a valid report.'
+          }
+          & node $electron "--desktop-build=$build" "--output=$electronReport" '--scale=10' '--timestamp-profile=unique' '--backup-restore'
+          if ($LASTEXITCODE -ne 0) { throw 'Electron workspace restore regression.' }
+          & node $compare $baselineReport $electronReport $comparison
+          if ($LASTEXITCODE -ne 0) { Get-Content $comparison; throw 'Electron restore journey regressed against the baseline.' }
+          & node $browser "--desktop-build=$build" "--output=$browserReport" '--scale=10' '--backup-restore'
+          if ($LASTEXITCODE -ne 0) { throw 'Browser workspace restore regression.' }
+
+      - name: Verify 10x quota history on Browser HTTP and Electron
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $electron = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/benchmark-electron-journey.mjs'
+          $browser = Join-Path $env:GITHUB_WORKSPACE 'scripts/performance/benchmark-browser-http-journey.mjs'
+          $build = Join-Path $env:PERF_REPORT_DIR 'desktop-build'
+          $scratch = Join-Path $env:PERF_REPORT_DIR 'resource-ledger-temp'
+          New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          & node $electron "--desktop-build=$build" "--output=$env:PERF_REPORT_DIR/resource-ledger-electron-10x.json" '--scale=10' '--timestamp-profile=unique' '--resource-ledger'
+          if ($LASTEXITCODE -ne 0) { throw 'Electron quota history regression.' }
+          & node $browser "--desktop-build=$build" "--output=$env:PERF_REPORT_DIR/resource-ledger-browser-http-10x.json" '--scale=10' '--resource-ledger'
+          if ($LASTEXITCODE -ne 0) { throw 'Browser quota history regression.' }
 
       - name: Compare 1x and 10x Core synthetic workloads
         shell: pwsh

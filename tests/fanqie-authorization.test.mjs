@@ -298,6 +298,19 @@ test('optional synchronization requires a matching Fanqie Audio setting and prom
  }
 });
 
+test('Fanqie trace skips screenshots on the official login route',async t=>{
+ const page=await fixture(t),root=fs.mkdtempSync(path.join(os.tmpdir(),'rainfall-fanqie-login-trace-'));
+ const trace=new FanqieDirectoryTrace(root,()=>{}).round(1);
+ await page.goto('https://www.novelfm.com/creator/login');
+ await trace.trace('browser:home','error',page,undefined,Error('FANQIE_LOGIN_REQUIRED'));
+ await page.goto('https://www.novelfm.com/creator/music/home');
+ await page.setContent('<input placeholder="请输入手机号"><input autocomplete="one-time-code">');
+ await trace.trace('browser:home','error',page,undefined,Error('FANQIE_LOGIN_REQUIRED'));
+ const entries=fs.readFileSync(path.join(root,'trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+ assert.equal(entries.length,2);
+ assert.ok(entries.every(record=>record.screenshotReason==='sign-in-page'&&record.screenshot===undefined));
+});
+
 test('directory trace persists redacted browser and form errors, then detaches',async t=>{
  const page=await fixture(t),root=fs.mkdtempSync(path.join(os.tmpdir(),'rainfall-fanqie-trace-'));
  const trace=new FanqieDirectoryTrace(root,()=>{}).round(2),detach=trace.watch(page);
@@ -543,6 +556,7 @@ test('upload batch prepares one contract for verified uploads and keeps unrelate
  const authors={lyricist:'测试艺人',composer:'测试艺人',singer:'测试艺人'};
  const session={
   status:()=>({connected:true,report:{accountKey}}),
+  ui:async()=>{},ensureOpen:async()=>{},isBackground:()=>false,
   run:async fn=>fn(context,()=>{}),
   mark:()=>{},
   inspect:async()=>({

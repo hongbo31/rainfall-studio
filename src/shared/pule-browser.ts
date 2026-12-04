@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { generatedAudioTransferTimeoutMs } from "./music-download";
+import type { FanqieArchiveAudioAttribution } from "./download-archive";
+import { MiguPublishSelectionSchema } from "./migu";
 import { AccountWorkWindowSchema } from "./platform-accounts";
 import { PlatformTargetSchema } from "./platform-config";
 import type { CredentialIdentity } from "./api-profiles";
@@ -9,31 +12,41 @@ export const puleCreateUrl = puleOrigin + "/create";
 export const puleLoginUrl = puleOrigin + "/?inviteCode=FJVMEINAXD";
 export const puleAudioExtensions = ["mp3", "wav", "aac", "ogg", "m4a"];
 export const puleAudioMaxBytes = 80 * 1024 * 1024;
-export const puleDownloadTimeoutMs = 10 * 60_000;
+export const puleDownloadTimeoutMs = generatedAudioTransferTimeoutMs;
 export const puleDownloadRetryLimit = 3;
 
-/** Remove punctuation and symbol characters from new text sent to Pule or Suno. */
+/** Normalize titles and prompt text. Composition lyrics carry their own notation. */
 export function cleanPuleGeneratedText(value: string) {
   return value.replace(/\r\n?/gu, "\n")
     .replace(/[\p{P}\p{S}\p{Cf}\p{Cc}]/gu, character => character === "\n" ? "\n" : " ")
     .replace(/[^\S\n]+/gu, " ").trim();
 }
 
+export const normalizedLyricsFormat = "structured-v1" as const;
+export const structuredLyricsFormat = "structured-v2" as const;
+export const isStructuredLyricsFormat = (value: unknown): value is typeof normalizedLyricsFormat | typeof structuredLyricsFormat =>
+  value === normalizedLyricsFormat || value === structuredLyricsFormat;
+export const textareaValue = (text: string) => text.replace(/\r\n?/gu, "\n");
+const browserLyricsLimit = 5000;
+export const puleLyricsSchema = z.string().max(browserLyricsLimit * 2)
+  .refine(value => textareaValue(value).length <= browserLyricsLimit, "歌词不能超过 5000 字符")
+  .refine(value => !/[\p{Cc}\p{Cs}]/u.test(value.replace(/[\r\n\t]/gu, "")), "歌词包含无效字符");
+
 export function sunoCnPreflightBlocked(code: string) {
   return code === "SUNO_CN_VOCAL_STYLE_CONFLICT" || code === "SUNO_CN_INSUFFICIENT_CREDITS";
 }
 
-const pulePublicationSchema = z.strictObject({
-  platform: PlatformTargetSchema,
-  accountId: z.uuid(),
-});
+const pulePublicationSchema = z.discriminatedUnion("platform", [
+  z.strictObject({ platform: PlatformTargetSchema.exclude(["migu"]), accountId: z.uuid() }),
+  MiguPublishSelectionSchema.extend({ platform: z.literal("migu") }),
+]);
 export type PulePublication = z.infer<typeof pulePublicationSchema>;
 export const puleScopeSchema = AccountWorkWindowSchema.required({ artistId: true })
   .extend({ publication: pulePublicationSchema.optional(), coverImage: imageSelectionSchema.optional() });
 export const puleSongFields = {
   title: z.string().transform(cleanPuleGeneratedText).pipe(z.string().min(1).max(80)),
   alternateTitle: z.string().transform(cleanPuleGeneratedText).pipe(z.string().min(1).max(80)).optional(),
-  lyrics: z.string().max(5000).transform(cleanPuleGeneratedText),
+  lyrics: puleLyricsSchema,
   style: z.string().transform(cleanPuleGeneratedText).pipe(z.string().min(1).max(1000)),
 };
 export const puleStartSchema = puleScopeSchema.extend({
@@ -84,6 +97,8 @@ export type PuleScope = {
   songType?: "instrumental" | "vocal";
   archiveRoot: string | null;
   archiveFolderNames: Record<PuleVersion, string>;
+  archiveFolderParts?: Record<PuleVersion, string[]>;
+  archiveAttribution?: FanqieArchiveAudioAttribution;
   singers: Record<PuleVersion, string>;
   coverProfile: (CredentialIdentity & { modelId?: string }) | null;
   coverResolution?: number;
@@ -95,7 +110,7 @@ export type SunoCoverScope = Pick<PuleScope, "archiveRoot" | "coverProfile" | "c
   genre?: string;
 };
 export type PuleCharge = "processing" | "generation";
-export const PuleStepSchema = z.enum(["opening", "login", "form", "upload", "processing", "generation", "rename", "download", "receive", "cover"]);
+export const PuleStepSchema = z.enum(["opening", "login", "form", "upload", "processing", "waiting_existing_generation", "generation", "rename", "download", "receive", "cover"]);
 export type PuleStep = z.infer<typeof PuleStepSchema>;
 export type PuleQuote = { id: string; kind: PuleCharge; credits: number };
 export type PuleAudioChoice = { token: string; name: string };
@@ -111,6 +126,7 @@ export type PuleJob = {
   accountId: string;
   accountName?: string;
   title: string;
+  alternateTitle?: string;
   status: "running" | "awaiting_confirmation" | "completed" | "failed" | "needs_review" | "stopped";
   step: PuleStep;
   updatedAt: string;
@@ -123,6 +139,7 @@ export type PuleJob = {
   outputDirectories?: Record<PuleVersion, string>;
   code?: string;
   coverErrorCode?: string;
+  failureScreenshot?: { screenshotId?: string; screenshotReason?: string };
   songIds?: string[];
   files: PuleFile[];
 };

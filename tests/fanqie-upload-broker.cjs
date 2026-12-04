@@ -11,7 +11,7 @@ function uploadFixture() {
  for(const file of Object.values(raw.files))fs.writeFileSync(path.join(root,file),'synthetic file');fs.writeFileSync(manifest,JSON.stringify(raw));
  let generation=1,call=0;const marks=[],current={accountId:'12345678',report:{accountKey:h('test-account')},artists:[{name:'测试艺人',artistId:'123456789'}],catalog:{source:'browser',url:catalogUrl,observedAt:new Date().toISOString(),total:0,complete:true,rows:[]}};
  const options={root,pickBundle:async()=>manifest,available:()=>true,generation:()=>generation,verify:async()=>{},
-  session:{run:async action=>action({},()=>{}),mark:step=>marks.push(step),inspect:async()=>structuredClone(current)},
+  session:{run:async action=>action({},()=>{}),ensureOpen:async()=>{},isBackground:()=>false,mark:step=>marks.push(step),inspect:async()=>structuredClone(current)},
   execute:async(_context,input,callbacks)=>{call++;await callbacks.intent('upload:audio');const saved=JSON.parse(fs.readFileSync(path.join(root,'production/fanqie/uploads',fs.readdirSync(path.join(root,'production/fanqie/uploads'))[0]),'utf8'));assert.equal(saved.pending,'upload:audio');current.catalog={...current.catalog,total:1,rows:[{id:'9876543210987654321',title:input.title,stage:'contract_pending',officialStatus:'待授权',createdAtText:'fixture',publishedAtText:'-'}]};return{authorizationPageObserved:true,officialRecordVerified:false}}};
  return{root,manifest,raw,current,marks,options,calls:()=>call,changeGeneration:()=>generation++};
 }

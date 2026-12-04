@@ -168,6 +168,51 @@ test("browser music sends its selected cover model and each recording's title an
   assert.notEqual(cover, cover_B);
 });
 
+for (const failureCode of [undefined, "SECURE_STORAGE_UNAVAILABLE"])
+test(`the plan cover runner reports ${failureCode ?? "missing credentials"} without preparing or sending an image`, async () => {
+  const requestId = randomUUID(), profileId = randomUUID();
+  const calls = [];
+  const runner = createPlanCoverImageRunner({ available: () => true, generation: () => 1,
+    credentials: { apiCredentialStatus: async () => ({ configured: false, failureCode }),
+      generatePlanCover: () => assert.fail("unconfigured profiles must not send an image request") },
+    rpc: async (method, input) => {
+      const action = method.split(".").at(-1);
+      calls.push([action, input]);
+      return { ok: true, value: action === "list" ? [{ requestId, profileId, expectedRevision: 1 }] : null };
+    },
+  });
+  await runner.pump();
+  assert.deepEqual(calls, [["list", {}], ["failure", { requestId, unknown: false, reason: failureCode ?? "CREDENTIAL_REQUIRED" }]]);
+});
+
+test("a failed CDN lookup after generation records a download problem and never repeats the image POST", async () => {
+  const requestId = randomUUID(), profileId = randomUUID();
+  const profile = { id: profileId, kind: "image", providerId: "zhipu_image", modelId: "cogview-3-flash",
+    revision: 1, label: "fixture", executionEnabled: false };
+  const requests = [], calls = [];
+  const credentials = new ApiCredentials({ context: () => ({ mode: "production", generation: 1 }),
+    getProfile: async () => profile,
+    vault: { isAvailable: () => true, has: () => true, get: () => "fixture" },
+    connectionRequest: async request => {
+      requests.push(request.method);
+      if (request.method === "GET") throw Error("HTTP_ADDRESS_REJECTED");
+      await request.assertDispatch();
+      return { status: 200, body: { data: [{ url: "https://cdn.bigmodel.cn/example.jpg" }] } };
+    },
+  });
+  const runner = createPlanCoverImageRunner({ credentials, available: () => true, generation: () => 1,
+    rpc: async (method, input) => {
+      const action = method.split(".").at(-1);
+      calls.push([action, input]);
+      if (action === "list") return { ok: true, value: [{ requestId, profileId, expectedRevision: 1 }] };
+      return { ok: true, value: action === "prepare" ? { prompt: "fixture" } : null };
+    },
+  });
+  await runner.pump();
+  assert.deepEqual(requests, ["POST", "GET"]);
+  assert.deepEqual(calls.at(-1), ["failure", { requestId, unknown: true, reason: "IMAGE_DOWNLOAD_FAILED" }]);
+});
+
 function creationCoverFixture(t, onlyB = false) {
   const { studio, work } = fixture(t);
   if (onlyB) {

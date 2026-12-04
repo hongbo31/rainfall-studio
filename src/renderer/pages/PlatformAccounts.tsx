@@ -6,6 +6,7 @@ import {
   type AccountProvider,
   type PlatformAccount,
 } from "../../shared/platform-accounts";
+import type { MiguCreatorIdentity } from "../../shared/migu-login";
 import { platformTargets, type PlatformConfiguration, type PlatformTarget } from "../../shared/platform-config";
 import { Badge, names, PageHead, useStudio } from "../context";
 import { isRendererQueryCancelled, rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
@@ -13,6 +14,9 @@ import AccountBinding from "../components/AccountBinding";
 import ChoiceButtons from "../components/ChoiceButtons";
 import FanqieUploadAuthorization from "../components/FanqieUploadAuthorization";
 import LocalArtistCreator, { type LocalArtist } from "../components/LocalArtistCreator";
+import MiguLoginCredentials from "../components/MiguLoginCredentials";
+import { miguErrorText } from "../components/MiguTemplateSelection";
+import MiguTemplates from "../components/MiguTemplates";
 import { accountLoginLabels, accountLoginState, accountLoginText, type AccountSessionStatus } from "../account-session";
 
 function AccountDetails({ account, artists, status, onStatus }: {
@@ -21,16 +25,21 @@ function AccountDetails({ account, artists, status, onStatus }: {
   status?: AccountSessionStatus;
   onStatus: (status?: AccountSessionStatus) => void;
 }) {
-  const { data, call } = useStudio();
+  const { data, runtime, call } = useStudio();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [identityArtist, setIdentityArtist] = useState("");
   const [uploadAuthorizationOpen, setUploadAuthorizationOpen] = useState(false);
+  const [loginCredentialsOpen, setLoginCredentialsOpen] = useState(false);
+  const [miguIdentity, setMiguIdentity] = useState<MiguCreatorIdentity | null>();
+  const credentialsButton = useRef<HTMLButtonElement>(null);
   const scoped = { accountId: account.id };
   const fanqie = account.provider === "fanqie";
+  const migu = account.provider === "migu";
   const qishui = account.provider === "qishui";
   const production = data.mode === "production";
+  const miguProduction = migu && production && !runtime.offlineAcceptance;
   const supportedTargets = platformTargets.filter((target) => accountSupportsTarget(account.provider, target));
   const configurations: PlatformConfiguration[] = data.platformConfigurations ?? [];
 
@@ -50,9 +59,30 @@ function AccountDetails({ account, artists, status, onStatus }: {
   };
   const open = () =>
     act(async () => {
+      if (migu) setMiguIdentity(undefined);
       const next = await call("accountSession.open", scoped, { refreshSnapshot: false });
       onStatus(next);
     });
+  const checkPublishingSession = () => act(async () => {
+    setMiguIdentity(undefined);
+    try {
+      onStatus(await call("accountSession.status", scoped, { refreshSnapshot: false }));
+      if (miguProduction) {
+        setMiguIdentity(await call("migu.identity.read", scoped, { refreshSnapshot: false }));
+      }
+    } catch (cause) {
+      if (!miguProduction) throw cause;
+      throw Error(miguErrorText(cause, "无法读取官网达人 ID，请重试。"));
+    }
+  });
+  const confirmMiguIdentity = (creatorId: string) => act(async () => {
+    try {
+      setMiguIdentity(await call("migu.identity.confirm", { ...scoped, creatorId }, { refreshSnapshot: false }));
+    } catch (cause) {
+      setMiguIdentity(undefined);
+      throw Error(miguErrorText(cause, "无法确认官网达人 ID，请重新核对发布后台。"));
+    }
+  });
   const sync = () =>
     act(async () => {
       const result = await window.rainfall.fanqieCatalog("syncProfile", scoped);
@@ -89,6 +119,8 @@ function AccountDetails({ account, artists, status, onStatus }: {
           >
             打开专属登录窗口
           </button>
+          {miguProduction && <button type="button" ref={credentialsButton} aria-haspopup="dialog" disabled={busy}
+            onClick={() => setLoginCredentialsOpen(true)}>账号密码</button>}
           {fanqie && (
             <button
               type="button"
@@ -98,12 +130,21 @@ function AccountDetails({ account, artists, status, onStatus }: {
               同步官网资料
             </button>
           )}
-          {qishui && (
-            <button type="button" disabled={!production || busy} onClick={() => void act(async () => {
-              onStatus(await call("accountSession.status", scoped, { refreshSnapshot: false }));
-            })}>核对发布后台</button>
-          )}
+          {(qishui || migu) && <button type="button" disabled={!production || busy}
+            onClick={() => void checkPublishingSession()}>核对发布后台</button>}
         </div>
+        {miguProduction && loginCredentialsOpen && <MiguLoginCredentials accountId={account.id} accountName={account.name}
+          onClose={() => {
+            setLoginCredentialsOpen(false);
+            credentialsButton.current?.focus();
+          }} />}
+        {miguProduction && miguIdentity === null && <p role="status">未能读取官网达人 ID。</p>}
+        {miguProduction && miguIdentity && <div className="migu-feedback">
+          {miguIdentity.maskedAccount && <p>官网账号 <code>{miguIdentity.maskedAccount}</code></p>}
+          <p>官网达人 ID <code>{miguIdentity.creatorId}</code></p>
+          {miguIdentity.confirmed ? <p role="status">官网账号已核对</p>
+            : <button type="button" disabled={busy} onClick={() => void confirmMiguIdentity(miguIdentity.creatorId)}>确认绑定</button>}
+        </div>}
         {!!supportedTargets.length && (
           <fieldset className="artist-links" disabled={busy}>
             <legend>默认发布账号</legend>
@@ -344,7 +385,7 @@ export default function PlatformAccounts({
           {selected && <React.Fragment key={data.mode + ":" + selected.id}>
             <AccountDetails account={selected} artists={accountArtists} status={production ? sessions[selected.id] : undefined}
               onStatus={status => setSession(selected.id, status)} />
-            {selected.provider !== "yourmusic" && (
+            {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> : selected.provider !== "yourmusic" && (
               <LocalArtistCreator account={selected} artists={accountArtists} unassigned={unassignedArtists} />
             )}
           </React.Fragment>}
@@ -355,7 +396,7 @@ export default function PlatformAccounts({
           if (event.key === "Escape" && !saving) setDeleting(undefined);
         }}>
           <h2>删除平台账号</h2>
-          <p>删除「{deleting.name}」？关联艺人将转为未关联。</p>
+          <p>删除「{deleting.name}」？{deleting.provider !== "migu" && "关联艺人将转为未关联。"}</p>
           {error && <p role="alert">{error}</p>}
           <div className="plan-editor-footer">
             <button type="button" autoFocus disabled={saving} onClick={() => { setDeleting(undefined); setError(""); }}>取消</button>

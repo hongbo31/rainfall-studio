@@ -1,7 +1,7 @@
 # Core tick 改为 run-scoped 同步
 
-日期：2026-12-02
-项目：Rainfall Studio
+日期：2026-12-02  
+项目：Rainfall Studio  
 状态：实现与隔离验证完成；整体性能治理继续
 
 ## 根因

@@ -4,7 +4,7 @@
 
 ## 现象与范围
 
-任务中心“谱乐每日任务”的“出错的国风计划”执行中，AI 作词阶段显示“请求可能已发送 · 请核对原供应商任务”。本轮只检查源码、改进可确定的错误归因与状态提示；没有重发作词请求、调用文本 API 或访问正式运行库。
+任务中心“谱乐每日任务”的“智谱AI_国风技法版”执行中，AI 作词阶段显示“请求可能已发送 · 请核对原供应商任务”。本轮只检查源码、改进可确定的错误归因与状态提示；没有重发作词请求、调用文本 API 或访问正式运行库。
 
 ## 原因分析
 
@@ -26,7 +26,7 @@
 - 未新增或运行测试（本轮用户未要求测试）。
 - `git -c core.whitespace=cr-at-eol diff --check` 通过（仅有仓库 CRLF 转换提示）。
 - `node node_modules/typescript/bin/tsc --noEmit` 未通过：12 条既有诊断，涉及 `directory-run.ts`、`native-upload.ts`、`remote-assist-server.ts`、`suno-cn-browser-page.ts`、`RemoteAssistConnection.tsx`，以及 `plan-execution-labels.ts` 中 5 个原有重复下载目录 reason 键；这些重复键在 `HEAD` 中已存在。本轮 `provider-text.ts` 没有类型诊断，本轮新增 reason 键没有引入重复键。
-- 未确认“出错的国风计划”本次实际文本 API/阶段错误；未读取生产数据库、运行记录、账号配置或凭据。
+- 未确认“智谱AI_国风技法版”本次实际文本 API/阶段错误；未读取生产数据库、运行记录、账号配置或凭据。
 - 未构建、启动可见客户端、更新桌面快捷方式或进行 Windows 原生验收。该修复目前只在源码中。
 - 既有设计稿 `docs/superpowers/specs/2026-11-29-task-center-lyric-execution-logs-design.md` 提出的完整阶段时间线（排队、派发、响应与心跳）仍待后续独立实现；本轮仅解决已知传输错误被归并的问题。
 

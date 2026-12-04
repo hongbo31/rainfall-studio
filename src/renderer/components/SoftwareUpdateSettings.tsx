@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useStudioRequest } from "../context";
-import type { AppUpdateStatus } from "../../shared/app-update";
+import type { AppUpdateFailure, AppUpdateStatus } from "../../shared/app-update";
 import { isRendererQueryCancelled } from "../query-scheduler";
 
 const stateLabels: Record<AppUpdateStatus["state"], string> = {
@@ -13,6 +13,13 @@ const stateLabels: Record<AppUpdateStatus["state"], string> = {
   downloaded: "新版已下载，可重启安装。",
   "up-to-date": "当前已是最新版本。",
   error: "检查更新失败，请稍后重试。",
+};
+
+const failureLabels: Record<AppUpdateFailure, string> = {
+  "check-failed": "检查更新失败。",
+  "check-timeout": "检查更新等待超时。",
+  "download-failed": "新版下载未完成。",
+  "download-timeout": "新版下载等待超时。",
 };
 
 export default function SoftwareUpdateSettings() {
@@ -36,10 +43,10 @@ export default function SoftwareUpdateSettings() {
   }, [refresh]);
 
   useEffect(() => {
-    if (status?.state !== "checking" && status?.state !== "downloading" && status?.state !== "initializing") return;
+    if (!status?.pending && status?.state !== "checking" && status?.state !== "downloading" && status?.state !== "initializing") return;
     const timer = window.setInterval(() => void refresh(true), 1200);
     return () => window.clearInterval(timer);
-  }, [refresh, status?.state]);
+  }, [refresh, status?.state, status?.pending]);
 
   const check = async () => {
     setMessage("");
@@ -61,15 +68,18 @@ export default function SoftwareUpdateSettings() {
     }
   };
 
-  const canCheck = !!status?.supported &&
+  const canCheck = !!status?.supported && !status.pending &&
     !["not-configured", "initializing", "checking", "downloading", "downloaded"].includes(status.state);
+  const statusMessage = status?.failure ? failureLabels[status.failure] +
+    (status.pending ? "更新程序仍在处理，请稍候。" : "请检查网络或系统代理后重试。") :
+    status ? stateLabels[status.state] : "正在读取更新状态…";
 
   return (
     <section className="panel software-update-settings" aria-labelledby="software-update-title">
       <h2 id="software-update-title">客户端更新</h2>
       <p>当前版本：{status?.currentVersion ?? "读取中…"}</p>
       <p role="status" aria-live="polite">
-        {message || (status ? stateLabels[status.state] : "正在读取更新状态…")}
+        {message || statusMessage}
         {status?.releaseName && status.state === "downloaded" ? ` · ${status.releaseName}` : ""}
       </p>
       <div className="button-row">

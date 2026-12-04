@@ -1,16 +1,14 @@
 import { studioMediaUrl } from "../browser-studio";
 import React, { useCallback, useState } from "react";
 import { useStudio, names } from "../context";
-import {
-  platformTargets,
-  type PublishSelection,
-} from "../../shared/platform-config";
+import type { PublishSelection } from "../../shared/platform-config";
 import type { MaterialWorkbenchSnapshot } from "../../shared/material-workbench";
 import { workRecordingSinger } from "../../shared/local-artist";
 import { publicationState, publicationStates } from "../publication-status";
 import { useWorkCatalog } from "../use-works";
 import { useAssetsByIds } from "../use-assets";
 import { useCenterQuery } from "../use-center-query";
+import { usePublicationPlatforms } from "../use-publication-platforms";
 import "../publication-workbench.css";
 export { publicationState, publicationStates } from "../publication-status";
 export function readyVersions(data: any, work: any) {
@@ -39,6 +37,7 @@ export default function PublicationMusicList({
   browser?: boolean;
 }) {
   const { data, call, refresh, go } = useStudio();
+  const publicationPlatforms = usePublicationPlatforms();
   const catalog = useWorkCatalog({ query });
   const publicationWorkIds = catalog.items.map((work: any) => work.id);
   const publicationWorkKey = publicationWorkIds.join(",");
@@ -62,10 +61,11 @@ export default function PublicationMusicList({
     [work.assets?.audio_A, work.assets?.audio_B, work.assets?.cover].filter(Boolean));
   const assetQuery = useAssetsByIds(catalogAssetIds);
   const assets = assetQuery.value ?? [];
-  const [target, setTarget] = useState("qqmusic"),
+  const [requestedTarget, setTarget] = useState("qqmusic"),
     [state, setState] = useState(selection.workIds.length ? "all" : "unpublished"),
     [error, setError] = useState(""),
     [saving, setSaving] = useState("");
+  const target = publicationPlatforms.some(({ id }) => id === requestedTarget) ? requestedTarget : publicationPlatforms[0]?.id ?? "";
   const works = catalog.items.filter(
     (w: any) =>
       (state === "needs_attention"
@@ -78,6 +78,8 @@ export default function PublicationMusicList({
         publicationState(publicationJobs, w.id, target) === state),
   );
   const selectVersion = async (workId: string, version: string) => {
+    const work = works.find((row: any) => row.id === workId);
+    if (!work) return;
     setSaving(workId);
     onVersionBusy(true);
     setError("");
@@ -85,8 +87,8 @@ export default function PublicationMusicList({
       await call("work.selectAudioVersion", {
         workId,
         version,
-        expectedRevision: works.find((w: any) => w.id === workId)
-          ?.revision,
+        expectedRevision: work.revision,
+        expectedAssetId: work.assets?.[`audio_${version}`],
       });
       await refresh();
       await catalog.refresh();
@@ -107,9 +109,9 @@ export default function PublicationMusicList({
             value={target}
             onChange={(e) => setTarget(e.target.value)}
           >
-            {platformTargets.map((t) => (
-              <option key={t} value={t}>
-                {names[t]}
+            {publicationPlatforms.map(({ id, label }) => (
+              <option key={id} value={id}>
+                {label}
               </option>
             ))}
           </select>

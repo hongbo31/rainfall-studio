@@ -1,8 +1,156 @@
 # Rainfall Studio 项目台账
 
-更新时间为 2026-12-03，北京时间。负责人为 xb。
+更新时间为 2026-12-04，北京时间。负责人为 xb。
 
-2026-12-03 Windows preview.18 发布。源码和版本标签已推送，GitHub Latest 包含 Setup、Setup 校验文件、RELEASES 与完整 Squirrel 更新包，均比对 GitHub 文件哈希。隔离旧客户端更新器从公开源识别新版，同一完整包通过隔离下载验证，旧版测试作品和设置在新版两次打开后均可读取。随包运行组件、TypeScript 和 1 倍及 10 倍无头页面检查通过。GitHub 性能 CI 的旧基线路由及报告上传失败，原生重启验收未执行。见 [发布交接](../../handoff/2026-12-02-preview18-github-release.md)。
+2026-12-04 Windows 客户端 preview.19 GitHub 发布。以当前主力源码准备安装包和自动更新资产。[交接](../../handoff/2026-12-04-preview19-github-release.md)
+
+2026-12-04，RF-014 后续。核实两次 A 版官网 WAV 超时及一次生成回执未知。原曲准备失败采用刷新及分版续取，已校验版本及时保存。两次可续取记录和生成待对账记录分别保留。[实施交接](../../handoff/2026-12-04-suno-wav-independent-versions.md)
+
+2026-12-04，RF-014 实施。苏诺原 WAV 的官网超时与停滞处理分开，原执行只补缺版，重复请求后的后续版本使用隔离标签页。无头回归已验证 A 版迟到事件不会写到 B 版。BAT 和 Windows 后台构建通过，真实账号下载及桌面可见验收待做。[实施交接](../../handoff/2026-12-04-suno-wav-preparation-timeout.md)
+
+2026-12-04 AI 作词撞名后自动补名。保留原稿和合格标题，核对成功继续原计划，人声、纯音乐和灵感共用。C/E 专项和后台构建通过，真实模型和正式客户端待验收。[交接](../../handoff/2026-12-04-ai-lyric-title-recovery.md)
+
+2026-12-04，RF-014 后续。数据分析与后端确认「素素_纯音乐」两项 B 版在原 WAV 准备阶段收到官网超时，A 版文件哈希均已核对。xb 与 QA 汇总分阶段重试、原曲续取及验收方案，待实施。[现场与方案](../../handoff/2026-12-04-suno-wav-preparation-timeout-proposal.md)
+
+2026-12-04 AI 作词撞名后自动补歌名。现有实现已复核，正式浏览器库有 6 次命中。方案保留原稿并只替换撞名字段，通过后继续原计划。[方案与验收](../../handoff/2026-12-04-ai-lyric-title-recovery-proposal.md)
+
+2026-12-04 苏诺原 WAV 菜单自动重试。原曲可核对时最多重开 3 次，已保存版本继续使用，两处候选各通过 10 项无头回归与后台构建。真实账号及正式安装包待验收。[交接](../../handoff/2026-12-04-suno-wav-menu-retry.md)
+
+2026-12-04 生成歌曲大文件下载。每个原音频支持 250 MB，A/B 独立校验，网页与 API 流式接收后按文件导入。真实账号待验收。[交接](../../handoff/2026-12-04-generated-audio-250mb.md)
+
+2026-12-04 苏诺原 WAV 作品标识续取。已复现 B 改名异常跳过持久化和最后一次回写丢证据。确认改名后保存原曲信息，后续回执补充已核对内容，两处整链模拟均通过。[交接](../../handoff/2026-12-04-suno-wav-identity-checkpoint.md)
+
+2026-12-04 咪咕草稿页加载与发布账号核对。08:47 的执行因官网尚处加载中误报账号异常。加载完成后核对原达人 ID 并读取草稿，切账号或超时有对应提示。E 候选与 C 工作树各通过 15 项独立模拟及后台构建。[交接](../../handoff/2026-12-04-migu-drafts-loading.md)
+
+2026-12-04 番茄作品 ID 获取。已完成看板选账号、官网逐首查询、独立回填、进度与异常明细。32 项验证、Windows 隐藏客户端及后台构建通过，真实官网和可见窗口待验收。[实施交接](../../handoff/2026-12-04-fanqie-dashboard-work-id.md)
+
+2026-12-04 咪咕账号密码输入框回填。原因是账号管理只读取脱敏状态，表单没有读取已加密保存的账号和密码；现增加显式、按所选咪咕账号校验的读取操作，弹窗打开后回填字段，保存后保留，清除后置空。未运行测试/构建或读取真实凭据；待桌面可见验收。[交接](../../handoff/2026-12-04-migu-credential-prefill.md)
+
+2026-12-04 咪咕作品管理菜单恢复。08:26 的执行在登录后、音频交接前停于侧栏空白的发布音频页。返回创作者首页后等原账号和菜单就绪，并继续检查同名与本批音频。E 候选 12 项独立模拟验收通过。[交接](../../handoff/2026-12-04-migu-works-menu-recovery.md)
+
+2026-12-04 咪咕登录条款控件误判修复。官网使用 `q.checkbox`，旧校验漏识别。修复三处咪咕发布入口共用的校验。匿名表单识别及 11 项独立后台验收通过。[交接](../../handoff/2026-12-04-migu-login-terms-control.md)
+
+2026-12-04 咪咕发布计划自动登录。确认计划分支跳过了已保存的密码配置。平台管理和咪咕发布计划共享登录、官网账号核对及上传前停止校验。BAT 候选 113 项、C 工作树 94 项回归及双端隔离验证通过。[交接](../../handoff/2026-12-04-migu-plan-password-login.md)
+
+2026-12-04 咪咕账号密码与发布前自动登录。账号管理加密保存并分账号授权，平台管理手动发布时可在原批次完成自动登录和官网达人 ID 核对。BAT 候选 110 项、C 工作树 91 项回归及双端隔离凭据读写验证通过。真实咪咕账号登录、正式投稿及可见客户端待验收。[交接](../../handoff/2026-12-04-migu-password-login.md)
+
+2026-12-04 咪咕模板创作与任务签约设置。开发及后台验证完成。咪咕可无艺人作词、生成和归档，任务中心继承每个计划的签约配置。TypeScript、专项回归和浏览器后台构建通过。真实服务与可见客户端待验收。[交接](../../handoff/2026-12-04-migu-creation-and-task-contract.md)
+
+2026-12-03 咪咕计划每批上限与自动扫描。计划节点可保存每批 1 至 10 首，执行时扫描已保存的目录，计划编辑移除扫描按钮。C/E 定向回归 42/44 项，TypeScript 和后台构建通过。真实投稿及可见客户端待验收。[交接](../../handoff/2026-12-03-migu-plan-batch-autoscan.md)
+
+2026-12-03 咪咕模板创作与任务签约配置。全栈和后端已分别完成源码排查，xb 已汇总方案。基线 11 项通过，实施见 2026-12-04 交接。[方案](../../handoff/2026-12-03-migu-creation-task-contract-proposal.md)
+
+2026-12-03 浏览器自动化窗口总开关。直接和计划执行读取同一设置，汽水后台填表保留当前页面供人工恢复。C/E 专项 12/13 项与 TypeScript、后台构建和浏览器 Main 保存重开通过。真实官网及可见客户端待验收。[交接](../../handoff/2026-12-03-automation-browser-global.md)
+
+2026-12-03 咪咕批量歌词和封面入口。修复图标混入按钮名称导致的定位超时，并按关联菜单选择歌词或封面。C/E 分别通过 57、62 项回归及 TypeScript 与后台构建。真实投稿及可见客户端待验收。[交接](../../handoff/2026-12-03-migu-material-dropdown.md)
+
+2026-12-03 咪咕计划上传目录。节点可手填及扫描目录，计划保存后供手动和定时任务执行。E 版分页选择计划补入独立咪咕节点。C/E 最终回归各 37 项、E 选择器 4 项、双端 TypeScript 与 Desktop 后台构建通过。真实投稿及 Windows 可见客户端待验收。[交接](../../handoff/2026-12-03-migu-plan-upload-directory.md)
+
+2026-12-03 咪咕独立发布计划。计划按平台和账号展示艺人或发布模板，咪咕单节点可由任务中心定时执行，含批次回执、防重、定向停止和七天批次日志保留。C/E 离线专项、TypeScript 和 Windows 后台构建通过，真实账号及可见客户端待验收。[交接](../../handoff/2026-12-03-migu-scheduled-publication.md)
+
+2026-12-03 咪咕版权证明与发布平台联动。新增和编辑模板选择「统一发布协议」，发布平台下拉读取共享目录，计划可选咪咕账号与模板，工作流按平台类别分组。定向测试、TypeScript 与 Windows 后台构建通过，可见桌面与正式账号待验收。[交接](../../handoff/2026-12-03-publication-platform-catalog.md)
+
+2026-12-03 咪咕音乐发布与目录归档。账号管理维护发布模板，平台管理执行每批一到十首的目录发布。番茄生成目录按账号和歌手分层，咪咕按账号、模板和 A/B 名称分层。候选咪咕专项 30/30，旧库迁移 2/2，归档和输入输出定向 30 项、TypeScript 和后台构建通过。真实投稿及可见 Windows 客户端待验收。 [交接](../../handoff/2026-12-03-migu-publication.md)
+
+2026-12-03 AI 作词歌名避重续轮：发送模型前刷新同提示词引擎最近 500 首；新增成功取名时间，使第 501 首按实际取名顺序替换最早一首。窗口内所有主/备选/版本名完整传入，保留生成后兜底。C/E 定向测试、TypeScript、E 后台构建通过；真实模型及旧 EXE 未验收。[交接](../../handoff/2026-12-03-ai-title-rolling-window-order.md)
+
+2026-12-03 运行产物七天回收续轮：BAT 已首扫并按北京时间跨日回收私有快照、明确命名临时文件及构建缓存；EXE 共用 Main 的诊断与 Crashpad 报告改为启动、00:00 及休眠补扫。开发构建 QA 只回收带归属标记且无在用/交付引用的旧目录。C/E 定向测试和 TypeScript、E 隐藏构建通过；旧 EXE 待新版交付，旧无标记 QA 目录保留。[交接](../../handoff/2026-12-03-runtime-artifact-retention-followup.md)
+
+2026-12-03 番茄预备文件定时清理：实际 E 盘 BAT 源码已接入七天有界清理、任务与活动保护、同进程 WAV 复用和到期结果未知安全恢复；首轮在 Core 就绪后立即开始，之后按北京时间每日 00:00 执行，睡眠跨零点补跑。E 源码 TypeScript、专项 14/14、后台 Desktop build 通过。现有 Electron 为旧快照、正式 E 数据未删除；下次正常退出再启动 BAT 后需核验清理日志、任务状态和磁盘空闲空间。旧 EXE 更新另需打包验收。[交接](../../handoff/2026-12-03-fanqie-prepared-retention-live-source.md)
+
+2026-12-03 任务关联计划读取最新配置：实际 12:35 执行的 10 个苏诺计划文本路由仍在第 4 版，当前 profile 已第 5 版，导致启动前 `ROUTE_PROFILE_CHANGED`；11 个计划定义修订未变，番茄计划继续启动。任务每个子计划启动时重新冻结最新路由，保留已启动快照、计划定义及授权校验。定向 2/2、任务集成 73/73、TypeScript 与浏览器后台构建通过；正式平台和可见客户端未验收。[记录](../../handoff/2026-12-03-task-latest-route-snapshot.md)
+
+2026-12-03 AI 作词超时实施：实际浏览器库 504 个作词任务，1 个明确发送后超时、3 个旧版结果未知，均在评分阶段。文本专用连接/派发前 10 秒、评分响应 90 秒、生成与改写 120 秒；新增操作号关联的脱敏网络时序与异常详情，未知结果不重发。TypeScript、离线故障注入、定向 UI 和浏览器后台构建通过；完整作词测试 9 项同名旧失败在隔离工作树复现，真实 API 与可见 Windows 客户端待验收。[证据、实施与回退](../../handoff/2026-12-03-ai-lyric-text-timeout-investigation.md)
+
+2026-12-03 AI 作词歌名生成前避重：同引擎最近 500 首的标题在模型请求前刷新并作为主、备选歌名的禁用名单；自动预算随增长调整，最终事务去重保留。实际 E 启动目录已同步并后台构建，定向回归与双处 TypeScript 通过；真实模型和可见 Windows 客户端未验收。[交接](../../handoff/2026-12-03-ai-title-preflight-exclusion.md)
+
+2026-12-03 RF-032 配额账本按范围读取。十倍库快照经隐藏 Windows IPC P95 约 4,490→3 毫秒，经认证 Browser HTTP 约 4,544→61 毫秒。双端新增配额余额与快照时延专项门禁。[测量与回退](../../handoff/2026-12-03-resource-ledger-scoped-reads.md)
+
+2026-12-03 RF-032 工作区 ZIP 后台恢复。10 倍隔离库双端整包由约 69 秒降到 1.32–1.37 秒，同期状态查询低于 9 毫秒。双端专项门禁通过，并发变更、关闭、素材冲突和换库失败均检查原库保留。[测量与回退](../../handoff/2026-12-03-workspace-restore-background.md)
+
+2026-12-03 RF-032 工作区备份退出 Core 写队列，五份 44 MiB 素材时同期状态查询约 711→2 毫秒。SQLite 副本和媒体清单一致，恢复格式保留，目标文件及审批安全有双端专项门禁。[实现与证据](../../handoff/2026-12-03-workspace-backup-background.md)
+
+2026-12-03 RF-032 发布材料包后台校验与压缩。五份冻结快照共用同一 44 MiB WAV 时，源文件整读 5→1，Core 状态查询约 662→3 毫秒。双端门禁校验冻结清单、解压 SHA 和同期 Core 状态查询。[实现与回退](../../handoff/2026-12-03-configured-materials-export-background.md)
+
+2026-12-03 RF-032 计划中心冷启动恢复按状态读取，1 万次终态执行及关联样本解码 5 万→0 行，10 倍隐藏 Electron Core tick P99 为 25.6 毫秒。备份导出同期状态查询中位数约 742 毫秒，已保存隔离基线。[实现与证据](../../handoff/2026-12-03-configured-materials-export-background.md#计划中心冷启动恢复)
+
+2026-12-03 RF-032 配置目录的原始音频下载转后台复制与校验，保留同名保护和内容复用。44 MiB WAV 首次及重复下载时，同期 Core 状态查询中位约 85→3 毫秒、128→3 毫秒；增加双端原始文件校验门禁。发布材料 ZIP 的同期查询仍约 663 毫秒，已保存复现基线。[实现与证据](../../handoff/2026-12-03-configured-audio-export-background.md)
+
+2026-12-03 RF-032 试听范围请求共用后台整文件校验，并验证送给播放器的每个分块。44 MiB WAV 四次并发冷读 4→1 份，热读 4→0 份，同期 Core 状态查询约 109→1.6ms。[实现与验证](../../handoff/2026-12-03-media-range-background-verification.md)
+
+2026-12-03 RF-032 作品历史录音选择与普通本地导入的文件读写转后台。同机 44 MiB WAV 样本的同期 Core 计划查询约 31→1.6ms 和 160→1.2ms。移除作品详情历史请求循环，切换录音后定向更新歌词预览。[实现与验证](../../handoff/2026-12-03-work-asset-history-and-import.md)
+
+2026-12-03 RF-032 绑定原始音频、计划与作品选择 A/B 的 WAV 校验退出 Core 写队列。44 MiB 双录音下同时执行的计划列表从约 31–60ms 降到 1.6–2.0ms。录音实际变化后要求重新核对材料，正常退出等待性能日志写入。[实现与证据](../../handoff/2026-12-03-audio-selection-background-verification.md)
+
+2026-12-03 RF-032 歌词历史按作品查索引，常用发布路径省去版本历史。30,000 条无关版本下预览 P95 39.38→0.254ms。作品歌词预览和确认的 WAV 校验退出 Core 写队列，作品页切换 A/B 后忽略迟到结果。10 倍双端探针通过，覆盖版本增长和素材确认。[Core 记录](../../handoff/2026-12-03-lyric-history-scoped-and-wave-verification.md) · [作品页](../../handoff/2026-12-03-work-lyric-preview-scope.md)
+
+2026-12-03 RF-032 材料确认转后台校验。同机 44 MiB 合成 WAV 确认中位约 111→31ms，同期计划列表约 112→2ms。停止、切库、换素材和并发声明均有回归。修复作词重试和任务计划选择器定向刷新，完整工作流界面 9 项通过。[材料确认](../../handoff/2026-12-03-plan-material-confirmation-background-verification.md) · [定向刷新](../../handoff/2026-12-03-plan-operation-scoped-refresh.md)
+
+2026-12-03 RF-032 单次计划详情后台校验音频。同一 10 首合成作品的详情中位 540.43→34.50ms，排队的计划请求 540.83→3.30ms。10 倍 Browser HTTP 和 Windows 隐藏 Electron 通过，编辑器已选艺人按 ID 定向刷新。[校验证据](../../handoff/2026-12-03-plan-run-detail-background-verification.md) · [艺人刷新证据](../../handoff/2026-12-03-plan-workflow-artist-refresh.md)
+
+2026-12-03 RF-032 计划中心执行记录每页 20 次，保留深页序号和迁移历史。1 万次执行首屏解析 30,002→20 行，Core 中位 291.19→9.04ms。10 倍浏览器 HTTP、隐藏 Electron IPC 和 31 项相对对照通过。番茄旧批次重复文件检查及累计阶段遥测也已修正。[计划中心证据](../../handoff/2026-12-03-plan-center-history-pagination.md) · [番茄证据](../../handoff/2026-12-03-publication-history-legacy-batch.md)
+
+2026-12-03 RF-032 任务中心状态筛选按数据库分页，1 万任务下单页解码 20,000→100 行。列表、详情和历史入口共用选中的旧活动执行。1 万个启用的手动任务在定时调度中解析 20,000→0 行。双端界面回归 12 项通过，10 倍隐藏 Electron IPC 和实际 Browser HTTP 绝对门槛通过。[证据与回退](../../handoff/2026-12-03-task-status-filter-paging.md)
+
+2026-12-03 RF-032 活动任务仅在关联计划有变化后读时间线，浏览器活动按 runId 索引。1 万条无关活动下，5 次空闲 tick 的时间线读取 30→0，中位约 9.24→0.60ms。覆盖同时间戳晚到结果、回滚及七天保留。[证据与回退](../../handoff/2026-12-03-active-task-timeline-reads.md)
+
+2026-12-03 RF-032 AI 作词持久化后主动通知 Main，满槽时保留合并信号。真实 Core 隔离夹具约 9ms 通知、14ms 领取；排队、领取、传输写入和响应可按生成、评分和重写分开查看。[证据与回退](../../handoff/2026-12-03-lyric-wake-and-phase-timings.md)
+
+2026-12-03 RF-032 AI 作词允许两个请求同时领取，同配置并发、空位补入和停止幂等已用模拟传输验证。真实模型耗时待分段观测。[证据与回退](../../handoff/2026-12-03-lyric-provider-queue-concurrency.md)
+
+2026-12-03 RF-032 任务控制改为只解析活动执行和仍活动的关联。1 万次同任务历史下，五个场景旧记录解码 60,000→0。关联计划启动和定时冲突按活动、请求和窗口限域。四类计划结果均在首轮接续，合成测试下一计划入队最大约 1.01 秒。任务列表改读轻量状态，8 次旧计划关联和 1 万条无关活动下中位约 74.5→2.2ms。[证据与回退](../../handoff/2026-12-03-task-control-scope.md)
+
+2026-12-03 RF-032 任务执行历史和时间线分别按 20 次和 100 条分页。1 万次执行与 1 万条日志下，Core 完整回包约 9.52 MB，分页首屏与第 100 页日志合计约 37 KB。双端门禁覆盖切换和翻页，任务控制的历史读取已复现待治理。[证据与回退](../../handoff/2026-12-03-task-execution-history-pagination.md)
+
+2026-12-03 RF-032 任务编辑只读已关联计划，选择器每页 50 项。浏览器 10 倍合成测试中，编辑器约 328→47ms，选择器首屏约 528→37ms。任务时间线 10,001 条合成日志归组中位数约 111→28ms，历史仍待分页。实际作品库、可视安装版和托管 CI 待核验。[证据与回退](../../handoff/2026-12-03-task-plan-picker-pagination.md)
+
+2026-12-03 RF-032 任务保存和启动只读关联计划，1 万个无关计划下全量读取 2→0，Core 启动约 187→16ms。任务集成 50 项通过。双端真实调用门禁覆盖两项任务共同运行、单独停止、已停及未调度状态。正式库、可视客户端和托管 CI 待核验。[证据与回退](../../handoff/2026-12-03-task-controls-linked-plan-performance.md)
+
+2026-12-03 RF-032 腾讯准备历史限域与 Browser HTTP 门禁。10,003 条合成授权及准备记录下，当前任务 Core 回包从整份约 11MB 减到 1.5KB，并验证同作品跨账号隔离及旧授权兼容。实际本地 HTTP 10 倍合成库首访计划中心 479.1ms、任务中心 355.4ms，展开任务 33.8ms。隐藏 Electron 同规模比较 31 项通过。生产库、可视安装版和托管 CI 待核验。[证据与回退](../../handoff/2026-12-03-tme-preparation-scoped-browser-http-gate.md)
+
+2026-12-03 RF-032 腾讯最终投稿后台核验。44 MiB Electron 合成对照中，提交领取约 538→64ms，同期计划中心查询约 526→1ms。条款变更拦截旧授权，并发提交仅领取一次，官方回执按原范围入账。准备历史全量读取已有 IPC 基线，待限域。[证据与回退](../../handoff/2026-12-03-tme-final-submission-background-verification.md)
+
+2026-12-03 RF-032 专辑追加和腾讯投稿检查后台核验。44 MiB 合成 Windows Electron 对照中，专辑准备和激活期间计划中心查询约 295→1.6ms、152→1.4ms。后台校验中停止阻止激活，重复领取仅执行一次。投稿写入、真实库和安装版仍待验证。[证据与回退](../../handoff/2026-12-03-album-actions-and-submission-inspection-background.md)
+
+2026-12-03 RF-032 腾讯准备步骤后台核验与专辑限域读取。领取及成功回执期间，44 MiB 合成 Electron 计划中心查询中位数约 95→1.1ms、43→1.1ms。限制专辑追加查询范围，停止和回执幂等有回归。专辑操作入口的同步校验和真实库验收仍在治理范围。[测量与回退](../../handoff/2026-12-03-tme-prepare-steps-and-album-scope.md)
+
+2026-12-03 RF-032 腾讯授权登记与开始准备后台核验。44 MiB 合成 Electron 同期计划中心查询中位数由约 283ms 和 98ms 降至约 1.1ms。授权、账号绑定和发布请求共用最终事务，开始准备重试复用原任务。准备步骤领取、真实库及可视交付仍待验收。[测量与回退](../../handoff/2026-12-03-tme-registration-and-start-background-verification.md)
+
+2026-12-03 RF-032 腾讯手动准备范围的 PCM 读取、哈希和复制进入后台。44 MiB 合成 WAV 复制期间，计划中心查询中位数约 53→1.2ms。任务修订变化拦截落盘、并发复用和损坏文件校验已验证。授权登记、实际双端和真实库待验收。[证据与回退](../../handoff/2026-12-03-tme-manual-scope-background-verification.md)
+
+2026-12-03 RF-032 腾讯统一发布后台核验。44 MiB Windows Electron 合成场景下，领取约 112→38ms、同期计划中心查询 98→0.94ms。上下文和已审核条款关联同样在后台验证，保留待确认状态。手动准备范围、真实库及已安装客户端待验收。[证据与回退](../../handoff/2026-12-03-tme-unified-claim-background-verification.md)
+
+2026-12-03 RF-032 番茄领取与提交前后台校验。三首共用 44 MiB WAV 的 Electron 合成批次，领取中位数约 166→30ms、同期计划中心查询 147→1.4ms。并发领取、停止和同尺寸损坏已验证。真实库及已安装客户端待验收。[测量与回退](../../handoff/2026-12-03-fanqie-claim-background-verification.md)
+
+2026-12-03 RF-032 旧版计划的材料档案后台核验，完成后唤醒对应计划。合成 Electron 旧专辑持续轮询的计划中心峰值中位数约 119→4ms，首次入队约 1.22→1.08 秒。番茄轮询保留同批、前序批次和待签回执。真实库和可视端待验证。[测量与回退](../../handoff/2026-12-03-legacy-publication-background-verification.md)
+
+2026-12-03 RF-032 工作流计划发布后台准备。Windows Electron 后台合成对照下，计划及任务中心请求峰值中位数约 137→12ms，整批入队仍约 1.13 秒。慢哈希期间可停止并运行其他计划。20,000 条无关任务下十次进度查询读取完整历史 20→0 次。完整性能回归 142 通过、1 跳过。旧版发布路径、真实库与可视端待验证。[测量与回退](../../handoff/2026-12-03-workflow-publication-background-queue.md)
+
+2026-12-03 RF-032 发布元数据保存异步核验。20,000 条任务下完整历史读取 4→0 次。在 Windows 无窗口 Electron 的双版本合成作品保存期间，串行请求约 244→3ms，保存约 242→164ms。核验中发生任务领取会拒绝旧保存。性能 140 通过、1 跳过，发布集成 25/25，TypeScript 与隔离构建通过。[测量与回退](../../handoff/2026-12-03-publication-metadata-writer-queue.md)
+
+2026-12-03 RF-032 直接发布异步准备。无窗口 Electron 合成三首双版本批次，直接发布准备约 746→434ms，串行请求约 748→2ms。发布前保留材料核验，作品变更后旧批次不会写发布请求。汽水和跨账号定向覆盖，4/4 通过，TypeScript 及隔离构建通过。计划发布事务和保存发布元数据里的同步调用待排查。[测量与回退](../../handoff/2026-12-03-direct-publication-async-preparation.md)
+
+2026-12-03 RF-032 番茄归档释放 Core 写队列。无窗口 Electron 合成三首双版本时串行探针 368.58→8.01ms，归档耗时 367.36→416.41ms。定向验证首次页面加载、配置写入、批次保护和重复请求，3/3 通过，TypeScript 和隔离构建通过。真实数据与正式客户端待验收。[测量与回退](../../handoff/2026-12-03-fanqie-archive-writer-queue.md)
+
+2026-12-03 RF-032 计划材料归档后台化。合成 WAV 复制暂停期间，另一个计划能续跑完成，停止请求能返回，已停止计划不接收晚到成功。持久归档记录通过短 Core 队列任务维护。重启续跑、故障重试定向 3/3，TypeScript 和隔离构建通过。[实施与回退](../../handoff/2026-12-03-plan-materials-background-archive.md)
+
+2026-12-03 RF-032 番茄 WAV 归档 I/O。发布准备 RPC 采用异步复制及流式哈希，共用原重名、排他写入和归档记录逻辑。Windows Electron 合成三首双版本作品归档期间，已初始化的两页 Core RPC 平均约 424→8ms，归档耗时 422.05→370.33ms。定向 7/7、性能回归 136 通过和 1 跳过，TypeScript 和隔离构建通过。归档扩展 7 项既有失败与隔离对照相同。计划材料阶段的同步归档与串行写队列还需处理。[测试与回退](../../handoff/2026-12-03-fanqie-wav-archive-io.md)
+
+2026-12-03 RF-032 番茄目录后台扫描。实际 Electron 的 1,200 首合成全量扫描期间，计划和任务中心 Core RPC 平均约 254ms 降至 1ms 内。首次扫描启动后台线程增加约 163ms。目录身份或扫描配置变动时丢弃旧结果。性能回归 135 通过、1 项 Windows 文件符号链接策略跳过，ASAR 夹具、定向 6/6、TypeScript 和隔离 Desktop 构建通过。正式安装包、真实库、可视端和 GitHub Actions 仍待验证。[测试和回退](../../handoff/2026-12-03-fanqie-background-directory-scan.md)
+
+2026-12-03 RF-032 番茄上传前本批复核。1,200 首合成目录中复核 30 首平均 262.81→17.68ms，文件操作 7,206→186 次。并行压测实际 Core RPC，全量扫描期间计划及任务页平均约 303ms，本批复核期间约 20ms。新增同名封面可在确认上传前拦截，定向 5/5，性能回归 134 通过、1 项 Windows 符号链接策略跳过，TypeScript 及隔离 Desktop 构建通过。番茄扩展 37 项既有失败与隔离对照一致。后续把大目录文件扫描移出 Core 主事件循环。[验证与回退](../../handoff/2026-12-03-fanqie-upload-preflight-scope.md)
+
+2026-12-03 RF-032 番茄目录材料匹配。每个目录一次构建旧版材料前缀与专用版权附件索引。1,200 首旧归档合成扫描 836.01→270.27ms，文件检查次数相同。新增脱敏扫描阶段耗时和匹配复杂度门禁，完整性能集 133 通过、1 项文件 symlink 策略跳过，TypeScript 与隔离构建通过。番茄扩展 37 项失败在隔离对照中全部复现。真实库、可视和 GitHub Actions 待验收。[验证与回退](../../handoff/2026-12-03-fanqie-directory-material-index.md)
+
+2026-12-03 RF-032 隐藏 Electron 标题和列表行共用 20ms DOM 轮询，消除标题探测方式不一致的计时偏差。比较器 21/21，新口径 10 倍同机相对对照 31/31，10 倍无头 Chromium 相对对照 7/7。保留原口径计划中心导航相对超标和标题选择器初次超时的诊断。[测量记录](../../handoff/2026-12-03-fanqie-directory-material-index.md#electron-导航计时)
+
+2026-12-02 RF-032 音乐执行器与配置引导减载。1 万条已完成执行下，Core 的音乐任务发现 P95 237.49→1.96ms，核对回执 55.04→0.34ms。配置引导折叠时无请求，展开时只读计划和模型数量。性能回归 132 通过、1 项 Windows 文件 symlink 策略跳过，TypeScript 和隔离构建通过。保留原排队顺序、待核对状态和旧库建索引回退。正式库、可视客户端和 GitHub Actions 待验收。[验证记录](../../handoff/2026-12-02-music-runner-and-setup-guide-scope.md)
+
+2026-12-02 RF-032 10 倍浏览器相对对照 7/7，隐藏 Electron 绝对预算通过，首次历史相对报告三项超限，同机配对复测 31/31。番茄 1,200 首旧版配套目录合成扫描共 836ms，文件操作 232ms，作为下一轮材料匹配治理基线。[报告](../../handoff/2026-12-02-music-runner-and-setup-guide-scope.md)
+
+2026-12-02 RF-032 活动计划阶段读取。封面等待、归档、停止、重试及 AI 作词续跑改为按执行和歌曲读取，封面轮询和文件扫描只读待处理请求。1 万条已停止执行的隔离对照中，Core 活动调度 P95 从 1,923ms 降到约 11ms，整库历史读取由 477 次降到 0。性能集 128 通过、1 项 Windows 文件 symlink 策略跳过，作词和封面重试定向 4/4，TypeScript 和隔离构建通过。扩展业务测试中 26 项失败均在回退本轮源码的隔离对照复现。真实库、可视客户端及 GitHub Actions 待验收。[证据与回退](../../handoff/2026-12-02-active-plan-stage-scoped-reads.md)
+
+2026-12-02 RF-032 Electron 行探测计时。点击后并行等待标题和行数，避免标题探测吸收部分行等待时间。比较器 20/20，10 倍 Electron 绝对预算和同机相对对照 31/31 通过。10 倍无头 Chromium 绝对和相对门禁通过。[测量详情](../../handoff/2026-12-02-active-plan-stage-scoped-reads.md#electron-列表行计时)
 
 2026-12-02 RF-032 AI 作词增长型历史查询：20k 合成作词/灵感记录旧列表 P95 357.2ms，且 Core 启动恢复也曾全表 JSON.parse。现改为 50 条 keyset 分页及加载更多，保留无参数 lyricWriting.list 完整数组兼容；启动恢复和 ready 队列改为按状态索引读取。20k fixture 分页最终 P95 2.45ms，完整顺序/续读一致，Studio.call 旧调用/分页路由、Chromium UI 通过。workflow 等价性能集合 125 项中 124 通过、0 失败、1 项因主机 symlink 策略跳过；tsc 和隔离 Desktop build 通过。单独的完整作词业务测试仍有 10 项未定位失败；旧大库异步建索引、真实 dataRoot、真实 Electron IPC 性能、可视桌面和 GitHub Actions 尚未验收。[实现与回退](../../handoff/2026-12-02-lyric-writing-history-pagination.md)
 
@@ -112,6 +260,11 @@ RF-032 本轮继续推进 P1/P2/P3/P4，并落地 P5 首轮门禁：主要只读
 
 | ID | 任务 | 负责人 | 状态 | 当前结果或下一步 |
 | --- | --- | --- | --- | --- |
+| RF-041 | 数据看板获取番茄作品 ID | xb / backend / data_analyst / frontend / qa | 后台验证通过，待真实官网验收 | 手动选账号后查看全部待查记录、逐首官网匹配及独立回填。32 项回归、Windows 隐藏 IPC 和预览构建通过，真实账号、可见客户端和桌面入口待验收。[实施与回退](../../handoff/2026-12-04-fanqie-dashboard-work-id.md) |
+| RF-040 | 咪咕账号密码表单回填 | xb / backend / frontend | 实现完成，待验收 | 根因是弹窗只读脱敏状态、输入框从空状态初始化。现增加经 Main 按所选账号校验的读取操作，打开弹窗时回填账号和密码；密码仍为密码框。保存保留、清除清空。未运行测试/构建，真实凭据与客户端未验收；桌面指针缺失，未读取正式库或更新入口。[交接](../../handoff/2026-12-04-migu-credential-prefill.md) |
+| RF-039 | 公网域名故障与连接恢复 | xb / backend / qa | 浏览器入口构建通过，安装版源码已验证 | 模型请求在 TLS 验证后派发，已知官网开页可在同一会话重试，安装版更新显示阶段超时。新增联网入口回归门禁。82 项定向测试通过，E 启动快照和 Windows 共用构建通过。 [范围、验证与回退](../../handoff/2026-12-03-public-network-recovery.md) |
+| RF-038 | 封面阶段失败恢复与统一公网解析 | xb / backend / qa | 浏览器入口构建通过，随下次启动生效 | 夜间 9 个方舟请求被合成地址拦下。共享 API 带固定 TLS 解析回退及图像绝对截止，计划显示具体失败并保留原音频和请求。平台管理显示具体网络或下载错误。61 项定向与 9 项入口回归通过，同机无密钥 GET 验证连通。 [现场与回退](../../handoff/2026-12-03-cover-provider-network-recovery.md) |
+| RF-037 | 谱曲时保留歌词结构符号 | xb / backend / qa | 浏览器入口构建通过，随下次启动生效 | 实际入口的旧快照把谱乐国风计划原稿的 62 个符号全部清除。新版快照内存回放逐字匹配，谱乐网页和 API、苏诺网页的新提交保留作词原稿。18 项入口定向测试与后台构建通过。 [入口修复](../../handoff/2026-12-03-pule-live-entry-lyrics.md) |
 | RF-036 | 修复 AI 作词本地初始化 SQLite 错误并准确显示类别 | xb / backend / frontend | 源码修复完成，待实机验收 | 第 25 次“纯音乐精心版”失败于 `lyric-job-initialize · SQLITE_ERROR`，说明失败发生在文本 API 派发前。标题历史查询存在对提取出的非数组 `versions` 标量再次解析 JSON 的风险，现改用安全 JSON path 形式；计划与独立作词页保留安全 SQLite 错误类别。该风险尚未被第 25 次原始子类证实。`tsc --noEmit --pretty false` 和 CRLF 感知 diff check 通过；未运行测试/构建/模型调用。桌面指针缺失，生产库未触碰，源码未部署到安装版。[本轮交接](../../handoff/2026-12-02-ai-lyrics-sqlite-initialization.md) |
 | RF-035 | 定位并修复计划中心 AI 作词 `TEXT_CONFIGURATION_REQUIRED` 通用误报 | xb / backend / frontend | 实现完成，待验收 | 第 24 次苏诺纯音乐执行的路由快照含 DeepSeek profile，但旧兜底把多类本地准备错误写成配置缺失，原异常已无法恢复。新失败记录保存初始化阶段、异常类别和脱敏校验摘要；纯音乐歌词关闭仍是正常文本提示词阶段；重试提示改为可能产生费用。全量 `tsc --noEmit --pretty false` 通过；未跑测试/构建、未调用模型或打开客户端。正式数据指针不可用，未更新桌面入口。详见[本轮交接](../../handoff/2026-12-02-plan-lyrics-setup-diagnostics.md)。 |
 | RF-034 | 隔离番茄并行上传、重试 AI 作词评分并按提示词引擎去重歌名 | xb / backend / frontend / data_analyst | 实现完成，待验收 | 番茄相同账号的不同运行使用独立窗口/Page 和 run 锁，保留既有窗口；AI 作词评分格式容错并最多自动重试 2 次，模板引擎内最近 500 个逻辑任务按主/备歌名事务去重。共享工作区 `tsc --noEmit` 通过；`git diff --check` 识别 CRLF 后通过。未运行测试、构建、真实账号或可视客户端。需要验收同账号并行投稿及真实模型计费；历史缺少模板标识的标题不一定可归类。[番茄交接](../../handoff/2026-12-02-fanqie-parallel-directory-windows.md) · [AI 作词交接](../../handoff/2026-12-02-ai-lyrics-scoring-and-title-dedupe.md) |
@@ -182,6 +335,6 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 
 2026-12-02 RF-032 上传单元生命周期全表扫描：启动恢复、关闭暂停、绑定撤销、模拟发布 tick/批次操作及 TME 首次列表原先会全量解析 `units`。现按未完成状态、绑定 ID、TME kind 或 batch 定向读取；20,011 条合成作品恢复 14.17→0.08ms、绑定撤销 11.83→0.07ms、TME 列表 11.31→0.21ms（P95）。125/126 性能/Core/Renderer 回归通过、1 项 symlink 主机策略跳过；tsc、隔离 Desktop build 通过。既有两个 CJS 集成用例的 `build/core.cjs` 请求未声明的 `csv-parse/sync`，因此未启动；新源码 bundle 路由回归覆盖绑定撤销与 TME 列表。真实 dataRoot、Electron 可视启动和 GitHub CI 未验收。[实现与回退](../../handoff/2026-12-02-units-recovery-state-index.md)
 
-2026-12-02 RF-032 账号艺人按账号定向读取：账号艺人列表、番茄目录歌手清单及归档艺人匹配原先解析全部 `accountLocalArtists` 后筛选。现加 partial account index/helper；启动的艺人库空值判定也改为 `SELECT 1 … LIMIT 1`，不解析整张艺人表。完整 roster 与旧 artist 导入迁移不变；索引后台构建期间兼容回退也经测试。20,001 条合成艺人的最终全表 P95 17.55ms、索引 P95 0.21ms。性能/Core/Renderer 127 项中 126 通过、1 项 symlink 主机策略跳过；tsc、隔离 Desktop build 通过。现有 CJS harness 因 `build/core.cjs` 依赖缺失且未声明的 `csv-parse/sync` 未启动，source bundle 专项通过。未访问真实 dataRoot/账号/桌面入口，GitHub CI 与可视验收未做。[实现与回退](../../handoff/2026-12-02-account-local-artist-scope.md)
+2026-12-02 RF-032 账号艺人按账号定向读取：账号艺人列表、番茄目录歌手清单及归档艺人匹配原先解析全部 `accountLocalArtists` 后筛选。现加 partial account index/helper；启动的艺人库空值判定也改为 `SELECT 1 … LIMIT 1`，不解析整张艺人表。完整 roster 与旧 artist 导入迁移不变；索引后台构建期间兼容回退也经测试。20,001 条合成艺人的最终全表 P95 17.72ms、索引 P95 0.28ms。最终性能/Core/Renderer 128 项中 127 通过、1 项 symlink 主机策略跳过；tsc、隔离 Desktop build 通过。现有 CJS harness 因 `build/core.cjs` 依赖缺失且未声明的 `csv-parse/sync` 未启动，source bundle 专项通过。未访问真实 dataRoot/账号/桌面入口，GitHub CI 与可视验收未做。[实现与回退](../../handoff/2026-12-02-account-local-artist-scope.md)
 
-2026-12-02 RF-033 创作中心任务状态轮询：原 `creationTasks.taskStatus` 每 4 秒读取全部计划/运行/歌曲/封面记录后筛选。现只读创作计划、每计划最近创建运行、对应歌曲与等待中的封面请求；20,001 条/类模拟历史的完整扫描 P95 72.23ms，定向状态查询 P95 0.93ms；专项测试、tsc、隔离 Desktop build 通过。全量回归当时仍在运行；歌词业务测试 34 项中 10 项有已存在的格式/评分断言失败，未涉及查询代码。未读真实 dataRoot、未做可视双端或 GitHub CI 验收。[实现与回退](../../handoff/2026-12-02-creation-task-status-scope.md)
+2026-12-02 RF-032 续轮：创作中心任务状态轮询原 `creationTasks.taskStatus` 每 4 秒读取全部计划/运行/歌曲/封面记录后筛选。现只读创作计划、每计划最近创建运行、对应歌曲与等待中的封面请求；20,001 条/类模拟历史的全扫描 P95 71.65ms，定向查询 P95 0.91ms；专项测试、tsc、隔离 Desktop build 通过。最终性能/Core/Renderer 128 项中 127 通过、1 项 symlink 主机策略跳过；歌词业务测试 34 项中 10 项存在格式/评分断言失败，未涉及查询代码。未读真实 dataRoot、未做可视双端或 GitHub CI 验收。[实现与回退](../../handoff/2026-12-02-creation-task-status-scope.md)

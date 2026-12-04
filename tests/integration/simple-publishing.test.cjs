@@ -124,8 +124,9 @@ test("versioned migration is additive, preserves old bytes/schema3 and is idempo
     f.s.close();
     next = new Studio(f.root, "production");
     const configs = await next.call("platformConfig.list");
-    assert.equal(configs.length, 6);
-    assert(configs.some(config=>config.target==='fanqie'));
+    assert.deepEqual(configs.map(config => config.target).sort(),
+      ["douyin", "fanqie", "kugou", "migu", "netease", "qishui", "qqmusic"]);
+    assert.equal(configs.find(config => config.target === "migu").artistId, null);
     assert.equal(
       configs.find((c) => c.target === "qqmusic").accountId,
       account.id,
@@ -154,6 +155,24 @@ test("versioned migration is additive, preserves old bytes/schema3 and is idempo
       next.all("settings").filter((r) => r.id.startsWith("simple-publishing:")),
       added,
     );
+  } finally {
+    next ? next.close() : f.s.close();
+  }
+});
+test("an already migrated library can set its first default Migu account", async () => {
+  const f = setup();
+  let next;
+  try {
+    f.s.db.prepare("DELETE FROM settings WHERE id = ?").run("simple-publishing:platform:v1:migu");
+    f.s.close();
+    next = new Studio(f.root, "production");
+    const account = await next.call("account.save", { provider: "migu", name: "咪咕账号", dailyLimit: 10 });
+    const config = (await next.call("platformConfig.list")).find(row => row.target === "migu");
+    const saved = await next.call("platformConfig.setAccount", {
+      target: "migu", accountId: account.id, expectedRevision: config.revision,
+    });
+    assert.equal(saved.accountId, account.id);
+    assert.equal(saved.revision, config.revision + 1);
   } finally {
     next ? next.close() : f.s.close();
   }

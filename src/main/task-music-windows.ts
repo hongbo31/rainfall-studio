@@ -6,12 +6,15 @@ import { inspectPuleSession } from "./pule-session";
 const scopeSchema = z.strictObject({ runId: z.uuid(), accountId: z.uuid(), provider: z.enum(["yourmusic", "suno_cn"]) });
 export type TaskMusicWindowScope = z.infer<typeof scopeSchema>;
 export type MusicWindowProvider = TaskMusicWindowScope["provider"];
-export type TaskMusicWindowOptions = { retainOnError?: boolean | (() => boolean) };
+export type TaskMusicWindowOptions = {
+  retainOnError?: boolean | (() => boolean);
+  onFailure?: (page: Page | undefined, error: unknown) => Promise<unknown>;
+};
 export type BrowserLoginState = Awaited<ReturnType<BrowserContext["storageState"]>>;
 type TaskLogin = { storageState: BrowserLoginState; sessionStorage: [string, string][] };
 export type LaunchTaskMusicWindow = (provider: MusicWindowProvider, state?: BrowserLoginState, headless?: boolean) =>
   Promise<{ context: BrowserContext; close: () => Promise<void> }>;
-type TaskWindow = { page: Page; close: () => Promise<void> };
+type TaskWindow = { page: Page; close: () => Promise<void>; background?: boolean };
 type Opening = {
   scope: TaskMusicWindowScope;
   window: Promise<TaskWindow>;
@@ -34,9 +37,10 @@ export async function capturePuleTaskLogin(context: BrowserContext): Promise<Tas
   return { storageState: { cookies: scopedCookies, origins: state.origins.filter(row => row.origin === puleOrigin) }, sessionStorage };
 }
 
-export async function openIsolatedPuleTaskWindow(launch: LaunchTaskMusicWindow, signal: AbortSignal, login?: TaskLogin): Promise<TaskWindow> {
+export async function openIsolatedPuleTaskWindow(launch: LaunchTaskMusicWindow, signal: AbortSignal, login?: TaskLogin,
+  headless?: boolean): Promise<TaskWindow> {
   signal.throwIfAborted();
-  const opened = await launch("yourmusic", login?.storageState);
+  const opened = await launch("yourmusic", login?.storageState, headless);
   try {
     signal.throwIfAborted();
     const page = await opened.context.newPage();
@@ -49,7 +53,7 @@ export async function openIsolatedPuleTaskWindow(launch: LaunchTaskMusicWindow, 
         sessionStorage.setItem(restored, "1");
       }, { origin: puleOrigin, values: login.sessionStorage });
     }
-    return { page, close: () => opened.close() };
+    return { page, close: () => opened.close(), background: headless };
   } catch (error) {
     await opened.close().catch(() => undefined);
     throw error;
@@ -73,6 +77,7 @@ export class TaskMusicWindows {
     check();
     const opened = await this.open(scope, signal).catch(error => {
       check();
+      if (error instanceof Error && error.message === "SUNO_CN_BROWSER_MODE_CONFLICT") throw error;
       throw Error("WORKFLOW_MUSIC_WINDOW_UNAVAILABLE", { cause: error });
     });
     try {
@@ -107,16 +112,22 @@ export class TaskMusicWindows {
     signal.addEventListener("abort", abort, { once: true });
     let failed = false;
     let retainedAfterFailure = false;
+    let background = false;
+    let page: Page | undefined;
     try {
-      const { page } = await entry.window;
+      const window = await entry.window;
+      page = window.page;
+      background = window.background === true;
       signal.throwIfAborted();
       if (this.windows.get(scope.runId) !== entry || page.isClosed()) throw Error("WORKFLOW_MUSIC_WINDOW_CLOSED");
       return await run(page);
     } catch (error) {
       failed = true;
+      if (!signal.aborted && this.windows.get(scope.runId) === entry)
+        await reportMusicWindowFailure(options, page, error);
       try {
-        retainedAfterFailure = typeof options.retainOnError === "function"
-          ? options.retainOnError() : options.retainOnError === true;
+        retainedAfterFailure = !background && (typeof options.retainOnError === "function"
+          ? options.retainOnError() : options.retainOnError === true);
       } catch { /* A retention check must not hide the original browser error. */ }
       if (!retainedAfterFailure && this.windows.get(scope.runId) === entry)
         await this.closeWindow(scope.runId).catch(() => undefined);
@@ -140,5 +151,13 @@ export class TaskMusicWindows {
 
   async close() {
     await Promise.allSettled([...this.windows.keys()].map(id => this.closeWindow(id)));
+  }
+}
+
+export async function reportMusicWindowFailure(options: TaskMusicWindowOptions, page: Page | undefined, error: unknown) {
+  try {
+    await options.onFailure?.(page, error);
+  } catch {
+    // Failure evidence must leave the original result and browser cleanup intact.
   }
 }

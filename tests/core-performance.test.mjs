@@ -8,6 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { compileFunction } from 'node:vm';
 import test from 'node:test';
 import { build } from 'esbuild';
+import { createPerformanceFixture, removePerformanceFixture } from '../scripts/performance/fixture-location.mjs';
 
 const compiled = await build({
   stdin: { resolveDir: process.cwd(), contents: `
@@ -21,6 +22,10 @@ const compiled = await build({
     export { CenterStore } from './src/core/plan-center/storage';
     export { DotDeliveryBridge } from './src/core/inbox/dot-delivery-bridge';
     export { DotDeliveryReceiver } from './src/core/inbox/dot-delivery-receiver';
+    export { setDownloadAccount, setDownloadDirectory } from './src/core/download-archive';
+    export { planCoverImage, scanCoverInbox } from './src/core/cover-inbox';
+    export { observeDispatch } from './src/core/publication-queue';
+    export { planFanqieAction } from './src/core/plan-fanqie';
   ` },
   bundle: true, write: false, platform: 'node', format: 'cjs', packages: 'external',
 });
@@ -323,6 +328,43 @@ test('text configuration reads only its settings namespace with large unrelated 
   assert.deepEqual(await studio.call('textConfig.list', {}), [
     { id: 'first', value: 'one' }, { id: 'second', value: 'two' },
   ]);
+});
+
+test('configuration guide returns counts without loading plan records or history', async t => {
+  const prefix = 'rainfall-core-perf-fixture-', root = createPerformanceFixture(prefix);
+  const studio = new Studio(path.join(root, 'library'), 'production');
+  t.after(() => {
+    studio.repo.close();
+    removePerformanceFixture(root, prefix);
+  });
+  const center = studio.planCenterService();
+  const byProfile = randomUUID(), byTextConfig = randomUUID();
+  const putProfile = (id, providerId, modelId) => studio.repo.save('settings', {
+    id: `api-profile:${id}`, providerId, kind: 'text', modelId, label: 'Synthetic', executionEnabled: false, revision: 1,
+  });
+  putProfile(byProfile, 'deepseek', 'deepseek-flash');
+  putProfile(byTextConfig, 'codex_cli', null);
+  studio.repo.save('settings', { id: `text-config:${byTextConfig}`, config: { profileId: byTextConfig, modelId: 'fixture' } });
+  putProfile(randomUUID(), 'deepseek', null);
+  const before = center.list().plans.length;
+  const insert = studio.repo.db.prepare('INSERT INTO settings(id, data) VALUES(?, ?)');
+  studio.repo.transaction(() => {
+    for (let index = 0; index < 4000; index++) {
+      const id = `plan-center:run:noise-${index}`;
+      insert.run(id, JSON.stringify({ id, value: { unrelated: true } }));
+    }
+    for (const origin of ['plan', 'manual']) {
+      const id = `plan-center:plan:fixture-${origin}`;
+      insert.run(id, JSON.stringify({ id, value: { origin } }));
+    }
+  });
+  const prefixes = studio.repo.settingsByPrefix.bind(studio.repo);
+  t.mock.method(studio.repo, 'settingsByPrefix', (prefix, filter) => {
+    assert.ok(!prefix.startsWith('plan-center:'), `summary should not decode ${prefix}`);
+    return prefixes(prefix, filter);
+  });
+  assert.deepEqual(await studio.call('configuration.setupStatus', {}), { profiles: 2, plans: before + 2 });
+  await assert.rejects(studio.call('configuration.setupStatus', { unexpected: true }));
 });
 
 test('cover workflows resolve requests and plan ownership without scanning all settings or plans', t => {
@@ -731,6 +773,215 @@ test('publication pipeline status is read through selected work ids rather than 
   assert.match(JSON.stringify(plan), /settings_unified_publication_work_idx/u);
 });
 
+test('publication metadata and enqueue avoid scanning 20,000 unrelated publication tasks', async t => {
+  const studio = setup(t), accountId = randomUUID();
+  const artistId = studio.all('artists')[0].id;
+  studio.repo.save('accounts', { id: accountId, name: '合成账号', provider: 'netease', dailyLimit: 10 });
+  const work = studio.saveWork({
+    artistId, title: '合成待发布', story: '', lyrics: '合成歌词', prompt: '',
+    parameters: {}, rights: '原创权益已核验', ai: 'generated',
+  });
+  const prefix = 'unified-publication:v1:';
+  const interrupted = randomUUID();
+  const insert = studio.repo.db.prepare('INSERT INTO settings(id, data) VALUES (?, ?)');
+  studio.repo.transaction(() => {
+    for (let index = 0; index < 20_000; index++) {
+      const id = prefix + index;
+      insert.run(id, JSON.stringify({ id, value: { id: String(index), workId: 'work-' + index,
+        familyKey: 'family-' + index, title: 'unrelated', state: 'published', targets: [],
+        materialSnapshot: { description: 'synthetic receipt '.repeat(30) } } }));
+    }
+    studio.repo.save('settings', { id: prefix + interrupted, value: {
+      id: interrupted, workId: 'interrupted-work', familyKey: 'interrupted-family', state: 'preparing', targets: [], revision: 2,
+    } });
+  });
+  const wideReads = [];
+  const original = studio.repo.settingsByPrefix.bind(studio.repo);
+  t.mock.method(studio.repo, 'settingsByPrefix', (key, filter) => {
+    if (key === prefix && !filter) wideReads.push(key);
+    return original(key, filter);
+  });
+  const selection = { workIds: [work.id], targets: ['netease'], accountOverrides: { netease: accountId } };
+  const begin = performance.now();
+  const queued = (await studio.call('publish.simple', selection)).pipeline[0];
+  assert.equal(studio.repo.get('settings', prefix + interrupted).value.state, 'reconcile_required');
+  const metadata = { albumTitle: '合成专辑', albumDescription: '合成描述', artistName: '合成艺人',
+    lyricist: '合成作词', composer: '合成作曲', ownLyrics: false, ownComposition: false, allowCover: false,
+    aiTool: '离线合成', generatedOn: '2026-10-15', genre: '流行', language: '国语', version: '完整版', releaseMode: '审核通过即发布' };
+  const saved = await studio.call('publish.metadata.save', { workId: work.id, expectedRevision: work.revision, metadata });
+  const updated = (await studio.call('publicationPipeline.byWorks', { workIds: [work.id] }))[0];
+  assert.equal(updated.id, queued.id);
+  assert.equal(updated.materialSnapshot.metadata.lyricist, metadata.lyricist);
+  assert.equal(saved.revision, work.revision + 1);
+  t.diagnostic(`20,000 unrelated tasks: enqueue and metadata refresh ${(performance.now() - begin).toFixed(2)}ms; ${wideReads.length} full publication reads`);
+  assert.deepEqual(wideReads, []);
+  const queryPlan = studio.repo.db.prepare(`EXPLAIN QUERY PLAN SELECT data FROM settings
+    WHERE id GLOB 'unified-publication:v1:*' AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.familyKey') END=?
+    ORDER BY rowid LIMIT 1`).all(updated.familyKey);
+  assert.match(JSON.stringify(queryPlan), /settings_unified_publication_family_idx/u);
+});
+
+test('publication progress reads only linked jobs and their Fanqie batch members', t => {
+  const studio = setup(t);
+  const tmeId = randomUUID(), batchId = randomUUID(), fanqieId = batchId + ':first', siblingId = batchId + ':sibling';
+  const stamp = '2026-12-01T00:00:00.000Z';
+  const job = (id, contractId) => ({ id, runId: batchId, batchSize: 2, state: 'uploaded', createdAt: stamp,
+    record: { stage: 'contract_pending', contract: { id: contractId, state: 'awaiting_signature' } } });
+  studio.repo.transaction(() => {
+    for (let index = 0; index < 10_000; index++) {
+      studio.repo.save('settings', { id: 'plan-fanqie:unrelated:' + index, value: { id: 'unrelated:' + index, runId: 'other-' + index, state: 'uploaded' } });
+      studio.repo.save('settings', { id: 'unified-publication:v1:unrelated:' + index, value: { id: 'unrelated:' + index, state: 'blocked' } });
+    }
+    studio.repo.save('settings', { id: 'unified-publication:v1:' + tmeId, value: { id: tmeId, state: 'reviewing' } });
+    studio.repo.save('settings', { id: 'plan-fanqie:' + fanqieId, value: job(fanqieId, '10001') });
+    studio.repo.save('settings', { id: 'plan-fanqie:' + siblingId, value: job(siblingId, '10001') });
+  });
+  const wide = [];
+  const original = studio.repo.settingsByPrefix.bind(studio.repo);
+  studio.repo.settingsByPrefix = (prefix, filter) => {
+    if (!filter && ['plan-fanqie:', 'unified-publication:v1:'].includes(prefix)) wide.push(prefix);
+    return original(prefix, filter);
+  };
+  const observed = { tmeIds: [tmeId], fanqieIds: [fanqieId] };
+  let result;
+  const startedAt = performance.now();
+  for (let index = 0; index < 10; index++) result = mod.exports.observeDispatch(studio, observed, undefined, true);
+  assert.equal(result.state, 'completed');
+  assert.equal(result.unsignedUploads, 1);
+  t.diagnostic(`Publication progress with 20,000 unrelated jobs: ${((performance.now() - startedAt) / 10).toFixed(2)}ms mean; ${wide.length} full history reads over 10 observations`);
+  studio.repo.save('settings', { id: 'plan-fanqie:' + siblingId, value: { ...job(siblingId, '10001'), state: 'ready', record: undefined } });
+  assert.equal(mod.exports.observeDispatch(studio, observed, undefined, true).state, 'action_required');
+  const ownerId = randomUUID(), nextBatch = randomUUID(), readyId = nextBatch + ':ready', blockedId = nextBatch + ':blocked';
+  const owner = { publicationRunId: ownerId, accountId: randomUUID(), accountKey: 'a'.repeat(64), configurationHash: 'b'.repeat(64) };
+  const saveJob = (id, row) => studio.repo.save('settings', { id: 'plan-fanqie:' + id, value: { ...owner, ...row, id } });
+  studio.repo.save('settings', { id: 'publication-task:run:' + ownerId, value: { state: 'running' } });
+  saveJob(fanqieId, job(fanqieId, '10001'));
+  saveJob(siblingId, job(siblingId, '10001'));
+  saveJob(readyId, { runId: nextBatch, state: 'ready', batchSize: 2, previousBatchId: batchId, continueAfterContract: true });
+  saveJob(blockedId, { runId: nextBatch, state: 'blocked', batchSize: 2 });
+  const pollStartedAt = performance.now();
+  for (let index = 0; index < 10; index++) {
+    const pending = mod.exports.planFanqieAction(studio, 'list', { pendingOnly: true }, true);
+    assert.deepEqual(pending.map(row => row.id).sort(), [fanqieId, siblingId, readyId, blockedId].sort());
+  }
+  t.diagnostic(`Fanqie scheduler poll with 10,000 completed jobs: ${((performance.now() - pollStartedAt) / 10).toFixed(2)}ms mean, 4 relevant records`);
+  saveJob(siblingId, { ...job(siblingId, '10001'), state: 'dispatching', record: undefined });
+  assert.ok(!mod.exports.planFanqieAction(studio, 'list', { pendingOnly: true }, true).some(row => row.id === readyId));
+  assert.deepEqual(wide, []);
+  for (const [name, field] of [['run', 'runId'], ['work', 'workId']]) {
+    const plan = studio.repo.db.prepare(`EXPLAIN QUERY PLAN SELECT data FROM settings
+      WHERE id GLOB 'plan-fanqie:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.${field}') END IN (SELECT value FROM json_each(?))
+      ORDER BY rowid`).all(JSON.stringify([batchId]));
+    assert.match(JSON.stringify(plan), new RegExp('SEARCH settings .*settings_plan_fanqie_' + name + '_idx', 'u'));
+  }
+});
+
+test('Tencent publication verification reads indexed work, grant and task scopes', t => {
+  const repo = new Repository(':memory:');
+  t.after(() => repo.close());
+  const workId = randomUUID(), grantId = randomUUID(), familyKey = randomUUID(), taskId = randomUUID(), jobId = randomUUID(), linkId = randomUUID();
+  repo.transaction(() => {
+    const insert = repo.db.prepare('INSERT INTO settings(id,data) VALUES(?,?)');
+    for(let index=0;index<10_000;index++){
+      for(const [prefix,value] of [
+        ['tme-ai-prepare:grant:',{input:{workId:'work-'+index},familyKey:'family-'+index}],
+        ['tme-ai-prepare:job:',{workId:'work-'+index,grantId:'grant-'+index,familyKey:'family-'+index}],
+        ['plan-publication:v1:',{publicationTaskId:'task-'+index}],
+      ]){
+        const id=prefix+index;
+        insert.run(id,JSON.stringify({id,value}));
+      }
+    }
+    repo.save('settings',{id:'tme-ai-prepare:grant:'+grantId,value:{input:{workId},familyKey}});
+    repo.save('settings',{id:'tme-ai-prepare:job:'+jobId,value:{workId,grantId,familyKey}});
+    repo.save('settings',{id:'plan-publication:v1:'+linkId,value:{publicationTaskId:taskId}});
+  });
+  const queries = [
+    { glob:'tme-ai-prepare:grant:*',field:'input.workId',id:workId,rowId:'tme-ai-prepare:grant:'+grantId,index:'settings_tme_prepare_grant_work_idx',read:()=>repo.tmePreparationRows('grantsForWork',workId) },
+    { glob:'tme-ai-prepare:grant:*',field:'familyKey',id:familyKey,rowId:'tme-ai-prepare:grant:'+grantId,index:'settings_tme_prepare_grant_family_idx',read:()=>repo.tmePreparationRows('grantsForFamily',familyKey) },
+    { glob:'tme-ai-prepare:job:*',field:'workId',id:workId,rowId:'tme-ai-prepare:job:'+jobId,index:'settings_tme_prepare_job_work_idx',read:()=>repo.tmePreparationRows('jobsForWork',workId) },
+    { glob:'tme-ai-prepare:job:*',field:'grantId',id:grantId,rowId:'tme-ai-prepare:job:'+jobId,index:'settings_tme_prepare_job_grant_idx',read:()=>repo.tmePreparationRows('jobsForGrant',grantId) },
+    { glob:'tme-ai-prepare:job:*',field:'familyKey',id:familyKey,rowId:'tme-ai-prepare:job:'+jobId,index:'settings_tme_prepare_job_family_idx',read:()=>repo.tmePreparationRows('jobsForFamily',familyKey) },
+    { glob:'plan-publication:v1:*',field:'publicationTaskId',id:taskId,rowId:'plan-publication:v1:'+linkId,index:'settings_plan_publication_task_idx',read:()=>repo.planPublicationLinksByTaskIds([taskId]) },
+  ];
+  for(const query of queries){
+    assert.deepEqual(query.read().map(row=>row.id),[query.rowId]);
+    const plan=repo.db.prepare(`EXPLAIN QUERY PLAN SELECT data FROM settings
+      WHERE id GLOB '${query.glob}'
+        AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.${query.field}') END IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify([query.id]));
+    assert.match(JSON.stringify(plan),new RegExp('SEARCH settings .*'+query.index,'u'));
+  }
+  const mean=(read)=>{
+    const start=performance.now();
+    for(let repeat=0;repeat<10;repeat++)for(const query of queries)read(query);
+    return (performance.now()-start)/10;
+  };
+  const indexed=mean(query=>query.read());
+  const prefixFiltered=mean(query=>repo.settingsByPrefix(query.glob.slice(0,-1),{path:'$.value.'+query.field,values:[query.id]}));
+  t.diagnostic(`Six verification lookups with 30,000 unrelated rows: prefix-filtered ${prefixFiltered.toFixed(2)}ms, indexed ${indexed.toFixed(2)}ms mean`);
+});
+
+test('Tencent final submission lists a work and locates the existing recording family through indexes', t => {
+  const repo = new Repository(':memory:');
+  t.after(() => repo.close());
+  const workId = randomUUID(), familyKey = randomUUID(), id = 'tme-ai-submission:' + randomUUID();
+  repo.transaction(() => {
+    const insert = repo.db.prepare('INSERT INTO settings(id,data) VALUES(?,?)');
+    for (let index = 0; index < 20_000; index++) {
+      const id = 'tme-ai-submission:history-' + index;
+      insert.run(id, JSON.stringify({ id, value: { workId: 'work-' + index, familyKey: 'family-' + index, state: 'reviewing' } }));
+    }
+    repo.save('settings', { id, value: { workId, familyKey } });
+  });
+  const checks = [['workId', workId, 'settings_tme_submission_work_idx'], ['familyKey', familyKey, 'settings_tme_submission_family_idx']];
+  for (const [field, key, index] of checks) {
+    assert.deepEqual(repo.tmeSubmissionRows(field, key).map(row => row.id), [id]);
+    const statement = repo.db.prepare(`EXPLAIN QUERY PLAN SELECT data FROM settings WHERE id GLOB 'tme-ai-submission:*'
+      AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.${field}') END IN (SELECT value FROM json_each(?))`);
+    assert.match(JSON.stringify(statement.all(JSON.stringify([key]))), new RegExp('SEARCH settings .*' + index, 'u'));
+  }
+  const mean = read => {
+    const now = performance.now();
+    for (let repeat = 0; repeat < 10; repeat++) for (const [field, key] of checks) read(field, key);
+    return (performance.now() - now) / 10;
+  };
+  const scan = mean((field, key) => repo.settingsByPrefix('tme-ai-submission:').filter(row => row.value[field] === key));
+  const indexed = mean((field, key) => repo.tmeSubmissionRows(field, key));
+  t.diagnostic(`20,000 unrelated submission rows: work and family reads ${scan.toFixed(2)}→${indexed.toFixed(2)}ms mean`);
+});
+
+test('album creation lookup uses the plan, account and selection index with unrelated history', t => {
+  const repo=new Repository(':memory:');
+  t.after(()=>repo.close());
+  const planId=randomUUID(),accountId=randomUUID(),selectionHash='a'.repeat(64);
+  const ids=['earlier','later'];
+  repo.transaction(()=>{
+    const insert=repo.db.prepare('INSERT INTO settings(id,data) VALUES(?,?)');
+    for(let index=0;index<20_000;index++){
+      const id='plan-albums:v1:operation:other-'+index;
+      insert.run(id,JSON.stringify({id,value:{kind:'create',planId:'plan-'+index,scope:{accountId},selectionHash}}));
+    }
+    for(const key of ids){
+      const id='plan-albums:v1:operation:'+key;
+      repo.save('settings',{id,value:{kind:'create',planId,scope:{accountId},selectionHash}});
+    }
+  });
+  const read=()=>repo.firstPlanAlbumCreation(planId,accountId,selectionHash);
+  const baseline=()=>repo.settingsByPrefix('plan-albums:v1:operation:').find(({value:v})=>
+    v.kind==='create'&&v.planId===planId&&v.scope.accountId===accountId&&v.selectionHash===selectionHash);
+  assert.equal(read().id,'plan-albums:v1:operation:'+ids[0]);
+  assert.equal(read().id,baseline().id);
+  assert.equal(repo.firstPlanAlbumCreation(planId,randomUUID(),selectionHash),undefined);
+  const mean=operation=>{
+    const started=performance.now();
+    for(let i=0;i<10;i++)operation();
+    return (performance.now()-started)/10;
+  };
+  t.diagnostic(`20,000 unrelated album operations: prefix scan ${mean(baseline).toFixed(2)}ms, indexed creation ${mean(read).toFixed(2)}ms mean`);
+});
+
 test('an existing database rebuilds the work-run index and returns the first unresolved run', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rainfall-work-run-index-'));
   let studio = new Studio(root, 'production');
@@ -830,6 +1081,97 @@ test('stopped plan history does not cause a full dashboard read for every item',
   tickPlanCenter(studio);
   assert.ok(dashboardReads < 12, `one tick read the entire plan dashboard ${dashboardReads} times`);
   assert.deepEqual(list(), before, 'checking settled history must not change it');
+});
+
+test('active plan cover, archive, retry and stop avoid unrelated plan history on the Core path', async t => {
+  const prefix = 'rainfall-core-perf-fixture-', root = createPerformanceFixture(prefix);
+  const studio = new Studio(path.join(root, 'library'), 'production');
+  t.after(() => {
+    studio.repo.close();
+    removePerformanceFixture(root, prefix);
+  });
+  const center = studio.planCenterService(), store = new CenterStore(studio.repo);
+  const artistId = studio.all('artists')[0].id;
+  const downloadRoot = path.join(root, 'downloads');
+  fs.mkdirSync(downloadRoot);
+  const { setDownloadAccount, setDownloadDirectory } = mod.exports;
+  const accountId = randomUUID();
+  studio.repo.save('accounts', { id: accountId, name: '合成账号', provider: 'fanqie' });
+  setDownloadDirectory(studio.repo, { root: downloadRoot, expectedRevision: 0 });
+  setDownloadAccount(studio.repo, { accountId, expectedRevision: 1 });
+  const start = cover => {
+    const id = randomUUID(), title = cover ? '等待封面' : '本地归档';
+    const plan = center.save({ expectedRevision: null, plan: {
+      id, artistId, title, songType: 'vocal', schedule: { kind: 'once', date: '2099-01-01', localTime: '10:00' },
+      material: { source: 'creation' }, creationDraft: { title, lyrics: '离线测试歌词', style: '民谣' },
+      outputs: { lyrics: true, cover, music: false }, music: { route: 'manual' }, text: {},
+    } });
+    const preview = center.preview({ id });
+    const run = center.run({ id, expectedRevision: plan.revision, summaryHash: preview.summaryHash, requestId: randomUUID(), source: 'manual' });
+    return { run, item: store.all('item', { field: 'runId', values: [run.id] })[0] };
+  };
+  const waiting = start(true), archived = start(false), retrying = start(false);
+  const failed = center.claim({ runId: retrying.run.id, itemId: retrying.item.id, stage: 'materials' });
+  assert.ok(failed.id);
+  center.record({ attemptId: failed.id, status: 'failed', reason: 'OFFLINE_FIXTURE' });
+
+  const insert = studio.repo.db.prepare('INSERT INTO settings(id, data) VALUES(?, ?)');
+  studio.repo.transaction(() => {
+    const put = (kind, value) => {
+      const id = store.key(kind, value.id);
+      insert.run(id, JSON.stringify({ id, value }));
+    };
+    for (let i = 0; i < 10_000; i++) {
+      const runId = `unrelated-run-${i}`, itemId = `unrelated-item-${i}`;
+      put('run', { ...retrying.run, id: runId, state: 'stopped', stopRequested: true });
+      put('item', { ...retrying.item, id: itemId, runId, state: 'stopped' });
+      put('stage', { ...failed, id: `unrelated-stage-${i}`, runId, itemId, state: 'failed' });
+      const coverKey = `cover-inbox:unrelated-${i}`;
+      insert.run(coverKey, JSON.stringify({ id: coverKey, value: { workId: itemId, state: 'received' } }));
+    }
+  });
+  const fullReads = [];
+  const prefixes = studio.repo.settingsByPrefix.bind(studio.repo);
+  t.mock.method(studio.repo, 'settingsByPrefix', (prefix, filter) => {
+    if (!filter && /^(plan-center:(plan|run|item|stage|publish|album|occurrence):|cover-inbox:)$/.test(prefix)) fullReads.push(prefix);
+    return prefixes(prefix, filter);
+  });
+
+  const retried = await studio.call('planCenter.retry', { attemptId: failed.id });
+  assert.equal(retried.ordinal, 2);
+  const tickSamples = [];
+  for (let i = 0; i < 30; i++) {
+    const startedAt = performance.now();
+    tickPlanCenter(studio);
+    tickSamples.push(performance.now() - startedAt);
+  }
+  assert.equal(store.get('run', archived.run.id).state, 'completed');
+  assert.equal(store.get('run', retrying.run.id).state, 'completed');
+  assert.equal(store.get('stage', retried.id).state, 'succeeded');
+  const attempts = store.stagesForRunItem(waiting.run.id, waiting.item.id);
+  assert.deepEqual(attempts.map(attempt => [attempt.stage, attempt.state]), [['cover', 'waiting']]);
+  const { planCoverImage, scanCoverInbox } = mod.exports;
+  assert.deepEqual(planCoverImage(studio, 'list', {}), [], 'no configured image model authorizes external generation');
+  await scanCoverInbox(studio);
+  const waitingItem = store.get('item', waiting.item.id);
+  assert.equal(waitingItem.state, 'waiting');
+  const coverEntries = studio.repo.coverInboxRows({ state: 'waiting' });
+  assert.equal(coverEntries.length, 1);
+  assert.equal(coverEntries[0].value.workId, waitingItem.workId);
+  assert.deepEqual(studio.repo.coverInboxRows({ workId: waitingItem.workId }), coverEntries);
+  assert.equal((await studio.call('planCenter.stop', { runId: waiting.run.id })).state, 'stopped');
+  assert.equal(store.get('run', 'unrelated-run-9999').state, 'stopped');
+  for (const index of ['settings_cover_inbox_waiting_idx', 'settings_cover_inbox_work_idx']) {
+    studio.repo.db.exec(`DROP INDEX ${index}`);
+    studio.repo.deferredIndexes.add(index);
+  }
+  assert.deepEqual(studio.repo.coverInboxRows({ state: 'waiting' }), coverEntries);
+  assert.deepEqual(studio.repo.coverInboxRows({ workId: waitingItem.workId }), coverEntries);
+  tickSamples.sort((left, right) => left - right);
+  const p95 = tickSamples[Math.ceil(tickSamples.length * .95) - 1];
+  t.diagnostic(`10,000 stopped histories: active tick P95 ${p95.toFixed(2)}ms, full-history reads ${fullReads.length}`);
+  assert.equal(fullReads.length, 0, `full history read from: ${[...new Set(fullReads)].join(', ')}`);
+  assert.ok(p95 <= 50, `active tick exceeded 50ms budget: ${p95.toFixed(2)}ms`);
 });
 
 test('legacy scheduler never parses run history and only checks due plans by index', async t => {

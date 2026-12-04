@@ -24,7 +24,10 @@ function setup(t){
 }
 // Explicit test-only binding injection. The default setup retains the unbound production gate.
 function installFixtureBindings(x,{source='offline-fixture'}={}){
- x.s.planAlbumService=()=>({status:()=>({operations:[]}),bindingForRun:input=>{
+ x.s.planAlbumService=()=>({
+  appendsForRun:runId=>{assert.equal(runId,x.run.id);return[]},
+  creationForSelection:planId=>{assert.equal(planId,x.run.planId);return undefined},
+  bindingById:()=>undefined,bindingForRun:input=>{
   const target=x.run.snapshot.publishTargets.find(t=>t.enabled&&t.platform===input.platform&&t.accountId===input.accountId),account=x.repo.maybe('accounts',input.accountId);
   if(input.runId!==x.run.id||!target||!account)return null;
   return{id:'fixture-binding-'+input.platform+'-'+input.accountId,albumId:target.album.albumId??'fixture-created',title:'Fixture album',scope:{platform:input.platform,accountId:input.accountId,accountFingerprint:account.remoteSubject},source,onlineVerified:source==='official'};
@@ -121,6 +124,13 @@ test('Main scoped routing preserves independent nonce review and exact account R
  const freshB=await wrapper.prepare.ui('inspect',scope(1));await wrapper.prepare.ui('register',{...scope(1),consent:true,authorizationNonce:freshB.authorizationNonce});
  currentAccount=0;await wrapper.prepare.ui('register',{...scope(0),consent:true,authorizationNonce:a.authorizationNonce});assert.equal(grants.length,2);
  assert.equal(new Set(grants.map(g=>g.input.accountId)).size,2);assert.equal(new Set(grants.map(g=>g.input.publicationTaskId)).size,2);
+ const reads=calls.filter(c=>c.method==='internal.tmeAiPrepare.listPublic');
+ for(const n of [0,1]){
+  const matching=reads.filter(({input})=>input.workId===x.work.id&&input.publicationTaskId===links[n].publicationTaskId
+   &&input.accountId===links[n].accountId);
+  assert.ok(matching.some(({input})=>input.grantId===undefined));
+  assert.ok(matching.some(({input})=>input.grantId===grants.find(g=>g.input.accountId===links[n].accountId)?.id));
+ }
  await wrapper.submission.ui('preflight',scope(1));const inspection=calls.find(c=>c.method==='internal.tmeAiSubmission.inspectWork');assert.equal(inspection.input.publicationTaskId,links[1].publicationTaskId);assert.equal(inspection.input.accountId,links[1].accountId);
 });
 

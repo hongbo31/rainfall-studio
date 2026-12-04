@@ -5,6 +5,7 @@ import { publicationWorkflowHandler, type WorkflowNodeDefinition } from "../../s
 import type { WorkVersion } from "../../shared/work-versions";
 import { useStudio } from "../context";
 import FanqieDownloadUpload from "./FanqieDownloadUpload";
+import MiguAutomation from "./MiguAutomation";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PublicationPipelineProgress from "./PublicationPipelineProgress";
 import QishuiPublisher from "./QishuiPublisher";
@@ -36,8 +37,10 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
   const [accountId, setAccountId] = useState(() => defaultAccountId ?? (accounts.length === 1 ? accounts[0].id : ""));
   const [uploading, setUploading] = useState(false);
   const account = accounts.find(row => row.id === accountId);
-  const handler = data.mode === "production" && !runtime.offlineAcceptance && node.available ? publicationWorkflowHandler(platform) : undefined;
-  return <PlatformAutomationPanel title={`${node.label} · ${handler === "fanqie" ? "目录上传" : "自动化调试"}`}
+  const migu = platform === "migu";
+  const handler = data.mode === "production" && !runtime.offlineAcceptance && (migu || node.available)
+    ? migu ? "migu" : publicationWorkflowHandler(platform) : undefined;
+  return <PlatformAutomationPanel title={`${node.label} · ${migu ? "目录发布" : handler === "fanqie" ? "目录上传" : "自动化调试"}`}
     onClose={onClose} closeDisabled={uploading}>
     <label>发布账号<select aria-label="发布账号" value={account?.id ?? ""} disabled={!accounts.length || uploading}
       onChange={event => setAccountId(event.target.value)}>
@@ -46,10 +49,12 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
     </select></label>
     {!account && handler && <p role="status">执行前请选择发布账号。</p>}
     {!accounts.length && <button type="button" onClick={() => go("platform-accounts", platform)}>管理账号</button>}
-    {!handler && <p className="muted">{node.available ? "当前工作区支持本地材料预检" : "自动上传待接入 · 可执行本地材料预检"}</p>}
-    {handler === "qishui" ? account && <QishuiPublisher accountId={account.id} />
+    {!handler && <p className="muted">{migu ? "请在真实本地库执行咪咕目录发布。"
+      : node.available ? "当前工作区支持本地材料预检" : "自动上传待接入 · 可执行本地材料预检"}</p>}
+    {handler === "migu" ? account && <MiguAutomation key={account.id} accountId={account.id} onBusy={setUploading} />
+      : handler === "qishui" ? account && <QishuiPublisher accountId={account.id} />
       : handler === "fanqie" ? account && <FanqieDownloadUpload key={account.id} accountId={account.id} onBusy={setUploading} />
-      : <PublicationAutomationForm key={`${handler}:${account?.id}`} platform={platform} account={account} kind={handler ?? "preview"} />}
+      : !migu && <PublicationAutomationForm key={`${handler}:${account?.id}`} platform={platform} account={account} kind={handler ?? "preview"} />}
   </PlatformAutomationPanel>;
 }
 

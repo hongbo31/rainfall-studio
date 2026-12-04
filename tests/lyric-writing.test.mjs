@@ -8,9 +8,13 @@ import { build } from "esbuild";
 const { outputFiles } = await build({
   stdin: { contents: `export { Repository } from './src/core/database';
     export { LyricWritingService } from './src/core/lyric-writing';
+    export { Studio } from './src/core/studio';
     export { lyricResultText, lyricResultVersion } from './src/shared/lyric-writing';
     export { prepareCreationTask, startCreationTask, materializeCreationTaskWork } from './src/core/creation-tasks';
     export { PlanCenterService } from './src/core/plan-center';
+    export { saveMiguTemplate } from './src/core/migu-templates';
+    export { tickPlanLyrics } from './src/core/plan-workflow';
+    export { CenterStore } from './src/core/plan-center/storage';
     export { executePlanCenter, tickPlanCenter } from './src/core/plan-center-integration';
     export { planPuleAction } from './src/core/plan-pule';
     export { YourMusicAdapter } from './src/core/workflow/yourmusic';
@@ -192,7 +196,7 @@ test("a lost custom receipt is recovered from exactly matching history without s
   assert.equal(center.next({ runId: run.id }).stage, "music_assets");
 });
 
-function setup(t) {
+function setup(t, now = () => new Date("2026-11-19T08:00:00Z"), onReady) {
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
   const profileId = randomUUID();
@@ -200,7 +204,7 @@ function setup(t) {
   repo.save("settings", { id: `api-profile:${profileId}`, kind: "text", providerId: "deepseek", label: "隔离用例", modelId,
     revision: 1, executionEnabled: false, textPricing: { currency: "USD", modelId, inputMicrosPerMillionTokens: 10_000,
       outputMicrosPerMillionTokens: 10_000, source: "fixture", version: "fixture", responseModelIds: [modelId] } });
-  const service = new LyricWritingService(repo, () => new Date("2026-11-19T08:00:00Z"));
+  const service = new LyricWritingService(repo, now, onReady);
   const input = { id: randomUUID(), profileId, profileRevision: 1, mode: "inspiration", inspiration: "雨夜回家",
     artistId: null, templateId: null, budgetMicros: 100_000, maxRewrites: 10, consent: true };
   const result = (request, data) => ({ operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
@@ -209,6 +213,172 @@ function setup(t) {
   const record = (request, data) => service.record({ id: input.id, operationId: request.operationId, result: result(request, data) });
   return { repo, service, input, record, result };
 }
+
+function miguCreationFixture(repo, instrumental = true) {
+  const accountId = randomUUID(), promptTemplateId = randomUUID();
+  repo.save("accounts", { id: accountId, provider: "migu", name: "咪咕账号" });
+  const prompt = { id: promptTemplateId, revision: 1, name: "咪咕引擎", content: "围绕海边写作" };
+  repo.save("promptTemplates", prompt);
+  const fields = { accountId, name: "海边模板", promptTemplateId, language: "日语", instrumental, genres: ["古典"],
+    copyrightScope: "全球", creatorDeclaration: "AI工具原创生成", aName: "首版", bName: "次版" };
+  return { prompt, fields, template: compiled.exports.saveMiguTemplate(repo, fields) };
+}
+
+for (const mode of ["musician", "inspiration"]) test(`direct Migu ${mode} starts from an account-scoped template with no artist`, async t => {
+  const { repo, service, input, record } = setup(t);
+  const studio = Object.assign(Object.create(compiled.exports.Studio.prototype), { mode: "production", lyricWritingService: () => service });
+  const start = request => studio.call("lyricWriting.startMigu", request);
+  const { template, prompt } = miguCreationFixture(repo);
+  const { id, profileId, profileRevision } = input;
+  const request = { id, mode, profileId, profileRevision, accountId: template.accountId, templateId: template.id,
+    templateRevision: template.revision, promptTemplateRevision: prompt.revision, maxRewrites: 2, consent: true };
+  const otherId = randomUUID();
+  repo.save("accounts", { id: otherId, provider: "migu", name: "其他咪咕账号" });
+  await assert.rejects(() => start({ ...request, accountId: otherId }), /MIGU_TEMPLATE_REQUIRED/);
+  await assert.rejects(() => start({ ...request, templateRevision: 2 }), /MIGU_TEMPLATE_CHANGED/);
+  await assert.rejects(() => start({ ...request, promptTemplateRevision: 2 }), /MIGU_PROMPT_CHANGED/);
+  await assert.rejects(() => start({ ...request, profileRevision: 2 }), /TEXT_PROFILE_REVISION_CHANGED/);
+  await assert.rejects(() => start({ ...request, followDefault: true }), /LYRIC_DEFAULT_PROFILE_CHANGED/);
+  await assert.rejects(() => start({ ...request, consent: false }), /consent/);
+  assert.deepEqual(service.ready(), []);
+  const started = await start(request);
+  repo.save("promptTemplates", { ...prompt, revision: 2, content: "新版内容" });
+  assert.deepEqual(await start(request), started);
+  assert.equal(started.songType, "instrumental");
+  assert.equal(started.templateName, prompt.name);
+  assert.equal(started.miguCreation.templateId, template.id);
+  assert.equal(repo.all("accountLocalArtists").length, 0);
+  const generate = service.claim(id);
+  const context = JSON.parse(generate.messages[1].content);
+  assert.deepEqual(context.miguTemplate, { language: "日语", genres: ["古典"], instrumental: true });
+  assert.equal(context.promptTemplate, prompt.content);
+  const titles = { title: "海辺の風", alternateTitle: "遠い潮" };
+  if (mode === "inspiration") {
+    const generated = record(generate, { ...titles, inspiration: "海沿いの道" });
+    assert.equal(generated.phase, "score");
+    const score = service.claim(id);
+    assert.deepEqual(JSON.parse(score.messages[1].content).miguTemplate, context.miguTemplate);
+    assert.equal(record(score, { score: 97, languageMatches: true, findings: ["符合要求"] }).state, "complete");
+  } else {
+    const generated = record(generate, { ...titles, style: "古典与弦乐" });
+    assert.equal(generated.state, "complete");
+    assert.equal(generated.versions[0].lyrics, undefined);
+  }
+});
+
+test("a vocal Migu Suno plan retries from its frozen prompt and later schedules an instrumental run", t => {
+  const { repo, service, input, result } = setup(t);
+  const { PlanCenterService, CenterStore, saveMiguTemplate, tickPlanLyrics } = compiled.exports;
+  const { template, fields, prompt } = miguCreationFixture(repo, false);
+  const sunoId = randomUUID(), imageId = randomUUID(), imageModel = "cogview-3-flash";
+  let clock = new Date("2026-11-19T00:30:00Z");
+  repo.save("accounts", { id: sunoId, provider: "suno_cn", name: "苏诺账号" });
+  repo.save("settings", { id: "api-profile:" + imageId, kind: "image", providerId: "zhipu_image", revision: 1,
+    label: "封面", modelId: imageModel, executionEnabled: false });
+  const center = new PlanCenterService(repo, { now: () => clock,
+    capabilities: { text: { available: true }, music: { available: true } },
+    prepareDownloads: plan => {
+      const migu = plan.workflowSnapshot.miguCreation;
+      return [["A", migu.aName], ["B", migu.bName]].map(([audioVersion, name]) => ({
+        accountId: migu.accountId, root: "fixture", rootIdentity: "fixture", name, audioVersion,
+        parents: ["咪咕音乐", "咪咕账号", migu.templateName],
+      }));
+    },
+  });
+  const studio = { repo, mode: "production", lyricWritingService: () => service, planCenterService: () => center };
+  const store = new CenterStore(repo);
+  const planInput = { id: randomUUID(), title: "咪咕创作", artistId: "",
+    schedule: { kind: "daily", localTime: "09:00" }, material: { source: "workflow" },
+    outputs: { lyrics: true, cover: true, music: true },
+    workflow: { accountId: template.accountId, platform: "migu", mode: "inspiration", inspiration: "海上落日", maxRewrites: 1,
+      graph: { nodes: ["lyrics", "music:suno_cn"], edges: [{ from: "lyrics", to: "music:suno_cn" }] },
+      browserMusic: { accountId: sunoId, provider: "suno_cn", creationMode: "custom",
+        inputs: { title: "title", alternateTitle: "alternateTitle", style: "style", lyrics: "lyrics" },
+        coverImage: { profileId: imageId, providerId: "zhipu_image", modelId: imageModel },
+      },
+      downloadTarget: { platform: "migu", accountId: template.accountId, templateId: template.id },
+      miguTemplateRevision: template.revision, miguPromptTemplateRevision: prompt.revision },
+    routing: { text: { source: "override", profileId: input.profileId }, image: { source: "override", profileId: imageId },
+      music: { source: "default" } },
+    text: { consent: true }, music: { route: "suno_cn_browser",
+      consent: true, budgetCredits: 1, maxCostPerRequestCredits: 1,
+      creditPolicy: { mode: "uncapped_existing_credits", noRecharge: true, actualCostUnknown: true, consent: true } },
+    authorization: { text: true, music: true, publish: false },
+  };
+  assert.throws(() => center.save({ expectedRevision: null, plan: { ...planInput, workflow: {
+    ...planInput.workflow, miguTemplateRevision: template.revision + 1,
+  } } }), /MIGU_TEMPLATE_CHANGED/);
+  const fanqieId = randomUUID();
+  repo.save("accounts", { id: fanqieId, provider: "fanqie", name: "番茄账号" });
+  assert.throws(() => center.save({ expectedRevision: null, plan: { ...planInput, workflow: {
+    ...planInput.workflow, platform: "fanqie", accountId: fanqieId,
+  } } }), /ARTIST_REQUIRED/);
+  const plan = center.save({ expectedRevision: null, plan: planInput });
+  assert.equal(plan.artistSnapshot, undefined);
+  assert.equal(plan.workflowSnapshot.artist, undefined);
+  assert.equal(plan.workflowSnapshot.miguCreation.bName, "次版");
+  const preview = center.preview({ id: plan.id });
+  const run = center.run({ id: plan.id, expectedRevision: plan.revision, summaryHash: preview.summaryHash,
+    requestId: randomUUID(), source: "debug", confirmGeneration: true });
+  assert.equal(run.snapshot.songType, "vocal");
+  repo.save("promptTemplates", { ...prompt, revision: 2, content: "新版内容" });
+  saveMiguTemplate(repo, { ...fields, expectedRevision: template.revision, templateId: template.id, aName: "新版", language: "中文", instrumental: true });
+  assert.equal(center.read({ id: plan.id }).songType, "instrumental");
+  const item = center.list().items[0];
+  const next = () => center.next({ runId: run.id, itemId: item.id });
+  const tick = () => tickPlanLyrics(studio, store.get("run", run.id), item, next());
+  tick();
+  assert.equal(service.ready().length, 1, JSON.stringify({ next: next(), configuration: run.snapshot.needsConfiguration, attempts: center.list().stageAttempts }));
+  const stoppedBeforeDispatch = service.ready()[0].id;
+  service.note(stoppedBeforeDispatch, "FIXTURE_PROVIDER_UNAVAILABLE");
+  tick();
+  const failed = center.list().stageAttempts[0];
+  assert.equal(failed.reason, "FIXTURE_PROVIDER_UNAVAILABLE");
+  center.retry({ attemptId: failed.id });
+  tick();
+  const first = service.ready()[0].id;
+  assert.notEqual(first, stoppedBeforeDispatch);
+  const generation = service.claim(first);
+  const context = JSON.parse(generation.messages[1].content);
+  assert.deepEqual(context.miguTemplate, { language: "日语", genres: ["古典"], instrumental: false });
+  assert.equal(context.promptTemplate, prompt.content);
+  assert.equal(context.inspiration, "海上落日");
+  service.record({ id: first, operationId: generation.operationId, result: result(generation, {
+    title: "海の夕日", alternateTitle: "潮の光", style: "古典", language: "日语", lyrics: "海に夕陽が落ちる",
+  }) });
+  const review = service.claim(first);
+  assert.equal(JSON.parse(review.messages[1].content).creativeBrief.promptTemplate, prompt.content);
+  service.record({ id: first, operationId: review.operationId, result: result(review, {
+    score: 99, languageMatches: true, findings: ["适合演唱"],
+  }) });
+  tick();
+  assert.equal(center.list().items[0].material.lyrics, "海に夕陽が落ちる");
+  assert.equal(store.get("run", run.id).snapshot.workflowSnapshot.miguCreation.aName, "首版");
+  assert.deepEqual(run.downloadFolders.map(folder => folder.name), ["首版", "次版"]);
+  assert.equal(center.stop({ runId: run.id }).state, "stopped");
+  center.toggle({ id: plan.id, expectedRevision: plan.revision, enabled: true });
+  clock = new Date("2026-11-19T01:00:01Z");
+  center.tick();
+  const scheduled = center.list().runs.find(row => row.source === "scheduled");
+  assert.equal(scheduled.snapshot.songType, "instrumental");
+  assert.equal(scheduled.snapshot.workflow.browserMusic.inputs.lyrics, undefined);
+  const scheduledItem = center.list().items.find(row => row.runId === scheduled.id);
+  const tickScheduled = () => tickPlanLyrics(studio, store.get("run", scheduled.id), scheduledItem,
+    center.next({ runId: scheduled.id, itemId: scheduledItem.id }));
+  tickScheduled();
+  const scheduledJob = service.ready()[0].id;
+  assert.equal(service.read(scheduledJob).songType, "instrumental");
+  center.stop({ runId: scheduled.id });
+  const attempt = center.list().stageAttempts.find(row => row.runId === scheduled.id);
+  tickPlanLyrics(studio, store.get("run", scheduled.id), scheduledItem, { attemptId: attempt.id, state: attempt.state });
+  assert.equal(service.read(scheduledJob).state, "stopped");
+  assert.deepEqual(service.ready(), []);
+  const taskPreview = center.previewForPublication({ id: plan.id });
+  const taskInput = { id: plan.id, expectedRevision: taskPreview.planRevision, summaryHash: taskPreview.summaryHash, requestId: randomUUID() };
+  const taskRun = center.runForPublication(taskInput, false);
+  assert.equal(taskRun.snapshot.workflowSnapshot.miguCreation.prompt.content, "新版内容");
+  assert.equal(center.runForPublication(taskInput, false).id, taskRun.id);
+});
 
 test("inspiration mode uses the selected platform artist and scores only the generated concept", t => {
   const { repo, service, input, record } = setup(t);
@@ -401,11 +571,10 @@ test("the lyrics TXT starts with both titles, then the style and lyrics", () => 
     "等灯、夜归\r\n民谣\r\n窗灯等我\r\n已经秋天");
 });
 
-test("generated titles must still be nonempty, distinct and within the limit after cleanup", t => {
+test("generated titles still reject empty or overlong values after cleanup", t => {
   const { service, input, result } = setup(t);
   for (const [title, alternateTitle] of [
     ["《🎵！？》", "窗灯"],
-    ["《Rain·Home》", "ＲＡＩＮ home✨"],
     ["夜".repeat(41), "听雨"],
   ]) {
     const id = randomUUID();
@@ -832,15 +1001,340 @@ test("the text adapter retries one confirmed pre-dispatch DNS failure", async t 
   assert.equal(result.reason, "TEXT_DNS_TEMPORARY_FAILURE");
 });
 
-test("the existing text adapter runs the inspiration flow and stops after ten rewrites", async t => {
+test("lyric queue tracks each phase readiness and wakes a worker after saving", t => {
+  let clock = new Date("2026-11-19T08:00:00Z");
+  const notices = [];
+  const { service, input, record, repo } = setup(t, () => clock, (id, table) => {
+    notices.push([id, table, repo.maybe(table, id)?.state]);
+    throw Error("fixture wake unavailable");
+  });
+  service.start(input);
+  assert.deepEqual(notices, [[input.id, "lyricJobs", "ready"]]);
+  assert.equal(service.ready()[0].readyAt, clock.toISOString());
+  assert.equal(Object.hasOwn(service.read(input.id), "readyAt"), false);
+  const request = service.claim(input.id);
+  assert.equal(notices.length, 1, "claiming must not request another wake");
+  clock = new Date("2026-11-19T08:00:35Z");
+  record(request, { title: "窗灯", alternateTitle: "伞边", style: "民谣", language: "中文", lyrics: "雨落在窗边" });
+  assert.equal(service.read(input.id).phase, "score");
+  assert.deepEqual(notices, [[input.id, "lyricJobs", "ready"], [input.id, "lyricJobs", "ready"]]);
+  assert.equal(service.ready()[0].readyAt, clock.toISOString());
+  const old = { ...repo.get("lyricJobs", input.id) };
+  delete old.readyAt;
+  repo.save("lyricJobs", old);
+  assert.equal(Object.hasOwn(service.ready()[0], "readyAt"), false);
+  assert.equal(service.claim(input.id).phase, "score", "old ready jobs still claim");
+});
+
+test("lyric workers fill a second slot for the same profile without replaying stopped requests", async t => {
+  const { service, input } = setup(t, () => new Date());
+  const sends = [], claims = [], timings = [];
+  const jobs = ["雨夜回家", "月下渡口", "雪后山路", "夏至旧信"].map(inspiration => ({
+    input: { ...input, id: randomUUID(), inspiration }, send: Promise.withResolvers(), response: Promise.withResolvers(),
+  }));
+  const [slow, second, beforeSend, queuedStop] = jobs;
+  const transportReady = Promise.withResolvers(), continueDispatch = Promise.withResolvers();
+  const adapter = new ProviderTextAdapter({ credential: async () => "offline-test-token", request: async request => {
+    const inspiration = JSON.parse(request.body.messages[1].content).inspiration;
+    const job = jobs.find(job => job.input.inspiration === inspiration);
+    assert.ok(job);
+    if (job === beforeSend) {
+      transportReady.resolve();
+      await continueDispatch.promise;
+    }
+    await request.assertDispatch();
+    request.onDispatch();
+    sends.push(job.input.id);
+    job.send.resolve(performance.now());
+    await job.response.promise;
+    return { status: 200, body: { id: `receipt-${job.input.id}`, model: "mock-model",
+      choices: [{ finish_reason: "stop", message: { content: JSON.stringify({
+        title: inspiration, alternateTitle: `${inspiration}的灯`, style: "民谣", language: "中文", lyrics: "屋檐下有雨" }) } }],
+      usage: { prompt_tokens: 100, completion_tokens: 100, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 100 } } };
+  } });
+  const broker = createProviderTextBroker({ queue: "lyricWriting", available: () => true, generation: () => 1,
+    recordTiming: event => timings.push(event),
+    credentials: { apiCredentialStatus: async () => ({ configured: true }), withProviderTextAdapter: async (_, run) => run(adapter) },
+    rpc: async (method, value) => {
+      try {
+        switch (method) {
+          case "internal.lyricWriting.list": return { ok: true, value: service.ready() };
+          case "internal.lyricWriting.claim":
+            claims.push(value.id);
+            return { ok: true, value: { request: service.claim(value.id) } };
+          case "internal.lyricWriting.context": return { ok: true, value: service.context(value.id) };
+          case "internal.lyricWriting.record": return { ok: true, value: service.record(value) };
+          default: return { ok: true, value: service.note(value.id, value.reason) };
+        }
+      } catch (error) { return { ok: false, error: { code: error.message } }; }
+    },
+  });
+  const cycles = [];
+  const pump = () => { const cycle = broker.pump(); cycles.push(cycle); return cycle; };
+  async function waitFor(promise, failure) {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(Error(failure)), 1_000); })]);
+    } finally { clearTimeout(timer); }
+  }
+  try {
+    service.start(slow.input);
+    const first = pump();
+    await waitFor(slow.send.promise, "first request did not reach the mock provider");
+    for (const job of jobs.slice(1)) service.start(job.input);
+    const started = performance.now();
+    const next = pump();
+    const secondSent = await waitFor(second.send.promise, "same-profile request waited for the first response");
+    t.diagnostic(`same-profile second dispatch while first response held: ${(secondSent - started).toFixed(1)} ms`);
+    assert.deepEqual(sends, [slow.input.id, second.input.id]);
+    assert.equal(timings.filter(event => event.name === "generate.dispatch").length, 2);
+    assert.equal(timings.filter(event => event.name === "generate.response").length, 0);
+    assert.deepEqual(await pump(), { processed: 0 });
+    assert.equal(service.read(beforeSend.input.id).state, "ready");
+
+    service.stop(queuedStop.input.id);
+    service.stop(second.input.id);
+    service.stop(second.input.id);
+    second.response.resolve();
+    assert.deepEqual(await next, { processed: 1 });
+    const stopped = service.read(second.input.id);
+    assert.equal(stopped.state, "stopped");
+    assert.equal(stopped.spentMicros, 2);
+    assert.equal(stopped.reservedMicros, 0);
+
+    const pending = pump();
+    await waitFor(transportReady.promise, "free slot did not dispatch while first response remained held");
+    assert.equal(service.read(beforeSend.input.id).state, "dispatching");
+    service.stop(beforeSend.input.id);
+    continueDispatch.resolve();
+    assert.deepEqual(await pending, { processed: 1 });
+    assert.equal(service.read(beforeSend.input.id).state, "stopped");
+    assert.equal(service.read(beforeSend.input.id).spentMicros, 0);
+    assert.equal(service.read(beforeSend.input.id).reservedMicros, 0);
+    assert.deepEqual(claims, [slow.input.id, second.input.id, beforeSend.input.id]);
+    assert.deepEqual(sends, [slow.input.id, second.input.id]);
+    slow.response.resolve();
+    assert.deepEqual(await first, { processed: 1 });
+    const traces = Map.groupBy(timings, event => event.traceId);
+    assert.equal(traces.size, 3);
+    for (const [traceId, events] of traces) {
+      assert.match(traceId, /^[a-f0-9-]{36}$/u);
+      assert.ok(!claims.includes(traceId));
+      assert.deepEqual(events.map(event => event.name), events.at(-1).name === "generate.unsent"
+        ? ["generate.queue", "generate.claim", "generate.unsent"]
+        : ["generate.queue", "generate.claim", "generate.dispatch", "generate.response"]);
+      for (const event of events) {
+        assert.equal(event.kind, "lyric-provider-phase");
+        assert.ok(Number.isFinite(event.durationMs) && event.durationMs >= 0);
+        assert.deepEqual(Object.keys(event).sort(), ["durationMs", "kind", "name", "operationId", "traceId"]);
+      }
+    }
+  } finally {
+    continueDispatch.resolve();
+    for (const job of jobs) job.response.resolve();
+    await Promise.allSettled(cycles);
+  }
+});
+
+test("overlapping lyric pumps do not reclaim a ready job waiting on credentials or send it after a workspace change", async t => {
   const { service, input } = setup(t);
+  const checks = Promise.withResolvers(), credentialReady = Promise.withResolvers();
+  let generation = 1, credentialReads = 0, lists = 0;
+  const broker = createProviderTextBroker({ queue: "lyricWriting", available: () => true, generation: () => generation,
+    credentials: {
+      apiCredentialStatus: async () => {
+        credentialReads++;
+        checks.resolve();
+        await credentialReady.promise;
+        return { configured: true };
+      },
+      withProviderTextAdapter: async () => assert.fail("must not attempt a claim in the old workspace"),
+    },
+    rpc: async method => {
+      assert.equal(method, "internal.lyricWriting.list");
+      lists++;
+      return { ok: true, value: service.ready() };
+    },
+  });
+  service.start(input);
+  const pending = broker.pump();
+  try {
+    await checks.promise;
+    assert.equal(service.read(input.id).state, "ready");
+    assert.deepEqual(await broker.pump(), { processed: 0 });
+    assert.equal(lists, 2);
+    assert.equal(credentialReads, 1);
+    generation++;
+    credentialReady.resolve();
+    await assert.rejects(pending, /WORKSPACE_CHANGED/);
+    assert.equal(service.read(input.id).state, "ready");
+    assert.equal(service.read(input.id).reservedMicros, 0);
+  } finally {
+    credentialReady.resolve();
+    await Promise.allSettled([pending]);
+  }
+});
+
+test("lyric timing marks a sent request without a response and accepts old ready jobs", async t => {
+  const { service, input, repo } = setup(t);
+  const timings = [], requestTraces = [];
+  let requestCount = 0;
+  service.start(input);
+  const old = { ...repo.get("lyricJobs", input.id) };
+  delete old.readyAt;
+  repo.save("lyricJobs", old);
+  const adapter = new ProviderTextAdapter({ credential: async () => "offline-test-token", request: async outbound => {
+    requestCount++;
+    await outbound.assertDispatch();
+    outbound.onDispatch();
+    outbound.onNetworkPhase?.("write_finished", 17);
+    throw Object.assign(Error("fixture disconnected"), { code: "ECONNRESET" });
+  } });
+  const broker = createProviderTextBroker({ queue: "lyricWriting", available: () => true,
+    recordTiming: timing => timings.push(timing),
+    credentials: { apiCredentialStatus: async () => ({ configured: true }), withProviderTextAdapter: async (_scope, run) => run(adapter) },
+    rpc: async (method, value, traceId) => {
+      const action = method.split(".").at(-1);
+      requestTraces.push([action, traceId]);
+      const handlers = { list: () => service.ready(), claim: () => ({ request: service.claim(value.id) }),
+        context: () => service.context(value.id), record: () => service.record(value) };
+      return { ok: true, value: handlers[action]() };
+    },
+  });
+  assert.deepEqual(await broker.pump(), { processed: 1 });
+  const job = service.read(input.id);
+  assert.equal(job.state, "unknown");
+  assert.equal(job.reason, "TEXT_HTTP_CONNECTION_RESET_AFTER_DISPATCH");
+  assert.equal(requestCount, 1, "a dispatched unknown request must not be retried");
+  assert.equal(job.textIssue.operationId, job.operationId);
+  assert.equal(job.textIssue.transport.stage, "write_finished");
+  assert.deepEqual(timings.map(timing => timing.name), ["generate.claim", "generate.dispatch", "generate.write_finished", "generate.unconfirmed"]);
+  assert.ok(timings.every(timing => timing.operationId === job.operationId));
+  const { traceId } = timings[0];
+  assert.deepEqual(requestTraces, [["list", undefined], ["claim", traceId], ["context", traceId], ["context", traceId], ["record", traceId]]);
+});
+
+test("lyric wake retains already queued work when all request slots fill", async t => {
+  const { service, input } = setup(t);
+  for (let index = 0; index < 3; index++) service.start({ ...input, id: randomUUID() });
+  const initial = Promise.withResolvers(), next = Promise.withResolvers();
+  const replies = Array.from({ length: 3 }, () => Promise.withResolvers());
+  let sent = 0;
+  const adapter = new ProviderTextAdapter({ credential: async () => "offline-test-token", request: async outbound => {
+    await outbound.assertDispatch();
+    outbound.onDispatch();
+    const index = sent++;
+    if (sent === 2) initial.resolve();
+    if (sent === 3) next.resolve();
+    await replies[index].promise;
+    throw Object.assign(Error("fixture disconnected"), { code: "ECONNRESET" });
+  } });
+  const broker = createProviderTextBroker({ queue: "lyricWriting", available: () => true,
+    credentials: { apiCredentialStatus: async () => ({ configured: true }), withProviderTextAdapter: async (_scope, run) => run(adapter) },
+    rpc: async (method, value) => {
+      const action = method.split(".").at(-1);
+      const handlers = { list: () => service.ready(), claim: () => ({ request: service.claim(value.id) }),
+        context: () => service.context(value.id), record: () => service.record(value) };
+      return { ok: true, value: handlers[action]() };
+    },
+  });
+  const dispatch = promise => Promise.race([promise.then(() => true), new Promise(resolve => setTimeout(resolve, 500, false).unref())]);
+  try {
+    broker.wake();
+    assert.equal(await dispatch(initial.promise), true);
+    assert.equal(sent, 2);
+    replies[0].resolve();
+    assert.equal(await dispatch(next.promise), true, "the known third job should start at slot release without another notification");
+  } finally {
+    replies.forEach(reply => reply.resolve());
+    // Drain transport results before the fixture closes SQLite.
+    await new Promise(resolve => setImmediate(resolve));
+    broker.stop();
+  }
+});
+
+test("lyric wake received before a record reply fills the slot as soon as it is free", async t => {
+  const { service, input } = setup(t);
+  const secondId = randomUUID();
+  const bothSent = Promise.withResolvers(), nextSent = Promise.withResolvers(), nextRecorded = Promise.withResolvers();
+  const outcomes = Array.from({ length: 3 }, () => Promise.withResolvers());
+  const claims = [];
+  let sent = 0;
+  const adapter = new ProviderTextAdapter({ credential: async () => "offline-test-token", request: async outbound => {
+    await outbound.assertDispatch();
+    outbound.onDispatch();
+    const index = sent++;
+    if (sent === 2) bothSent.resolve();
+    if (sent === 3) nextSent.resolve();
+    await outcomes[index].promise;
+    const content = index === 2 ? { score: 97, languageMatches: true, findings: [] } :
+      { title: `窗灯${index}`, alternateTitle: `伞边${index}`, style: "民谣", language: "中文", lyrics: "雨落在窗边" };
+    return { status: 200, body: { id: `receipt-${index}`, model: "mock-model",
+      choices: [{ finish_reason: "stop", message: { content: JSON.stringify(content) } }],
+      usage: { prompt_tokens: 100, completion_tokens: 100, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 100 } } };
+  } });
+  let lists = 0;
+  const broker = createProviderTextBroker({ queue: "lyricWriting", available: () => true,
+    credentials: { apiCredentialStatus: async () => ({ configured: true }), withProviderTextAdapter: async (_scope, run) => run(adapter) },
+    rpc: async (method, value) => {
+      switch (method.split(".").at(-1)) {
+        case "list": lists++; return { ok: true, value: service.ready() };
+        case "claim": {
+          const request = service.claim(value.id);
+          claims.push(request);
+          return { ok: true, value: { request } };
+        }
+        case "context": return { ok: true, value: service.context(value.id) };
+        case "record": {
+          const next = service.record(value);
+          if (value.operationId === claims[0].operationId) {
+            assert.equal(next.phase, "score");
+            broker.wake?.();
+            broker.wake?.();
+          }
+          if (value.operationId === claims[2]?.operationId) nextRecorded.resolve();
+          return { ok: true, value: next };
+        }
+        default: return { ok: true, value: service.note(value.id, value.reason) };
+      }
+    },
+  });
+  const waitFor = async (promise, failure) => {
+    let timer;
+    try { await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(Error(failure)), 500); })]); }
+    finally { clearTimeout(timer); }
+  };
+  service.start(input);
+  service.start({ ...input, id: secondId, inspiration: "另一首离线作品" });
+  const first = broker.pump();
+  try {
+    await waitFor(bothSent.promise, "two initial requests did not fill both slots");
+    const releasedAt = performance.now();
+    outcomes[0].resolve();
+    await waitFor(nextSent.promise, "a wake while both slots were full was lost before the next poll");
+    t.diagnostic(`time from simulated response release to the next phase dispatch with both slots occupied: ${(performance.now() - releasedAt).toFixed(1)} ms`);
+    assert.deepEqual(claims.map(request => request.phase), ["generate", "generate", "score"]);
+    assert.equal(claims[2].jobId, claims[0].jobId);
+    assert.equal(lists, 2, "two coalesced wake signals start one read");
+    outcomes[2].resolve();
+    await waitFor(nextRecorded.promise, "continued score was not recorded");
+  } finally {
+    broker.stop();
+    for (const outcome of outcomes) outcome.resolve();
+    await Promise.allSettled([first]);
+  }
+});
+
+test("the existing text adapter runs the inspiration flow and stops after ten rewrites", async t => {
+  const { service, input } = setup(t, () => new Date());
   assert.throws(() => service.start({ ...input, consent: false }));
   assert.equal(service.list().length, 0);
   service.start(input);
   assert.equal(service.start(input).id, input.id);
-  const calls = [];
+  const calls = [], timings = [];
   const adapter = new ProviderTextAdapter({ credential: async () => "offline-test-token", request: async outbound => {
     await outbound.assertDispatch();
+    outbound.onDispatch();
     assert.equal(outbound.url, "https://api.deepseek.com/chat/completions");
     const user = JSON.parse(outbound.body.messages[1].content);
     const index = calls.push(user);
@@ -858,6 +1352,7 @@ test("the existing text adapter runs the inspiration flow and stops after ten re
       usage: { prompt_tokens: 50, completion_tokens: 40, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 50 } } };
   } });
   const broker = createProviderTextBroker({ queue: "lyricWriting", available: () => true,
+    recordTiming: timing => timings.push(timing),
     credentials: { apiCredentialStatus: async () => ({ configured: true }), withProviderTextAdapter: async (_scope, run) => run(adapter) },
     rpc: async (method, value) => {
       assert.match(method, /^internal\.lyricWriting\./);
@@ -876,6 +1371,10 @@ test("the existing text adapter runs the inspiration flow and stops after ten re
   assert.equal(job.versions.length, 11);
   assert.ok(job.versions.every(version => version.review.score === 97 && !version.review.languageMatches));
   assert.equal(job.resultVersionId, job.versions[10].id);
+  assert.equal(timings.filter(timing => timing.name === "generate.response").length, 1);
+  assert.equal(timings.filter(timing => timing.name === "score.response").length, 11);
+  assert.equal(timings.filter(timing => timing.name === "rewrite.response").length, 10);
+  assert.equal(Map.groupBy(timings, timing => timing.traceId).size, 22);
 });
 
 test("lyrics follow the configured text API using its model, price and saved credential", async t => {

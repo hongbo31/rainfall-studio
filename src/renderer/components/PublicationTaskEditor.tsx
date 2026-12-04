@@ -1,5 +1,8 @@
-import React, { useState } from "react";
+import React, { useCallback, useState } from "react";
 import type { PublicationExecution, PublicationPlan, PublicationTask, PublicationTaskInput } from "../../shared/publication-tasks";
+import { useStudio, useStudioRequest } from "../context";
+import { rendererQueryRpcKey } from "../query-scheduler";
+import { useCenterQuery } from "../use-center-query";
 import PublicationPlanPicker from "./PublicationPlanPicker";
 import LoadingIndicator from "./LoadingIndicator";
 
@@ -21,25 +24,29 @@ export function publicationExecutionLabel(execution: PublicationExecution) {
   }
 }
 
-export default function PublicationTaskEditor({ initial, plans, plansLoading = false, plansError, onRetryPlans, busy, error, onSave, onClose }: {
+export default function PublicationTaskEditor({ initial, busy, error, onSave, onClose }: {
   initial?: PublicationTask;
-  plans: PublicationPlan[];
-  plansLoading?: boolean;
-  plansError?: string;
-  onRetryPlans?: () => void;
   busy: boolean;
   error?: string;
   onSave: (task: PublicationTaskInput) => void;
   onClose: () => void;
 }) {
+  const { data } = useStudio();
+  const call = useStudioRequest();
   const [title, setTitle] = useState(initial?.title ?? "");
   const [execution, setExecution] = useState<PublicationExecution>(initial?.execution ?? { kind: "manual" });
   const [planIds, setPlanIds] = useState(initial?.steps[0].planIds ?? []);
   const [pickingPlans, setPickingPlans] = useState(false);
   const [consent, setConsent] = useState(!!initial?.consent && !initial.steps[1]);
-  const [prepareContract, setPrepareContract] = useState(initial ? initial.prepareContract ?? true : undefined);
+  const readPlans = useCallback((): Promise<PublicationPlan[]> => call("publicationTasks.plansByIds", { ids: planIds }),
+    [call, planIds]);
+  const plansQuery = useCenterQuery(planIds.length ? readPlans : null,
+    { key: rendererQueryRpcKey(data.mode, "publicationTasks.plansByIds", { ids: planIds }), interval: 0 });
+  const plans = plansQuery.value ?? [];
+  const plansById = new Map(plans.map(plan => [plan.id, plan]));
   const updateExecution = (next: PublicationExecution) => { setExecution(next); setConsent(false); };
-  const ready = !!title.trim() && planIds.length > 0 && planIds.every(id => plans.some(plan => plan.id === id)) && consent && prepareContract !== undefined &&
+  const ready = !!title.trim() && planIds.length > 0 && !plansQuery.error && planIds.every(id => plansById.has(id)) &&
+    consent &&
     (execution.kind !== "scheduled" || execution.unit === "hour" || !!execution.localTime);
   return <div className="plan-modal-backdrop"><section className="plan-editor scroll-panel" role="dialog" aria-modal="true" aria-labelledby="publication-task-editor">
     <div className="section-title"><h2 id="publication-task-editor">{initial ? "编辑任务" : "新建任务"}</h2>
@@ -47,7 +54,7 @@ export default function PublicationTaskEditor({ initial, plans, plansLoading = f
     <form className="scroll-panel-body" onSubmit={event => {
       event.preventDefault();
       if (!ready || busy) return;
-      onSave({ id: initial?.id ?? crypto.randomUUID(), title, execution, consent: true, prepareContract,
+      onSave({ id: initial?.id ?? crypto.randomUUID(), title, execution, consent: true,
         steps: [{ kind: "plans", planIds }] });
     }}>
       <div className="form-grid">
@@ -69,20 +76,15 @@ export default function PublicationTaskEditor({ initial, plans, plansLoading = f
         {execution.kind === "scheduled" && execution.unit === "month" && <label>执行日期<select value={execution.day} onChange={e => updateExecution({ ...execution, day: Number(e.target.value) })}>
           {Array.from({ length: 31 }, (_, index) => <option key={index} value={index + 1}>{index + 1} 日</option>)}
         </select><small>当月没有该日期时，月底执行。</small></label>}
-        <label>是否签署合同<select aria-label="是否签署合同" aria-describedby="task-contract-detail"
-          required value={prepareContract === undefined ? "" : prepareContract ? "yes" : "no"}
-          onChange={event => { setPrepareContract(event.target.value === "yes"); setConsent(false); }}>
-          <option value="" disabled>请选择</option><option value="yes">是</option><option value="no">否</option>
-        </select>{prepareContract !== undefined && <small id="task-contract-detail">{prepareContract
-          ? "番茄目录发布在官网签署确认后继续。"
-          : "番茄目录发布生成待签合同后继续。"}</small>}</label>
       </div>
       <fieldset><legend>关联计划</legend>
-        <button type="button" aria-haspopup="dialog" disabled={busy || plansLoading || !!plansError} onClick={() => setPickingPlans(true)}>选择关联计划</button>
-        {plansLoading && <small role="status">正在读取计划…</small>}
-        {plansError && <p role="alert" className="plan-error">{plansError} {onRetryPlans && <button type="button" onClick={onRetryPlans}>重试</button>}</p>}
+        <button type="button" aria-haspopup="dialog" disabled={busy || plansQuery.loading || !!plansQuery.error}
+          onClick={() => setPickingPlans(true)}>选择关联计划</button>
+        {plansQuery.loading && <small role="status">正在读取计划…</small>}
+        {!!plansQuery.error && <p role="alert" className="plan-error">读取关联计划失败。
+          <button type="button" onClick={() => void plansQuery.refresh()}>重试</button></p>}
         {planIds.length ? <ol className="publication-plan-summary" aria-label="计划执行顺序">
-          {planIds.map(id => <li key={id}>{plans.find(plan => plan.id === id)?.title ?? "不可用计划"}</li>)}
+          {!plansQuery.loading && !plansQuery.error && planIds.map(id => <li key={id}>{plansById.get(id)?.title ?? "不可用计划"}</li>)}
         </ol> : <span className="muted publication-plan-placeholder">尚未选择计划</span>}
       </fieldset>
       <label className="check"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} />
@@ -95,7 +97,7 @@ export default function PublicationTaskEditor({ initial, plans, plansLoading = f
         </button></div>
     </form>
   </section>
-    {pickingPlans && <PublicationPlanPicker plans={plans} initialIds={planIds} onClose={() => setPickingPlans(false)}
+    {pickingPlans && <PublicationPlanPicker initialPlans={plans} initialIds={planIds} onClose={() => setPickingPlans(false)}
       onConfirm={ids => {
         if (ids.length !== planIds.length || ids.some((id, index) => id !== planIds[index])) {
           setPlanIds(ids);

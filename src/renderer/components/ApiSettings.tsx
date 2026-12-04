@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import CredentialInput from './CredentialInput';
 import {credentialFailureText} from '../../shared/credential-errors';
+import { httpsConnectionFailureMessage } from "../../shared/https-failure";
 import { useStudio } from "../context";
 import HelpHint from "./HelpHint";
 import ImageCredentialSettings from "./ImageCredentialSettings";
@@ -277,7 +278,7 @@ function ProfileCard({
                   <br />
                   {connection.failureCode && (
                     <>
-                      原因：{connection.failureCode}
+                      {httpsConnectionFailureMessage(connection.failureCode) ?? connection.failureCode}
                       <br />
                     </>
                   )}

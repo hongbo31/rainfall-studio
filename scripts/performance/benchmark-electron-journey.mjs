@@ -1,11 +1,27 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire, Module } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { _electron } from "@playwright/test";
+import { exerciseMediaRanges, fetchMediaRangeBatch, mediaRangeEvents, recordMediaVerification } from "./media-range-journey.mjs";
+import { exercisePublicationTaskControls } from "./publication-task-controls.mjs";
+import { exercisePublicationPlanPicker } from "./publication-plan-picker.mjs";
+import { exercisePublicationTaskHistory, publicationTaskHistoryMethods, seedPublicationTaskHistory } from "./publication-task-history.mjs";
+import { exercisePublicationTaskStatus, firstStatusTaskIndex, seedPublicationTaskStatus } from "./publication-task-status-filter.mjs";
+import { audioSelectionMethods, exercisePlanHistory, lyricPreviewMethod, lyricPreviewSamples, planHistoryFixtureCoverage, planHistoryFixtureIndex,
+  planHistoryMethod, planMaterialConfirmationMethod, planRunDetailMethod, seedPlanHistory } from "./plan-center-history.mjs";
+import { exerciseWorkAudioExport, readWorkAudioExportState, recordWorkAudioExportTelemetry, seedWorkAudioExport,
+  seedConfiguredExportRoot, seedExportWav, workAudioContainerPrefix, workAudioWorkspaceName } from "./work-audio-export-journey.mjs";
+import { exerciseMaterialsExport, materialsExportCoverage, readMaterialsExportState, recordMaterialsExportTelemetry,
+  seedMaterialsExport } from "./materials-export-journey.mjs";
+import { backupExportCoverage, exerciseBackupExport, recordBackupExportTelemetry, seedBackupExport } from "./backup-export-journey.mjs";
+import { backupRestoreCoverage, exerciseBackupRestore, recordBackupRestoreTelemetry, seedBackupRestore } from "./backup-restore-journey.mjs";
+import { exerciseResourceLedger, seedResourceLedger } from "./resource-ledger-journey.mjs";
 
 const schema = "rainfall.electron-ipc-journey-performance.v1";
 const baseSyntheticRows = 1_000;
@@ -41,6 +57,8 @@ export const ELECTRON_JOURNEY_BUDGETS_MS = Object.freeze({
   publicationHistoryWarmBridgeP95Ms: 250,
 });
 const fixturePrefix = "rainfall-offline-acceptance-electron-perf-";
+const runNode = promisify(execFile);
+export const ELECTRON_STARTUP_MEASUREMENT = "electron-process-creation-to-overview";
 
 function argument(name, fallback) {
   const prefix = `--${name}=`;
@@ -58,19 +76,59 @@ function percentile(samples, fraction) {
   return Number(sorted[Math.ceil(sorted.length * fraction) - 1].toFixed(1));
 }
 
-function createOfflineRoot() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), fixturePrefix));
+export function createOfflineRoot({ configuredExport = false } = {}) {
+  const temp = fs.realpathSync(os.tmpdir());
+  const root = configuredExport
+    ? path.join(fs.mkdtempSync(path.join(temp, workAudioContainerPrefix)), workAudioWorkspaceName)
+    : fs.mkdtempSync(path.join(temp, fixturePrefix));
+  if (configuredExport) fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, "offline-acceptance.marker"), "synthetic performance fixture\n", { flag: "wx" });
   return root;
 }
 
-function seedSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timestampProfile, syntheticRows) {
+function fixtureTemp(dataRoot) {
+  if (path.basename(dataRoot) !== workAudioWorkspaceName) return {};
+  const parent = path.dirname(dataRoot);
+  fixtureRoot(dataRoot);
+  return { TEMP: parent, TMP: parent, TMPDIR: parent };
+}
+
+export async function seedSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timestampProfile, syntheticRows, options) {
+  const config = { coreBundle, dataRoot, projectRoot, timestampProfile, syntheticRows, options };
+  const { stdout } = await runNode(process.execPath, [fileURLToPath(import.meta.url), "--seed-offline-fixture"], {
+    windowsHide: true,
+    env: { ...process.env, ...fixtureTemp(dataRoot), RAINFALL_PERF_SEED_CONFIG: JSON.stringify(config) },
+  });
+  return JSON.parse(stdout);
+}
+
+function fixtureRoot(dataRoot) {
+  const absolute = path.resolve(dataRoot);
+  const temp = fs.realpathSync(os.tmpdir());
+  const parent = path.dirname(absolute);
+  const nestedAudio = path.basename(absolute) === workAudioWorkspaceName &&
+    path.basename(parent).startsWith(workAudioContainerPrefix) && path.dirname(parent) === temp;
+  if ((parent !== temp && !nestedAudio) || !path.basename(absolute).startsWith(fixturePrefix) ||
+      fs.realpathSync(absolute) !== absolute ||
+      !fs.existsSync(path.join(absolute, "offline-acceptance.marker")))
+    throw Error("ELECTRON_PERF_TEMP_ROOT_REJECTED");
+  return absolute;
+}
+
+async function writeSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timestampProfile, syntheticRows,
+  { taskControls = false, taskHistory = false, taskStatus = false, planHistory = false, workAudioExport = false, materialsExport = false,
+    backupExport = false, backupRestore = false, resourceLedger = false } = {}) {
+  fixtureRoot(dataRoot);
+  assert.ok(!backupExport || !planHistory, "backup requires a different fixture from the corrupt media-range probe");
   process.env.NODE_PATH = path.join(projectRoot, "node_modules");
   Module._initPaths();
   const require = createRequire(path.join(projectRoot, "package.json"));
   const { Studio } = require(coreBundle);
   if (typeof Studio !== "function") throw Error("ELECTRON_PERF_CORE_EXPORT_MISSING");
   const studio = new Studio(dataRoot, "production");
+  const controls = [];
+  let history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture, backupRestoreFixture;
+  let resourceLedgerFixture;
   try {
     const artistId = studio.all("artists")[0]?.id;
     if (!artistId) throw Error("ELECTRON_PERF_PRODUCTION_ARTIST_MISSING");
@@ -83,6 +141,12 @@ function seedSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timestampProf
     const uploadDirectory = path.join(dataRoot, "production", "fanqie", "accounts", accountId, "uploads");
     fs.mkdirSync(uploadDirectory, { recursive: true });
     studio.save("accounts", { id: accountId, provider: "fanqie", name: "合成发布账号", authStatus: "not_connected" });
+    const outputRoot = workAudioExport || materialsExport || backupExport || backupRestore ? seedConfiguredExportRoot(studio, accountId) : undefined;
+    if (workAudioExport || materialsExport) {
+      const asset = seedExportWav(studio);
+      if (workAudioExport) workAudioExportFixture = seedWorkAudioExport(studio, artistId, outputRoot, asset);
+      if (materialsExport) materialsExportFixture = seedMaterialsExport(studio, artistId, accountId, outputRoot, asset);
+    }
     for (let index = 0; index < syntheticRows; index++) {
       const ordinal = String(index).padStart(4, "0");
       const id = createHash("sha256").update(`electron-performance-history:${ordinal}`).digest("hex");
@@ -168,10 +232,14 @@ function seedSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timestampProf
         },
       } });
     }
+    const controlPlans = Array.from({ length: taskControls ? 4 : 0 }, (_, index) =>
+      ({ id: randomUUID(), title: `合成计划 000${index}` }));
     for (let index = 0; index < syntheticRows; index++) {
       const ordinal = String(index).padStart(4, "0");
-      const planId = randomUUID();
+      const planId = controlPlans[index]?.id ?? randomUUID();
       const taskId = randomUUID();
+      const controlled = taskControls && index < 2;
+      const hasStatusFixture = taskStatus && index >= firstStatusTaskIndex;
       const plan = {
         id: planId,
         revision: 1,
@@ -184,7 +252,7 @@ function seedSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timestampProf
         theme: "synthetic performance fixture",
         styleTemplate: "",
         outputs: { lyrics: true, cover: false, music: true },
-        material: { source: "dot", channel: "fixture", identity: "fixture" },
+        material: controlPlans[index] ? { source: "manual" } : { source: "dot", channel: "fixture", identity: "fixture" },
         text: { consent: false, threshold: 75, maxRewrites: 0, maxScoreRetries: 0 },
         music: { route: "manual", consent: false, versionPolicy: "first" },
         publishTargets: [],
@@ -196,27 +264,48 @@ function seedSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timestampProf
         id: taskId,
         title: `合成任务 ${ordinal}`,
         revision: 1,
-        enabled: false,
+        enabled: controlled || hasStatusFixture,
         cursor: "",
         execution: { kind: "manual" },
-        steps: [{ kind: "plans", planIds: [planId] }],
+        steps: [{ kind: "plans", planIds: controlled ? [planId, controlPlans[index + 2].id] : [planId] }],
         consent: true,
       };
       rows.push(
         { id: `plan-center:plan:${planId}`, value: plan },
         { id: `publication-task:definition:${taskId}`, value: task },
       );
+      if (controlled) controls.push({ id: taskId, title: task.title, plans: [controlPlans[index], controlPlans[index + 2]] });
+      if (taskHistory && index === 2) history = seedPublicationTaskHistory(insertSettings, task, plan, syntheticRows);
+      if (planHistory && index === planHistoryFixtureIndex) planHistoryFixture = seedPlanHistory(insertSettings, plan, syntheticRows, studio);
+      if (hasStatusFixture) seedPublicationTaskStatus(insertSettings, index, task, plan, timestampFor(index));
     }
+    // Each fixture setting has a new ID. Reuse the statement across the batch.
+    const insertSetting = studio.repo.db.prepare("INSERT INTO settings(id,data) VALUES(?,?)");
     studio.repo.transaction(() => {
-      for (const row of rows) studio.repo.save("settings", row);
-      for (const row of insertSettings) studio.repo.save("settings", row);
+      for (const row of rows) insertSetting.run(row.id, JSON.stringify(row));
+      for (const row of insertSettings) insertSetting.run(row.id, JSON.stringify(row));
     });
+    if (backupExport) backupExportFixture = seedBackupExport(studio, artistId, outputRoot);
+    if (backupRestore) backupRestoreFixture = await seedBackupRestore(studio, Studio, artistId, accountId, outputRoot);
+    if (resourceLedger) resourceLedgerFixture = seedResourceLedger(studio, syntheticRows * 10);
   } finally {
     studio.close();
   }
+  if (controls.length) fs.writeFileSync(path.join(dataRoot, "performance-task-controls.json"),
+    JSON.stringify(controls.map(task => task.id)), { flag: "wx" });
+  if (planHistoryFixture) {
+    for (const [name, value] of [
+      ["performance-plan-detail-run.json", planHistoryFixture.runs[0].id],
+      ["performance-plan-material-item.json", planHistoryFixture.materialItemId],
+      ["performance-lyric-preview-work.json", planHistoryFixture.lyricWorkId],
+      ["performance-audio-selection.json", planHistoryFixture.audioSelection],
+      ["performance-work-asset-selection.json", planHistoryFixture.workAssetSelection],
+    ]) fs.writeFileSync(path.join(dataRoot, name), JSON.stringify(value), { flag: "wx" });
+  }
+  return { controls, history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture, backupRestoreFixture, resourceLedgerFixture };
 }
 
-function prepareElectronApp(desktopBuild, dataRoot, projectRoot) {
+export function prepareElectronApp(desktopBuild, dataRoot, projectRoot) {
   const require = createRequire(path.join(projectRoot, "package.json"));
   const electronExecutable = require("electron");
   if (typeof electronExecutable !== "string" || !fs.existsSync(electronExecutable))
@@ -232,7 +321,7 @@ function prepareElectronApp(desktopBuild, dataRoot, projectRoot) {
     fs.unlinkSync(packageFile);
     throw error;
   }
-  const env = { ...process.env };
+  const env = { ...process.env, ...fixtureTemp(dataRoot) };
   env.NODE_PATH = path.join(projectRoot, "node_modules");
   env.RAINFALL_DATA_ROOT = dataRoot;
   env.RAINFALL_MODE = "production";
@@ -241,33 +330,51 @@ function prepareElectronApp(desktopBuild, dataRoot, projectRoot) {
   return { electronExecutable, packageFile, modulesLink, env };
 }
 
-async function transition(page, title, selector, expected) {
+export function cleanupElectronFixture(dataRoot, artifacts, { removeDataRoot = true } = {}) {
+  if (artifacts?.modulesLink && fs.lstatSync(artifacts.modulesLink, { throwIfNoEntry: false })?.isSymbolicLink())
+    fs.unlinkSync(artifacts.modulesLink);
+  if (artifacts?.packageFile && fs.existsSync(artifacts.packageFile)) fs.unlinkSync(artifacts.packageFile);
+  if (!removeDataRoot) return;
+  const workspace = fixtureRoot(dataRoot);
+  const parent = path.dirname(workspace);
+  const sandbox = path.basename(workspace) === workAudioWorkspaceName && path.basename(parent).startsWith(workAudioContainerPrefix) &&
+    path.dirname(parent) === fs.realpathSync(os.tmpdir()) ? parent : workspace;
+  fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
+export async function transition(page, title, selector, expected, reportDiagnostics = true) {
   const started = performance.now();
-  let phase = performance.now();
   await page.getByRole("button", { name: title, exact: true }).evaluate(button => button.click());
-  const dispatchMs = performance.now() - phase;
-  phase = performance.now();
-  await page.getByRole("heading", { name: title, exact: true }).waitFor({ state: "visible" });
-  const headingMs = performance.now() - phase;
-  phase = performance.now();
+  const dispatchMs = performance.now() - started;
   try {
-    await page.waitForFunction(({ selector: query, count }) => document.querySelectorAll(query).length === count,
-      { selector, count: expected }, { polling: 20 });
+    // Use the same polling cadence for the heading and the rows in a hidden window.
+    const [rowsMs] = await Promise.all([
+      page.waitForFunction(({ selector: query, count }) => document.querySelectorAll(query).length === count,
+        { selector, count: expected }, { polling: 20 }).then(() => performance.now() - started),
+      page.waitForFunction(name => Array.from(document.querySelectorAll("h1")).some(heading => {
+        if (heading.textContent?.trim() !== name || getComputedStyle(heading).visibility !== "visible") return false;
+        const { width, height } = heading.getBoundingClientRect();
+        return width > 0 && height > 0;
+      }), title, { polling: 20 }),
+    ]);
+    return { totalMs: performance.now() - started, dispatchMs, rowsMs };
   } catch (error) {
+    if (!reportDiagnostics) throw error;
     console.error("transition diagnostics", title, await page.evaluate(query => ({ count: document.querySelectorAll(query).length,
       pageErrors: window.__rainfallPerformanceErrors, body: document.body.innerText.slice(0, 1000) }), selector));
     if (title === "任务中心") console.error("task page direct probe", await page.evaluate(async () =>
       window.rainfall.call("publicationTasks.page", { query: "", status: "", page: 1, pageSize: 50 })));
     throw error;
   }
-  const rowsMs = performance.now() - phase;
-  return { totalMs: performance.now() - started, dispatchMs, headingMs, rowsMs };
 }
 
 export function summarizeElectronTelemetry(events) {
   const result = {};
   for (const source of ["main", "core"]) {
-    for (const name of ["snapshot", "planCenter.dashboard", "planAlbums.status", "publicationTasks.page", "publicationTasks.progress", "publish.history"]) {
+    for (const name of ["snapshot", "planCenter.dashboard", "planAlbums.status", "publicationTasks.page", "publicationTasks.progress", "publish.history",
+      "publicationTasks.plans", "publicationTasks.plansPage", "publicationTasks.plansByIds", "publicationTasks.history", ...publicationTaskHistoryMethods,
+      planHistoryMethod, planRunDetailMethod, planMaterialConfirmationMethod, lyricPreviewMethod, ...audioSelectionMethods,
+      "planCenter.history", "planCenter.legacyHistory"]) {
       const rows = events.filter((row) => row.source === source && row.name === name && Number.isFinite(row.durationMs));
       if (rows.length) result[`${source}.${name}`] = {
         calls: rows.length,
@@ -307,8 +414,8 @@ export function summarizeElectronTelemetry(events) {
     samples.push(row);
     coreDatabaseByTrace.set(row.traceId, samples);
   }
-  for (const name of ["snapshot", "planCenter.dashboard", "planAlbums.status", "publicationTasks.page", "publicationTasks.progress", "publish.history"]) {
-    const requests = core.filter((row) => row.kind === "core-request" && row.name === name && typeof row.traceId === "string");
+  for (const name of ["snapshot", "planCenter.dashboard", "planAlbums.status", "publicationTasks.page", "publicationTasks.progress", "publish.history", planHistoryMethod]) {
+    const requests = events.filter((row) => row.source === "core" && row.kind === "core-request" && row.name === name && typeof row.traceId === "string");
     if (!requests.length) continue;
     const paired = requests.map((request) => {
       const database = coreDatabaseByTrace.get(request.traceId) ?? [];
@@ -333,6 +440,7 @@ export function summarizeElectronTelemetry(events) {
         jsonP95Ms: percentile95(databaseSamples.map((sample) => sample.jsonMs)),
         queryCountP95: percentile95(databaseSamples.map((sample) => sample.queryCount)),
         rowsP95: percentile95(databaseSamples.map((sample) => sample.rows)),
+        rowsMax: Math.max(...databaseSamples.map((sample) => sample.rows)),
       } : {}),
       nonDatabaseP95Ms: percentile95(paired.map((sample) => Math.max(0, (sample.request.durationMs ?? 0) - sample.databaseMs))),
     };
@@ -398,14 +506,15 @@ export function summarizeElectronTelemetry(events) {
   return result;
 }
 
-function summarizeTelemetry(dataRoot) {
-  const day = new Date().toISOString().slice(0, 10);
-  const filename = path.join(dataRoot, "diagnostics", `performance-${day}.jsonl`);
-  if (!fs.existsSync(filename)) return {};
-  const events = fs.readFileSync(filename, "utf8").split(/\r?\n/u).filter(Boolean).map((line) => {
-    try { return JSON.parse(line); } catch { return null; }
-  }).filter(Boolean);
-  return summarizeElectronTelemetry(events);
+export function readTelemetry(dataRoot, ...timestamps) {
+  const days = new Set((timestamps.length ? timestamps : [new Date().toISOString()]).map(at => at.slice(0, 10)));
+  return [...days].flatMap(day => {
+    const filename = path.join(dataRoot, "diagnostics", `performance-${day}.jsonl`);
+    if (!fs.existsSync(filename)) return [];
+    return fs.readFileSync(filename, "utf8").split(/\r?\n/u).filter(Boolean).map((line) => {
+      try { return JSON.parse(line); } catch { return null; }
+    }).filter(Boolean);
+  });
 }
 
 async function measureSearch(page, label, selector, query) {
@@ -420,7 +529,13 @@ async function measureSearch(page, label, selector, query) {
   return duration;
 }
 
-export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoot, timestampProfile = "repeated", scale = 1 }) {
+export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoot, timestampProfile = "repeated", scale = 1,
+  taskControls = false, planPicker = false, taskHistory = false, seedTaskHistory = false,
+  taskStatus = false, seedTaskStatus = false, planHistory = false, seedPlanHistoryOnly = false,
+  workAudioExport = false, seedWorkAudioExportOnly = false,
+  materialsExport = false, seedMaterialsExportOnly = false, measureMaterialsExportBaseline = false,
+  backupExport = false, seedBackupExportOnly = false, measureBackupExportBaseline = false,
+  backupRestore = false, seedBackupRestoreOnly = false, measureBackupRestoreBaseline = false, resourceLedger = false }) {
   if (timestampProfile !== "repeated" && timestampProfile !== "unique") throw Error("ELECTRON_PERF_TIMESTAMP_PROFILE_INVALID");
   if (!supportedScales.has(scale)) throw Error("ELECTRON_PERF_SCALE_UNSUPPORTED");
   const syntheticRows = baseSyntheticRows * scale;
@@ -429,12 +544,28 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
   const buildRoot = path.resolve(desktopBuild);
   if (!fs.existsSync(path.join(buildRoot, "main.cjs")) || !fs.existsSync(path.join(buildRoot, "core.cjs")) || !fs.existsSync(path.join(buildRoot, "ui", "index.html")))
     throw Error("ELECTRON_PERF_DESKTOP_BUILD_INCOMPLETE");
-  const dataRoot = createOfflineRoot();
+  const seedAudio = workAudioExport || seedWorkAudioExportOnly;
+  const seedMaterials = materialsExport || seedMaterialsExportOnly;
+  const seedBackup = backupExport || seedBackupExportOnly;
+  const seedRestore = backupRestore || seedBackupRestoreOnly;
+  assert.ok(!measureMaterialsExportBaseline || materialsExport, "--measure-materials-export-baseline requires --materials-export");
+  assert.ok(!measureBackupExportBaseline || backupExport, "--measure-backup-export-baseline requires --backup-export");
+  assert.ok(!measureBackupRestoreBaseline || backupRestore, "--measure-backup-restore-baseline requires --backup-restore");
+  assert.ok(!seedBackup || !(planHistory || seedPlanHistoryOnly), "run backup and Plan Center media-range probes in separate fixtures");
+  assert.ok(!seedRestore || !(seedAudio || seedMaterials || seedBackup || planHistory || seedPlanHistoryOnly || taskControls),
+    "run restore separately from export, Plan Center media-range and task controls fixtures");
+  const dataRoot = createOfflineRoot({ configuredExport: seedAudio || seedMaterials || seedBackup || seedRestore });
   let electronApp;
   let artifacts;
   try {
-    seedSyntheticWorkspace(path.join(buildRoot, "core.cjs"), dataRoot, projectRoot, timestampProfile, syntheticRows);
+    const seedStarted = performance.now();
+    const { controls, history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture, backupRestoreFixture, resourceLedgerFixture } = await seedSyntheticWorkspace(path.join(buildRoot, "core.cjs"), dataRoot, projectRoot, timestampProfile,
+      syntheticRows, { taskControls, taskHistory: taskHistory || seedTaskHistory, taskStatus: taskStatus || seedTaskStatus,
+        planHistory: planHistory || seedPlanHistoryOnly, workAudioExport: seedAudio, materialsExport: seedMaterials, backupExport: seedBackup,
+        backupRestore: seedRestore, resourceLedger });
+    const seedDurationMs = Number((performance.now() - seedStarted).toFixed(1));
     artifacts = prepareElectronApp(buildRoot, dataRoot, projectRoot);
+    const launchStarted = performance.now();
     electronApp = await _electron.launch({
       executablePath: artifacts.electronExecutable,
       args: [buildRoot, "--rainfall-perf-headless", "--rainfall-data-root", dataRoot],
@@ -442,22 +573,96 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
       env: artifacts.env,
       timeout: 90_000,
     });
+    const electronConnectedAt = performance.now();
     const page = await electronApp.firstWindow();
+    const firstWindowAt = performance.now();
     // Electron throttles requestAnimationFrame/timers in hidden windows by default.
     // Keep the native window hidden, but measure renderer interactions with foreground scheduling.
-    await electronApp.evaluate(({ BrowserWindow }) => {
+    const electronCreatedAt = await electronApp.evaluate(({ app, BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows()[0];
       if (!window) throw Error("ELECTRON_PERF_WINDOW_MISSING");
       window.webContents.setBackgroundThrottling(false);
+      return app.getAppMetrics().find(metric => metric.pid === process.pid)?.creationTime;
     });
+    assert.ok(Number.isFinite(electronCreatedAt), "Electron process creation time is unavailable");
+    const rendererSchedulingAt = performance.now();
     page.setDefaultTimeout(20_000);
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.getByRole("heading", { name: "总览", exact: true }).waitFor({ state: "visible" });
+    const overviewReadyAt = performance.now();
+    const initialOverview = performance.timeOrigin + overviewReadyAt - electronCreatedAt;
+    assert.ok(initialOverview >= 0, "Electron process and harness clocks are inconsistent");
+    const startupPhasesMs = {
+      fixtureLaunchToElectronProcess: Number((electronCreatedAt - (performance.timeOrigin + launchStarted)).toFixed(1)),
+      launchAndConnect: Number((electronConnectedAt - launchStarted).toFixed(1)),
+      firstWindow: Number((firstWindowAt - electronConnectedAt).toFixed(1)),
+      foregroundScheduling: Number((rendererSchedulingAt - firstWindowAt).toFixed(1)),
+      overviewReady: Number((overviewReadyAt - rendererSchedulingAt).toFixed(1)),
+    };
     const visibleNativeWindows = await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().filter((window) => window.isVisible()).length);
     assert.equal(visibleNativeWindows, 0, "headless performance fixture opened a visible window");
-    const initialStarted = performance.now();
-    await page.getByRole("heading", { name: "总览", exact: true }).waitFor({ state: "visible" });
-    const initialOverview = performance.now() - initialStarted;
+
+    let workAudioExportProbe, audioStartedAt, audioEndedAt, materialsExportProbe, materialsStartedAt, materialsEndedAt;
+    let backupExportProbe, backupStartedAt, backupEndedAt;
+    let backupRestoreProbe, restoreStartedAt, restoreEndedAt;
+    const resourceLedgerProbe = resourceLedgerFixture && await exerciseResourceLedger(page, resourceLedgerFixture);
+    const invokeExport = (kind, input) => page.evaluate(({ kind, input }) => window.rainfall.exportFile(kind, input), { kind, input });
+    if (workAudioExport) {
+      const before = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      audioStartedAt = new Date().toISOString();
+      workAudioExportProbe = await exerciseWorkAudioExport(workAudioExportFixture, invokeExport, selection => readWorkAudioExportState(page, selection));
+      audioEndedAt = new Date().toISOString();
+      const after = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      assert.ok(before.ok && after.ok && after.value.offlineAcceptance);
+      assert.equal(after.value.offlineInvocationCounts.workAudio - (before.value.offlineInvocationCounts.workAudio ?? 0), 2);
+      workAudioExportProbe.transport = "electron-preload-ipc";
+      workAudioExportProbe.blockedRendererRemoteRequests = after.value.offlineNetworkBlocks - before.value.offlineNetworkBlocks;
+      assert.equal(workAudioExportProbe.blockedRendererRemoteRequests, 0);
+    }
+    if (materialsExport) {
+      const before = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      materialsStartedAt = new Date().toISOString();
+      materialsExportProbe = await exerciseMaterialsExport(materialsExportFixture, invokeExport,
+        fixture => readMaterialsExportState(page, fixture), () => page.evaluate(() => window.rainfall.call("snapshot.revision", {})),
+        measureMaterialsExportBaseline);
+      materialsEndedAt = new Date().toISOString();
+      const after = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      assert.ok(before.ok && after.ok && after.value.offlineAcceptance);
+      assert.equal(after.value.offlineInvocationCounts.materials - (before.value.offlineInvocationCounts.materials ?? 0), 1);
+      materialsExportProbe.transport = "electron-preload-ipc";
+      materialsExportProbe.blockedRendererRemoteRequests = after.value.offlineNetworkBlocks - before.value.offlineNetworkBlocks;
+      assert.equal(materialsExportProbe.blockedRendererRemoteRequests, 0);
+    }
+    if (backupExport) {
+      const before = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      backupStartedAt = new Date().toISOString();
+      backupExportProbe = await exerciseBackupExport(backupExportFixture, invokeExport,
+        () => page.evaluate(() => window.rainfall.call("snapshot.revision", {})), measureBackupExportBaseline);
+      backupEndedAt = new Date().toISOString();
+      const after = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      assert.ok(before.ok && after.ok && after.value.offlineAcceptance);
+      // Main receives the original call and the occupied-path retry. Only one reaches Core.
+      assert.equal(after.value.offlineInvocationCounts.backup - (before.value.offlineInvocationCounts.backup ?? 0), 2);
+      backupExportProbe.transport = "electron-preload-ipc";
+      backupExportProbe.blockedRendererRemoteRequests = after.value.offlineNetworkBlocks - before.value.offlineNetworkBlocks;
+      assert.equal(backupExportProbe.blockedRendererRemoteRequests, 0);
+    }
+    if (backupRestore) {
+      const before = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      restoreStartedAt = new Date().toISOString();
+      backupRestoreProbe = await exerciseBackupRestore(backupRestoreFixture,
+        (role, workId) => page.evaluate(({ role, workId }) => window.rainfall.pickImport(role, workId), { role, workId }),
+        () => page.evaluate(() => window.rainfall.call("snapshot.revision", {})),
+        ids => page.evaluate(ids => window.rainfall.call("works.readMany", { ids }), ids), measureBackupRestoreBaseline);
+      restoreEndedAt = new Date().toISOString();
+      const after = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      assert.ok(before.ok && after.ok && after.value.offlineAcceptance);
+      assert.equal(after.value.offlineInvocationCounts.backup - (before.value.offlineInvocationCounts.backup ?? 0), 1);
+      backupRestoreProbe.transport = "electron-preload-ipc";
+      backupRestoreProbe.blockedRendererRemoteRequests = after.value.offlineNetworkBlocks - before.value.offlineNetworkBlocks;
+      assert.equal(backupRestoreProbe.blockedRendererRemoteRequests, 0);
+    }
 
     const planSelector = "tr[id^='plan-']";
     const taskSelector = ".publication-task-row";
@@ -482,7 +687,7 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
         const taskExpansionStarted = performance.now();
         await page.locator(".publication-task-name").first().evaluate(element => element.click());
         await page.getByRole("heading", { name: "关联计划", exact: true }).waitFor({ state: "visible" });
-        await page.locator(".publication-task-expanded .publication-plan-card").waitFor({ state: "visible" });
+        await page.locator(".publication-task-expanded .publication-plan-card").first().waitFor({ state: "visible" });
         taskProgressReadyMs = performance.now() - taskExpansionStarted;
         await page.locator(".publication-task-name").first().evaluate(element => element.click());
         const taskPage = page.getByRole("navigation", { name: "任务列表分页", exact: true });
@@ -545,12 +750,62 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
       }
       return durations;
     }, { samples: publicationHistoryWarmSamples, expectedTotal: publicationHistoryRows, pageSize });
+
+    // Earlier builds may seed the same data without supporting the new controls.
+    // Keep relative RPC timings on the common journey and budget the full run separately.
+    const comparisonEndedAt = new Date().toISOString();
+    if (planPicker || taskHistory || taskStatus || taskControls) await transition(page, "任务中心", taskSelector, pageSize);
+    const pickerProbe = planPicker ? await exercisePublicationPlanPicker(page, syntheticRows) : null;
+    const taskHistoryProbe = taskHistory ? await exercisePublicationTaskHistory(page, history) : null;
+    const taskStatusProbe = taskStatus ? await exercisePublicationTaskStatus(page, syntheticRows) : null;
+    const controlsStartedAt = taskControls ? new Date().toISOString() : undefined;
+    const controlProbe = taskControls ? await exercisePublicationTaskControls(page, controls, undefined,
+      taskStatusProbe ? async () => {
+        taskStatusProbe.whileRunning = await exercisePublicationTaskStatus(page, syntheticRows);
+      } : undefined) : null;
+    const controlsEndedAt = taskControls ? new Date().toISOString() : undefined;
+    let planHistoryProbe, mediaRangeProbe, mediaRangeStartedAt, mediaRangeEndedAt;
+    if (planHistory) {
+      mediaRangeStartedAt = new Date().toISOString();
+      mediaRangeProbe = await exerciseMediaRanges(planHistoryFixture.mediaRange, requests =>
+        electronApp.evaluate(fetchMediaRangeBatch, requests.map(({ id, range }) => ({ url: `media://asset/${id}`, range }))));
+      mediaRangeEndedAt = new Date().toISOString();
+      mediaRangeProbe.transport = "electron-media-protocol";
+      await transition(page, "计划中心", planSelector, pageSize);
+      const before = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      planHistoryProbe = await exercisePlanHistory(page, planHistoryFixture);
+      const after = await page.evaluate(() => window.rainfall.call("runtime", {}));
+      assert.equal(before.ok && after.ok && after.value.offlineAcceptance, true);
+      assert.equal(after.value.offlineInvocationCounts[planMaterialConfirmationMethod], 1);
+      assert.equal(after.value.offlineInvocationCounts[lyricPreviewMethod], lyricPreviewSamples);
+      for (const method of audioSelectionMethods) assert.equal(after.value.offlineInvocationCounts[method], 1, method);
+      const blockedRemoteRequests = after.value.offlineNetworkBlocks - before.value.offlineNetworkBlocks;
+      assert.equal(blockedRemoteRequests, 0);
+      planHistoryProbe.confirmation.blockedRendererRemoteRequests = blockedRemoteRequests;
+    }
     assert.deepEqual(pageErrors, [], `Renderer errors: ${pageErrors.join(" | ")}`);
     await electronApp.close();
     electronApp = undefined;
-    // Main telemetry flushes asynchronously on a 1 second timer after Electron exits.
-    await new Promise((resolve) => setTimeout(resolve, 1_100));
-    const telemetry = summarizeTelemetry(dataRoot);
+    const events = readTelemetry(dataRoot, ...[comparisonEndedAt, mediaRangeStartedAt, mediaRangeEndedAt, audioStartedAt, audioEndedAt,
+      materialsStartedAt, materialsEndedAt, backupStartedAt, backupEndedAt, restoreStartedAt, restoreEndedAt,
+      new Date().toISOString()].filter(Boolean));
+    const telemetry = summarizeElectronTelemetry(events);
+    const comparisonTelemetry = summarizeElectronTelemetry(events.filter(row => row.at <= comparisonEndedAt));
+    const workloadWindows = {
+      workAudioExport: [audioStartedAt, audioEndedAt],
+      materialsExport: [materialsStartedAt, materialsEndedAt],
+      backupExport: [backupStartedAt, backupEndedAt],
+      backupRestore: [restoreStartedAt, restoreEndedAt],
+      taskControls: [controlsStartedAt, controlsEndedAt],
+      mediaRange: [mediaRangeStartedAt, mediaRangeEndedAt],
+    };
+    const slowCoreTicks = events.filter(row => row.source === "core" &&
+      ["core-tick", "core-tick-phase"].includes(row.kind) && row.durationMs >= 100)
+      .slice(-12).map(({ name, at, durationMs }) => ({
+        name, at, durationMs,
+        overlaps: Object.entries(workloadWindows).filter(([, [start, end]]) => start && end &&
+          Date.parse(start) <= Date.parse(at) && Date.parse(end) >= Date.parse(at) - durationMs).map(([label]) => label),
+      }));
     const hiddenWindowJourney = {
       initialOverviewMs: Number(initialOverview.toFixed(1)),
       planCenterP95Ms: percentile95(planSamples.map((sample) => sample.totalMs)),
@@ -585,10 +840,87 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
       ...(missingTelemetry.length ? [{ name: "requiredRpcTelemetry", missing: missingTelemetry }] : []),
       ...(telemetry.coreTickErrorCount > 0 ? [{ name: "coreTickErrors", count: telemetry.coreTickErrorCount }] : []),
     ];
+    if (controlProbe) failures.push(...controlProbe.failures);
+    if (pickerProbe) {
+      for (const source of ["main", "core"]) {
+        const boundedReads = telemetry[`${source}.publicationTasks.plansPage`]?.calls >= 3 &&
+          telemetry[`${source}.publicationTasks.plansByIds`]?.calls >= 1;
+        const unboundedReads = telemetry[`${source}.publicationTasks.plans`]?.calls ?? 0;
+        if (!boundedReads || unboundedReads) failures.push({ name: `planPicker.${source}BoundedReads`, boundedReads, unboundedReads });
+      }
+      failures.push(...pickerProbe.failures);
+    }
+    if (taskHistoryProbe) {
+      for (const source of ["main", "core"]) {
+        const historyReads = telemetry[`${source}.publicationTasks.historyPage`]?.calls ?? 0;
+        const timelineReads = telemetry[`${source}.publicationTasks.timelinePage`]?.calls ?? 0;
+        const unboundedReads = telemetry[`${source}.publicationTasks.history`]?.calls ?? 0;
+        if (historyReads < 3 || timelineReads < 6 || unboundedReads) {
+          failures.push({ name: `taskHistory.${source}BoundedReads`, historyReads, timelineReads, unboundedReads });
+        }
+      }
+      failures.push(...taskHistoryProbe.failures);
+    }
+    if (taskStatusProbe) {
+      const rows = telemetry["coreDatabase.publicationTasks.page"]?.rowsMax;
+      taskStatusProbe.databaseRowsMax = rows;
+      const rowBudget = 500;
+      if (!Number.isFinite(rows) || rows > rowBudget) failures.push({ name: "taskStatus.databaseRowsMax", measured: rows, budget: rowBudget });
+      failures.push(...taskStatusProbe.failures);
+      if (taskStatusProbe.whileRunning) failures.push(...taskStatusProbe.whileRunning.failures);
+    }
+    if (planHistoryProbe) {
+      const rows = telemetry[`coreDatabase.${planHistoryMethod}`]?.rowsMax;
+      planHistoryProbe.databaseRowsMax = rows;
+      const budget = 100;
+      if (!Number.isFinite(rows) || rows > budget) failures.push({ name: "planHistory.databaseRowsMax", measured: rows, budget });
+      for (const source of ["main", "core"]) {
+        const reads = telemetry[`${source}.${planHistoryMethod}`]?.calls ?? 0;
+        const runDetail = telemetry[`${source}.${planRunDetailMethod}`]?.calls ?? 0;
+        const confirmations = telemetry[`${source}.${planMaterialConfirmationMethod}`]?.calls ?? 0;
+        const lyricPreviews = telemetry[`${source}.${lyricPreviewMethod}`]?.calls ?? 0;
+        const unbounded = telemetry[`${source}.planCenter.history`]?.calls ?? 0;
+        const legacy = telemetry[`${source}.planCenter.legacyHistory`]?.calls ?? 0;
+        if (reads < 2 || unbounded || legacy) failures.push({ name: `planHistory.${source}BoundedReads`, reads, unbounded, legacy });
+        if (!runDetail) failures.push({ name: `planHistory.${source}RunDetailRead`, runDetail });
+        if (confirmations !== 1) failures.push({ name: `planHistory.${source}LocalConfirmation`, confirmations });
+        if (lyricPreviews !== lyricPreviewSamples) failures.push({ name: `planHistory.${source}LyricPreviews`, calls: lyricPreviews });
+        for (const method of audioSelectionMethods) {
+          const calls = telemetry[`${source}.${method}`]?.calls ?? 0;
+          if (calls !== 1) failures.push({ name: `planHistory.${source}AudioSelection`, method, calls });
+        }
+      }
+      failures.push(...planHistoryProbe.failures);
+    }
+    if (mediaRangeProbe) {
+      recordMediaVerification(mediaRangeProbe, mediaRangeEvents(events, mediaRangeStartedAt, mediaRangeEndedAt), planHistoryFixture.mediaRange.bytes);
+      failures.push(...mediaRangeProbe.failures);
+    }
+    if (workAudioExportProbe) {
+      recordWorkAudioExportTelemetry(workAudioExportProbe, events.filter(row => row.at >= audioStartedAt && row.at <= audioEndedAt));
+      failures.push(...workAudioExportProbe.failures);
+    }
+    if (materialsExportProbe) {
+      recordMaterialsExportTelemetry(materialsExportProbe,
+        events.filter(row => row.at >= materialsStartedAt && row.at <= materialsEndedAt), Object.keys(materialsExportFixture.media).length, measureMaterialsExportBaseline);
+      failures.push(...materialsExportProbe.failures);
+    }
+    if (backupExportProbe) {
+      recordBackupExportTelemetry(backupExportProbe, events.filter(row => row.at >= backupStartedAt && row.at <= backupEndedAt),
+        backupExportFixture.media.length, measureBackupExportBaseline);
+      failures.push(...backupExportProbe.failures);
+    }
+    if (backupRestoreProbe) {
+      recordBackupRestoreTelemetry(backupRestoreProbe, events.filter(row => row.at >= restoreStartedAt && row.at <= restoreEndedAt),
+        backupRestoreFixture.media.length, measureBackupRestoreBaseline);
+      failures.push(...backupRestoreProbe.failures);
+    }
+    if (resourceLedgerProbe) failures.push(...resourceLedgerProbe.failures);
     const report = {
       schema,
       runtime: { electron: true, nativeRendererWindow: true, preloadIpc: true, coreUtilityProcess: true, offlineAcceptance: true,
-        windowVisible: false, backgroundThrottlingDisabledForMeasurement: true },
+        windowVisible: false, backgroundThrottlingDisabledForMeasurement: true, rowsProbeMeasurement: "navigation-start",
+        navigationHeadingProbe: "dom-poll-20ms", startupMeasurement: ELECTRON_STARTUP_MEASUREMENT },
       fixture: {
         scale,
         plans: syntheticRows,
@@ -601,14 +933,39 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
         publicationTasksPageWarmSamples,
         planAlbumStatusSamples,
         planAlbumHistoryRowsPerKind: syntheticRows,
+        seedDurationMs,
+        ...(history ? { taskHistoryExecutions: history.runIds.length, taskHistoryLatestLogCount: history.latestLogCount } : {}),
+        ...(taskStatus || seedTaskStatus ? { taskStatusExecutions: syntheticRows - firstStatusTaskIndex } : {}),
+        ...planHistoryFixtureCoverage(planHistoryFixture),
+        ...(workAudioExportFixture ? { workAudioExportBytes: workAudioExportFixture.bytes, workAudioExportSha256: workAudioExportFixture.sha256 } : {}),
+        ...materialsExportCoverage(materialsExportFixture),
+        ...backupExportCoverage(backupExportFixture),
+        ...backupRestoreCoverage(backupRestoreFixture),
         pageSize,
         temporaryDataRoot: true,
         productionData: false,
         externalNetwork: false,
       },
       hiddenWindowJourney,
-      verifiedReadMethods: ["snapshot", "planCenter.dashboard", "planAlbums.status", "publicationTasks.page", "publicationTasks.progress", "publish.history"],
+      startupPhasesMs,
+      ...(controlProbe ? { taskControls: controlProbe } : {}),
+      ...(pickerProbe ? { planPicker: pickerProbe } : {}),
+      ...(taskHistoryProbe ? { taskHistory: taskHistoryProbe } : {}),
+      ...(taskStatusProbe ? { taskStatus: taskStatusProbe } : {}),
+      ...(mediaRangeProbe ? { mediaRange: mediaRangeProbe } : {}),
+      ...(workAudioExportProbe ? { workAudioExport: workAudioExportProbe } : {}),
+      ...(materialsExportProbe ? { materialsExport: materialsExportProbe } : {}),
+      ...(backupExportProbe ? { backupExport: backupExportProbe } : {}),
+      ...(backupRestoreProbe ? { backupRestore: backupRestoreProbe } : {}),
+      ...(resourceLedgerProbe ? { resourceLedger: resourceLedgerProbe } : {}),
+      ...(planHistoryProbe ? { planHistory: planHistoryProbe, verifiedLocalWriteMethods: [planMaterialConfirmationMethod, ...audioSelectionMethods] } : {}),
+      verifiedReadMethods: ["snapshot", "planCenter.dashboard", "planAlbums.status", "publicationTasks.page", "publicationTasks.progress", "publish.history",
+        ...(pickerProbe ? ["publicationTasks.plansByIds", "publicationTasks.plansPage"] : []),
+        ...(taskHistoryProbe ? publicationTaskHistoryMethods : []),
+        ...(planHistoryProbe ? [planHistoryMethod, planRunDetailMethod, lyricPreviewMethod] : [])],
       telemetry,
+      ...(slowCoreTicks.length ? { slowCoreTicks } : {}),
+      comparisonTelemetry,
       budgetsMs: ELECTRON_JOURNEY_BUDGETS_MS,
       failures,
       passed: failures.length === 0,
@@ -616,26 +973,44 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
     if (output) fs.writeFileSync(path.resolve(output), JSON.stringify(report, null, 2) + "\n", { flag: "wx" });
     return report;
   } finally {
-    await electronApp?.close();
-    if (artifacts?.modulesLink && fs.lstatSync(artifacts.modulesLink, { throwIfNoEntry: false })?.isSymbolicLink())
-      fs.unlinkSync(artifacts.modulesLink);
-    if (artifacts?.packageFile && fs.existsSync(artifacts.packageFile)) fs.unlinkSync(artifacts.packageFile);
-    const absolute = path.resolve(dataRoot);
-    if (path.dirname(absolute) !== path.resolve(os.tmpdir()) || !path.basename(absolute).startsWith(fixturePrefix) || fs.realpathSync(absolute) !== absolute)
-      throw Error("ELECTRON_PERF_TEMP_ROOT_CLEANUP_REJECTED");
-    fs.rmSync(absolute, { recursive: true, force: true });
+    try {
+      await electronApp?.close();
+    } finally {
+      cleanupElectronFixture(dataRoot, artifacts);
+    }
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {
-    const desktopBuild = argument("desktop-build", "");
-    if (!desktopBuild) throw Error("DESKTOP_BUILD_ARGUMENT_REQUIRED");
-    const scale = Number(argument("scale", "1"));
-    const report = await benchmarkElectronJourney({ desktopBuild, output: argument("output", ""), sourceRoot: argument("source-root", "") || undefined,
-      timestampProfile: argument("timestamp-profile", "repeated"), scale });
-    process.stdout.write(JSON.stringify(report, null, 2) + "\n");
-    if (!report.passed) process.exitCode = 1;
+    if (process.argv.includes("--seed-offline-fixture")) {
+      const config = JSON.parse(process.env.RAINFALL_PERF_SEED_CONFIG ?? "null");
+      if (!config || !supportedScales.has(config.syntheticRows / baseSyntheticRows) ||
+          !["repeated", "unique"].includes(config.timestampProfile))
+        throw Error("ELECTRON_PERF_SEED_CONFIG_INVALID");
+      const { coreBundle, dataRoot, projectRoot, timestampProfile, syntheticRows, options } = config;
+      process.stdout.write(JSON.stringify(await writeSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timestampProfile, syntheticRows, options)));
+    } else {
+      const desktopBuild = argument("desktop-build", "");
+      if (!desktopBuild) throw Error("DESKTOP_BUILD_ARGUMENT_REQUIRED");
+      const scale = Number(argument("scale", "1"));
+      const report = await benchmarkElectronJourney({ desktopBuild, output: argument("output", ""), sourceRoot: argument("source-root", "") || undefined,
+        timestampProfile: argument("timestamp-profile", "repeated"), scale, taskControls: process.argv.includes("--task-controls"),
+        planPicker: process.argv.includes("--plan-picker"), taskHistory: process.argv.includes("--task-history"),
+        seedTaskHistory: process.argv.includes("--seed-task-history"), taskStatus: process.argv.includes("--task-status-filter"),
+        seedTaskStatus: process.argv.includes("--seed-task-status-filter"),
+        planHistory: process.argv.includes("--plan-history"), seedPlanHistoryOnly: process.argv.includes("--seed-plan-history"),
+        workAudioExport: process.argv.includes("--work-audio-export"), seedWorkAudioExportOnly: process.argv.includes("--seed-work-audio-export"),
+        materialsExport: process.argv.includes("--materials-export"), seedMaterialsExportOnly: process.argv.includes("--seed-materials-export"),
+        measureMaterialsExportBaseline: process.argv.includes("--measure-materials-export-baseline"),
+        backupExport: process.argv.includes("--backup-export"), seedBackupExportOnly: process.argv.includes("--seed-backup-export"),
+        measureBackupExportBaseline: process.argv.includes("--measure-backup-export-baseline"),
+        backupRestore: process.argv.includes("--backup-restore"), seedBackupRestoreOnly: process.argv.includes("--seed-backup-restore"),
+        measureBackupRestoreBaseline: process.argv.includes("--measure-backup-restore-baseline"),
+        resourceLedger: process.argv.includes("--resource-ledger") });
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+      if (!report.passed) process.exitCode = 1;
+    }
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
     process.exitCode = 1;

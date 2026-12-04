@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DateTime } from "luxon";
+import type { Row } from "./database";
 import type { Studio } from "./studio";
 export function ensureBucket(
   s: Studio,
@@ -10,15 +11,7 @@ export function ensureBucket(
   timezone = "Etc/UTC",
 ) {
   if (!Number.isSafeInteger(limit) || limit < 0) throw Error("LIMIT_INVALID");
-  const existing = s
-    .all("buckets")
-    .find(
-      (b) =>
-        b.kind === kind &&
-        b.scope === scope &&
-        b.date === date &&
-        b.timezone === timezone,
-    );
+  const existing = s.repo.bucketByScope(kind, scope, date, timezone);
   if (existing) {
     if (existing.limit !== limit) {
       existing.limit = limit;
@@ -43,23 +36,24 @@ export function ensureBucket(
   });
 }
 export function balance(s: Studio, id: string) {
-  const bucket = s.get("buckets", id);
-  let reserved = 0,
-    spent = 0;
-  for (const e of s.all("ledger").filter((e) => e.bucketId === id)) {
-    if (e.kind === "reserve") reserved += e.amount;
-    if (e.kind === "release") reserved -= e.amount;
+  return balances(s, [s.get("buckets", id)])[0]!;
+}
+
+export function balances<T extends Row>(s: Studio, buckets: readonly T[]) {
+  const totals = new Map(buckets.map(bucket => [bucket.id, { reserved: 0, spent: 0 }]));
+  for (const e of s.repo.ledgerForBuckets([...totals.keys()])) {
+    const total = totals.get(e.bucketId)!;
+    if (e.kind === "reserve") total.reserved += e.amount;
+    if (e.kind === "release") total.reserved -= e.amount;
     if (e.kind === "settle") {
-      reserved -= e.reservedAmount;
-      spent += e.amount;
+      total.reserved -= e.reservedAmount;
+      total.spent += e.amount;
     }
   }
-  return {
-    ...bucket,
-    reserved,
-    spent,
-    available: Math.max(0, bucket.limit - reserved - spent),
-  };
+  return buckets.map(bucket => {
+    const { reserved, spent } = totals.get(bucket.id)!;
+    return { ...bucket, reserved, spent, available: Math.max(0, bucket.limit - reserved - spent) };
+  });
 }
 export function reserve(
   s: Studio,
@@ -67,11 +61,9 @@ export function reserve(
   requests: { id: string; amount: number }[],
 ) {
   return s.repo.transaction(() => {
-    if (active(s, op).length) return;
-    if (
-      s.all("ledger").some((e) => e.operationId === op && e.kind === "settle")
-    )
-      throw Error("OPERATION_ALREADY_SETTLED");
+    const entries = s.repo.ledgerForOperation(op);
+    if (activeReservations(entries).length) return;
+    if (entries.some(e => e.kind === "settle")) throw Error("OPERATION_ALREADY_SETTLED");
     const combined = new Map<string, number>();
     for (const r of requests) {
       if (!Number.isSafeInteger(r.amount) || r.amount < 0)
@@ -94,26 +86,13 @@ export function reserve(
       });
   });
 }
-export function active(s: Studio, op: string) {
-  return s
-    .all("ledger")
-    .filter(
-      (e) =>
-        e.operationId === op &&
-        e.kind === "reserve" &&
-        !s
-          .all("ledger")
-          .some(
-            (x) =>
-              x.operationId === op &&
-              x.bucketId === e.bucketId &&
-              ["settle", "release"].includes(x.kind),
-          ),
-    );
+function activeReservations(entries: Row[]) {
+  const ended = new Set(entries.filter(e => e.kind === "settle" || e.kind === "release").map(e => e.bucketId));
+  return entries.filter(e => e.kind === "reserve" && !ended.has(e.bucketId));
 }
 export function settle(s: Studio, op: string, event: string) {
   return s.repo.transaction(() => {
-    for (const r of active(s, op))
+    for (const r of activeReservations(s.repo.ledgerForOperation(op)))
       s.save("ledger", {
         id: randomUUID(),
         operationId: op,
@@ -129,15 +108,10 @@ export function settle(s: Studio, op: string, event: string) {
   });
 }
 export function release(s: Studio, op: string, evidence: string) {
-  if (
-    s
-      .all("ledger")
-      .some((x) => x.operationId === op && x.outcome === "unknown") &&
-    evidence !== "confirmed_not_submitted"
-  )
-    throw Error("RECONCILE_FIRST");
   return s.repo.transaction(() => {
-    for (const r of active(s, op))
+    const entries = s.repo.ledgerForOperation(op);
+    if (evidence !== "confirmed_not_submitted" && entries.some(e => e.outcome === "unknown")) throw Error("RECONCILE_FIRST");
+    for (const r of activeReservations(entries))
       s.save("ledger", {
         id: randomUUID(),
         operationId: op,
@@ -151,31 +125,28 @@ export function release(s: Studio, op: string, evidence: string) {
   });
 }
 export function markUnknown(s: Studio, op: string) {
-  for (const r of active(s, op).filter(
-    (r) =>
-      !s
-        .all("ledger")
-        .some((e) => e.eventKey === `${op}:${r.bucketId}:unknown`),
-  ))
-    s.save("ledger", {
-      id: randomUUID(),
-      operationId: op,
-      bucketId: r.bucketId,
-      kind: "unknown",
-      amount: 0,
-      outcome: "unknown",
-      eventKey: `${op}:${r.bucketId}:unknown`,
-      at: s.now().toISOString(),
-    });
+  s.repo.transaction(() => {
+    for (const r of activeReservations(s.repo.ledgerForOperation(op))) {
+      const eventKey = `${op}:${r.bucketId}:unknown`;
+      if (s.repo.ledgerEventExists(eventKey)) continue;
+      s.save("ledger", {
+        id: randomUUID(),
+        operationId: op,
+        bucketId: r.bucketId,
+        kind: "unknown",
+        amount: 0,
+        outcome: "unknown",
+        eventKey,
+        at: s.now().toISOString(),
+      });
+    }
+  });
 }
 export function rollover(s: Studio, op: string) {
-  if (
-    s.all("ledger").some((x) => x.operationId === op && x.outcome === "unknown")
-  )
-    throw Error("RECONCILE_FIRST");
-  const rs = active(s, op);
   return s.repo.transaction(() => {
-    const next = rs.map((r) => {
+    const entries = s.repo.ledgerForOperation(op);
+    if (entries.some(e => e.outcome === "unknown")) throw Error("RECONCILE_FIRST");
+    const next = activeReservations(entries).map((r) => {
       const b = s.get("buckets", r.bucketId);
       const date = DateTime.fromJSDate(s.now(), {
         zone: b.timezone,

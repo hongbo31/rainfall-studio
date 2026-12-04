@@ -294,3 +294,83 @@ node --test tests/performance/electron-journey-gate.test.mjs tests/performance/l
 ```
 
 Reports from this run: `../rainfall-studio-build/performance-governance-full-suite-20261202/electron-indexed-schedulers-*.json`. A first repeated-profile comparison had one Plan Center RPC spike and failed; its same-profile rerun passed 21/21. Keep both reports. No real data root, visible desktop acceptance, independent Windows host, or GitHub Actions were used. See `handoff/2026-12-02-core-scheduler-enabled-records.md` for exact changed files, measurements, limits, and rollback.
+
+## Browser HTTP journey
+
+Run against an isolated Desktop build. The script starts the same local Browser host as the preview entry and uses headless Chromium with read-only offline acceptance. The 10x fixture has 10,000 plans, 10,000 tasks, and 30,000 publication receipts. It verifies authenticated responses for both list pages and task expansion, then reports first-visit ready times, warm P95 over 20 revisits, and task progress ready time. The candidate's absolute budgets are 2,000 ms, 1,000 ms, and 1,500 ms respectively.
+
+```powershell
+node scripts/performance/benchmark-browser-http-journey.mjs --desktop-build=../rainfall-studio-build/<isolated-build> --scale=10 --output=../rainfall-studio-build/<run>/browser-http-10x.json
+```
+
+This complements the synthetic bridge and native preload IPC journeys. The workflow uploads the Browser HTTP report alongside those reports. See `handoff/2026-12-03-tme-preparation-scoped-browser-http-gate.md` for results.
+
+## Task Center controls
+
+Add `--task-controls` to the Browser HTTP or Electron command to exercise Start and Stop on two independent tasks. The production task service holds one active plan and one queued plan per task. The probe checks that stopping one task stops its active plan, skips its queued plan, and leaves the other task running. The two UI readiness budgets are 1,000 ms for Start and 1,500 ms for Stop. The CI job runs this probe on both 10x candidates and keeps baseline report shapes compatible. Use separate output filenames when comparing runs.
+
+The opt-in fixture manifest authorizes only the IDs seeded in its offline temporary root. The probe rejects an unrelated task ID and never calls provider submission methods. See `handoff/2026-12-03-task-controls-linked-plan-performance.md` for details.
+
+The Electron startup sample starts at the actual Electron process creation time reported by the OS and ends when the Overview heading appears. The report declares `startupMeasurement: "electron-process-creation-to-overview"` and reports fixture launch and connection timing separately. The 10-second absolute gate continues to apply. Relative comparison uses matching startup profiles.
+
+## Task plan picker
+
+Add `--plan-picker` to either Browser HTTP or Electron. The probe opens an existing task, waits for its linked plan, opens the picker, checks that exactly 50 options render, switches pages, searches for the last synthetic plan, and checks the confirmed order back in the editor. It closes the editor after checking the order. Browser verifies the actual HTTP payload and caps each read in the fixture at 32 KiB. Electron verifies Main and Core telemetry for the bounded RPCs. Option readiness is checked in the DOM every 20 ms. Both journeys enforce 1,000 ms for editor, first page and page switch readiness, and 1,500 ms for search. CI enables this probe for the large Browser and unique-timestamp Electron candidate profiles.
+
+## Task execution history
+
+Add `--task-history` to either journey to exercise the Task Center record dialog. The large fixture creates 365 executions with 10,001 events in the latest execution, including embedded legacy records. The probe checks the first 20 executions, the first and next pages of 100 log entries, the latest page, another execution, and the next history page. Both journeys enforce a 64 KiB limit per response. The first timeline and the first timeline after a history page switch have a 1,500 ms readiness budget. The other measurements have a 1,000 ms budget. Browser checks actual HTTP responses. Electron checks preload responses along with Main and Core telemetry. Both verify that the dialog uses only the paged history methods.
+
+The Windows CI job enables the probe for the 10x Browser candidate and the 10x unique-timestamp Electron candidate. It populates the same Electron baseline history with `--seed-task-history`, which skips the new dialog checks when testing the older app. The comparison rejects unequal task-history fixture sizes. Local reports and compatibility details are in `handoff/2026-12-03-task-execution-history-pagination.md`.
+
+## Lyric job notification
+
+`node --test tests/performance/lyric-worker-wake.test.mjs` exercises the real Core worker in an offline synthetic data root. It measures task startup to the first lyric claim and a synthetic completion to the next plan's first lyric claim, each with a 3-second budget. The test consumer stops at Core claim. The same suite verifies that rollback and immediate stop do not send a wake and that committed jobs coalesce. The separate lyric broker tests use simulated HTTP to cover the two request slots, wake on slot release, and the sanitized phase timings.
+
+## Task Center status filter
+
+`--task-status-filter` seeds a terminal run for all but the first three tasks. Both journeys check the completed list, its second page, and a switch to failed results with page reset. With `--task-controls`, the same checks run while two isolated tasks are active. The 10x fixture has 9,997 terminal runs. Each response must contain the expected 50 rows and exact total. The probes use a 500 ms ready budget and a 128 KiB response ceiling. The Electron gate also rejects loading more than 500 stored rows per task-page RPC, including plan metadata. Pagination measures DOM readiness after dispatching the enabled button in the renderer.
+
+For an earlier Electron build, `--seed-task-status-filter` creates the same workload without requiring the new probe to pass. The comparator rejects different status workload sizes. The Core fixture also checks the 10,000 enabled manual-task scheduling path independently. See `handoff/2026-12-03-task-status-filter-paging.md`.
+
+Both journeys seed their offline workspace in a separate Node process. They reuse one prepared SQLite statement for fixture settings and report fixture preparation time separately from app startup. Electron includes `comparisonTelemetry` for the common navigation and RPC workload. Its full `telemetry` and opt-in probes still apply their absolute budgets, including the task status response-size and SQLite row limits.
+
+## Plan Center execution history
+
+Use `--plan-history` in either journey. One plan gets as many completed executions as the fixture has plans. The gate opens the plan, checks the first two pages of 20 entries and the exact total, and verifies the response omits individual snapshots and migration history. Each page has a 750 ms readiness budget and a 24 KiB response limit. Electron adds a maximum of 100 decoded database rows per request. The 10x comparison seeds the same history into the older build with `--seed-plan-history`.
+
+The probe also opens one execution with a 44 MiB managed WAV and checks the verified audio and selected lyric audio hash. The readiness budget is 1,000 ms. The offline fixture permits this exact run ID, and the Electron comparator requires matching fixture audio sizes. Core worker tests hold file IO separately to check that dashboard and stop requests remain responsive.
+
+The same fixture has a PNG cover and one permitted material item. Both journeys fill in the synthetic local attestation and use the confirmation button. Within 1,000 ms, the UI must show lyric alignment and the new attestation. The gate rejects an unrelated item ID, checks the persisted work revision and hashes, and compares both audio and cover bytes in paired Electron reports. Reseed older builds with `--seed-plan-history` before comparing reports that predate the cover fixture. See `handoff/2026-12-03-plan-material-confirmation-dual-gate.md`.
+
+After the existing attestation and lyric-history checks, both `--plan-history` journeys bind the synthetic work to a second, originally unbound item, select B through Plan Center, and switch the work back to A. Each recording is a distinct 44 MiB WAV. The gate checks each actual RPC within 1,000 ms, requires four mismatched fixture requests to fail, and reads back both revisions, recording hashes, and invalidated lyric alignment. Electron diagnostics require one allowed write per method at Main and Core. The relative comparison requires the same second WAV size, so reseed the older baseline with `--seed-plan-history` before comparing. See `handoff/2026-12-03-audio-selection-dual-gate.md`.
+
+Both journeys also select a historical WAV through `work.selectAsset` with a 1,000 ms bridge budget. A separate synthetic work reuses the same WAVs and starts with confirmed lyrics for A. The offline scope allows one work, one historical asset, and the `audio_A` role. Each journey checks that the other work, the other asset, and the `audio_B` role are blocked. A fresh `works.readMany` call verifies the saved asset reference and cleared lyric confirmation. `--seed-plan-history` seeds the same work in older builds for the existing relative comparison. See `handoff/2026-12-03-work-asset-selection-dual-gate.md`.
+
+The `--plan-history` fixture also seeds three ordered lyric versions for one work and three unrelated versions per synthetic plan. Both journeys exercise the real `lyrics.preview` bridge, verifying the version ancestry, lyrics, audio hash and confirmed alignment. Browser checks the authenticated HTTP response. Electron checks ten calls in Main and Core telemetry. The warm bridge P95 budget is 150 ms across nine samples after the first preview. The offline manifest allows only the seeded work UUID. Older builds use `--seed-plan-history` to match the fixture sizes without calling the new offline probe. See `handoff/2026-12-03-lyric-history-dual-gate.md`.
+
+The same option exercises media byte ranges against a fresh 44 MiB WAV. Chromium uses the authenticated same-origin HTTP route. Hidden Electron uses `net.fetch` through the registered `media://` protocol. Both verify two concurrent disjoint responses, including a seek across the 22 MiB boundary, and a suffix response byte for byte. They require an empty 416 for an out-of-bounds range and reject a same-size corrupted file with 404. Browser also requires a 403 for an invalid media token. The cold and warm batches have 1,000 ms and 500 ms budgets. The fixture requires one completed Core checksum in diagnostics. Older Electron builds use `--seed-plan-history` to match both media fixture sizes for relative comparison. See `handoff/2026-12-03-media-range-dual-gate.md`.
+
+## Original work audio export
+
+Add `--work-audio-export` to either journey. The probe exports version A of a dedicated 44 MiB WAV through `window.rainfall.exportFile`, using the configured download directory and the normal authenticated HTTP or preload IPC bridge. It measures the first export and an immediate repeat, each with a 1,000 ms budget. The harness independently verifies SHA-256, one durable output with the same path and file identity on repeat, unchanged source bytes and records, and preservation of a pre-existing download. Main and Core telemetry must record both requests. Browser also requires an empty `403` for a wrong bearer token.
+
+The workspace and the download directory are siblings inside one disposable fixture. Its offline manifest grants only the seeded work, asset and A version. The probe verifies that a different work, asset, or version, an added destination, cover, and backup are denied. Use `--seed-work-audio-export` for older builds that cannot run the scoped probe. Relative Electron comparison requires the same recording size and SHA-256 and compares export timings when both reports have them. See `handoff/2026-12-03-work-audio-export-dual-gate.md` for commands and results.
+
+## Frozen publication materials download
+
+Add `--materials-export` to either journey. `window.rainfall.exportFile("materials", { batchId })` uses the normal HTTP or preload bridge and the configured directory in the shared export fixture. The allowlist restricts the exact synthetic batch. Five distinct frozen snapshots share a 44 MiB WAV and one PNG, and a sixth unit shares an existing snapshot. The harness opens the ZIP outside the renderer and verifies all 32 entries, including the frozen manifest, the original and plain lyrics, publication metadata, and every archived copy of both files. An existing download and the active drafts have different content and are independently checked after export.
+
+The archive call has a 2,000 ms budget, and an overlapping `snapshot.revision` call must complete ahead of it within 250 ms. The Core phase must report two distinct source assets. Use `--seed-materials-export` when the baseline build cannot run the offline probe. A local paired baseline with the scoped Main and an older Core can use `--materials-export --measure-materials-export-baseline` to record the old queue behavior. See `handoff/2026-12-03-materials-export-dual-gate.md` for commands and results.
+
+## Workspace backup export
+
+Use `--backup-export` in either 10x journey. The isolated fixture seeds five distinct 44 MiB WAVs, their works, a synthetic approval and an excluded private-file sentinel. The renderer calls `window.rainfall.exportFile("backup", {})`. An explicit offline manifest authorizes this shape and pins the new ZIP in the fixture's physical sibling download directory. The probe verifies the returned ZIP SHA-256, archive manifest and all bytes, then opens the extracted SQLite database read-only to check integrity and the recorded works and assets. It confirms an empty approvals table and the absence of the seeded approval marker in the SQLite bytes. It also checks the original records, media and sentinels and retries the occupied target to confirm that the archive stays intact.
+
+The archive budget is 5,000 ms and the overlapping `snapshot.revision` budget is 250 ms. The revision must complete while export is still in progress and Core must emit the unique media count. Keep the backup fixture separate from `--plan-history`, whose media-range probe intentionally seeds corrupted bytes. `--seed-backup-export` gives an unscoped baseline the same immutable asset list. With the scoped Main and an older Core, `--measure-backup-export-baseline` records old queue behavior alongside the full ZIP verification. See `handoff/2026-12-03-backup-export-dual-gate.md`.
+
+## Workspace backup restore
+
+Use `--backup-restore` for a dedicated 10x run. An explicit offline manifest lets `window.rainfall.pickImport("backup")` select the fixture's fixed physical ZIP for its own physical SQLite workspace. The archived database has five WAVs, a publication receipt, enabled plan/task, connected synthetic account, and a legacy approval. The harness checks the returned restore receipt, five restored WAVs and work records, active WAL, retained prior SQLite, preserved publication receipt, cleared approvals, and disabled plans and authorization. It checks the original donor SQLite, source media, archive, and target sentinel by hash.
+
+Restore has a 5,000 ms budget. The overlapping `snapshot.revision` must complete before restore returns and within 250 ms. Browser verifies the same authenticated restore reads as production and requires a concurrent work write to remain unavailable. Core must emit `backup.restore` with five unique media; both journeys require one import through Main and Core. Use `--seed-backup-restore` for an unscoped baseline or `--measure-backup-restore-baseline` along with `--backup-restore` for an old Core with the new scoped Main. Keep this run separate from export, task-controls, and Plan Center media-range fixtures. See `handoff/2026-12-03-backup-restore-dual-gate.md`.

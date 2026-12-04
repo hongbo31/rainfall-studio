@@ -40,12 +40,25 @@ export class CenterStore {
   stagesForRunItem(runId:string,itemId:string):PlanCenterStageAttempt[] {
     return this.repo.planCenterStageRowsByRunItem(runId,itemId).map(row=>this.validate('stage',row.value));
   }
+  activeRunsInInsertionOrder():PlanCenterRun[] {
+    return this.repo.activePlanCenterRuns(true).map(row=>this.validate('run',row.value));
+  }
+  unknownMusicSubmissions():PlanCenterStageAttempt[] {
+    return this.repo.planCenterUnknownMusicSubmissions().map(row=>this.validate('stage',row.value));
+  }
   dashboardRuns(planIds:readonly string[]):PlanCenterRun[] {
     return this.repo.planCenterDashboardRuns(planIds).map(r=>this.validate('run',r.value));
   }
   dashboardPlanPage(query:string,page:number,limit:number) {
     const result=this.repo.planCenterDefinitionPage(query,page,limit);
     return {plans:result.rows.map(row=>this.validate('plan',row.value)),page:result.page,total:result.total};
+  }
+  historyPage(planId:string,page:number,pageSize:number) {
+    const {rows,...result}=this.repo.planCenterHistoryPage(planId,page,pageSize);
+    return {...result,runs:rows.map(row=>this.validate('run',row.value))};
+  }
+  runExecutionNumber(runId:string,run:PlanCenterRun) {
+    return this.repo.planCenterRunExecutionNumber(run.planId,this.key('run',runId),Date.parse(run.createdAt));
   }
   creationPlans():PlanCenterPlan[] {
     return this.repo.planCenterCreationPlans().map(row=>this.validate('plan',row.value));

@@ -82,7 +82,7 @@ export function assertTaskIdentity(s: Studio, taskId: string) {
   )?.value;
   if (!task) throw Error("IDENTITY_PUBLICATION_TASK_REQUIRED");
   const links = s.repo
-    .settingsByPrefix("plan-publication:v1:",{path:"$.value.publicationTaskId",values:[taskId]})
+    .planPublicationLinksByTaskIds([taskId])
     .map((r) => r.value);
   const owners = links
     .map((link) => ({

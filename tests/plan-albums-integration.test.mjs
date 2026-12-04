@@ -35,8 +35,8 @@ test('Main-owned refresh capabilities confirm and safe reconcile pass public val
 test('internal context derives account identity artist and immutable operation without arbitrary methods',async t=>{
  const x=setup(t);assert.equal(typeof api.executeInternalPlanAlbums,'function');const op=await x.s.call('planAlbums.prepareCreate',x.input),context=api.executeInternalPlanAlbums(x.s,'context',{operationId:op.id});assert.equal(context.operation.id,op.id);assert.equal(context.run.id,x.run.id);assert.equal(context.artistName,x.artist.name);assert.equal(api.executeInternalPlanAlbums(x.s,'scope',{platform:x.input.platform,accountId:x.account.id}).accountFingerprint,x.account.remoteSubject);assert.throws(()=>api.executeInternalPlanAlbums(x.s,'deleteAll',{}),/METHOD_NOT_ALLOWED/);
 });
-function attachMaterials(x){
- const {s}=x,asset=(kind,name)=>{const bytes=Buffer.from('Isolated original '+name),sha256=createHash('sha256').update(bytes).digest('hex'),ext=kind==='audio'?'wav':'png',file=path.join(s.root,'media','sha256',sha256.slice(0,2),sha256+'.'+ext);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,bytes);return s.save('assets',{id:randomUUID(),kind,sha256,ext,mime:kind==='audio'?'audio/wav':'image/png',bytes:bytes.length,metadata:kind==='audio'?{format:{duration:'180'},streams:[{codec_type:'audio',sample_rate:'48000'}]}:{width:3000,height:3000}})},audio=asset('audio','audio'),cover=asset('image','cover');
+function attachMaterials(x,pcm){
+ const {s}=x,asset=(kind,name)=>{const bytes=kind==='audio'&&pcm?pcm:Buffer.from('Isolated original '+name),sha256=createHash('sha256').update(bytes).digest('hex'),ext=kind==='audio'?'wav':'png',file=path.join(s.root,'media','sha256',sha256.slice(0,2),sha256+'.'+ext);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,bytes);return s.save('assets',{id:randomUUID(),kind,sha256,ext,mime:kind==='audio'?'audio/wav':'image/png',bytes:bytes.length,metadata:kind==='audio'?{format:{duration:'180'},streams:[{codec_type:'audio',sample_rate:'48000'}]}:{width:3000,height:3000}})},audio=asset('audio','audio'),cover=asset('image','cover');
  let work=s.saveWork({artistId:x.artist.id,title:'Isolated album song',lyrics:'Isolated original lyrics',story:'Offline story',prompt:'Offline prompt',parameters:{},rights:'Original recording and composition owned by fixture',ai:'generated'});work=s.save('works',{...work,assets:{audio_A:audio.id,cover:cover.id},publicationMetadata:{lyricist:'Writer',composer:'Composer',ownLyrics:false,ownComposition:true,allowCover:false,aiTool:'Fixture tool',generatedOn:'2026-10-15',genre:'pop',language:'en',albumDescription:'Fixture album description'}});
  for(const target of ['qqmusic','kugou'])s.save('settings',{id:'simple-publishing:platform:v1:'+target,value:{version:1,revision:1,target,accountId:x.account.id,artistId:x.artist.id,lyricist:'Writer',composer:'Composer',album:'Old global album',genre:'pop',language:'en',aiDisclosure:'generated',isCover:false}});
  const lyric=s.lyricService().forWork(work);s.lyricService().confirm({workId:work.id,versionId:lyric.versionId,plainHash:lyric.plainHash,audioHash:audio.sha256,confirmed:true});
@@ -49,6 +49,9 @@ test('binding alone does not dispatch; confirmed append activates only original 
  const x=setup(t,{album:{mode:'existing',albumId:'remote-existing'}}),{work}=attachMaterials(x),defaults=x.s.repo.get('settings','simple-publishing:platform:v1:qqmusic');
  let [link]=api.syncPlanPublications(x.s);assert.equal(link.reason,'ALBUM_CATALOG_REQUIRED');const taskId=link.publicationTaskId;assert.ok(taskId);const binding=selectExisting(x);
  [link]=api.syncPlanPublications(x.s);assert.equal(link.albumBindingId,binding.id);assert.equal(link.reason,'ALBUM_APPEND_AUTHORIZATION_REQUIRED');assert.equal(link.publicationTaskId,taskId);
+ const status=x.s.planAlbumService().status.bind(x.s.planAlbumService());
+ x.s.planAlbumService().status=runId=>{assert.ok(runId,'an append should not load unrelated album history');return status(runId)};
+ x.center.list=()=>{throw Error('an append should not load unrelated Plan Center history')};
  const op=await x.s.call('planAlbums.prepareAppend',{...x.input,itemId:x.item.id}),preview=await x.s.call('planAlbums.preview',{operationId:op.id});api.executeInternalPlanAlbums(x.s,'authorize',{operationId:op.id,summaryHash:preview.summaryHash,confirmed:true});api.executeInternalPlanAlbums(x.s,'claim',{operationId:op.id,summaryHash:preview.summaryHash});
  const activated=api.executeInternalPlanAlbums(x.s,'activateAppend',{operationId:op.id});assert.equal(activated.publicationTaskId,taskId);[link]=api.planPublicationStatus(x.s);assert.equal(link.albumOperationId,op.id);assert.equal(link.state,'local_queue');
  assert.equal(api.executeInternalPlanAlbums(x.s,'appendResult',{operationId:op.id}).status,'pending');assert.deepEqual(x.s.get('works',work.id),{...work,lyricsConfirmation:x.s.get('works',work.id).lyricsConfirmation});assert.deepEqual(x.s.repo.get('settings','simple-publishing:platform:v1:qqmusic'),defaults);assert.equal(x.s.all('operations').length,0);
@@ -87,5 +90,65 @@ test('original submission accept and submit claims recheck live append authoriza
   let row=submission.review({prepareJobId,snapshot,sessionId,contract:{available:true,reasons:[],transport:'offline-fixture'}});row=submission.authorize({id:row.id,expectedRevision:row.revision,termsHash,consent:true,rightsConfirmed:true,sessionId});if(phase==='submit'){const accepted=submission.claim({id:row.id,expectedRevision:row.revision,phase:'accept',snapshot,sessionId});row=submission.record({id:row.id,operationId:accepted.operation.id,result:{status:'accepted',scopeHash:row.scopeHash,snapshot}})}
   if(revoke==='stop')x.center.stop({runId:x.run.id});else if(revoke==='unknown')new api.PlanAlbumService(x.s.repo,{now:x.s.now});else selectExisting(x);
   assert.throws(()=>submission.claim({id:row.id,expectedRevision:row.revision,phase,snapshot,sessionId}),revoke==='stop'?/STOP/:/ALBUM_APPEND/);
+ }
+});
+
+test('background preparation claims preserve the bound album and honor a stop during WAV verification',async t=>{
+ for(const stop of [false,true]){
+  const x=setup(t,{album:{mode:'existing',albumId:'remote-existing'}});
+  const visible={kugouId:'123456789',qqDisplayName:'Fixture QQ',artistName:'Fixture artist'};
+  const subjectHash=api.tmeAiSubjectHash(visible);
+  x.s.save('accounts',{...x.account,remoteSubject:subjectHash});
+  const pcm=Buffer.from('524946462800000057415645666d7420100000000100010044ac00008858010002001000646174610400000000000000','hex');
+  const {work,audio}=attachMaterials(x,pcm);
+  x.s.save('works',{...work,publicationMetadata:{...work.publicationMetadata,artistName:visible.artistName}});
+  selectExisting(x);
+  const operation=await x.s.call('planAlbums.prepareAppend',{...x.input,itemId:x.item.id});
+  const preview=await x.s.call('planAlbums.preview',{operationId:operation.id});
+  api.executeInternalPlanAlbums(x.s,'authorize',{operationId:operation.id,summaryHash:preview.summaryHash,confirmed:true});
+  api.executeInternalPlanAlbums(x.s,'claim',{operationId:operation.id,summaryHash:preview.summaryHash});
+  api.executeInternalPlanAlbums(x.s,'activateAppend',{operationId:operation.id});
+  const {variant,prepareOnly,...materials}=api.resolveTmeAiPrepareScope(x.s,{
+   workId:work.id,publicationTaskId:operation.publicationTaskId,accountId:x.account.id,createDerivative:true,
+  });
+  const observedAt=x.s.now().toISOString(),binding={pid:42,handle:'101',started:'fixture'};
+  const identity={...visible,subjectType:'official_visible_binding_fingerprint',subjectHash,observedAt,evidenceHash:'f'.repeat(64)};
+  const grant=x.s.tmeAiPrepareService().registerGrant({...materials,id:randomUUID(),identity,binding,consent:true});
+  const service=x.s.tmeAiPrepareService();
+  const job=service.start({grantId:grant.id,expectedRevision:1,identity,binding});
+  const before={identity,binding,observedAt,evidenceHash:'e'.repeat(64),mode:'intake',modeText:'Fixture',visibleSubmitButton:false};
+  const locate=service.claim({id:job.id,expectedRevision:job.revision,step:'locate_intake',before});
+  const ready=service.record({id:job.id,operationId:locate.operation.id,result:{status:'verified_existing',snapshot:before}});
+  const input={id:job.id,expectedRevision:ready.revision,step:'upload_audio',before};
+  const checkpoint=async step=>step();
+  const claim=()=>api.verifyTmeAiPrepareStepAsync(x.s,'claim',input,checkpoint);
+  if(!stop){
+   const claimed=await claim();
+   assert.equal(claimed.operation.step,'upload_audio');
+   assert.equal(claimed.grant.input.existingAlbum.bindingId,operation.bindingId);
+   continue;
+  }
+  const source=x.s.locate(audio.id).file,createStream=fs.createReadStream;
+  const reading=Promise.withResolvers(),release=Promise.withResolvers();
+  fs.createReadStream=function(file,...args){
+   const stream=createStream.call(this,file,...args);
+   if(file===source){
+    const iterate=stream[Symbol.asyncIterator].bind(stream);
+    stream[Symbol.asyncIterator]=async function*(){reading.resolve();await release.promise;yield* iterate();};
+   }
+   return stream;
+  };
+  const request=claim();
+  try{
+   await Promise.race([reading.promise,request.then(()=>{throw Error('album claim never verified the source WAV')})]);
+   x.center.stop({runId:x.run.id});
+   release.resolve();
+   await assert.rejects(request,/STOP_REQUESTED/);
+   assert.equal(service.context(job.id).job.state,'ready');
+   assert.equal(service.context(job.id).operations.length,1);
+  }finally{
+   release.resolve();
+   fs.createReadStream=createStream;
+  }
  }
 });

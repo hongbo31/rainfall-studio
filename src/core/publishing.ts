@@ -531,7 +531,7 @@ export function recordManual(s: Studio, v: any) {
       : u.workId;
     for (const d of u.destinations) {
       const claimKey = hash([s.mode, recording, u.artistId, d.target, d.kind]);
-      const old = s.all("claims").find((c) => c.claimKey === claimKey);
+      const old = s.repo.claimByKey(claimKey);
       if (old && old.unitId !== u.id) throw Error("DUPLICATE_RECORDING");
       if (!old)
         s.save("claims", {
@@ -571,33 +571,14 @@ export function recordManual(s: Studio, v: any) {
       events.push(observation);
     u.observations = events;
     s.save("units", u);
-    const reserved = s
-      .all("ledger")
-      .filter(
-        (e) =>
-          e.operationId === u.id &&
-          e.kind === "reserve" &&
-          !s
-            .all("ledger")
-            .some(
-              (x) =>
-                x.operationId === u.id &&
-                x.bucketId === e.bucketId &&
-                ["settle", "release"].includes(x.kind),
-            ),
-      );
-    if (reserved.length) s.settle(u.id, v.remoteId);
+    s.settle(u.id, v.remoteId);
+    const settledScopes = new Set(s.repo.ledgerForOperation(u.id).filter(e => e.kind === "settle").map(e => {
+      const bucket = s.get("buckets", e.bucketId);
+      return JSON.stringify([bucket.kind, bucket.scope]);
+    }));
     const count = (kind: string, scope: string, key: string) => {
-      const already = s
-        .all("ledger")
-        .some(
-          (e) =>
-            e.operationId === u.id &&
-            e.kind === "settle" &&
-            s.get("buckets", e.bucketId).kind === kind &&
-            s.get("buckets", e.bucketId).scope === scope,
-        );
-      if (already || s.all("ledger").some((e) => e.eventKey === key)) return;
+      const settledScope = JSON.stringify([kind, scope]);
+      if (settledScopes.has(settledScope) || s.repo.ledgerEventExists(key)) return;
       const account = s.get("accounts", u.accountId),
         bucket = s.ensureBucket(
           kind,
@@ -617,6 +598,7 @@ export function recordManual(s: Studio, v: any) {
         source: "user_report",
         at: u.receipt.acceptedAt,
       });
+      settledScopes.add(settledScope);
     };
     for (const d of u.destinations)
       count(
@@ -637,14 +619,14 @@ export function recordManual(s: Studio, v: any) {
         u.accountId + ":tme",
         "manual:" + u.accountId + ":route:tme:" + v.remoteId,
       );
-    for (const t of s.all("targets").filter((t) => t.unitId === u.id))
+    for (const t of s.repo.targetsForUnit(u.id))
       s.save("targets", {
         ...t,
         ...(newer ? observation : {}),
         observations: [...(t.observations || []), observation],
         receipt: u.receipt,
       });
-    for (const e of s.all("exceptions").filter((e) => e.entityId === u.id))
+    for (const e of s.repo.exceptionsByEntityId(u.id))
       s.save("exceptions", { ...e, state: "resolved" });
     s.repo.audit("publish.manual_report", u.id, {
       remoteId: v.remoteId,

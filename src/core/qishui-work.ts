@@ -31,7 +31,7 @@ export function resolveQishuiWork(s:Studio,raw:unknown):QishuiWorkSource{
  const versionWork={title:work.title,alternateTitle:work.alternateTitle,assets:work.assets};
  const cover=(useVersionMetadata?workVersionCover(versionWork,slot):undefined)??work.assets?.cover;
  const actual=useVersionMetadata?work.audioVersions?.find((row:{assetId:string})=>row.assetId===work.assets?.[slot])?.actualLyrics?.text:undefined;
- const lyrics=instrumental?'':actual?cleanLyricText(actual).cleaned:s.lyricService().forWork(work).cleaned;
+ const lyrics=instrumental?'':actual?cleanLyricText(actual).cleaned:s.lyricService().forWork(work,{includeHistory:false}).cleaned;
  if(!instrumental&&!lyrics.trim())throw Error('QISHUI_LYRICS_REQUIRED');
  const source={workId:work.id,artistId:work.artistId,title:useVersionMetadata?workVersionTitle(versionWork,slot):work.title,
   lyrics,instrumental,audio:material(work.assets?.[slot],'audio'),cover:material(cover,'image')};

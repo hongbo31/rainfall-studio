@@ -3,17 +3,17 @@ import { PageHead, useStudio, useStudioRequest } from "../context";
 import LoadingIndicator from "../components/LoadingIndicator";
 import { useCenterQuery } from "../use-center-query";
 import PublicationTaskEditor, { publicationExecutionLabel } from "../components/PublicationTaskEditor";
+import PublicationTaskHistory, { publicationTaskTimeLabel } from "../components/PublicationTaskHistory";
 import PublicationTaskProgress from "../components/PublicationTaskProgress";
 import { planExecutionMessage } from "../plan-execution-labels";
 import { publicationRunActive, publicationTaskNeedsPlanConfirmation, type PublicationTask, type PublicationTaskInput,
-  type PublicationPlan, type PublicationPlanProgress, type PublicationTaskPage, type PublicationTaskRun } from "../../shared/publication-tasks";
+  type PublicationPlanProgress, type PublicationTaskPage } from "../../shared/publication-tasks";
 import "../publication-tasks.css";
 
 const states = {
   pending: "待执行", disabled: "已停用", running: "执行中", waiting: "等待计划",
   action_required: "待处理", completed: "已完成", partial: "部分失败", failed: "失败", stopped: "已停止",
 };
-const logKinds = { task: "任务", plan: "计划", item: "歌曲", step: "步骤", publication: "发布" };
 const reasons: Record<string, string> = {
   PUBLICATION_TASK_ACTIVE: "任务正在执行，请先停止。",
   PUBLICATION_TASK_NOT_ACTIVE: "任务当前没有活动计划，请刷新后重试。",
@@ -34,7 +34,6 @@ const reasons: Record<string, string> = {
   FANQIE_CONFIGURATION_CHANGED: "番茄配置有变，请重新核对账号。",
   FANQIE_RECONCILIATION_REQUIRED: "请核对番茄官网的原投稿记录。",
 };
-const localStamp = (at: string) => new Date(at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
 const details = (value: string) => value.split(" · ").map(part => reasons[part] ?? planExecutionMessage(part)).join(" · ");
 const errorMessage = (error: unknown, fallback: string) => {
   if (!(error instanceof Error)) return fallback;
@@ -51,7 +50,7 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
   const [listPage, setListPage] = useState(1);
   const [editor, setEditor] = useState<{ task?: PublicationTask }>();
   const [deleting, setDeleting] = useState<PublicationTask>();
-  const [recordId, setRecordId] = useState("");
+  const [record, setRecord] = useState<{ taskId: string; runId?: string }>();
   const [expandedTaskId, setExpandedTaskId] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -65,18 +64,16 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
   const readDashboard = useCallback((): Promise<PublicationTaskPage> =>
     call("publicationTasks.page", { query: searchQuery, status, page: listPage, pageSize }),
   [call, listPage, pageSize, searchQuery, status]);
-  const readPlanOptions = useCallback((): Promise<PublicationPlan[]> => call("publicationTasks.plans"), [call]);
-  const readExpandedProgress = useCallback((): Promise<PublicationPlanProgress[]> =>
-    call("publicationTasks.progress", { id: expandedTaskId }), [call, expandedTaskId]);
-  const readHistory = useCallback((): Promise<PublicationTaskRun[]> => call("publicationTasks.history", { id: recordId }), [call, recordId]);
   const dashboardQuery = useCenterQuery(readDashboard,
     { key: `publicationTasks.page:${data.mode}:${searchQuery}:${status}:${listPage}` });
-  const editorPlanOptionsQuery = useCenterQuery(editor ? readPlanOptions : null,
-    { key: `publicationTasks.plans:${data.mode}:${editor?.task?.id ?? "new"}`, interval: 0 });
-  const expandedProgressQuery = useCenterQuery(expandedTaskId ? readExpandedProgress : null,
-    { key: `publicationTasks.progress:${data.mode}:${expandedTaskId}` });
-  const historyQuery = useCenterQuery(recordId ? readHistory : null, { key: `publicationTasks.history:${data.mode}:${recordId}` });
-  const dashboard = dashboardQuery.value, history = historyQuery.value;
+  const dashboard = dashboardQuery.value;
+  const expandedRow = dashboard?.tasks.find(row => row.task.id === expandedTaskId);
+  const recordRun = dashboard?.tasks.find(row => row.task.id === record?.taskId)?.run;
+  const activeRecordRun = recordRun && publicationRunActive(recordRun.state) ? recordRun : undefined;
+  const readExpandedProgress = useCallback((): Promise<PublicationPlanProgress[]> =>
+    call("publicationTasks.progress", { id: expandedTaskId }), [call, expandedTaskId]);
+  const expandedProgressQuery = useCenterQuery(expandedRow ? readExpandedProgress : null,
+    { key: `publicationTasks.progress:${data.mode}:${expandedTaskId}:${expandedRow?.run?.id ?? ""}` });
   useEffect(() => {
     if (dashboard && dashboard.page !== listPage) setListPage(dashboard.page);
   }, [dashboard, listPage]);
@@ -160,7 +157,7 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
                     call("publicationTasks.toggle", { id: task.id, expectedRevision: task.revision, enabled: !task.enabled }))}>
                     {task.enabled ? "停用" : "启用"}
                   </button>
-                  <button type="button" onClick={() => setRecordId(task.id)}>记录</button>
+                  <button type="button" onClick={() => setRecord({ taskId: task.id, runId: run?.id })}>记录</button>
                   <button type="button" disabled={locked || taskIsActive} onClick={() => { setError(""); setDeleting(task); }}>删除</button>
                 </div></td>
               </tr>
@@ -168,7 +165,7 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
                 <section id={panelId} className="publication-task-plans" aria-label={`${task.title}的关联计划`}>
                   <div className="publication-task-plans-head">
                     <h3>{run ? taskIsActive ? "本次执行" : "最近一次执行" : "关联计划"}</h3>
-                    {run && <time dateTime={run.startedAt}>{localStamp(run.startedAt)}</time>}
+                    {run && <time dateTime={run.startedAt}>{publicationTaskTimeLabel(run.startedAt)}</time>}
                   </div>
                   {currentPlanProgress ? <PublicationTaskProgress plans={currentPlanProgress} formatIssue={details}
                     openPlan={browser ? undefined : id => go("plans", id)} /> :
@@ -196,9 +193,6 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
       {dashboard && !dashboard.total && <p role="status" className="publication-task-empty">{searchQuery || status ? "没有符合条件的任务" : "暂无任务"}</p>}
     </section>
     {editor && <PublicationTaskEditor key={editor.task?.id ?? "new"} initial={editor.task}
-      plans={editorPlanOptionsQuery.value ?? []} plansLoading={editorPlanOptionsQuery.loading}
-      plansError={editorPlanOptionsQuery.error ? errorMessage(editorPlanOptionsQuery.error, "读取计划失败") : undefined}
-      onRetryPlans={() => void editorPlanOptionsQuery.refresh()}
       busy={busy} error={error} onSave={save} onClose={() => { setEditor(undefined); setError(""); }} />}
     {deleting && <div className="plan-modal-backdrop"><section role="dialog" aria-modal="true" aria-label="删除任务" className="plan-confirm">
       <h2>删除任务</h2><p>确认删除「{deleting.title}」？</p>
@@ -209,26 +203,9 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
           setDeleting(undefined);
         })}>确认删除</button>
       </div></section></div>}
-    {!!recordId && <div className="plan-modal-backdrop"><section role="dialog" aria-modal="true" aria-label="执行记录" className="plan-editor scroll-panel">
-      <div className="section-title"><h2>执行记录</h2><button type="button" onClick={() => setRecordId("")}>关闭</button></div>
-      <div className="scroll-panel-body">
-      {!!historyQuery.error && <p role="alert">{errorMessage(historyQuery.error, "执行记录读取失败")}</p>}
-      {historyQuery.loading && <p role="status"><LoadingIndicator label="正在读取记录…" /></p>}
-      {history?.length === 0 && <p role="status">暂无执行记录</p>}
-      {history?.map((run, index) => <details key={run.id} open={index === 0 ? true : undefined}>
-        <summary>{localStamp(run.startedAt)} · {run.source === "manual" ? "手动" : "定时"} · {states[run.state]}</summary>
-        {run.snapshot?.prepareContract !== undefined && <p>是否签署合同 · {run.snapshot.prepareContract ? "是" : "否"}</p>}
-        <ol className="publication-task-log">
-          {run.logs.map((log, index) => <li key={log.id ?? index}><time dateTime={log.at}>{localStamp(log.at)}</time>
-            <small className="publication-task-log-kind">{logKinds[log.kind ?? "task"]}</small>
-            <span>{details(log.detail)}</span></li>)}
-        </ol>
-        {!browser && run.linked.length > 0 && <div className="publication-task-actions">
-          {run.linked.map(link => <button type="button" key={link.id}
-            onClick={() => go("plans", link.id)}>{run.plans.find(plan => plan.id === link.planId)?.title ?? "查看关联计划"}</button>)}
-        </div>}
-      </details>)}
-      </div>
-    </section></div>}
+    {record && <PublicationTaskHistory key={`${data.mode}:${record.taskId}`} taskId={record.taskId}
+      initialRunId={record.runId} activeRun={activeRecordRun}
+      states={states} formatDetail={details} formatError={errorMessage}
+      openPlan={browser ? undefined : id => go("plans", id)} onClose={() => setRecord(undefined)} />}
   </div>;
 }

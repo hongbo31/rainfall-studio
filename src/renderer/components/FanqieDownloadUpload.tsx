@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { defaultFanqieDirectoryPreferences, fanqieDirectoryPreferencesSchema, fanqieDownloadIssues, isFanqieDownloadActive,
+  isFanqieDownloadItemSettled, isFanqieRecycledRejection,
   type FanqieDownloadBatch, type FanqieDownloadBatchItem, type FanqieDownloadPreview, type FanqieSignatureStage } from "../../shared/fanqie-downloads";
 import FanqieBatchFields, { type FanqieBatchDraft } from "./FanqieBatchFields";
 import { rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
@@ -55,6 +56,8 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
   const [error, setError] = useState("");
   const flight = useRef(false);
   const running = busy || batch?.state === "uploading";
+  const completed = batch?.state === "complete" && !batch.issue && batch.items.every(isFanqieDownloadItemSettled) &&
+    batch.items.some(item => item.state === "uploaded");
 
   useEffect(() => {
     let current = true;
@@ -195,6 +198,24 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
       setError(cause instanceof Error ? cause.message : issueText("FANQIE_DIAGNOSTICS_OPEN_FAILED"));
     }
   };
+  const openSigningWindow = async () => {
+    if (!batch?.signingWindowRequired || flight.current) return;
+    flight.current = true;
+    setBusy(true);
+    setError("");
+    onBusy(true);
+    try {
+      const reply = await window.rainfall.fanqieUpload("openDownloadSigning", { accountId, batchId: batch.id });
+      if (!reply.ok) throw Error(uploadErrorText(reply.error.code, reply.error.message));
+      setBatch(reply.value);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "未能打开番茄签约窗口。");
+    } finally {
+      flight.current = false;
+      setBusy(false);
+      onBusy(false);
+    }
+  };
 
   return <>
     <form onSubmit={event => {
@@ -246,12 +267,13 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
     {!busy && batch && <section aria-label="最近一批投稿">
       <div className="section-title fanqie-download-heading">
         <h3>最近一批投稿</h3>
+        {batch.signingWindowRequired && <button type="button" disabled={running} onClick={() => void openSigningWindow()}>打开签约窗口</button>}
         {batch.hasDiagnostics && <button type="button" disabled={running} onClick={() => void showDiagnostics()}>打开执行日志</button>}
       </div>
-      <p role="status">{cleanupBatch ? "下载文件待回收" : signature?.title ?? batchStatus[batch.state]}</p>
+      <p role="status">{cleanupBatch ? "下载文件待回收" : completed ? "本次已完成" : signature?.title ?? batchStatus[batch.state]}</p>
       {batch.cleanupPending && <p role="status">{issueText("FANQIE_DOWNLOAD_CLEANUP_PENDING")}</p>}
       {batch.round !== undefined && <p className="muted">第 {batch.round} 批 · {batch.remaining ?? 0} 首待处理</p>}
-      {signature?.hint && !batch.issue && <p className="muted">{signature.hint}</p>}
+      {signature?.hint && !batch.issue && !batch.signingWindowRequired && <p className="muted">{signature.hint}</p>}
       {batch.issue && <p className="notice" role="alert">
         {issueText(batch.issue)}
         {batch.issue === "FANQIE_COVER_READBACK_REQUIRED" && batch.items.some(item => item.state === "needs_review") && <>
@@ -261,7 +283,7 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
       <ul className="fanqie-download-list" aria-label="投稿结果" tabIndex={0}>
         {batch.items.map(item => <li key={item.id}>
           <strong>{item.title}</strong><span>{item.singer}</span>
-          <small>{item.round ? `第 ${item.round} 批 · ` : ""}{item.officialStatus ?? itemStatus[item.state]}{item.workId ? ` · 作品 ID ${item.workId}` : ""}</small>
+          <small>{item.round ? `第 ${item.round} 批 · ` : ""}{isFanqieRecycledRejection(item) ? "番茄已拒绝 · 已回收" : item.officialStatus ?? itemStatus[item.state]}{item.workId ? ` · 作品 ID ${item.workId}` : ""}</small>
           {item.issue && <small>{issueText(item.issue, item.title, item.state, item.singer)}</small>}
           {reconcileBatch && item.state === "needs_review" && item.issue === "FANQIE_AUDIO_JOB_PENDING" &&
             <button type="button" disabled={!consent || running} onClick={() => void run(item)}>官网确认未投稿并重试</button>}

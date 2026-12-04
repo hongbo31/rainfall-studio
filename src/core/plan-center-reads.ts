@@ -1,5 +1,5 @@
 import { isPlanCenterDefinition, planRunBlocksDeletion,
-  planDashboardPageSize, type PlanCenterHistory, type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun, type PlanCenterRunDetail,
+  planDashboardPageSize, planHistoryPageSize, type PlanCenterHistory, type PlanCenterHistoryPage, type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun, type PlanCenterRunDetail,
   type PlanDashboardPage, type PlanDashboardRow, type PlanRunSummary } from '../shared/plan-center';
 import { isLocalPublicationWorkflow } from '../shared/plan-workflow-graph';
 import { planMaterialPreview } from './plan-center-assets';
@@ -13,10 +13,17 @@ import { fanqieDirectoryCleanupStatus, fanqieDirectoryDiagnostics } from './plan
 import { refreshPlanArtist } from './plan-workflow';
 import { listWorkflowPublications, readWorkflowPublication } from './plan-workflow-publication';
 import { providerTextService } from './provider-plan-text';
+import { preparePublicationFileVerification } from './publication-file-verification';
+import type { PlanArchiveCheckpoint } from './download-archive';
 import type { Studio } from './studio';
 
 function runSummary({ id, state, source, createdAt, stopRequested }: PlanCenterRun): PlanRunSummary {
   return { id, state, source, createdAt, stopRequested };
+}
+
+function historySummary(run: PlanCenterRun, completed: ReadonlyMap<string, number>): PlanCenterHistory['runs'][number] {
+  return { ...runSummary(run), count: run.snapshot.count, completed: completed.get(run.id) ?? 0,
+    local: isLocalPublicationWorkflow(run.snapshot.workflow?.graph) };
 }
 
 function newestFirst(runs: PlanCenterRun[]) {
@@ -83,8 +90,12 @@ export function readPlanHistory(store: CenterStore, id: string): PlanCenterHisto
     if (item.state === 'completed') completed.set(item.runId, (completed.get(item.runId) ?? 0) + 1);
   }
   const legacy = store.all('migration').at(-1)?.entries.find(entry => entry.planId === id);
-  return { runs: runs.map(run => ({ ...runSummary(run), count: run.snapshot.count, completed: completed.get(run.id) ?? 0,
-    local: isLocalPublicationWorkflow(run.snapshot.workflow?.graph) })), legacyHistory: legacy?.history ?? {} };
+  return { runs: runs.map(run => historySummary(run, completed)), legacyHistory: legacy?.history ?? {} };
+}
+
+export function readPlanHistoryPage(store: CenterStore, id: string, page: number): PlanCenterHistoryPage {
+  const { runs, completed, ...result } = store.historyPage(id, page, planHistoryPageSize);
+  return { ...result, pageSize: planHistoryPageSize, runs: runs.map(run => historySummary(run, completed)) };
 }
 
 export function readPlanExecutionStatus(s: Studio, runs: PlanCenterRun[], items: PlanCenterItem[], selected?: PlanCenterRun) {
@@ -129,8 +140,42 @@ export function readPlanRunDetail(s: Studio, store: CenterStore, runId: string):
   const fanqieDiagnostics = s.mode === 'production' && !!fanqieDirectoryDiagnostics(s.root, run);
   const catalog = execution.publication.length ? planCatalog(s.repo) : undefined;
   const stageAttempts=store.all('stage',scope).map(attempt=>({...attempt,observations:attempt.observations?.map(observation=>({...observation,evidenceId:redactPlanEvidenceId(observation.evidenceId)}))}));
-  return { run, items, execution, fanqieCleanup, fanqieDiagnostics, stageAttempts, publishAttempts: store.all('publish', scope),
+  const executionNumber = run.source === 'publication_task' ? undefined : store.runExecutionNumber(runId, run);
+  return { run, executionNumber, items, execution, fanqieCleanup, fanqieDiagnostics, stageAttempts, publishAttempts: store.all('publish', scope),
     catalog };
+}
+
+export async function readPlanRunDetailWithVerifiedAssets(
+  s: Studio, runId: string, checkpoint: PlanArchiveCheckpoint = async step => step(),
+) {
+  const startedAt = performance.now();
+  const repo = s.repo;
+  const store = new CenterStore(repo);
+  const checkedStep: PlanArchiveCheckpoint = step => checkpoint(() => {
+    if (s.closing || s.repo !== repo) throw Error('WORKSPACE_CHANGED');
+    return step();
+  });
+  const productionFlowService = s.productionFlowService.bind(s);
+  const verify = async () => {
+    const proof = await preparePublicationFileVerification(s, checkedStep, view => {
+      // Lazy recovery must use the workspace's service, including its cache.
+      view.productionFlowService = productionFlowService;
+      return readPlanRunDetail(view, store, runId);
+    }, { maxRounds: 4 });
+    return checkedStep(proof.recheck);
+  };
+  try {
+    await checkedStep(() => s.planCenterService());
+    try {
+      return await verify();
+    } catch (error) {
+      // The run may have advanced or a file may have been replaced during hashing.
+      if (s.closing || !(error instanceof Error) || error.message !== 'PUBLICATION_PREPARATION_CHANGED') throw error;
+      return await verify();
+    }
+  } finally {
+    s.recordCorePerformancePhase('planCenter.runDetail.fileVerification', startedAt);
+  }
 }
 
 function redactPlanEvidenceId(value:string) {

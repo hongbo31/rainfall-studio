@@ -8,6 +8,7 @@ import test from "node:test";
 import { compileFunction } from "node:vm";
 import { chromium, expect } from "@playwright/test";
 import { build } from "esbuild";
+import yauzl from "yauzl";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
 const { outputFiles } = await build({
@@ -37,6 +38,27 @@ function setup(t, mode = "production") {
 function json(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(data));
+}
+
+function firstWorksheet(bytes) {
+  return new Promise((resolve, reject) => yauzl.fromBuffer(bytes, { lazyEntries: true }, (error, zip) => {
+    if (error) return reject(error);
+    zip.on("error", reject);
+    zip.on("end", () => reject(Error("Missing worksheet")));
+    zip.on("entry", entry => {
+      if (entry.fileName !== "xl/worksheets/sheet1.xml") return zip.readEntry();
+      zip.openReadStream(entry, async (error, stream) => {
+        if (error) return reject(error);
+        try {
+          const chunks = [];
+          for await (const chunk of stream) chunks.push(chunk);
+          resolve(Buffer.concat(chunks).toString("utf8"));
+        } catch (error) { reject(error); }
+        finally { zip.close(); }
+      });
+    });
+    zip.readEntry();
+  }));
 }
 
 test("Fanqie receipts join across directory, direct and planned uploads and retain their upload day when the status changes", async t => {
@@ -90,6 +112,11 @@ test("Fanqie receipts join across directory, direct and planned uploads and reta
   });
   assert.equal((await read({ title: "晚风归来" })).total, 2);
   assert.equal((await read({ day: "2026-11-25" })).rows[0].accountName, "发行账号乙");
+  const byId = await read({ platform: "fanqie", officialWorkId: ` ${firstId} `, accountId });
+  assert.deepEqual(byId.rows.map(row => [row.title, row.officialWorkId]), [[first.title, firstId]]);
+  assert.equal((await read({ platform: "fanqie", officialWorkId: firstId, accountId: otherId })).total, 0);
+  assert.equal((await read({ platform: "fanqie", officialWorkId: firstId.slice(0, -1) })).total, 0);
+  assert.equal((await read({ platform: "fanqie", accountId: otherId })).total, 1);
   assert.equal((await read({ day: "2026-11-27", page: 2 })).rows.length, 0);
   assert(!JSON.stringify(await read()).includes(root));
 
@@ -250,8 +277,8 @@ test("client Tencent receipts resolve only the unified task for the same submiss
   assert.equal((await read({ platform: "kugou", singer: "不匹配歌手" })).total, 0);
 });
 
-test("unfiltered publication history pages keep exact ordering while selecting only the requested top rows", async t => {
-  const { repo, setting, read } = setup(t);
+test("publication history exports all filtered pages in the same order", async t => {
+  const { studio, repo, setting, read } = setup(t);
   const accountId = randomUUID();
   repo.save("accounts", { id: accountId, provider: "qishui", name: "汽水账号" });
   const count = 123;
@@ -269,6 +296,15 @@ test("unfiltered publication history pages keep exact ordering while selecting o
   assert.deepEqual(pages.map(page => page.rows.length), [50, 50, 23]);
   assert.deepEqual(titles, Array.from({ length: count }, (_, index) =>
     `合成分页歌名 ${String(count - index - 1).padStart(3, "0")}`));
+  const criteria = { title: "合成分页歌名 0", platform: "qishui", accountId };
+  const exported = await studio.call("publish.history.export", criteria);
+  assert.equal(exported.rowCount, 100);
+  assert.match(exported.fileName, /\.xlsx$/u);
+  const xml = await firstWorksheet(Buffer.from(exported.contentsBase64, "base64"));
+  assert.equal([...xml.matchAll(/<row\b/gu)].length, 101);
+  assert.deepEqual([...xml.matchAll(/>合成分页歌名 (\d\d\d)</gu)].map(match => match[1]),
+    titles.filter(title => title.includes(criteria.title)).map(title => title.slice(-3)));
+  assert.equal((await studio.call("publish.history.export", { ...criteria, accountId: randomUUID() })).rowCount, 0);
 });
 
 test("publication history timestamps preserve Shanghai time for ISO and epoch values", async t => {
@@ -308,10 +344,40 @@ test("publication history timestamps preserve Shanghai time for ISO and epoch va
     values.map(([title, , day, time, source]) => [title, day, time, source]).sort((a, b) => a[0].localeCompare(b[0])));
 });
 
+test("Migu history merges a stored receipt with legacy confirmed titles for the same batch", async t => {
+  const { root, studio, repo, setting, read } = setup(t);
+  const accountId = randomUUID(), otherId = randomUUID();
+  repo.save("accounts", { id: accountId, provider: "migu", name: "咪咕甲" });
+  repo.save("accounts", { id: otherId, provider: "migu", name: "咪咕乙" });
+  const directory = path.join(root, "production", "migu-publication");
+  const startedAt = "2026-11-26T16:00:00.000Z", uploadedAt = "2026-11-26T16:03:00.000Z";
+  json(path.join(directory, `${accountId}.status.json`), {
+    state: "partial_failed", startedAt, finishedAt: "2026-11-26T16:05:00.000Z",
+    publishedTitles: ["已经投稿"], failedTitles: ["被拒绝"],
+  });
+  json(path.join(directory, `${randomUUID()}.plan-status.json`), { accountId: otherId, status: {
+    state: "completed", startedAt, finishedAt: uploadedAt, publishedTitles: ["计划投稿"], failedTitles: [],
+  } });
+  setting(`migu-upload-history:${accountId}:${startedAt}`, { accountId, startedAt, uploadedAt, titles: ["已经投稿"] });
+  const history = await read({ platform: "migu", accountId, day: "2026-11-27" });
+  assert.equal(history.total, 1);
+  assert.deepEqual(history.rows.map(row => [row.title, row.platform, row.time]), [["已经投稿", "migu", "00:03:00"]]);
+  const exported = await studio.call("publish.history.export", { platform: "migu", accountId });
+  const worksheet = await firstWorksheet(Buffer.from(exported.contentsBase64, "base64"));
+  assert.deepEqual([...worksheet.matchAll(/<t[^>]*>([^<]*)<\/t>/gu)].slice(0, 3).map(match => match[1]),
+    ["歌曲", "发布平台", "上传时间（北京时间）"]);
+  assert.equal(exported.rowCount, 1);
+  assert.deepEqual((await read({ platform: "migu", accountId: otherId })).rows.map(row => row.title), ["计划投稿"]);
+  assert.equal((await read({ platform: "fanqie" })).total, 0);
+});
+
 test("the browser dashboard refreshes confirmed uploads and combines independent search fields", async t => {
   const { root, studio, repo, setting } = setup(t);
   const accountId = randomUUID(), runId = randomUUID();
   repo.save("accounts", { id: accountId, provider: "fanqie", name: "番茄账号" });
+  const miguId = randomUUID();
+  repo.save("accounts", { id: miguId, provider: "migu", name: "咪咕账号" });
+  setting(`migu-upload-history:${miguId}:${now}`, { accountId: miguId, startedAt: now, uploadedAt: now, titles: ["咪咕的歌"] });
   setting("plan-center:run:" + runId, { id: runId, snapshot: { workflowSnapshot: { template: { name: "疗愈_民谣" } } } });
   const addSong = (id, title, date, singer, stage, withEngine) => setting("plan-fanqie:" + randomUUID(), {
     state: "uploaded", accountId, ...(withEngine ? { runId } : {}), workId: randomUUID(), updatedAt: now, singer,
@@ -326,6 +392,11 @@ test("the browser dashboard refreshes confirmed uploads and combines independent
     <link rel="stylesheet" href="/assets/app.css"></head><body><div id="root"></div>
     <script type="module" src="/assets/app.js"></script></body></html>`);
   const historyFreshRequests = [];
+  const workIdCalls = [];
+  const emptyProgress = { accountId, runId, total: 3, checked: 0, filled: 0,
+    notFound: 0, needsReview: 0, failed: 0, issues: [] };
+  let progress = null;
+  let lookupStatusError;
   let resolveManualRefresh;
   const manualRefreshObserved = new Promise(resolve => { resolveManualRefresh = resolve; });
   const server = startBrowserStudio(ui, {
@@ -333,8 +404,21 @@ test("the browser dashboard refreshes confirmed uploads and combines independent
       assert.equal(channel, "rainfall:call");
       if (method === "runtime") return { ok: true, value: {} };
       if (method === "publish.history") {
-        historyFreshRequests.push(input?.fresh ?? false);
+        historyFreshRequests.push({ fresh: input?.fresh ?? false, title: input?.title });
         if (input?.fresh === true) resolveManualRefresh();
+      }
+      if (method.startsWith("fanqie.workIds.")) {
+        assert.deepEqual(input, { accountId });
+        const action = method.split(".").at(-1);
+        workIdCalls.push(action);
+        if (action === "status" && lookupStatusError)
+          return { ok: false, error: { code: lookupStatusError, message: "工作区状态已变化" } };
+        if (action === "start") progress = progress
+          ? { ...emptyProgress, phase: "completed", total: 0 }
+          : { ...emptyProgress, phase: "login_required" };
+        if (action === "resume") progress = { ...emptyProgress, phase: "running", currentTitle: "窗边有风" };
+        if (action === "stop") progress = { ...emptyProgress, phase: "stopped", checked: 1, filled: 1 };
+        return { ok: true, value: action === "openLogin" ? undefined : progress };
       }
       return { ok: true, value: await studio.call(method, input) };
     },
@@ -349,7 +433,30 @@ test("the browser dashboard refreshes confirmed uploads and combines independent
   await page.getByRole("button", { name: /数据看板/ }).click();
   const history = page.getByRole("region", { name: "歌曲上传记录" });
   await expect(history.getByRole("status")).toHaveText("共 3 条上传记录");
-  assert.equal(historyFreshRequests[0], false, "initial dashboard load should use the bounded automatic cache");
+  await expect(history.getByLabel("发布平台", { exact: true })).toHaveValue("fanqie");
+  const exportButton = history.getByRole("button", { name: "导出查询结果", exact: true });
+  await history.getByLabel("账号", { exact: true }).selectOption(accountId);
+  await history.getByLabel("作品ID", { exact: true }).fill("7619704199712094351");
+  await expect(history.getByRole("status")).toHaveText("共 1 条上传记录");
+  await expect(history.getByText("窗边有风", { exact: true })).toBeVisible();
+  const downloaded = page.waitForEvent("download");
+  await exportButton.click({ timeout: 5_000 });
+  const download = await downloaded;
+  assert.match(download.suggestedFilename(), /\.xlsx$/u);
+  const exportedSheet = await firstWorksheet(fs.readFileSync(await download.path()));
+  assert.match(exportedSheet, /t="inlineStr"><is><t[^>]*>7619704199712094351<\/t>/u);
+  assert.match(exportedSheet, /窗边有风/u);
+  assert.doesNotMatch(exportedSheet, /昨日微雨|咪咕的歌/u);
+  await history.getByLabel("发布平台", { exact: true }).selectOption("migu");
+  await expect(history.getByRole("button", { name: "作品ID获取", exact: true })).toHaveCount(0);
+  await expect(history.getByLabel("账号", { exact: true })).toHaveValue("");
+  await expect(history.getByRole("columnheader")).toHaveText(["歌曲", "发布平台", "上传时间（北京时间）"]);
+  await expect(history.getByText("咪咕的歌", { exact: true })).toBeVisible();
+  await expect(history.getByLabel("作品ID", { exact: true })).toHaveCount(0);
+  await history.getByRole("button", { name: "清空筛选", exact: true }).click();
+  await expect(history.getByLabel("发布平台", { exact: true })).toHaveValue("fanqie");
+  await expect(history.getByRole("status")).toHaveText("共 3 条上传记录");
+  assert.equal(historyFreshRequests[0].fresh, false, "initial dashboard load should use the bounded automatic cache");
   await expect(history.getByRole("rowheader", { name: "2026-11-26" })).toBeVisible();
   await expect(history.getByRole("rowheader", { name: "2026-11-27" })).toBeVisible();
   await history.getByRole("button", { name: "刷新记录", exact: true }).click();
@@ -367,6 +474,60 @@ test("the browser dashboard refreshes confirmed uploads and combines independent
   await expect(history.getByText("刚上传的一首歌", { exact: true })).toBeVisible();
   await history.getByLabel("歌名", { exact: true }).fill("不存在的歌");
   await expect(history.getByText("当前筛选暂无上传记录")).toBeVisible();
+
+  await history.getByRole("button", { name: "作品ID获取", exact: true }).click();
+  const lookup = page.getByRole("dialog", { name: "番茄音乐作品ID获取", exact: true });
+  const begin = lookup.getByRole("button", { name: "开始获取", exact: true });
+  await expect(lookup.getByLabel("番茄账号", { exact: true })).toHaveValue("");
+  await expect(lookup.getByRole("option")).toHaveText(["选择番茄账号", "番茄账号"]);
+  await expect(begin).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(lookup).toHaveCount(0);
+  assert.deepEqual(workIdCalls, []);
+
+  await history.getByRole("button", { name: "作品ID获取", exact: true }).click();
+  await lookup.getByLabel("番茄账号", { exact: true }).selectOption(accountId);
+  await expect(begin).toBeEnabled();
+  await begin.click();
+  await lookup.getByRole("button", { name: "打开专属登录窗口", exact: true }).click();
+  await lookup.getByRole("button", { name: "登录后继续", exact: true }).click();
+  await expect(lookup.getByText("正在查询《窗边有风》", { exact: true })).toBeVisible();
+  lookupStatusError = "WORKSPACE_UNAVAILABLE";
+  await expect(lookup.getByRole("alert")).toHaveText("暂时无法读取最新进度。");
+  await expect(lookup.getByText("正在查询《窗边有风》", { exact: true })).toBeVisible();
+  lookupStatusError = undefined;
+  progress = { ...progress, checked: 2, filled: 1, needsReview: 1,
+    issues: [{ title: "昨日微雨", outcome: "needs_review", reason: "FANQIE_WORK_ID_LOCAL_TITLE_AMBIGUOUS" }] };
+  await expect(lookup.getByText("已检查 2 / 3 首", { exact: true })).toBeVisible();
+  await expect(lookup.getByText("昨日微雨", { exact: true })).toBeVisible();
+  await lookup.getByRole("button", { name: "停止获取", exact: true }).click();
+  await expect(lookup.getByText("已停止", { exact: true })).toBeVisible();
+  await lookup.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(history.getByLabel("歌名", { exact: true })).toHaveValue("不存在的歌");
+  await expect.poll(() => historyFreshRequests.some(({ fresh, title }) => fresh && title === "不存在的歌")).toBe(true);
+  await page.setViewportSize({ width: 420, height: 760 });
+  await history.getByRole("button", { name: "作品ID获取", exact: true }).click();
+  await expect(lookup.getByLabel("番茄账号", { exact: true })).toHaveValue("");
+  await lookup.getByLabel("番茄账号", { exact: true }).selectOption(accountId);
+  await expect(lookup.getByText("已停止", { exact: true })).toBeVisible();
+  await lookup.getByRole("button", { name: "重新获取", exact: true }).click();
+  await expect(lookup.getByText("该账号没有待获取作品ID的上传记录。", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(lookup).toHaveCount(0);
+
+  progress = { ...emptyProgress, phase: "running", currentTitle: "窗边有风" };
+  await history.getByRole("button", { name: "作品ID获取", exact: true }).click();
+  await lookup.getByLabel("番茄账号", { exact: true }).selectOption(accountId);
+  await expect(lookup.getByText("正在获取", { exact: true })).toBeVisible();
+  lookupStatusError = "WORKSPACE_CHANGED";
+  await expect(lookup.getByRole("alert")).toHaveText("当前工作区已变化，请重新打开数据看板。");
+  await expect(lookup.getByText("正在获取", { exact: true })).toHaveCount(0);
+  await expect(lookup.getByRole("button", { name: "停止获取", exact: true })).toHaveCount(0);
+  const statusReads = workIdCalls.length;
+  await page.clock.fastForward(5_000);
+  assert.equal(workIdCalls.length, statusReads, "an invalidated workspace stops polling");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(workIdCalls.filter(action => action !== "status"), ["start", "openLogin", "resume", "stop", "start"]);
 
   await expect(page.getByText("CSV 指标报表", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "＋ 导入 CSV 报表" })).toHaveCount(0);

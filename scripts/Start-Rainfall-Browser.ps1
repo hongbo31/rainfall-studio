@@ -6,6 +6,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'Browser-ArtifactRetention.ps1')
+. (Join-Path $PSScriptRoot 'Build-QaArtifactRetention.ps1')
 $workspace = if ($env:RAINFALL_WEB_WORKSPACE) {
     [IO.Path]::GetFullPath($env:RAINFALL_WEB_WORKSPACE, $source)
 } else {
@@ -81,6 +83,7 @@ try {
 # Each launch reads a private snapshot so a rebuild cannot change files an active session uses.
 $snapshot = Join-Path $dependencies ('source-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $snapshot | Out-Null
+New-RainfallBrowserSnapshotMarker -Snapshot $snapshot
 foreach ($name in @('src','assets','scripts','templates','package.json','package-lock.json','tsconfig.json')) {
     Copy-Item -LiteralPath (Join-Path $source $name) -Destination $snapshot -Recurse
 }
@@ -233,7 +236,31 @@ Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 Write-Host "Rainfall data: $env:RAINFALL_DATA_ROOT"
 Write-Host 'Keep this window open while using Rainfall Studio.'
 $process = Start-Process -FilePath $electron -ArgumentList @(('"{0}"' -f $snapshot), '--rainfall-browser', '--rainfall-browser-fresh') `
-    -WorkingDirectory $snapshot -WindowStyle Hidden -Wait -PassThru
+    -WorkingDirectory $snapshot -WindowStyle Hidden -PassThru
+function Invoke-BrowserRetentionSweep {
+    try {
+        Write-Host 'RAINFALL_BROWSER_ARTIFACT_RETENTION_START'
+        $report = Invoke-RainfallBrowserArtifactRetention -Workspace $workspace -CurrentSnapshot $snapshot `
+            -BuildCacheRoot $configuredBuildCache -CurrentBuildFingerprint $buildFingerprint
+        Write-Host "RAINFALL_BROWSER_ARTIFACT_RETENTION $($report | ConvertTo-Json -Compress)"
+        $qaBuildRoot = Join-Path (Split-Path $source -Parent) ((Split-Path $source -Leaf) + '-build')
+        if (Test-Path -LiteralPath $qaBuildRoot -PathType Container) {
+            $qaReport = Invoke-RainfallQaArtifactRetention -BuildRoot $qaBuildRoot
+            Write-Host "RAINFALL_QA_ARTIFACT_RETENTION $($qaReport | ConvertTo-Json -Compress)"
+        }
+    } catch {
+        Write-Warning "Browser artifact retention skipped: $($_.Exception.Message)"
+    }
+}
+$retentionDay = Get-RainfallBeijingRetentionDay
+Invoke-BrowserRetentionSweep
+while (!$process.WaitForExit(30000)) {
+    $today = Get-RainfallBeijingRetentionDay
+    if ($today -ne $retentionDay) {
+        $retentionDay = $today
+        Invoke-BrowserRetentionSweep
+    }
+}
 if ($process.ExitCode -eq 73) {
     throw '作品库正在被另一个 Rainfall Studio 实例使用。请从客户端或右下角托盘选择「退出应用」，然后再双击此 BAT。'
 }

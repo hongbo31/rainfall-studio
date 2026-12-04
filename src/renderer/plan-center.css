@@ -144,31 +144,48 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
   gap: 8px 16px;
 }
 .plan-workflow-basics.has-platform { grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)) 8rem; }
+.plan-workflow-basics.has-migu-template { grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)); }
 .plan-workflow-basics > label { min-width: 0; }
+.plan-workflow-creative-fields { margin-block: 12px; }
 .plan-editor .plan-workflow-builder {
   min-inline-size: 0;
   padding: 12px;
 }
 .plan-workflow-palette {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  display: grid;
   gap: 8px;
   margin-bottom: 12px;
 }
-.plan-workflow-palette > button {
+.plan-workflow-palette-group {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+}
+.plan-workflow-palette-label {
+  min-inline-size: 4.5em;
+  padding-block: 7px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.plan-workflow-palette-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.plan-workflow-palette-actions > button {
   min-height: 32px;
   padding: 5px 10px;
   font-size: 13px;
   line-height: 1.45;
 }
-.plan-workflow-palette > button[aria-disabled="true"] {
+.plan-workflow-palette-actions > button[aria-disabled="true"] {
   cursor: default;
   color: var(--disabled-text);
   background: var(--disabled-bg);
   border-color: var(--line);
 }
-.plan-workflow-palette > .help-note { margin-inline-start: auto; }
+.plan-workflow-palette > .help-note { justify-self: end; }
 .plan-workflow-palette button[draggable="true"], .plan-workflow-port[draggable="true"], .plan-workflow-move { cursor: grab; }
 .plan-workflow-canvas {
   overflow: auto;
@@ -325,11 +342,13 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 .plan-workflow-node-settings .plan-workflow-models { margin-top: 0; }
 .plan-workflow-outputs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 @media (max-width: 860px) {
-  .plan-workflow-basics, .plan-workflow-basics.has-platform { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .plan-workflow-basics, .plan-workflow-basics.has-platform, .plan-workflow-basics.has-migu-template {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
   .plan-workflow-basics > label:first-child { grid-column: 1 / -1; }
 }
 @media (max-width: 480px) {
-  .plan-workflow-editor .form-grid, .plan-workflow-basics, .plan-workflow-basics.has-platform {
+  .plan-workflow-editor .form-grid, .plan-workflow-basics, .plan-workflow-basics.has-platform, .plan-workflow-basics.has-migu-template {
     grid-template-columns: minmax(0, 1fr);
   }
 }

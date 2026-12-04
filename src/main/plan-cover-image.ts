@@ -1,6 +1,7 @@
 import type {ApiCredentials} from './api-credentials';
 import sharp from 'sharp';
 import {COVER_API_IMAGE_MAX_BYTES,COVER_IMAGE_POLICY,coverResolutionSchema} from '../shared/cover-handoff';
+import {platformImageFailure} from '../shared/platform-image';
 
 type ImageTask = {
   requestId: string;
@@ -47,13 +48,11 @@ export function createPlanCoverImageRunner(options:{
         for(const {requestId,profileId,expectedRevision,modelId,manualGeneration} of tasks){
           guard();
           const scope={requestId};
-          const status=await options.credentials.apiCredentialStatus({profileId});
-          if(!status.configured){
-            if(manualGeneration)await rpc('failure',{...scope,unknown:false,reason:'CREDENTIAL_REQUIRED'});
-            continue;
-          }
           let dispatched=false;
           try{
+            const status=await options.credentials.apiCredentialStatus({profileId});
+            guard();
+            if(!status.configured)throw Error(status.failureCode??'CREDENTIAL_REQUIRED');
             const task=await rpc('prepare',scope);
             const bytes=await options.credentials.generatePlanCover({profileId,expectedRevision,...(modelId?{modelId}:{})},task.prompt,async()=>{
               guard();
@@ -68,7 +67,8 @@ export function createPlanCoverImageRunner(options:{
             return;
           }catch(error){
             if(!current())return;
-            const reason=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:'IMAGE_OPERATION_FAILED';
+            const mapped=platformImageFailure(error).code;
+            const reason=mapped==='IMAGE_OPERATION_FAILED'&&error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:mapped;
             if(!manualGeneration&&!dispatched&&['COVER_IMPORT_PENDING','COVER_SCOPE_MISMATCH'].includes(reason))continue;
             const unknown=dispatched&&!/^IMAGE_HTTP_4\d\d$/.test(reason);
             await rpc('failure',{...scope,unknown,reason});

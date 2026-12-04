@@ -1,10 +1,11 @@
 import React, { useState } from "react";
 import { imageApiModels, textProviderBaseUrls, type ApiProfile } from "../../shared/api-profiles";
 import { accountSupportsTarget, type PlatformAccount } from "../../shared/platform-accounts";
-import { PlatformTargetSchema, type PlatformConfiguration, type PlatformTarget } from "../../shared/platform-config";
-import { publicationWorkflowHandler, workflowNodesCatalog, type WorkflowNodeDefinition } from "../../shared/platform-directory";
+import type { PlatformConfiguration, PlatformTarget } from "../../shared/platform-config";
+import { publicationWorkflowHandler, workflowCategoryLabels, workflowNodesCatalog, type WorkflowNodeDefinition } from "../../shared/platform-directory";
 import { imageApiProviders, type ImageApiProvider } from "../../shared/platform-image";
 import { names, PageHead, useStudio } from "../context";
+import { usePublicationPlatforms } from "../use-publication-platforms";
 import ApiSettings from "../components/ApiSettings";
 import ImageGenerationDialog from "../components/ImageGenerationDialog";
 import PlatformAutomationPanel from "../components/PlatformAutomationPanel";
@@ -38,7 +39,7 @@ function PublicationPlatformCard({ node, platform, accounts, configuration }: {
   const accountProvider = defaultAccount?.provider ?? accounts[0]?.provider ?? platform;
   const title = node.label;
   const titleId = "platform-management-" + platform;
-  const supportedStatus = publicationWorkflowHandler(platform) === "qishui"
+  const supportedStatus = platform === "migu" ? "支持目录发布" : publicationWorkflowHandler(platform) === "qishui"
     ? "支持计划工作流发布" : "支持工作流发布";
 
   const saveDefault = async (next: string) => {
@@ -67,7 +68,7 @@ function PublicationPlatformCard({ node, platform, accounts, configuration }: {
   return (
     <article className="panel platform-management-card" aria-labelledby={titleId}>
       <PlatformCardHeader id={titleId} title={title} page={page} openDisabled={saving}
-        status={node.available ? supportedStatus : node.reason ?? "暂不支持工作流发布"}>
+        status={platform === "migu" || node.available ? supportedStatus : node.reason ?? "暂不支持工作流发布"}>
         <button type="button" className="primary" aria-haspopup="dialog" disabled={saving}
           onClick={() => setDebugging(true)}>执行</button>
       </PlatformCardHeader>
@@ -159,7 +160,8 @@ function ImageProviderCard({ provider }: { provider: ImageApiProvider }) {
 }
 
 export default function PlatformManagement() {
-  const { data } = useStudio();
+  const { data, go } = useStudio();
+  const publicationPlatforms = usePublicationPlatforms();
   const [settings, setSettings] = useState<"text" | "image">();
   const accounts: PlatformAccount[] = data.accounts ?? [];
   const configurations: PlatformConfiguration[] = data.platformConfigurations ?? [];
@@ -172,22 +174,19 @@ export default function PlatformManagement() {
 
   return (
     <div className="platform-management">
-      <PageHead title="平台管理" />
+      <PageHead title="平台管理" action={<button type="button" onClick={() => go("accounts", "automation")}>浏览器自动化</button>} />
       <section aria-labelledby="publication-platforms-title">
-        <h2 id="publication-platforms-title">发布平台</h2>
+        <h2 id="publication-platforms-title">{workflowCategoryLabels.publish}</h2>
         <div className="platform-management-grid">
-          {nodes.filter(node => node.kind === "publish").map(node => {
-            const target = PlatformTargetSchema.safeParse(node.id.slice("publish:".length));
-            if (!target.success) return null;
-            const platform = target.data;
-            return <PublicationPlatformCard key={node.id} node={node} platform={platform}
+          {publicationPlatforms.map(({ id: platform, node }) => (
+            <PublicationPlatformCard key={platform} node={node} platform={platform}
               accounts={accounts.filter(account => accountSupportsTarget(account.provider, platform))}
-              configuration={configurations.find(config => config.target === platform)} />;
-          })}
+              configuration={configurations.find(config => config.target === platform)} />
+          ))}
         </div>
       </section>
       <section aria-labelledby="music-platforms-title">
-        <h2 id="music-platforms-title">歌曲生成</h2>
+        <h2 id="music-platforms-title">{workflowCategoryLabels.music}</h2>
         <div className="platform-management-grid">
           {nodes.filter(node => node.kind === "music" && node.id !== sunoChinaNode.id).map(node => {
             const provider = node.id.slice("music:".length);
@@ -199,7 +198,7 @@ export default function PlatformManagement() {
       </section>
       <section aria-labelledby="text-platforms-title">
         <div className="section-title platform-management-section-title">
-          <div><h2 id="text-platforms-title">文本模型</h2>
+          <div><h2 id="text-platforms-title">{workflowCategoryLabels.text}</h2>
             {textDefault && <small className="muted">默认 · {textDefault.label}{textDefault.modelId && ` · ${textDefault.modelId}`}</small>}
           </div>
           {textNodes.some(node => node.available) &&

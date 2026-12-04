@@ -4,6 +4,8 @@ import {randomUUID} from 'node:crypto';
 import sharp from 'sharp';
 import type {Frame,Page} from 'playwright-core';
 import {fanqieOrigin} from '../../shared/fanqie';
+import {recordAutomationFailure} from '../automation-diagnostics';
+import {isOfficialSignInRoute} from '../browser-accounts';
 import {directoryInlineError, directoryPageError} from './directory-validation';
 import {fanqieBrowserFailureCode} from './browser-errors';
 
@@ -111,6 +113,7 @@ type SigningError = {code:typeof signingErrorCodes[number];region?:SigningRegion
 type SigningDiagnostics = {width:number;height:number;regions:SigningRegion[];events:SigningError[]};
 type SigningCapture = {scope:SigningScope;region?:SigningRegion};
 type ScreenshotEvidence = {signing?:SigningCapture;alert?:PageErrorRegion};
+type CapturedPage = {bytes?:Buffer;screenshot?:string;screenshotPath?:string;screenshotMode?:string;screenshotReason?:string};
 type PageWatcher = {references:number;flush:()=>Promise<void>;stop:()=>void};
 const activeWrites=new Map<string,Promise<void>>();
 function traceKey(file:string){const resolved=path.resolve(file);return process.platform==='win32'?resolved.toLowerCase():resolved;}
@@ -306,8 +309,9 @@ function safeDetails(details?:FanqieDirectoryTraceDetails){
   if(Object.keys(counts).length)return counts;
 }
 
-function safeFailure(error:unknown) {
+function safeFailure(error:unknown,restrictedCode?:string) {
   if (!(error instanceof Error)) return {name:'UnknownError',message:'非 Error 异常'};
+  if(restrictedCode)return {name:error.name==='TimeoutError'?'TimeoutError':'Error',message:restrictedCode};
   const cause=error.cause instanceof Error?error.cause:undefined;
   const rawMessage=cause?`${error.message}；${cause.name}: ${cause.message}`:error.message;
   const browserCode=/\bnet::(ERR_[A-Z0-9_]+)\b/u.exec(rawMessage)?.[1];
@@ -349,6 +353,9 @@ const redactionStyle = `
 async function screenshotStyle(page:Page){
   const captions=await page.locator('body').evaluate((body,{origin,publicLabels,publicErrors,visibleSelectors})=>{
     if(location.protocol!=='https:'||location.origin!==origin)return [];
+    if([...body.querySelectorAll('input')].some(input=>input.checkVisibility()&&(
+      /手机号|验证码|短信验证|密码/u.test(input.placeholder)||['current-password','one-time-code'].includes(input.autocomplete)
+    )))return null;
     const selector='label,h1,h2,h3,h4,button,[role="heading"],[role="button"],'+visibleSelectors;
     const labels=[];
     for(const node of body.querySelectorAll<HTMLElement>(selector)){
@@ -365,6 +372,7 @@ async function screenshotStyle(page:Page){
     }
     return labels;
   },{origin:fanqieOrigin,publicLabels,publicErrors,visibleSelectors},{timeout:1200});
+  if(captions===null)return;
   const rules=captions.slice(0,80).flatMap(({children,index,error,unpositioned,center})=>{
     const text=Number.isInteger(index)?(error?publicErrors:publicLabels)[index]:undefined;
     if(!text||!children.length||!children.every(child=>Number.isSafeInteger(child)&&child>0))return [];
@@ -395,7 +403,8 @@ function screenshotBlock(page?:Page,signing?:SigningScope){
   }
   try{
     const url=new URL(page.url());
-    if(url.protocol==='https:'&&url.origin===fanqieOrigin&&!url.username&&!url.password)return undefined;
+    if(url.protocol==='https:'&&url.origin===fanqieOrigin&&!url.username&&!url.password)
+      return isOfficialSignInRoute(url.href,fanqieOrigin)?'sign-in-page':undefined;
   }catch{}
   return 'non-fanqie-origin';
 }
@@ -587,12 +596,13 @@ export class FanqieDirectoryTrace {
   private readonly folder:string;
   private readonly file:string;
 
-  constructor(folder:string,private readonly mark:(label:string,error?:string)=>void){
+  constructor(folder:string,private readonly mark:(label:string,error?:string)=>void,
+    private readonly automation?:{root:string;runId:string}){
     this.folder=path.resolve(folder);
     this.file=path.join(this.folder,'trace.jsonl');
   }
 
-  private async capture(page:Page|undefined,sequence:number,observedUrl:string|undefined,{signing,alert}:ScreenshotEvidence={}){
+  private async capture(page:Page|undefined,sequence:number,observedUrl:string|undefined,{signing,alert}:ScreenshotEvidence={}):Promise<CapturedPage>{
     const blocked=screenshotBlock(page,signing?.scope);
     if(!page||blocked)return {screenshotReason:blocked};
     let navigated=false;
@@ -605,7 +615,8 @@ export class FanqieDirectoryTrace {
       if(signing){
         bytes=await signingScreenshot(page,signing.scope.url,signing.region);
       }else{
-        const style=await screenshotStyle(page).catch(()=>redactionStyle);
+        const style=await screenshotStyle(page);
+        if(!style)return {screenshotReason:'sign-in-page'};
         const blockedBeforeCapture=screenshotBlock(page);
         if(blockedBeforeCapture)return {screenshotReason:blockedBeforeCapture};
         if(navigated||before!==page.url())return {screenshotReason:'page-navigated'};
@@ -621,7 +632,7 @@ export class FanqieDirectoryTrace {
       const file=path.join(this.folder,screenshot);
       await fs.promises.mkdir(path.dirname(file),{recursive:true});
       await fs.promises.writeFile(file,bytes,{flush:true});
-      return signing?{screenshot,screenshotPath:file,screenshotMode:'redacted-signing-layout'}:{screenshot,screenshotPath:file};
+      return {screenshot,screenshotPath:file,bytes,...(signing?{screenshotMode:'redacted-signing-layout'}:{})};
     }catch{
       return {screenshotReason:screenshotBlock(page,signing?.scope)??'capture-unreadable'};
     }finally{page.off('framenavigated',detectNavigation);}
@@ -634,9 +645,13 @@ export class FanqieDirectoryTrace {
     const write=(activeWrites.get(key)??Promise.resolve()).then(async()=>{
       await fs.promises.mkdir(this.folder,{recursive:true});
       const sequence=await lastSequence(this.file)+1;
-      const image=entry.event==='error'?await this.capture(page,sequence,observedUrl,evidence):undefined;
+      const captured:CapturedPage=entry.event==='error'?await this.capture(page,sequence,observedUrl,evidence):{};
+      const {bytes,...image}=captured;
       await fs.promises.appendFile(this.file,JSON.stringify({at,sequence,round,...entry,...(evidence?.signing?{page:'signing'}:{}),...image})+'\n',
         {encoding:'utf8',flush:true});
+      if(entry.event==='error'&&page&&this.automation){
+        await recordAutomationFailure(this.automation.root,'fanqie',entry.step,{bytes,reason:image.screenshotReason},entry.code,this.automation.runId);
+      }
     });
     const settled=write.catch(()=>{
       try{this.mark('记录番茄操作日志失败','FANQIE_TRACE_WRITE_FAILED');}catch{}
@@ -753,8 +768,11 @@ export class FanqieDirectoryTrace {
             }
           }
         }
-        return this.append(number,{...location,event:phase,code:phase==='error'?operationError(error,signing):undefined,
-          failure:phase==='error'?safeFailure(error):undefined,details:safeDetails(details)},
+        const code=phase==='error'?operationError(error,signing):undefined;
+        const blocked=code&&page?screenshotBlock(page,signing):undefined;
+        const restricted=signing||location.step.startsWith('contract:')||blocked==='sign-in-page'||blocked==='non-fanqie-origin';
+        return this.append(number,{...location,event:phase,code,
+          failure:code?safeFailure(error,restricted?code:undefined):undefined,details:signing?undefined:safeDetails(details)},
           page,signing?{signing:{scope:signing}}:undefined);
       },
       watch:page=>acquire(page,watchers),

@@ -1,5 +1,7 @@
 import { z } from "zod";
 import type { ApiCredentials } from "./api-credentials";
+import { generatedAudioSizeError } from "../shared/music-download";
+import { withProviderAudioDownload } from "./provider-audio-download";
 import {
   FlowSavePlanSchema,
   FlowEnableSchema,
@@ -38,6 +40,7 @@ export function blockedTmePublicationPort(transport: {
   };
 }
 type Options = {
+  stagingDirectory?: string;
   credentials: Pick<
     ApiCredentials,
     "apiCredentialStatus" | "withDeepSeekAdapter" | "withMusicAdapter"
@@ -169,22 +172,21 @@ export function createProductionFlowBroker(o: Options) {
           const assets = [];
           for (const [ordinal, songId] of request.songIds.entries()) {
             const song = songs.find((s: any) => s.id === songId);
-            const audio = await adapter.download(song.audio_url, { retry: true });
-            guard();
-            const asset = await rpc("importAudio", {
-              id,
-              operationId,
-              providerSongId: songId,
-              ordinal,
-              bytes: new Uint8Array(audio.bytes),
-              mime: audio.mime,
-              providerMetadata: {
-                id: song.id,
-                title: song.title ?? null,
-                duration: song.duration ?? null,
-                lyric: song.lyric ?? null,
-              },
-            });
+            const asset = await withProviderAudioDownload(adapter, o.stagingDirectory, song.audio_url, guard,
+              audio => rpc("importAudio", {
+                id,
+                operationId,
+                providerSongId: songId,
+                ordinal,
+                ...audio,
+                providerMetadata: {
+                  id: song.id,
+                  title: song.title ?? null,
+                  duration: song.duration ?? null,
+                  lyric: song.lyric ?? null,
+                },
+              }),
+            );
             guard();
             assets.push(asset);
           }
@@ -243,7 +245,7 @@ export function createProductionFlowBroker(o: Options) {
                 type,
                 status: "failed",
                 assets: [],
-                reason: "ORIGINAL_DOWNLOAD_FAILED",
+                reason: e instanceof Error && e.message === generatedAudioSizeError ? generatedAudioSizeError : "ORIGINAL_DOWNLOAD_FAILED",
               }
             : type === "publication_poll"
               ? { type, status: "failed", reason: "PUBLICATION_QUERY_FAILED" }

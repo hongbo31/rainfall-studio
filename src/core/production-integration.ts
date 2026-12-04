@@ -1,6 +1,4 @@
-import fs from "node:fs";
-import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { importProviderAudio, providerAudioSourceFields } from "./provider-audio-import";
 import { z } from "zod";
 import type { Studio } from "./studio";
 import { ProductionFlowService } from "./production-flow";
@@ -150,9 +148,7 @@ const DownloadSchema = z.strictObject({
   operationId: z.uuid(),
   providerSongId: z.string().min(1).max(500),
   ordinal: z.number().int().min(0).max(1),
-  bytes: z
-    .instanceof(Uint8Array)
-    .refine((b) => b.byteLength > 0 && b.byteLength <= 50 * 1024 * 1024),
+  ...providerAudioSourceFields,
   mime: z.string().max(100),
   providerMetadata: z.strictObject({
     id: z.string().max(500),
@@ -166,48 +162,44 @@ export async function importProductionAudio(
   raw: unknown,
 ): Promise<FlowAsset> {
   if (s.mode !== "production") throw Error("PRODUCTION_REQUIRED");
-  const input = DownloadSchema.parse(raw),
-    { run, operation } = s.productionFlowService().context(input.id);
-  if (
-    run.operationId !== input.operationId ||
-    operation?.id !== input.operationId ||
-    operation?.state !== "dispatching" ||
-    operation.taskType !== "music_assets" ||
-    operation.runId !== run.id ||
-    run.songIds[input.ordinal] !== input.providerSongId ||
-    input.providerMetadata.id !== input.providerSongId
-  )
-    throw Error("ORIGINAL_ASSET_SCOPE");
-  const file = path.join(s.root, "staging", randomUUID() + ".provider-audio");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, input.bytes);
-  try {
-    const asset = await s.importFile(file, "audio_A");
+  const input = DownloadSchema.parse(raw);
+  const verifyScope = () => {
+    const { run, operation } = s.productionFlowService().context(input.id);
+    if (
+      run.operationId !== input.operationId ||
+      operation?.id !== input.operationId ||
+      operation.state !== "dispatching" ||
+      operation.taskType !== "music_assets" ||
+      operation.runId !== run.id ||
+      run.songIds[input.ordinal] !== input.providerSongId ||
+      input.providerMetadata.id !== input.providerSongId
+    ) throw Error("ORIGINAL_ASSET_SCOPE");
+    return { run, operation };
+  };
+  const asset = await importProviderAudio(s, input, verifyScope);
+  const { run, operation } = verifyScope();
     s.locate(asset.id);
-    const mapping = {
-      id: downloadKey(run.id, input.providerSongId),
-      runId: run.id,
-      operationId: operation.id,
-      providerSongId: input.providerSongId,
-      assetId: asset.id,
-      sha256: asset.sha256,
-      ordinal: input.ordinal,
-      providerMetadata: input.providerMetadata,
-      source: "provider_download",
-      at: s.now().toISOString(),
-    };
-    s.save("settings", mapping);
-    s.repo.audit("productionFlow.audio.import", asset.id, {
-      runId: run.id,
-      providerSongId: input.providerSongId,
-    });
-    return {
-      providerSongId: input.providerSongId,
-      assetId: asset.id,
-      sha256: asset.sha256,
-      ordinal: input.ordinal,
-    };
-  } finally {
-    fs.unlinkSync(file);
-  }
+  const mapping = {
+    id: downloadKey(run.id, input.providerSongId),
+    runId: run.id,
+    operationId: operation.id,
+    providerSongId: input.providerSongId,
+    assetId: asset.id,
+    sha256: asset.sha256,
+    ordinal: input.ordinal,
+    providerMetadata: input.providerMetadata,
+    source: "provider_download",
+    at: s.now().toISOString(),
+  };
+  s.save("settings", mapping);
+  s.repo.audit("productionFlow.audio.import", asset.id, {
+    runId: run.id,
+    providerSongId: input.providerSongId,
+  });
+  return {
+    providerSongId: input.providerSongId,
+    assetId: asset.id,
+    sha256: asset.sha256,
+    ordinal: input.ordinal,
+  };
 }

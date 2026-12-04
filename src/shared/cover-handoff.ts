@@ -4,7 +4,7 @@ const coverVariant = z.literal("B");
 export type CoverVariant = z.infer<typeof coverVariant>;
 export function songCoverPrompt(context: {
   title: string;
-  artist: string;
+  artist?: string;
   lyrics: string;
   story?: string;
   genre?: string;
@@ -14,7 +14,8 @@ export function songCoverPrompt(context: {
   const direction = variant === "B"
     ? "这是版本 B。以歌名二的意象为主题，从歌词选择另一个具体场景或道具作为主体，采用独立的构图和色彩。"
     : "";
-  return `为歌曲《${context.title}》独立创作一张无字方形封面。${direction}取材于歌词里的具体场景、动作或道具，按本首情绪决定构图、色彩和媒介，避免通用渐变和套版。无文字、标志或水印。\n艺名：${context.artist}\n故事：${context.story}\n曲风：${context.genre}\n情绪：${context.mood}\n封面风格：${context.coverStyle}\n补充：${brief}\n歌词原文：\n${context.lyrics}`;
+  const artistLine = context.artist ? `艺名：${context.artist}\n` : "";
+  return `为歌曲《${context.title}》独立创作一张无字方形封面。${direction}取材于歌词里的具体场景、动作或道具，按本首情绪决定构图、色彩和媒介，避免通用渐变和套版。无文字、标志或水印。\n${artistLine}故事：${context.story}\n曲风：${context.genre}\n情绪：${context.mood}\n封面风格：${context.coverStyle}\n补充：${brief}\n歌词原文：\n${context.lyrics}`;
 }
 
 export function recordingCoverPrompt(input: {

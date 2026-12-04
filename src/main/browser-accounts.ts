@@ -7,7 +7,7 @@ import { inspectQishuiSession } from "./qishui-session";
 import { inspectPuleSession } from "./pule-session";
 import { puleLoginUrl, puleOrigin, type PuleSessionState } from "../shared/pule-browser";
 import {qishuiOrigin} from '../shared/qishui';
-import { sunoCnOrigin } from "../shared/platform-directory";
+import { platformAccountLoginUrl, sunoCnOrigin } from "../shared/platform-directory";
 import {
   PlatformAccountIdSchema,
   AccountWorkWindowSchema,
@@ -17,9 +17,15 @@ import {
 } from "../shared/platform-accounts";
 import { fanqieChromeLaunchOptions } from "./fanqie/chrome-executable";
 import { windowsChromiumExecutable } from "../shared/host-executable-paths";
-import { capturePuleTaskLogin, openIsolatedPuleTaskWindow, TaskMusicWindows,
-  type LaunchTaskMusicWindow, type TaskMusicWindowOptions, type TaskMusicWindowScope } from "./task-music-windows";
+import { capturePuleTaskLogin, openIsolatedPuleTaskWindow, reportMusicWindowFailure, TaskMusicWindows,
+  type BrowserLoginState, type LaunchTaskMusicWindow, type MusicWindowProvider, type TaskMusicWindowOptions, type TaskMusicWindowScope } from "./task-music-windows";
+import type { AutomationBrowserMode } from "../shared/automation-browser";
 import { repairPuleCreateDisplay } from "./pule-page-recovery";
+import { navigatePlatformPage } from "./browser-navigation";
+import { setQishuiWindowMode } from "./qishui-browser-window";
+import { miguOrigin } from "../shared/migu";
+import { inspectMiguPortalLogin } from "./migu/portal";
+import { miguPortalLoginMarker } from "./migu/portal-page";
 
 export function scopedDirectory(root: string, ...parts: string[]) {
   let directory = root;
@@ -62,7 +68,10 @@ export function launchAccountBrowser(profile: string, provider?: PlatformAccount
   });
 }
 
-const launchTaskMusicWindow: LaunchTaskMusicWindow = async (provider, storageState, headless = false) => {
+type LaunchAccountTaskWindow = (provider: Parameters<LaunchTaskMusicWindow>[0] | "migu", state?: BrowserLoginState,
+  headless?: boolean) => ReturnType<LaunchTaskMusicWindow>;
+
+const launchTaskMusicWindow: LaunchAccountTaskWindow = async (provider, storageState, headless = false) => {
   const browser = await chromium.launch({ ...installedBrowser(), headless, chromiumSandbox: true, timeout: 30_000 });
   try {
     const context = await browser.newContext({ storageState, acceptDownloads: true, viewport: null,
@@ -98,28 +107,71 @@ async function puleTabs(context?: BrowserContext) {
 /** Browser-owned storage stays in the account directory, outside the library and backups. */
 export class PlatformBrowserSessions {
   private readonly contexts = new Map<string, Promise<BrowserContext>>();
+  private readonly contextHeadless = new Map<string, boolean>();
+  private readonly ownedSunoWindows = new Map<Promise<BrowserContext>, number>();
+  private readonly closingSunoProfiles = new Map<string, Promise<void>>();
   private readonly regularMusicTasks = new Set<string>();
+  private readonly miguTasks = new Set<string>();
+  private readonly miguTaskPages = new WeakSet<Page>();
   private readonly puleLoginPages = new WeakSet<Page>();
   private readonly sunoTaskPages = new WeakSet<Page>();
   private readonly taskWindows: TaskMusicWindows;
   private readonly loginReads = new Map<string, ReturnType<typeof capturePuleTaskLogin>>();
 
   constructor(private readonly root: string, private readonly launch = launchAccountBrowser,
-    private readonly launchTask: LaunchTaskMusicWindow = launchTaskMusicWindow) {
-    this.taskWindows = new TaskMusicWindows(async (scope, signal) => scope.provider === "suno_cn"
-      ? this.openSunoTaskWindow(scope.accountId, signal)
-      : openIsolatedPuleTaskWindow(this.launchTask, signal, await this.puleTaskLogin(scope.accountId)));
+    private readonly launchTask: LaunchAccountTaskWindow = launchTaskMusicWindow,
+    private readonly automationMode: () => AutomationBrowserMode | undefined = () => undefined) {
+    this.taskWindows = new TaskMusicWindows(async (scope, signal) => {
+      const mode = this.automationMode();
+      return scope.provider === "suno_cn"
+        ? this.openSunoTaskWindow(scope.accountId, signal, mode)
+        : openIsolatedPuleTaskWindow(this.launchTask, signal, await this.puleTaskLogin(scope.accountId),
+          mode === undefined ? undefined : mode === "background");
+    });
   }
 
-  private async openSunoTaskWindow(accountId: string, signal: AbortSignal) {
-    const alreadyOpen = this.contexts.has(accountId);
-    const context = await this.openContext(accountId, "suno_cn");
+  private async openSunoTaskWindow(accountId: string, signal: AbortSignal, mode?: AutomationBrowserMode) {
+    await this.closingSunoProfiles.get(accountId);
     signal.throwIfAborted();
-    const initial = alreadyOpen ? undefined : context.pages().find(page => !page.isClosed() && page.url() === "about:blank");
-    // Suno's login refresh must be saved in the account's browser profile across executions.
-    const page = initial ?? await openSunoProfileWindow(context);
-    this.sunoTaskPages.add(page);
-    return { page, close: () => page.close() };
+    const alreadyOpen = this.contexts.has(accountId);
+    const pending = this.openMusicContext(accountId, "suno_cn", mode);
+    const background = this.contextHeadless.get(accountId) === true;
+    const tasks = this.ownedSunoWindows.get(pending);
+    if (!alreadyOpen || tasks !== undefined) this.ownedSunoWindows.set(pending, (tasks ?? 0) + 1);
+    let page: Page | undefined;
+    let closing: Promise<void> | undefined;
+    const close = () => closing ??= (async () => {
+      try { await page?.close(); }
+      finally { await this.releaseSunoTaskWindow(accountId, pending); }
+    })();
+    try {
+      const context = await pending;
+      signal.throwIfAborted();
+      const initial = alreadyOpen ? undefined : context.pages().find(tab => !tab.isClosed() && tab.url() === "about:blank");
+      // Suno's login refresh must be saved in the account's browser profile across executions.
+      page = initial ?? await (background ? context.newPage() : openSunoProfileWindow(context));
+      this.sunoTaskPages.add(page);
+      if (mode === "visible") await page.bringToFront();
+      return { page, close, background };
+    } catch (error) {
+      await close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async releaseSunoTaskWindow(accountId: string, pending: Promise<BrowserContext>) {
+    const tasks = this.ownedSunoWindows.get(pending);
+    if (tasks === undefined) return;
+    if (tasks > 1) {
+      this.ownedSunoWindows.set(pending, tasks - 1);
+      return;
+    }
+    this.ownedSunoWindows.delete(pending);
+    if (this.contexts.get(accountId) !== pending) return;
+    const close = pending.then(context => context.close()).catch(() => undefined);
+    this.closingSunoProfiles.set(accountId, close);
+    try { await close; }
+    finally { this.closingSunoProfiles.delete(accountId); }
   }
 
   private async puleTaskLogin(accountId: string) {
@@ -153,9 +205,10 @@ export class PlatformBrowserSessions {
 
   async withPuleHistoryPage<T>(accountId: string, signal: AbortSignal, read: (page: Page) => Promise<T>) {
     signal.throwIfAborted();
+    const headless = this.automationMode() !== "visible";
     const login = await this.puleTaskLogin(accountId);
     if (!login) throw Error("PULE_LOGIN_REQUIRED");
-    const history = await openIsolatedPuleTaskWindow((provider, state) => this.launchTask(provider, state, true), signal, login);
+    const history = await openIsolatedPuleTaskWindow(this.launchTask, signal, login, headless);
     const close = () => history.close().catch(() => undefined);
     const abort = () => { void close(); };
     signal.addEventListener("abort", abort, { once: true });
@@ -256,6 +309,16 @@ export class PlatformBrowserSessions {
     return { ...this.status(accountId), loginState };
   }
 
+  async miguStatus(accountId: string, verifyLogin?: (marker: string) => void) {
+    const context = await this.contexts.get(accountId);
+    const page = context?.pages().find(tab => !tab.isClosed() && !this.miguTaskPages.has(tab) &&
+      tab.url().startsWith(miguOrigin + "/"));
+    const marker = page && await miguPortalLoginMarker(page).catch(() => undefined);
+    if (marker) verifyLogin?.(marker);
+    const loginState: AccountLoginState = marker ? "valid" : "unknown";
+    return { ...this.status(accountId), loginState };
+  }
+
   async qishuiStatus(accountId: string) {
     const status = this.status(accountId);
     const pending = this.contexts.get(accountId);
@@ -285,72 +348,179 @@ export class PlatformBrowserSessions {
     const pending=this.contexts.get(accountId);
     if(pending){
       await(await pending).close();
-      if(this.contexts.get(accountId)===pending)this.contexts.delete(accountId);
+      if(this.contexts.get(accountId)===pending){
+        this.contexts.delete(accountId);
+        this.contextHeadless.delete(accountId);
+      }
     }
   }
 
-  private openContext(accountId: string, provider: PlatformAccount["provider"]) {
+  private openContext(accountId: string, provider: PlatformAccount["provider"], headless = false) {
     const existing = this.contexts.get(accountId);
     if (existing) return existing;
     const profile = accountBrowserDirectory(this.root, accountId);
     const loginRead = this.loginReads.get(accountId);
-    const started = (loginRead ? loginRead.catch(() => undefined).then(() => this.launch(profile, provider)) : this.launch(profile, provider))
+    const launch = () => headless ? this.launch(profile, provider, true) : this.launch(profile, provider);
+    const started = (loginRead ? loginRead.catch(() => undefined).then(launch) : launch())
       .then(context => {
         if (provider === "suno" && fs.existsSync(this.manualLoginMarker(accountId)))
           this.clearManualLoginPending(accountId);
         context.on("close", () => {
-          if (this.contexts.get(accountId) === started) this.contexts.delete(accountId);
+          this.ownedSunoWindows.delete(started);
+          if (this.contexts.get(accountId) === started) {
+            this.contexts.delete(accountId);
+            this.contextHeadless.delete(accountId);
+          }
         });
         return context;
       })
       .catch(error => {
-        if (this.contexts.get(accountId) === started) this.contexts.delete(accountId);
+        if (this.contexts.get(accountId) === started) {
+          this.contexts.delete(accountId);
+          this.contextHeadless.delete(accountId);
+        }
         if (provider === "suno" && fs.existsSync(this.manualLoginMarker(accountId)))
           throw Error("SUNO_STANDARD_BROWSER_CLOSE_REQUIRED", { cause: error });
         throw error;
       });
     this.contexts.set(accountId, started);
+    this.contextHeadless.set(accountId, headless);
     return started;
   }
 
-  async open(account: PlatformAccount, url: string, guard: () => void,artistId?:string) {
+  private openMusicContext(accountId: string, provider: MusicWindowProvider, mode?: AutomationBrowserMode) {
+    const headless = mode === "background";
+    if (this.contexts.has(accountId) && this.contextHeadless.get(accountId) !== headless)
+      throw Error(provider === "yourmusic" ? "PULE_BROWSER_MODE_CONFLICT" : "SUNO_CN_BROWSER_MODE_CONFLICT");
+    return this.openContext(accountId, provider, headless);
+  }
+
+  async open(account: PlatformAccount, url: string, guard: () => void, artistId?: string, qishuiMode: AutomationBrowserMode = "visible") {
     guard();
+    const closing = this.closingSunoProfiles.get(account.id);
+    if (closing) await closing;
+    guard();
+    if (this.miguTasks.has(account.id)) throw Error("MIGU_RUN_BUSY");
     if (this.regularMusicTasks.has(account.id)) throw Error("PULE_ACCOUNT_BUSY");
+    if (this.contextHeadless.get(account.id)) {
+      if (account.provider === "suno_cn") throw Error("SUNO_CN_BROWSER_MODE_CONFLICT");
+      if (account.provider === "yourmusic") throw Error("PULE_BROWSER_MODE_CONFLICT");
+      if (account.provider === "migu") throw Error("MIGU_RUN_BUSY");
+    }
     if (account.provider === "suno") return this.openSunoManualLogin(account, url, guard, artistId);
-    const context = await this.openContext(account.id, account.provider);
+    const pending = this.openContext(account.id, account.provider);
+    if (account.provider === "suno_cn") this.ownedSunoWindows.delete(pending);
+    const context = await pending;
     guard();
     const origin = new URL(url).origin + "/";
     const puleLogin = account.provider === "yourmusic" && url === puleLoginUrl;
+    const sunoTask = account.provider === "suno_cn" && this.taskWindows.usesAccount(account.id);
     const pages = context.pages().filter(tab => !tab.isClosed() && !this.sunoTaskPages.has(tab));
     const existing =
       pages.find((tab) => (tab.url().startsWith(origin) ||
         account.provider === "suno_cn" && tab.url().startsWith(sunoCnOrigin + "/")) &&
         (!puleLogin || tab.url() === url || this.puleLoginPages.has(tab))) ??
-      pages.find(tab => tab.url() === "about:blank");
-    const page = existing ??
-      (account.provider === "suno_cn" && context.pages().some(tab => this.sunoTaskPages.has(tab))
-        ? await openSunoProfileWindow(context) : await context.newPage());
+      (sunoTask ? undefined : pages.find(tab => tab.url() === "about:blank"));
+    const page = existing ?? (sunoTask ? await openSunoProfileWindow(context) : await context.newPage());
     guard();
+    if (account.provider === "qishui") {
+      await setQishuiWindowMode(page, qishuiMode);
+      guard();
+    }
     if (!existing || page.url() === "about:blank")
-      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await navigatePlatformPage(page, url, 20_000, {
+        platform: "ACCOUNT", origin: url === platformAccountLoginUrl(account.provider) ? new URL(url).origin : undefined, guard,
+      });
     guard();
     if (account.provider === "yourmusic" && new URL(page.url()).pathname === "/create")
       await repairPuleCreateDisplay(page, guard);
     guard();
     if (puleLogin) this.puleLoginPages.add(page);
-    await page.bringToFront();
+    if (account.provider !== "qishui" || qishuiMode === "visible") await page.bringToFront();
     return {
       ...this.status(account.id),
       workWindow: this.workWindow(account,artistId,true),
       ...(account.provider === "qishui" ? { qishuiState: await inspectQishuiSession(page) } : {}),
       ...(account.provider === "yourmusic" ? { puleState: await inspectPuleSession(page) } : {}),
+      ...(account.provider === "migu" ? await this.miguStatus(account.id) : {}),
     };
   }
 
-  async withPulePage<T>(accountId: string, signal: AbortSignal, run: (page: Page) => Promise<T>) {
+  async withMiguPage<T>(accountId: string, signal: AbortSignal, run: (page: Page) => Promise<T>) {
+    if (this.miguTasks.has(accountId)) throw Error("MIGU_RUN_BUSY");
+    signal.throwIfAborted();
+    const visible = this.automationMode() === "visible";
+    const canonical = this.contexts.get(accountId);
+    if (visible && this.contextHeadless.get(accountId)) throw Error("MIGU_RUN_BUSY");
+    this.miguTasks.add(accountId);
+    let context: BrowserContext | undefined;
+    let page: Page | undefined;
+    let closeIsolated: (() => Promise<void>) | undefined;
+    let closing: Promise<void> | undefined;
+    const close = () => closing ??= closeIsolated ? closeIsolated() : canonical ? page?.close() : context?.close();
+    const abort = () => { void close()?.catch(() => undefined); };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      context = await this.openContext(accountId, "migu", !visible).catch(() => { throw Error("MIGU_BROWSER_UNAVAILABLE"); });
+      signal.throwIfAborted();
+      const opener = canonical && context.pages().find(tab => !tab.isClosed() && tab.url().startsWith(miguOrigin + "/"));
+      if (canonical && !visible) {
+        try {
+          const host = new URL(miguOrigin).hostname;
+          const state = await context.storageState({ indexedDB: true });
+          const cookies = state.cookies.filter(cookie => {
+            const domain = cookie.domain.replace(/^\./u, "");
+            return domain === host || cookie.domain.startsWith(".") && host.endsWith("." + domain);
+          });
+          const origins = state.origins.filter(entry => entry.origin === miguOrigin);
+          const values = opener ? await opener.evaluate(origin => location.origin === origin
+            ? Object.entries(sessionStorage) : [], miguOrigin).catch(() => []) : [];
+          signal.throwIfAborted();
+          const isolated = await this.launchTask("migu", { cookies, origins }, true);
+          closeIsolated = isolated.close;
+          signal.throwIfAborted();
+          page = await isolated.context.newPage();
+          if (values.length) await page.addInitScript(({ origin, values }) => {
+            if (location.origin !== origin || window !== window.top) return;
+            const marker = "__rainfall_migu_session_restored__";
+            if (sessionStorage.getItem(marker)) return;
+            for (const [key, value] of values) if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, value);
+            sessionStorage.setItem(marker, "1");
+          }, { origin: miguOrigin, values });
+        } catch {
+          signal.throwIfAborted();
+          throw Error("MIGU_BROWSER_UNAVAILABLE");
+        }
+      } else if (opener && await inspectMiguPortalLogin(opener).catch(() => false)) {
+        // A same-profile task tab inherits the login window's session storage.
+        const [popup] = await Promise.all([
+          opener.waitForEvent("popup", { timeout: 4_000 }),
+          opener.evaluate(origin => {
+            if (location.origin !== origin) return;
+            const opened = window.open("about:blank", "_blank");
+            if (opened) opened.opener = null;
+          }, miguOrigin),
+        ]).catch(() => []);
+        page = popup;
+      }
+      page ??= (!canonical ? context.pages().find(tab => tab.url() === "about:blank") : undefined) ?? await context.newPage();
+      this.miguTaskPages.add(page);
+      signal.throwIfAborted();
+      if (visible) await page.bringToFront();
+      return await run(page);
+    } finally {
+      signal.removeEventListener("abort", abort);
+      await close()?.catch(() => undefined);
+      this.miguTasks.delete(accountId);
+    }
+  }
+
+  async withPulePage<T>(accountId: string, signal: AbortSignal, run: (page: Page) => Promise<T>,
+    options: TaskMusicWindowOptions = {}) {
     if (this.regularMusicTasks.has(accountId) || this.taskWindows.usesAccount(accountId)) throw Error("PULE_ACCOUNT_BUSY");
     signal.throwIfAborted();
     const ownsWindow = !this.contexts.has(accountId);
+    const mode = this.automationMode();
     this.regularMusicTasks.add(accountId);
     let pending: Promise<BrowserContext> | undefined;
     let page: Page | undefined;
@@ -363,9 +533,10 @@ export class PlatformBrowserSessions {
     try {
       let context: BrowserContext;
       try {
-        pending = this.openContext(accountId, "yourmusic");
+        pending = this.openMusicContext(accountId, "yourmusic", mode);
         context = await pending;
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message === "PULE_BROWSER_MODE_CONFLICT") throw error;
         throw Error("PULE_BROWSER_UNAVAILABLE");
       }
       signal.throwIfAborted();
@@ -391,9 +562,12 @@ export class PlatformBrowserSessions {
       const blank = ownsWindow ? context.pages().find(tab => !tab.isClosed() && tab.url() === "about:blank") : undefined;
       page ??= blank ?? await context.newPage();
       signal.throwIfAborted();
-      await page.bringToFront();
+      if (mode !== "background") await page.bringToFront();
       signal.throwIfAborted();
       return await run(page);
+    } catch (error) {
+      if (!signal.aborted) await reportMusicWindowFailure(options, page, error);
+      throw error;
     } finally {
       signal.removeEventListener("abort", abort);
       await close().catch(() => undefined);
@@ -405,7 +579,8 @@ export class PlatformBrowserSessions {
     options: TaskMusicWindowOptions = {}) {
     if (this.regularMusicTasks.has(accountId) || this.taskWindows.usesAccount(accountId)) throw Error("PULE_ACCOUNT_BUSY");
     signal.throwIfAborted();
-    const ownsWindow = !this.contexts.has(accountId);
+    const mode = this.automationMode();
+    let ownsWindow = false;
     this.regularMusicTasks.add(accountId);
     let context: BrowserContext | undefined;
     let page: Page | undefined;
@@ -414,17 +589,24 @@ export class PlatformBrowserSessions {
     signal.addEventListener("abort", abort, { once: true });
     let completed = false;
     try {
-      context = await this.openContext(accountId, "suno_cn").catch(() => { throw Error("SUNO_CN_BROWSER_UNAVAILABLE"); });
+      await this.closingSunoProfiles.get(accountId);
+      signal.throwIfAborted();
+      ownsWindow = !this.contexts.has(accountId);
+      context = await this.openMusicContext(accountId, "suno_cn", mode).catch(() => { throw Error("SUNO_CN_BROWSER_UNAVAILABLE"); });
       signal.throwIfAborted();
       page = (ownsWindow ? context.pages().find(tab => tab.url() === "about:blank") : undefined) ?? await context.newPage();
+      if (mode === "visible") await page.bringToFront();
       signal.throwIfAborted();
       const result = await run(page);
       completed = true;
       return result;
+    } catch (error) {
+      if (!signal.aborted) await reportMusicWindowFailure(options, page, error);
+      throw error;
     } finally {
       signal.removeEventListener("abort", abort);
       let retainOnError = false;
-      if (!completed && !signal.aborted) {
+      if (!completed && !signal.aborted && !this.contextHeadless.get(accountId)) {
         try {
           retainOnError = typeof options.retainOnError === "function"
             ? options.retainOnError() : options.retainOnError === true;

@@ -5,12 +5,14 @@ import { PlatformTargetSchema, type PlatformTarget } from "../shared/platform-co
 import { workRecordingSinger } from "../shared/local-artist";
 import { TmeAiSubmissionReceiptSchema } from "../shared/tme-ai-submission";
 import { workVersionTitle } from "../shared/work-versions";
-import type { PublicationHistoryPage, PublicationHistoryQuery, PublicationHistoryRow } from "../shared/publication-history";
-import { defaultFanqieAccountId } from "../shared/platform-accounts";
+import type { PublicationHistoryExportQuery, PublicationHistoryPage, PublicationHistoryQuery, PublicationHistoryRow } from "../shared/publication-history";
+import { PlatformAccountIdSchema } from "../shared/platform-accounts";
 import { hash, type Row } from "./database";
 import { workArchivePromptEngine } from "./download-archive";
 import { externalTmeReceipts } from "./external-tme-receipt";
-import { fanqieHistoryRecordSchema, fanqieUploadHistory } from "./fanqie-publication-history";
+import { fanqieUploadHistory } from "./fanqie-publication-history";
+import { fanqieFileWorkIdSource, fanqiePlanWorkIdSource, fanqieUserWorkIdSource, readFanqieWorkIdMappings, resolvedFanqieWorkId } from "./fanqie-work-id-backfill";
+import { miguUploadHistory } from "./migu-publication-history";
 import type { Studio } from "./studio";
 
 const pageSize = 50;
@@ -19,6 +21,7 @@ const normalized = (value: unknown) => label(value)?.normalize("NFKC").toLowerCa
 type Timestamp = { day: string; time: string | null; order: number; source: "official" | "recorded" };
 type PromptRef = { workId?: string; runId?: string; accountId?: string; singer?: string };
 type Entry = Omit<PublicationHistoryRow, "day" | "time" | "timeSource"> & {
+  accountId?: string;
   uploaded: Timestamp | undefined;
   observed: number;
   promptRef?: PromptRef;
@@ -196,6 +199,7 @@ function mergeEntry(rows: Map<string, Entry>, entry: Entry) {
     ...latest, uploaded, title, singer, normalizedTitle: normalized(title), normalizedSinger: normalized(singer),
     promptEngine, promptRef: undefined, promptRefs,
     accountName: latest.accountName ?? other.accountName,
+    accountId: latest.accountId ?? other.accountId,
     destinations: [...new Set([...(latest.destinations ?? []), ...(other.destinations ?? [])])],
   });
 }
@@ -230,7 +234,8 @@ function retainLatest(heap: Entry[], value: Entry, limit: number) {
   }
 }
 
-async function readPublicationHistoryFresh(studio: Studio, query: PublicationHistoryQuery, reuseAutomaticSources = false): Promise<PublicationHistoryPage> {
+async function readPublicationHistoryFresh(studio: Studio, query: PublicationHistoryQuery, reuseAutomaticSources = false,
+  allMatchingRows = false): Promise<PublicationHistoryPage> {
   const today = DateTime.fromJSDate(studio.now(), { zone }).toISODate()!;
   if (studio.mode !== "production") return { today, pageSize, total: 0, rows: [] };
   const { repo } = studio;
@@ -273,12 +278,17 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
     }
   };
   const rows = new Map<string, Entry>();
+  const fanqieMappings = !query.platform || query.platform === "fanqie"
+    ? readFanqieWorkIdMappings(repo, query.accountId) : new Map();
   const record = (platform: Entry["platform"], remoteId: string,
-    details: Omit<Entry, "id" | "platform" | "observed" | "normalizedTitle" | "normalizedSinger">, observedAt?: unknown) => {
+    details: Omit<Entry, "id" | "platform" | "observed" | "normalizedTitle" | "normalizedSinger" | "accountName" | "officialWorkId">,
+    observedAt?: unknown, officialWorkId?: string) => {
     const title = details.title;
     const singer = details.singer;
-    mergeEntry(rows, { ...details, normalizedTitle: normalized(title), normalizedSinger: normalized(singer),
-      platform, id: hash([platform, remoteId]), observed: timestamp(observedAt, "recorded")?.order ?? 0 });
+    mergeEntry(rows, { ...details, accountName: accountName(details.accountId), normalizedTitle: normalized(title), normalizedSinger: normalized(singer),
+      ...(officialWorkId && { officialWorkId }),
+      platform, id: hash(platform === "fanqie" ? [platform, details.accountId, remoteId] : [platform, remoteId]),
+      observed: timestamp(observedAt, "recorded")?.order ?? 0 });
   };
 
   if (!query.platform || ["tme", "qqmusic", "kugou"].includes(query.platform)) {
@@ -297,7 +307,7 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
     const tencentAccount = (subject: string | undefined, accountId?: string) => {
       if (!subject) return;
       const matches = tmeAccountsBySubject.get(subject) ?? [];
-      return accountName(matches.find(account => account.id === accountId)?.id ?? (matches.length === 1 ? matches[0].id : undefined));
+      return matches.find(account => account.id === accountId)?.id ?? (matches.length === 1 ? matches[0].id : undefined);
     };
     phaseStarted = beginPhase();
     const clientSubmissionRows = repo.clientTmeSubmissionRows();
@@ -323,7 +333,7 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
       const linked = linkedBySubmission.get(`${job.id}\u0000${job.workId}`);
       record("tme", receipt.remoteId, {
         title: receipt.title, singer: receipt.artistName, status: receipt.status, source: "platform",
-        accountName: tencentAccount(receipt.subjectHash, linked?.accountId as string | undefined),
+        accountId: tencentAccount(receipt.subjectHash, linked?.accountId as string | undefined),
         promptRef: { workId: job.workId, accountId: linked?.accountId as string | undefined, singer: receipt.artistName },
         destinations: linked?.destinations ?? [],
         uploaded: timestamp(receipt.submittedAt, receipt.submittedAtSource === "dispatch-intent" ? "recorded" : "official"),
@@ -339,7 +349,7 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
       const channels = normalized(receipt.platformStatusText).replace(/\s+/gu, "");
       record("tme", receipt.externalSongRecordId, {
         title: receipt.title, singer: receipt.artistName, status: receipt.state, source: "platform",
-        accountName: tencentAccount(receipt.subjectHash), promptRef: { workId: receipt.workId },
+        accountId: tencentAccount(receipt.subjectHash), promptRef: { workId: receipt.workId },
         destinations: [
           ...(channels.includes("qq音乐") ? ["qqmusic" as const] : []),
           ...(channels.includes("酷狗音乐") ? ["kugou" as const] : []),
@@ -380,7 +390,7 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
       if (!title) continue;
       record("qishui", job.accountId + ":" + job.workId + ":" + job.variant, {
         title,
-        singer: label(job.credits?.performer), accountName: accountName(job.accountId), status: "submitted", source: "user",
+        singer: label(job.credits?.performer), accountId: job.accountId, status: "submitted", source: "user",
         promptRef: { workId: job.workId, runId, accountId: job.accountId, singer: label(job.credits?.performer) },
         uploaded: timestamp(job.submittedAt, "recorded"),
       }, job.submittedAt);
@@ -391,52 +401,70 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
 
   if (!query.platform || query.platform === "fanqie") {
     phaseStarted = beginPhase();
+    const scopedAccountId = PlatformAccountIdSchema.safeParse({ accountId: query.accountId }).data?.accountId;
     const uploads = await fanqieUploadHistory(repo, studio.root, accountNames, (name, durationMs, count) => {
-      studio.recordCorePerformancePhase(`publish.history.fanqie.${name}`, performance.now() - durationMs, count);
-    });
+      studio.recordCorePerformancePhaseDuration(`publish.history.fanqie.${name}`, durationMs, count);
+    }, scopedAccountId);
     let mappingMs = 0;
     for (const upload of uploads) {
       const mappingStartedAt = beginPhase();
       const { accountId, job, promptEngine: directoryPrompt } = upload;
-      const receipt = job.officialRecord;
+      const source = fanqieFileWorkIdSource(upload);
+      if (!source) continue;
+      const officialWorkId = resolvedFanqieWorkId(source, fanqieMappings);
       const singer = label(job.input.authors.singer);
-      record("fanqie", receipt.id, {
-        title: receipt.title, status: receipt.stage, source: "platform", singer, accountName: accountName(accountId),
+      record("fanqie", officialWorkId ?? source.key, {
+        title: source.title, status: source.status, source: "platform", singer, accountId,
         promptEngine: label(directoryPrompt), promptRef: { workId: job.input.workId, accountId, singer },
-        uploaded: timestamp(receipt.createdAtText, "official") ??
+        uploaded: timestamp(job.officialRecord?.createdAtText, "official") ??
           timestamp(job.uploadedAt ?? job.archiveObservedAt ?? job.updatedAt, "recorded"),
-      }, job.updatedAt);
+      }, job.updatedAt, officialWorkId);
       mappingMs += performance.now() - mappingStartedAt;
     }
     const sourceReadMs = performance.now() - phaseStarted - mappingMs;
     endPhase("fanqie-files", phaseStarted);
-    endPhase("fanqie-files-read", performance.now() - sourceReadMs);
-    endPhase("fanqie-files-map", performance.now() - mappingMs);
+    studio.recordCorePerformancePhaseDuration("publish.history.fanqie-files-read", sourceReadMs);
+    studio.recordCorePerformancePhaseDuration("publish.history.fanqie-files-map", mappingMs);
     phaseStarted = beginPhase();
-    for (const { value: job } of repo.planFanqieHistoryRows()) {
+    for (const row of repo.planFanqieHistoryRows(query.accountId)) {
       // A batch error can coexist with a verified receipt for an individual song.
-      const result = fanqieHistoryRecordSchema.safeParse(job.record);
-      if (!result.success) continue;
-      const receipt = result.data;
-      const accountId = job.accountId ?? defaultFanqieAccountId;
+      const source = fanqiePlanWorkIdSource(row);
+      if (!source || query.accountId && query.accountId !== source.accountId) continue;
+      const { value: job } = row;
+      const { accountId } = source;
+      const officialWorkId = resolvedFanqieWorkId(source, fanqieMappings);
       const work = repo.maybe("works", job.workId);
       const artist = work && repo.maybe("artists", work.artistId);
       const singer = label(job.singer) ?? (work && workRecordingSinger(work, artist as Parameters<typeof workRecordingSinger>[1], job.variant));
-      record("fanqie", receipt.id, {
-        title: receipt.title, status: receipt.stage, source: "platform", accountName: accountName(accountId), singer,
+      record("fanqie", officialWorkId ?? source.key, {
+        title: source.title, status: source.status, source: "platform", accountId, singer,
         promptRef: { workId: job.workId, runId: job.runId, accountId, singer },
-        uploaded: timestamp(receipt.createdAtText, "official") ?? timestamp(job.uploadedAt ?? job.updatedAt, "recorded"),
-      }, job.updatedAt);
+        uploaded: timestamp(job.record?.createdAtText, "official") ?? timestamp(job.uploadedAt ?? job.updatedAt, "recorded"),
+      }, job.updatedAt, officialWorkId);
     }
     endPhase("fanqie-plan-receipts", phaseStarted);
   }
 
+  if (!query.platform || query.platform === "migu") {
+    phaseStarted = beginPhase();
+    const miguAccounts = new Set(accounts.filter(account => account.provider === "migu").map(account => account.id));
+    for (const receipt of await miguUploadHistory(repo, studio.root, miguAccounts, query.accountId)) {
+      const uploaded = timestamp(receipt.uploadedAt, "recorded");
+      for (const title of receipt.titles) {
+        record("migu", hash([receipt.accountId, receipt.startedAt, title]), {
+          title, status: "submitted", source: "platform", accountId: receipt.accountId, uploaded,
+        }, receipt.uploadedAt);
+      }
+    }
+    endPhase("migu-receipts", phaseStarted);
+  }
+
   // Older individually recorded results are still part of the upload history.
   phaseStarted = beginPhase();
-  for (const unit of repo.submittedUserReportUnits()) {
+  for (const unit of repo.submittedUserReportUnits(query.platform === "fanqie" ? query.accountId : undefined)) {
     const receipt = unit.receipt;
     if (unit.remoteOutcome !== "submitted" || receipt?.source !== "user_report" ||
-      !label(receipt.remoteId) || receipt.remoteId.startsWith("sim:")) continue;
+      label(receipt.remoteId)?.startsWith("sim:")) continue;
     const work = unit.snapshot ?? repo.maybe("works", unit.workId);
     const artist = work && repo.maybe("artists", work.artistId);
     const title = label(work?.title);
@@ -444,13 +472,25 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
     for (const destination of unit.destinations ?? []) {
       const platform = PlatformTargetSchema.safeParse(destination.target);
       if (!platform.success) continue;
+      const singer = workRecordingSinger(work, artist as Parameters<typeof workRecordingSinger>[1], unit.recordingSlot === "audio_B" ? "B" : "A");
+      if (platform.data === "fanqie") {
+        if (query.platform && query.platform !== "fanqie") continue;
+        const source = fanqieUserWorkIdSource(unit, work, destination);
+        if (!source || query.accountId && query.accountId !== source.accountId) continue;
+        const officialWorkId = resolvedFanqieWorkId(source, fanqieMappings);
+        record("fanqie", officialWorkId ?? source.key, {
+          title: source.title, status: source.status, source: "user", accountId: source.accountId, singer,
+          promptRef: { workId: unit.workId, accountId: source.accountId, singer }, uploaded: timestamp(receipt.acceptedAt, "recorded"),
+        }, unit.statusObservedAt ?? receipt.acceptedAt, officialWorkId);
+        continue;
+      }
+      if (!label(receipt.remoteId)) continue;
       const status = unit.publication === "live" ? "published" : unit.publication === "taken_down" || unit.review === "removed"
         ? "withdrawn" : unit.review === "rejected" ? "rejected" : unit.review === "pending" ? "reviewing" : "submitted";
       const channel = accounts.some(account => account.id === unit.accountId && account.provider === "tme") ? "tme" : platform.data;
-      const remoteId = channel === "tme" || channel === "fanqie" ? receipt.remoteId : unit.accountId + ":" + receipt.remoteId;
-      const singer = workRecordingSinger(work, artist as Parameters<typeof workRecordingSinger>[1], unit.recordingSlot === "audio_B" ? "B" : "A");
+      const remoteId = channel === "tme" ? receipt.remoteId : unit.accountId + ":" + receipt.remoteId;
       record(channel, remoteId, {
-        title, status, source: "user", accountName: accountName(unit.accountId), singer,
+        title, status, source: "user", accountId: unit.accountId, singer,
         promptRef: { workId: unit.workId, accountId: unit.accountId, singer },
         ...(channel === "tme" ? { destinations: [platform.data] } : {}),
         uploaded: timestamp(receipt.acceptedAt, "recorded"),
@@ -460,21 +500,23 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
   endPhase("user-reports", phaseStarted);
 
   phaseStarted = beginPhase();
-  const { day, platform, status, page = 1 } = query;
+  const { day, platform, status, accountId, officialWorkId, page = 1 } = query;
   const singer = normalized(query.singer), engine = normalized(query.promptEngine), title = normalized(query.title);
   const matchesOtherFilters = (row: Entry) =>
     (!day || row.uploaded?.day === day) && (!platform || row.platform === platform ||
       row.destinations?.some(destination => destination === platform)) &&
-    (!status || row.status === status) &&
+    (!status || row.status === status) && (!accountId || row.accountId === accountId) &&
+    (!officialWorkId || row.officialWorkId === officialWorkId) &&
     row.normalizedSinger.includes(singer) && row.normalizedTitle.includes(title);
   let total: number;
   let pageRows: Entry[];
-  if (engine) {
+  if (engine || allMatchingRows) {
     const candidates = [...rows.values()].filter(matchesOtherFilters);
     resolvePromptEngines(candidates);
-    const selected = candidates.filter(row => normalized(row.promptEngine).includes(engine));
+    const selected = engine ? candidates.filter(row => normalized(row.promptEngine).includes(engine)) : candidates;
     total = selected.length;
-    pageRows = selected.sort(publicationOrder).slice((page - 1) * pageSize, page * pageSize);
+    selected.sort(publicationOrder);
+    pageRows = allMatchingRows ? selected : selected.slice((page - 1) * pageSize, page * pageSize);
   } else {
     total = 0;
     const limit = Math.min(page * pageSize, rows.size);
@@ -489,13 +531,17 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
   }
   const result: PublicationHistoryPage = {
     today, total, pageSize,
-    rows: pageRows.map(({ uploaded, observed: _observed, promptRef: _promptRef, promptRefs: _promptRefs,
+    rows: pageRows.map(({ uploaded, accountId: _accountId, observed: _observed, promptRef: _promptRef, promptRefs: _promptRefs,
       normalizedTitle: _normalizedTitle, normalizedSinger: _normalizedSinger, ...row }) => ({
       ...row, day: uploaded?.day ?? null, time: uploaded?.time ?? null, timeSource: uploaded?.source ?? "unknown",
     })),
   };
   endPhase("filter-sort-page", phaseStarted);
   return result;
+}
+
+export function readPublicationHistoryForExport(studio: Studio, query: PublicationHistoryExportQuery) {
+  return readPublicationHistoryFresh(studio, query, false, true);
 }
 
 export async function readPublicationHistory(studio: Studio, query: PublicationHistoryQuery): Promise<PublicationHistoryPage> {

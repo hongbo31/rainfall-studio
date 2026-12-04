@@ -9,18 +9,33 @@ import { workVersionCover, workVersionTitle, type WorkVersionSlot } from "../../
 import { useWork } from "../use-works";
 import { useAssetsByIds } from "../use-assets";
 export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot }) {
-  const { work, loading, error } = useWork(id);
+  const { work, loading, error, refresh } = useWork(id);
   if (!work) return <div className="panel">{loading ? "正在读取作品…" : error ? "作品读取失败，请返回后重试。" : "找不到这首作品。"}</div>;
-  return <TrackLoaded id={id} slot={slot} work={work} />;
+  return <TrackLoaded id={id} slot={slot} work={work} refreshWork={refresh} />;
 }
 
-function TrackLoaded({ id, slot, work }: { id: string; slot?: WorkVersionSlot; work: any }) {
+function TrackLoaded({ id, slot, work, refreshWork }: {
+  id: string; slot?: WorkVersionSlot; work: any; refreshWork: () => Promise<void>;
+}) {
   const { data, call, go, play, importAsset, exportArtifact, notify,setSelected } = useStudio();
+  const [selectingRecording, setSelectingRecording] = useState(false);
+  async function selectHistoricalRecording(assetId: string) {
+    setSelectingRecording(true);
+    try {
+      await call("work.selectAsset", { workId: id, assetId, role: "audio_A" }, { refreshSnapshot: false });
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "无法切换录音，请重试。");
+    } finally {
+      await refreshWork();
+      setSelectingRecording(false);
+    }
+  }
   const assetHistory = useAssetsByIds(work.assetHistory ?? []);
-  const revisionQuery = useCenterQuery(
+  const loadRevisions = useCallback(
     () => call("revisions.forWork", { workId: id }, { refreshSnapshot: false }),
-    { key: `track.revisions:${id}`, interval: 0 },
+    [call, id],
   );
+  const revisionQuery = useCenterQuery(loadRevisions, { key: `track.revisions:${id}`, interval: 0 });
   const certificateId = work.assets?.certificate;
   const artist = data.artists.find((row: { id: string }) => row.id === work.artistId);
   const singerA = workRecordingSinger(work, artist, "A");
@@ -87,6 +102,25 @@ function TrackLoaded({ id, slot, work }: { id: string; slot?: WorkVersionSlot; w
     },
     [],
   );
+  async function refreshAfterLyricChange() {
+    try {
+      const current = await call("work.read", { id }, { refreshSnapshot: false });
+      if (!current || current.revision < expected.current) return;
+      const savedForm = JSON.parse(saved.current);
+      const next = { ...current };
+      // Edits made while the lyric action was pending still belong in the draft.
+      for (const field of ["title", "alternateTitle", "story", "lyrics", "prompt", "rights", "ai"]) {
+        if (latest.current[field] !== savedForm[field]) next[field] = latest.current[field];
+      }
+      expected.current = current.revision;
+      saved.current = JSON.stringify(current);
+      latest.current = next;
+      setForm(next);
+      setStatus(JSON.stringify(next) === saved.current ? "已保存" : "等待保存…");
+    } finally {
+      await refreshWork();
+    }
+  }
   const versions = [
     { ...work, id: "current", label: "当前草稿" },
     ...(revisionQuery.value ?? [])
@@ -169,13 +203,8 @@ function TrackLoaded({ id, slot, work }: { id: string; slot?: WorkVersionSlot; w
               音频 A 版本
               <select
                 value={work.assets.audio_A || ""}
-                onChange={(e) =>
-                  call("work.selectAsset", {
-                    workId: id,
-                    assetId: e.target.value,
-                    role: "audio_A",
-                  }, { refreshSnapshot: true })
-                }
+                disabled={selectingRecording}
+                onChange={e => void selectHistoricalRecording(e.target.value)}
               >
                 <option value="" disabled>
                   尚未导入
@@ -332,7 +361,10 @@ function TrackLoaded({ id, slot, work }: { id: string; slot?: WorkVersionSlot; w
           </div>
         </div>
       </div>
-      {!slot && <LyricsPublicationPanel workId={id} beforeAction={async()=>{await persist();if(JSON.stringify(latest.current)!==saved.current)throw Error('请先保存当前编辑内容')}} onChanged={async()=>{const current=await call('work.read',{id},{refreshSnapshot:false});if(current){expected.current=current.revision;latest.current={...current};saved.current=JSON.stringify(current);setForm({...current});setStatus('已保存')}}}/>}
+      {!slot && <LyricsPublicationPanel workId={id} currentWork={work} beforeAction={async () => {
+        await persist();
+        if (JSON.stringify(latest.current) !== saved.current) throw Error("请先保存当前编辑内容");
+      }} onChanged={refreshAfterLyricChange} />}
       {!slot && <section className="panel">
         <h2>歌词与提示词版本对照</h2>
         <div className="compare">

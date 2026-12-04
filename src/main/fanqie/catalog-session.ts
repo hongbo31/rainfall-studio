@@ -8,19 +8,22 @@ import {readFanqieCatalogPages} from './catalog';
 import {readFanqieDirectoryCatalog} from './catalog-lookup';
 import {isOfficialSignInRoute,launchAccountBrowser} from '../browser-accounts';
 import {openBackgroundOfficialPage} from '../background-page';
-import {fanqieAccountTab, fanqieArtistUrl, fanqieProfileUrl as accountPage, withFanqieReadFrame} from './directory-page';
+import {navigatePlatformPage} from '../browser-navigation';
+import {fanqieAccountTab, fanqieArtistUrl, fanqieHomeUrl, fanqieProfileUrl as accountPage, fanqieUploadFormUrl, withFanqieReadFrame} from './directory-page';
 import {fanqieOrigin} from '../../shared/fanqie';
 import {fanqieBrowserFailureCode} from './browser-errors';
 import type {AccountLoginState} from '../../shared/platform-accounts';
-import {FanqieCatalogRowError,type FanqieCatalog,type FanqieCatalogQuery,type FanqieCatalogReport} from '../../shared/fanqie-catalog';
+import {fanqieCatalogPath,FanqieCatalogRowError,type FanqieCatalog,type FanqieCatalogQuery,type FanqieCatalogReport} from '../../shared/fanqie-catalog';
 import {fanqieDownloadIssues} from '../../shared/fanqie-downloads';
 import {platformImageFailure} from '../../shared/platform-image';
 import type {FanqieDirectoryTracePort} from './directory-trace';
 import {fanqieRosterNameKey, searchFanqieDirectorySinger, type FanqieArtistPage, type FanqieDirectorySinger} from './artist-creation';
 type AccountDocument = Page | Frame;
+type BrowserMode = 'visible' | 'background';
 type Options = {
   root: string; available: () => boolean; generation: () => number;
-  launch?: (profile: string) => Promise<BrowserContext>;
+  launch?: (profile: string, headless: boolean) => Promise<BrowserContext>;
+  getBrowserMode?: () => BrowserMode | undefined;
   account?: (page: AccountDocument) => Promise<{accountId: string}>;
   catalog?: (page: Page) => Promise<FanqieCatalog>;
   artists?: (page: AccountDocument) => Promise<{artists:{artistId:string;name:string}[]}>;
@@ -48,6 +51,7 @@ function fanqieSignInForm(page: AccountDocument) {
 /** Dedicated application-owned Chrome session. Never imports another browser's cookies or profile. */
 export class FanqieCatalogSession {
   private context?: BrowserContext;
+  private browserMode?: BrowserMode;
   private busy = false;
   private directoryOperations = 0;
   private opening?: Promise<unknown>;
@@ -88,6 +92,7 @@ export class FanqieCatalogSession {
       connected: !!this.context, savedProfile: fs.existsSync(this.browserDirectory()),
       profileVerified: !!this.context && !!profile && this.verifiedAccountKey === profile.accountKey && !this.lastError,
       busy: this.busy || this.directoryOperations > 0, report: this.report ?? null, profile,
+      needsVisibleSigning: this.isBackground() || (!this.context && this.options.getBrowserMode?.() === 'background'),
       progress: this.progress, lastError: this.lastError, uploadAvailable: false as const,
     };
   }
@@ -109,7 +114,7 @@ export class FanqieCatalogSession {
       if (this.context !== context) throw Error('FANQIE_BROWSER_CONNECTION_REQUIRED');
     };
     const check = (): Promise<AccountLoginState> => withFanqieReadFrame(source, guard, async page => {
-      const response = await page.goto(accountPage, {waitUntil:'domcontentloaded',timeout:8_000});
+      const response = await navigatePlatformPage(page,accountPage,8_000,{platform:'FANQIE',origin:fanqieOrigin,guard});
       guard();
       if (isOfficialSignInRoute(page.url(), fanqieOrigin) || (response?.status() === 401 && page.url().startsWith(fanqieOrigin + '/')))
         return 'expired';
@@ -148,17 +153,15 @@ export class FanqieCatalogSession {
       return this.status();
     });
   }
-  async ensureOpen(trace?:FanqieDirectoryTracePort) {
-    if (this.context) return this.status();
-    if (!this.opening) {
-      const opening = this.ui('open', {}, trace);
-      this.opening = opening;
-      void opening.then(
-        () => { if (this.opening === opening) this.opening = undefined; },
-        () => { if (this.opening === opening) this.opening = undefined; },
-      );
-    }
-    return this.opening;
+  isBackground() { return this.browserMode === 'background'; }
+  async ensureOpen(trace?:FanqieDirectoryTracePort, onStartupPage?: (page:Page)=>void, keepExisting = false) {
+    if (this.opening) await this.opening;
+    const requested = keepExisting && this.context ? this.browserMode : this.options.getBrowserMode?.();
+    if (this.context && (!requested || this.browserMode === requested)) return this.status();
+    const opening = this.openWindow(requested ?? 'visible', false, trace, onStartupPage);
+    this.opening = opening;
+    try { return await opening; }
+    finally { if (this.opening === opening) this.opening = undefined; }
   }
   async run<T>(action: (context: BrowserContext, guard: () => void) => Promise<T>, options:SessionRunOptions = {}): Promise<T> {
     const generation = this.options.generation(); this.assertCurrent(generation);
@@ -179,11 +182,11 @@ export class FanqieCatalogSession {
     }
   }
   async withArtistCreationPage<T>(action: (scope: FanqieArtistPage) => Promise<T>) {
-    const opened = !this.context;
-    if (opened) await this.ui('open');
+    let startupPage: Page | undefined;
+    await this.ensureOpen(undefined, page => { startupPage = page; });
     return this.run(async (context, guard) => {
       const pages = context.pages().filter(page => !page.isClosed());
-      const page = opened && pages.length === 1 ? pages[0] : await context.newPage();
+      const page = startupPage && pages.length === 1 && pages[0] === startupPage ? startupPage : await context.newPage();
       const verifyAccount = async () => {
         const observed = await withFanqieReadFrame(page, guard,
           frame => this.observeAccountDocument(frame, page, guard, async () => null));
@@ -193,11 +196,71 @@ export class FanqieCatalogSession {
         page, guard, verifyAccount, stateDirectory: this.stateDirectory(), mark: step => this.mark(step),
         close: async () => {
           if (page.isClosed()) return;
-          if (opened && context.pages().filter(tab => !tab.isClosed()).every(tab => tab === page)) await context.close();
+          if (page === startupPage && context.pages().filter(tab => !tab.isClosed()).every(tab => tab === page)) await context.close();
           else await page.close();
         },
       });
     });
+  }
+
+  async verifyWorkIdPageAccount(page: Page, guard: () => void, expected?: string) {
+    return withFanqieReadFrame(page, guard, async frame => {
+      const response = await navigatePlatformPage(frame, accountPage, 12_000, {platform: 'FANQIE', origin: fanqieOrigin, guard});
+      const uid = frame.getByText('UID', {exact: true}).filter({visible: true});
+      const signIn = fanqieSignInForm(frame);
+      if (response?.status() === 401 || isOfficialSignInRoute(frame.url(), fanqieOrigin)) throw Error('FANQIE_LOGIN_REQUIRED');
+      if (!this.options.account) {
+        await uid.or(signIn).first().waitFor({state: 'visible', timeout: 8000}).catch(error => {
+          if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
+        });
+        guard();
+        if (isOfficialSignInRoute(frame.url(), fanqieOrigin) || await signIn.count()) throw Error('FANQIE_LOGIN_REQUIRED');
+        if (await uid.count() !== 1) throw Error('FANQIE_ACCOUNT_ID_UNVERIFIED');
+      }
+      if (frame.url() !== accountPage) throw Error('FANQIE_PAGE_SCOPE_CHANGED');
+      const {accountId} = await (this.options.account ?? (tab => readFanqieAccountUid(readPage(tab))))(frame);
+      guard();
+      if (!expected || !/^[1-9]\d{4,24}$/u.test(accountId)) throw Error('FANQIE_ACCOUNT_ID_UNVERIFIED');
+      const actual = createHash('sha256').update('fanqie:' + accountId).digest('hex');
+      if (actual !== expected) throw Error('FANQIE_ACCOUNT_IDENTITY_MISMATCH');
+      this.options.verifyAccount?.(actual);
+      return actual;
+    });
+  }
+
+  async closeWorkIdPage(page: Page, ownsStartup: boolean) {
+    if (page.isClosed()) return;
+    const context = this.context;
+    if (ownsStartup && context && this.directoryOperations === 1 && !this.busy &&
+      context.pages().filter(tab => !tab.isClosed()).every(tab => tab === page)) {
+      // No other operation owns this freshly started context. Prevent a new lease during close.
+      this.busy = true;
+      try { await context.close(); }
+      finally { this.busy = false; }
+    } else await page.close();
+  }
+
+  async openWorkIdLogin() {
+    if (this.opening) await this.opening;
+    let startup: Page | undefined;
+    if (this.context && this.isBackground()) {
+      const safe = new Set(['about:blank', fanqieHomeUrl, accountPage, fanqieOrigin + fanqieCatalogPath]);
+      if (this.busy || this.directoryOperations > 0 || this.context.pages().some(page => !page.isClosed() &&
+        !safe.has(page.url()) && !isOfficialSignInRoute(page.url(), fanqieOrigin))) throw Error('FANQIE_BROWSER_BUSY');
+    }
+    if (!this.context || this.isBackground()) await this.openWindow('visible', false, undefined, page => { startup = page; });
+    if (startup) return;
+    await this.run(async (context, guard) => {
+      const page = await context.newPage();
+      try {
+        await navigatePlatformPage(page, fanqieHomeUrl, 20_000, {platform: 'FANQIE', origin: fanqieOrigin, guard});
+        guard();
+        if (page.url() !== fanqieHomeUrl && !isOfficialSignInRoute(page.url(), fanqieOrigin)) throw Error('FANQIE_PAGE_SCOPE_CHANGED');
+      } catch (error) {
+        await page.close().catch(() => {});
+        throw error;
+      }
+    }, {independentDirectory: true});
   }
   private async observeAccount<T>(
     context: BrowserContext,
@@ -233,7 +296,7 @@ export class FanqieCatalogSession {
       guard();
       checkpoint=url.endsWith('/ugc')?'catalog:existing':url.endsWith('/artist')?'catalog:artists':'catalog:account';
       await trace?.trace(checkpoint,'begin',page);
-      await document.goto(url, {waitUntil: 'domcontentloaded', timeout: 20000});
+      await navigatePlatformPage(document,url,20_000,{platform:'FANQIE',origin:fanqieOrigin,guard});
       guard();
     };
     const readAccount = this.options.account ?? (p => readFanqieAccountUid(readPage(p)));
@@ -342,12 +405,12 @@ export class FanqieCatalogSession {
     this.mark(queries ? '本批作品核对完成' : '作品读取完成');
     return {accountId, catalog, report, artists};
   }
-  async ui(action: unknown, input: unknown = {}, trace?:FanqieDirectoryTracePort) {
+  async ui(action: unknown, input: unknown = {}) {
     const name = actions.parse(action); empty.parse(input);
     const generation = this.options.generation(); this.assertCurrent(generation);
     if (name === 'status') return this.status();
     if(name==='syncProfile'){
-      if(!this.context)await this.ui('open');
+      await this.ensureOpen();
       return this.run(async (context, guard) => {
         const { value: artists, accountKey, maskedAccount } = await this.observeAccount(
           context, guard, (page, go) => this.readArtists(page, go),
@@ -361,46 +424,77 @@ export class FanqieCatalogSession {
         return {...this.status(), busy:false};
       });
     }
-    if (name === 'read') return this.run(async (context, guard) => {await this.inspect(context, guard); return {...this.status(), busy: false};});
+    if (name === 'read') {
+      if (this.options.getBrowserMode?.()) await this.ensureOpen();
+      return this.run(async (context, guard) => {await this.inspect(context, guard); return {...this.status(), busy: false};});
+    }
+    if (this.opening) await this.opening;
+    return this.openWindow('visible', true);
+  }
+  private async openWindow(requested:BrowserMode, foreground:boolean, trace?:FanqieDirectoryTracePort, onStartupPage?: (page:Page)=>void) {
+    const generation = this.options.generation(); this.assertCurrent(generation);
     if (this.busy) throw Error('FANQIE_BROWSER_BUSY');
     this.busy = true;
     try {
-      if (name === 'open') {
-        this.mark('正在连接番茄工作窗口');
-        if (this.context) {
-          const page = this.context.pages().find(p => !p.isClosed());
-          if (page) {await page.bringToFront(); this.assertCurrent(generation); return {...this.status(), busy: false};}
-          throw Error('FANQIE_BROWSER_CONNECTION_REQUIRED');
-        }
-        const profile = this.browserDirectory();
-        fs.mkdirSync(profile, {recursive: true});
-        const context = await (this.options.launch ?? launchAccountBrowser)(profile);
-        this.context = context;
-        this.mark('浏览器已连接，正在打开番茄');
-        context.setDefaultTimeout(15000); context.setDefaultNavigationTimeout(20000);
-        context.on('close', () => {
-          if (this.context === context) {
-            this.context = undefined;
-            this.report = undefined;
-            this.verifiedAccountKey = undefined;
-            this.loginCheck = undefined;
-          }
-        });
+      this.mark('正在连接番茄工作窗口');
+      if (this.context && this.browserMode !== requested) {
+        if (this.directoryOperations > 0) throw Error('FANQIE_BROWSER_BUSY');
+        if (requested === 'background' && this.context.pages().some(page => {
+          if (page.isClosed()) return false;
+          const url = new URL(page.url());
+          return page.url().startsWith(fanqieUploadFormUrl) || url.searchParams.get('menuid') === 'authorize' ||
+            isOfficialSignInRoute(url.href, fanqieOrigin) ||
+            (url.protocol === 'https:' && url.origin !== fanqieOrigin);
+        })) throw Error('FANQIE_VISIBLE_EDITOR_OPEN');
+        await this.context.close();
         this.assertCurrent(generation);
-        const page = context.pages().find(p => !p.isClosed()) ?? await context.newPage();
-        // A new session starts at Home. Never navigate an existing upload or contract editor.
-        const unwatch=trace?.watch(page);
-        try {
-          await trace?.trace('browser:home','begin',page);
-          if (page.url() === 'about:blank') await page.goto('https://www.novelfm.com/creator/music/home', {waitUntil: 'domcontentloaded', timeout: 20000});
-          await trace?.trace('browser:home','ok',page);
-        } catch(error) {
-          await trace?.trace('browser:home','error',page,undefined,error);
-          throw error;
-        } finally {unwatch?.();}
-        this.mark('工作窗口已连接');
-        this.assertCurrent(generation); return {...this.status(), busy: false};
       }
+      if (this.context) {
+        const page = this.context.pages().find(p => !p.isClosed());
+        if (page) {
+          if (foreground) await page.bringToFront();
+          this.assertCurrent(generation);
+          return {...this.status(), busy: false};
+        }
+        throw Error('FANQIE_BROWSER_CONNECTION_REQUIRED');
+      }
+      const profile = this.browserDirectory();
+      fs.mkdirSync(profile, {recursive: true});
+      const headless = requested === 'background';
+      const context = await (this.options.launch?.(profile,headless) ?? launchAccountBrowser(profile,'fanqie',headless));
+      this.context = context;
+      this.browserMode = requested;
+      this.mark('浏览器已连接，正在打开番茄');
+      context.setDefaultTimeout(15000); context.setDefaultNavigationTimeout(20000);
+      context.on('close', () => {
+        if (this.context === context) {
+          this.context = undefined;
+          this.browserMode = undefined;
+          this.report = undefined;
+          this.verifiedAccountKey = undefined;
+          this.loginCheck = undefined;
+        }
+      });
+      this.assertCurrent(generation);
+      const page = context.pages().find(p => !p.isClosed()) ?? await context.newPage();
+      // A new session starts at Home. Never navigate an existing upload or contract editor.
+      const unwatch=trace?.watch(page);
+      try {
+        await trace?.trace('browser:home','begin',page);
+        if (page.url() === 'about:blank') await navigatePlatformPage(page,fanqieHomeUrl,20_000,{
+          platform:'FANQIE',origin:fanqieOrigin,guard:()=>this.assertCurrent(generation),
+        });
+        await trace?.trace('browser:home','ok',page);
+      } catch(error) {
+        await trace?.trace('browser:home','error',page,undefined,error);
+        throw error;
+      } finally {unwatch?.();}
+      this.mark('工作窗口已连接');
+      this.assertCurrent(generation);
+      // Only the caller that launched this context can take ownership of its startup page.
+      if (!page.isClosed() && (page.url() === fanqieHomeUrl || isOfficialSignInRoute(page.url(), fanqieOrigin)))
+        onStartupPage?.(page);
+      return {...this.status(), busy: false};
     } catch (error) {this.mark('连接未完成', fanqieCatalogError(error).code); throw error;}
     finally {this.busy = false;}
   }
@@ -410,6 +504,9 @@ export function fanqieCatalogError(error: unknown) {
   const browserCode=fanqieBrowserFailureCode(error);
   const code = browserCode!=='FANQIE_BROWSER_OPERATION_FAILED' ? browserCode : error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'FANQIE_BROWSER_OPERATION_FAILED';
   const messages: Record<string, string> = {
+    ACCOUNT_BROWSER_DNS_FAILED: '无法解析平台官网域名，请检查 DNS 或代理设置。',
+    ACCOUNT_BROWSER_PROXY_FAILED: '无法通过当前代理打开平台官网，请检查代理连接或登录状态。',
+    ACCOUNT_BROWSER_CERTIFICATE_FAILED: '平台官网的 HTTPS 校验失败，请检查系统时间和浏览器证书。',
     FANQIE_CHROME_NOT_FOUND: '未找到已安装的 Google Chrome，请检查浏览器安装位置。',
     FANQIE_BATCH_SCOPE_CHANGED: '账号或批次选择已变化，已停止操作，请重新核对。',
     FANQIE_PENDING_RECEIPT_NOT_FOUND: '当前计划没有可释放的未决回执。',
@@ -464,7 +561,7 @@ export function fanqieCatalogError(error: unknown) {
     ARTIST_ACCOUNT_MISMATCH: '该艺人已经不属于所选番茄账号，请刷新账号管理。',
     REVISION_CONFLICT: '艺人或图片配置已更新，请重新确认后执行。',
     FANQIE_ARTIST_SCOPE_CHANGED: '艺人资料或所选图像模型配置已变化，请重新确认。',
-    FANQIE_ARTIST_LOGIN_REQUIRED: '请在本次打开的番茄窗口登录，再点「艺人创建」。',
+    FANQIE_ARTIST_LOGIN_REQUIRED: '请打开番茄账号窗口并登录，再点「艺人创建」。',
     FANQIE_ARTIST_ROSTER_UNAVAILABLE: '未能打开番茄「艺人信息」或加载搜索框，请核对当前窗口后重试。',
     FANQIE_ARTIST_NAME_REQUIRED: '请在艺人信息中填写歌手名称。',
     FANQIE_ARTIST_SEARCH_UNVERIFIED: '未能核对番茄的艺人搜索结果，请检查登录和网络后重试。',
@@ -497,12 +594,13 @@ export function fanqieCatalogError(error: unknown) {
     FANQIE_ASSET_CHANGED: '材料已变化，请重新选择并检查。',
     FANQIE_UPLOAD_AUTHORIZATION_REQUIRED: '本次上传检查已失效，请重新检查材料。',
     FANQIE_RECONCILIATION_REQUIRED: '这份音频已有上传操作，请先核对原页面和官网记录。',
+    FANQIE_PREPARED_MATERIAL_EXPIRED: '上传临时素材已过期，请先核对番茄官网作品记录；确认上传后的未知结果不会自动重投。',
     FANQIE_EXISTING_FORM_REQUIRES_RECONCILIATION: '番茄仍开着上传表单，请先核对该表单。',
     FANQIE_UPLOAD_READBACK_TIMEOUT: '上传回显等待超时。已保留原页面，请核对结果，勿重新上传。',
     FANQIE_SAVED_WORK_READBACK_REQUIRED: '尚未找到唯一的新作品记录，请保留原页面核对，勿重复上传。',
   };
   const location=error instanceof FanqieCatalogRowError && error.page ? `（第 ${error.page} 页第 ${error.row} 行）` : '';
-  const fallback = /^(?:IMAGE_|CREDENTIAL_|SECURE_STORAGE_|HTTP_TIMEOUT$|HTTP_REQUEST_FAILED$)/u.test(code) ? platformImageFailure(code).message :
+  const fallback = /^(?:IMAGE_|CREDENTIAL_|SECURE_STORAGE_|HTTP_(?:ADDRESS_REJECTED|DNS_FAILED|TLS_FAILED|CONNECT_TIMEOUT|TIMEOUT|REQUEST_FAILED)$)/u.test(code) ? platformImageFailure(code).message :
     '番茄记录读取未完成，请核对工作窗口的登录状态和网络。';
   const missingArtistName = code === 'FANQIE_ARTIST_NAME_NOT_FOUND' && error instanceof Error
     ? (error as Error & {fanqieMissingArtistName?: unknown}).fanqieMissingArtistName : undefined;

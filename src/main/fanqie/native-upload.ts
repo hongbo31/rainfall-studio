@@ -1,10 +1,13 @@
 import path from 'node:path';
 import type {BrowserContext, Page, Locator} from 'playwright-core';
-import {fanqieRoles,type FanqieInput} from '../../shared/fanqie';
+import {fanqieOrigin,fanqieRoles,type FanqieInput} from '../../shared/fanqie';
 import {openBackgroundOfficialPage} from '../background-page';
+import {navigatePlatformPage} from '../browser-navigation';
 import {readFanqieAccountUid} from './identity';
+import {fanqieHomeUrl} from './directory-page';
 import {chooseFanqieFile, fanqieFileControl} from './form';
 import {readFanqieVisibleForm, selectFanqieCredit, confirmFanqieFirstStep, assertFanqieFirstStepReadback, fanqieTransferVerified, type FanqieExpectedForm} from './first-step';
+import type {FanqieDirectoryTracePort} from './directory-trace';
 
 /** Translate the calibrated locator surface to Playwright's native timeout spelling. */
 function locatorAdapter(locator: Locator): any {
@@ -45,7 +48,8 @@ export function expectedFanqieForm(input: FanqieInput): FanqieExpectedForm {
     ...(lyrics?{lyrics:{fileName:path.basename(lyrics.file),displaySize:sizeText(lyrics.bytes),bytes:lyrics.bytes}}:{})};
 }
 export async function executeFanqieNativeUpload(context: BrowserContext, input: FanqieInput,
-  callbacks: {guard: () => void; intent: (step: string) => Promise<void>; progress: (step: string) => void; diagnostic?:(value:unknown)=>void}) {
+  callbacks: {guard: () => void; intent: (step: string) => Promise<void>; progress: (step: string) => void; diagnostic?:(value:unknown)=>void;
+    trace?:FanqieDirectoryTracePort}) {
   const page = await context.newPage(), adapter = nativeFanqiePage(page);
   const formUrl = 'https://www.novelfm.com/creator/music/finished/ugc/uploadProduct';
   const assertScope = async () => {
@@ -70,12 +74,13 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
     callbacks.guard();
     if (current.accountId !== input.scope.accountId) throw Error('FANQIE_CATALOG_SCOPE_CHANGED');
   };
-  const intent = async (step: string) => {await account(); await callbacks.intent(step); callbacks.guard();};
+  let checkpoint='browser:home';
+  const intent = async (step: string) => {checkpoint=step; await account(); await callbacks.intent(step); callbacks.guard();};
   const expected = expectedFanqieForm(input);
   // Keep this page on success or failure so the user can inspect the exact upload/contract boundary.
   try {
   await account(); callbacks.progress('正在打开新作品表单');
-  await page.goto('https://www.novelfm.com/creator/music/home', {waitUntil:'domcontentloaded', timeout:20000});
+  await navigatePlatformPage(page,fanqieHomeUrl,20_000,{platform:'FANQIE',origin:fanqieOrigin,guard:callbacks.guard});
   await intent('open-release');
   callbacks.diagnostic?.({stage:'home-release',controls:await page.getByText('发布作品',{exact:true}).evaluateAll(elements=>elements.map(element=>({tag:element.tagName,role:element.getAttribute('role'),className:element.getAttribute('class'),visible:!!(element as HTMLElement).offsetWidth&&!!(element as HTMLElement).offsetHeight,ancestors:[element.parentElement,element.parentElement?.parentElement].filter(Boolean).map(parent=>({tag:parent!.tagName,role:parent!.getAttribute('role'),className:parent!.getAttribute('class')}))})))});
   const release=page.locator('.sidebar-menu .publish-works .publish-works__title').filter({hasText:/^发布作品$/});
@@ -189,10 +194,13 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
   assertFanqieFirstStepReadback(await readFanqieVisibleForm(adapter), expected);
   callbacks.progress('正在确认上传结果');
   const uploaded=await confirmFanqieFirstStep(adapter, expected, intent, assertScope);
-  return {...uploaded,closeUploadPage:async()=>{
+  return {...uploaded,uploadPage:page,closeUploadPage:async()=>{
     if(!page.isClosed()&&page.url()===formUrl&&await page.getByRole('heading',{name:'选择签约模式',exact:true}).isVisible())
       await page.close();
   }};
+  } catch(error) {
+    await Promise.resolve(callbacks.trace?.trace(checkpoint,'error',page,undefined,error)).catch(()=>{});
+    throw error;
   } finally {
     await accountProbe?.close().catch(() => {});
   }

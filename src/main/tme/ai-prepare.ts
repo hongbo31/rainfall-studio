@@ -177,14 +177,14 @@ export function createTmeAiPrepareBroker(o:Options){
    if(action==='inspect'){
     const i=z.strictObject({workId:z.uuid().optional()}).parse(input),s=await scope(i.workId),x=await inspect(s);guard();
     pendingConsent={nonce:randomUUID(),workId:s.workId,scopeHash:consentScope(s),subjectHash:x.snap.identity.subjectHash,bindingHash:hash(x.snap.binding),createdAt:Date.now()};
-    return{authorizationNonce:pendingConsent.nonce,identity:{subjectType:x.snap.identity.subjectType,maskedKugouId:'***'+x.snap.identity.kugouId.slice(-4),qqDisplayName:x.snap.identity.qqDisplayName,artistName:x.snap.identity.artistName,observedAt:x.snap.observedAt},binding:x.snap.binding,page:{mode:x.raw.mode,route:x.raw.route},registered:(await rpc('listPublic')).grants.some((g:any)=>g.workId===s.workId)};
+    return{authorizationNonce:pendingConsent.nonce,identity:{subjectType:x.snap.identity.subjectType,maskedKugouId:'***'+x.snap.identity.kugouId.slice(-4),qqDisplayName:x.snap.identity.qqDisplayName,artistName:x.snap.identity.artistName,observedAt:x.snap.observedAt},binding:x.snap.binding,page:{mode:x.raw.mode,route:x.raw.route},registered:(await rpc('listPublic',{workId:s.workId})).grants.some((g:any)=>g.workId===s.workId)};
    }
    if(action==='register'){
     const i=z.strictObject({workId:z.uuid(),consent:z.literal(true),authorizationNonce:z.uuid().optional()}).parse(input);
     const reviewed=pendingConsent;pendingConsent=null;
     if(o.resolveScope&&(!reviewed||reviewed.nonce!==i.authorizationNonce||reviewed.workId!==i.workId||Date.now()-reviewed.createdAt>300000))throw Error('PREPARATION_CONSENT_REVIEW_REQUIRED');
     const s=await scope(i.workId,true);
-    const prior=(await rpc('listPublic')).grants.find((g:any)=>g.workId===i.workId);
+    const prior=(await rpc('listPublic',{workId:i.workId})).grants.find((g:any)=>g.workId===i.workId);
     if(prior?.suspended)throw Error('RESTORED_REQUIRES_REVIEW');
     const x=await inspect(s);guard();
     if(o.resolveScope&&(reviewed.scopeHash!==consentScope(s)||reviewed.subjectHash!==x.snap.identity.subjectHash||reviewed.bindingHash!==hash(x.snap.binding)))throw Error('PREPARATION_CONSENT_SCOPE_CHANGED');
@@ -198,10 +198,10 @@ export function createTmeAiPrepareBroker(o:Options){
     const grantInput={id:randomUUID(),...material,identity:x.snap.identity,binding:x.snap.binding,consent:true};
     if(o.resolveScope&&!s.accountId)throw Error('ACCOUNT_SCOPE_REQUIRED');
     const grant=await rpc(o.resolveScope?'registerScopedGrant':'registerGrant',o.resolveScope?{grant:grantInput,accountId:s.accountId}:grantInput);
-    return(await rpc('listPublic')).grants.find((g:any)=>g.id===grant.id);
+    return(await rpc('listPublic',{grantId:grant.id})).grants.find((g:any)=>g.id===grant.id);
    }
    if(action==='start'){
-    const i=TmeAiPreparePublicSchemas.start.parse(input),list=await rpc('listPublic'),g=list.grants.find((x:any)=>x.id===i.grantId);if(!g)throw Error('NOT_FOUND');
+    const i=TmeAiPreparePublicSchemas.start.parse(input),list=await rpc('listPublic',{grantId:i.grantId}),g=list.grants.find((x:any)=>x.id===i.grantId);if(!g)throw Error('NOT_FOUND');
     const x=await inspect(await scope(g.workId));guard();const job=await rpc('start',{grantId:i.grantId,expectedRevision:i.expectedRevision,identity:x.snap.identity,binding:x.snap.binding});return rpc('contextPublic',{id:job.id});
    }
    if(action==='resumePicker'){

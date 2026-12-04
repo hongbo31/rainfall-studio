@@ -1,6 +1,7 @@
 import HelpNote from "./HelpNote";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { useStudio, Badge } from "../context";
+import { useCenterQuery } from "../use-center-query";
 import { useWork } from "../use-works";
 const sources: Record<string, string> = {
   manual: "用户编辑 / 导入",
@@ -8,53 +9,58 @@ const sources: Record<string, string> = {
   provider_actual: "提供方实际返回",
   legacy_unknown: "旧记录 · 来源未核实",
 };
-export function LyricsPublicationPanel({
-  workId,
-  beforeAction,
-  onChanged,
-}: {
+type LyricsPublicationPanelProps = {
   workId: string;
+  currentWork?: {
+    id: string;
+    selectedAudioVariant?: string;
+    lyricsVersionId?: string | null;
+    assets?: { audio_A?: string; audio_B?: string };
+    lyricsConfirmation?: { confirmedAt?: string } | null;
+  };
   beforeAction: () => Promise<void>;
   onChanged: () => Promise<void>;
-}) {
+};
+
+export function LyricsPublicationPanel({ currentWork, ...props }: LyricsPublicationPanelProps) {
+  const { data } = useStudio();
+  const { work: fetchedWork } = useWork(currentWork ? undefined : props.workId);
+  const work = currentWork ?? fetchedWork;
+  const slot = work?.selectedAudioVariant === "B" ? "audio_B" : "audio_A";
+  const scope = JSON.stringify([data.mode, props.workId, work?.id, work?.lyricsVersionId,
+    slot, work?.assets?.[slot], work?.lyricsConfirmation?.confirmedAt]);
+  return <LyricsPublicationPreview key={scope} {...props} ready={!!work} />;
+}
+
+function LyricsPublicationPreview({ workId, beforeAction, onChanged, ready }: LyricsPublicationPanelProps & { ready: boolean }) {
   const { call, importAsset, notify } = useStudio();
-  const { work } = useWork(workId);
-  const [preview, setPreview] = useState<any>(null),
-    [checked, setChecked] = useState(false),
-    [busy, setBusy] = useState(false);
-  const load = async () => {
-    const p = await call("lyrics.preview", { workId });
-    setPreview(p);
-    return p;
-  };
-  useEffect(() => {
-    let active = true;
-    setChecked(false);
-    void call("lyrics.preview", { workId })
-      .then((p) => {
-        if (active) setPreview(p);
-      })
-      .catch(() => {});
+  const id = useId();
+  const [attempt, setAttempt] = useState(0);
+  const [checked, setChecked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
     return () => {
-      active = false;
+      active.current = false;
     };
-  }, [
-    workId,
-    work?.lyricsVersionId,
-    work?.assets.audio_A,
-    work?.lyricsConfirmation?.confirmedAt,
-  ]);
-  const act = async (fn: () => Promise<void>) => {
+  }, []);
+  const load = useCallback(() => call("lyrics.preview", { workId }, { refreshSnapshot: false }), [call, workId]);
+  // A remount or explicit refresh needs its own read even when an older request for this work is still running.
+  const { value: preview, error } = useCenterQuery(ready ? load : null, { key: `lyrics.preview:${id}:${attempt}`, interval: 0 });
+  const reload = () => setAttempt(value => value + 1);
+  const act = async (fn: () => Promise<void | false>) => {
     setBusy(true);
+    setChecked(false);
     try {
       await beforeAction();
-      await fn();
+      if (!active.current || await fn() === false) return;
       await onChanged();
-      await load();
+      if (active.current) reload();
     } catch (e) {
-      notify(e instanceof Error ? e.message : "操作未完成");
+      if (active.current) notify(e instanceof Error ? e.message : "操作未完成");
     } finally {
-      setBusy(false);
+      if (active.current) setBusy(false);
     }
   };
   return (
@@ -126,7 +132,7 @@ export function LyricsPublicationPanel({
             <input
               type="checkbox"
               checked={checked}
-              disabled={!preview.audioHash || !preview.cleaned.trim()}
+              disabled={busy || !preview.audioHash || !preview.cleaned.trim()}
               onChange={(e) => setChecked(e.target.checked)}
             />
             已试听选定音频，确认当前纯文本歌词逐行匹配
@@ -137,13 +143,16 @@ export function LyricsPublicationPanel({
             }
             onClick={() =>
               act(async () => {
-                const current = await call("lyrics.preview", { workId });
+                const current = await load();
+                if (!active.current) return false;
                 if (
                   current.versionId !== preview.versionId ||
                   current.plainHash !== preview.plainHash ||
                   current.audioHash !== preview.audioHash
-                )
+                ) {
+                  reload();
                   throw Error("歌词或音频已变化，请重新预览确认");
+                }
                 await call("lyrics.confirm", {
                   workId,
                   versionId: preview.versionId,
@@ -151,7 +160,6 @@ export function LyricsPublicationPanel({
                   audioHash: preview.audioHash,
                   confirmed: true,
                 });
-                setChecked(false);
               })
             }
           >
@@ -167,6 +175,8 @@ export function LyricsPublicationPanel({
             ))}
           </details>
         </>
+      ) : error ? (
+        <p role="status">歌词预览读取失败 <button onClick={reload}>重试</button></p>
       ) : (
         <p>正在读取歌词…</p>
       )}

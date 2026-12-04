@@ -1,19 +1,30 @@
 import { z } from "zod";
 import https from "node:https";
-import dns from "node:dns";
-import { isIP } from "node:net";
+import path from "node:path";
+import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { TLSSocket } from "node:tls";
+import { awaitBeforeAbort } from "./await-before-abort";
+import { connectPublicHttps } from "./public-https";
+export { publicIpv4 } from "./public-dns";
 import { parseDraft, type CreativeDraft } from "../../shared/creation";
 import { doubaoCoverEndpoint, zhipuCoverDownloadHosts, zhipuCoverEndpoint } from "../../shared/api-profiles";
 import { imageCredentialCheckEndpoints } from "../../shared/platform-image";
 import { planPuleHistoryMatch, puleCustomLyricsLimit, puleSubmissionText, withinPuleSubmissionWindow } from "../../shared/plan-pule";
 import { puleDownloadRetryLimit, puleDownloadTimeoutMs } from "../../shared/pule-browser";
+import { generatedAudioFileSchema, generatedAudioMaxBytes, generatedAudioSizeError, generatedAudioTransferTimeoutMs } from "../../shared/music-download";
 export type HttpRequest = {
   method: "GET" | "POST";
   url: string;
   headers?: Record<string, string>;
   body?: unknown;
   binary?: boolean;
-  purpose?: "doubao_image" | "image_credential_check";
+  audioDestination?: string;
+  purpose?: "doubao_image" | "image_credential_check" | "provider_text";
+  textPhase?: "generate" | "score" | "rewrite";
+  onNetworkPhase?: (phase: "connected" | "dispatch_allowed" | "write_finished" | "response_headers" | "response_complete", elapsedMs: number) => void;
   signal?: AbortSignal;
   assertActive?:()=>void;
   assertDispatch?:()=>Promise<void>;
@@ -38,23 +49,7 @@ export function safeMusicUrl(value: string) {
     throw Error("DOWNLOAD_URL_REJECTED");
   return u;
 }
-export function publicIpv4(value: string) {
-  if (isIP(value) !== 4) return false;
-  const [a, b, c] = value.split(".").map(Number);
-  return !(
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    a >= 224 ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && (b === 168 || b === 0 || b === 2)) ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
-    (a === 203 && b === 0 && c === 113)
-  );
-}
-// Resolve once and pin the connection to a public IPv4 address. No redirects or proxies.
+// All provider requests use an authenticated TLS connection to a checked public address.
 export const nodeHttpsTransport: HttpTransport = async (input) => {
   if(process.env.RAINFALL_OFFLINE_ACCEPTANCE==='1')throw Error('OFFLINE_ACCEPTANCE_NETWORK_DISABLED');
   input.signal?.throwIfAborted();
@@ -65,6 +60,7 @@ export const nodeHttpsTransport: HttpTransport = async (input) => {
   const doubaoImage = input.purpose === "doubao_image";
   const zhipuImage = !imageCheck && u.hostname === "open.bigmodel.cn";
   const zhipuDownload = zhipuCoverDownloadHosts.some(host => host === u.hostname);
+  const providerText = input.purpose === "provider_text";
   if (
     u.protocol !== "https:" ||
     !["api.yourmusic.fun", "oss.yourmusic.fun", "api.deepseek.com", "ark.cn-beijing.volces.com", "api.openai.com", "open.bigmodel.cn", ...zhipuCoverDownloadHosts].includes(u.hostname) ||
@@ -74,6 +70,10 @@ export const nodeHttpsTransport: HttpTransport = async (input) => {
   )
     throw Error("HTTP_HOST_REJECTED");
   if(u.hostname==='api.deepseek.com' && (u.search || u.hash || !((input.method==='GET' && u.pathname==='/models') || (input.method==='POST' && u.pathname==='/chat/completions'))))
+    throw Error('HTTP_HOST_REJECTED');
+  if(providerText && (input.method!=='POST' || input.binary || !input.textPhase || u.search || u.hash ||
+    !((u.hostname==='api.deepseek.com'&&u.pathname==='/chat/completions') ||
+      (u.hostname==='ark.cn-beijing.volces.com'&&u.pathname==='/api/v3/chat/completions'))))
     throw Error('HTTP_HOST_REJECTED');
   if (imageCheck && (input.method !== "GET" || input.body !== undefined || input.binary ||
       !Object.values(imageCredentialCheckEndpoints).some(endpoint => endpoint === u.href)))
@@ -92,32 +92,93 @@ export const nodeHttpsTransport: HttpTransport = async (input) => {
     Object.keys(input.headers).some((k) => k.toLowerCase() === "authorization")
   )
     throw Error("DOWNLOAD_AUTH_REJECTED");
-  const addresses = await dns.promises.lookup(u.hostname, {
-    family: 4,
-    all: true,
-  });
-  if (!addresses.length || addresses.some((a) => !publicIpv4(a.address)))
-    throw Error("HTTP_ADDRESS_REJECTED");
-  await input.assertDispatch?.();
-  input.signal?.throwIfAborted();
-  input.assertActive?.();
+  const musicDownload = u.hostname === "oss.yourmusic.fun" && input.method === "GET" && input.binary === true && input.body === undefined;
+  if (input.audioDestination !== undefined && (!musicDownload || !path.isAbsolute(input.audioDestination) || u.hash))
+    throw Error("DOWNLOAD_URL_REJECTED");
+  // A caller-provided deadline can be longer for large audio downloads. All other operations
+  // use a total deadline so a partial response cannot hold a generation slot indefinitely.
+  const timeout = musicDownload ? generatedAudioTransferTimeoutMs : openAiImage ? 180000 : zhipuImage || doubaoImage ? 90000 :
+    input.method==='POST'&&u.hostname==='api.yourmusic.fun'&&['/v1/suno/generate/prompt','/v1/suno/generate/custom'].includes(u.pathname)?120000:30000;
+  const preflightDeadline = providerText ? AbortSignal.timeout(10_000) : undefined;
+  let inResponse = false;
+  let signal = preflightDeadline ? input.signal ? AbortSignal.any([input.signal,preflightDeadline]) : preflightDeadline
+    : input.signal ?? AbortSignal.timeout(timeout);
+  const startedAt = performance.now();
+  const report = (phase: Parameters<NonNullable<HttpRequest["onNetworkPhase"]>>[0]) => {
+    try { input.onNetworkPhase?.(phase,performance.now()-startedAt); }
+    catch { /* Diagnostics must never change a paid request's outcome. */ }
+  };
+  const body = input.body === undefined ? undefined : JSON.stringify(input.body);
+  const max = musicDownload ? generatedAudioMaxBytes : (zhipuDownload ? 8 : input.binary ? 50 : openAiImage || doubaoImage ? 12 : 2) * 1024 * 1024;
+  const sizeError = musicDownload ? generatedAudioSizeError : "HTTP_SIZE_LIMIT";
+  let socket: TLSSocket | undefined;
+  const close = () => socket?.destroy();
+  signal.addEventListener("abort", close, { once: true });
+  try {
+    socket = await connectPublicHttps(u.hostname, signal, input.assertActive);
+    if(providerText)report("connected");
+    signal.throwIfAborted();
+    input.assertActive?.();
+    if (socket.destroyed || !socket.writable) throw Error("HTTP_REQUEST_FAILED");
+    if (input.assertDispatch) await awaitBeforeAbort(signal, input.assertDispatch.bind(input));
+    signal.throwIfAborted();
+    input.assertActive?.();
+    if (socket.destroyed || !socket.writable) throw Error("HTTP_REQUEST_FAILED");
+    if(providerText){
+      report("dispatch_allowed");
+      signal.removeEventListener("abort",close);
+      const responseDeadline=AbortSignal.timeout(input.textPhase==='score'?90_000:120_000);
+      signal=input.signal?AbortSignal.any([input.signal,responseDeadline]):responseDeadline;
+      signal.addEventListener("abort",close,{once:true});
+      signal.throwIfAborted();
+      inResponse=true;
+    }
+    return await sendProviderRequest(u, input, socket, signal, body, max, sizeError, report);
+  } catch (error) {
+    if (signal.aborted) throw input.signal?.aborted ? input.signal.reason : Error(providerText&&!inResponse?"HTTP_CONNECT_TIMEOUT":"HTTP_TIMEOUT");
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", close);
+    close();
+  }
+};
+
+function sendProviderRequest(url: URL, input: HttpRequest, socket: TLSSocket, signal: AbortSignal,
+  body: string | undefined, max: number, sizeError: string, report: (phase: Parameters<NonNullable<HttpRequest["onNetworkPhase"]>>[0]) => void): Promise<HttpResponse> {
   return new Promise((resolve, reject) => {
+    let receivingFile = false;
     const req = https.request(
-      u,
+      url,
       {
         method: input.method,
         headers: input.headers,
-        signal: input.signal,
-        lookup: ((_host: any, _options: any, callback: any) =>
-          callback(null, [
-            { address: addresses[0].address, family: 4 },
-          ])) as any,
+        signal,
+        // Use this exact authenticated connection, without an Agent or a second DNS lookup.
+        createConnection: () => socket,
       },
       (res) => {
-        const max = (zhipuDownload ? 8 : input.binary ? 50 : openAiImage || doubaoImage ? 12 : 2) * 1024 * 1024;
+        report("response_headers");
+        const status = res.statusCode ?? 0;
+        const headers = Object.fromEntries(Object.entries(res.headers).map(([key, value]) => [key, String(value ?? "")]));
+        if (input.audioDestination !== undefined) {
+          if (status !== 200) {
+            res.destroy();
+            resolve({ status, headers, body: null });
+            return;
+          }
+          receivingFile = true;
+          void receiveAudioFile(res, url, headers, input.audioDestination, signal, input.assertActive).then(file => {
+            resolve({ status, headers, body: file });
+            report("response_complete");
+          }, error => {
+            res.destroy();
+            reject(error);
+          });
+          return;
+        }
         if (Number(res.headers["content-length"] ?? 0) > max) {
           res.destroy();
-          reject(Error("HTTP_SIZE_LIMIT"));
+          reject(Error(sizeError));
           return;
         }
         let size = 0;
@@ -125,11 +186,18 @@ export const nodeHttpsTransport: HttpTransport = async (input) => {
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > max) {
-            res.destroy(Error("HTTP_SIZE_LIMIT"));
+            res.destroy(Error(sizeError));
           } else chunks.push(chunk);
         });
         res.on("error", reject);
+        res.once("close", () => {
+          if (!res.complete) reject(Error("HTTP_REQUEST_FAILED"));
+        });
         res.on("end", () => {
+          if (signal.aborted) {
+            reject(signal.reason);
+            return;
+          }
           try {
             const bytes = Buffer.concat(chunks);
             let body: unknown = bytes;
@@ -147,42 +215,117 @@ export const nodeHttpsTransport: HttpTransport = async (input) => {
               ),
               body,
             });
+            report("response_complete");
           } catch {
             reject(Error("HTTP_RESPONSE_INVALID"));
           }
         });
       },
     );
-    // Keep the original generation request open for the upstream provider's receipt.
-    const timeout = openAiImage ? 180000 : zhipuImage || doubaoImage ? 90000 :
-      input.method==='POST'&&u.hostname==='api.yourmusic.fun'&&['/v1/suno/generate/prompt','/v1/suno/generate/custom'].includes(u.pathname)?120000:30000;
-    if (!input.signal) req.setTimeout(timeout, () => req.destroy(Error("HTTP_TIMEOUT")));
     req.on("error", (cause: NodeJS.ErrnoException) => {
-      const failure = Object.assign(Error(cause.message === "HTTP_TIMEOUT" ? "HTTP_TIMEOUT" : "HTTP_REQUEST_FAILED"), { code: cause.code });
-      reject(failure);
+      if (!receivingFile) reject(Object.assign(Error("HTTP_REQUEST_FAILED"), { code: cause.code }));
     });
-    const body = input.body === undefined ? undefined : JSON.stringify(input.body);
+    if(input.purpose==='provider_text')req.once("finish",()=>report("write_finished"));
     input.onDispatch?.();
-    if (body !== undefined) req.write(body);
-    req.end();
+    req.end(body);
   });
-};
+}
 
-const retryableAudioFailures = new Set(["PULE_DOWNLOAD_TIMEOUT", "PULE_WAV_TRANSFER_FAILED", "HTTP_TIMEOUT", "HTTP_REQUEST_FAILED"]);
+const audioMimeTypes = ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/flac", "audio/ogg", "audio/mp4"] as const;
+export const downloadedAudioFileSchema = generatedAudioFileSchema.extend({ mime: z.enum(audioMimeTypes) });
+type AudioDownloadOptions = { retry?: boolean; signal?: AbortSignal };
+export type DownloadedAudioFile = z.infer<typeof downloadedAudioFileSchema>;
+
+function audioMime(url: URL, headers: Record<string, string>, prefix: Buffer, bytes: number) {
+  let mime = (headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
+  if (mime === "application/octet-stream" && url.pathname.toLowerCase().endsWith(".mp3") && prefix.length >= 10) {
+    const id3 = prefix.subarray(0, 3).toString("ascii") === "ID3" && [2, 3, 4].includes(prefix[3]) &&
+      [6, 7, 8, 9].every(index => (prefix[index] & 0x80) === 0);
+    const frame = prefix[0] === 0xff && (prefix[1] & 0xe0) === 0xe0 && (prefix[1] & 0x06) !== 0 &&
+      (prefix[2] & 0xf0) !== 0 && (prefix[2] & 0xf0) !== 0xf0;
+    if (id3 || frame) mime = "audio/mpeg";
+  }
+  if (mime === "application/octet-stream" && url.pathname.toLowerCase().endsWith(".m4a") && prefix.length >= 16) {
+    const box = prefix.readUInt32BE(0);
+    const brand = prefix.subarray(8, 12).toString("ascii");
+    if (box >= 16 && box <= bytes && prefix.subarray(4, 8).toString("ascii") === "ftyp" &&
+      ["M4A ", "isom", "iso2", "mp41", "mp42"].includes(brand)) mime = "audio/mp4";
+  }
+  const parsed = z.enum(audioMimeTypes).safeParse(mime);
+  if (!parsed.success) throw Error("DOWNLOAD_REJECTED");
+  return parsed.data;
+}
+
+async function receiveAudioFile(source: Readable, url: URL, headers: Record<string, string>, destination: string,
+  signal?: AbortSignal, assertActive?: () => void): Promise<DownloadedAudioFile> {
+  const length = headers["content-length"] === undefined ? undefined : Number(headers["content-length"]);
+  if (length !== undefined && length > generatedAudioMaxBytes) throw Error(generatedAudioSizeError);
+  if (headers["content-range"] !== undefined || length !== undefined && (!Number.isSafeInteger(length) || length < 1))
+    throw Error("PULE_WAV_TRANSFER_FAILED");
+  signal?.throwIfAborted();
+  assertActive?.();
+  const handle = await fs.open(destination, "wx", 0o600);
+  const hash = createHash("sha256");
+  const prefix = Buffer.alloc(16);
+  let bytes = 0;
+  let complete = false;
+  try {
+    const meter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        try { assertActive?.(); }
+        catch (error) { callback(error as Error); return; }
+        const next = bytes + chunk.length;
+        if (next > generatedAudioMaxBytes) {
+          callback(Error(generatedAudioSizeError));
+          return;
+        }
+        if (bytes < prefix.length) chunk.copy(prefix, bytes, 0, Math.min(chunk.length, prefix.length - bytes));
+        hash.update(chunk);
+        bytes = next;
+        callback(null, chunk);
+      },
+    });
+    await pipeline(source, meter, handle.createWriteStream({ flush: true }), { signal });
+    signal?.throwIfAborted();
+    assertActive?.();
+    if (!bytes || length !== undefined && bytes !== length) throw Error("PULE_WAV_TRANSFER_FAILED");
+    const mime = audioMime(url, headers, prefix.subarray(0, Math.min(prefix.length, bytes)), bytes);
+    complete = true;
+    return { bytes, mime, sha256: hash.digest("hex") };
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    await handle.close().catch(() => {});
+    if (!complete) await fs.rm(destination, { force: true });
+  }
+}
+
+const retryableAudioFailures = new Set(["PULE_DOWNLOAD_TIMEOUT", "PULE_WAV_TRANSFER_FAILED", "HTTP_CONNECT_TIMEOUT", "HTTP_TIMEOUT", "HTTP_REQUEST_FAILED"]);
 const retryableNetworkCodes = new Set(["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "ERR_STREAM_PREMATURE_CLOSE"]);
 
-async function requestAudioDownload(request: HttpTransport, url: string) {
+async function requestAudioDownload(request: HttpTransport, url: string, options: AudioDownloadOptions & { destination?: string }) {
+  options.signal?.throwIfAborted();
   const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  const timeout = options.destination === undefined ? puleDownloadTimeoutMs : generatedAudioTransferTimeoutMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const error = Error("PULE_DOWNLOAD_TIMEOUT");
-      reject(error);
-      controller.abort(error);
-    }, puleDownloadTimeoutMs);
-  });
+  let rejectOnTimeout: ((reason: Error) => void) | undefined;
+  // The file path waits for the aborted writer to close and remove its partial file before retrying.
+  const deadline = options.destination === undefined
+    ? new Promise<never>((_, reject) => { rejectOnTimeout = reject; }) : undefined;
+  timer = setTimeout(() => {
+    const error = Error("PULE_DOWNLOAD_TIMEOUT");
+    controller.abort(error);
+    rejectOnTimeout?.(error);
+  }, timeout);
   try {
-    const response = await Promise.race([request({ method: "GET", url, binary: true, signal: controller.signal }), deadline]);
+    const transfer = request({ method: "GET", url, binary: true, signal,
+      ...(options.destination === undefined ? {} : { audioDestination: options.destination }) });
+    const response = await (deadline ? Promise.race([transfer, deadline]) : transfer);
+    if (signal.aborted && options.destination !== undefined && downloadedAudioFileSchema.safeParse(response.body).success)
+      await fs.rm(options.destination, { force: true });
+    signal.throwIfAborted();
     if (response.status === 408 || response.status === 429 || (response.status >= 500 && response.status < 600))
       throw Error("PULE_WAV_TRANSFER_FAILED");
     return response;
@@ -230,7 +373,8 @@ export interface MusicAdapter {
     operationId: string;
   }): Promise<any>;
   query(ids: string[]): Promise<any>;
-  download(url: string, options?: { retry?: boolean }): Promise<{ bytes: Buffer; mime: string }>;
+  download(url: string, options?: AudioDownloadOptions): Promise<{ bytes: Buffer; mime: string }>;
+  downloadToFile?(url: string, destination: string, options?: AudioDownloadOptions): Promise<DownloadedAudioFile>;
 }
 export class YourMusicAdapter implements MusicAdapter {
   readonly source: "fixture" | "external";
@@ -425,15 +569,14 @@ export class YourMusicAdapter implements MusicAdapter {
     const start=Date.parse(input.createdAt),songs=page.data.data.filter(s=>s.title===input.draft.title&&s.model_name===input.expectedModel&&s.lyric===lyrics&&s.created_at&&Date.parse(s.created_at)>=start-5000&&Date.parse(s.created_at)<=start+300000);
     return songs.length===2&&new Set(songs.map(s=>s.id)).size===2?{state:'accepted',trackingId:null,songIds:songs.map(s=>s.id),evidence:'exact_title_lyrics_model_and_time_history_match'}:{state:'not_established',matchingCount:songs.length};
   }
-  async download(url: string, { retry = false } = {}) {
+  private async transferAudio(url: string, options: AudioDownloadOptions & { destination?: string }) {
     safeMusicUrl(url);
-    const retryLimit = retry ? puleDownloadRetryLimit : 0;
-    let r: HttpResponse;
+    const retryLimit = options.retry ? puleDownloadRetryLimit : 0;
     for (let retries = 0; ; retries++) {
       try {
-        r = await requestAudioDownload(this.options.request, url);
-        break;
+        return await requestAudioDownload(this.options.request, url, options);
       } catch (error) {
+        options.signal?.throwIfAborted();
         if (!(error instanceof Error) || (!retryableAudioFailures.has(error.message) &&
             !retryableNetworkCodes.has((error as NodeJS.ErrnoException).code ?? ""))) throw error;
         if (retries >= retryLimit) {
@@ -442,36 +585,29 @@ export class YourMusicAdapter implements MusicAdapter {
         }
       }
     }
-    let mime = (r.headers?.["content-type"] ?? "")
-      .split(";")[0]
-      .trim()
-      .toLowerCase();
-    // Official OSS serves MP3 and M4A results as generic binary. This is only a
-    // format hint; Core still requires ffprobe to validate the entire audio.
-    if(mime==='application/octet-stream'&&new URL(url).pathname.toLowerCase().endsWith('.mp3')&&Buffer.isBuffer(r.body)&&r.body.length>=10){
-      const b=r.body,id3=b.subarray(0,3).toString('ascii')==='ID3'&&[2,3,4].includes(b[3])&&[6,7,8,9].every(i=>(b[i]&0x80)===0),frame=b[0]===0xff&&(b[1]&0xe0)===0xe0&&(b[1]&0x06)!==0&&(b[2]&0xf0)!==0&&(b[2]&0xf0)!==0xf0;
-      if(id3||frame)mime='audio/mpeg';
+  }
+
+  async download(url: string, options: AudioDownloadOptions = {}) {
+    const response = await this.transferAudio(url, options);
+    const bytes = response.body;
+    if (response.status !== 200 || !Buffer.isBuffer(bytes) || !bytes.length) throw Error("DOWNLOAD_REJECTED");
+    if (bytes.length > generatedAudioMaxBytes) throw Error(generatedAudioSizeError);
+    return { bytes, mime: audioMime(safeMusicUrl(url), response.headers ?? {}, bytes, bytes.length) };
+  }
+
+  async downloadToFile(url: string, destination: string, options: AudioDownloadOptions = {}): Promise<DownloadedAudioFile> {
+    const response = await this.transferAudio(url, { ...options, destination });
+    if (response.status !== 200) throw Error("DOWNLOAD_REJECTED");
+    // The standard transport returns a file receipt. In-memory transports remain usable by older fixtures.
+    if (Buffer.isBuffer(response.body))
+      return receiveAudioFile(Readable.from([response.body]), safeMusicUrl(url), response.headers ?? {}, destination, options.signal);
+    const file = downloadedAudioFileSchema.parse(response.body);
+    try {
+      options.signal?.throwIfAborted();
+      return file;
+    } catch (error) {
+      await fs.rm(destination, { force: true });
+      throw error;
     }
-    if(mime==='application/octet-stream'&&new URL(url).pathname.toLowerCase().endsWith('.m4a')&&Buffer.isBuffer(r.body)&&r.body.length>=16){
-      const b=r.body,size=b.readUInt32BE(0),brand=b.subarray(8,12).toString('ascii');
-      if(size>=16&&size<=b.length&&b.subarray(4,8).toString('ascii')==='ftyp'&&['M4A ','isom','iso2','mp41','mp42'].includes(brand))mime='audio/mp4';
-    }
-    if (
-      r.status !== 200 ||
-      ![
-        "audio/mpeg",
-        "audio/mp3",
-        "audio/wav",
-        "audio/x-wav",
-        "audio/flac",
-        "audio/ogg",
-        "audio/mp4",
-      ].includes(mime) ||
-      !Buffer.isBuffer(r.body) ||
-      !r.body.length ||
-      r.body.length > 50 * 1024 * 1024
-    )
-      throw Error("DOWNLOAD_REJECTED");
-    return { bytes: r.body, mime };
   }
 }

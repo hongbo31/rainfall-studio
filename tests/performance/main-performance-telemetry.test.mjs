@@ -49,6 +49,51 @@ after(async () => {
   await fs.rm(resolved, { recursive: true, force: true });
 });
 
+test("writes only approved lyric phase timings and keeps long queue waits", async () => {
+  const dataRoot = path.join(temporaryRoot, "lyric-data");
+  await fs.mkdir(dataRoot);
+  const now = Date.parse("2026-11-30T12:00:00.000Z");
+  const telemetry = new PerformanceTelemetry(dataRoot, () => now);
+  const traceId = "a1b2c3d4-e5f6-4789-8abc-0123456789ab";
+  try {
+    assert.equal(telemetry.record("main", {
+      kind: "lyric-provider-phase", name: "rewrite.queue", durationMs: 7_200_000, traceId,
+      jobId: "must-not-persist-job", body: "must-not-persist-lyrics",
+    }), true);
+    assert.equal(telemetry.record("main", {
+      kind: "lyric-provider-phase", name: "score.response", durationMs: 680.238, traceId,
+    }), true);
+    assert.equal(telemetry.record("main", {
+      kind: "lyric-provider-phase", name: "generate.profile-id-and-secret", durationMs: 1,
+    }), false);
+    assert.equal(telemetry.record("renderer", {
+      kind: "lyric-provider-phase", name: "generate.response", durationMs: 1,
+    }), false);
+  } finally { await telemetry.close(); }
+  const lines = (await fs.readFile(path.join(dataRoot, "diagnostics", "performance-2026-11-30.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(lines, [
+    { at: new Date(now).toISOString(), source: "main", kind: "lyric-provider-phase", name: "rewrite.queue", traceId, durationMs: 7_200_000 },
+    { at: new Date(now).toISOString(), source: "main", kind: "lyric-provider-phase", name: "score.response", traceId, durationMs: 680.24 },
+  ]);
+});
+
+test("text transport timings retain only a validated operation ID and fixed phase", async () => {
+  const dataRoot = path.join(temporaryRoot, "text-operation-data");
+  await fs.mkdir(dataRoot);
+  const now = Date.parse("2026-12-03T12:00:00.000Z");
+  const telemetry = new PerformanceTelemetry(dataRoot, () => now);
+  const operationId = "a1b2c3d4-e5f6-4789-8abc-0123456789ab";
+  try {
+    assert.equal(telemetry.record("main", { kind: "lyric-provider-phase", name: "score.response_headers",
+      operationId, durationMs: 63.124, privateText: "must-not-persist" }), true);
+    assert.equal(telemetry.record("main", { kind: "lyric-provider-phase", name: "score.secret-stage",
+      operationId, durationMs: 1 }), false);
+  } finally { await telemetry.close(); }
+  const lines = (await fs.readFile(path.join(dataRoot, "diagnostics", "performance-2026-12-03.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(lines, [{ at: new Date(now).toISOString(), source: "main", kind: "lyric-provider-phase",
+    name: "score.response_headers", operationId, durationMs: 63.12 }]);
+});
+
 test("writes bounded allowlisted samples with correlatable IDs", async () => {
   const dataRoot = path.join(temporaryRoot, "regular-data");
   await fs.mkdir(dataRoot);
@@ -155,6 +200,24 @@ test("records allowlisted Main event-loop and memory samples without truncating 
   assert.ok(lines.some(row => row.source === "core" && row.kind === "core-health" && row.name === "memory-rss" && row.bytes === 192 * 1024 * 1024));
   assert.ok(lines.some(row => row.source === "core" && row.kind === "core-health" && row.name === "database-wal-bytes" && row.bytes === 16 * 1024 * 1024));
   assert.ok(lines.every(row => row.name !== "unapproved-value"));
+});
+
+test("close waits for a batch already removed from the queue", async () => {
+  const dataRoot = path.join(temporaryRoot, "closing-data");
+  await fs.mkdir(dataRoot);
+  const telemetry = new PerformanceTelemetry(dataRoot, () => Date.parse("2026-11-30T12:00:00.000Z"));
+  telemetry.record("main", { kind: "main-rpc", name: "work.selectAudioVersion", durationMs: 3 });
+  const writing = telemetry.flush();
+  assert.equal(telemetry.stats().queued, 0);
+  let written = false;
+  void writing.then(() => { written = true; });
+  try {
+    await telemetry.close();
+    assert.equal(written, true);
+    assert.match(await fs.readFile(path.join(dataRoot, "diagnostics", "performance-2026-11-30.jsonl"), "utf8"), /work\.selectAudioVersion/u);
+  } finally {
+    await writing;
+  }
 });
 
 test("refuses a diagnostics junction that points outside dataRoot", async () => {

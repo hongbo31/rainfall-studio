@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { constants as fsConstants } from 'node:fs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { diagnosticRetentionMs } from '../shared/diagnostic-retention';
 
 export type PerformanceSource = 'renderer' | 'main' | 'core';
 
@@ -22,6 +23,7 @@ export type PerformanceEvent = {
   automaticSkipped?: number;
   at?: string;
   traceId?: string;
+  operationId?: string;
 };
 
 type PerformanceRow = {
@@ -42,6 +44,7 @@ type PerformanceRow = {
   automaticCompleted?: number;
   automaticSkipped?: number;
   traceId?: string;
+  operationId?: string;
 };
 
 const rendererEvents = new Map([
@@ -59,6 +62,7 @@ const credentialLockNames = new Set([
   'text-provider-operation', 'image-provider-operation', 'deepseek-provider-operation',
 ]);
 const mainHealthNames = new Set(['event-loop-delay-max', 'memory-rss', 'memory-heap-used']);
+const lyricProviderPhaseName = /^(?:generate|score|rewrite)\.(?:queue|claim|connected|dispatch_allowed|dispatch|write_finished|response_headers|response_complete|response|unconfirmed|unsent)$/u;
 const safeName = /^[A-Za-z][A-Za-z0-9_.:-]{0,119}$/u;
 const safeTraceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const maxMetric = 3_600_000;
@@ -125,7 +129,8 @@ export class PerformanceTelemetry {
           (event.kind === 'core-health' && coreHealthNames.has(event.name))
         : (mainKinds.has(event.kind) && safeName.test(event.name) &&
           (event.kind !== 'credential-lock' || credentialLockNames.has(event.name))) ||
-          (event.kind === 'main-health' && mainHealthNames.has(event.name));
+          (event.kind === 'main-health' && mainHealthNames.has(event.name)) ||
+          (event.kind === 'lyric-provider-phase' && lyricProviderPhaseName.test(event.name));
     if (!allowed) {
       this.dropped++;
       return false;
@@ -138,7 +143,10 @@ export class PerformanceTelemetry {
       name: event.name,
     };
     if (typeof event.traceId === 'string' && safeTraceId.test(event.traceId)) row.traceId = event.traceId;
-    const durationMs = metric(event.durationMs);
+    if (event.kind === 'lyric-provider-phase' && typeof event.operationId === 'string' && safeTraceId.test(event.operationId))
+      row.operationId = event.operationId;
+    const durationMs = metric(event.durationMs,
+      event.kind === 'lyric-provider-phase' && event.name.endsWith('.queue') ? diagnosticRetentionMs : maxMetric);
     const queueWaitMs = metric(event.queueWaitMs);
     const sqlMs = metric(event.sqlMs);
     const jsonMs = metric(event.jsonMs);
@@ -285,6 +293,6 @@ export class PerformanceTelemetry {
     if (this.healthTimer) clearInterval(this.healthTimer);
     this.healthTimer = undefined;
     this.eventLoopDelay.disable();
-    while (this.queue.length) await this.flush();
+    while (this.currentFlush || this.queue.length) await this.flush();
   }
 }

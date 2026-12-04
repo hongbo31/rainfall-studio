@@ -78,11 +78,24 @@ export async function cleanupExpiredDiagnostics(dataRoot:string,now=Date.now()):
       if(entry.directory)continue;
       if(/^native-lifecycle\.jsonl(?:\.[12])?\.retention-[0-9a-f-]{36}\.tmp$/iu.test(entry.name))await removeOld(entry.path);
       if(/^performance-\d{4}-\d{2}-\d{2}\.jsonl$/u.test(entry.name))await removeOld(entry.path);
+      if(/^migu-run-[0-9a-f-]{36}\.jsonl$/iu.test(entry.name))await removeOld(entry.path);
     }
   };
   await processDiagnostics(path.join(root,'diagnostics'));
+  const automation=path.join(root,'diagnostics','automation');
+  if(await ownedDirectory(path.dirname(automation),report)&&await ownedDirectory(automation,report)){
+    for(const entry of await entries(automation,report)){
+      if(!entry.directory&&/^[0-9a-f-]{36}\.(?:json|png)$/iu.test(entry.name))await removeOld(entry.path);
+    }
+  }
 
   const production=path.join(root,'production'),fanqie=path.join(production,'fanqie');
+  const migu=path.join(production,'migu-publication');
+  if(await ownedDirectory(production,report)&&await ownedDirectory(migu,report)){
+    for(const entry of await entries(migu,report)){
+      if(!entry.directory&&/^(?:[0-9a-f-]{36}\.status\.json|(?:[0-9a-f-]{36}|[0-9a-f]{64})\.(?:status|identity|guard)\.json\.[0-9a-f-]{36}\.tmp)$/iu.test(entry.name))await removeOld(entry.path);
+    }
+  }
   const runOwners:string[]=[];
   if(await ownedDirectory(production,report)&&await ownedDirectory(fanqie,report)){
     runOwners.push(fanqie);

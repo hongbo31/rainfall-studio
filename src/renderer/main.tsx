@@ -58,7 +58,7 @@ function App() {
       targets: [],
       accountOverrides: {},
     }),
-    [configurationCategory, setConfigurationCategory] = useState<"models" | "inbox" | "diagnostics">("models"),
+    [configurationCategory, setConfigurationCategory] = useState<"models" | "inbox" | "diagnostics" | "automation">("models"),
     [toast, setToast] = useState(""),
     [audio, setAudio] = useState<any>(null),
     [fatal, setFatal] = useState(""),
@@ -195,7 +195,7 @@ function App() {
     if (p !== pageRef.current) pageChangeStartedAt.current = { page: p, startedAt: performance.now() };
     setPage(p);
     if (p === "accounts") {
-      setConfigurationCategory(workId === "inbox" || workId === "diagnostics" ? workId : "models");
+      setConfigurationCategory(workId === "inbox" || workId === "diagnostics" || workId === "automation" ? workId : "models");
     } else if (p === "platform-accounts" || p === "plans") setId(workId ?? "");
     else if (workId) setId(workId);
     window.scrollTo(0, 0);
@@ -272,7 +272,7 @@ function App() {
         <div className="brand">
           ◒{" "}
           <b>
-            Rainfall<span>STUDIO</span>
+            工作坊<span>STUDIO</span>
           </b>
         </div>
         <div className="workspace">个人创作空间</div>

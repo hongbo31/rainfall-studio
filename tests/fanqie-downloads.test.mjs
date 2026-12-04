@@ -15,9 +15,10 @@ const project = path.resolve(import.meta.dirname, "..");
 const { outputFiles } = await build({
   stdin: { contents: `
     export { Repository } from './src/core/database';
-    export { setDownloadDirectory } from './src/core/download-archive';
+    export { setDownloadDirectory, recordFanqieArchiveAudio } from './src/core/download-archive';
     export { readFanqieDownloadArchive, assertFanqieDownloadTrack } from './src/core/fanqie-downloads';
     export { FanqieUploadBroker } from './src/main/fanqie/upload-broker';
+    export { FanqieCatalogSession } from './src/main/fanqie/catalog-session';
     export { PlanCenterService } from './src/core/plan-center';
     export { fanqieDirectoryCleanupStatus, planFanqieDirectoryAction } from './src/core/plan-fanqie-directory';
     export { createPlanFanqieDirectoryPublisher } from './src/main/fanqie/plan-directory-publisher';
@@ -29,7 +30,7 @@ const mod = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
   mod, mod.exports, createRequire(import.meta.url), path.join(project, "output"),
 );
-const { Repository, setDownloadDirectory, readFanqieDownloadArchive, assertFanqieDownloadTrack, FanqieUploadBroker } = mod.exports;
+const { Repository, setDownloadDirectory, recordFanqieArchiveAudio, readFanqieDownloadArchive, assertFanqieDownloadTrack, FanqieUploadBroker, FanqieCatalogSession } = mod.exports;
 const { PlanCenterService, fanqieDirectoryCleanupStatus, planFanqieDirectoryAction, createPlanFanqieDirectoryPublisher,
   callPublicationTasks, tickPublicationTasks } = mod.exports;
 
@@ -71,6 +72,68 @@ function archiveFixture(t) {
 
 const folderA = "素素_陈白_狐_国语苦情";
 const folderB = "素素_陈天狐_国语苦情";
+
+test("Fanqie scans legacy and platform-staged tracks with scoped A/B singers and ignores other platforms and accounts", t => {
+  const f = archiveFixture(t);
+  const platformA = "番茄音乐/素素/陈白_狐";
+  const platformB = "番茄音乐/素素/陈天狐";
+  f.song(platformA, "海边 A");
+  f.song(platformB, "海边 B");
+  f.song(folderA, "旧歌");
+  f.song("番茄音乐/素素_团队/陈白_狐", "其他账号");
+  f.song("咪咕音乐/素素/国语苦情/陈白_狐", "其他平台");
+  f.song("番茄音乐/素素/未配置歌手", "其他歌手");
+  const archive = f.scan();
+  const byTitle = new Map(archive.items.map(item => [item.title, item]));
+  assert.deepEqual([...byTitle.keys()].sort(), ["旧歌", "海边 A", "海边 B"].sort());
+  assert.equal(byTitle.get("海边 A").singer, "陈白_狐");
+  assert.equal(byTitle.get("海边 B").singer, "陈天狐");
+  assert.equal(byTitle.get("海边 B").folder, platformB);
+  assert.equal(archive.promptEngines[byTitle.get("海边 B").id], "国语苦情");
+  assert.deepEqual(f.scan({ folder: platformB, id: byTitle.get("海边 B").id }).items, [byTitle.get("海边 B")]);
+  const tracks = ["旧歌", "海边 B"].map(title => ({ folder: byTitle.get(title).folder, id: byTitle.get(title).id }));
+  assert.deepEqual(f.scan({ tracks }).items.map(item => item.title).sort(), ["旧歌", "海边 B"].sort());
+  assert.equal(f.scan({ folder: platformA, id: byTitle.get("海边 B").id }).scanDiagnostics.failureCode, "FANQIE_DOWNLOADS_CHANGED");
+});
+
+test("Fanqie platform scanning skips linked singer and account folders", t => {
+  const f = archiveFixture(t);
+  const outside = f.song("无关", "别的账号");
+  const inside = f.song("番茄音乐/素素/陈白_狐", "正确歌手");
+  fs.symlinkSync(outside, path.join(path.dirname(inside), "陈天狐"), process.platform === "win32" ? "junction" : "dir");
+  fs.symlinkSync(outside, path.join(f.downloads, "番茄音乐", "素素_团队"), process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(f.scan().items.map(item => item.title), ["正确歌手"]);
+  const other = readFanqieDownloadArchive(f.studio, { accountId: f.otherAccountId });
+  assert.deepEqual(other.items, []);
+  assert.equal(other.scanDiagnostics.failureCode, "FANQIE_DOWNLOAD_ACCOUNT_FOLDER_NOT_FOUND");
+});
+
+test("Fanqie uses frozen prompt attribution in a singer folder shared by multiple prompt profiles", t => {
+  const f = archiveFixture(t);
+  const [artist] = f.repo.accountLocalArtistsByAccount(f.accountId).filter(row => row.name === "陈白_狐");
+  const templateId = randomUUID();
+  f.repo.save("promptTemplates", { id: templateId, name: "另一个提示词" });
+  f.repo.save("accountLocalArtists", { ...artist, id: randomUUID(), promptTemplateId: templateId,
+    profile: { ...artist.profile, lyricist: "另一位作者" } });
+  const folder = "番茄音乐/素素/陈白_狐";
+  const directory = f.song(folder, "归档歌曲");
+  f.song(folder, "裸文件");
+  const audioFile = path.join(directory, "归档歌曲.WAV");
+  recordFanqieArchiveAudio(f.studio, { audioFile, accountId: f.accountId, artistId: artist.id, promptEngine: "运行时提示词" });
+  const scan = f.scan();
+  const archived = scan.items.find(track => track.title === "归档歌曲"), manual = scan.items.find(track => track.title === "裸文件");
+  assert.equal(archived.credits.lyricist, "本地词作者");
+  assert.equal(archived.issue, undefined);
+  assert.equal(scan.promptEngines[archived.id], "运行时提示词");
+  assert.equal(manual.issue, "FANQIE_DOWNLOAD_SINGER_AMBIGUOUS");
+  assert.equal(scan.promptEngines[manual.id], undefined);
+  const other = f.song("咪咕音乐/素素/模板/甲", "其他平台");
+  assert.throws(() => recordFanqieArchiveAudio(f.studio, {
+    accountId: f.accountId, audioFile: path.join(other, "其他平台.WAV"), promptEngine: "运行时提示词",
+  }), /DOWNLOAD_FOLDER_INVALID/);
+  fs.appendFileSync(audioFile, "changed audio");
+  assert.equal(f.scan().items.find(track => track.title === "归档歌曲").issue, "FANQIE_DOWNLOAD_SINGER_AMBIGUOUS");
+});
 
 test("scans only this account and binds each recording to its directory singer and sidecars", t => {
   const f = archiveFixture(t);
@@ -218,6 +281,196 @@ function uploadFixture(f) {
   return { options, broker, uploads, forms, contracts, rows, pages, configure, preview, addRow, opens: () => opens };
 }
 
+for (const scenario of ["completes after the verified directory is empty", "uploads a newly scanned song",
+  "blocks submission when a second cover appears during preflight"]) {
+  test(`Fanqie plan reuses its startup page and ${scenario}`, async t => {
+    const f = archiveFixture(t);
+    const addNextSong = scenario === "uploads a newly scanned song";
+    const addConflictingCover = scenario === "blocks submission when a second cover appears during preflight";
+    const source = addConflictingCover ? f.write(folderA, {
+      "第一首_A_aaaaaaaaaaaa.wav": "recording fixture",
+      "第一首_封面_bbbbbbbbbbbb.png": "cover fixture",
+      "第一首_歌词_cccccccccccc.txt": "歌词夹具",
+    }) : f.song(folderA, "第一首");
+    const { options, rows, forms, contracts, configure } = uploadFixture(f);
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const context = await browser.newContext({ serviceWorkers: "block" });
+    const home = new URL("/creator/music/home", catalogUrl).href;
+    await context.route("**/*", route => route.request().url() === home
+      ? route.fulfill({ body: "番茄创作首页" }) : route.abort());
+    const startup = await context.newPage();
+    const extraPages = [];
+    context.on("page", page => extraPages.push(page));
+    const stateDirectory = path.join(f.root, "production", "fanqie", "accounts", f.accountId);
+    const session = new FanqieCatalogSession({ ...options, stateDirectory, launch: async () => context });
+    session.inspect = options.session.inspect;
+    session.resolveDirectorySingers = options.session.resolveDirectorySingers;
+    const scopes = [];
+    const broker = new FanqieUploadBroker({ ...options, stateDirectory, session, downloads: async scope => {
+      scopes.push(scope);
+      if (scope && addConflictingCover) f.write(folderA, { "第一首_封面_dddddddddddd.png": "conflicting cover" });
+      return f.scan(scope);
+    } });
+    await configure({ limit: 1, signContract: false }, broker);
+    const plan = { id: randomUUID(), accountId: f.accountId, prepareContract: false };
+    const check = async () => {};
+
+    const first = await broker.publishPlanDirectory(plan, "start", check);
+    assert.deepEqual(scopes.filter(Boolean), [{ tracks: [{ id: first.items[0].id, folder: folderA }] }]);
+    if (addConflictingCover) {
+      assert.equal(first.state, "needs_review");
+      assert.equal(first.issue, "FANQIE_DOWNLOADS_CHANGED");
+      assert.deepEqual(forms, []);
+      assert.deepEqual(rows, []);
+      assert.deepEqual(contracts, []);
+      assert.ok(fs.existsSync(path.join(source, "第一首_A_aaaaaaaaaaaa.wav")));
+      return;
+    }
+    assert.equal(first.state, "awaiting_signature", first.issue);
+    assert.deepEqual(context.pages(), [startup]);
+    assert.equal(extraPages.length, 0);
+    assert.deepEqual(forms, [["第一首"]]);
+    rows[0].contract = { state: "awaiting_signature", id: "987654321012345600" };
+    observeVerification(f.root, first, stateDirectory);
+    fs.unlinkSync(path.join(source, "第一首.WAV"));
+    if (addNextSong) f.song(folderA, "第二首");
+
+    const result = await broker.publishPlanDirectory(plan, "reconcile", check);
+    assert.equal(result.items[0].state, "uploaded");
+    assert.equal(result.items[0].workId, rows[0].id);
+    assert.equal(result.issue, undefined);
+    if (addNextSong) {
+      assert.equal(result.state, "awaiting_signature");
+      assert.equal(result.round, 2);
+      assert.deepEqual(forms, [["第一首"], ["第二首"]]);
+      const second = result.items.find(item => item.title === "第二首");
+      assert.deepEqual(scopes.filter(Boolean).at(-1), { tracks: [{ id: second.id, folder: folderA }] });
+      assert.equal(extraPages.length, 0);
+    } else {
+      assert.equal(result.state, "complete");
+      assert.equal(result.round, 1);
+      assert.deepEqual(forms, [["第一首"]]);
+      assert(startup.isClosed());
+    }
+  });
+}
+
+for (const [scenario, songs, limit, expectedState] of [
+  ["mixed round", ["保留甲", "拒绝乙"], 2, "completed"],
+  ["rejected first and last rounds", ["1拒绝甲", "2保留乙", "3拒绝丙"], 1, "completed"],
+  ["all songs rejected", ["拒绝乙"], 1, "failed"],
+  ["missing upload receipt", ["保留甲", "拒绝乙"], 2, "blocked"],
+  ["failed recycle", ["保留甲", "拒绝乙"], 2, "blocked"],
+]) {
+  test(`Fanqie plan completion after confirmed rejection: ${scenario}`, async t => {
+    const f = archiveFixture(t);
+    for (const title of songs) f.song(folderA, title);
+    const { options, addRow, rows, configure } = uploadFixture(f);
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const context = await browser.newContext({ serviceWorkers: "block" });
+    await context.route("**/*", route => route.fulfill({ body: "Fanqie fixture" }));
+    const startup = await context.newPage();
+    const unrelated = await context.newPage();
+    await unrelated.goto("https://example.invalid/other-task");
+    const root = path.join(f.root, "application");
+    fs.mkdirSync(root);
+    const stateDirectory = path.join(root, "production", "fanqie", "accounts", f.accountId);
+    const session = new FanqieCatalogSession({ ...options, root, stateDirectory, launch: async () => context });
+    session.inspect = options.session.inspect;
+    session.resolveDirectorySingers = options.session.resolveDirectorySingers;
+    const formUrl = catalogUrl + "/uploadProduct";
+    const broker = new FanqieUploadBroker({ ...options, root, stateDirectory, session,
+      trashDownload: async file => {
+        if (scenario === "failed recycle") throw Error("FILE_IN_USE");
+        fs.unlinkSync(file);
+      },
+      executeDirectoryForm: async (_context, entries, callbacks) => {
+        const { page } = callbacks;
+        await page.goto(formUrl);
+        await callbacks.intent("first-step:preflight");
+        await callbacks.intent("first-step:confirm-upload");
+        for (const [index, song] of entries.entries()) {
+          if (!song.title.includes("拒绝")) continue;
+          await callbacks.verifyUnsubmitted(index);
+          await callbacks.rejectUnsubmittedSong(index, page);
+        }
+        const accepted = entries.filter(song => !song.title.includes("拒绝"));
+        if (!accepted.length) throw Error("FANQIE_ALL_SONGS_REJECTED");
+        if (scenario !== "missing upload receipt") for (const song of accepted) addRow(song.title);
+        return page;
+      },
+    });
+    await configure({ limit, signContract: false }, broker);
+    const id = randomUUID();
+    const plan = { id, accountId: f.accountId, prepareContract: false };
+    let recorded = Promise.withResolvers();
+    let reconcile = false;
+    const publisher = createPlanFanqieDirectoryPublisher({
+      available: () => true, generation: () => 1, forAccount: async () => broker,
+      rpc: async (method, input) => {
+        const action = method.split(".").at(-1);
+        if (action === "list") return { ok: true, value: [{ id, state: reconcile ? "waiting" : "running", reconcile, prepareContract: false,
+          target: { accountId: f.accountId } }] };
+        if (action === "record") recorded.resolve(input);
+        return { ok: true };
+      },
+    });
+    const pump = async () => {
+      await publisher.pump();
+      const summary = await recorded.promise;
+      const batch = await broker.publishPlanDirectory(plan, "observe", async () => {});
+      return { summary, batch };
+    };
+    let { summary, batch } = await pump();
+    if (summary.state === "waiting") {
+      assert.equal(startup.isClosed(), false);
+      for (const row of rows) row.contract = { id: "987654321012345600", state: "awaiting_signature" };
+      observeVerification(root, batch, stateDirectory);
+      reconcile = true;
+      recorded = Promise.withResolvers();
+      ({ summary, batch } = await pump());
+    }
+    assert.equal(summary.state, expectedState, JSON.stringify(batch));
+    assert.equal(unrelated.isClosed(), false);
+    assert.equal(startup.isClosed(), expectedState === "completed");
+    assert.equal(batch.items.filter(item => item.issue === "FANQIE_SUBMISSION_VALIDATION_REJECTED").length,
+      scenario === "failed recycle" ? 0 : songs.filter(title => title.includes("拒绝")).length);
+    if (expectedState === "completed") {
+      assert.equal(batch.state, "complete");
+      assert.equal(batch.items.filter(item => item.state === "uploaded").length, 1);
+      assert.match(summary.reasonDetail, /已确认投稿 1 首，番茄拒绝并回收 \d 首。/u);
+    }
+    if (scenario === "all songs rejected") assert.equal(summary.reason, "FANQIE_ALL_SONGS_REJECTED");
+    if (scenario === "missing upload receipt") assert.equal(summary.reason, "FANQIE_AUDIO_JOB_PENDING");
+    if (scenario === "failed recycle") assert.equal(summary.reason, "FANQIE_REJECTED_MATERIALS_CLEANUP_FAILED");
+  });
+}
+
+test("a Fanqie plan completes without opening a browser when the matched folders contain no audio", async t => {
+  const f = archiveFixture(t);
+  const fixture = uploadFixture(f);
+  await fixture.configure({ limit: 1, signContract: false });
+  f.write(folderA, { "材料说明.txt": "没有音频" });
+  assert.equal(f.scan().scanDiagnostics.failureCode, "FANQIE_DOWNLOAD_AUDIO_NOT_FOUND");
+  fixture.options.session.ensureOpen = () => assert.fail("an empty directory must not open the browser");
+  const id = randomUUID();
+  const recorded = Promise.withResolvers();
+  const publisher = createPlanFanqieDirectoryPublisher({
+    available: () => true, generation: () => 1, forAccount: async () => fixture.broker,
+    rpc: async (method, input) => {
+      const action = method.split(".").at(-1);
+      if (action === "list") return { ok: true, value: [{ id, state: "running", reconcile: false, target: { accountId: f.accountId } }] };
+      if (action === "record") recorded.resolve(input);
+      return { ok: true };
+    },
+  });
+  await publisher.pump();
+  assert.deepEqual(await recorded.promise, { runId: id, state: "completed", reason: "FANQIE_DOWNLOAD_AUDIO_NOT_FOUND" });
+  assert.deepEqual(fixture.forms, []);
+});
+
 test("a standalone Fanqie plan scans its configured account locally and preserves verified receipts", async t => {
   const f = archiveFixture(t), fixture = uploadFixture(f);
   const recycled = [];
@@ -273,7 +526,7 @@ test("a standalone Fanqie plan scans its configured account locally and preserve
   assert(listed.plans.some(row => row.id === plan.id && row.publishes));
   const task = callPublicationTasks(studio, "publicationTasks.save", { expectedRevision: null, task: {
     id: randomUUID(), title: "接续上传", execution: { kind: "manual" }, steps: [{ kind: "plans", planIds: [plan.id, secondPlan.id] }],
-    consent: true, prepareContract: false,
+    consent: true,
   } });
   callPublicationTasks(studio, "publicationTasks.start", { id: task.id, requestId: randomUUID(), expectedRevision: task.revision });
   tickPublicationTasks(studio);
@@ -354,7 +607,7 @@ test("a standalone Fanqie plan scans its configured account locally and preserve
   assert.deepEqual(fixture.forms, [["歌曲甲"], ["歌曲乙"]], "stop prevents the next confirmation");
 });
 
-test("the task signing choice overrides the directory default and a batch uses only the three available songs", async t => {
+test("a frozen historical task signing choice overrides the directory default and uses only available songs", async t => {
   const f = archiveFixture(t), fixture = uploadFixture(f);
   for (const title of ["歌曲1", "歌曲2", "歌曲3"]) f.song(folderA, title);
   const { broker } = fixture;
@@ -1005,6 +1258,33 @@ test("recycles the numbered export after upload readback and before contract pre
   assert.equal(fs.readFileSync(path.join(unrelated, "同名歌曲 (3).txt"), "utf8"), "unrelated");
 });
 
+test("recycles verified nested Fanqie downloads only within the scanned account", async t => {
+  const f = archiveFixture(t);
+  const title = "已确认歌曲";
+  const song = f.song(path.join("番茄音乐", "素素", "陈白_狐", title + " (2)"), title);
+  const otherAccount = f.song("番茄音乐/素素_团队/陈白_狐", "其他账号");
+  const otherPlatform = f.song("咪咕音乐/素素/模板/甲", "他处");
+  const run = uploadFixture(f);
+  run.options.root = path.join(f.root, "application");
+  run.options.session.ensureOpen = () => run.options.session.ui("open");
+  const execute = run.options.executeDirectoryForm;
+  run.options.executeDirectoryForm = async (context, songs, callbacks) => {
+    const page = await execute(context, songs, callbacks);
+    await callbacks.archiveObserved(songs.map((_, index) => index));
+    return page;
+  };
+  const recycled = [];
+  run.options.trashDownload = async file => { recycled.push(file); fs.unlinkSync(file); };
+  const broker = new FanqieUploadBroker(run.options);
+  await run.configure({ limit: 1, signContract: false }, broker);
+  const { fingerprint } = await run.preview(broker);
+  const receipt = await broker.ui("publishDownloads", { fingerprint, consent: true });
+  assert.deepEqual(receipt.items.map(item => item.state), ["uploaded"]);
+  assert.deepEqual(recycled.sort(), ["PNG", "TXT", "WAV"].map(ext => path.join(song, title + "." + ext)));
+  assert.ok(fs.existsSync(path.join(otherAccount, "其他账号.WAV")));
+  assert.ok(fs.existsSync(path.join(otherPlatform, "他处.WAV")));
+});
+
 test("recycles only songs with confirmed upload IDs and recovers a delayed receipt without resubmitting", async t => {
   const f = archiveFixture(t);
   const folder = f.song(folderA, "歌曲1");
@@ -1095,7 +1375,7 @@ test("stopping a task during audio readback stops its directory plan before any 
   } });
   const task = callPublicationTasks(studio, "publicationTasks.save", { expectedRevision: null, task: {
     id: randomUUID(), title: "停止目录发布", execution: { kind: "manual" }, steps: [{ kind: "plans", planIds: [plan.id] }],
-    consent: true, prepareContract: false,
+    consent: true,
   } });
   const parentRun = callPublicationTasks(studio, "publicationTasks.start", {
     id: task.id, requestId: randomUUID(), expectedRevision: task.revision,
@@ -1192,7 +1472,7 @@ test("retries historical plan cleanup locally with exactly the original saved re
   });
   const task = callPublicationTasks(studio, "publicationTasks.save", { expectedRevision: null, task: {
     id: randomUUID(), title: "上传后回收", execution: { kind: "manual" }, steps: [{ kind: "plans", planIds: [plan.id] }],
-    consent: true, prepareContract: false,
+    consent: true,
   } });
   callPublicationTasks(studio, "publicationTasks.start", { id: task.id, requestId: randomUUID(), expectedRevision: task.revision });
   tickPublicationTasks(studio);

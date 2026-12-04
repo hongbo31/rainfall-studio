@@ -28,7 +28,7 @@ export type FanqieDirectoryFormCallbacks = Pick<FanqieDirectoryTracePort, 'trace
   intent: (step: string, songIndex?: number) => Promise<void>;
   archiveObserved: (songIndexes: readonly number[]) => Promise<void>;
   verifyUnsubmitted: (songIndex: number) => Promise<void>;
-  rejectUnsubmittedSong: (songIndex: number) => Promise<void>;
+  rejectUnsubmittedSong: (songIndex: number, page: Page) => Promise<void>;
 };
 
 const finishedRelease = 'xpath=//span[text()="成品发行"]/../..//span[text()="发布作品"]';
@@ -1569,9 +1569,8 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
             {songTitle: entry.song.title, noticeCount: rejection.texts.length, removedCount: removedRejectedSongs});
           await callbacks.verifyUnsubmitted(entry.jobIndex);
           if (order.length === 1) {
-            // The official Form.List requires one card to remain. Keep that rejected
-            // card visible for review, but remove its unsubmitted local materials.
-            await callbacks.rejectUnsubmittedSong(entry.jobIndex);
+            // The official Form.List requires one card to remain.
+            await callbacks.rejectUnsubmittedSong(entry.jobIndex, tab);
             await callbacks.trace('first-step:submission-rejection:all-songs-removed', 'error', tab, entry.jobIndex,
               Error(allSongsRejectedError), {songTitle: entry.song.title});
             throw Error(allSongsRejectedError);
@@ -1582,7 +1581,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
             throw Error(submissionRejectionRetriesExhaustedError);
           }
           await removeRejectedDraft(entry);
-          await callbacks.rejectUnsubmittedSong(entry.jobIndex);
+          await callbacks.rejectUnsubmittedSong(entry.jobIndex, tab);
           removedRejectedSongs++;
           rejectedAndRemoved = true;
         }

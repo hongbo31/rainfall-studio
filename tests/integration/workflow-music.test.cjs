@@ -41,7 +41,7 @@ test('official audio download leaves retries to callers that already track attem
  assert.equal(attempts, 1);
 });
 
-test('official audio downloads cancel each incomplete transfer at the ten-minute limit', async t => {
+test('official audio downloads cancel each incomplete transfer at the twenty-minute limit', async t => {
  t.mock.timers.enable({ apis: ['setTimeout'] });
  const signals = [];
  const adapter = new w.YourMusicAdapter({ source: 'external', credential: async () => assert.fail('unexpected download auth'),
@@ -51,7 +51,7 @@ test('official audio downloads cancel each incomplete transfer at the ten-minute
  for (let attempt = 1; attempt <= 4; attempt++) {
   assert.equal(signals.length, attempt);
   const signal = signals[attempt - 1];
-  t.mock.timers.tick(10 * 60_000 - 1);
+  t.mock.timers.tick(20 * 60_000 - 1);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(signal?.aborted, false);
   t.mock.timers.tick(1);
@@ -63,15 +63,21 @@ test('official audio downloads cancel each incomplete transfer at the ten-minute
 });
 test('real HTTPS transport preserves HTTP status without exposing malformed response text',async()=>{
  const vm=require('node:vm'),{EventEmitter}=require('node:events'),{createRequire}=require('node:module');
+ const verifiedTls=require('../fixtures/verified-tls-socket.cjs');
  const bundle=process.env.RAINFALL_WORKFLOW_BUNDLE,load=createRequire(bundle),source=fs.readFileSync(bundle,'utf8');
  for(const code of [200,401,403,429]){
   const module={exports:{}};
-  const request=(_url,_options,onResponse)=>{
-   const req=new EventEmitter();req.setTimeout=()=>{};req.write=()=>{throw Error('GET must not write a body')};
-   req.end=()=>queueMicrotask(()=>{const res=new EventEmitter();res.statusCode=code;res.headers={'content-type':'text/html'};onResponse(res);res.emit('data',Buffer.from('<p>PRIVATE_REMOTE_BODY</p>'));res.emit('end')});
+  const request=(_url,options,onResponse)=>{
+   assert.equal(options.createConnection().authorized,true);
+   const req=new EventEmitter();
+   req.end=body=>{
+    assert.equal(body,undefined);
+    queueMicrotask(()=>{const res=new EventEmitter();res.statusCode=code;res.headers={'content-type':'text/html'};res.complete=true;onResponse(res);res.emit('data',Buffer.from('<p>PRIVATE_REMOTE_BODY</p>'));res.emit('end');res.emit('close')});
+   };
    return req;
   };
-  vm.runInNewContext(source,{module,exports:module.exports,require:id=>id==='node:https'?{request}:id==='node:dns'?{promises:{lookup:async()=>[{address:'8.8.8.8',family:4}]}}:load(id),process,Buffer,console,setTimeout,clearTimeout,URL,__dirname:path.dirname(bundle),__filename:bundle});
+  const stubs={'node:https':{request},'node:tls':verifiedTls,'node:dns':{promises:{lookup:async()=>[{address:'8.8.8.8',family:4}]}}};
+  vm.runInNewContext(source,{module,exports:module.exports,require:id=>stubs[id]??load(id),process,Buffer,console,performance,AbortSignal,setTimeout,clearTimeout,URL,__dirname:path.dirname(bundle),__filename:bundle});
   const result=await module.exports.nodeHttpsTransport({method:'GET',url:'https://api.yourmusic.fun/v1/music/generations/history?page=1&size=1'});
   assert.equal(result.status,code);assert.equal(result.body,null);assert(!JSON.stringify(result).includes('PRIVATE_REMOTE_BODY'));
  }

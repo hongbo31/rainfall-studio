@@ -158,8 +158,21 @@ function fakeBridgeScript() {
           }), total: matching.length, page, pageSize };
         }
         else if (method === 'publicationTasks.plans') value = plans.map(({ id, revision, title }) => ({ id, revision, title }));
+        else if (method === 'publicationTasks.plansByIds') value = input.ids.flatMap(id => {
+          const plan = plansById.get(id);
+          return plan ? [{ id: plan.id, revision: plan.revision, title: plan.title }] : [];
+        });
+        else if (method === 'publicationTasks.plansPage') {
+          const query = String(input.query ?? '').trim().toLowerCase();
+          const matching = query ? plans.filter(plan => [plan.id, plan.title].some(text => text.toLowerCase().includes(query))) : plans;
+          const pageSize = input.pageSize ?? 50;
+          const page = Math.min(input.page ?? 1, Math.max(1, Math.ceil(matching.length / pageSize)));
+          value = { plans: matching.slice((page - 1) * pageSize, page * pageSize)
+            .map(({ id, revision, title }) => ({ id, revision, title })), page, pageSize, total: matching.length };
+        }
         else if (method === 'publicationTasks.progress') value = [];
         else if (method === 'planCenter.history') value = { runs: [], legacyHistory: {} };
+        else if (method === 'planCenter.historyPage') value = { runs: [], page: 1, pageSize: 20, total: 0, hasLegacyHistory: false };
         return { ok: true, value };
       },
       performance: { recordTelemetry: async ({ events }) => { window.__rainfallFixtureTelemetry.push(...events); } },

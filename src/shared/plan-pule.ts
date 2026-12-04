@@ -1,4 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
 import {z} from 'zod';
+import {generatedAudioMaxBytes,generatedAudioSizeError} from './music-download';
 import {cleanLyricText} from './tme-lyrics';
 
 export const planPuleScope=z.strictObject({
@@ -54,9 +58,42 @@ export function readSunoBrowserReceipt(raw: unknown) {
     return {...result.data,trackingId};
 }
 
-export function sunoBrowserWavsComplete(receipt:PlanPuleReceipt|undefined, requirePair:boolean) {
-  const hashes=receipt?.sunoWavs?.sha256;
-  return !!hashes&&(requirePair?hashes.every(Boolean):hashes.some(Boolean));
+type SunoBrowserReceipt = NonNullable<ReturnType<typeof readSunoBrowserReceipt>>;
+
+function mergeSunoProviderRow(saved: PlanPuleSunoRows[number], incoming: PlanPuleSunoRows[number]) {
+  if (saved.providerId) {
+    if (!incoming.providerId) return saved;
+    if (saved.providerId !== incoming.providerId) throw Error('MUSIC_RECEIPT_INVALID');
+  } else {
+    if (!incoming.createdAt) return saved;
+    if (saved.createdAt !== incoming.createdAt) throw Error('MUSIC_RECEIPT_INVALID');
+  }
+  if (!incoming.createdAt && saved.createdAt) return { ...incoming, createdAt: saved.createdAt };
+  return incoming;
+}
+
+function mergeSunoWaveHash(saved: string | null, incoming: string | null) {
+  if (saved && incoming && saved !== incoming) throw Error('MUSIC_RECEIPT_INVALID');
+  return incoming ?? saved;
+}
+
+/** Merge another observation of the same submitted pair, retaining confirmed work and WAV evidence. */
+export function mergeSunoBrowserReceipt(saved: SunoBrowserReceipt | undefined, incoming: SunoBrowserReceipt) {
+  if (!saved) return incoming;
+  if (saved.trackingId !== incoming.trackingId || saved.songIds.some((id, index) => id !== incoming.songIds[index]))
+    throw Error('MUSIC_RECEIPT_INVALID');
+  const sunoRows = saved.sunoRows && incoming.sunoRows
+    ? [mergeSunoProviderRow(saved.sunoRows[0], incoming.sunoRows[0]), mergeSunoProviderRow(saved.sunoRows[1], incoming.sunoRows[1])]
+    : incoming.sunoRows ?? saved.sunoRows;
+  const sunoWavs = saved.sunoWavs && incoming.sunoWavs
+    ? { requestId: saved.sunoWavs.requestId, sha256: [
+      mergeSunoWaveHash(saved.sunoWavs.sha256[0], incoming.sunoWavs.sha256[0]),
+      mergeSunoWaveHash(saved.sunoWavs.sha256[1], incoming.sunoWavs.sha256[1]),
+    ] }
+    : incoming.sunoWavs ?? saved.sunoWavs;
+  const receipt = readSunoBrowserReceipt({ ...incoming, sunoRows, sunoWavs });
+  if (!receipt) throw Error('MUSIC_RECEIPT_INVALID');
+  return receipt;
 }
 
 const puleBrowserSongId=z.string().regex(/^[a-z0-9_-]{1,150}$/iu);
@@ -69,7 +106,46 @@ export type PuleBrowserReceiptLookup={state:'found';songIds:[string,string]}|{st
 export type PlanPuleCustomDraft={title:string;alternateTitle?:string;lyrics:string;style:string;instrumental:boolean;duration:number;vocalGender?:'male'|'female';creationMode?:'custom'|'text';inspiration?:string};
 export type PlanPuleRetention = { kind: 'single'; preferredIndex: 0 | 1 } | { kind: 'pair' };
 export const puleCustomLyricsLimit = 5_000;
-export {puleAudioMaxBytes as planPuleAudioLimit} from './pule-browser';
+export {generatedAudioMaxBytes as planPuleAudioLimit} from './music-download';
+
+/** Names of files owned by a plan attempt, or by the existing Suno WAV checkpoint. */
+export function planPuleAudioParts(scope: Pick<z.infer<typeof planPuleAttempt>, 'runId' | 'attemptId'>,
+  version: 'A' | 'B', sunoRequestId?: string, extension: 'audio' | 'wav' = 'audio') {
+  return sunoRequestId
+    ? ['suno-cn', sunoRequestId, version + '.wav']
+    : ['plan-pule-assets', scope.runId, createHash('sha256').update(scope.attemptId).digest('hex'), version + '.' + extension];
+}
+
+function stagedAudioStamp(file: string) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isFile()) throw Error('PLAN_MUSIC_STAGING_INVALID');
+  if (stat.size < 1n || stat.size > BigInt(generatedAudioMaxBytes)) throw Error(generatedAudioSizeError);
+  return { bytes: Number(stat.size), identity: [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') };
+}
+
+/** Verify the exact staged bytes, keeping the read bounded even if the file changes. */
+export async function verifyPlanPuleAudioFile(staging: string, parts: readonly string[],
+  evidence: { sha256: string; bytes?: number }, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (!fs.lstatSync(staging, { throwIfNoEntry: false })?.isDirectory()) throw Error('PLAN_MUSIC_STAGING_INVALID');
+  const root = fs.realpathSync.native(staging);
+  const file = path.join(root, ...parts);
+  const start = stagedAudioStamp(file);
+  if (evidence.bytes !== undefined && evidence.bytes !== start.bytes ||
+      path.relative(file, fs.realpathSync.native(file)) !== '') throw Error('PLAN_MUSIC_STAGING_INVALID');
+
+  const digest = createHash('sha256');
+  let bytes = 0;
+  for await (const chunk of fs.createReadStream(file, { end: start.bytes - 1, highWaterMark: 1024 * 1024, signal })) {
+    digest.update(chunk);
+    bytes += chunk.length;
+  }
+  signal?.throwIfAborted();
+  if (bytes !== start.bytes || digest.digest('hex') !== evidence.sha256 || stagedAudioStamp(file).identity !== start.identity ||
+      path.relative(file, fs.realpathSync.native(file)) !== '') throw Error('PLAN_MUSIC_STAGING_INVALID');
+  return { file, bytes };
+}
+
 
 export const planPuleHistoryMatch=z.array(z.strictObject({
   id:z.string().min(1).max(200),createdAt:z.iso.datetime({offset:true}),

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DateTime } from "luxon";
 import type { Studio } from "./studio";
-import { digest } from "./plan-center/storage";
+import { CenterStore, digest } from "./plan-center/storage";
 import { CreationTaskSchema } from "../shared/generation-config";
 import type { PlanCenterItem, PlanCenterRun } from "../shared/plan-center";
 import { planRouteIssue } from "./generation-config";
@@ -81,7 +81,7 @@ export function materializeCreationTaskWork(s: Studio, run: PlanCenterRun, item:
   if (!run.snapshot.creationDraft || run.snapshot.outputs.music) return;
   return s.repo.transaction(() => {
     const center = s.planCenterService();
-    const rows = center.list(), current = rows.items.find(row => row.id === item.id);
+    const current = new CenterStore(s.repo).get("item", item.id);
     const next = center.next({ runId: run.id, itemId: item.id });
     if (!current || current.runId !== run.id || !next || !["cover", "materials"].includes(next.stage) ||
       !["ready", "dispatching", "waiting"].includes(next.state)) return;

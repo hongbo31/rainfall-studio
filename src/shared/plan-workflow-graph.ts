@@ -9,7 +9,7 @@ function nodeKind(id: string) {
   return id === "lyrics" ? "text" : id.split(":", 1)[0];
 }
 
-export function canConnectPlanWorkflowNodes(edges: readonly Edge[], from: string, to: string) {
+function isWorkflowEdgeCompatible(edges: readonly Edge[], from: string, to: string) {
   const start = nodeKind(from), end = nodeKind(to);
   if (edges.some(link => link.to === to)) return false;
   const outgoing = edges.filter(link => link.from === from);
@@ -19,8 +19,19 @@ export function canConnectPlanWorkflowNodes(edges: readonly Edge[], from: string
   return start === "music" && end === "publish";
 }
 
-export function isLocalPublicationWorkflow(graph?: { nodes: readonly string[]; edges: readonly Edge[] }) {
-  return !!graph && graph.nodes.length === 1 && graph.nodes[0] === "publish:fanqie" && graph.edges.length === 0;
+export function canConnectPlanWorkflowNodes(edges: readonly Edge[], from: string, to: string) {
+  return isWorkflowEdgeCompatible(edges, from, to);
+}
+
+export function localPublicationPlatform(graph?: { nodes: readonly string[]; edges: readonly Edge[] }) {
+  if (!graph || graph.nodes.length !== 1 || graph.edges.length) return;
+  const [node] = graph.nodes;
+  if (node === "publish:fanqie") return "fanqie";
+  if (node === "publish:migu") return "migu";
+}
+
+export function isLocalPublicationWorkflow(graph?: Parameters<typeof localPublicationPlatform>[0]) {
+  return !!localPublicationPlatform(graph);
 }
 
 export const PlanWorkflowGraphSchema = z.strictObject({
@@ -35,9 +46,10 @@ export const PlanWorkflowGraphSchema = z.strictObject({
   if (nodes.size !== graph.nodes.length || graph.edges.length !== nodes.size - 1 ||
     kinds.filter(kind => kind === "text").length !== 1 || kinds.filter(kind => kind === "music").length > 1 ||
     (!kinds.includes("creation") && !kinds.includes("music"))) return false;
+  // Keep previously saved unavailable-node drafts readable. Save and execution validate their platform support.
   const accepted: Edge[] = [];
   for (const link of graph.edges) {
-    if (!nodes.has(link.from) || !nodes.has(link.to) || !canConnectPlanWorkflowNodes(accepted, link.from, link.to)) return false;
+    if (!nodes.has(link.from) || !nodes.has(link.to) || !isWorkflowEdgeCompatible(accepted, link.from, link.to)) return false;
     accepted.push(link);
   }
   return true;
