@@ -2,7 +2,7 @@
 
 更新时间为 2026-12-04，北京时间。负责人为 xb。
 
-2026-12-04 Windows 客户端 preview.19 GitHub 发布。以当前主力源码准备安装包和自动更新资产。[交接](../../handoff/2026-12-04-preview19-github-release.md)
+2026-12-04 Windows 客户端 preview.19 已发布至 GitHub Latest。源码、安装包与更新资产已核验，preview.18 更新器已从 GitHub 完整下载并校验新版。[交接](../../handoff/2026-12-04-preview19-github-release.md)
 
 2026-12-04，RF-014 后续。核实两次 A 版官网 WAV 超时及一次生成回执未知。原曲准备失败采用刷新及分版续取，已校验版本及时保存。两次可续取记录和生成待对账记录分别保留。[实施交接](../../handoff/2026-12-04-suno-wav-independent-versions.md)
 
