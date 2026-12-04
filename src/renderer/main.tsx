@@ -1,7 +1,7 @@
 import { connectBrowserStudio, isBrowserStudio, studioMediaUrl } from "./browser-studio";
 import { workVersionTitle, type WorkVersion, type WorkVersionSlot } from "../shared/work-versions";
 import { isConfiguredDownloadKind } from "../shared/download-archive";
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { Suspense, useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { createRoot } from "react-dom/client";
 import "./ui-system.css";
 import "./plan-center.css";
@@ -10,26 +10,31 @@ import "./themes.css";
 import "./account-style.css";
 import { initializeTheme } from "./theme";
 import ThemeToggle from "./components/ThemeToggle";
-import PlanCenter from "./pages/PlanCenter";
 import HelpHint from "./components/HelpHint";
 import { clientVersionLabel } from "./client-version";
 import { Context, Badge } from "./context";
-import Overview from "./pages/Overview";
-import Track from "./pages/Track";
-import PublishCenter from "./pages/PublishCenter";
-import Insights from "./pages/Insights";
-import ConfigurationCenter from "./pages/ConfigurationCenter";
-import PlatformAccounts from "./pages/PlatformAccounts";
-import PlatformManagement from "./pages/PlatformManagement";
 import { createSelectionWriter } from "./publish-selection";
-import { createSnapshotRefresh } from "./snapshot-refresh";
+import { createSnapshotRefresh, shouldPollWorkspaceSnapshot } from "./snapshot-refresh";
 import type { PublishSelection } from "../shared/platform-config";
-import ChatCreation from "./pages/ChatCreation";
-import { emptyCreationEditor, type CreationEditor } from "./components/CreationWorkspace";
-import LyricWriting from "./pages/LyricWriting";
-import BrowserPublishWorkbench from "./pages/BrowserPublishWorkbench";
+import type LyricWriting from "./pages/LyricWriting";
+import { emptyCreationEditor, type CreationEditor } from "./creation-editor";
 import RemoteAssist from "./pages/RemoteAssist";
+import Overview from "./pages/Overview";
+const BrowserPublishWorkbench = React.lazy(() => import("./pages/BrowserPublishWorkbench"));
+import { installPerformanceObserver, recordPageCommit, recordRendererQuery } from "./performance-observer";
+import { isRendererQueryDispatch, isRendererReadMethod, rendererQueryRpcKey, scheduleRendererQuery } from "./query-scheduler";
 initializeTheme();
+const MemoRemoteAssist = React.memo(RemoteAssist);
+const MemoPlanCenter = React.memo(React.lazy(() => import("./pages/PlanCenter")));
+const MemoChatCreation = React.memo(React.lazy(() => import("./pages/ChatCreation")));
+const MemoLyricWriting = React.memo(React.lazy(() => import("./pages/LyricWriting")));
+const MemoPlatformManagement = React.memo(React.lazy(() => import("./pages/PlatformManagement")));
+const MemoOverview = React.memo(Overview);
+const MemoTrack = React.memo(React.lazy(() => import("./pages/Track")));
+const MemoPublishCenter = React.memo(React.lazy(() => import("./pages/PublishCenter")));
+const MemoInsights = React.memo(React.lazy(() => import("./pages/Insights")));
+const MemoConfigurationCenter = React.memo(React.lazy(() => import("./pages/ConfigurationCenter")));
+const MemoPlatformAccounts = React.memo(React.lazy(() => import("./pages/PlatformAccounts")));
 const pages = [
   ["chat", "♫", "创作中心"],
   ["lyric-writing", "✦", "AI作词"],
@@ -53,12 +58,15 @@ function App() {
       targets: [],
       accountOverrides: {},
     }),
-    [configurationCategory, setConfigurationCategory] = useState<"models" | "inbox" | "diagnostics">("models"),
+    [configurationCategory, setConfigurationCategory] = useState<"models" | "inbox" | "diagnostics" | "automation">("models"),
     [toast, setToast] = useState(""),
     [audio, setAudio] = useState<any>(null),
     [fatal, setFatal] = useState(""),
     [switching, setSwitching] = useState(false);
   const player = useRef<HTMLAudioElement>(null);
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const pageChangeStartedAt = useRef<{ page: string; startedAt: number } | null>(null);
   const selectionRef = useRef(publishSelection);
   const selectionMode = useRef<string | null>(null);
   const selectionWriter = useRef(
@@ -70,28 +78,43 @@ function App() {
       if (!result.ok) throw Error(result.error.message);
     }),
   );
-  const setPublishSelection = (selection: PublishSelection) => {
-    selectionRef.current = selection;
-    setSelectionState(selection);
-    return selectionWriter.current.enqueue(selection);
-  };
-  const selected = publishSelection.workIds;
-  const setSelected = (workIds: string[]) => {
-    void setPublishSelection({ ...selectionRef.current, workIds }).catch(
-      (error: Error) => notify(error.message),
-    );
-  };
   const notify = useCallback((text: string) => {
     setToast(text);
     setTimeout(() => setToast(""), 5000);
   }, []);
+  const setPublishSelection = useCallback((selection: PublishSelection) => {
+    selectionRef.current = selection;
+    setSelectionState(selection);
+    return selectionWriter.current.enqueue(selection);
+  }, []);
+  const selected = publishSelection.workIds;
+  const setSelected = useCallback((workIds: string[]) => {
+    void setPublishSelection({ ...selectionRef.current, workIds }).catch(
+      (error: Error) => notify(error.message),
+    );
+  }, [notify, setPublishSelection]);
   const snapshotReader = useRef<ReturnType<typeof createSnapshotRefresh<any>> | null>(null);
   if (!snapshotReader.current) snapshotReader.current = createSnapshotRefresh(async () => {
-    const result = await window.rainfall.call("snapshot");
-    if (!result.ok) throw Error(result.error.message);
-    return result.value;
-  }, setData);
-  const refresh = useCallback(() => snapshotReader.current!.refresh(), []);
+    const startedAt = performance.now();
+    try {
+      const result = await window.rainfall.call("snapshot");
+      if (!result.ok) throw Error(result.error.message);
+      return result.value;
+    } finally {
+      recordRendererQuery("snapshot", performance.now() - startedAt);
+    }
+  }, setData, async () => {
+    const startedAt = performance.now();
+    try {
+      const result = await window.rainfall.call("snapshot.revision");
+      if (!result.ok) throw Error(result.error.message);
+      return result.value;
+    } finally {
+      recordRendererQuery("snapshot-revision", performance.now() - startedAt);
+    }
+  }, (snapshot) => snapshot?.revisionToken);
+  const refresh = useCallback(() => scheduleRendererQuery("workspace.snapshot", () => snapshotReader.current!.refresh())
+    .promise, []);
   useEffect(() => {
     if (!data || selectionMode.current === data.mode) return;
     selectionMode.current = data.mode;
@@ -106,32 +129,50 @@ function App() {
   useEffect(() => {
     window.rainfall.call("runtime").then((r) => r.ok && setRuntime(r.value));
     void refresh().catch((e) => setFatal(e.message));
-    const poll = () => {
-      if (document.visibilityState !== "hidden") void snapshotReader.current!.poll().catch(() => {});
-    };
-    const t = setInterval(poll, 1500);
-    document.addEventListener("visibilitychange", poll);
     const unhandled = (e: PromiseRejectionEvent) => {
       e.preventDefault();
       notify(e.reason?.message || "操作未完成");
     };
     window.addEventListener("unhandledrejection", unhandled);
+    return () => window.removeEventListener("unhandledrejection", unhandled);
+  }, []);
+  useEffect(() => {
+    const poll = () => {
+      if (document.visibilityState !== "hidden" && shouldPollWorkspaceSnapshot(pageRef.current))
+        void scheduleRendererQuery("workspace.snapshot", () => snapshotReader.current!.poll(), true).promise.catch(() => {});
+    };
+    if (shouldPollWorkspaceSnapshot(page)) poll();
+    const t = setInterval(poll, 1500);
+    document.addEventListener("visibilitychange", poll);
     return () => {
       clearInterval(t);
       document.removeEventListener("visibilitychange", poll);
-      window.removeEventListener("unhandledrejection", unhandled);
     };
-  }, []);
-  const call = useCallback(async (method: string, input: any = {}, { refreshSnapshot = true } = {}) => {
+  }, [page]);
+  const call = useCallback(async (method: string, input: any = {}, {
+    refreshSnapshot = "background", queryPriority = "interactive",
+  }: { refreshSnapshot?: boolean | "background"; queryPriority?: "interactive" | "automatic" } = {}) => {
+    const invoke = async () => {
     const r = await window.rainfall.call(method, input);
     if (!r.ok) {
       if (refreshSnapshot) notify(r.error.message);
       throw Object.assign(Error(r.error.message),{code:r.error.code,activeRunId:r.error.activeRunId});
     }
-    if (refreshSnapshot) await refresh();
+    if (method === "snapshot") snapshotReader.current!.accept(r.value);
+    else if (refreshSnapshot === true) await refresh();
+    else if (refreshSnapshot === "background" && shouldPollWorkspaceSnapshot(pageRef.current))
+      void scheduleRendererQuery("workspace.snapshot", () => snapshotReader.current!.poll(), true).promise.catch(() => undefined);
     return r.value;
-  }, [notify, refresh]);
-  const native = async (p: Promise<any>, success: string) => {
+    };
+    if (!isRendererQueryDispatch() && isRendererReadMethod(method)) {
+      const queryKey = method === "snapshot" ? "workspace.snapshot" : method === "snapshot.revision"
+        ? "workspace.snapshot.revision" : rendererQueryRpcKey(data?.mode ?? "starting", method, input);
+      return scheduleRendererQuery(queryKey, invoke,
+        queryPriority === "automatic").promise;
+    }
+    return invoke();
+  }, [data?.mode, notify, refresh]);
+  const native = useCallback(async (p: Promise<any>, success: string) => {
     const r = await p;
     if (!r.ok) {
       const coverError = r.error.code === "COVER_VERSION_DUPLICATE_IMAGE" ? "A、B 两版需要使用不同的封面。" :
@@ -142,30 +183,48 @@ function App() {
     if (r.value === null) return;
     await refresh();
     notify(r.value.notice || success);
-  };
-  const importAsset = (role: string, workId?: string, requestId?: string) =>
+  }, [notify, refresh]);
+  const importAsset = useCallback((role: string, workId?: string, requestId?: string) =>
     native(
       window.rainfall.pickImport(role, workId, requestId),
       "本地文件已导入",
-    );
-  const exportArtifact = (kind: string, input: any = {}) =>
-    native(window.rainfall.exportFile(kind, input), isConfiguredDownloadKind(kind) ? "文件已保存到下载目录" : "文件已保存到所选位置");
-  const go = (p: string, workId?: string) => {
+    ), [native]);
+  const exportArtifact = useCallback((kind: string, input: any = {}) =>
+    native(window.rainfall.exportFile(kind, input), isConfiguredDownloadKind(kind) ? "文件已保存到下载目录" : "文件已保存到所选位置"), [native]);
+  const go = useCallback((p: string, workId?: string) => {
+    if (p !== pageRef.current) pageChangeStartedAt.current = { page: p, startedAt: performance.now() };
     setPage(p);
     if (p === "accounts") {
-      setConfigurationCategory(workId === "inbox" || workId === "diagnostics" ? workId : "models");
+      setConfigurationCategory(workId === "inbox" || workId === "diagnostics" || workId === "automation" ? workId : "models");
     } else if (p === "platform-accounts" || p === "plans") setId(workId ?? "");
     else if (workId) setId(workId);
     window.scrollTo(0, 0);
-  };
-  const play = (w: WorkVersion, slot: WorkVersionSlot = "audio_A") => {
+  }, []);
+  const play = useCallback((w: WorkVersion, slot: WorkVersionSlot = "audio_A") => {
     const asset = w.assets?.[slot];
     if (!asset) {
       notify("这首作品还没有导入该音频版本");
       return;
     }
     setAudio({ id: asset, title: workVersionTitle(w, slot), slot });
-  };
+  }, [notify]);
+  const updateCreation = useCallback((fields: Partial<CreationEditor>) => setCreationEditors(editors => ({
+    ...editors, [data?.mode ?? "production"]: { ...(editors[data?.mode ?? "production"] ?? emptyCreationEditor), ...fields },
+  })), [data?.mode]);
+  const openRemoteAssist = useCallback(() => go("remote-assist"), [go]);
+  const onPageCommitted = useCallback((committedPage: string) => {
+    const transition = pageChangeStartedAt.current;
+    if (!transition || transition.page !== committedPage) return;
+    pageChangeStartedAt.current = null;
+    recordPageCommit(performance.now() - transition.startedAt);
+  }, []);
+  const transferLyric = useCallback<React.ComponentProps<typeof LyricWriting>["onTransfer"]>((draft) => {
+    const { title, alternateTitle, style, lyrics } = draft;
+    updateCreation(lyrics === undefined
+      ? { title, alternateTitle, style, lyrics: "", songType: "instrumental", musicConsent: "" }
+      : { title, alternateTitle, style, lyrics, songType: "vocal", musicConsent: "" });
+    go("chat");
+  }, [go, updateCreation]);
   useEffect(() => {
     if (audio && player.current) {
       player.current.load();
@@ -174,14 +233,8 @@ function App() {
         .catch(() => notify("音频未能播放，请检查素材或点击播放。"));
     }
   }, [audio]);
-  if (!data)
-    return (
-      <div className="boot">
-        <div className="brand">◒ Rainfall Studio</div>
-        <p>{fatal || "正在打开本地作品库…"}</p>
-      </div>
-    );
-  const context = {
+  const flushPublishSelection = useCallback(() => selectionWriter.current.flush(), []);
+  const context = useMemo(() => ({
     data,
     runtime,
     call,
@@ -193,14 +246,18 @@ function App() {
     setSelected,
     publishSelection,
     setPublishSelection,
-    flushPublishSelection: () => selectionWriter.current.flush(),
+    flushPublishSelection,
     importAsset,
     exportArtifact,
-  };
+  }), [data, runtime, call, refresh, notify, go, play, selected, setSelected, publishSelection, setPublishSelection, flushPublishSelection, importAsset, exportArtifact]);
+  if (!data)
+    return (
+      <div className="boot">
+        <div className="brand">◒ Rainfall Studio</div>
+        <p>{fatal || "正在打开本地作品库…"}</p>
+      </div>
+    );
   const title = pages.find((x) => x[0] === page)?.[2] || "作品详情";
-  const updateCreation = (fields: Partial<CreationEditor>) => setCreationEditors(editors => ({
-    ...editors, [data.mode]: { ...(editors[data.mode] ?? emptyCreationEditor), ...fields },
-  }));
   return (
     <Context.Provider value={context}>
       {runtime.previewFixture&&<div className="plan-fixture-ribbon">离线交互演示 · 全部账号与数据为隔离测试样本</div>}
@@ -215,7 +272,7 @@ function App() {
         <div className="brand">
           ◒{" "}
           <b>
-            Rainfall<span>STUDIO</span>
+            工作坊<span>STUDIO</span>
           </b>
         </div>
         <div className="workspace">个人创作空间</div>
@@ -297,39 +354,40 @@ function App() {
                 if (!result.ok) notify(result.error.message);
               }).catch(() => notify("无法打开浏览器工作台"));
             }}>浏览器工作台</button>}
-            <button onClick={() => exportArtifact("backup")}>↗ 备份导出</button>
           </div>
         </header>
         <div id="content">
-          <RemoteAssist key={data.mode} open={page === "remote-assist"} onOpen={() => go("remote-assist")} />
-          {page === "remote-assist" ? null : page === "plans" ? (
-            <PlanCenter key={data.mode} initialRunId={id} />
-          ) : page === "chat" ? (
-            <ChatCreation key={data.mode} draft={creationEditors[data.mode] ?? emptyCreationEditor} update={updateCreation} />
-          ) : page === "lyric-writing" ? (
-            <LyricWriting key={data.mode} onTransfer={({title,alternateTitle,style,lyrics}) => {
-              updateCreation(lyrics === undefined
-                ? { title, alternateTitle, style, lyrics: "", songType: "instrumental", musicConsent: "" }
-                : { title, alternateTitle, style, lyrics, songType: "vocal", musicConsent: "" });
-              go("chat");
-            }} />
-          ) : page === "platform-management" ? (
-            <PlatformManagement key={data.mode} />
-          ) : page === "overview" ? (
-            <Overview />
-          ) : page === "track" && data.works.some((w: any) => w.id === id) ? (
-            <Track key={id} id={id} />
-          ) : page === "publish" ? (
-            <PublishCenter key={data.mode} />
-          ) : page === "insights" ? (
-            <Insights />
-          ) : page === "accounts" ? (
-            <ConfigurationCenter initialCategory={configurationCategory} />
-          ) : page === "platform-accounts" ? (
-            <PlatformAccounts key={data.mode + ":" + id} initialProvider={id}/>
-          ) : (
-            <Overview />
-          )}
+          <MemoRemoteAssist key={data.mode} open={page === "remote-assist"} onOpen={openRemoteAssist} />
+          <Suspense fallback={<div className="route-loading" role="status" aria-busy="true">页面加载中…</div>}>
+            <RouteCommit
+              page={page}
+              onCommit={onPageCommitted}
+            >
+              {page === "remote-assist" ? null : page === "plans" ? (
+                <MemoPlanCenter key={data.mode} initialRunId={id} />
+              ) : page === "chat" ? (
+                <MemoChatCreation key={data.mode} draft={creationEditors[data.mode] ?? emptyCreationEditor} update={updateCreation} />
+              ) : page === "lyric-writing" ? (
+                <MemoLyricWriting key={data.mode} onTransfer={transferLyric} />
+              ) : page === "platform-management" ? (
+                <MemoPlatformManagement key={data.mode} />
+              ) : page === "overview" ? (
+                <MemoOverview />
+              ) : page === "track" ? (
+                <MemoTrack key={id} id={id} />
+              ) : page === "publish" ? (
+                <MemoPublishCenter key={data.mode} />
+              ) : page === "insights" ? (
+                <MemoInsights />
+              ) : page === "accounts" ? (
+                <MemoConfigurationCenter initialCategory={configurationCategory} />
+              ) : page === "platform-accounts" ? (
+                <MemoPlatformAccounts key={data.mode + ":" + id} initialProvider={id}/>
+              ) : (
+                <MemoOverview />
+              )}
+            </RouteCommit>
+          </Suspense>
         </div>
       </main>
       <footer>
@@ -362,10 +420,16 @@ function App() {
     </Context.Provider>
   );
 }
+
+function RouteCommit({ page, onCommit, children }: React.PropsWithChildren<{ page: string; onCommit: (page: string) => void }>) {
+  useEffect(() => onCommit(page), [onCommit, page]);
+  return <>{children}</>;
+}
 const root = createRoot(document.getElementById("root")!);
 if (document.querySelector('meta[name="rainfall-browser-studio"]') && !connectBrowserStudio()) {
   root.render(<div className="boot"><div className="brand">◒ Rainfall Studio</div>
     <p>请使用启动文件重新打开浏览器工作台。</p></div>);
 } else {
-  root.render(window.rainfall ? <App /> : <BrowserPublishWorkbench />);
+  root.render(window.rainfall ? <App /> : <Suspense fallback={<div className="route-loading" role="status" aria-busy="true">浏览器工作台加载中…</div>}><BrowserPublishWorkbench /></Suspense>);
 }
+installPerformanceObserver();

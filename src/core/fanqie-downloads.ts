@@ -1,20 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { z } from "zod";
 import { hash } from "./database";
 import {
-  downloadAccountPart, downloadFolderName, downloadPromptFromFolder, downloadSingerPart, resolveDownloadArchiveRoot,
+  downloadAccountPart, downloadFolderName, downloadPromptFromFolder, downloadSingerPart, fanqieArchiveAudioAttribution,
+  readDownloadArchiveRootConfiguration, readFanqieArchiveAudio, resolveConfiguredDownloadArchiveRoot,
 } from "./download-archive";
-import { downloadSupportFolders, songDownloadCollisionStem } from "./download-filenames";
+import { downloadSupportFolders, fanqieArchiveParts, publicationDirectoryPart, snapshotDownloadFile as snapshotFile,
+  songDownloadCollisionStem, type DownloadFileSnapshot } from "./download-filenames";
 import type { Studio } from "./studio";
 import { PlatformAccountIdSchema } from "../shared/platform-accounts";
 import { artistMusicTypeSchema, artistSongAttributeSchema, artistSongType, type ArtistProfile } from "../shared/local-artist";
-import { defaultFanqieDirectoryRelease, fanqieOriginalSingerSchema, fanqieOriginalWorkIdSchema,
+import { defaultFanqieDirectoryRelease, fanqieDownloadBatchLimit, fanqieOriginalSingerSchema, fanqieOriginalWorkIdSchema,
   type FanqieDirectoryRelease, type FanqieDownloadSong } from "../shared/fanqie-downloads";
 import type { FanqieInput } from "../shared/fanqie";
-import { fanqieTitleKey } from "../shared/fanqie-catalog";
 
-export type FanqieDownloadFile = { file: string; bytes: number; identity: string };
+export type FanqieDownloadFile = DownloadFileSnapshot;
 export type FanqieDownloadTrack = FanqieDownloadSong & {
   artistId?: string;
   credits?: FanqieInput["authors"];
@@ -29,6 +31,8 @@ export type FanqieDownloadScanCounts = {
   rootEntryCount?: number;
   accountDirectoryCount?: number;
   matchedArtistDirectoryCount?: number;
+  unmatchedArtistDirectoryCount?: number;
+  unmatchedArtistFolders?: string[];
   scannedArtistDirectoryCount?: number;
   audioCandidateCount?: number;
   candidateCount?: number;
@@ -45,18 +49,25 @@ export type FanqieDownloadScanStage = {
 export type FanqieDownloadScanDiagnostics = { stages: FanqieDownloadScanStage[]; failureCode?: string };
 export type FanqieDownloadArchive = {
   fingerprint: string; items: FanqieDownloadTrack[]; root?: string;
+  accountDirectory?: string;
   promptEngines?: Record<string, string>;
   scanDiagnostics?: FanqieDownloadScanDiagnostics;
 };
-const ScopeSchema = z.strictObject({ folder: z.string().min(1).max(255), id: z.string().regex(/^[a-f0-9]{64}$/u) });
-export type FanqieDownloadScope = z.infer<typeof ScopeSchema>;
-const ArchiveRequest = PlatformAccountIdSchema.extend({ scope: ScopeSchema.optional() });
+const TrackScopeSchema = z.strictObject({ folder: z.string().min(1).max(255), id: z.string().regex(/^[a-f0-9]{64}$/u) });
+const ScanScopeSchema = z.union([TrackScopeSchema, z.strictObject({
+  tracks: z.array(TrackScopeSchema).min(1).max(fanqieDownloadBatchLimit)
+    .refine(tracks => new Set(tracks.map(track => track.id)).size === tracks.length),
+})]);
+export type FanqieDownloadScope = z.infer<typeof ScanScopeSchema>;
+const ArchiveRequest = PlatformAccountIdSchema.extend({ scope: ScanScopeSchema.optional() });
+type ScanStudio = Pick<Studio, "repo" | "mode"> & Partial<Pick<Studio, "recordCorePerformancePhase">>;
+type RecordPhase = Studio["recordCorePerformancePhase"];
 
 const key = (name: string) => {
   const normalized = name.normalize("NFC");
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 };
-const byName = (left: string, right: string) => left.localeCompare(right, "zh-CN", { numeric: true });
+const byName = new Intl.Collator("zh-CN", { numeric: true }).compare;
 const samePath = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 // Accept common, unencrypted audio sources. Fanqie uploads only WAV/MP3, so
 // the preparation stage transcodes other supported sources to a validated WAV.
@@ -66,16 +77,6 @@ const audioExtensions = new Set([".wav", ".mp3", ".flac", ".m4a", ".m4b", ".aac"
 const encryptedAudioExtensions = new Set([".ncm", ".qmc0", ".qmc3", ".qmcflac", ".kgm", ".kwm"]);
 const coverExtensions = [".png", ".jpg", ".jpeg"];
 const proofExtensions = [".pdf", ...coverExtensions, ".zip", ".bmp"];
-const readFingerprint = (info: fs.BigIntStats) =>
-  [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String).join(":");
-
-function snapshotFile(file: string): FanqieDownloadFile {
-  const info = fs.lstatSync(file, { bigint: true });
-  if (!info.isFile() || info.isSymbolicLink() || !samePath(fs.realpathSync.native(file), file))
-    throw Error("FANQIE_DOWNLOAD_FILE_INVALID");
-  return { file, bytes: Number(info.size), identity: readFingerprint(info) };
-}
-
 export function assertFanqieDownloadFile(expected: FanqieDownloadFile) {
   try {
     if (snapshotFile(expected.file).identity === expected.identity) return;
@@ -90,6 +91,23 @@ export function assertFanqieDownloadTrack(track: FanqieDownloadTrack) {
 }
 
 type Singer = { name: string; part: string; artistId: string; profile?: ArtistProfile; instrumental: boolean; folder: string; promptEngine?: string; release: FanqieDirectoryRelease };
+type IdentifiedSinger = { name: string; saved?: Singer; issue?: string };
+type SingerFolder = { folder: string; singer: IdentifiedSinger; promptEngine?: string; candidates?: Singer[] };
+type ReadArchiveEvidence = (files: string[]) => ReturnType<typeof readFanqieArchiveAudio>;
+type ScanAttribution = { accountId: string; readEvidence: ReadArchiveEvidence; prompts: Map<string, string> };
+
+function identifySinger(candidates: Singer[]): IdentifiedSinger | undefined {
+  const saved = candidates[0];
+  if (!saved) return;
+  const identities = new Set(candidates.map(singer => singer.name));
+  if (identities.size > 1) return { name: saved.part, issue: "FANQIE_DOWNLOAD_SINGER_AMBIGUOUS" };
+  // Multiple configurations may share a singer. Use defaults only when their relevant values agree.
+  const sameDetails = candidates.every(candidate =>
+    candidate.instrumental === saved.instrumental && candidate.profile?.lyricist === saved.profile?.lyricist &&
+    candidate.profile?.composer === saved.profile?.composer && hash(candidate.release) === hash(saved.release));
+  if (!sameDetails) return { name: saved.name, issue: "FANQIE_DOWNLOAD_SINGER_AMBIGUOUS" };
+  return { name: saved.name, saved };
+}
 
 function singerForFolder(folder: string, rest: string, singers: Singer[]) {
   // The archive folder contract is `<account>_<singer>_<prompt>`. Prompt names
@@ -100,90 +118,112 @@ function singerForFolder(folder: string, rest: string, singers: Singer[]) {
   const longest = Math.max(0, ...matching.map(singer => singer.part.length));
   const possible = matching.filter(singer => singer.part.length === longest);
   const exact = possible.filter(singer => key(folder) === key(singer.folder) || key(folder) === key(singer.folder + "_B"));
-  const candidates = exact.length ? exact : possible;
-  const identities = new Set(candidates.map(singer => singer.name));
-  if (identities.size > 1) return { name: candidates[0].part, issue: "FANQIE_DOWNLOAD_SINGER_AMBIGUOUS" };
-  const saved = candidates[0];
-  if (saved) {
-    // Multiple configurations may share a singer. Use defaults only when their relevant values agree.
-    const sameDetails = candidates.every(candidate =>
-      candidate.instrumental === saved.instrumental && candidate.profile?.lyricist === saved.profile?.lyricist &&
-      candidate.profile?.composer === saved.profile?.composer && hash(candidate.release) === hash(saved.release));
-    if (!sameDetails) return { name: saved.name, issue: "FANQIE_DOWNLOAD_SINGER_AMBIGUOUS" };
-    return { name: saved.name, saved };
-  }
-  return undefined;
+  return identifySinger(exact.length ? exact : possible);
+}
+
+function physicalArchiveDirectory(directory: string) {
+  const info = fs.lstatSync(directory, { throwIfNoEntry: false });
+  return info?.isDirectory() && !info.isSymbolicLink() && samePath(fs.realpathSync.native(directory), directory);
 }
 
 function readArchiveDirectory(directory: string) {
   try {
-    const info = fs.lstatSync(directory, { throwIfNoEntry: false });
-    if (!info?.isDirectory() || info.isSymbolicLink() || !samePath(fs.realpathSync.native(directory), directory)) return [];
-    return fs.readdirSync(directory, { withFileTypes: true });
+    if (physicalArchiveDirectory(directory)) return fs.readdirSync(directory, { withFileTypes: true });
   } catch {
     throw Error("DOWNLOAD_FOLDER_UNAVAILABLE");
   }
 }
 
-function scanFolder(root: string, folder: string, singer: NonNullable<ReturnType<typeof singerForFolder>>) {
-  const directory = path.join(root, folder);
-  const entries = readArchiveDirectory(directory);
-  const tracks = scanRecordings(directory, entries, folder, singer);
+function scanFolder(root: string, scope: SingerFolder, attribution: ScanAttribution, trackIds?: ReadonlySet<string>) {
+  const directory = path.join(root, ...scope.folder.split("/"));
+  const entries = readArchiveDirectory(directory) ?? [];
+  const tracks = scanRecordings(directory, entries, scope, attribution, trackIds);
   for (const entry of entries.sort((a, b) => byName(a.name, b.name))) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     const stem = songDownloadCollisionStem(entry.name);
     if (!stem) continue;
     const child = path.join(directory, entry.name);
-    tracks.push(...scanRecordings(child, readArchiveDirectory(child), folder, singer, stem));
+    tracks.push(...scanRecordings(child, readArchiveDirectory(child) ?? [], scope, attribution, trackIds, stem));
   }
   return tracks;
 }
 
-function scanRecordings(directory: string, entries: fs.Dirent[], folder: string,
-  singer: NonNullable<ReturnType<typeof singerForFolder>>, expectedStem?: string) {
-  const names = entries
-    .filter(entry => entry.isFile() && !entry.isSymbolicLink()).map(entry => entry.name)
-    .sort(byName);
-  const records = names.map(name => {
+type ArchiveFilename = { name: string; stem: string; ext: string };
+
+function archiveFilenames(entries: fs.Dirent[]): ArchiveFilename[] {
+  return entries.filter(entry => entry.isFile() && !entry.isSymbolicLink()).map(({ name }) => {
     const { name: stem, ext } = path.parse(name);
     return { name, stem, ext: ext.toLowerCase() };
   });
-  const byStem = new Map<string, typeof records>();
+}
+
+function indexFilename(index: Map<string, ArchiveFilename[]>, stem: string, file: ArchiveFilename) {
+  const group = index.get(stem);
+  if (group) group.push(file);
+  else index.set(stem, [file]);
+}
+
+function preferredMaterial(files: ArchiveFilename[] | undefined, extensions: string[]) {
+  if (!files) return;
+  for (const ext of extensions) {
+    const matches = files.filter(file => file.ext === ext);
+    if (matches.length > 1) throw Error("FANQIE_DOWNLOAD_MATERIALS_AMBIGUOUS");
+    if (matches.length) return matches[0].name;
+  }
+}
+
+function scanRecordings(directory: string, entries: fs.Dirent[], scope: SingerFolder,
+  attribution: ScanAttribution, trackIds?: ReadonlySet<string>, expectedStem?: string) {
+  const records = archiveFilenames(entries).sort((a, b) => byName(a.name, b.name));
+  const expectedKey = expectedStem === undefined ? undefined : key(expectedStem);
+  const recordings: (ArchiveFilename & { id: string })[] = [];
+  for (const record of records) {
+    if (!audioExtensions.has(record.ext) && !encryptedAudioExtensions.has(record.ext)) continue;
+    if (expectedKey !== undefined && key(record.stem) !== expectedKey) continue;
+    const id = hash([directory, record.name]);
+    if (!trackIds || trackIds.has(id)) recordings.push({ ...record, id });
+  }
+  if (!recordings.length) return [];
+  recordings.sort((a, b) => byName(a.stem, b.stem) || Number(b.ext === ".wav") - Number(a.ext === ".wav"));
+
+  // Rebuild material indexes from all names in the directory so scoped reads
+  // still detect a new conflicting sidecar for a selected recording.
+  const byStem = new Map<string, ArchiveFilename[]>();
+  const byArchivePrefix = new Map<string, ArchiveFilename[]>();
   for (const record of records) {
     const stem = key(record.stem);
-    const group = byStem.get(stem);
-    if (group) group.push(record);
-    else byStem.set(stem, [record]);
+    indexFilename(byStem, stem, record);
+    if (expectedStem !== undefined) continue;
+    const suffixStart = record.stem.length - 12;
+    if (suffixStart <= 0 || !/^[a-f0-9]{12}$/iu.test(record.stem.slice(suffixStart))) continue;
+    // The legacy check matches the normalized prefix, but reads the suffix from
+    // the original filename at the length of that prefix.
+    const archivePrefix = stem.slice(0, suffixStart);
+    if (archivePrefix.length === suffixStart && archivePrefix.endsWith("_"))
+      indexFilename(byArchivePrefix, archivePrefix, record);
   }
   const match = (stem: string, extensions: string[], label?: string) => {
-    const exact = byStem.get(key(stem)) ?? [];
-    for (const ext of extensions) {
-      const files = exact.filter(file => file.ext === ext);
-      if (files.length > 1) throw Error("FANQIE_DOWNLOAD_MATERIALS_AMBIGUOUS");
-      if (files.length) return files[0].name;
-    }
-    if (!label) return;
-    const scope = key(stem + "_" + label + "_");
-    for (const ext of extensions) {
-      const files = records.filter(file => file.ext === ext && key(file.stem).startsWith(scope) &&
-        /^[a-f0-9]{12}$/iu.test(file.stem.slice(scope.length)));
-      if (files.length > 1) throw Error("FANQIE_DOWNLOAD_MATERIALS_AMBIGUOUS");
-      if (files.length) return files[0].name;
-    }
+    const exact = preferredMaterial(byStem.get(key(stem)), extensions);
+    return exact ?? (label ? preferredMaterial(byArchivePrefix.get(key(stem + "_" + label + "_")), extensions) : undefined);
   };
-  const recordings = records.filter(record => (audioExtensions.has(record.ext) || encryptedAudioExtensions.has(record.ext)) &&
-      (expectedStem === undefined || key(record.stem) === key(expectedStem)))
-    .sort((a, b) => byName(a.stem, b.stem) || Number(b.ext === ".wav") - Number(a.ext === ".wav"));
-  const savedProofs = singer.saved?.release.proofRequired && recordings.length
-    ? readArchiveDirectory(path.join(directory, downloadSupportFolders.rights)).filter(entry => entry.isFile() && !entry.isSymbolicLink()) : [];
-  const savedProof = (stem: string) => {
-    for (const ext of proofExtensions) {
-      const files = savedProofs.filter(entry => path.extname(entry.name).toLowerCase() === ext && key(path.parse(entry.name).name) === key(stem));
-      if (files.length > 1) throw Error("FANQIE_DOWNLOAD_MATERIALS_AMBIGUOUS");
-      if (files.length) return path.join(downloadSupportFolders.rights, files[0].name);
+  const savedProofs = new Map<string, ArchiveFilename[]>();
+  if (scope.singer.saved?.release.proofRequired || scope.candidates?.some(candidate => candidate.release.proofRequired)) {
+    for (const file of archiveFilenames(readArchiveDirectory(path.join(directory, downloadSupportFolders.rights)) ?? []))
+      indexFilename(savedProofs, key(file.stem), file);
+  }
+  const evidence = scope.candidates && attribution.readEvidence(recordings.map(recording => path.join(directory, recording.name)));
+  return recordings.map(({ name: audioName, stem, id }): FanqieDownloadTrack => {
+    const audioFile = path.join(directory, audioName);
+    let archivedAudio: FanqieDownloadFile | undefined;
+    let attributionEvidence;
+    if (evidence?.has(process.platform === "win32" ? audioFile.toLowerCase() : audioFile)) {
+      try {
+        archivedAudio = snapshotFile(audioFile);
+        attributionEvidence = fanqieArchiveAudioAttribution(evidence, archivedAudio, attribution.accountId);
+      } catch { /* The regular material checks report an invalid file. */ }
     }
-  };
-  return recordings.map(({ name: audioName, stem }): FanqieDownloadTrack => {
+    const configured = attributionEvidence?.artistId && scope.candidates?.find(singer => singer.artistId === attributionEvidence.artistId);
+    const singer = configured ? { name: configured.name, saved: configured } : scope.singer;
     const exactCover = byStem.get(key(stem))?.some(file => coverExtensions.includes(file.ext));
     const archived = expectedStem === undefined && !exactCover
       ? /^(.*)_([AB])_([a-f0-9]{12})$/iu.exec(stem) : null;
@@ -198,33 +238,37 @@ function scanRecordings(directory: string, entries: fs.Dirent[], folder: string,
     const title = catalogTitle(formTitle);
     const originalTitle = baseTitle && catalogTitle(baseTitle);
     const track: FanqieDownloadTrack = {
-      id: hash([directory, audioName]), folder, audioName, title, singer: singer.name, release,
+      id, folder: scope.folder, audioName, title, singer: singer.name, release,
       ...(formTitle !== title ? { formTitle } : {}),
       ...(originalTitle && originalTitle !== title ? { originalTitle } : {}),
       ...(singer.saved ? { artistId: singer.saved.artistId } : {}),
       ...(profile ? { credits: { lyricist: profile.lyricist, composer: profile.composer, singer: singer.name } } : {}),
       ...(singer.saved?.instrumental ? { instrumental: true as const } : {}),
     };
+    const prompt = attributionEvidence?.promptEngine ?? scope.promptEngine;
+    if (prompt) attribution.prompts.set(track.id, prompt);
     try {
       const coverName = match(stem, coverExtensions) ?? (archived &&
         (archived[2].toUpperCase() === "B" ? match(archived[1], coverExtensions, "封面 B") : undefined)) ??
         (archived ? match(archived[1], coverExtensions, "封面") : undefined);
       // Whether a lyric attachment exists is determined by the matching TXT file, not the artist's local song-type default.
       const lyricsName = match(stem, [".txt"]) ?? (archived ? match(archived[1], [".txt"], "歌词") : undefined);
+      const savedProof = release.proofRequired ? preferredMaterial(savedProofs.get(key(stem)), proofExtensions) : undefined;
       const proofName = release.proofRequired ?
-        savedProof(stem) ?? match(stem + "_版权证明", proofExtensions) ?? match(stem + " - 版权证明", proofExtensions) ??
+        (savedProof ? path.join(downloadSupportFolders.rights, savedProof) : undefined) ??
+        match(stem + "_版权证明", proofExtensions) ?? match(stem + " - 版权证明", proofExtensions) ??
         match(stem + "_授权附件", proofExtensions) ?? match(stem, [".pdf"]) ??
         (archived ? match(archived[1], proofExtensions, "授权附件") : undefined) : undefined;
       track.relatedFiles = [audioName, coverName, lyricsName, proofName]
         .filter((file): file is string => typeof file === "string").map(file => path.join(directory, file));
       if (singer.issue) throw Error(singer.issue);
       if (encryptedAudioExtensions.has(path.extname(audioName).toLowerCase())) throw Error("FANQIE_AUDIO_ENCRYPTED_SOURCE");
-      if (!formTitle || formTitle.length > 40) throw Error("FANQIE_TITLE_INVALID");
+      if (!formTitle || Array.from(formTitle).length > 50) throw Error("FANQIE_TITLE_INVALID");
       if (typeof coverName !== "string") throw Error("FANQIE_DOWNLOAD_COVER_REQUIRED");
       if (release.proofRequired && !proofName) throw Error("FANQIE_DOWNLOAD_PROOF_REQUIRED");
       if (release.musicType === "cover" && !release.originalSinger) throw Error("FANQIE_DOWNLOAD_ORIGINAL_SINGER_REQUIRED");
       if (release.songAttribute === "multi_version" && !release.originalWorkId) throw Error("FANQIE_DOWNLOAD_ORIGINAL_WORK_REQUIRED");
-      const audio = snapshotFile(path.join(directory, audioName));
+      const audio = archivedAudio ?? snapshotFile(audioFile);
       const cover = snapshotFile(path.join(directory, coverName));
       const lyrics = lyricsName ? snapshotFile(path.join(directory, lyricsName)) : undefined;
       const proof = proofName ? snapshotFile(path.join(directory, proofName)) : undefined;
@@ -240,15 +284,75 @@ function scanRecordings(directory: string, entries: fs.Dirent[], folder: string,
   });
 }
 
-export function readFanqieDownloadArchive(studio: Pick<Studio, "repo" | "mode">, raw: unknown): FanqieDownloadArchive {
+export function readFanqieDownloadArchive(
+  studio: ScanStudio, raw: unknown,
+): FanqieDownloadArchive {
+  return scanFanqieDownloadArchive(prepareFanqieDownloadScan(studio, raw), studio.recordCorePerformancePhase?.bind(studio),
+    files => readFanqieArchiveAudio(studio.repo, files));
+}
+
+function failureCode(error: unknown) {
+  return error instanceof Error && /^[A-Z0-9_]{1,100}$/u.test(error.message) ? error.message : "FANQIE_DOWNLOAD_SCAN_FAILED";
+}
+
+export function prepareFanqieDownloadScan(studio: ScanStudio, raw: unknown) {
   if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
-  const { accountId, scope } = ArchiveRequest.parse(raw);
+  const request = ArchiveRequest.parse(raw);
+  const startedAt = performance.now();
+  try {
+    const settings = readScanSettings(studio.repo, request.accountId);
+    const filename = studio.repo.filename;
+    const attributionDatabase = typeof filename === "string" && path.isAbsolute(filename) ? filename : undefined;
+    return { request, settings, attributionDatabase, accountSettingsMs: performance.now() - startedAt };
+  } catch (error) {
+    return { request, settings: { failureCode: failureCode(error) }, accountSettingsMs: performance.now() - startedAt };
+  }
+}
+
+export type PreparedFanqieDownloadScan = ReturnType<typeof prepareFanqieDownloadScan>;
+
+export function invalidatedFanqieDownloadScan(request: PreparedFanqieDownloadScan["request"],
+  code: "FANQIE_DOWNLOADS_CHANGED" | "DOWNLOAD_ROOT_CHANGED"): FanqieDownloadArchive {
+  const step = code === "DOWNLOAD_ROOT_CHANGED" ? "download-root" : "account-settings";
+  return { items: [], fingerprint: hash({ ...request, failure: code, items: [] }),
+    scanDiagnostics: { failureCode: code, stages: [{ step, phase: "error", code }] } };
+}
+
+export function scanFanqieDownloadArchive(prepared: PreparedFanqieDownloadScan, reportPhase?: RecordPhase,
+  readRegisteredEvidence?: ReadArchiveEvidence): FanqieDownloadArchive {
+  const { request: { accountId, scope }, settings, accountSettingsMs } = prepared;
+  const targets = scope && ("tracks" in scope ? scope.tracks : [scope]);
+  const targetsByFolder = new Map<string, Set<string>>();
+  for (const target of targets ?? []) {
+    const ids = targetsByFolder.get(target.folder) ?? new Set<string>();
+    ids.add(target.id);
+    targetsByFolder.set(target.folder, ids);
+  }
   const items: FanqieDownloadTrack[] = [];
   const diagnostics: FanqieDownloadScanDiagnostics = { stages: [] };
   const counts: FanqieDownloadScanCounts = {};
-  let root: string | undefined;
+  let root: string | undefined, accountDirectory: string | undefined;
+  let attributionDb: Database.Database | undefined;
+  const readEvidence: ReadArchiveEvidence = readRegisteredEvidence ?? (files => {
+    if (!prepared.attributionDatabase || !files.length) return new Map();
+    // The worker opens a read-only handle and requests only the paths discovered in this scan.
+    attributionDb ??= new Database(prepared.attributionDatabase, { readonly: true, fileMustExist: true, timeout: 2000 });
+    const find = attributionDb.prepare('SELECT data FROM settings WHERE id IN (SELECT value FROM json_each(?))');
+    return readFanqieArchiveAudio({ settingsByIds: ids => {
+      const rows = find.all(JSON.stringify(ids)) as { data: string }[];
+      return rows.map(row => JSON.parse(row.data));
+    } }, files);
+  });
   let activeStep: FanqieDownloadScanStage["step"] = "account-settings";
+  let phaseStartedAt: number | undefined;
   const record = (step: FanqieDownloadScanStage["step"], phase: FanqieDownloadScanStage["phase"], code?: string) => {
+    if (phase === "begin") {
+      phaseStartedAt = performance.now();
+    } else if (activeStep === step && phaseStartedAt !== undefined) {
+      reportPhase?.(`fanqie.downloadScan.${step}`, phaseStartedAt,
+        step === "audio-files" ? counts.audioCandidateCount ?? 0 : undefined);
+      phaseStartedAt = undefined;
+    }
     activeStep = step;
     diagnostics.stages.push({ step, phase, counts: { ...counts,
       ...(counts.issueCounts ? { issueCounts: { ...counts.issueCounts } } : {}) }, ...(code ? { code } : {}) });
@@ -259,38 +363,15 @@ export function readFanqieDownloadArchive(studio: Pick<Studio, "repo" | "mode">,
   }, {});
   try {
     record("account-settings", "begin");
-    const account = studio.repo.maybe("accounts", accountId);
-    if (!account || account.provider !== "fanqie" || !account.name?.trim()) throw Error("FANQIE_DOWNLOAD_ACCOUNT_REQUIRED");
-    const prefix = downloadAccountPart(account.name) + "_";
-    const accounts = studio.repo.all("accounts").filter(row => row.id !== accountId && row.name?.trim());
-    const otherPrefixes = accounts.map(row => ({ prefix: key(downloadAccountPart(row.name)) + "_", fanqie: row.provider === "fanqie" }));
-    if (otherPrefixes.some(row => row.fanqie && row.prefix === key(prefix))) throw Error("FANQIE_DOWNLOAD_ACCOUNT_AMBIGUOUS");
-    const singers: Singer[] = studio.repo.all("accountLocalArtists").filter(row => row.accountId === accountId).flatMap(row => {
-      const profile: ArtistProfile | undefined = row.profile;
-      const prompt = row.promptTemplateId ? studio.repo.maybe("promptTemplates", row.promptTemplateId)?.name : undefined;
-      const originalSinger = row.musicType === "cover" ? fanqieOriginalSingerSchema.safeParse(row.originalSinger).data : undefined;
-      const originalWorkId = row.songAttribute === "multi_version" ? fanqieOriginalWorkIdSchema.safeParse(row.originalWorkId).data : undefined;
-      const release: FanqieDirectoryRelease = {
-        musicType: artistMusicTypeSchema.safeParse(row.musicType).data ?? defaultFanqieDirectoryRelease.musicType,
-        songAttribute: artistSongAttributeSchema.safeParse(row.songAttribute).data ?? defaultFanqieDirectoryRelease.songAttribute,
-        ai: typeof row.isAiWork === "boolean" ? row.isAiWork : defaultFanqieDirectoryRelease.ai,
-        proofRequired: row.hasCopyrightProof === true,
-        ...(originalSinger ? { originalSinger } : {}),
-        ...(originalWorkId ? { originalWorkId } : {}),
-        ...(profile?.contractMode ? { contractMode: profile.contractMode === "non_exclusive" ? "nonexclusive" as const : "exclusive" as const } : {}),
-      };
-      const names: string[] = [profile?.singer ?? row.name, row.secondSinger?.name].filter(name => typeof name === "string" && name.trim());
-      return [...new Set(names)].map(name => ({
-        name: name.trim(), part: downloadSingerPart(name), artistId: row.id, profile,
-        instrumental: artistSongType(row.defaults) === "instrumental", folder: downloadFolderName(account.name, name, prompt),
-        promptEngine: prompt, release,
-      }));
-    });
+    phaseStartedAt = performance.now() - accountSettingsMs;
+    if ("failureCode" in settings) throw Error(settings.failureCode);
+    const { accountName, accountParts, prefix, otherPrefixes, singers, downloadRoot } = settings;
+    accountDirectory = accountParts.join("/");
     counts.configuredArtistCount = singers.length;
     record("account-settings", "ok");
 
     record("download-root", "begin");
-    root = resolveDownloadArchiveRoot(studio.repo) ?? undefined;
+    root = resolveConfiguredDownloadArchiveRoot(downloadRoot) ?? undefined;
     if (!root) throw Error("DOWNLOAD_ROOT_REQUIRED");
     record("download-root", "ok");
 
@@ -305,68 +386,119 @@ export function readFanqieDownloadArchive(studio: Pick<Studio, "repo" | "mode">,
     const accountDirectories = directories.filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
       key(entry.name).startsWith(key(prefix)) &&
       !otherPrefixes.some(row => row.prefix.length > prefix.length && key(entry.name).startsWith(row.prefix)));
-    counts.accountDirectoryCount = accountDirectories.length;
-    if (!accountDirectories.length) throw Error("FANQIE_DOWNLOAD_ACCOUNT_FOLDER_NOT_FOUND");
+    let stagedEntries;
+    try {
+      if (physicalArchiveDirectory(path.join(root, accountParts[0])))
+        stagedEntries = readArchiveDirectory(path.join(root, ...accountParts));
+    } catch { throw Error("DOWNLOAD_FOLDER_UNAVAILABLE"); }
+    counts.accountDirectoryCount = accountDirectories.length + Number(stagedEntries !== undefined);
+    if (!counts.accountDirectoryCount) throw Error("FANQIE_DOWNLOAD_ACCOUNT_FOLDER_NOT_FOUND");
     record("account-folders", "ok");
 
-    const seenTitles = new Set<string>();
     record("artist-folders", "begin");
-    const recognizedFolders: { entry: fs.Dirent; singer: NonNullable<ReturnType<typeof singerForFolder>> }[] = [];
+    const recognizedFolders: SingerFolder[] = [];
+    const unmatchedArtistFolders: string[] = [];
     for (const entry of accountDirectories.sort((a, b) => byName(a.name, b.name))) {
-      if (scope && entry.name !== scope.folder) continue;
+      if (targets && !targetsByFolder.has(entry.name)) continue;
       const singer = singerForFolder(entry.name, entry.name.normalize("NFC").slice(prefix.length), singers);
-      if (!singer) continue;
-      recognizedFolders.push({ entry, singer });
+      if (!singer) {
+        unmatchedArtistFolders.push(entry.name);
+        continue;
+      }
+      const configured = singer.saved;
+      const isConfigured = configured && [configured.folder, configured.folder + "_B"].some(name => key(name) === key(entry.name));
+      const promptEngine = isConfigured ? configured.promptEngine :
+        downloadPromptFromFolder(entry.name, accountName, singer.name);
+      recognizedFolders.push({ folder: entry.name, singer, promptEngine });
+    }
+    for (const entry of (stagedEntries ?? []).sort((a, b) => byName(a.name, b.name))) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const folder = accountDirectory + "/" + entry.name;
+      if (targets && !targetsByFolder.has(folder)) continue;
+      const candidates = singers.filter(singer => key(publicationDirectoryPart(singer.name)) === key(entry.name));
+      const singer = identifySinger(candidates);
+      if (!singer) {
+        unmatchedArtistFolders.push(folder);
+        continue;
+      }
+      const lead = candidates[0];
+      const promptEngine = candidates.every(candidate => candidate.promptEngine === lead.promptEngine) ? lead.promptEngine : undefined;
+      recognizedFolders.push({ folder, singer, candidates, promptEngine });
     }
     counts.matchedArtistDirectoryCount = recognizedFolders.length;
-    if (!recognizedFolders.length) throw Error("FANQIE_DOWNLOAD_ARTIST_FOLDER_NOT_RECOGNIZED");
+    counts.unmatchedArtistDirectoryCount = unmatchedArtistFolders.length;
+    if (unmatchedArtistFolders.length) counts.unmatchedArtistFolders = unmatchedArtistFolders;
+    if (!recognizedFolders.length) throw Error(scope ? "FANQIE_DOWNLOADS_CHANGED" : "FANQIE_DOWNLOAD_ARTIST_FOLDER_NOT_RECOGNIZED");
     record("artist-folders", "ok");
 
     record("audio-files", "begin");
     const prompts = new Map<string, string>();
-    for (const { entry, singer } of recognizedFolders) {
-      const configured = singer.saved;
-      const isConfiguredFolder = configured &&
-        [configured.folder, configured.folder + "_B"].some(name => key(name) === key(entry.name));
-      const promptEngine = isConfiguredFolder ? configured.promptEngine :
-        downloadPromptFromFolder(entry.name, account.name, singer.name);
-      for (const track of scanFolder(root, entry.name, singer)) {
-        if (promptEngine) prompts.set(track.id, promptEngine);
+    for (const folder of recognizedFolders) {
+      for (const track of scanFolder(root, folder, { accountId, readEvidence, prompts }, targetsByFolder.get(folder.folder))) {
         counts.audioCandidateCount = (counts.audioCandidateCount ?? 0) + 1;
-        const title = fanqieTitleKey(track.title);
-        if (!track.issue && seenTitles.has(title)) {
-          items.push({ ...track, source: undefined, issue: "FANQIE_DOWNLOAD_SAME_TITLE" });
-          continue;
-        }
-        if (!track.issue) seenTitles.add(title);
         items.push(track);
       }
       counts.scannedArtistDirectoryCount = (counts.scannedArtistDirectoryCount ?? 0) + 1;
     }
     counts.candidateCount = items.length;
-    const selected = scope ? items.filter(item => item.id === scope.id) : items;
-    if (scope && !selected.length) throw Error("FANQIE_DOWNLOADS_CHANGED");
-    if (!selected.length) throw Error("FANQIE_DOWNLOAD_AUDIO_NOT_FOUND");
+    if (targets && items.length !== targets.length) throw Error("FANQIE_DOWNLOADS_CHANGED");
+    if (!items.length) throw Error("FANQIE_DOWNLOAD_AUDIO_NOT_FOUND");
     record("audio-files", "ok");
 
     record("material-validation", "begin");
-    counts.readyCount = selected.filter(item => !item.issue && !!item.source).length;
-    counts.issueCounts = summarizeIssues(selected);
+    counts.readyCount = items.filter(item => !item.issue && !!item.source).length;
+    counts.issueCounts = summarizeIssues(items);
     record("material-validation", "ok");
     record("result", "ok");
     // The display metadata does not change existing material fingerprints or recovery checks.
-    const promptEngines = Object.fromEntries(selected.flatMap(item => {
+    const promptEngines = Object.fromEntries(items.flatMap(item => {
       const name = prompts.get(item.id);
       return name ? [[item.id, name]] : [];
     }));
-    return { root, items: selected, fingerprint: hash({ accountId, root, items: selected }), promptEngines, scanDiagnostics: diagnostics };
+    return { root, accountDirectory, items, fingerprint: hash({ accountId, root, items }), promptEngines, scanDiagnostics: diagnostics };
   } catch (error) {
-    const code = error instanceof Error && /^[A-Z0-9_]{1,100}$/u.test(error.message) ? error.message : "FANQIE_DOWNLOAD_SCAN_FAILED";
+    const code = failureCode(error);
     diagnostics.failureCode = code;
     counts.candidateCount = items.length;
     counts.readyCount = items.filter(item => !item.issue && !!item.source).length;
     counts.issueCounts = summarizeIssues(items);
     record(activeStep, "error", code);
-    return { root, items, fingerprint: hash({ accountId, scope, failure: code, items }), scanDiagnostics: diagnostics };
+    return { root, accountDirectory, items, fingerprint: hash({ accountId, scope, failure: code, items }), scanDiagnostics: diagnostics };
+  } finally {
+    attributionDb?.close();
   }
+}
+
+function readScanSettings(repo: Studio["repo"], accountId: string) {
+  const account = repo.maybe("accounts", accountId);
+  if (!account || account.provider !== "fanqie" || !account.name?.trim()) throw Error("FANQIE_DOWNLOAD_ACCOUNT_REQUIRED");
+  const prefix = downloadAccountPart(account.name) + "_";
+  const accountParts = fanqieArchiveParts(account.name);
+  const accounts = repo.all("accounts").filter(row => row.id !== accountId && row.name?.trim());
+  const otherPrefixes = accounts.map(row => ({ prefix: key(downloadAccountPart(row.name)) + "_", fanqie: row.provider === "fanqie" }));
+  if (otherPrefixes.some(row => row.fanqie && row.prefix === key(prefix)) ||
+      accounts.some(row => row.provider === "fanqie" && key(publicationDirectoryPart(row.name)) === key(accountParts[1])))
+    throw Error("FANQIE_DOWNLOAD_ACCOUNT_AMBIGUOUS");
+  const singers: Singer[] = repo.accountLocalArtistsByAccount(accountId).flatMap(row => {
+    const profile: ArtistProfile | undefined = row.profile;
+    const prompt = row.promptTemplateId ? repo.maybe("promptTemplates", row.promptTemplateId)?.name : undefined;
+    const originalSinger = row.musicType === "cover" ? fanqieOriginalSingerSchema.safeParse(row.originalSinger).data : undefined;
+    const originalWorkId = row.songAttribute === "multi_version" ? fanqieOriginalWorkIdSchema.safeParse(row.originalWorkId).data : undefined;
+    const release: FanqieDirectoryRelease = {
+      musicType: artistMusicTypeSchema.safeParse(row.musicType).data ?? defaultFanqieDirectoryRelease.musicType,
+      songAttribute: artistSongAttributeSchema.safeParse(row.songAttribute).data ?? defaultFanqieDirectoryRelease.songAttribute,
+      ai: typeof row.isAiWork === "boolean" ? row.isAiWork : defaultFanqieDirectoryRelease.ai,
+      proofRequired: row.hasCopyrightProof === true,
+      ...(originalSinger ? { originalSinger } : {}),
+      ...(originalWorkId ? { originalWorkId } : {}),
+      ...(profile?.contractMode ? { contractMode: profile.contractMode === "non_exclusive" ? "nonexclusive" as const : "exclusive" as const } : {}),
+    };
+    const names: string[] = [profile?.singer ?? row.name, row.secondSinger?.name].filter(name => typeof name === "string" && name.trim());
+    return [...new Set(names)].map(name => ({
+      name: name.trim(), part: downloadSingerPart(name), artistId: row.id, profile,
+      instrumental: artistSongType(row.defaults) === "instrumental", folder: downloadFolderName(account.name, name, prompt),
+      promptEngine: prompt, release,
+    }));
+  });
+  return { accountName: account.name, accountParts, prefix, otherPrefixes, singers, downloadRoot: readDownloadArchiveRootConfiguration(repo) };
 }

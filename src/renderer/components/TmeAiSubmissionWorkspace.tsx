@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {matchesPublicationScope,type PublicationScope} from './TmeAiPrepareWorkspace';
+import { useWork, useWorkCatalog } from "../use-works";
 export function submissionResult(result:any,scope?:PublicationScope){
   if(!scope||!result)return result;
   const job=matchesPublicationScope(result.job,scope)?result.job:undefined;
@@ -53,6 +54,9 @@ type Props = {
   onSubmit: () => void;
   onRefresh?: () => void;
   onReconcile?: () => void;
+  hasMoreWorks?: boolean;
+  loadingMoreWorks?: boolean;
+  onLoadMoreWorks?: () => void;
 };
 export function TmeAiSubmissionPanel(p: Props) {
   if(p.publicationScope)p={...p,result:submissionResult(p.result,p.publicationScope)};
@@ -84,6 +88,9 @@ export function TmeAiSubmissionPanel(p: Props) {
           ))}
         </select>
       </label>
+      {p.hasMoreWorks && <button type="button" disabled={p.loadingMoreWorks} onClick={p.onLoadMoreWorks}>
+        {p.loadingMoreWorks ? "正在读取…" : "加载更多作品"}
+      </button>}
       <div className="button-row">
         <button disabled={p.busy || !p.workId} onClick={p.onCheck}>
           提交前检查
@@ -182,8 +189,10 @@ function SubmissionWorkspaceSession({
   expanded = false,
   publicationScope,
 }:WorkspaceProps) {
-  const works = (data.works ?? []).filter((work:any)=>!publicationScope||work.id===initialWorkId),
-    [workId, setWorkId] = useState(initialWorkId ?? works.at(-1)?.id ?? ""),
+  const catalog = useWorkCatalog({ enabled: !publicationScope });
+  const { work: scopedWork } = useWork(initialWorkId);
+  const works = publicationScope ? (scopedWork ? [scopedWork] : []) : catalog.items;
+  const [workId, setWorkId] = useState(initialWorkId ?? ""),
     [result, setResult] = useState<any>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
@@ -242,13 +251,16 @@ function SubmissionWorkspaceSession({
   };
   useEffect(() => {
     generation.current++;
-    setWorkId(initialWorkId ?? works.at(-1)?.id ?? "");
+    setWorkId(initialWorkId ?? "");
     setResult(null);
     setError("");
     setConsent(false);
     setRights(false);
     setBusy(false);
   }, [initialWorkId, data.mode]);
+  useEffect(() => {
+    if (!initialWorkId && !workId && works[0]?.id) setWorkId(works[0].id);
+  }, [initialWorkId, workId, works]);
   if (data.mode !== "production") return null;
   return (
     <details className="panel" open={expanded || undefined}>
@@ -276,6 +288,9 @@ function SubmissionWorkspaceSession({
         onRights={setRights}
         onSubmit={() => void run("authorizeAndSubmit")}
         onReconcile={() => void run("reconcile")}
+        hasMoreWorks={!publicationScope && catalog.hasMore}
+        loadingMoreWorks={catalog.loadingMore}
+        onLoadMoreWorks={() => void catalog.loadMore()}
       />
     </details>
   );

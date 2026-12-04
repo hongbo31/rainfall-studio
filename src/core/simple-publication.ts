@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { hash, type Row } from "./database";
 import type { Studio } from "./studio";
 import { publicationPayload } from "./publication-payload";
-import { archivePublicationDownloads } from "./download-archive";
+import { archivePublicationDownloads, archivePublicationDownloadsAsync, readDownloadArchive, type PlanArchiveCheckpoint } from "./download-archive";
+import { preparePublicationFileVerification } from "./publication-file-verification";
 import { workRecordingSinger } from "../shared/local-artist";
 import {
   assertAccountReference,
@@ -68,21 +69,16 @@ function material(
   const bound = audio ? s.get("assets", audio.assetId) : null;
   // Prefer a verified WAV only when its recorded ancestry proves it belongs to A.
   if (bound && bound.ext !== "wav") {
+    const boundId = bound.id;
+    const boundSha = bound.sha256;
     const attached = new Set([
       ...(w.assetHistory ?? []),
       ...(w.audioVersions ?? []).map((v: Row) => v.assetId),
     ]);
-    for (const a of s
-      .all("assets")
-      .filter(
-        (a) =>
-          attached.has(a.id) &&
-          a.kind === "audio" &&
-          a.ext === "wav" &&
-          (a.parentId === bound.id ||
-            a.sourceAudioAssetId === bound.id ||
-            a.derivedFromSha256 === bound.sha256),
-      )) {
+    for (const a of s.repo.assetsByIds([...attached]).filter(
+      (a) => a.id !== boundId && a.kind === "audio" && a.ext === "wav" &&
+        (a.parentId === boundId || a.sourceAudioAssetId === boundId || a.derivedFromSha256 === boundSha),
+    )) {
       try {
         s.locate(a.id);
         audio = {
@@ -118,9 +114,7 @@ function material(
   let video: SimpleMaterialSnapshot["video"] = null;
   if (c.target === "douyin" && audio && payload.cover) {
     const derivedKey = `${audio.assetId}:${payload.cover.assetId}:vertical-v1`;
-    const matches = s
-      .all("assets")
-      .filter((a) => a.kind === "video" && a.derivedKey === derivedKey);
+    const matches = s.repo.assetsByDerivedKey(derivedKey).filter((a) => a.kind === "video");
     matches.sort(
       (a, b) =>
         Number(b.id === w.assets?.video) - Number(a.id === w.assets?.video),
@@ -269,7 +263,7 @@ function pendingTerms(
     return null;
   const account = s.repo.maybe("accounts", accountId);
   if (!account || !accountSupportsTarget(account, target)) return null;
-  for (const row of s.repo.settingsByPrefix("tme-ai-prepare:job:")) {
+  for (const row of s.repo.tmePreparationRows("jobsForWork", w.id)) {
     const job = row.value;
     if (
       job?.state !== "awaiting_terms_review" ||
@@ -509,7 +503,7 @@ export function listSimplePublicationRequests(
       )
       .map((r) => r.value.workId),
   );
-  for (const w of s.all("works").filter((w) => pendingWorkIds.has(w.id)))
+  for (const w of s.repo.byIds("works", [...pendingWorkIds]))
     for (const c of configs.filter((c) =>
       ["qqmusic", "kugou"].includes(c.target),
     )) {
@@ -538,6 +532,12 @@ export function listSimplePublicationRequests(
   return result;
 }
 export function publishSimple(s: Studio, input: PublishSelection, enqueue = true, publicationRunId?: string) {
+  const prepared = prepareSimplePublication(s, input);
+  archivePublicationDownloads(s, prepared.map(({ request }) => ({ workId: request.workId, accountId: request.accountId })));
+  return saveSimplePublication(s, prepared, enqueue, publicationRunId);
+}
+
+export function prepareSimplePublication(s: Studio, input: PublishSelection) {
   if (!input.workIds.length || !input.targets.length)
     throw Error("EMPTY_SELECTION");
   const selection = normalizeSelection(s, input),
@@ -571,7 +571,12 @@ export function publishSimple(s: Studio, input: PublishSelection, enqueue = true
       });
       prepared.push({ fingerprint, request });
     }
-  archivePublicationDownloads(s, prepared.map(({ request }) => ({ workId: request.workId, accountId: request.accountId })));
+  return prepared;
+}
+
+export type PreparedPublication = ReturnType<typeof prepareSimplePublication>;
+
+export function saveSimplePublication(s: Studio, prepared: PreparedPublication, enqueue: boolean, publicationRunId?: string) {
   return s.repo.transaction(() => {
     let reused = true;
     const requests = prepared.map(({ fingerprint, request }) => {
@@ -610,6 +615,84 @@ export function publishSimple(s: Studio, input: PublishSelection, enqueue = true
     };
   });
 }
+
+function publicationScope(s: Studio, input: PublishSelection) {
+  if (s.closing) throw Error("PUBLICATION_PREPARATION_CHANGED");
+  const selection = normalizeSelection(s, input);
+  const configs = listPlatformConfigurations(s.repo).filter(config => selection.targets.includes(config.target));
+  const accounts = configs.map(config => {
+    const id = selection.accountOverrides[config.target] ?? config.accountId;
+    return id && s.repo.maybe("accounts", id);
+  });
+  const works = selection.workIds.map(id => s.get("works", id));
+  return {
+    stamp: hash([selection, configs, accounts, works, readDownloadArchive(s.repo)]),
+    works,
+  };
+}
+
+function preparationFingerprint(prepared: PreparedPublication) {
+  return hash(prepared.map(({ fingerprint, request: { id, createdAt, updatedAt, ...request } }) => [fingerprint, request]));
+}
+
+/** Reuse the same validation rules and keep all file verification local to this request. */
+export async function publishSimpleAsync(s: Studio, input: PublishSelection, checkpoint: PlanArchiveCheckpoint, enqueue = true) {
+  const prepared = await prepareSimplePublicationBatchAsync(s, [input], checkpoint);
+  return checkpoint(() => saveSimplePublication(s, prepared()[0], enqueue));
+}
+
+export async function prepareSimplePublicationBatchAsync(
+  s: Studio, inputs: readonly PublishSelection[], checkpoint: PlanArchiveCheckpoint,
+  options?: {
+    work?: Row;
+    assertCurrent: () => void;
+    archive?: false;
+    additionalArchive?: { selections: { workId: string; accountId: string }[]; verify: () => void };
+  },
+) {
+  const readScope = () => {
+    options?.assertCurrent();
+    const scopes = inputs.map(input => publicationScope(s, input));
+    return {
+      stamp: hash(scopes.map(scope => scope.stamp)),
+      workStamps: new Map<string, string>(scopes.flatMap(({ works }) => works.map(work => [work.id, hash(work)]))),
+    };
+  };
+  const expectedScope = await checkpoint(readScope);
+  const assertScope = () => {
+    if (readScope().stamp !== expectedScope.stamp) throw Error("PUBLICATION_PREPARATION_CHANGED");
+  };
+  const draft = options?.work;
+  const proof = await preparePublicationFileVerification(s, checkpoint, view => {
+    assertScope();
+    if (draft) view.get = (table, id) => table === "works" && id === draft.id ? draft : s.get(table, id);
+    return inputs.map(input => prepareSimplePublication(view, input));
+  });
+  const prepared = proof.initial;
+  const expected = preparationFingerprint(prepared.flat());
+  const recheck = () => {
+    const fresh = proof.recheck();
+    if (preparationFingerprint(fresh.flat()) !== expected) throw Error("PUBLICATION_PREPARATION_CHANGED");
+    return fresh;
+  };
+  if (options?.archive === false) return recheck;
+  const { additionalArchive } = options ?? {};
+  const assertArchive = await archivePublicationDownloadsAsync(s,
+    [...(additionalArchive?.selections ?? []), ...prepared.flat().map(({ request }) => ({ workId: request.workId, accountId: request.accountId }))], checkpoint, {
+      beforeArchive: () => {
+        recheck();
+        additionalArchive?.verify();
+      },
+      work: work => {
+        if (hash(work) !== expectedScope.workStamps.get(work.id)) throw Error("PUBLICATION_PREPARATION_CHANGED");
+      },
+    });
+  return () => {
+    assertArchive();
+    return recheck();
+  };
+}
+
 function contentHash(m: SimpleMaterialSnapshot) {
   const { workRevision, ...content } = m;
   return hash(content);

@@ -14,8 +14,12 @@ const reviewIssueLabels: Record<LyricReviewIssue, string> = {
   revision: "评分对应的稿件版本不匹配。",
 };
 const textPhases: Record<LyricJob["phase"], string> = { generate: "初稿", score: "评分", rewrite: "改写", prompt: "提示词" };
+const transportStages: Record<NonNullable<NonNullable<LyricJob["textIssue"]>["transport"]>["stage"], string> = {
+  preflight: "连接前", connected: "连接完成", dispatch_allowed: "派发已核准", write_finished: "本地写入完成",
+  response_headers: "收到响应头", response_complete: "响应接收完成",
+};
 
-export default function PlanLyricReview({ jobId }: { jobId: string }) {
+export default function PlanLyricReview({ jobId, diagnosticsOnly = false }: { jobId: string; diagnosticsOnly?: boolean }) {
   const call = useStudioRequest();
   const [job, setJob] = useState<LyricJob | null>(null);
   const [loading, setLoading] = useState(false);
@@ -35,7 +39,7 @@ export default function PlanLyricReview({ jobId }: { jobId: string }) {
   return <details className="plan-lyric-review" onToggle={event => {
     if (event.target === event.currentTarget && event.currentTarget.open) void load();
   }}>
-    <summary>查看作词评分</summary>
+    <summary>{diagnosticsOnly ? "查看作词诊断" : "查看作词评分"}</summary>
     {loading && <p role="status">正在读取评分…</p>}
     {error && <p role="alert">暂时无法读取评分。收起再展开可重试。</p>}
     {job && <>
@@ -45,10 +49,12 @@ export default function PlanLyricReview({ jobId }: { jobId: string }) {
         {textIssue.finishReason && ` · ${textIssue.finishReason}`}
         {textIssue.httpStatus === 200 && !textIssue.hasReceipt && textIssue.reason !== "TEXT_RESPONSE_RECEIPT_MISSING" && " · 缺少回执编号"}
         {textIssue.completionTokens !== null && ` · 输出 ${textIssue.completionTokens}${textIssue.maxOutputTokens ? `/${textIssue.maxOutputTokens}` : ""} token`}
+        {textIssue.transport && ` · 最后网络阶段：${transportStages[textIssue.transport.stage]} · ${Math.round(textIssue.transport.elapsedMs)} 毫秒`}
+        {textIssue.operationId && ` · 本地操作号 ${textIssue.operationId}`}
       </p>}
-      {selected?.review ? <p>《{selected.title}》 · {job.state === "complete" ? "采用稿" : "最高分稿"} {selected.review.score} 分 · 目标 {job.targetScore ?? legacyLyricTargetScore} 分 · 改写 {job.rewrites}/{job.maxRewrites} 次</p>
-        : <p>本次暂无评分记录。</p>}
-      {job.versions.map((version, index) => {
+      {!diagnosticsOnly && (selected?.review ? <p>《{selected.title}》 · {job.state === "complete" ? "采用稿" : "最高分稿"} {selected.review.score} 分 · 目标 {job.targetScore ?? legacyLyricTargetScore} 分 · 改写 {job.rewrites}/{job.maxRewrites} 次</p>
+        : <p>本次暂无评分记录。</p>)}
+      {!diagnosticsOnly && job.versions.map((version, index) => {
         if (!version.review) return version.reviewIssue
           ? <p key={version.id}>第 {index + 1} 稿 · {reviewIssueLabels[version.reviewIssue]}</p>
           : null;

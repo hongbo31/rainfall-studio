@@ -36,12 +36,13 @@ export function pipelinePublicationState(
 }
 
 export function publicationState(
-  data: { publicationPipelineJobs?: PipelineJob[] },
+  data: { publicationPipelineJobs?: PipelineJob[] } | PipelineJob[],
   workId: string,
   target: string,
 ) {
+  const jobs = Array.isArray(data) ? data : data.publicationPipelineJobs ?? [];
   return pipelinePublicationState(
-    data.publicationPipelineJobs?.findLast(
+    jobs.findLast(
       (job) =>
         job.workId === workId && (job.targets ?? [job.target]).includes(target),
     ),

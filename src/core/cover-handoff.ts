@@ -8,6 +8,8 @@ import { hash } from "./database";
 import { assertVersionCover, digest } from "./assets";
 import { inboxHash } from "./inbox/service";
 import {assertPlanCoverWork} from './plan-cover-work';
+import {CenterStore} from './plan-center/storage';
+import {planWorkMatches, readMiguWorkScope} from './migu-creation-work';
 import {paidCoverModelId,supportsImageApiModel,supportsManualCover,type PaidCoverModelId} from '../shared/api-profiles';
 import {frozenRouteModelMatches} from '../shared/generation-config';
 import {
@@ -32,19 +34,23 @@ function localFile(source: string) {
 }
 export class CoverHandoff {
   constructor(private s: Studio) {}
-  private rows(kind: string) {
-    return this.s.all("settings").filter((r) => r.kind === kind);
+  private rows(kind: string, workId?: string) {
+    const prefix = `${kind}:`;
+    const path = kind === "cover-request" ? "$.request.workId" : "$.receipt.workId";
+    const rows = this.s.repo.settingsByPrefix(prefix, workId ? { path, values: [workId] } : undefined);
+    return rows.filter((row) => row.kind === kind);
   }
   private context(workId: string, variant?: CoverVariant) {
-    const w = this.s.get("works", workId),
-      a = this.s.get("artists", w.artistId);
+    const w = this.s.get("works", workId);
+    const currentArtist = readMiguWorkScope(this.s.repo, w) ? undefined : this.s.get("artists", w.artistId);
+    const artist = currentArtist && (w.artistSnapshot?.name ?? currentArtist.name);
     if (variant === "B" && !w.assets?.audio_B) throw Error("COVER_VERSION_AUDIO_REQUIRED");
     const resolution = coverResolutionSchema.safeParse((w.artistSnapshot?.defaults ?? w.config)?.coverResolution);
     return {
       workId,
       title: variant === "B" ? w.alternateTitle?.trim() || w.title : w.title,
       ...(variant ? { variant } : {}),
-      artist: w.artistSnapshot?.name??a.name,
+      ...(artist && { artist }),
       lyrics: w.lyrics,
       story: w.story,
       genre: w.config.genre,
@@ -63,7 +69,7 @@ export class CoverHandoff {
     const asset=this.s.get('assets',selected);
     if(asset.kind!=='image')throw Error('ASSET_ROLE');
     if(binding?.sourceCoverSha256===asset.sha256)throw Error('COVER_REFRESH_REQUIRED');
-    const candidates=this.rows('cover-receipt').map(r=>r.receipt).filter(r=>r.workId===workId&&r.variant===variant&&r.assetId===selected&&r.image?.sha256===asset.sha256);
+    const candidates=this.rows('cover-receipt',workId).map(r=>r.receipt).filter(r=>r.workId===workId&&r.variant===variant&&r.assetId===selected&&r.image?.sha256===asset.sha256);
     if(!candidates.length)throw Error('COVER_RECEIPT_REQUIRED');
     const contextHash=inboxHash(this.context(workId,variant));
     // Keep proof stable for repeated same-context imports; stale contexts cannot mask a valid receipt.
@@ -79,7 +85,7 @@ export class CoverHandoff {
   }
   list(workId?: string) {
     let planRecovery: {locked:boolean;reason?:string}|undefined;
-    if(workId&&this.s.repo.all('settings').some(r=>r.id.startsWith('plan-cover-work:')&&r.value?.workId===workId)){
+    if(workId&&this.s.repo.settingsByPrefix('plan-cover-work:',{path:'$.value.workId',values:[workId]}).length){
       try{assertPlanCoverWork(this.s,workId);planRecovery={locked:false};}catch(error){planRecovery={locked:true,reason:error instanceof Error?error.message:'FINAL_MATERIAL_CHANGED'};}
     }
     const defaultImage = workId && this.s.mode === 'production' && !planRecovery &&
@@ -99,10 +105,10 @@ export class CoverHandoff {
         executionEnabled: false,
       },
       handoff: "manual-local-file",
-      requests: this.rows("cover-request")
+      requests: this.rows("cover-request",workId)
         .map((r) => r.request)
         .filter((r) => !workId || r.workId === workId),
-      receipts: this.rows("cover-receipt")
+      receipts: this.rows("cover-receipt",workId)
         .map((r) => r.receipt)
         .filter((r) => !workId || r.workId === workId),
     };
@@ -124,10 +130,12 @@ export class CoverHandoff {
       }
       const planBinding=assertPlanCoverWork(this.s,i.workId);
       if(i.variant&&planBinding)throw Error('COVER_SCOPE_MISMATCH');
-      const planRows=this.s.planCenterService().list(),owner=planRows.items.find(item=>item.workId===i.workId);
-      const planRun=planRows.runs.find(r=>r.id===(planBinding?.runId??owner?.runId));
+      const centerStore=new CenterStore(this.s.repo);
+      const owner=planBinding ? centerStore.get('item',planBinding.itemId) : centerStore.itemForWork(i.workId);
+      const planRunId=planBinding?.runId??owner?.runId;
+      const planRun=planRunId?centerStore.get('run',planRunId):undefined;
       if(manualGeneration&&(planBinding||owner))throw Error('PLAN_COVER_GENERATION_REQUIRED');
-      if(planRun&&planRun.snapshot.artistId!==this.s.get('works',i.workId).artistId)throw Error('ARTIST_MISMATCH');
+      if(planRun&&owner&&!planWorkMatches(this.s.get('works',i.workId),{run:planRun,item:owner}))throw Error('ARTIST_MISMATCH');
       const frozenImage=planRun?.snapshot.routeSnapshot?.image;
       let generationRoute=frozenImage??(readGenerationConfig(this.s.repo).roles.image?freezeRoute(this.s.repo,'image',{source:'default'}):undefined);
       if(generationRoute){
@@ -156,7 +164,7 @@ export class CoverHandoff {
         });
       const browserMusic = planRun?.snapshot.workflow?.browserMusic;
       const artist = planRun?.snapshot.workflowSnapshot;
-      const singer = (i.variant === "B" ? artist?.secondSinger?.name : undefined) ?? artist?.artist.singer;
+      const singer = (i.variant === "B" ? artist?.secondSinger?.name : undefined) ?? artist?.artist?.singer;
       const prompt = i.prompt?.trim() ? i.prompt : browserMusic
         ? recordingCoverPrompt({ ...context, artist: singer ?? context.artist }, i.variant ?? "A")
         : songCoverPrompt(context, i.brief, i.variant);
@@ -308,7 +316,7 @@ export class CoverHandoff {
     const role=coverAssetRole(request.variant);
     const assertCover=()=>assertVersionCover(this.s,this.s.get('works',workId),role,sha256);
     assertCover();
-    const guarded=!!this.s.repo.all('settings').find(r=>r.id.startsWith('plan-cover-work:')&&r.value?.workId===workId);
+    const guarded=!!this.s.repo.settingsByPrefix('plan-cover-work:',{path:'$.value.workId',values:[workId]}).length;
     const assertCurrent=()=>{assertPlanCoverWork(this.s,workId);this.assertContext(request);beforeReceive?.();assertCover();};
     const asset = await this.s.importFile(file, role,undefined,guarded||request.variant||beforeReceive?assertCurrent:undefined);
     if (asset.sha256 !== sha256) throw Error("SOURCE_CHANGED");

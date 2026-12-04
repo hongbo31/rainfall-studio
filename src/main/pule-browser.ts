@@ -3,25 +3,32 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import sharp from "sharp";
-import type { Download, Page } from "playwright-core";
-import { ensureDownloadSubfolder, songDownloadCollisionStem } from "../core/download-filenames";
+import type { Page } from "playwright-core";
+import type { PuleWaveDownload } from "./pule-wav-transfer";
+import { ensureDownloadSubfolder, fanqieArchiveDirectory, isDownloadFolderPart, miguArchiveDirectory, songDownloadCollisionStem } from "../core/download-filenames";
 import { COVER_IMAGE_POLICY, coverResolutionSchema, recordingCoverPrompt } from "../shared/cover-handoff";
+import type { FanqieArchiveAudio } from "../shared/download-archive";
 import type { ImageChoice, ImageSelection } from "../shared/platform-image";
 import {
-  canRetrySunoCovers, puleAudioExtensions, puleAudioMaxBytes, puleBrowserSchemas, puleDownloadTimeoutMs, puleStartSchema,
+  canRetrySunoCovers, cleanPuleGeneratedText, puleAudioExtensions, puleAudioMaxBytes, puleBrowserSchemas, puleDownloadTimeoutMs,
+  puleStartSchema, structuredLyricsFormat, textareaValue,
   sunoCnBrowserSchemas, sunoCnPreflightBlocked, type PuleAudioChoice, type PuleFile, type PuleJob, type PulePublication, type PuleScope,
-  type PuleVersion, type SunoCoverScope,
+  type PuleStart, type PuleVersion, type SunoCoverScope,
 } from "../shared/pule-browser";
 import { safeWorkFilenameStem } from "../shared/work-analysis";
-import { planPuleAudioLimit } from "../shared/plan-pule";
+import { generatedAudioMaxBytes, generatedAudioSizeError, type GeneratedAudioFile } from "../shared/music-download";
 import { scopedDirectory } from "./browser-accounts";
 import { runPuleBrowser, withPuleDownloadRetry, type PulePageHooks, type PulePagePhase } from "./pule-browser-page";
-import { runSunoCnBrowser } from "./suno-cn-browser-page";
+import { runSunoCnBrowser, sunoDiagnosticPage } from "./suno-cn-browser-page";
 import type { ApiCredentials } from "./api-credentials";
+import type { TaskMusicWindowOptions } from "./task-music-windows";
+import { captureAutomationFailure } from "./automation-diagnostics";
 
 type Journal = {
   requestHash: string;
+  lyricsFormat?: typeof structuredLyricsFormat;
   job: PuleJob;
+  archiveFolderParts?: PuleScope["archiveFolderParts"];
   coverPlan?: { prompts: Record<PuleVersion, string>; resolution?: number; image?: ImageChoice };
 };
 type Audio = { file: string; identity: string; expires: number; guard: () => void };
@@ -38,26 +45,39 @@ type Ports = {
   captureWorkspace: () => () => void;
   chooseAudio: () => Promise<string | null>;
   scope: (accountId: string, artistId: string, publication?: PulePublication, coverImage?: ImageSelection) => Promise<PuleScope>;
+  recordFanqieAudio?: (evidence: FanqieArchiveAudio) => Promise<void>;
   coverScope?: (folders?: Record<PuleVersion, string>, coverImage?: ImageChoice) => Promise<SunoCoverScope>;
   credentials: Pick<ApiCredentials, "apiCredentialStatus" | "generatePlanCover">;
-  withPage: (accountId: string, signal: AbortSignal, run: (page: Page) => Promise<void>) => Promise<void>;
+  withPage: (accountId: string, signal: AbortSignal, run: (page: Page) => Promise<void>,
+    options?: TaskMusicWindowOptions) => Promise<void>;
   run?: typeof runPuleBrowser;
 };
 const confirmationTime = 5 * 60_000;
-const sunoDownloadTime = 5 * 60_000;
 const taskErrorCode = /^(?:PULE_[A-Z_0-9]+|SUNO_CN_[A-Z_0-9]+|DOWNLOAD_ROOT_[A-Z_]+|WORKSPACE_CHANGED|STOP_REQUESTED|WORKFLOW_PULE_ACCOUNT_REQUIRED)$/u;
+const isTaskError = (error: unknown): error is Error => error instanceof Error &&
+  (taskErrorCode.test(error.message) || error.message === generatedAudioSizeError);
+const browserFailureCode = (error: unknown) => isTaskError(error) ? error.message : "PULE_BROWSER_INTERRUPTED";
 const pending = (job: PuleJob) => job.status === "running" || job.status === "awaiting_confirmation";
 
-function identity(file: string, directory = false) {
+const requestFingerprint = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+function matchesLegacyRequest(input: PuleStart, requestHash: string) {
+  const legacy = { ...input, lyrics: cleanPuleGeneratedText(input.lyrics) };
+  if (requestFingerprint(legacy) === requestHash) return true;
+  const { creationMode, inspiration, ...beforeTextMode } = legacy;
+  return creationMode === "custom" && inspiration === undefined && requestFingerprint(beforeTextMode) === requestHash;
+}
+
+function identity(file: string, directory = false, maxFileBytes = puleAudioMaxBytes) {
   const info = fs.lstatSync(file, { bigint: true });
   if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) throw Error("PULE_PATH_INVALID");
   if (directory) return [info.dev, info.ino].join(":");
-  if (info.size < 1n || info.size > BigInt(puleAudioMaxBytes)) throw Error("PULE_AUDIO_SIZE");
+  if (info.size < 1n || info.size > BigInt(maxFileBytes)) throw Error("PULE_AUDIO_SIZE");
   return [info.dev, info.ino, info.size, info.mtimeNs].join(":");
 }
 
-async function withDownloadedFile<T>(download: Download, directory: string, save: (temporary: string) => Promise<T>,
-  deadline?: number, transferFailure = "PULE_WAV_TRANSFER_FAILED") {
+async function withDownloadedFile<T>(download: PuleWaveDownload, directory: string, save: (temporary: string) => Promise<T>,
+  deadline?: number) {
   const transferTime = deadline === undefined ? puleDownloadTimeoutMs : Math.ceil(deadline - performance.now());
   const cancel = () => { void Promise.resolve().then(() => download.cancel()).catch(() => undefined); };
   if (transferTime <= 0) {
@@ -68,8 +88,8 @@ async function withDownloadedFile<T>(download: Download, directory: string, save
   let expired = false;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const transfer = Promise.resolve().then(() => download.saveAs(temporary)).catch(error => {
-    if (error instanceof Error && taskErrorCode.test(error.message)) throw error;
-    throw Error(transferFailure, { cause: error });
+    if (isTaskError(error)) throw error;
+    throw Error("PULE_WAV_TRANSFER_FAILED", { cause: error });
   });
   const timeLimit = new Promise<never>((_, reject) => {
     timeout = setTimeout(() => {
@@ -84,7 +104,7 @@ async function withDownloadedFile<T>(download: Download, directory: string, save
     if (deadline !== undefined && performance.now() >= deadline) throw Error("PULE_DOWNLOAD_TIMEOUT");
     return await save(temporary);
   } catch (error) {
-    if (error instanceof Error && taskErrorCode.test(error.message)) throw error;
+    if (isTaskError(error)) throw error;
     throw Error("PULE_DOWNLOAD_FAILED", { cause: error });
   } finally {
     clearTimeout(timeout);
@@ -101,49 +121,122 @@ async function waveSize(temporary: string) {
     const header = Buffer.alloc(12);
     const { bytesRead } = await file.read(header, 0, header.length, 0);
     const { size } = await file.stat();
+    if (size > generatedAudioMaxBytes) throw Error(generatedAudioSizeError);
+    const container = header.toString("ascii", 0, 4);
     if (bytesRead !== header.length || size <= 44 ||
-        !["RIFF", "RF64", "BW64"].includes(header.toString("ascii", 0, 4)) ||
-        header.toString("ascii", 8, 12) !== "WAVE") throw Error("PULE_WAV_INVALID");
+        !["RIFF", "RF64", "BW64"].includes(container) || header.toString("ascii", 8, 12) !== "WAVE")
+      throw Error("PULE_WAV_INVALID");
+
+    const fileSize = BigInt(size);
+    let riffEnd: bigint;
+    let rf64DataSize: bigint | undefined;
+    if (container === "RIFF") {
+      const riffLength = BigInt(header.readUInt32LE(4));
+      if (riffLength < 4n || riffLength === 0xffff_ffffn) throw Error("PULE_WAV_INVALID");
+      riffEnd = riffLength + 8n;
+    } else {
+      if (header.readUInt32LE(4) !== 0xffff_ffff) throw Error("PULE_WAV_INVALID");
+      const ds64Header = Buffer.alloc(8);
+      const ds64HeaderRead = await file.read(ds64Header, 0, ds64Header.length, 12);
+      const ds64Length = ds64Header.readUInt32LE(4);
+      if (ds64HeaderRead.bytesRead !== ds64Header.length || ds64Header.toString("ascii", 0, 4) !== "ds64" || ds64Length < 28)
+        throw Error("PULE_WAV_INVALID");
+      const ds64 = Buffer.alloc(28);
+      const ds64Read = await file.read(ds64, 0, ds64.length, 20);
+      if (ds64Read.bytesRead !== ds64.length) throw Error("PULE_WAV_INCOMPLETE");
+      const riffLength = ds64.readBigUInt64LE(0);
+      rf64DataSize = ds64.readBigUInt64LE(8);
+      if (riffLength < 4n || riffLength === 0xffff_ffff_ffff_ffffn) throw Error("PULE_WAV_INVALID");
+      riffEnd = riffLength + 8n;
+    }
+    if (riffEnd > fileSize) throw Error("PULE_WAV_INCOMPLETE");
+    if (riffEnd <= 12n) throw Error("PULE_WAV_INVALID");
+
+    let offset = 12n;
+    let chunkCount = 0;
+    let hasFormat = false;
+    let hasAudio = false;
+    while (offset + 8n <= riffEnd) {
+      if (++chunkCount > 10_000) throw Error("PULE_WAV_INVALID");
+      const chunkHeader = Buffer.alloc(8);
+      const headerRead = await file.read(chunkHeader, 0, chunkHeader.length, Number(offset));
+      if (headerRead.bytesRead !== chunkHeader.length) throw Error("PULE_WAV_INCOMPLETE");
+      const name = chunkHeader.toString("ascii", 0, 4);
+      const declaredLength = chunkHeader.readUInt32LE(4);
+      const chunkLength = container !== "RIFF" && declaredLength === 0xffff_ffff
+        ? name === "data" && rf64DataSize !== undefined ? rf64DataSize : undefined
+        : BigInt(declaredLength);
+      if (chunkLength === undefined) throw Error("PULE_WAV_INVALID");
+      const payloadEnd = offset + 8n + chunkLength;
+      const paddedEnd = payloadEnd + (chunkLength & 1n);
+      if (paddedEnd > riffEnd) throw Error("PULE_WAV_INVALID");
+      if (paddedEnd > fileSize) throw Error("PULE_WAV_INCOMPLETE");
+      if (name === "fmt " && chunkLength >= 16n) hasFormat = true;
+      if (name === "data" && chunkLength > 0n) hasAudio = true;
+      offset = paddedEnd;
+    }
+    if (offset !== riffEnd || !hasFormat || !hasAudio) throw Error("PULE_WAV_INVALID");
     return size;
   } finally {
     await file.close();
   }
 }
 
-export function readPlanPuleWave(download: Download, directory: string, guard: () => Promise<void>, deadline?: number) {
+async function fileSha256(file: string) {
+  const hash = createHash("sha256");
+  for await (const chunk of fs.createReadStream(file, { highWaterMark: 1024 * 1024 })) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+async function confirmDownloadedWave(temporary: string, guard: () => void | Promise<void>): Promise<GeneratedAudioFile> {
+  const bytes = await waveSize(temporary);
+  await guard();
+  const sha256 = await fileSha256(temporary);
+  await guard();
+  return { bytes, sha256 };
+}
+
+export function stagePlanPuleWave(download: PuleWaveDownload, target: string,
+  guard: () => void | Promise<void>, deadline?: number) {
+  if (!path.isAbsolute(target) || path.extname(target).toLowerCase() !== ".wav") throw Error("PULE_PATH_INVALID");
+  const directory = path.dirname(target);
+  const folderIdentity = identity(directory, true);
   return withDownloadedFile(download, directory, async temporary => {
-    if (await waveSize(temporary) > planPuleAudioLimit) throw Error("PULE_AUDIO_SIZE");
-    await guard();
-    return fsp.readFile(temporary);
+    const result = await confirmDownloadedWave(temporary, guard);
+    if (identity(directory, true) !== folderIdentity) throw Error("PULE_OUTPUT_UNAVAILABLE");
+    await fsp.copyFile(temporary, target, fs.constants.COPYFILE_EXCL);
+    return result;
   }, deadline);
 }
 
-const fileSha256 = (file: string | Buffer) => createHash("sha256").update(typeof file === "string" ? fs.readFileSync(file) : file).digest("hex");
+async function matchesWave(file: string, expected: GeneratedAudioFile) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  return !!stat?.isFile() && stat.size === expected.bytes && await fileSha256(file) === expected.sha256;
+}
 
-function saveWave(download: Download, directory: string, stem: string, songId: string, guard: () => void,
-  deadline?: number, transferFailure?: string) {
+function saveWave(download: PuleWaveDownload, directory: string, stem: string, songId: string, guard: () => void,
+  deadline?: number) {
   return withDownloadedFile(download, directory, async temporary => {
-    await waveSize(temporary);
-    guard();
+    const wave = await confirmDownloadedWave(temporary, guard);
     const folderIdentity = identity(directory, true);
-    const contentHash = fileSha256(temporary);
     const names = [stem + ".wav", `${stem} ${createHash("sha256").update(songId).digest("hex").slice(0, 8)}.wav`];
     for (const name of names) {
       const destination = path.join(directory, name);
-      if (fs.existsSync(destination)) {
-        if (fileSha256(destination) === contentHash) return { wav: { name, path: destination }, folderIdentity };
+      if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
+        if (await matchesWave(destination, wave)) return { wav: { name, path: destination }, folderIdentity };
         continue;
       }
       try {
+        guard();
         await fsp.copyFile(temporary, destination, fs.constants.COPYFILE_EXCL);
         return { wav: { name, path: destination }, folderIdentity };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        if (fileSha256(destination) === contentHash) return { wav: { name, path: destination }, folderIdentity };
+        if (await matchesWave(destination, wave)) return { wav: { name, path: destination }, folderIdentity };
       }
     }
     throw Error("PULE_DOWNLOAD_FILE_CONFLICT");
-  }, deadline, transferFailure);
+  }, deadline);
 }
 
 async function saveCompanion(directory: string, name: string, contents: string | Buffer, guard: () => void,
@@ -156,11 +249,11 @@ async function saveCompanion(directory: string, name: string, contents: string |
     guard();
     try { await fsp.copyFile(temporary, destination, fs.constants.COPYFILE_EXCL); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || fileSha256(destination) !== fileSha256(temporary)) throw error;
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || await fileSha256(destination) !== await fileSha256(temporary)) throw error;
     }
     return { name, path: destination };
   } catch (error) {
-    if (error instanceof Error && taskErrorCode.test(error.message)) throw error;
+    if (isTaskError(error)) throw error;
     throw Error(failureCode);
   } finally {
     await fsp.rm(temporary, { force: true }).catch(() => undefined);
@@ -192,29 +285,30 @@ function recordedArchiveFolder(recording: PuleFile) {
   return songDownloadCollisionStem(folder) === name ? path.basename(path.dirname(dir)) : folder;
 }
 
-function coverSource(archiveRoot: string, recording: PuleFile, allowExistingCover = false) {
+function coverSource(archiveRoot: string, recording: PuleFile, archiveParts?: string[]) {
   const { dir, base, name, ext } = path.parse(recording.path);
   const relative = path.relative(archiveRoot, dir);
-  const [folder, collision, ...extra] = relative.split(path.sep);
+  const parts = relative.split(path.sep);
+  const folders = archiveParts ?? parts.slice(0, 1);
+  const [collision, ...extra] = parts.slice(folders.length);
   const unavailable = "PULE_COVER_SOURCE_UNAVAILABLE";
-  if (!path.isAbsolute(recording.path) || !folder || folder === ".." || path.isAbsolute(relative) || extra.length ||
+  const recognizedLayout = !archiveParts || folders.length === 3 && folders[0] === fanqieArchiveDirectory ||
+    folders.length === 4 && folders[0] === miguArchiveDirectory;
+  if (!path.isAbsolute(recording.path) || path.isAbsolute(relative) ||
+      !recognizedLayout || !folders.every(isDownloadFolderPart) ||
+      path.relative(path.join(...folders), path.join(...parts.slice(0, folders.length))) || extra.length ||
       collision && songDownloadCollisionStem(collision) !== name || ext.toLowerCase() !== ".wav" || recording.name !== base)
     throw Error(unavailable);
-  const destination = path.join(dir, name + ".png");
   try {
     const rootIdentity = identity(archiveRoot, true);
     const folderIdentity = identity(dir, true);
-    const waveIdentity = identity(recording.path);
+    const waveIdentity = identity(recording.path, false, generatedAudioMaxBytes);
     const guard = () => {
       try {
         if (identity(archiveRoot, true) !== rootIdentity || identity(dir, true) !== folderIdentity ||
-            path.relative(dir, fs.realpathSync.native(dir)) || identity(recording.path) !== waveIdentity)
+            path.relative(dir, fs.realpathSync.native(dir)) || identity(recording.path, false, generatedAudioMaxBytes) !== waveIdentity)
           throw Error(unavailable);
-        if (!allowExistingCover && fs.lstatSync(destination, { throwIfNoEntry: false })) throw Error("PULE_COVER_ALREADY_EXISTS");
-      } catch (error) {
-        if (error instanceof Error && error.message === "PULE_COVER_ALREADY_EXISTS") throw error;
-        throw Error(unavailable);
-      }
+      } catch { throw Error(unavailable); }
     };
     guard();
     const text = recording.lyrics;
@@ -225,10 +319,7 @@ function coverSource(archiveRoot: string, recording: PuleFile, allowExistingCove
     const info = fs.lstatSync(expected);
     if (!info.isFile() || info.isSymbolicLink() || info.size > 32 * 1024) throw Error(unavailable);
     return { guard, lyrics: fs.readFileSync(expected, "utf8") };
-  } catch (error) {
-    if (error instanceof Error && error.message === "PULE_COVER_ALREADY_EXISTS") throw error;
-    throw Error(unavailable);
-  }
+  } catch { throw Error(unavailable); }
 }
 
 export function createPuleBrowserJobs(port: Ports) {
@@ -264,15 +355,16 @@ export function createPuleBrowserJobs(port: Ports) {
     persist(next);
     task.record = next;
   };
-  const recordFailure = (task: Active, error: unknown) => {
+  const recordFailure = (task: Active, error: unknown, failureScreenshot?: PuleJob["failureScreenshot"]) => {
     const signal = task.abort.signal;
     const cause = signal.aborted ? signal.reason : error;
-    const code = cause instanceof Error && taskErrorCode.test(cause.message) ? cause.message : "PULE_BROWSER_INTERRUPTED";
+    const code = browserFailureCode(cause);
     const detail = cause instanceof Error ? cause.cause : undefined;
     const coverErrorCode = code === "PULE_COVER_HTTP_400" && typeof detail === "string" && /^\d{4}$/u.test(detail) ? detail : undefined;
     const preflight = suno && !task.record.job.songIds?.length && sunoCnPreflightBlocked(code);
     const status = task.record.job.possibleCharge && !preflight ? "needs_review" : signal.aborted ? "stopped" : "failed";
-    try { update(task, { status, code, coverErrorCode, quote: undefined, ...(preflight ? { possibleCharge: undefined } : {}) }); }
+    try { update(task, { status, code, coverErrorCode, quote: undefined,
+      ...(failureScreenshot ? { failureScreenshot } : {}), ...(preflight ? { possibleCharge: undefined } : {}) }); }
     catch { task.record.job = { ...task.record.job, status, code: "PULE_JOURNAL_UNAVAILABLE", quote: undefined }; }
   };
   const view = (record: Journal) => {
@@ -402,20 +494,26 @@ export function createPuleBrowserJobs(port: Ports) {
   const start = async (raw: unknown) => {
     const input = puleStartSchema.parse(raw);
     if (suno && input.mode !== "custom") throw Error("SUNO_CN_MODE_UNAVAILABLE");
+    if (!suno && input.creationMode !== "custom") throw Error("PULE_CREATION_MODE_UNAVAILABLE");
     const workspace = port.captureWorkspace();
     workspace();
     const id = input.requestId;
-    const requestHash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+    // Keep retries compatible with the earlier fingerprint and HTML textarea line endings.
+    // Use the original input below for the lyrics themselves.
+    const requestHash = requestFingerprint({ ...input, lyrics: textareaValue(input.lyrics) });
     const existing = () => {
       const record = active.get(id)?.record ?? read(id);
       if (!record) return;
-      if (record.requestHash !== requestHash) throw Error("PULE_REQUEST_CONFLICT");
+      if (record.requestHash !== requestHash && (record.lyricsFormat || !matchesLegacyRequest(input, record.requestHash)))
+        throw Error("PULE_REQUEST_CONFLICT");
       return view(record);
     };
     const old = existing();
     if (old) return old;
     const scope = await port.scope(input.accountId, input.artistId, input.publication, input.coverImage);
     workspace();
+    const migu = input.publication?.platform === "migu";
+    if (migu && (!scope.songType || input.instrumental !== (scope.songType === "instrumental"))) throw Error("MIGU_TEMPLATE_CHANGED");
     if (suno && input.instrumental !== (scope.songType === "instrumental")) throw Error("SUNO_CN_ARTIST_CHANGED");
     // Validate and pin the configured folder before creating a job or opening its browser page.
     const archiveRoot = scope.archiveRoot;
@@ -441,9 +539,11 @@ export function createPuleBrowserJobs(port: Ports) {
     };
     const job: PuleJob = { id, accountId: input.accountId, accountName: scope.accountName, title: input.title, status: "running",
       step: "opening", updatedAt: new Date().toISOString(), files: [],
+      ...(suno && input.alternateTitle && { alternateTitle: input.alternateTitle }),
       ...(image && { coverImage: { providerId: image.providerId, modelId: image.modelId } }) };
-    const lyricsText = input.instrumental ? suno ? "" : undefined : input.lyrics.replace(/\r\n?/gu, "\n");
-    const companionText = input.instrumental ? input.style.replace(/\r\n?/gu, "\n") : lyricsText;
+    const lyricsText = input.instrumental ? suno ? "" : undefined
+      : input.creationMode === "text" ? undefined : input.lyrics;
+    const companionText = input.instrumental ? (migu ? undefined : input.style.replace(/\r\n?/gu, "\n")) : lyricsText;
     const promptFor = (version: PuleVersion, title: string) => recordingCoverPrompt({
       title, artist: scope.singers[version], lyrics: lyricsText,
       genre: input.style, mood: scope.mood, coverStyle: scope.coverStyle,
@@ -451,7 +551,8 @@ export function createPuleBrowserJobs(port: Ports) {
     const coverPlan = suno ? { resolution: scope.coverResolution, image, prompts: {
       A: promptFor("A", input.title), B: promptFor("B", input.alternateTitle ?? input.title),
     } } : undefined;
-    const task: Active = { record: { requestHash, job, coverPlan }, abort, guard: () => {
+    const task: Active = { record: { requestHash, lyricsFormat: structuredLyricsFormat, job, coverPlan,
+      archiveFolderParts: scope.archiveFolderParts }, abort, guard: () => {
       workspace();
       abort.signal.throwIfAborted();
     } };
@@ -465,7 +566,8 @@ export function createPuleBrowserJobs(port: Ports) {
       const output = (version: PuleVersion) => {
         if (readArchiveIdentity() !== archiveIdentity) throw Error("DOWNLOAD_ROOT_CHANGED");
         try {
-          const folder = ensureDownloadSubfolder(archiveRoot, scope.archiveFolderNames[version]);
+          const parts = scope.archiveFolderParts?.[version] ?? [scope.archiveFolderNames[version]];
+          const folder = parts.reduce(ensureDownloadSubfolder, archiveRoot);
           const key = process.platform === "win32" ? folder.toLowerCase() : folder;
           const previousIdentity = destinationIdentities.get(key);
           if (!previousIdentity && !fs.lstatSync(folder, { throwIfNoEntry: false })) {
@@ -493,6 +595,9 @@ export function createPuleBrowserJobs(port: Ports) {
         }
         throw Error("PULE_OUTPUT_UNAVAILABLE");
       };
+      let pendingWaveDownload = false;
+      let sunoDownloadStarted = false;
+      let failureScreenshot: PuleJob["failureScreenshot"];
       try {
         const runPage = (
           phase?: PulePagePhase, useDownloadRetry?: PulePageHooks["useDownloadRetry"],
@@ -521,15 +626,25 @@ export function createPuleBrowserJobs(port: Ports) {
                 update(task, { songIds });
               },
               useDownloadRetry,
+              audioProgress: async state => {
+                if (suno && state === "downloading") {
+                  pendingWaveDownload = true;
+                  sunoDownloadStarted = true;
+                }
+              },
               saveWave: async (version, songId, download, title, deadline) => {
                 task.guard();
+                if (suno) {
+                  pendingWaveDownload = true;
+                  sunoDownloadStarted = true;
+                }
                 const files = task.record.job.files;
                 if (task.record.job.songIds?.[version === "B" ? 1 : 0] !== songId || files.some(file => file.version === version))
                   throw Error("PULE_RESULT_UNCLEAR");
                 const folder = output(version);
                 const stem = safeWorkFilenameStem(title);
                 const { wav, folderIdentity } = await saveWave(download, folder, stem, songId, () => guardOutput(version),
-                  suno ? performance.now() + sunoDownloadTime : deadline, suno ? "PULE_DOWNLOAD_FAILED" : undefined);
+                  suno ? performance.now() + puleDownloadTimeoutMs : deadline);
                 const recordingFolder = path.dirname(wav.path);
                 recordingFolders.set(wav.path, folderIdentity);
                 const recording = { version, songId, ...wav };
@@ -537,6 +652,17 @@ export function createPuleBrowserJobs(port: Ports) {
                 const outputDirectories = task.record.job.outputDirectories;
                 update(task, { files: [...files, recording],
                   ...(outputDirectories && { outputDirectories: { ...outputDirectories, [version]: recordingFolder } }) });
+                if (suno) pendingWaveDownload = false;
+                if (scope.archiveAttribution && port.recordFanqieAudio) {
+                  try {
+                    guardRecording(version, wav.path);
+                    await port.recordFanqieAudio({ ...scope.archiveAttribution, audioFile: wav.path });
+                    guardRecording(version, wav.path);
+                  } catch (error) {
+                    task.guard();
+                    throw Error("PULE_OUTPUT_UNAVAILABLE", { cause: error });
+                  }
+                }
                 if (companionText !== undefined) {
                   const guard = () => guardRecording(version, wav.path);
                   const lyrics = await saveCompanion(recordingFolder, path.parse(wav.path).name + ".txt", companionText, guard, "PULE_LYRICS_SAVE_FAILED");
@@ -554,6 +680,14 @@ export function createPuleBrowserJobs(port: Ports) {
           } finally {
             page.off("close", windowClosed);
           }
+        }, {
+          async onFailure(page, error) {
+            const { screenshotId, screenshotReason } = await captureAutomationFailure(port.root, suno ? "suno_cn" : "yourmusic",
+              task.record.job.step, suno ? sunoDiagnosticPage(page, error) : page, browserFailureCode(error), id, error);
+            failureScreenshot = { screenshotId, screenshotReason };
+          },
+          retainOnError: () => suno && sunoDownloadStarted &&
+            (pendingWaveDownload || !["A", "B"].every(version => task.record.job.files.some(file => file.version === version))),
         });
         if (suno) await runPage();
         else await withPuleDownloadRetry(runPage, undefined, () => {
@@ -568,7 +702,7 @@ export function createPuleBrowserJobs(port: Ports) {
         if (companionText !== undefined && files.some(file => !file.lyrics)) throw Error("PULE_LYRICS_SAVE_FAILED");
         update(task, { status: "completed", quote: undefined });
       } catch (error) {
-        recordFailure(task, error);
+        recordFailure(task, error, failureScreenshot);
       } finally {
         active.delete(id);
       }
@@ -602,7 +736,8 @@ export function createPuleBrowserJobs(port: Ports) {
     if (current.job.updatedAt !== record.job.updatedAt) return view(current);
     if (Array.from(active.values()).some(task => task.record.job.accountId === current.job.accountId)) throw Error("PULE_ACCOUNT_BUSY");
     const resolution = coverResolutionSchema.optional().parse(record.coverPlan ? record.coverPlan.resolution : scope.coverResolution);
-    const sources = new Map([a, b].map(file => [file.version, coverSource(archiveRoot, file, true)] as const));
+    const sources = new Map([a, b].map(file => [file.version,
+      coverSource(archiveRoot, file, record.archiveFolderParts?.[file.version])] as const));
     const inputs = [a, b].filter(file => !file.cover).map(file => {
       const source = sources.get(file.version)!;
       const title = file.version === "A" ? record.job.title : path.parse(file.name).name;

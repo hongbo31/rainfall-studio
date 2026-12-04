@@ -13,12 +13,7 @@ export function listTmeObservations(
   raw: unknown = {},
 ): TmeObservation[] {
   const input = TmeObservationListSchema.parse(raw);
-  return s
-    .all("settings")
-    .filter((row) => row.kind === kind)
-    .map((row) => row.observation as TmeObservation)
-    .filter((row) => !input.workId || row.workId === input.workId)
-    .sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt));
+  return s.repo.tmeObservations(input) as TmeObservation[];
 }
 
 // Evidence is explicitly reported by the operator, never promoted to provider/API verification.
@@ -46,9 +41,7 @@ export function recordTmeObservation(s: Studio, raw: unknown): TmeObservation {
   const evidenceKey = input.evidence.sha256;
   const contentHash = hash(content);
   return s.repo.transaction(() => {
-    const existing = s
-      .all("settings")
-      .find((row) => row.kind === kind && row.evidenceKey === evidenceKey);
+    const existing = s.repo.tmeObservationByEvidenceKey(evidenceKey);
     if (existing) {
       if (existing.contentHash !== contentHash)
         throw Error("OBSERVATION_EVIDENCE_CONFLICT");

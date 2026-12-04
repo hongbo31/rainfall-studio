@@ -10,7 +10,7 @@ export function resolveQishuiWork(s:Studio,raw:unknown):QishuiWorkSource{
  const account=s.get('accounts',input.accountId),work=s.get('works',input.workId);
  if(account.provider!=='qishui')throw Error('ACCOUNT_PROVIDER_MISMATCH');
  const artist=s.get('artists',work.artistId);
- const bindings=s.all('bindings').filter(b=>b.accountId===account.id&&b.artistId===work.artistId&&b.targets?.includes('qishui'));
+ const bindings=s.repo.bindingsForAccountAndArtist(account.id,work.artistId).filter(b=>b.targets?.includes('qishui'));
  if((!artist.accountLocalArtist||bindings.length)&&!bindings.some(b=>b.status!=='revoked'))throw Error('ACCOUNT_ARTIST_NOT_BOUND');
  if(workRecordingSinger(work,artist,input.variant)!==input.performer)throw Error('QISHUI_PERFORMER_MISMATCH');
  if(work.isCover===true)throw Error('QISHUI_ORIGINAL_REQUIRED');
@@ -31,7 +31,7 @@ export function resolveQishuiWork(s:Studio,raw:unknown):QishuiWorkSource{
  const versionWork={title:work.title,alternateTitle:work.alternateTitle,assets:work.assets};
  const cover=(useVersionMetadata?workVersionCover(versionWork,slot):undefined)??work.assets?.cover;
  const actual=useVersionMetadata?work.audioVersions?.find((row:{assetId:string})=>row.assetId===work.assets?.[slot])?.actualLyrics?.text:undefined;
- const lyrics=instrumental?'':actual?cleanLyricText(actual).cleaned:s.lyricService().forWork(work).cleaned;
+ const lyrics=instrumental?'':actual?cleanLyricText(actual).cleaned:s.lyricService().forWork(work,{includeHistory:false}).cleaned;
  if(!instrumental&&!lyrics.trim())throw Error('QISHUI_LYRICS_REQUIRED');
  const source={workId:work.id,artistId:work.artistId,title:useVersionMetadata?workVersionTitle(versionWork,slot):work.title,
   lyrics,instrumental,audio:material(work.assets?.[slot],'audio'),cover:material(cover,'image')};

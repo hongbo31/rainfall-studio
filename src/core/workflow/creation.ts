@@ -53,7 +53,7 @@ export class CreationService {
     readonly options: Options,
   ) {
     repo.transaction(() => {
-      for (const op of repo.all("operations"))
+      for (const op of repo.dispatchingOperations())
         if (op.state === "dispatching") {
           repo.save("operations", { ...op, state: "unknown" });
           const t = repo.maybe("creativeTurns", op.turnId);
@@ -67,9 +67,7 @@ export class CreationService {
       for (const t of repo
         .all("creativeTurns")
         .filter((t) => t.state === "running")) {
-        const uncertain = repo
-          .all("operations")
-          .some((o) => o.turnId === t.id && o.state === "unknown");
+        const uncertain = repo.operationsByTurnId(t.id, "unknown").length > 0;
         repo.save("creativeTurns", {
           ...t,
           state: uncertain ? "reconcile_required" : "paused",
@@ -183,14 +181,7 @@ export class CreationService {
         reasons.push("TEXT_CONFIGURATION_REQUIRED", "LIVE_EXECUTION_DISABLED");
       else if (!adapter || adapter.source !== "fixture")
         reasons.push("SIMULATION_FIXTURE_REQUIRED");
-      if (
-        this.repo
-          .all("operations")
-          .some(
-            (o) =>
-              o.provider === this.options.adapterId && o.state === "unknown",
-          )
-      )
+      if (this.repo.hasProviderRiskOperation(this.options.adapterId))
         reasons.push("PROVIDER_RISK_FROZEN");
       if (
         i.budgetLimit < ATTEMPT_RESERVATION ||
@@ -260,22 +251,14 @@ export class CreationService {
           kind,
           policy: this.options.policy?.version,
         }),
-      existing = this.repo
-        .all("operations")
-        .find((o) => o.operationKey === operationKey);
+      existing = this.repo.operationByKey(operationKey);
     if (existing) {
       if (existing.state === "complete") return existing.result;
       if (existing.state === "unknown" || existing.state === "dispatching")
         throw new Stop("reconcile_required", ["OUTCOME_UNKNOWN"]);
     }
     const generation = this.generation,
-      risk = this.repo
-        .all("operations")
-        .some(
-          (o) =>
-            o.provider === turn.adapterId &&
-            (o.state === "unknown" || o.costState === "unknown"),
-        );
+      risk = this.repo.hasProviderRiskOperation(turn.adapterId);
     if (risk) throw new Stop("blocked", ["PROVIDER_RISK_FROZEN"]);
     const op = {
       id: existing?.id ?? randomUUID(),
@@ -401,11 +384,7 @@ export class CreationService {
         profile.modelId,
       );
       const a = AssessmentSchema.parse(r.value);
-      const op = this.repo
-        .all("operations")
-        .find((o) =>
-          o.result === undefined ? false : o.result.evidenceId === r.evidenceId,
-        );
+      const op = r.evidenceId ? this.repo.operationByEvidenceId(r.evidenceId) : null;
       if (
         a.group !== group ||
         a.sessionId !== op?.sessionId ||

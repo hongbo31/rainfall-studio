@@ -42,8 +42,8 @@ export class TmeDraftService {
   }
   list(): TmeDraft[] {
     return this.s
-      .all("settings")
-      .filter((r) => r.kind === "tme-draft" && r.id.startsWith(prefix))
+      .repo.settingsByPrefix(prefix)
+      .filter((r) => r.kind === "tme-draft")
       .map((r) => r.draft);
   }
   get(id: string): TmeDraft {
@@ -307,11 +307,7 @@ export class TmeDraftService {
     });
   }
   batchUnits(batchId?: string): TmeLiveUnit[] {
-    return this.s
-      .all("units")
-      .filter(
-        (u) => u.kind === "tme_uia" && (!batchId || u.batchId === batchId),
-      ) as TmeLiveUnit[];
+    return this.s.repo.tmeUiaUnits(batchId) as TmeLiveUnit[];
   }
   batches() {
     return this.s.all("batches").filter((b) => b.kind === "tme_uia");

@@ -1,19 +1,22 @@
 import fs from 'node:fs';
-import {createHash,randomUUID} from 'node:crypto';
+import path from 'node:path';
+import {randomUUID} from 'node:crypto';
 import type {Page} from 'playwright-core';
 import type {ApiCredentials} from './api-credentials';
-import {planPuleAudioLimit,planPuleReceipt,planPuleReleaseIndex,sunoBrowserWavsComplete,type PlanPuleCustomDraft,type PlanPuleReceipt,
+import {generatedAudioMaxBytes,generatedAudioSizeError,type GeneratedAudioFile} from '../shared/music-download';
+import {planPuleAudioParts,planPuleReceipt,planPuleReleaseIndex,readSunoBrowserReceipt,verifyPlanPuleAudioFile,type PlanPuleCustomDraft,type PlanPuleReceipt,
   type PlanPuleAssetProgress,type PlanPuleRetention,type PlanPuleTask,type PuleBrowserReceiptLookup,type PuleBrowserReceiptMatch} from '../shared/plan-pule';
 import type {BrowserMusicProvider} from '../shared/plan-workflow-fields';
-import {cleanPuleGeneratedText,sunoCnPreflightBlocked,type PuleVersion} from '../shared/pule-browser';
+import {cleanPuleGeneratedText,sunoCnPreflightBlocked,type PuleStep,type PuleVersion} from '../shared/pule-browser';
 import {workVersionTitle} from '../shared/work-versions';
 import type { YourMusicAdapter } from '../core/workflow/yourmusic';
 import type {CreativeDraft} from '../shared/creation';
 import {readPuleBrowserReceipt,runPuleBrowser,withPuleDownloadRetry,type PulePageHooks,type PulePagePhase} from './pule-browser-page';
-import {readPlanPuleWave} from './pule-browser';
-import {runSunoCnBrowser} from './suno-cn-browser-page';
+import {stagePlanPuleWave} from './pule-browser';
+import {runSunoCnBrowser,sunoDiagnosticPage} from './suno-cn-browser-page';
 import {scopedDirectory} from './browser-accounts';
-import type {TaskMusicWindowScope} from './task-music-windows';
+import type {TaskMusicWindowOptions,TaskMusicWindowScope} from './task-music-windows';
+import {captureAutomationFailure} from './automation-diagnostics';
 
 type ClaimedTask=PlanPuleTask&{
   attemptId:string;
@@ -22,13 +25,15 @@ type ClaimedTask=PlanPuleTask&{
   |{browser:{accountId:string;artistId:string;provider?:BrowserMusicProvider;coverProfileId?:string;
     timbre?:string;timbreWeight?:number;styleWeight?:number};custom:PlanPuleCustomDraft});
 type BrowserTask = Extract<ClaimedTask, {browser: object}>;
-type SongAsset={id:string;title:string;lyrics:string;bytes:Uint8Array;mime:string};
+type SongAsset={id:string;title:string;lyrics:string;mime:string}&({file:GeneratedAudioFile}|{bytes:Uint8Array});
 type BrowserPort={
   stagingDirectory:string;
+  diagnosticsRoot?:string;
   run?:typeof runPuleBrowser;
   runSuno?:typeof runSunoCnBrowser;
   readReceipt?:typeof readPuleBrowserReceipt;
-  withTaskPage:<T>(scope:TaskMusicWindowScope,signal:AbortSignal,run:(page:Page)=>Promise<T>)=>Promise<T>;
+  withTaskPage:<T>(scope:TaskMusicWindowScope,signal:AbortSignal,run:(page:Page)=>Promise<T>,
+    options?:TaskMusicWindowOptions)=>Promise<T>;
   withHistoryPage?:<T>(accountId:string,signal:AbortSignal,read:(page:Page)=>Promise<T>)=>Promise<T>;
   closeTaskWindow?:(runId:string)=>Promise<void>;
 };
@@ -47,78 +52,136 @@ function sunoWaveDirectory(staging: string, requestId: string) {
   return scopedDirectory(staging, 'suno-cn', requestId);
 }
 
-function cleanBrowserDraft(draft: PlanPuleCustomDraft): PlanPuleCustomDraft {
+function cleanBrowserDraft(draft: PlanPuleCustomDraft): PlanPuleCustomDraft & { creationMode: 'custom' | 'text' } {
   const title=cleanPuleGeneratedText(draft.title),style=cleanPuleGeneratedText(draft.style);
   const alternateTitle=draft.alternateTitle===undefined?undefined:cleanPuleGeneratedText(draft.alternateTitle);
+  const creationMode=draft.creationMode??'custom';
+  // Core can resolve the selected inspiration to the final lyric.
+  const {inspiration}=draft;
   if(!title||!style||(draft.alternateTitle!==undefined&&!alternateTitle))throw Error('PLAN_MUSIC_TEXT_EMPTY');
-  return {...draft,title,...(alternateTitle!==undefined?{alternateTitle}:{}),lyrics:cleanPuleGeneratedText(draft.lyrics),style};
+  if(creationMode==='text'&&(!inspiration?.trim()||Array.from(inspiration).length>1000))throw Error('WORKFLOW_SUNO_CN_INSPIRATION_INVALID');
+  return {...draft,title,...(alternateTitle!==undefined?{alternateTitle}:{}),style,creationMode};
 }
 
-const waveDigest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+function preparePlanAudioFile(staging:string,parts:readonly string[]) {
+  if(fs.lstatSync(staging,{throwIfNoEntry:false})?.isSymbolicLink())throw Error('PLAN_MUSIC_STAGING_INVALID');
+  const directory=scopedDirectory(staging,...parts.slice(0,-1));
+  fs.mkdirSync(directory,{recursive:true});
+  const target=path.join(directory,parts.at(-1)!);
+  const prior=fs.lstatSync(target,{throwIfNoEntry:false});
+  if(prior&&!prior.isFile())throw Error('PLAN_MUSIC_STAGING_INVALID');
+  if(prior)fs.unlinkSync(target);
+  return target;
+}
 
-function withMusicPage<T>(browser:BrowserPort,task:BrowserTask,signal:AbortSignal,run:(page:Page)=>Promise<T>) {
+function removePlanAudioFiles(files:readonly string[]) {
+  for(const file of files){
+    try{fs.rmSync(file,{force:true});}catch{/* A completed import is independent of temporary cleanup. */}
+  }
+  for(const directory of new Set(files.map(file=>path.dirname(file)))){
+    try{fs.rmdirSync(directory);}catch{/* A concurrent transfer or retained file may still own the directory. */}
+  }
+}
+
+function withMusicPage<T>(browser:BrowserPort,task:BrowserTask,signal:AbortSignal,run:(page:Page)=>Promise<T>,
+  options?:TaskMusicWindowOptions) {
   const {accountId,provider='yourmusic'}=task.browser;
-  return browser.withTaskPage({runId:task.runId,accountId,provider},signal,run);
+  return browser.withTaskPage({runId:task.runId,accountId,provider},signal,run,options);
 }
 
 async function stageSunoWaves(browser: BrowserPort, task: BrowserTask, signal: AbortSignal, check: () => Promise<void>,
   beforeGeneration: PulePageHooks['beforeGeneration'],
-  markPaid: () => void, checkpoint: (receipt: PlanPuleReceipt) => Promise<void>) {
+  step: (step: PuleStep) => Promise<void>, markPaid: () => void, checkpoint: (receipt: PlanPuleReceipt) => Promise<PlanPuleReceipt>,
+  onFailure: TaskMusicWindowOptions['onFailure']) {
   const requestId=randomUUID();
   const custom=cleanBrowserDraft(task.custom);
-  const versions: readonly PuleVersion[]=task.retention?.kind==='single'?[task.retention.preferredIndex===0?'A':'B']:['A','B'];
-  const sum: [string|null,string|null]=[null,null];
   let receipt: PlanPuleReceipt|undefined;
   await withMusicPage(browser,task,signal,page => (browser.runSuno??runSunoCnBrowser)(page,{
     requestId, accountId:task.browser.accountId, artistId:task.browser.artistId, mode:'custom',
-    ...custom, gender:custom.vocalGender, timbre:task.browser.timbre,
+    ...custom, creationMode:custom.creationMode, inspiration:custom.inspiration, gender:custom.vocalGender, timbre:task.browser.timbre,
     timbreWeight:task.browser.timbreWeight,styleWeight:task.browser.styleWeight,
   },{
-    guard:check,beforeGeneration,validateAudio:()=>{},step:()=>{},approveCover:async()=>{throw Error('PULE_PROCESSING_NOT_AUTHORIZED');},
+    guard:check,beforeGeneration,validateAudio:()=>{},step,approveCover:async()=>{throw Error('PULE_PROCESSING_NOT_AUTHORIZED');},
     beforeCharge:async kind=>{
       if(kind!=='generation')throw Error('PULE_GENERATION_NOT_AUTHORIZED');
       await check();markPaid();
     },
-    identify:async songIds=>{
+    identify:async(songIds,sunoRows)=>{
       if(songIds.length!==2||songIds[0]!==requestId+':A'||songIds[1]!==requestId+':B')throw Error('MUSIC_RECEIPT_INVALID');
-      receipt={trackingId:'suno-cn:'+requestId,songIds};
-      await checkpoint(receipt);
+      receipt=await checkpoint({trackingId:'suno-cn:'+requestId,songIds,...(sunoRows?{sunoRows}:{})});
     },
-    saveWave:async(version,id,download,title)=>{
-      const index=version==='B'?1:0;
-      if(!receipt||id!==receipt.songIds[index]||sum[index]||!versions.includes(version)||
-        title!==workVersionTitle(custom,index===0?'audio_A':'audio_B'))throw Error('PLAN_MUSIC_ASSET_SCOPE');
-      await check();
-      const directory=sunoWaveDirectory(browser.stagingDirectory,requestId);
-      fs.mkdirSync(directory,{recursive:true});
-      const bytes=await readPlanPuleWave(download,directory,check);
-      await check();
-      const target=scopedDirectory(sunoWaveDirectory(browser.stagingDirectory,requestId),version+'.wav');
-      fs.writeFileSync(target,bytes,{flag:'wx',flush:true});
-      sum[index]=waveDigest(bytes);
-      receipt={...receipt,sunoWavs:{requestId,sha256:[...sum]}};
-      await checkpoint(receipt);
-    },
+    saveWave:async()=>{throw Error('PLAN_MUSIC_ASSET_SCOPE');},
     generateCover:async()=>{},
-  },{versions}));
-  if(!receipt||versions.some(version=>!sum[version==='B'?1:0]))throw Error('MUSIC_RECEIPT_INVALID');
+  },{prepareOnly:true}),{onFailure});
+  if(!receipt)throw Error('MUSIC_RECEIPT_INVALID');
   return planPuleReceipt.parse(receipt);
 }
 
-function readSunoWaves(browser: BrowserPort, task: BrowserTask) {
-  const receipt = planPuleReceipt.parse(task.receipt), waves = receipt.sunoWavs;
-  if(!waves)throw Error('SUNO_CN_WAV_STAGING_INVALID');
-  const directory=sunoWaveDirectory(browser.stagingDirectory,waves.requestId);
-  const songs=waves.sha256.map((hash,index):SongAsset|null=>{
-    if(!hash)return null;
-    const file=scopedDirectory(directory,(index===0?'A':'B')+'.wav');
-    const stat=fs.lstatSync(file,{throwIfNoEntry:false});
-    if(!stat?.isFile()||stat.size>planPuleAudioLimit)throw Error('SUNO_CN_WAV_STAGING_INVALID');
-    const bytes=fs.readFileSync(file);
-    if(waveDigest(bytes)!==hash)throw Error('SUNO_CN_WAV_STAGING_INVALID');
-    return {id:receipt.songIds[index],title:workVersionTitle(cleanBrowserDraft(task.custom),index===0?'audio_A':'audio_B'),lyrics:'',bytes,mime:'audio/wav'};
-  });
-  return {songs,requestId:waves.requestId};
+async function readSunoWaves(browser:BrowserPort,task:BrowserTask,signal:AbortSignal) {
+  const receipt=readSunoBrowserReceipt(task.receipt);
+  if(!receipt)throw Error('SUNO_CN_WAV_STAGING_INVALID');
+  const requestId=receipt.sunoWavs?.requestId??receipt.trackingId.slice('suno-cn:'.length);
+  const hashes=receipt.sunoWavs?.sha256??[null,null];
+  const titles=cleanBrowserDraft(task.custom);
+  const songs:Array<SongAsset|null>=[null,null];
+  for(const [index,sha256] of hashes.entries()){
+    if(!sha256)continue;
+    const version=index===0?'A':'B';
+    const parts=planPuleAudioParts(task,version,requestId);
+    const file=await verifyPlanPuleAudioFile(browser.stagingDirectory,parts,{sha256},signal).catch(error=>{
+      signal.throwIfAborted();
+      if(error instanceof Error&&error.message===generatedAudioSizeError)throw error;
+      throw Error('SUNO_CN_WAV_STAGING_INVALID',{cause:error});
+    });
+    songs[index]={id:receipt.songIds[index],title:workVersionTitle(titles,version==='A'?'audio_A':'audio_B'),
+      lyrics:'',mime:'audio/wav',file:{bytes:file.bytes,sha256}};
+  }
+  return {songs,requestId};
+}
+
+async function stageSunoAssets(browser:BrowserPort,task:BrowserTask,signal:AbortSignal,check:()=>Promise<void>,
+  progress:(reason:PlanPuleAssetProgress)=>Promise<void>,step:(step:PuleStep)=>Promise<void>,checkpoint:(receipt:PlanPuleReceipt)=>Promise<PlanPuleReceipt>,
+  onFailure:TaskMusicWindowOptions['onFailure']) {
+  const custom=cleanBrowserDraft(task.custom),receipt=readSunoBrowserReceipt(task.receipt);
+  if(!receipt)throw Error('SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING');
+  const {songs,requestId}=await readSunoWaves(browser,task,signal);
+  const wanted:readonly PuleVersion[]=task.retention?.kind==='single'
+    ?[task.retention.preferredIndex===0?'A':'B']:['A','B'];
+  const missing=wanted.filter(version=>!songs[version==='B'?1:0]);
+  let current:PlanPuleReceipt=receipt;
+  if(missing.length){
+    if(!receipt.sunoRows)throw Error('SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING');
+    await withMusicPage(browser,task,signal,page=>(browser.runSuno??runSunoCnBrowser)(page,{
+      requestId,accountId:task.browser.accountId,artistId:task.browser.artistId,mode:'custom',
+      ...custom,creationMode:custom.creationMode,inspiration:custom.inspiration,gender:custom.vocalGender,timbre:task.browser.timbre,
+      timbreWeight:task.browser.timbreWeight,styleWeight:task.browser.styleWeight,
+    },{
+      guard:check,beforeGeneration:async()=>{throw Error('SUNO_CN_WAV_RECOVERY_REQUIRED');},
+      validateAudio:()=>{},step,approveCover:async()=>{throw Error('SUNO_CN_WAV_RECOVERY_REQUIRED');},
+      beforeCharge:async()=>{throw Error('SUNO_CN_WAV_RECOVERY_REQUIRED');},
+      identify:async()=>{throw Error('SUNO_CN_WAV_RECOVERY_REQUIRED');},
+      audioProgress:async(state,version)=>{
+        if(!missing.includes(version))throw Error('PLAN_MUSIC_ASSET_SCOPE');
+        await progress(state==='preparing'
+          ?version==='A'?'MUSIC_ASSETS_PREPARING_A':'MUSIC_ASSETS_PREPARING_B'
+          :version==='A'?'MUSIC_ASSETS_DOWNLOADING_A':'MUSIC_ASSETS_DOWNLOADING_B');
+      },
+      saveWave:async(version,id,download,title,deadline)=>{
+        const index=version==='B'?1:0;
+        const sum:[string|null,string|null]=[...(current.sunoWavs?.sha256??[null,null])];
+        if(!missing.includes(version)||id!==receipt.songIds[index]||sum[index]||
+            title!==workVersionTitle(custom,index===0?'audio_A':'audio_B'))throw Error('PLAN_MUSIC_ASSET_SCOPE');
+        await check();
+        const target=preparePlanAudioFile(browser.stagingDirectory,planPuleAudioParts(task,version,requestId));
+        const file=await stagePlanPuleWave(download,target,check,deadline);
+        sum[index]=file.sha256;
+        current=await checkpoint({...current,sunoWavs:{requestId,sha256:sum}});
+        songs[index]={id,title,lyrics:'',mime:'audio/wav',file};
+      },
+      generateCover:async()=>{},
+    },{versions:missing,resumeRows:receipt.sunoRows}),{retainOnError:true,onFailure});
+  }
+  return {songs,requestId};
 }
 
 // The provider's song list is shared across the account's windows. Submission and receipt identification stay together.
@@ -218,6 +281,13 @@ export function createPlanPuleRunner(options:Options){
       await rpc('assetProgress',{...scope,reason});
       guard();
     };
+    let lastPageStep:PuleStep='opening';
+    const pageStep=async(step:PuleStep)=>{
+      lastPageStep=step;
+      guard();
+      await rpc('stepProgress',{...scope,step});
+      guard();
+    };
     const poll=async(outcome:'pending'|'error',hasFallback=false)=>{
       await check();
       return rpc('assetPoll',{...scope,outcome,hasFallback}) as Promise<boolean>;
@@ -225,11 +295,25 @@ export function createPlanPuleRunner(options:Options){
     let paid=false,retainWindow=false;
     let releaseGeneration:(()=>void)|undefined;
     let sunoReceipt:PlanPuleReceipt|undefined;
+    const temporaryAudio:string[]=[];
+    const checkpointSuno=async(action:'checkpointSunoReceipt'|'checkpointSunoAssetReceipt',receipt:PlanPuleReceipt)=>{
+      const saved=await rpc(action,{...scope,receipt});
+      const confirmed=readSunoBrowserReceipt(saved?.result);
+      if(!confirmed||saved.id!==scope.attemptId||confirmed.trackingId!==receipt.trackingId)throw Error('MUSIC_RECEIPT_INVALID');
+      return confirmed;
+    };
     try{
       if(task.browser){
         const browser=options.browser;
         if(!browser)throw Error('PULE_BROWSER_UNAVAILABLE');
         const {accountId,artistId}=task.browser;
+        const diagnosticsRoot=browser.diagnosticsRoot;
+        const provider=task.browser.provider??'yourmusic';
+        const onFailure:TaskMusicWindowOptions['onFailure']=diagnosticsRoot
+          ? (page,error)=>captureAutomationFailure(diagnosticsRoot,provider,lastPageStep,provider==='suno_cn'?sunoDiagnosticPage(page,error):page,
+            error instanceof Error&&/^[A-Z0-9_]+$/u.test(error.message)?error.message:
+              error instanceof Error&&error.name==='TimeoutError'?'PULE_BROWSER_CONTROL_TIMEOUT':'PLAN_MUSIC_FAILED',task.runId,error)
+          : undefined;
         await check();
         if(task.stage==='music_submit'&&task.browser.coverProfileId){
           const status=await options.credentials.apiCredentialStatus({profileId:task.browser.coverProfileId});
@@ -245,23 +329,36 @@ export function createPlanPuleRunner(options:Options){
         };
         if(task.browser.provider==='suno_cn'){
           if(task.stage==='music_submit'){
-            const receipt=await stageSunoWaves(browser,task,signal,check,beforeGeneration,()=>{paid=true;},async value=>{
-              sunoReceipt=value;
-              await rpc('checkpointSunoReceipt',{...scope,receipt:value});
-            });
+            const receipt=await stageSunoWaves(browser,task,signal,check,beforeGeneration,pageStep,()=>{paid=true;},async value=>{
+              if(!paid)throw Error('MUSIC_RECEIPT_INVALID');
+              sunoReceipt=await checkpointSuno('checkpointSunoReceipt',value);
+              return sunoReceipt;
+            },onFailure);
             if(!paid)throw Error('MUSIC_RECEIPT_INVALID');
             await check();
             await record('succeeded',undefined,receipt);
           }else{
-            await progress('MUSIC_ASSETS_ARCHIVING');
-            const {songs,requestId}=readSunoWaves(browser,task);
-            await check();
-            await rpc('assets',{...scope,songs});
+            const release=await submissions.acquire(accountId,signal);
             try{
-              const directory=sunoWaveDirectory(browser.stagingDirectory,requestId);
-              for(const version of ['A','B'])fs.rmSync(scopedDirectory(directory,version+'.wav'),{force:true});
-              fs.rmdirSync(directory);
-            }catch{/* Assets and the original receipt have already been committed. */}
+              await progress('MUSIC_ASSETS_CHECKING');
+              const assetPageStep=async(step:PuleStep)=>{if(step!=='cover')await pageStep(step);};
+              retainWindow=true;
+              const prepared=await stageSunoAssets(browser,task,signal,check,progress,assetPageStep,value=>
+                checkpointSuno('checkpointSunoAssetReceipt',value),onFailure);
+              retainWindow=false;
+              const {songs}=prepared;
+              const wanted=task.retention?.kind==='single'
+                ?[task.retention.preferredIndex]:[0,1];
+              if(wanted.some(index=>!songs[index]))throw Error('SUNO_CN_WAV_RECOVERY_ASSET_MISSING');
+              await check();
+              await progress('MUSIC_ASSETS_ARCHIVING');
+              await rpc('assets',{...scope,songs:songs.map((song,index)=>wanted.includes(index)?song:null)});
+              try{
+                const directory=sunoWaveDirectory(browser.stagingDirectory,prepared.requestId);
+                for(const version of ['A','B'])fs.rmSync(scopedDirectory(directory,version+'.wav'),{force:true});
+                fs.rmdirSync(directory);
+              }catch{/* The imported assets and their attempt result are already committed. */}
+            }finally{release();}
           }
           return;
         }
@@ -275,11 +372,11 @@ export function createPlanPuleRunner(options:Options){
           fs.mkdirSync(browser.stagingDirectory,{recursive:true});
         }
         const runPage=(pagePhase:PulePagePhase=phase,useDownloadRetry?:PulePageHooks['useDownloadRetry'])=>withMusicPage(browser,task,signal,page=>(browser.run??runPuleBrowser)(page,{
-          accountId,artistId,requestId:task.runId,mode:'custom',title:custom.title,alternateTitle:custom.alternateTitle,
+          accountId,artistId,requestId:task.runId,mode:'custom',creationMode:'custom',title:custom.title,alternateTitle:custom.alternateTitle,
           lyrics:custom.lyrics,style:custom.style,instrumental:custom.instrumental,gender:custom.vocalGender,
           ...(task.browser?.timbre?{timbre:task.browser.timbre}:{}),
         },{
-          guard:check,beforeGeneration,validateAudio:()=>{},step:()=>{},approveCover:async()=>{throw Error('PULE_PROCESSING_NOT_AUTHORIZED');},
+          guard:check,beforeGeneration,validateAudio:()=>{},step:pageStep,approveCover:async()=>{throw Error('PULE_PROCESSING_NOT_AUTHORIZED');},
           beforeCharge:async(kind,_credits,beforeSongIds)=>{
             if(pagePhase.kind!=='submit'||kind!=='generation')throw Error('PULE_GENERATION_NOT_AUTHORIZED');
             await check();
@@ -300,11 +397,13 @@ export function createPlanPuleRunner(options:Options){
           saveWave:async(version,id,download,title,deadline)=>{
             const index=version==='B'?1:0;
             if(pagePhase.kind!=='download'||!pagePhase.versions.includes(version)||id!==pagePhase.songIds[index]||songs[index])throw Error('PLAN_MUSIC_ASSET_SCOPE');
-            const bytes=await readPlanPuleWave(download,browser.stagingDirectory,check,deadline);
-            songs[index]={id,title,lyrics:'',bytes:new Uint8Array(bytes),mime:'audio/wav'};
+            const target=preparePlanAudioFile(browser.stagingDirectory,planPuleAudioParts(task,version,undefined,'wav'));
+            temporaryAudio.push(target);
+            const file=await stagePlanPuleWave(download,target,check,deadline);
+            songs[index]={id,title,lyrics:'',file,mime:'audio/wav'};
           },
           generateCover:async()=>{},
-        },{},pagePhase));
+        },{},pagePhase),{onFailure});
         await withPuleDownloadRetry(runPage,phase,()=>phase.kind==='download'
           ?{...phase,versions:phase.versions.filter(version=>!songs[version==='B'?1:0])}:undefined,check);
         if(phase.kind==='download'){
@@ -367,13 +466,24 @@ export function createPlanPuleRunner(options:Options){
           await record('failed','WORKFLOW_TWO_RECORDINGS_REQUIRED');return;
         }
         const selected=preferredReady?preferred:initial;
-        const assets=[];
+        const assets:Array<SongAsset|null>=[];
         for(const [index,song] of eligible.entries()){
           if(!song||(task.retention?.kind==='single'&&index!==selected)){assets.push(null);continue;}
           await check();
           await progress(index===0?'MUSIC_ASSETS_DOWNLOADING_A':'MUSIC_ASSETS_DOWNLOADING_B');
-          const audio=await adapter.download(song.audio_url!,{retry:true});
-          assets.push({id:song.id,title:song.title??'',lyrics:song.lyrics,bytes:new Uint8Array(audio.bytes),mime:audio.mime});
+          const metadata={id:song.id,title:song.title??'',lyrics:song.lyrics};
+          if(typeof adapter.downloadToFile==='function'){
+            const staging=options.browser?.stagingDirectory;
+            if(!staging)throw Error('PLAN_MUSIC_STAGING_INVALID');
+            const target=preparePlanAudioFile(staging,planPuleAudioParts(task,index===0?'A':'B'));
+            temporaryAudio.push(target);
+            const {bytes,sha256,mime}=await adapter.downloadToFile(song.audio_url!,target,{retry:true,signal});
+            assets.push({...metadata,mime,file:{bytes,sha256}});
+          }else{
+            const audio=await adapter.download(song.audio_url!,{retry:true});
+            if(audio.bytes.byteLength<1||audio.bytes.byteLength>generatedAudioMaxBytes)throw Error(generatedAudioSizeError);
+            assets.push({...metadata,mime:audio.mime,bytes:new Uint8Array(audio.bytes)});
+          }
         }
         await check();
         await progress('MUSIC_ASSETS_ARCHIVING');
@@ -383,12 +493,12 @@ export function createPlanPuleRunner(options:Options){
       if(!current())return;
       const reason=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:'PLAN_MUSIC_FAILED';
       if(task.browser?.provider==='suno_cn'&&task.stage==='music_submit'){
-        if(!signal.aborted&&sunoBrowserWavsComplete(sunoReceipt,task.retention?.kind!=='single')){
+        if(sunoReceipt){
           await record('succeeded',undefined,sunoReceipt);
           return;
         }
-        const uncertain=paid&&(!!sunoReceipt||!sunoCnPreflightBlocked(reason));
-        await record(uncertain?'unknown':'failed',reason==='PLAN_MUSIC_FAILED'?'SUNO_CN_BROWSER_INTERRUPTED':reason,sunoReceipt);
+        const uncertain=paid&&!sunoCnPreflightBlocked(reason);
+        await record(uncertain?'unknown':'failed',reason==='PLAN_MUSIC_FAILED'?'SUNO_CN_BROWSER_INTERRUPTED':reason);
         return;
       }
       const failure=paid?(task.browser?'WORKFLOW_PULE_BROWSER_RECEIPT_UNKNOWN':'MUSIC_OUTCOME_UNKNOWN'):reason;
@@ -398,6 +508,7 @@ export function createPlanPuleRunner(options:Options){
         : undefined;
       await record(paid?'unknown':'failed',failure,undefined,browserError);
     }finally{
+      removePlanAudioFiles(temporaryAudio);
       releaseGeneration?.();
       if(task.browser&&!retainWindow)await options.browser?.closeTaskWindow?.(task.runId).catch(()=>undefined);
     }

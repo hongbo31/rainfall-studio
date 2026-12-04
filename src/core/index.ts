@@ -1,48 +1,70 @@
 import {recordPlanModelEvidence,invalidatePlanModelEvidence} from './plan-center-models';
-import {executeInternalPlanAlbums} from './plan-albums-integration';
-import {prepareMaterialWork,importMaterialAudio,completeMaterialJob} from './material-integration';
+import {executeInternalPlanAlbums,executePlanAlbumFileAction,isPlanAlbumFileAction} from './plan-albums-integration';
+import {prepareMaterialWork,importMaterialAudio,completeMaterialJob,selectPublicationAudioWithVerifiedAssets} from './material-integration';
 export {prepareMaterialWork,importMaterialAudio,completeMaterialJob};
 export {materialDraft} from './material-integration';
 export {offlineAcceptanceEnabled} from '../shared/offline-acceptance';
 import {planCoverImage,recoverCoverImages} from './cover-inbox';
 export {MaterialWorkbenchService} from './material-workbench';
-import {executeUnifiedPublication} from "./unified-publication-integration";
+import {executeUnifiedPublication,executeUnifiedPublicationFileAction,isUnifiedPublicationFileAction} from "./unified-publication-integration";
 import { materialEntries } from "./materials";
 export { materialEntries };
 export { probe, ffmpeg, ffprobe } from "./assets";
 import { Studio } from "./studio";
-import { createCoreRequestQueue } from "./request-queue";
+import { AsyncResource } from "node:async_hooks";
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import { createCoreRequestQueue, coreTickIntervalMs } from "./request-queue";
+import { captureBackupDestination } from "./backup-export";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { downloadArtifact } from "./download-artifact";
-import { isConfiguredDownloadKind } from "../shared/download-archive";
+import { downloadArchiveErrors, isConfiguredDownloadKind } from "../shared/download-archive";
 import { hash } from "./database";
+import { sqliteFailureKind } from "./sqlite-diagnostics";
 import {stageLiveMusic,liveMusicContext,materializeLiveMusic} from './live-music';
+import {liveMusicDownloadDirectoryName,liveMusicDownloadFilename} from '../shared/live-music';
+import {generatedAudioSizeError,generatedAudioTransferTimeoutMs} from '../shared/music-download';
+import {downloadedAudioFileSchema} from './workflow/yourmusic';
 import type {MusicAdapter} from './workflow/yourmusic';
 import {ProductionFlowSchemas} from '../shared/production-flow';
 import {importProductionAudio} from './production-integration';
-import {executeTmeAiPrepare} from './tme-ai-prepare-integration';
-import {resolveFanqieWork} from './fanqie-work';
-import {readFanqieDownloadArchive} from './fanqie-downloads';
+import {executeTmeAiPrepare,readTmeAiPrepareContextAsync,registerTmeAiScopedGrantAsync,startTmeAiPrepareAsync,verifyTmeAiPrepareStepAsync} from './tme-ai-prepare-integration';
+import {resolveTmeAiPrepareScopeAsync} from './tme-ai-scope';
+import {resolveFanqieWorkAsync} from './fanqie-work';
+import {createFanqieDownloadScanner,startFanqieDownloadWorker} from './fanqie-download-worker';
 import {resolveFanqieArtistCreation} from './fanqie-artist';
 import { resolveMusicBrowserCoverProfile, resolvePlatformImage } from './platform-image';
-import { archiveFanqieDownloads, archiveImportedCertificate, findRecordingArchiveArtist, resolveDownloadArchiveRoot, resolvePuleDownloadArchive, setDownloadDirectory } from './download-archive';
+import { archiveFanqieDownloads, archiveImportedCertificate, findRecordingArchiveArtist, recordFanqieArchiveAudio, resolveDownloadArchiveRoot, resolvePuleDownloadArchive, setDownloadDirectory } from './download-archive';
+import { requireMiguTemplate, resolveMiguPublishScope } from './migu-templates';
+import { recordMiguUploadHistory } from './migu-publication-history';
+import { listFanqieWorkIdCandidates, saveFanqieWorkId } from './fanqie-work-id-backfill';
+import { FanqieWorkIdSaveSchema, type FanqieWorkIdCandidate } from '../shared/fanqie-work-id-backfill';
+import { miguErrors, MiguPublishSelectionSchema } from '../shared/migu';
 import {resolveQishuiWork} from './qishui-work';
 import {recordWorkflowQishuiSubmission, workflowQishuiScope} from './plan-workflow-publication';
 import {PlanWorkflowQishuiScopeSchema} from '../shared/plan-workflow-publication';
 import {z} from 'zod';
-import {publishSimple} from './simple-publication';
+import {publishSimpleAsync} from './simple-publication';
+import {savePublicationMetadataAsync} from './unified-publication-integration';
+import {SimplePublishingSchemas} from '../shared/platform-config';
 import {QishuiReleaseSchema} from '../shared/qishui';
 import { accountSupportsTarget, AccountProviderSchema, AccountWorkWindowSchema } from "../shared/platform-accounts";
-import { puleDownloadTimeoutMs, puleScopeSchema, type PuleScope, type SunoCoverScope } from "../shared/pule-browser";
+import { puleScopeSchema, type PuleScope, type SunoCoverScope } from "../shared/pule-browser";
 import { artistRecordingSingers, artistSongType } from "../shared/local-artist";
 import { coverResolutionSchema } from "../shared/cover-handoff";
 import { imageChoiceSchema } from "../shared/platform-image";
-import {planFanqieAction,recoverPlanFanqie} from './plan-fanqie';
+import {isPlanFanqieFileAction,planFanqieAction,planFanqieFileActionAsync,recoverPlanFanqie} from './plan-fanqie';
 import {planFanqieDirectoryAction} from './plan-fanqie-directory';
+import {planMiguDirectoryAction} from './plan-migu-directory';
 import {planPuleAction} from './plan-pule';
-import {executeTmeAiSubmission} from './tme-ai-submission-integration';
+import {executePlanCenterRunDetail} from './plan-center-integration';
+import {executePlanMaterialFileAction,isPlanMaterialFileAction} from './plan-center-assets';
+import {selectWorkAsset} from './work-asset-selection';
+import {importManagedFile,isManagedImportRole} from './managed-asset-import';
+import {createMediaAssetLookup} from './media-asset-lookup';
+import {isLyricFileMethod} from './lyrics';
+import {executeTmeAiSubmission,executeTmeSubmissionFileAction,inspectTmeAiSubmissionWorkAsync,isTmeSubmissionFileAction} from './tme-ai-submission-integration';
 import {createAccountIdentityBridge} from './account-identity-channel';
 export { Studio };
 export { resolveQuickPublish } from '../shared/quick-publish';
@@ -149,33 +171,140 @@ export async function importLegacy(s: Studio, file: string) {
   };
 }
 const port = (process as any).parentPort;
-if (port) {
+if (!startFanqieDownloadWorker() && port) {
   const networkPending=new Map<string,{resolve:(value:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
-  const network = (action: string, operationId: string, url?: string) => new Promise<any>((resolve, reject) => {
+  const receivedMusicErrors=new Set<string>([generatedAudioSizeError,'PULE_DOWNLOAD_TIMEOUT','PULE_WAV_TRANSFER_FAILED','DOWNLOAD_URL_REJECTED','DOWNLOAD_REJECTED']);
+  const network = (action: 'submit'|'query'|'download', operationId: string, audio?: {url:string;downloadId:string}) => new Promise<any>((resolve, reject) => {
     const id = randomUUID();
-    const responseTime = 120_000 + (action === 'download' ? puleDownloadTimeoutMs : 0);
+    const responseTime = 120_000 + (action === 'download' ? generatedAudioTransferTimeoutMs : 0);
     const timer = setTimeout(() => {
       networkPending.delete(id);
       reject(Error('PROVIDER_RESPONSE_TIMEOUT'));
     }, responseTime);
     networkPending.set(id, { resolve, reject, timer });
-    port.postMessage({ kind: 'music-provider', id, action, operationId, url });
+    port.postMessage({ kind: 'music-provider', id, action, operationId, ...audio });
   });
   const audioOwners=new Map<string,string>();
-  const liveAdapter:MusicAdapter={source:'external',capabilities:{provider:'yourmusic',version:'openapi-1.0.0',maximumOutputs:2,lookupByClientKey:false,automaticPaid:false},submit:input=>network('submit',input.operationId),query:async ids=>{const op=studio.all('operations').find(o=>o.kind==='music'&&JSON.stringify(o.songIds)===JSON.stringify(ids));if(!op)throw Error('LIVE_OPERATION_REQUIRED');const result=await network('query',op.id);for(const song of result.songs??[])if(song.audio_url)audioOwners.set(song.audio_url,op.id);return result},download:async url=>{const id=audioOwners.get(url);if(!id)throw Error('UNVERIFIED_AUDIO_URL');const result=await network('download',id,url);return{bytes:Buffer.from(result.bytes),mime:result.mime}}};
+  const liveAdapter:MusicAdapter={
+    source:'external',
+    capabilities:{provider:'yourmusic',version:'openapi-1.0.0',maximumOutputs:2,lookupByClientKey:false,automaticPaid:false},
+    submit:input=>network('submit',input.operationId),
+    query:async ids=>{
+      const op=studio.repo.musicOperationsBySongIds(ids)[0];
+      if(!op)throw Error('LIVE_OPERATION_REQUIRED');
+      const result=await network('query',op.id);
+      for(const song of result.songs??[])if(song.audio_url)audioOwners.set(song.audio_url,op.id);
+      return result;
+    },
+    download:async()=>{throw Error('LIVE_AUDIO_DESTINATION_REQUIRED');},
+    downloadToFile:async(url,destination,options)=>{
+      const operationId=audioOwners.get(url);
+      if(!operationId)throw Error('UNVERIFIED_AUDIO_URL');
+      const downloadId=path.basename(path.dirname(destination)).slice(-36);
+      if(destination!==path.join(studio.root,'staging',liveMusicDownloadDirectoryName(downloadId),liveMusicDownloadFilename))
+        throw Error('LIVE_AUDIO_DESTINATION_REQUIRED');
+      options?.signal?.throwIfAborted();
+      const receipt=await network('download',operationId,{url,downloadId});
+      options?.signal?.throwIfAborted();
+      return downloadedAudioFileSchema.parse(receipt);
+    },
+  };
+  const coreEventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
+  coreEventLoopDelay.enable();
+  let coreHealthSamples = 0;
+  let databaseSizeSamplePending = false;
+  const coreHealthTimer = setInterval(() => {
+    const maxDelayMs = coreEventLoopDelay.max / 1_000_000;
+    port.postMessage({kind:'core-performance',event:{
+      kind:'core-health',name:'event-loop-delay-max',
+      durationMs:Number.isFinite(maxDelayMs)?maxDelayMs:0,count:coreEventLoopDelay.count,
+    }});
+    coreEventLoopDelay.reset();
+    if (++coreHealthSamples % 3 !== 0) return;
+    const memory = process.memoryUsage();
+    port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'memory-rss',bytes:memory.rss}});
+    port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'memory-heap-used',bytes:memory.heapUsed}});
+    if (databaseSizeSamplePending) return;
+    databaseSizeSamplePending = true;
+    const databaseFile = studio.repo.filename;
+    void Promise.all([
+      fs.promises.stat(databaseFile).then(file => port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'database-file-bytes',bytes:file.size}})),
+      fs.promises.stat(`${databaseFile}-wal`).then(file => port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'database-wal-bytes',bytes:file.size}})).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+          port.postMessage({kind:'core-performance',event:{kind:'core-health',name:'database-wal-bytes',bytes:0}});
+      }),
+    ]).catch(() => undefined).finally(() => { databaseSizeSamplePending = false; });
+  },10_000);
+  coreHealthTimer.unref();
+  process.once('exit',()=>{clearInterval(coreHealthTimer);coreEventLoopDelay.disable();});
   const identityBridge=createAccountIdentityBridge(port,{invalidated:()=>studio.accountIdentityService().invalidateSessions()});
   const studio = new Studio(
     process.argv[2],
     process.argv[3] === "simulation" ? "simulation" : "production",
-    {musicAdapter:liveAdapter,accountIdentityAdapter:identityBridge.adapter},
+    {musicAdapter:liveAdapter,accountIdentityAdapter:identityBridge.adapter,
+      onLyricWorkReady:()=>port.postMessage({kind:'lyric-work-ready'}),
+      onCorePerformance:event=>port.postMessage({kind:'core-performance',event})},
   );
-  const queue = createCoreRequestQueue();
-  void queue.enqueue(() => studio.scanInbox()).catch(() => undefined);
+  const queue = createCoreRequestQueue(timing => {
+    studio.recordCorePerformance(timing);
+  });
+  const publicationArchiveQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const tmeRegistrationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const publicationMetadataQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const planRunDetailQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const mediaQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const mediaLookup = createMediaAssetLookup(studio);
+  const managedImportQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const managedImportAbort = new AbortController();
+  const pendingManagedImports = new Set<Promise<void>>();
+  const configuredExportQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const backupExportQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const restoreQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const restoreAbort = new AbortController();
+  let pendingWorkspaceRestore: Promise<void> | undefined;
+  let configuredExportAbort = new AbortController();
+  const pendingConfiguredExports = new Set<Promise<void>>();
+  const backupDatabaseTransfers = new Set<ReturnType<Studio["db"]["backup"]>>();
+  const publicationCheckpoint = <T>(step: () => T) => queue.enqueue(step, 'publication.preparationCheckpoint');
+  const fanqieVerificationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const unifiedVerificationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
+  const fanqieCheckpoint = <T>(step: () => T) => queue.enqueue(step, 'fanqie.fileVerificationCheckpoint');
+  const fanqiePlanPrefix='internal.planFanqie.';
+  const unifiedPublishPrefix='internal.unifiedPublish.';
+  const tmeSubmissionPrefix='internal.tmeAiSubmission.';
+  const fanqieScanner = createFanqieDownloadScanner(__filename);
+  const workIdScans = new Map<string, { accountId: string; candidates: FanqieWorkIdCandidate[]; expiresAt: number }>();
+  const concurrentReadMethods = new Set(['planCenter.dashboard', 'planCenter.history', 'publicationTasks.list', 'publicationTasks.page', 'publicationTasks.plans', 'publicationTasks.progress']);
+  concurrentReadMethods.add('planCenter.historyPage');
+  concurrentReadMethods.add('planCenter.legacyHistory');
+  concurrentReadMethods.add('publicationTasks.plansPage');
+  concurrentReadMethods.add('publicationTasks.plansByIds');
+  concurrentReadMethods.add('publicationTasks.historyPage');
+  concurrentReadMethods.add('publicationTasks.timelinePage');
+  concurrentReadMethods.add('publish.history.export');
+  let concurrentReadLaneRepo: typeof studio.repo | undefined;
+  void queue.enqueue(() => studio.scanInbox(), 'startup.scanInbox').catch(() => undefined);
   recoverPlanFanqie(studio);
   recoverCoverImages(studio);
-  const execute = async (method: string, input: any) => {
+  const execute = async (method: string, input: any, configuredExportSignal?: AbortSignal,
+    backupTarget?: ReturnType<typeof captureBackupDestination>) => {
+    if (method === 'planCenter.runDetail') return executePlanCenterRunDetail(studio, input,
+      step => queue.enqueue(AsyncResource.bind(step), 'planCenter.runDetail.checkpoint'));
+    if (isPlanMaterialFileAction(method)) return executePlanMaterialFileAction(studio, method, input,
+      step => queue.enqueue(AsyncResource.bind(step), `${method}.checkpoint`));
+    if (method === 'work.selectAudioVersion') return selectPublicationAudioWithVerifiedAssets(studio, input,
+      step => queue.enqueue(AsyncResource.bind(step), `${method}.checkpoint`));
+    if (method === 'work.selectAsset') return selectWorkAsset(studio, input,
+      step => queue.enqueue(AsyncResource.bind(step), `${method}.checkpoint`));
+    if (isLyricFileMethod(method)) return studio.lyricService().fileAction(method, input,
+      step => queue.enqueue(AsyncResource.bind(step), `${method}.checkpoint`));
     if(method.startsWith('internal.planFanqieDirectory.'))return planFanqieDirectoryAction(studio,method.slice('internal.planFanqieDirectory.'.length),input);
-    if(method.startsWith('internal.planFanqie.'))return planFanqieAction(studio,method.slice('internal.planFanqie.'.length),input);
+    if(method.startsWith('internal.planMiguDirectory.'))return planMiguDirectoryAction(studio,method.slice('internal.planMiguDirectory.'.length),input);
+    if(method.startsWith(fanqiePlanPrefix)){
+      const action=method.slice(fanqiePlanPrefix.length);
+      return isPlanFanqieFileAction(action)?planFanqieFileActionAsync(studio,action,input,fanqieCheckpoint):
+        planFanqieAction(studio,action,input,true);
+    }
     if(method.startsWith('internal.planPule.'))return planPuleAction(studio,method.slice('internal.planPule.'.length),input);
     if(method.startsWith('internal.planCoverImage.'))return planCoverImage(studio,method.slice('internal.planCoverImage.'.length),input);
     if(method.startsWith('internal.materials.')){
@@ -216,13 +345,32 @@ if (port) {
     }
     if(method==='internal.directoryTasks.configureDirectory')return studio.directoryTasks().configureDirectory(input);
     if(method==='internal.downloadArchive.configureDirectory')return setDownloadDirectory(studio.repo,input);
-    if(method==='internal.downloadArchive.fanqie')return archiveFanqieDownloads(studio,input);
+    if(method==='internal.downloadArchive.recordFanqieAudio')return recordFanqieArchiveAudio(studio,input);
+    if(method==='internal.downloadArchive.fanqie')return archiveFanqieDownloads(studio,input,publicationCheckpoint);
+    if(method==='publish.simple')return publishSimpleAsync(studio,SimplePublishingSchemas['publish.simple'].parse(input),publicationCheckpoint);
+    if(method==='publish.metadata.save')return savePublicationMetadataAsync(studio,SimplePublishingSchemas['publish.metadata.save'].parse(input),publicationCheckpoint);
+    if(isPlanAlbumFileAction(method))return executePlanAlbumFileAction(studio,method,input,publicationCheckpoint);
     if(method.startsWith('internal.planAlbums.'))return executeInternalPlanAlbums(studio,method.slice('internal.planAlbums.'.length),input);
     if(method==='internal.planCenter.recordModelEvidence')return recordPlanModelEvidence(studio.repo,input,studio.now().toISOString());
     if(method==='internal.planCenter.invalidateModelEvidence')return invalidatePlanModelEvidence(studio.repo,input);
     if(method==='internal.inboxBridge.configure')return studio.inboxController().configureBridge(input);
-    if(method.startsWith('internal.unifiedPublish.'))return executeUnifiedPublication(studio,method.slice('internal.unifiedPublish.'.length),input);
-    if(method.startsWith('internal.tmeAiSubmission.'))return executeTmeAiSubmission(studio,method.slice('internal.tmeAiSubmission.'.length),input);
+    if(method.startsWith(unifiedPublishPrefix)){
+      const action=method.slice(unifiedPublishPrefix.length);
+      return isUnifiedPublicationFileAction(action)?executeUnifiedPublicationFileAction(studio,action,input,publicationCheckpoint):
+        executeUnifiedPublication(studio,action,input);
+    }
+    if(method==='internal.tmeAiSubmission.inspectWork')return inspectTmeAiSubmissionWorkAsync(studio,input,publicationCheckpoint);
+    if(method.startsWith(tmeSubmissionPrefix)){
+      const action=method.slice(tmeSubmissionPrefix.length);
+      return isTmeSubmissionFileAction(action,input)?executeTmeSubmissionFileAction(studio,action,input,publicationCheckpoint):
+        executeTmeAiSubmission(studio,action,input);
+    }
+    if(method==='internal.tmeAiPrepare.resolveScope')return resolveTmeAiPrepareScopeAsync(studio,input,publicationCheckpoint);
+    if(method==='internal.tmeAiPrepare.context')return readTmeAiPrepareContextAsync(studio,input,publicationCheckpoint);
+    if(method==='internal.tmeAiPrepare.registerScopedGrant')return registerTmeAiScopedGrantAsync(studio,input,publicationCheckpoint);
+    if(method==='internal.tmeAiPrepare.start')return startTmeAiPrepareAsync(studio,input,publicationCheckpoint);
+    if(method==='internal.tmeAiPrepare.claim'||method==='internal.tmeAiPrepare.record')
+      return verifyTmeAiPrepareStepAsync(studio,method==='internal.tmeAiPrepare.claim'?'claim':'record',input,publicationCheckpoint);
     if(method.startsWith('internal.tmeAiPrepare.'))return executeTmeAiPrepare(studio,method.slice('internal.tmeAiPrepare.'.length),input);
     if(method.startsWith('internal.productionFlow.')){
       if(studio.mode!=='production')throw Error('PRODUCTION_REQUIRED');
@@ -273,12 +421,40 @@ if (port) {
       };
     }
     if (method === "internal.close") {
+      fanqieScanner.close();
       studio.close();
       return true;
     }
-    if (method === 'internal.fanqie.work') return resolveFanqieWork(studio,input);
-    if (method === 'internal.fanqie.downloads') return readFanqieDownloadArchive(studio,input);
+    if (method === 'internal.fanqie.work') return resolveFanqieWorkAsync(studio,input,fanqieCheckpoint);
+    if (method === 'internal.fanqie.downloads') return fanqieScanner.scan(studio,input);
     if (method === 'internal.fanqie.artistScope') return resolveFanqieArtistCreation(studio,input);
+    if (method === 'internal.fanqie.workIds.list' || method === 'internal.fanqie.workIds.save') {
+      if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
+      if (method.endsWith('.save')) return saveFanqieWorkId(studio, FanqieWorkIdSaveSchema.parse(input));
+      const { accountId, runId, offset } = z.strictObject({ accountId: z.uuid(), runId: z.uuid(), offset: z.number().int().nonnegative() }).parse(input);
+      const now = Date.now();
+      for (const [id, scan] of workIdScans) if (scan.expiresAt <= now) workIdScans.delete(id);
+      if (offset === 0) {
+        const candidates = await listFanqieWorkIdCandidates(studio, accountId);
+        workIdScans.set(runId, { accountId, candidates, expiresAt: Date.now() + 60_000 });
+      }
+      const scan = workIdScans.get(runId);
+      if (!scan || scan.accountId !== accountId) throw Error('FANQIE_WORK_ID_SCAN_EXPIRED');
+      const items = scan.candidates.slice(offset, offset + 50);
+      const next = offset + items.length;
+      if (next >= scan.candidates.length) workIdScans.delete(runId);
+      return { items, next: next < scan.candidates.length ? next : null };
+    }
+    if (method === 'internal.migu.publishScope') {
+      if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
+      const { configuredDirectory, ...selection } = MiguPublishSelectionSchema.extend({ configuredDirectory: z.boolean() }).parse(input);
+      return resolveMiguPublishScope(studio.repo, selection, configuredDirectory);
+    }
+    if (method === 'internal.migu.recordUploadHistory') {
+      if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
+      recordMiguUploadHistory(studio.repo, input);
+      return true;
+    }
     if (method === 'internal.platformImage.scope') {
       if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
       return resolvePlatformImage(studio.repo,input);
@@ -292,7 +468,7 @@ if (port) {
     if (method === 'internal.qishui.prepare') {
       if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
       const {accountId,workIds}=QishuiReleaseSchema.parse(input);
-      return publishSimple(studio,{workIds,targets:['qishui'],accountOverrides:{qishui:accountId}},false);
+      return publishSimpleAsync(studio,{workIds,targets:['qishui'],accountOverrides:{qishui:accountId}},publicationCheckpoint,false);
     }
     if (method === "internal.sunoCnBrowser.coverScope") {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
@@ -319,19 +495,23 @@ if (port) {
       const publishingAccount = publication && studio.repo.maybe("accounts", publication.accountId);
       if (publication && (!publishingAccount || !accountSupportsTarget(publishingAccount.provider, publication.platform)))
         throw Error("PULE_PUBLICATION_ACCOUNT_REQUIRED");
+      const miguTemplate = publication?.platform === "migu"
+        ? requireMiguTemplate(studio.repo, publication.accountId, publication.templateId) : undefined;
       const artist = studio.repo.maybe("accountLocalArtists", artistId);
-      if (!artist || (publishingAccount && artist.accountId !== publishingAccount.id)) throw Error("PULE_ARTIST_REQUIRED");
+      if (!artist || (publishingAccount && !miguTemplate && artist.accountId !== publishingAccount.id)) throw Error("PULE_ARTIST_REQUIRED");
       const singers = artistRecordingSingers({
         accountLocalArtist: true, profile: artist.profile, secondSinger: artist.secondSinger,
       }) ?? { A: artist.name, B: artist.secondSinger?.name ?? artist.name };
       const resolution = coverResolutionSchema.safeParse(artist.defaults?.coverResolution);
+      const songType = miguTemplate ? miguTemplate.instrumental ? "instrumental" : "vocal" : artistSongType(artist.defaults);
       return {
         accountName: account.name,
         gender: artist.profile?.gender ?? (suno && ["female", "male"].includes(artist.defaults?.voice) ? artist.defaults.voice : undefined),
         timbre: artist.profile?.voicePersona?.trim(),
-        ...(suno ? { songType: artistSongType(artist.defaults), timbreWeight: artist.profile?.timbreWeight,
+        ...(suno || miguTemplate ? { songType } : {}),
+        ...(suno ? { timbreWeight: artist.profile?.timbreWeight,
           styleWeight: artist.profile?.styleWeight } : {}),
-        ...resolvePuleDownloadArchive(studio.repo, account, artist, publishingAccount),
+        ...resolvePuleDownloadArchive(studio.repo, account, artist, publishingAccount, miguTemplate),
         singers,
         coverProfile: resolveMusicBrowserCoverProfile(studio.repo, coverImage),
         coverResolution: resolution.success ? resolution.data : undefined,
@@ -343,7 +523,7 @@ if (port) {
       const { accountId,artistId } = AccountWorkWindowSchema.parse(input);
       const account = studio.repo.maybe("accounts", accountId);
       if (!account) throw Error("ACCOUNT_NOT_FOUND");
-      if(artistId&&!studio.repo.all('bindings').some(row=>row.accountId===accountId&&row.artistId===artistId&&row.status!=='revoked'))
+      if(artistId&&!studio.repo.bindingsForAccountAndArtist(accountId,artistId).some(row=>row.status!=='revoked'))
         throw Error('ACCOUNT_ARTIST_NOT_BOUND');
       return {
         id: account.id,
@@ -352,7 +532,7 @@ if (port) {
         dailyLimit: account.dailyLimit,
       };
     }
-    if (method === "internal.locate") return studio.locate(input.id);
+    if (method === "internal.locate") return mediaLookup.locate(input.id);
     if (method === 'internal.tme.get') return studio.tmeDraftService().get(input.id);
     if (method === 'internal.tme.list') return studio.tmeDraftService().list();
     if (method === 'internal.tme.current') { studio.tmeDraftService().assertCurrent(studio.tmeDraftService().get(input.id)); return true; }
@@ -369,6 +549,8 @@ if (port) {
       throw Error('METHOD_NOT_ALLOWED');
     }
     if (method === "internal.import") {
+      if(isManagedImportRole(input.role))return importManagedFile(studio,input.source,input.role,input.workId,
+        step => queue.enqueue(AsyncResource.bind(step), 'internal.import.checkpoint'),managedImportAbort.signal);
       if(input.role==='certificate'){
         if(!input.workId)throw Error('WORK_ID_REQUIRED');
         const asset=await studio.importFile(input.source,'certificate',input.workId);
@@ -381,14 +563,35 @@ if (port) {
       }
       if(input.role==='lyrics')return studio.lyricService().importText(input.source,input.workId);
       if(input.role==='coverResultImage'||input.role==='coverResultManifest')return studio.coverHandoff().receiveFile(input.source,input.workId,input.requestId,input.role==='coverResultManifest'?'manifest':'image');
-      if (input.role === "backup") return studio.restore(input.source);
-      if (input.role === "report") return studio.importReport(input.source);
+      if (input.role === "backup") {
+        await Promise.allSettled(backupDatabaseTransfers);
+        return studio.restore(input.source, {
+          signal: restoreAbort.signal,
+          checkpoint: step => queue.enqueue(AsyncResource.bind(step), 'backup.restore.checkpoint'),
+          beforeSwap: () => mediaLookup.invalidate(),
+        });
+      }
+      if (input.role === "report") throw Error("ROLE");
       if (input.role === "legacy") return importLegacy(studio, input.source);
       return studio.importFile(input.source, input.role, input.workId);
     }
     if (method === "internal.export") {
+      if (input.kind === "workAudio" || input.kind === "materials") return downloadArtifact(studio, input.kind, input.input, {
+        checkpoint: step => queue.enqueue(AsyncResource.bind(step), `${input.kind}.export.checkpoint`),
+        signal: configuredExportSignal,
+        expectedDownloadRoot: input.expectedDownloadRoot,
+      });
       if (isConfiguredDownloadKind(input.kind)) return downloadArtifact(studio, input.kind, input.input);
-      if (input.kind === "backup") return studio.backup(input.destination);
+      if (input.kind === "backup") return studio.backup(input.destination, {
+        target: backupTarget,
+        signal: configuredExportSignal,
+        checkpoint: step => queue.enqueue(AsyncResource.bind(step), 'backup.export.checkpoint'),
+        trackDatabaseBackup: transfer => {
+          backupDatabaseTransfers.add(transfer);
+          void transfer.then(() => backupDatabaseTransfers.delete(transfer), () => backupDatabaseTransfers.delete(transfer));
+          return transfer;
+        },
+      });
       if (input.kind === "diagnostics") {
         fs.writeFileSync(
           input.destination,
@@ -398,6 +601,7 @@ if (port) {
               versions: process.versions,
               capabilities: studio.snapshot().capabilities,
               externalRequests: studio.externalRequests,
+              corePerformance: studio.corePerformanceSnapshot(),
               audit: studio
                 .all("audit")
                 .map(({ type, entityId, at }) => ({ type, entityId, at })),
@@ -412,15 +616,49 @@ if (port) {
     return studio.call(method, input);
   };
   port.on("message", ({ data }: any) => {
+    const traceId=typeof data?.traceId==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(data.traceId)?data.traceId:undefined;
     if(data?.kind==='account-identity-result'||data?.kind==='account-identity-invalidated'){identityBridge.accept(data);return;}
     if(['directoryTasks.pause','directoryTasks.stop','directoryTasks.save','internal.directoryTasks.configureDirectory','internal.pauseAutomation','internal.close'].includes(data.method))studio.directoryTasks().interrupt();
-    if(data.kind==='music-provider-result'){const p=networkPending.get(data.id);if(p){clearTimeout(p.timer);networkPending.delete(data.id);if(data.ok)p.resolve(data.value);else p.reject(Error('PROVIDER_OPERATION_FAILED'))}return;}
+    if(data.kind==='music-provider-result'){const p=networkPending.get(data.id);if(p){clearTimeout(p.timer);networkPending.delete(data.id);if(data.ok)p.resolve(data.value);else p.reject(Error(receivedMusicErrors.has(data.error?.code)?data.error.code:'PROVIDER_OPERATION_FAILED'))}return;}
     if(['inbox.pause','inbox.bridge.pause','internal.inboxBridge.configure'].includes(data.method)){
       try{studio.inboxController().interruptRequest(data.method,data.input)}catch{/* Serialized execution returns the validation error. */}
     }
-    void queue.enqueue(async () => {
+    const readOnly = typeof data.method === 'string' && concurrentReadMethods.has(data.method);
+    const managedImport = data.method === 'internal.import' && isManagedImportRole(data.input?.role);
+    const restoring = data.method === 'internal.import' && data.input?.role === 'backup';
+    const backupExport = data.method === 'internal.export' && data.input?.kind === 'backup';
+    const configuredExport = data.method === 'internal.export' &&
+      (data.input?.kind === 'workAudio' || data.input?.kind === 'materials');
+    const backgroundExport = configuredExport || backupExport;
+    const configuredExportSignal = backgroundExport ? configuredExportAbort.signal : undefined;
+    let backupTarget: ReturnType<typeof captureBackupDestination> | undefined;
+    const scopedFileAction = isPlanMaterialFileAction(data.method) || data.method === 'work.selectAudioVersion' ||
+      data.method === 'work.selectAsset' || isLyricFileMethod(data.method);
+    const mediaScope = data.method === 'internal.locate' ? mediaLookup.scope() : undefined;
+    const verificationRepo = scopedFileAction || managedImport || mediaScope || backgroundExport ? studio.repo : undefined;
+    const respond = async (initializeReadLane = false) => {
       try {
-        const value = await execute(data.method, data.input);
+        const value = await studio.withPerformanceTrace(traceId,'request',async()=>{
+          if (verificationRepo && (studio.closing || studio.repo !== verificationRepo || mediaScope?.aborted || configuredExportSignal?.aborted))
+            throw Error('WORKSPACE_CHANGED');
+          if (initializeReadLane) {
+            studio.planCenterService();
+            concurrentReadLaneRepo = studio.repo;
+          }
+          if (data.method === 'internal.close') {
+            try {
+              return await queue.enqueue(AsyncResource.bind(async () => {
+                await Promise.allSettled(backupDatabaseTransfers);
+                return execute(data.method, data.input);
+              }),data.method,traceId);
+            } finally {
+              // File jobs may have queued checkpoints. Let their cleanup finish before Main kills Core.
+              await Promise.allSettled([...pendingManagedImports, ...pendingConfiguredExports, pendingWorkspaceRestore]);
+            }
+          }
+          if (managedImport && managedImportAbort.signal.aborted) throw Error('WORKSPACE_CHANGED');
+          return execute(data.method, data.input, configuredExportSignal, backupTarget);
+        });
         port.postMessage({ id: data.id, result: { ok: true, value } });
       } catch (e: any) {
         const code =
@@ -429,6 +667,9 @@ if (port) {
             : typeof e.message === "string" && /^[A-Z0-9_]+$/.test(e.message)
               ? e.message
               : "OPERATION_FAILED";
+        const lyricSetupSqliteKind = typeof data.method === "string" &&
+          (data.method === "lyricWriting.start" || data.method === "lyricWriting.startInspiration" || data.method === "lyricWriting.startMigu")
+          ? sqliteFailureKind(e) : undefined;
         port.postMessage({
           id: data.id,
           result: {
@@ -438,18 +679,102 @@ if (port) {
               ...(typeof e.activeRunId === "string" && /^[A-Za-z0-9._:-]{1,500}$/.test(e.activeRunId)
                 ? { activeRunId: e.activeRunId } : {}),
               message:
-                "操作未完成：" +
-                code +
-                "。请检查输入、文件、授权范围或所需步骤。",
+                lyricSetupSqliteKind
+                  ? `本地作词任务初始化失败（SQLite ${lyricSetupSqliteKind}）；本次文本 API 请求未发送。`
+                  : downloadArchiveErrors[code] ?? miguErrors[code] ?? "操作未完成：" +
+                    code +
+                    "。请检查输入、文件、授权范围或所需步骤。",
             },
           },
         });
       }
-    }).catch(() => undefined);
+    };
+    if (data.method === 'planCenter.runDetail') {
+      void planRunDetailQueue.enqueueRead(respond, data.method, traceId).catch(postQueueError);
+    } else if (data.method === 'internal.locate') {
+      void mediaQueue.enqueueRead(respond, data.method, traceId).catch(postQueueError);
+    } else if (data.method === 'internal.close') {
+      managedImportAbort.abort();
+      configuredExportAbort.abort();
+      restoreAbort.abort(Error('WORKSPACE_CHANGED'));
+      mediaLookup.invalidate();
+      void respond();
+    } else if (restoring) {
+      if (restoreAbort.signal.aborted) return postQueueError(Error('WORKSPACE_CHANGED'));
+      if (pendingWorkspaceRestore) return postQueueError(Error('RESTORE_IN_PROGRESS'));
+      configuredExportAbort.abort();
+      pendingWorkspaceRestore = restoreQueue.enqueue(respond, data.method, traceId).catch(postQueueError).finally(() => {
+        pendingWorkspaceRestore = undefined;
+        if (!restoreAbort.signal.aborted) configuredExportAbort = new AbortController();
+      });
+    } else if (backgroundExport) {
+      if (configuredExportSignal?.aborted) return postQueueError(Error('WORKSPACE_CHANGED'));
+      if (pendingConfiguredExports.size >= 8) return postQueueError(Error('CORE_READ_QUEUE_FULL'));
+      if (backupExport) {
+        try { backupTarget = captureBackupDestination(studio, data.input.destination); }
+        catch (error) { return postQueueError(error); }
+      }
+      const request = (backupExport ? backupExportQueue : configuredExportQueue).enqueue(respond,data.method,traceId);
+      pendingConfiguredExports.add(request);
+      void request.then(() => pendingConfiguredExports.delete(request),error => {
+        pendingConfiguredExports.delete(request);
+        postQueueError(error);
+      });
+    } else if (managedImport) {
+      if (managedImportAbort.signal.aborted) return postQueueError(Error('WORKSPACE_CHANGED'));
+      if (pendingManagedImports.size >= 8) return postQueueError(Error('CORE_READ_QUEUE_FULL'));
+      const request = managedImportQueue.enqueue(respond,data.method,traceId);
+      pendingManagedImports.add(request);
+      void request.then(() => pendingManagedImports.delete(request),error => {
+        pendingManagedImports.delete(request);
+        postQueueError(error);
+      });
+    } else if (data.method === 'publish.metadata.save') {
+      void publicationMetadataQueue.enqueue(respond, data.method, traceId).catch(() => undefined);
+    } else if (data.method === 'internal.tmeAiPrepare.registerScopedGrant') {
+      // Account binding and retries keep FIFO without waiting for unrelated publication archives.
+      void tmeRegistrationQueue.enqueue(respond,data.method,traceId).catch(postQueueError);
+    } else if (['internal.downloadArchive.fanqie','publish.simple','internal.qishui.prepare'].includes(data.method)) {
+      // Preserve FIFO for publication preparations while releasing the Core
+      // writer during each file operation.
+      void publicationArchiveQueue.enqueue(() => respond(), data.method, traceId).catch(() => undefined);
+    } else if (data.method === 'internal.fanqie.downloads' || data.method === 'internal.fanqie.workIds.list') {
+      // Asynchronous filesystem reads leave the dashboard and scheduler queues free.
+      const startedAt = performance.now();
+      void respond().finally(() => studio.recordCorePerformance({
+        kind:'request', label:data.method, traceId, queueWaitMs:0, durationMs:performance.now()-startedAt,
+      }));
+    } else if (typeof data.method==='string'&&(isPlanAlbumFileAction(data.method)||
+      scopedFileAction||
+      data.method==='internal.tmeAiSubmission.inspectWork'||
+      data.method.startsWith(tmeSubmissionPrefix)&&isTmeSubmissionFileAction(data.method.slice(tmeSubmissionPrefix.length),data.input)||
+      ['internal.tmeAiPrepare.resolveScope','internal.tmeAiPrepare.context','internal.tmeAiPrepare.start','internal.tmeAiPrepare.claim','internal.tmeAiPrepare.record'].includes(data.method)||
+      data.method.startsWith(unifiedPublishPrefix)&&isUnifiedPublicationFileAction(data.method.slice(unifiedPublishPrefix.length)))) {
+      void unifiedVerificationQueue.enqueueRead(respond,data.method,traceId).catch(postQueueError);
+    } else if (typeof data.method==='string' && (data.method==='internal.fanqie.work' ||
+      data.method.startsWith(fanqiePlanPrefix)&&isPlanFanqieFileAction(data.method.slice(fanqiePlanPrefix.length)))) {
+      // Bounded file work is independent of dashboard reads. State changes run in fanqieCheckpoint.
+      void fanqieVerificationQueue.enqueueRead(respond,data.method,traceId).catch(postQueueError);
+    } else if (readOnly && concurrentReadLaneRepo === studio.repo) {
+      void queue.enqueueRead(respond, data.method, traceId).catch(postQueueError);
+    } else {
+      void queue.enqueue(() => respond(readOnly), typeof data.method === 'string' ? data.method : 'core.request', traceId).catch(() => undefined);
+    }
+    function postQueueError(error: any) {
+        const code = typeof error?.message === 'string' && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'OPERATION_FAILED';
+        port.postMessage({ id: data.id, result: { ok: false, error: { code,
+          message: downloadArchiveErrors[code] ?? `操作未完成：${code}。请检查输入、文件、授权范围或所需步骤。`,
+        } } });
+    }
   });
   setInterval(() => {
-    void queue.tick(() => (studio.closing ? undefined : studio.tick())).catch(() => undefined);
-  }, 1000).unref();
+    void queue.tick(() => studio.withPerformanceTrace(undefined,'tick',()=>studio.closing || pendingWorkspaceRestore ? undefined :
+      studio.tick(step => queue.enqueue(step, 'planCenter.archiveCheckpoint'))), 'studio.tick').catch((error:any) => {
+      const code=typeof error?.code==='string'&&/^[A-Z0-9_]+$/.test(error.code)?error.code:
+        typeof error?.message==='string'&&/^[A-Z0-9_]+$/.test(error.message)?error.message:'UNEXPECTED_ERROR';
+      studio.recordCorePerformance({kind:'tick-error',label:code,durationMs:0});
+    });
+  }, coreTickIntervalMs).unref();
   port.postMessage({ ready: true });
 }
 export {};

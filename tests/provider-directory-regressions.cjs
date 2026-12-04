@@ -1,4 +1,5 @@
-const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto'),{EventEmitter}=require('node:events');
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto');
+const verifiedTls=require('./fixtures/verified-tls-socket.cjs');
 // Probes have no sockets, no vault, and only fresh disposable databases.
 require('node:net').Socket.prototype.connect=function(){throw Error('REVIEW_NETWORK_FORBIDDEN')};
 const m=require(process.env.RAINFALL_PROVIDER_DIRECTORY_REGRESSION_BUNDLE);
@@ -11,12 +12,34 @@ function providerFixture(){
  return{s,c,run,text:s.providerTextService(),job:()=>s.providerTextService().list()[0]};
 }
 async function stopDuringDns(){
- const x=providerFixture(),claim=x.text.claim({id:x.job().id}),dns=require('node:dns'),https=require('node:https'),oldDns=dns.promises.lookup,oldRequest=https.request;
- let sent=0,dispatchChecks=0,stopObserved=false;
- dns.promises.lookup=async()=>{await x.s.call('planCenter.stop',{runId:x.run.id});stopObserved=x.c.list().runs.find(r=>r.id===x.run.id).stopRequested;assert.equal(x.text.context(x.job().id).dispatchAllowed,false);return[{address:'8.8.8.8',family:4}];};
- https.request=()=>{sent++;const r=new EventEmitter();r.setTimeout=()=>r;r.write=()=>true;r.end=()=>queueMicrotask(()=>r.emit('error',Error('OFFLINE_SEND_OBSERVED')));return r;};
- try{const adapter=new m.ProviderTextAdapter({request:m.nodeHttpsTransport,credential:async()=>'offline-placeholder',assertActive:()=>{}});await adapter.invoke(claim.request,async()=>{dispatchChecks++;assert.equal(x.text.context(x.job().id).dispatchAllowed,true);});assert.equal(sent,0);assert.equal(x.job().operations.length,1);assert.equal(x.text.context(x.job().id).dispatchAllowed,false);console.log(JSON.stringify({probe:'stop-during-dns',stopObserved,dispatchChecks,httpRequestsStartedAfterStop:sent}));}
- finally{dns.promises.lookup=oldDns;https.request=oldRequest;x.s.close();}
+ const x=providerFixture(),claim=x.text.claim({id:x.job().id});
+ const dns=require('node:dns'),https=require('node:https'),tls=require('node:tls');
+ const oldDns=dns.promises.lookup,oldRequest=https.request,oldConnect=tls.connect;
+ let sent=0,dispatchChecks=0,tlsPreflights=0,stopObserved=false;
+ dns.promises.lookup=async()=>{
+  await x.s.call('planCenter.stop',{runId:x.run.id});
+  stopObserved=x.c.list().runs.find(r=>r.id===x.run.id).stopRequested;
+  assert.equal(x.text.context(x.job().id).dispatchAllowed,false);
+  return[{address:'8.8.8.8',family:4}];
+ };
+ tls.connect=options=>{tlsPreflights++;return verifiedTls.connect(options);};
+ https.request=()=>{sent++;throw Error('OFFLINE_SEND_OBSERVED');};
+ try{
+  const adapter=new m.ProviderTextAdapter({request:m.nodeHttpsTransport,credential:async()=>'offline-placeholder',assertActive:()=>{}});
+  const result=await adapter.invoke(claim.request,async()=>{
+   dispatchChecks++;
+   if(!x.text.context(x.job().id).dispatchAllowed)throw Error('TEXT_DISPATCH_BLOCKED');
+  });
+  assert.equal(stopObserved,true);
+  assert.equal(tlsPreflights,1);
+  assert.equal(dispatchChecks,2);
+  assert.equal(result.status,'confirmed_unsent');
+  assert.equal(result.reason,'TEXT_DISPATCH_BLOCKED');
+  assert.equal(sent,0);
+  assert.equal(x.job().operations.length,1);
+  assert.equal(x.text.context(x.job().id).dispatchAllowed,false);
+  console.log(JSON.stringify({probe:'stop-during-dns',stopObserved,tlsPreflights,dispatchChecks,httpRequestsStartedAfterStop:sent}));
+ }finally{dns.promises.lookup=oldDns;https.request=oldRequest;tls.connect=oldConnect;x.s.close();}
 }
 async function directoryStarvation(){
  const base=path.join(root,'directory'),tasks=path.join(base,'tasks'),data=path.join(base,'data');fs.mkdirSync(tasks,{recursive:true});const repo=new m.Repository(path.join(data,'library.sqlite'));let clock=Date.now();const now=()=>new Date(clock),center=new m.PlanCenterService(repo,{now,recoverDispatching:false});

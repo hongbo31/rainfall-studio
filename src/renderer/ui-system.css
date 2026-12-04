@@ -2,6 +2,7 @@
 @import "./style.css" layer(base);
 @import "./desktop.css" layer(desktop);
 @import "./simple-publishing.css" layer(workflows);
+@import "./migu.css";
 
 /* Action controls share one size; navigation and icon help retain their own roles. */
 :is(.button-row, .actions, .toolbar) > button,

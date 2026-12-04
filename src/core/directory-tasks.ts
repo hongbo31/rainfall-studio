@@ -17,7 +17,7 @@ export class DirectoryTaskController{
  private epoch=0;private stopped=false;
  constructor(readonly repo:Repository,readonly options:Options){}
  private now(){return (this.options.now?.()??new Date()).toISOString();}
- private rows<T>(kind:string):T[]{return this.repo.all('settings').filter(r=>r.id.startsWith(prefix+kind+':')).map(r=>r.value as T);}
+ private rows<T>(kind:string):T[]{return this.repo.settingsByPrefix(prefix+kind+':').map(r=>r.value as T);}
  private get<T>(kind:string,id:string):T|undefined{return this.repo.maybe('settings',prefix+kind+':'+id)?.value;}
  private put<T extends {id:string}>(kind:string,value:T){this.repo.save('settings',{id:prefix+kind+':'+value.id,value});return value;}
  status(){return{sources:this.rows<DirectoryTaskSource>('source'),requests:this.rows<DirectoryTaskEntry>('request'),errors:this.rows<any>('error').slice(-100),plans:this.options.center().list().plans};}

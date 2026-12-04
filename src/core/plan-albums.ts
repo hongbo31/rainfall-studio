@@ -19,11 +19,14 @@ export class PlanAlbumService {
  constructor(readonly repo:Repository,readonly options:PlanAlbumOptions={}){
   this.center=new CenterStore(repo);
   if(options.recoverDispatching!==false)this.repo.transaction(()=>{
-   for(const op of this.all('operation'))if(op.state==='dispatching')this.put('operation',{...op,state:'unknown',reason:'RESTART_RECONCILE_REQUIRED',updatedAt:this.now()});
+   for(const row of this.repo.planAlbumOperationsByState('dispatching')){
+    const op=PlanAlbumOperationSchema.parse(row.value);
+    this.put('operation',{...op,state:'unknown',reason:'RESTART_RECONCILE_REQUIRED',updatedAt:this.now()});
+   }
   });
  }
  private now(){return new Date(this.options.now?.()??new Date()).toISOString()}
- private all<K extends keyof Entity>(kind:K):Entity[K][]{return this.repo.all('settings').filter(r=>r.id.startsWith(prefix+kind+':')).map(r=>schemas[kind].parse(r.value) as Entity[K])}
+ private all<K extends keyof Entity>(kind:K):Entity[K][]{return this.repo.settingsByPrefix(prefix+kind+':').map(r=>schemas[kind].parse(r.value) as Entity[K])}
  private put<K extends keyof Entity>(kind:K,value:Entity[K]):Entity[K]{const parsed=schemas[kind].parse(value) as Entity[K];this.repo.save('settings',{id:prefix+kind+':'+parsed.id,value:parsed});return parsed}
  private get<K extends keyof Entity>(kind:K,id:string):Entity[K]|undefined{const value=this.repo.maybe('settings',prefix+kind+':'+id)?.value;return value===undefined?undefined:schemas[kind].parse(value) as Entity[K]}
  scope(input:{platform:string;accountId:string}):PlanAlbumScope{
@@ -36,9 +39,29 @@ export class PlanAlbumService {
  private verifyScope(scope:PlanAlbumScope){if(!this.sameScope(scope,this.scope(scope)))throw Error('ACCOUNT_SCOPE_CHANGED')}
  private family(scope:PlanAlbumScope){return digest([tme.has(scope.platform)?'tme':scope.platform,scope.accountFingerprint])}
  private sourceAllowed(source:string){if(source!=='official'&&this.options.allowFixture!==true)throw Error('ALBUM_OFFICIAL_EVIDENCE_REQUIRED')}
- status(){return{catalogs:this.all('catalog'),bindings:this.all('binding'),operations:this.all('operation')}}
+ status(runId?:string){
+  if(!runId)return{catalogs:this.all('catalog'),bindings:this.all('binding'),operations:this.all('operation')};
+  return{
+   catalogs:[] as PlanAlbumCatalog[],
+   bindings:this.repo.planAlbumRowsByRunId('binding',runId).map(row=>PlanAlbumBindingSchema.parse(row.value)),
+   operations:this.repo.planAlbumRowsByRunId('operation',runId).map(row=>PlanAlbumOperationSchema.parse(row.value)),
+  };
+ }
+ operationById(operationId:string){return this.get('operation',PlanAlbumOperationIdSchema.parse({operationId}).operationId)}
+ bindingById(id:string){return this.get('binding',id)}
+ appendsForRun(runId:string){
+  return this.repo.planAlbumRowsByRunId('operation',runId).map(row=>PlanAlbumOperationSchema.parse(row.value)).filter(op=>op.kind==='append');
+ }
+ creationForSelection(planId:string,accountId:string,selectionHash:string){
+  const row=this.repo.firstPlanAlbumCreation(planId,accountId,selectionHash);
+  return row?PlanAlbumOperationSchema.parse(row.value):undefined;
+ }
+ bindingsBySelection(input:{planId:string;familyKey:string;selectionHash:string;accountId?:string}){
+  return this.repo.planAlbumBindingsBySelection(input).map(row=>PlanAlbumBindingSchema.parse(row.value));
+ }
  catalog(input:{platform:string;accountId:string}):PlanAlbumCatalog|null{
-  const scope=this.scope(input);return this.all('catalog').filter(c=>this.sameScope(c.scope,scope)).at(-1)??null;
+  const scope=this.scope(input),row=this.repo.latestPlanAlbumCatalog(scope);
+  return row?PlanAlbumCatalogSchema.parse(row.value):null;
  }
  recordCatalog(input:z.input<typeof PlanAlbumCatalogRecordSchema>):PlanAlbumCatalog{
   const c=PlanAlbumCatalogRecordSchema.parse(input);this.verifyScope(c.scope);
@@ -73,7 +96,8 @@ export class PlanAlbumService {
  bindingForRun(input:z.input<typeof PlanAlbumRunTargetSchema>):PlanAlbumBinding|null{
   const p=PlanAlbumRunTargetSchema.parse(input),{run,target,scope,familyKey}=this.target(p),selectionHash=digest(target.album);
   const plan=this.center.get('plan',run.planId);if(!plan||plan.revision!==run.planRevision)return null;
-  const binding=this.all('binding').filter(b=>b.planId===run.planId&&b.selectionHash===selectionHash&&b.familyKey===familyKey&&(b.scope.accountId===scope.accountId||target.album.mode==='new')).at(-1);
+  const binding=this.bindingsBySelection({planId:run.planId,familyKey,selectionHash,
+   ...(target.album.mode==='new'?{}:{accountId:scope.accountId})}).at(-1);
   if(!binding)return null;
   if(binding.source!=='official'&&this.options.allowFixture!==true)return null;
   if(binding.catalogId){const c=this.get('catalog',binding.catalogId);if(!c||Date.parse(c.expiresAt)<=Date.parse(this.now()))return null;}
@@ -81,16 +105,16 @@ export class PlanAlbumService {
   return{...binding,id:digest([run.planId,scope,selectionHash]),scope};
  }
  bindingForTask(input:z.input<typeof PlanAlbumRunTargetSchema>){return this.bindingForRun(input)}
- private context(op:PlanAlbumOperation){
+ private context(op:PlanAlbumOperation,materialFingerprint=this.options.materialFingerprint){
   this.verifyScope(op.scope);const {run}=this.target({runId:op.runId,...op.scope}),plan=this.center.get('plan',run.planId);
   if(!plan||plan.revision!==run.planRevision)throw Error('PLAN_REVISION_CHANGED');
-  if(op.kind==='append'&&op.itemId&&this.options.materialFingerprint&&this.options.materialFingerprint(op.runId,op.itemId)!==op.materialFingerprint)throw Error('ALBUM_MATERIALS_CHANGED');
+  if(op.kind==='append'&&op.itemId&&materialFingerprint&&materialFingerprint(op.runId,op.itemId)!==op.materialFingerprint)throw Error('ALBUM_MATERIALS_CHANGED');
   const catalog=this.catalog(op.scope);if(catalog)this.fresh(catalog);
   const binding=op.kind==='append'?this.bindingForRun({runId:op.runId,platform:op.scope.platform,accountId:op.scope.accountId}):null;
   if(op.kind==='append'&&(!binding||binding.id!==op.bindingId||binding.albumId!==op.albumId))throw Error('ALBUM_NOT_BOUND');
   return digest({scope:op.scope,runId:run.id,runSummaryHash:run.summaryHash,snapshot:run.snapshot,planRevision:plan.revision,catalog:catalog?.id??null,binding,materialFingerprint:op.materialFingerprint,publicationTaskId:op.publicationTaskId,prepareJobId:op.prepareJobId});
  }
- private prepare(p:z.infer<typeof PlanAlbumCreateSchema>|z.infer<typeof PlanAlbumAppendSchema>,kind:'create'|'append'):PlanAlbumOperation{
+ private prepare(p:z.infer<typeof PlanAlbumCreateSchema>|z.infer<typeof PlanAlbumAppendSchema>,kind:'create'|'append',materialFingerprint=this.options.materialFingerprint):PlanAlbumOperation{
   return this.repo.transaction(()=>{
    const {run,target,scope,familyKey}=this.target(p);this.active(run);
    if(!run.snapshot.authorization.publish)throw Error('ALBUM_PUBLICATION_AUTHORIZATION_REQUIRED');
@@ -101,37 +125,48 @@ export class PlanAlbumService {
     if(['prepared','authorized'].includes(old.state)){
      // Explicit reprepare obtains fresh consent without replacing an idempotency key that has never dispatched.
      const rebased={...old,runId:run.id,state:'prepared' as const,authorizationHash:undefined,authorizedAt:undefined,reason:undefined,updatedAt:this.now()};
-     return this.put('operation',{...rebased,contextHash:this.context(rebased)});
+     return this.put('operation',{...rebased,contextHash:this.context(rebased,materialFingerprint)});
     }
     return old;
    }
    const binding=kind==='append'?this.bindingForRun({runId:p.runId,platform:p.platform,accountId:p.accountId}):null;
    if(kind==='append'&&!binding)throw Error('ALBUM_NOT_BOUND');
-   if(extra){const item=this.center.get('item',extra.itemId);if(!item||item.runId!==run.id)throw Error('ALBUM_ITEM_SCOPE');if(this.options.materialFingerprint&&this.options.materialFingerprint(run.id,item.id)!==extra.materialFingerprint)throw Error('ALBUM_MATERIALS_CHANGED');}
+   if(extra){const item=this.center.get('item',extra.itemId);if(!item||item.runId!==run.id)throw Error('ALBUM_ITEM_SCOPE');}
    const now=this.now(),base:PlanAlbumOperation={id,operationId:id,idempotencyKey:'plan-album:'+id,kind,runId:run.id,planId:run.planId,scope,familyKey,selection:target.album,selectionHash,requestHash:digest({kind,planId:run.planId,selection:target.album,scopeFamily:familyKey,itemId:extra?.itemId,materialFingerprint:extra?.materialFingerprint,albumId:binding?.albumId,publicationTaskId:extra?.publicationTaskId,prepareJobId:extra?.prepareJobId}),contextHash:'0'.repeat(64),state:'prepared',source:binding?.source??'official',onlineVerified:false,...(extra?{itemId:extra.itemId,materialFingerprint:extra.materialFingerprint,publicationTaskId:extra.publicationTaskId,prepareJobId:extra.prepareJobId}:{}),...(binding?{bindingId:binding.id,albumId:binding.albumId}:{}),createdAt:now,updatedAt:now};
-   return this.put('operation',{...base,contextHash:this.context(base)});
+   return this.put('operation',{...base,contextHash:this.context(base,materialFingerprint)});
   });
  }
  prepareCreate(input:z.input<typeof PlanAlbumCreateSchema>){return this.prepare(PlanAlbumCreateSchema.parse(input),'create')}
- prepareAppend(input:z.input<typeof PlanAlbumAppendSchema>){return this.prepare(PlanAlbumAppendSchema.parse(input),'append')}
+ prepareAppend(input:z.input<typeof PlanAlbumAppendSchema>,materialFingerprint?:PlanAlbumOptions['materialFingerprint']){return this.prepare(PlanAlbumAppendSchema.parse(input),'append',materialFingerprint)}
  private operation(input:{operationId:string}){const p=PlanAlbumOperationIdSchema.parse(input),op=this.get('operation',p.operationId);if(!op)throw Error('ALBUM_OPERATION_NOT_FOUND');return op}
- preview(input:z.input<typeof PlanAlbumOperationIdSchema>){const operation=this.operation(input);const contextHash=this.context(operation);return{operation,summaryHash:digest({requestHash:operation.requestHash,contextHash})}}
- authorize(input:z.input<typeof PlanAlbumAuthorizeSchema>){
-  const p=PlanAlbumAuthorizeSchema.parse(input);
+ preview(input:z.input<typeof PlanAlbumOperationIdSchema>,materialFingerprint?:PlanAlbumOptions['materialFingerprint']){const operation=this.operation(input);const contextHash=this.context(operation,materialFingerprint);return{operation,summaryHash:digest({requestHash:operation.requestHash,contextHash})}}
+ private inspectWrite(phase:'authorize'|'claim',p:z.infer<typeof PlanAlbumClaimSchema>,materialFingerprint?:PlanAlbumOptions['materialFingerprint']){
+  const op=this.operation({operationId:p.operationId});
+  if(['unknown','dispatching'].includes(op.state))throw Error('ALBUM_RECONCILE_REQUIRED');
+  if(terminal.has(op.state))throw Error('ALBUM_OPERATION_TERMINAL');
+  const {run}=this.target({runId:op.runId,...op.scope});this.active(run);
+  const contextHash=this.context(op,materialFingerprint);
+  const summaryHash=digest({requestHash:op.requestHash,contextHash});
+  if(phase==='claim'&&(op.state!=='authorized'||op.authorizationHash!==p.summaryHash)||
+   summaryHash!==p.summaryHash||contextHash!==op.contextHash)throw Error('ALBUM_AUTHORIZATION_STALE');
+  return op;
+ }
+ inspectAuthorization(input:unknown,materialFingerprint?:PlanAlbumOptions['materialFingerprint']){
+  return this.inspectWrite('authorize',PlanAlbumAuthorizeSchema.parse(input),materialFingerprint);
+ }
+ inspectClaim(input:unknown,materialFingerprint?:PlanAlbumOptions['materialFingerprint']){
+  return this.inspectWrite('claim',PlanAlbumClaimSchema.parse(input),materialFingerprint);
+ }
+ authorize(input:z.input<typeof PlanAlbumAuthorizeSchema>,materialFingerprint?:PlanAlbumOptions['materialFingerprint']){
   return this.repo.transaction(()=>{
-   const op=this.operation({operationId:p.operationId});if(op.state==='unknown'||op.state==='dispatching')throw Error('ALBUM_RECONCILE_REQUIRED');if(terminal.has(op.state))throw Error('ALBUM_OPERATION_TERMINAL');
-   const {run}=this.target({runId:op.runId,...op.scope});this.active(run);const preview=this.preview({operationId:op.id});
-   if(preview.summaryHash!==p.summaryHash||this.context(op)!==op.contextHash)throw Error('ALBUM_AUTHORIZATION_STALE');
-   return this.put('operation',{...op,state:'authorized',authorizationHash:p.summaryHash,authorizedAt:this.now(),updatedAt:this.now()});
+   const op=this.inspectAuthorization(input,materialFingerprint);
+   return this.put('operation',{...op,state:'authorized',authorizationHash:input.summaryHash,authorizedAt:this.now(),updatedAt:this.now()});
   });
  }
- claim(input:z.input<typeof PlanAlbumClaimSchema>):PlanAlbumOperation{
-  const p=PlanAlbumClaimSchema.parse(input);
+ claim(input:z.input<typeof PlanAlbumClaimSchema>,materialFingerprint?:PlanAlbumOptions['materialFingerprint']):PlanAlbumOperation{
   if(this.repo.db.inTransaction)throw Error('ALBUM_CLAIM_REQUIRES_STANDALONE_TRANSACTION');
   return this.repo.transaction(()=>{
-   const op=this.operation({operationId:p.operationId});if(['unknown','dispatching'].includes(op.state))throw Error('ALBUM_RECONCILE_REQUIRED');if(terminal.has(op.state))throw Error('ALBUM_OPERATION_TERMINAL');
-   const {run}=this.target({runId:op.runId,...op.scope});this.active(run);
-   const preview=this.preview({operationId:op.id});if(op.state!=='authorized'||op.authorizationHash!==p.summaryHash||preview.summaryHash!==p.summaryHash||this.context(op)!==op.contextHash)throw Error('ALBUM_AUTHORIZATION_STALE');
+   const op=this.inspectClaim(input,materialFingerprint);
    return this.put('operation',{...op,state:'dispatching',updatedAt:this.now()});
   });
  }

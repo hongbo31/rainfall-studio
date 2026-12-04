@@ -2,10 +2,11 @@ import React, { useRef, useState } from "react";
 import { imageApiModels, manualCoverPrices, paidCoverModelId, supportsImageApiModel } from "../../shared/api-profiles";
 import { coverResolutionSchema } from "../../shared/cover-handoff";
 import { accountSupportsTarget, type PlatformAccount } from "../../shared/platform-accounts";
-import { publicationPlatforms, type PlatformTarget } from "../../shared/platform-config";
+import type { PlatformTarget } from "../../shared/platform-config";
 import { imagePromptLimit, platformImageFailure, type ImageApiProvider, type PlatformImageResult } from "../../shared/platform-image";
 import { localMusicians, useStudio } from "../context";
 import { useImageCredential } from "../image-credential";
+import { usePublicationPlatforms } from "../use-publication-platforms";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 
 export default function ImageGenerationDialog({ provider, onClose }: {
@@ -13,6 +14,7 @@ export default function ImageGenerationDialog({ provider, onClose }: {
   onClose: () => void;
 }) {
   const { data, refresh } = useStudio();
+  const publicationPlatforms = usePublicationPlatforms();
   const credential = useImageCredential(provider.id);
   const [requestedModelId, setModelId] = useState("");
   const [platform, setPlatform] = useState<PlatformTarget | "">("");

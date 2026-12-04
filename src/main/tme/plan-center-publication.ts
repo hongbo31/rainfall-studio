@@ -56,6 +56,7 @@ export function createPlanPublicationBrokers(o:{prepare:PrepareOptions;submissio
     const actual=checkPrepared(await raw('internal.tmeAiPrepare.context',{id:input.id}),input.id);if(!sameScope(actual,scope))throw Error('SUBMISSION_ACCOUNT_SCOPE');
    }else if(method.startsWith('internal.tmeAiSubmission.')&&input.id){const actual=checkSubmission(await raw('internal.tmeAiSubmission.context',{id:input.id}),input.id);if(!sameScope(actual,scope))throw Error('SUBMISSION_ACCOUNT_SCOPE');}
    if(method==='internal.tmeAiPrepare.registerScopedGrant')input={...input,publicationTaskId:scope.publicationTaskId,accountId:scope.accountId,grant:{...input.grant,publicationTaskId:scope.publicationTaskId,accountId:scope.accountId}};
+   if(method==='internal.tmeAiPrepare.listPublic')input={...input,...scope};
    if(method==='internal.tmeAiSubmission.inspectWork'||method==='internal.tmeAiSubmission.listPublic')input={...input,publicationTaskId:scope.publicationTaskId,accountId:scope.accountId};
    const result=await o.prepare.rpc(method,input);
    if(result.ok&&method==='internal.tmeAiPrepare.listPublic'){

@@ -1,33 +1,163 @@
-import type {ApiCredentials} from './api-credentials';
-import { z } from 'zod';
-import {ProviderTextJobSchema,ProviderTextRequestSchema,type ProviderTextResult} from '../shared/provider-text';
-type Options={credentials:Pick<ApiCredentials,'withProviderTextAdapter'|'apiCredentialStatus'>;rpc:(method:string,input?:unknown)=>Promise<any>;available:()=>boolean;generation?:()=>number;queue?:'lyricWriting'};
-const {id,profileId,profileRevision,state,stopRequested}=ProviderTextJobSchema.shape;
-const queueItem=z.object({id,profileId,profileRevision,state,stopRequested});
-export function createProviderTextBroker(options:Options){
- let busy=false,stopped=false;
- const queue=options.queue??'providerText';
- const schema=options.queue ? queueItem : ProviderTextJobSchema;
- const rpc=async(action:string,input:unknown={})=>{const r=await options.rpc(`internal.${queue}.${action}`,input);if(!r.ok)throw Error(r.error?.code??'TEXT_RPC_FAILED');return r.value;};
- return{
-  stop(){stopped=true;},
-  async pump():Promise<{processed:number}>{
-   if(busy||stopped||!options.available())return{processed:0};busy=true;let processed=0;
-   const epoch=options.generation?.(),guard=()=>{if(stopped||!options.available()||options.generation?.()!==epoch)throw Error('WORKSPACE_CHANGED');};
-   try{
-    const jobs=(await rpc('list') as unknown[]).map(raw=>schema.parse(raw)).filter(j=>j.state==='ready'&&!j.stopRequested);
-    for(const job of jobs){
-     try{
-      guard();const status=await options.credentials.apiCredentialStatus({profileId:job.profileId});guard();if(!status.configured){await rpc('note',{id:job.id,reason:status.state==='unavailable'?'SECURE_STORAGE_UNAVAILABLE':'CREDENTIAL_REQUIRED'});continue;}
-      await options.credentials.withProviderTextAdapter({profileId:job.profileId,expectedRevision:job.profileRevision},async adapter=>{
-      guard();const claim=await rpc('claim',{id:job.id}),request=ProviderTextRequestSchema.parse(claim.request);guard();
-      let result:ProviderTextResult;
-      try{result=await adapter.invoke(request,async()=>{guard();const current=await rpc('context',{id:job.id});guard();if(!current.dispatchAllowed||current.job.stopRequested||current.job.operationId!==request.operationId)throw Error('TEXT_DISPATCH_BLOCKED');});}catch{result={operationId:request.operationId,providerId:request.providerId,requestedModelId:request.modelId,status:'unknown',providerRequestId:null,providerModel:null,finishReason:null,httpStatus:null,usage:null,content:null,reason:'TEXT_OUTCOME_UNKNOWN'};}
-      guard();await rpc('record',{id:job.id,operationId:request.operationId,result});processed++;
-     },guard);}catch(error){guard();const message=error instanceof Error?error.message:'';const reason=['CREDENTIAL_REQUIRED','SECURE_STORAGE_UNAVAILABLE','TEXT_TRANSPORT_UNAVAILABLE','TEXT_PROFILE_OR_PRICE_REQUIRED','REVISION_CONFLICT'].includes(message)?message:'TEXT_CONFIGURATION_UNAVAILABLE';await rpc('note',{id:job.id,reason});}
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import { ProviderTextJobSchema, ProviderTextRequestSchema, type ProviderTextResult } from "../shared/provider-text";
+import type { ApiCredentials } from "./api-credentials";
+import type { PerformanceEvent } from "./performance-telemetry";
+
+type Options = {
+  credentials: Pick<ApiCredentials, "withProviderTextAdapter" | "apiCredentialStatus">;
+  rpc: (method: string, input?: unknown, traceId?: string) => Promise<any>;
+  available: () => boolean;
+  generation?: () => number;
+  queue?: "lyricWriting";
+  recordTiming?: (event: PerformanceEvent) => void;
+};
+const { id, profileId, profileRevision, state, stopRequested } = ProviderTextJobSchema.shape;
+const queueItem = z.object({ id, profileId, profileRevision, state, stopRequested, readyAt: z.string().optional() });
+const lyricConcurrency = 2;
+
+export function createProviderTextBroker(options: Options) {
+  let busy = false, stopped = false, readingLyricQueue = false;
+  let pendingLyricWake: { generation: number | undefined } | undefined;
+  const activeLyricJobs = new Set<string>();
+  const queue = options.queue ?? "providerText";
+  const schema = options.queue ? queueItem : ProviderTextJobSchema;
+  const recordTiming = options.queue === "lyricWriting" ? options.recordTiming : undefined;
+  const rpc = async (action: string, input: unknown = {}, traceId?: string) => {
+    const response = await options.rpc(`internal.${queue}.${action}`, input, traceId);
+    if (!response.ok) throw Error(response.error?.code ?? "TEXT_RPC_FAILED");
+    return response.value;
+  };
+  const readyJobs = async () => (await rpc("list") as unknown[]).map(raw => schema.parse(raw))
+    .filter(job => job.state === "ready" && !job.stopRequested);
+
+  async function processJob(job: z.infer<typeof queueItem>, guard: () => void): Promise<boolean> {
+    const pickedAt = performance.now();
+    const queueWaitMs = recordTiming && job.readyAt ? Date.now() - Date.parse(job.readyAt) : NaN;
+    const traceId = recordTiming ? randomUUID() : undefined;
+    try {
+      guard();
+      const status = await options.credentials.apiCredentialStatus({ profileId: job.profileId });
+      guard();
+      if (!status.configured) {
+        await rpc("note", { id: job.id, reason: status.state === "unavailable" ? "SECURE_STORAGE_UNAVAILABLE" : "CREDENTIAL_REQUIRED" });
+        return false;
+      }
+      return await options.credentials.withProviderTextAdapter({ profileId: job.profileId, expectedRevision: job.profileRevision }, async adapter => {
+        guard();
+        const claim = await rpc("claim", { id: job.id }, traceId);
+        const request = ProviderTextRequestSchema.parse(claim.request);
+        guard();
+        const claimedAt = performance.now();
+        const report = (stage: "queue" | "claim" | "connected" | "dispatch_allowed" | "dispatch" | "write_finished" | "response_headers" | "response_complete" | "response" | "unconfirmed" | "unsent", durationMs: number) => {
+          if (!recordTiming || !Number.isFinite(durationMs) || durationMs < 0) return;
+          try { recordTiming({ kind: "lyric-provider-phase", name: `${request.phase}.${stage}`, traceId, operationId:request.operationId, durationMs }); }
+          catch { /* Performance diagnostics must not affect the request. */ }
+        };
+        report("queue", queueWaitMs);
+        report("claim", claimedAt - pickedAt);
+        let dispatchedAt: number | undefined;
+        let result: ProviderTextResult;
+        try {
+          result = await adapter.invoke(request, async () => {
+            guard();
+            const current = await rpc("context", { id: job.id }, traceId);
+            guard();
+            if (!current.dispatchAllowed || current.job.stopRequested || current.job.operationId !== request.operationId)
+              throw Error("TEXT_DISPATCH_BLOCKED");
+          }, recordTiming && (() => {
+            if (dispatchedAt !== undefined) return;
+            dispatchedAt = performance.now();
+            report("dispatch", dispatchedAt - claimedAt);
+          }), recordTiming && ((phase,elapsedMs) => {
+            report(phase,elapsedMs);
+          }));
+        } catch {
+          result = { operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
+            status: "unknown", providerRequestId: null, providerModel: null, finishReason: null,
+            httpStatus: null, usage: null, content: null, reason: "TEXT_OUTCOME_UNKNOWN" };
+        }
+        guard();
+        const settledAt = performance.now();
+        if (dispatchedAt !== undefined) report(result.httpStatus === null ? "unconfirmed" : "response", settledAt - dispatchedAt);
+        else if (result.status === "confirmed_unsent") report("unsent", settledAt - claimedAt);
+        await rpc("record", { id: job.id, operationId: request.operationId, result }, traceId);
+        return true;
+      }, guard);
+    } catch (error) {
+      guard();
+      const message = error instanceof Error ? error.message : "";
+      if (queue === "lyricWriting" && message === "LYRIC_STATE_NOT_READY") return false;
+      const reason = ["CREDENTIAL_REQUIRED", "SECURE_STORAGE_UNAVAILABLE", "TEXT_TRANSPORT_UNAVAILABLE",
+        "TEXT_PROFILE_OR_PRICE_REQUIRED", "REVISION_CONFLICT"].includes(message) ? message : "TEXT_CONFIGURATION_UNAVAILABLE";
+      await rpc("note", { id: job.id, reason });
+      return false;
     }
-    return{processed};
-   }finally{busy=false;}
-  },
- };
+  }
+
+  const hasLyricSlot = () => !readingLyricQueue && activeLyricJobs.size < lyricConcurrency;
+
+  function resumeLyricWake() {
+    if (!pendingLyricWake || !hasLyricSlot()) return;
+    const { generation } = pendingLyricWake;
+    pendingLyricWake = undefined;
+    if (generation === options.generation?.()) void pump(true).catch(() => undefined);
+  }
+
+  async function pumpLyrics(guard: () => void, eventDriven: boolean, generation: number | undefined) {
+    if (!hasLyricSlot()) return { processed: 0 };
+    const started: Promise<boolean>[] = [];
+    readingLyricQueue = true;
+    try {
+      const jobs = await readyJobs();
+      guard();
+      for (const job of jobs) {
+        if (activeLyricJobs.has(job.id)) continue;
+        if (activeLyricJobs.size >= lyricConcurrency) {
+          if (eventDriven) pendingLyricWake = { generation };
+          break;
+        }
+        activeLyricJobs.add(job.id);
+        started.push(processJob(job, guard).finally(() => {
+          activeLyricJobs.delete(job.id);
+          resumeLyricWake();
+        }));
+      }
+    } finally {
+      readingLyricQueue = false;
+      resumeLyricWake();
+    }
+    // A later poll can fill a free slot while an earlier HTTP request is pending.
+    const completed = await Promise.all(started);
+    return { processed: completed.filter(Boolean).length };
+  }
+
+  async function pump(eventDriven = false): Promise<{ processed: number }> {
+    if (busy || stopped || !options.available()) return { processed: 0 };
+    const epoch = options.generation?.();
+    const guard = () => {
+      if (stopped || !options.available() || options.generation?.() !== epoch) throw Error("WORKSPACE_CHANGED");
+    };
+    if (queue === "lyricWriting") return pumpLyrics(guard, eventDriven, epoch);
+    busy = true;
+    let processed = 0;
+    try {
+      for (const job of await readyJobs()) {
+        if (await processJob(job, guard)) processed++;
+      }
+      return { processed };
+    } finally {
+      busy = false;
+    }
+  }
+
+  return {
+    stop() { stopped = true; pendingLyricWake = undefined; },
+    wake() {
+      if (queue !== "lyricWriting" || stopped || !options.available()) return;
+      pendingLyricWake = { generation: options.generation?.() };
+      resumeLyricWake();
+    },
+    pump: () => pump(),
+  };
 }

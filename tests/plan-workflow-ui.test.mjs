@@ -73,7 +73,7 @@ test("center queries isolate selections and pause hidden polling", async t => {
   await page.evaluate(() => { window.failB = false; });
   await visibility("visible");
   await expect(page.getByRole("alert")).toHaveCount(0);
-  assert.deepEqual(await reads(), ["A", "B", "B", "B"]);
+  await expect.poll(reads).toEqual(["A", "B", "B", "B"]);
 
   await page.evaluate(() => { window.blockB = true; });
   const refresh = page.getByRole("button", { name: "刷新" });
@@ -96,6 +96,37 @@ test("center queries isolate selections and pause hidden polling", async t => {
   await expect(page.getByText("B 已收到", { exact: true })).toBeVisible();
   await visibility("visible");
   await expect.poll(async () => (await reads()).length).toBe(8);
+});
+
+test("center query hooks share same-key reads across mounted components", async t => {
+  const { outputFiles } = await build({
+    stdin: { resolveDir: project, loader: "tsx", contents: `
+      import React, { useCallback } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { useCenterQuery } from './src/renderer/use-center-query';
+      window.readCount = 0;
+      window.releaseRead = undefined;
+      function Panel({ label }) {
+        const load = useCallback(() => {
+          window.readCount++;
+          return new Promise(resolve => { window.releaseRead = () => resolve('shared value'); });
+        }, []);
+        const query = useCenterQuery(load, { key: 'shared-center-dashboard', interval: 0 });
+        return <p>{label}: {query.value ?? 'loading'}</p>;
+      }
+      createRoot(document.body).render(<><Panel label="one"/><Panel label="two"/></>);
+    ` }, bundle: true, write: false,
+  });
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent("<!doctype html><body></body>");
+  await page.addScriptTag({ content: outputFiles[0].text });
+  await expect.poll(() => page.evaluate(() => window.readCount)).toBe(1);
+  await page.evaluate(() => window.releaseRead());
+  await expect(page.getByText("one: shared value")).toBeVisible();
+  await expect(page.getByText("two: shared value")).toBeVisible();
+  assert.equal(await page.evaluate(() => window.readCount), 1);
 });
 
 test("the workflow editor exposes a count and a canvas", async () => {
@@ -139,11 +170,30 @@ test("the workflow editor can create and edit a plan at the 100-round limit", as
       import PlanWorkflowForm from './src/renderer/components/PlanWorkflowForm';
       import { workflowNodesCatalog } from './src/shared/platform-directory';
       const root = createRoot(document.body);
-      window.renderEditor = (account, artist, initial) => {
-        const data = { accounts: [account], accountLocalArtists: [artist],
+      window.renderEditor = (account, artist, initial, otherAccount) => {
+        window.currentArtist = artist;
+        window.artistReads = [];
+        const data = { accounts: otherAccount ? [account, otherAccount] : [account], accountLocalArtists: [artist],
           platformWorkflow: { nodes: workflowNodesCatalog, profiles: [], defaults: {} } };
         const onSave = plan => { window.savedPlan = plan; };
-        root.render(<Context.Provider value={{ data, call: async () => [] }}>
+        root.render(<Context.Provider value={{ data, call: async (method, input) => {
+          if (method === 'accountLocalArtist.list') {
+            window.lastArtistRosterRead = input;
+            window.artistReads.push({ method, input });
+            return !input.accountId || input.accountId === window.currentArtist.accountId ? [window.currentArtist] : [];
+          }
+          if (method === 'accountLocalArtist.read') {
+            window.artistReads.push({ method, input });
+            const control = window.nextArtistRead;
+            window.nextArtistRead = undefined;
+            if (control === 'fail') throw new Error('暂时无法读取艺人');
+            if (control === 'hold') return new Promise(resolve => {
+              window.releaseArtistRead = () => resolve(window.currentArtist);
+            });
+            return input.id === artist.id ? window.currentArtist : null;
+          }
+          return [];
+        } }}>
           <PlanWorkflowForm key={initial?.id ?? 'new'} initial={initial} busy={false} error=""
             onClose={() => {}} onSave={onSave} />
         </Context.Provider>);
@@ -190,19 +240,103 @@ test("the workflow editor can create and edit a plan at the 100-round limit", as
   await edit.getByLabel("名称", { exact: true }).fill("百轮创作已编辑");
   await edit.getByRole("button", { name: "保存计划", exact: true }).click();
   assert.deepEqual(await page.evaluate(() => [window.savedPlan.title, window.savedPlan.count]), ["百轮创作已编辑", 100]);
+
+  await t.test("a scoped legacy plan keeps its previously selected unbound artist", async () => {
+    await page.evaluate(({ account, artist }) => window.renderEditor({ ...account, provider: "fanqie" },
+      { ...artist, accountId: undefined }, { ...window.savedPlan, id: "legacy-scoped", title: "旧账号计划",
+        workflow: { ...window.savedPlan.workflow, platform: "fanqie" } }), { account, artist });
+    await expect.poll(() => page.evaluate(() => window.lastArtistRosterRead)).toEqual({ accountId: account.id });
+    await expect(edit.getByLabel("艺人信息", { exact: true })).toHaveValue(artist.id);
+    await expect(edit.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
+  });
+
+  await t.test("an open workflow editor verifies a reassigned artist without resetting the draft", async () => {
+    const otherAccount = { ...account, id: "other-creation-account", name: "另一个创作账号" };
+    await page.evaluate(({ account, artist, otherAccount }) => window.renderEditor(account, { ...artist, revision: 1 },
+      { ...window.savedPlan, id: "artist-refresh" }, otherAccount), { account, artist, otherAccount });
+    const editSave = edit.getByRole("button", { name: "保存计划", exact: true });
+    await expect(editSave).toBeEnabled();
+    await edit.getByLabel("歌曲生成次数", { exact: true }).fill("4");
+    const readsAfterOpen = await page.evaluate(() => window.artistReads.length);
+    await page.evaluate(() => {
+      const current = window.currentArtist;
+      window.currentArtist = { ...current, revision: 2, profile: { ...current.profile, singer: "更新后的歌手" } };
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect(edit.getByText("更新后的歌手", { exact: true }).first()).toBeVisible();
+    await page.evaluate(accountId => {
+      window.currentArtist = { ...window.currentArtist, revision: 3, accountId };
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, otherAccount.id);
+    await expect(edit.getByText("原艺人已关联到其他账号，请重新选择。", { exact: true })).toBeVisible();
+    await expect(editSave).toBeDisabled();
+    const refreshedReads = await page.evaluate(start => window.artistReads.slice(start), readsAfterOpen);
+    assert.ok(refreshedReads.length >= 2);
+    for (const read of refreshedReads) assert.deepEqual(read, { method: "accountLocalArtist.read", input: { id: artist.id } });
+    const picker = edit.getByLabel("艺人信息", { exact: true });
+    await picker.selectOption("");
+    await picker.selectOption(artist.id);
+    await editSave.click();
+    assert.deepEqual(await page.evaluate(() => [window.savedPlan.count, window.savedPlan.workflow.accountId]), [4, otherAccount.id]);
+  });
+
+  await t.test("a failed artist read keeps saving disabled until retry returns a verified artist", async () => {
+    await page.evaluate(({ account, artist }) => window.renderEditor(account, artist,
+      { ...window.savedPlan, id: "retry-artist-read", title: "艺人读取重试",
+        workflow: { ...window.savedPlan.workflow, accountId: account.id } }),
+    { account, artist });
+    const editSave = edit.getByRole("button", { name: "保存计划", exact: true });
+    await expect(edit.getByLabel("名称", { exact: true })).toHaveValue("艺人读取重试");
+    await expect(editSave).toBeEnabled();
+    await page.evaluate(() => {
+      window.nextArtistRead = "fail";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const retry = edit.getByRole("button", { name: "重试", exact: true });
+    await expect(retry).toBeVisible();
+    await expect(editSave).toBeDisabled();
+    await page.evaluate(() => { window.nextArtistRead = "hold"; });
+    await retry.click();
+    await expect.poll(() => page.evaluate(() => typeof window.releaseArtistRead)).toBe("function");
+    await expect(editSave).toBeDisabled();
+    await page.evaluate(() => window.releaseArtistRead());
+    await expect(editSave).toBeEnabled();
+    await expect(retry).toHaveCount(0);
+
+    const picker = edit.getByLabel("艺人信息", { exact: true });
+    await picker.selectOption("");
+    await expect(editSave).toBeDisabled();
+    await page.evaluate(() => {
+      window.releaseArtistRead = undefined;
+      window.nextArtistRead = "hold";
+    });
+    await picker.selectOption(artist.id);
+    await expect.poll(() => page.evaluate(() => typeof window.releaseArtistRead)).toBe("function");
+    await expect(editSave).toBeDisabled();
+    await page.evaluate(() => window.releaseArtistRead());
+    await expect(editSave).toBeEnabled();
+  });
 });
 
 test("plan center saves a linked graph, starts it directly, and confirms deletion", async t => {
   const renderer = await build({
     absWorkingDir: project, entryPoints: ["src/renderer/main.tsx"], bundle: true, write: false, outdir: "build",
   });
-  const calls = { overview: [], runDetail: [], legacyReads: [], read: [], save: [], run: [], stop: [], remove: [], archive: [], directoryTasks: [], lyricRead: [], retry: [], fanqieCatalog: [] };
+  const calls = { overview: [], runDetail: [], legacyReads: [], read: [], save: [], run: [], stop: [], remove: [], archive: [], directoryTasks: [], lyricRead: [], retry: [], fanqieCatalog: [], artistList: [], artistReads: [], snapshotReads: [], pickerReads: [] };
   const firstLoad = Promise.withResolvers();
-  let saving, snapshotGate, fanqieCleanup, mode = "simulation";
+  let saving, snapshotGate, fanqieCleanup, retryReadStart, mode = "simulation";
+  let snapshotRevision = 1;
   const createdAt = "2026-11-20T08:12:00Z";
   const downloadRoot = path.join(project, "download-fixture");
   let archive = { revision: 1, root: null, accountId: account.id };
   const plans = [], runs = [], items = [], stageAttempts = [];
+  const blocksStart = run => ["running", "waiting", "stopping"].includes(run.state) ||
+    run.state === "blocked" && stageAttempts.some(attempt => attempt.runId === run.id &&
+      ["dispatching", "waiting", "unknown"].includes(attempt.state) && !["music_assets", "cover", "materials"].includes(attempt.stage));
+  const historyRuns = planId => runs.filter(run => run.planId === planId && run.source !== "publication_task").reverse();
+  const historySummary = run => ({ ...run, count: run.snapshot.count,
+    completed: items.filter(item => item.runId === run.id && item.state === "completed").length,
+    local: run.snapshot.workflow?.graph.nodes.length === 1 });
   const qishui = { id: "qishui-1", name: "汽水默认账号", provider: "qishui" };
   const otherQishui = { id: "qishui-2", name: "汽水另一个账号", provider: "qishui" };
   const fanqie = { id: "fanqie-a", name: "番茄发布账号", provider: "fanqie" };
@@ -226,7 +360,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   };
   let platformWorkflow;
   const ok = value => ({ ok: true, value });
-  const failed = code => ({ ok: false, error: { code, message: code } });
+  const failed = (code, details = {}) => ({ ok: false, error: { code, message: code, ...details } });
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
@@ -237,18 +371,29 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
     switch (method) {
       case "runtime": return ok({});
       case "runtime.settings": return ok({ backgroundEnabled: false, loginAtStartup: false });
+      case "snapshot.revision":
+        calls.snapshotReads.push(method);
+        return ok(String(snapshotRevision));
       case "snapshot":
+        calls.snapshotReads.push(method);
         await snapshotGate?.promise;
-        return ok({ mode, accounts, artists, accountLocalArtists: artists,
+        return ok({ mode, revisionToken: String(snapshotRevision), accounts, artists, accountLocalArtists: artists,
           platformWorkflow, platformConfigurations: [{ target: "qishui", accountId: qishui.id }],
           works: [], series: [], exceptions: [], resources: { finished: 0, cost: { available: 0, reserved: 0 },
             candidate: { available: 0, reserved: 0, spent: 0 } } });
+      case "accountLocalArtist.list":
+        calls.artistList.push(input);
+        return ok(input.accountId ? artists.filter(row => row.accountId === input.accountId) : artists);
+      case "accountLocalArtist.read":
+        calls.artistReads.push(input);
+        return ok(artists.find(row => row.id === input.id) ?? null);
       case "accountLocalArtist.save": {
         const index = artists.findIndex(row => row.id === input.id && row.accountId === input.accountId);
         if (index < 0 || input.expected !== artists[index].revision) return failed("REVISION_CONFLICT");
         const saved = { ...artists[index], revision: input.expected + 1, name: input.profile.singer,
           defaults: input.defaults, profile: input.profile, secondSinger: input.secondSinger };
         artists[index] = saved;
+        snapshotRevision++;
         return ok(saved);
       }
       case "planCenter.list":
@@ -257,24 +402,36 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
       case "planCenter.dashboard": {
         calls.overview.push(method);
         await firstLoad.promise;
-        return ok(plans.map(plan => {
+        const rows = plans.map(plan => {
           const history = runs.filter(run => run.planId === plan.id).reverse();
           const standalone = history.filter(run => run.source !== "publication_task");
-          return { plan: withCurrentArtist(plan), latest: standalone[0], active: standalone.find(run => !["completed", "stopped", "failed"].includes(run.state)),
-            deleteBlocked: history.some(run => ["running", "waiting", "stopping"].includes(run.state) ||
-              run.state === "blocked" && stageAttempts.some(attempt => attempt.runId === run.id &&
-                ["dispatching", "waiting", "unknown"].includes(attempt.state) && !["music_assets", "cover", "materials"].includes(attempt.stage))),
+          return { plan: withCurrentArtist(plan), latest: standalone[0], active: standalone.find(blocksStart),
+            deleteBlocked: history.some(blocksStart),
             stopsOnDelete: history.some(run => run.state === "blocked") };
-        }));
+        }).filter(row => row.plan.title.toLocaleLowerCase().includes(String(input.query ?? "").toLocaleLowerCase()))
+          .sort((a, b) => Date.parse(b.plan.createdAt ?? "1970-01-01") - Date.parse(a.plan.createdAt ?? "1970-01-01"));
+        const pageSize = 50;
+        const total = rows.length;
+        const page = Math.min(Math.max(1, input.page ?? 1), Math.max(1, Math.ceil(total / pageSize)));
+        return ok({ rows: rows.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total });
       }
-      case "planCenter.history": return ok({ runs: runs.filter(run => run.planId === input.id && run.source !== "publication_task").reverse()
-        .map(run => ({ ...run, count: run.snapshot.count, completed: items.filter(item => item.runId === run.id && item.state === "completed").length,
-          local: run.snapshot.workflow?.graph.nodes.length === 1 })), legacyHistory: {} });
+      case "planCenter.history":
+        return ok({ runs: historyRuns(input.id).map(historySummary), legacyHistory: {} });
+      case "planCenter.historyPage": {
+        const ordered = historyRuns(input.id);
+        const pageSize = 20;
+        const page = Math.min(input.page, Math.max(1, Math.ceil(ordered.length / pageSize)));
+        return ok({ runs: ordered.slice((page - 1) * pageSize, page * pageSize).map(historySummary), page, pageSize,
+          total: ordered.length, hasLegacyHistory: false });
+      }
       case "planCenter.runDetail": {
         calls.runDetail.push(input);
         const run = runs.find(run => run.id === input.runId);
         if (!run) return failed("NOT_FOUND");
-        return ok({ run, fanqieCleanup: run.id === "task-owned-run" ? fanqieCleanup : undefined,
+        const ordered = historyRuns(run.planId);
+        const index = ordered.indexOf(run);
+        return ok({ run, ...(index >= 0 ? { executionNumber: ordered.length - index } : {}),
+          fanqieCleanup: run.id === "task-owned-run" ? fanqieCleanup : undefined,
           fanqieDiagnostics: run.id === "task-owned-run",
           items: items.filter(item => item.runId === run.id), stageAttempts: stageAttempts.filter(attempt => attempt.runId === run.id),
           publishAttempts: [], execution: {}, catalog: {} });
@@ -286,25 +443,45 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
       case "planCenter.openFanqieDiagnostics":
         assert.deepEqual(input, { runId: "task-owned-run" });
         return ok(null);
-      case "publicationTasks.list": {
+      case "publicationTasks.page": {
         const references = plans.map(row => ({ id: row.id, title: row.title, revision: row.revision,
           artistName: withCurrentArtist(row).artistSnapshot?.name }));
         const linked = runs.find(run => run.id === "task-owned-run");
-        if (!linked) return ok({ tasks: [], plans: references });
+        if (!linked) return ok({ tasks: [], plans: references, total: 0, page: 1, pageSize: input.pageSize ?? 50 });
         const plan = plans.find(row => row.id === linked.planId);
-        if (!plan) return ok({ tasks: [], plans: references });
+        if (!plan) return ok({ tasks: [], plans: references, total: 0, page: 1, pageSize: input.pageSize ?? 50 });
         const planRef = { id: plan.id, title: plan.title, revision: plan.revision };
         const task = { id: "linked-task", title: "关联任务测试", revision: 1, enabled: true,
           execution: { kind: "manual" }, steps: [{ kind: "plans", planIds: [plan.id] }] };
-        return ok({ plans: references, tasks: [{ task,
+        return ok({ plans: [planRef], tasks: [{ task,
           run: { id: "linked-task-run", state: "waiting", detail: "执行计划 " + plan.title, startedAt: createdAt, plans: [planRef],
             linked: [{ id: linked.id, planId: plan.id, owned: true }] },
-          planProgress: input.expandedTaskId ? [{ title: plan.title, planId: plan.id,
-            runId: linked.id, state: linked.state, reason: linked.reason, owned: true,
-            items: items.filter(item => item.runId === linked.id).map(item => ({
-              ...item, stages: stageAttempts.filter(stage => stage.itemId === item.id),
-            })) }] : undefined,
-        }] });
+        }], total: 1, page: 1, pageSize: input.pageSize ?? 50 });
+      }
+      case "publicationTasks.progress": {
+        assert.deepEqual(input, { id: "linked-task" });
+        const run = runs.find(row => row.id === "task-owned-run");
+        const plan = plans.find(row => row.id === run?.planId);
+        return ok(plan && run ? [{ title: plan.title, planId: plan.id, runId: run.id, state: run.state,
+          reason: run.reason, owned: true, items: items.filter(item => item.runId === run.id).map(item => ({
+            ...item, stages: stageAttempts.filter(stage => stage.itemId === item.id),
+          })) }] : []);
+      }
+      case "publicationTasks.plans":
+        calls.legacyReads.push(method);
+        return ok(plans.map(row => ({ id: row.id, title: row.title, revision: row.revision,
+          artistName: withCurrentArtist(row).artistSnapshot?.name })));
+      case "publicationTasks.plansByIds":
+      case "publicationTasks.plansPage": {
+        calls.pickerReads.push({ method, input });
+        const options = plans.map(row => ({ id: row.id, title: row.title, revision: row.revision,
+          artistName: withCurrentArtist(row).artistSnapshot?.name }));
+        if (method === "publicationTasks.plansByIds") return ok(input.ids.flatMap(id => options.find(plan => plan.id === id) ?? []));
+        const query = (input.query ?? "").trim().toLowerCase();
+        const matching = options.filter(plan => [plan.id, plan.title, plan.artistName].some(value => value?.toLowerCase().includes(query)));
+        const pageSize = input.pageSize ?? 50;
+        const page = Math.min(input.page ?? 1, Math.max(1, Math.ceil(matching.length / pageSize)));
+        return ok({ plans: matching.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total: matching.length });
       }
       case "lyricWriting.read": {
         calls.lyricRead.push(input);
@@ -325,8 +502,11 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
       }
       case "planCenter.retry": {
         calls.retry.push(input);
-        runs.find(run => run.id === "fixture-run").state = "running";
-        items.find(item => item.id === "fixture-item").state = "running";
+        retryReadStart = { details: calls.runDetail.length, dashboard: calls.overview.length };
+        const attempt = stageAttempts.find(row => row.id === input.attemptId);
+        if (attempt?.state !== "failed") return failed("RECONCILE_REQUIRED");
+        runs.find(run => run.id === attempt.runId).state = "running";
+        items.find(item => item.id === attempt.itemId).state = "running";
         return ok({ id: input.attemptId });
       }
       case "planCenter.catalog":
@@ -363,19 +543,22 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
       }
       case "planCenter.read": {
         calls.read.push(input);
-        return ok(withCurrentArtist(plans.find(plan => plan.id === input.id)));
+        const plan = plans.find(row => row.id === input.id);
+        return plan ? ok(withCurrentArtist(plan)) : failed("NOT_FOUND");
       }
       case "planCenter.preview": return ok({ planRevision: plans[0].revision, summaryHash: "preview-hash", summary: {} });
       case "planCenter.run": {
         calls.run.push(input);
         if (calls.run.length <= 2) return failed("DOWNLOAD_ROOT_REQUIRED");
+        const active = runs.find(run => run.planId === input.id && blocksStart(run));
+        if (active) return failed("ACTIVE_RUN", { activeRunId: active.id });
         if (plans[0].workflow?.graph.nodes.length === 1) {
-          const run = { id: "fixture-directory-run", planId: input.id, state: "stopped", reason: "FANQIE_DOWNLOADS_EMPTY",
+          const run = { id: `fixture-directory-run-${calls.run.length}`, planId: input.id, state: "stopped", reason: "FANQIE_DOWNLOADS_EMPTY",
             source: input.source, planRevision: input.expectedRevision, snapshot: plans[0], createdAt };
           runs.push(run);
           return ok(run);
         }
-        const run = { id: "fixture-run", planId: input.id, state: "running", source: input.source,
+        const run = { id: calls.run.length === 3 ? "fixture-run" : `fixture-run-${calls.run.length}`, planId: input.id, state: "running", source: input.source,
           planRevision: input.expectedRevision, snapshot: plans[0], createdAt: "2026-11-20T08:22:00Z" };
         if (calls.run.length === 3) {
           run.state = "blocked";
@@ -413,8 +596,14 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
     calls.fanqieCatalog.push(action);
     return failed("UNEXPECTED_MANUAL_ACCOUNT_CHECK");
   });
+  await page.exposeFunction("workflowSetMode", nextMode => {
+    mode = nextMode;
+    snapshotRevision++;
+    return ok(null);
+  });
   await page.addInitScript(() => { window.rainfall = {
     call: window.workflowFixtureCall, fanqieUpload: window.workflowFanqieUpload, fanqieCatalog: window.workflowFanqieCatalog,
+    setMode: window.workflowSetMode,
   }; });
   await page.goto(url);
   await page.addStyleTag({ content: renderer.outputFiles.find(file => file.path.endsWith(".css")).text });
@@ -529,45 +718,55 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(artistDetails.getByText("同步后的歌手", { exact: true })).toBeVisible();
   await artistDetails.getByRole("button", { name: "关闭", exact: true }).click();
 
-  await row.getByRole("button", { name: "编辑", exact: true }).click();
   const editor = page.getByRole("dialog", { name: "编辑计划" });
-  await expect(editor.getByRole("button", { name: "断开连接" })).toBeVisible();
-  await editor.getByRole("button", { name: "配置AI作词", exact: true }).click();
-  await expect(editor.getByRole("spinbutton", { name: "目标评分" })).toHaveValue("92");
-  await editor.getByRole("button", { name: "配置创作中心", exact: true }).click();
-  await expect(editor.getByRole("group", { name: "创作中心节点配置", exact: true })
-    .getByRole("checkbox", { name: "生成封面", exact: true })).toBeChecked();
-  await editor.getByRole("checkbox", { name: "生成封面", exact: true }).uncheck();
-  await editor.getByLabel("歌曲生成次数").fill("3");
-  artists[0] = { ...artists[0], revision: 3, profile: { ...artists[0].profile, singer: "新歌手名" } };
-  await expect(editor.getByText("新歌手名", { exact: true }).first()).toBeVisible();
-  await expect(editor.getByLabel("歌曲生成次数")).toHaveValue("3");
-  artists[0] = { ...artists[0], revision: 4, accountId: otherFanqie.id };
-  await expect(editor.getByText("原艺人已关联到其他账号，请重新选择。", { exact: true })).toBeVisible();
-  await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeDisabled();
-  await expect(editor.getByLabel("歌曲生成次数")).toHaveValue("3");
-  const artistChoice = editor.getByLabel("艺人信息", { exact: true });
-  await artistChoice.selectOption("");
-  await artistChoice.selectOption(artist.id);
-  await expect(editor.getByText(otherFanqie.name, { exact: true })).toBeVisible();
-  await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
-  artists[0] = { ...artists[0], revision: 5, accountId: account.id };
-  await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeDisabled();
-  await artistChoice.selectOption("");
-  await artistChoice.selectOption(artist.id);
-  saving = Promise.withResolvers();
-  await editor.getByRole("button", { name: "保存计划", exact: true }).click();
-  await expect(editor.getByRole("button", { name: "正在保存…", exact: true }).locator(".loading-spinner")).toBeVisible();
-  saving.resolve();
-  saving = undefined;
-  await expect(editor).toHaveCount(0);
-  assert.equal(calls.save[1].expectedRevision, 1);
-  assert.equal(calls.save[1].plan.count, 3);
-  assert.equal(calls.save[1].plan.outputs.cover, false);
-  assert.equal(calls.save[1].plan.artistId, artist.id);
-  assert.equal(calls.save[1].plan.workflow.accountId, account.id);
-  assert.equal("artistSnapshot" in calls.save[1].plan, false);
-  assert.equal("workflowSnapshot" in calls.save[1].plan, false);
+  await t.test("the open workflow editor refreshes its selected artist without losing the draft", async () => {
+    const snapshotReadsBeforeEdit = calls.snapshotReads.length;
+    await row.getByRole("button", { name: "编辑", exact: true }).click();
+    await expect(editor.getByRole("button", { name: "断开连接" })).toBeVisible();
+    await editor.getByRole("button", { name: "配置AI作词", exact: true }).click();
+    await expect(editor.getByRole("spinbutton", { name: "目标评分" })).toHaveValue("92");
+    await editor.getByRole("button", { name: "配置创作中心", exact: true }).click();
+    await expect(editor.getByRole("group", { name: "创作中心节点配置", exact: true })
+      .getByRole("checkbox", { name: "生成封面", exact: true })).toBeChecked();
+    await editor.getByRole("checkbox", { name: "生成封面", exact: true }).uncheck();
+    await editor.getByLabel("歌曲生成次数").fill("3");
+    const artistListsBeforeRefresh = calls.artistList.length;
+    const artistReadsBeforeRefresh = calls.artistReads.length;
+    artists[0] = { ...artists[0], revision: 3, profile: { ...artists[0].profile, singer: "新歌手名" } };
+    await expect(editor.getByText("新歌手名", { exact: true }).first()).toBeVisible();
+    await expect(editor.getByLabel("歌曲生成次数")).toHaveValue("3");
+    artists[0] = { ...artists[0], revision: 4, accountId: otherFanqie.id };
+    await expect(editor.getByText("原艺人已关联到其他账号，请重新选择。", { exact: true })).toBeVisible();
+    await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeDisabled();
+    await expect(editor.getByLabel("歌曲生成次数")).toHaveValue("3");
+    assert.equal(calls.artistList.length, artistListsBeforeRefresh);
+    const refreshedArtists = calls.artistReads.slice(artistReadsBeforeRefresh);
+    assert.ok(refreshedArtists.length >= 2);
+    for (const input of refreshedArtists) assert.deepEqual(input, { id: artist.id });
+    const artistChoice = editor.getByLabel("艺人信息", { exact: true });
+    await artistChoice.selectOption("");
+    await artistChoice.selectOption(artist.id);
+    await expect(editor.getByText(otherFanqie.name, { exact: true })).toBeVisible();
+    await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
+    artists[0] = { ...artists[0], revision: 5, accountId: account.id };
+    await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeDisabled();
+    await artistChoice.selectOption("");
+    await artistChoice.selectOption(artist.id);
+    saving = Promise.withResolvers();
+    await editor.getByRole("button", { name: "保存计划", exact: true }).click();
+    await expect(editor.getByRole("button", { name: "正在保存…", exact: true }).locator(".loading-spinner")).toBeVisible();
+    saving.resolve();
+    saving = undefined;
+    await expect(editor).toHaveCount(0);
+    assert.equal(calls.snapshotReads.length, snapshotReadsBeforeEdit);
+    assert.equal(calls.save[1].expectedRevision, 1);
+    assert.equal(calls.save[1].plan.count, 3);
+    assert.equal(calls.save[1].plan.outputs.cover, false);
+    assert.equal(calls.save[1].plan.artistId, artist.id);
+    assert.equal(calls.save[1].plan.workflow.accountId, account.id);
+    assert.equal("artistSnapshot" in calls.save[1].plan, false);
+    assert.equal("workflowSnapshot" in calls.save[1].plan, false);
+  });
 
   const run = row.getByRole("button", { name: "立刻执行", exact: true });
   const confirmation = page.getByRole("dialog", { name: "立刻执行此计划？" });
@@ -659,9 +858,9 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(details.getByRole("button", { name: "停止后续步骤" })).toHaveCount(0);
   await details.getByRole("button", { name: "关闭", exact: true }).click();
   assert.equal(taskRun.state, "running");
+  taskRun.state = "completed";
   await run.click();
   await expect(run).toBeEnabled();
-  taskRun.state = "completed";
   assert.equal(calls.run[2].expectedRevision, 2);
   assert.equal(calls.run[2].summaryHash, "preview-hash");
   assert.equal(calls.run[2].source, "manual");
@@ -684,17 +883,19 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await page.mouse.click(detailClose.x, detailClose.y);
   await expect(details).toHaveCount(0);
   await page.setViewportSize(viewport);
-  await run.click();
+  const openLatestExecution = async () => {
+    await row.getByRole("button", { name: "详情", exact: true }).click();
+    await details.getByRole("button", { name: /第 2 次执行/ }).click();
+  };
   const retryConfirmation = page.getByRole("dialog", { name: "继续本次执行？", exact: true });
-  const retry = retryConfirmation.getByRole("button", { name: "采用最高分稿并继续（按服务计费）", exact: true });
-  await expect(retryConfirmation.getByText(/AI作词.*改写次数已用完/)).toBeVisible();
-  await expect(retry).toBeVisible();
-  await retryConfirmation.getByRole("button", { name: "取消", exact: true }).click();
+  await openLatestExecution();
+  await expect(result.getByText(/AI作词.*改写次数已用完/)).toBeVisible();
+  await expect(result.getByRole("button", { name: "采用最高分稿并继续（按服务计费）", exact: true })).toBeVisible();
+  await details.getByRole("button", { name: "关闭", exact: true }).click();
   assert.deepEqual(calls.retry, []);
   stageAttempts[0].reason = "LYRIC_REVIEW_INVALID";
   const retryReview = { name: "重新评分（按服务计费）", exact: true };
-  await row.getByRole("button", { name: "详情", exact: true }).click();
-  await details.getByRole("button", { name: /第 2 次执行/ }).click();
+  await openLatestExecution();
   await result.getByText("查看作词评分", { exact: true }).click();
   await expect(result.getByText("评审意见字段格式错误。", { exact: true })).toBeVisible();
   await result.getByRole("button", retryReview).click();
@@ -704,20 +905,31 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await details.getByRole("button", { name: "关闭", exact: true }).click();
   stageAttempts[0].reason = "TEXT_OUTPUT_TRUNCATED";
   const continueLyrics = { name: "继续作词（按服务计费）", exact: true };
-  await row.getByRole("button", { name: "详情", exact: true }).click();
-  await details.getByRole("button", { name: /第 2 次执行/ }).click();
+  await openLatestExecution();
   await result.getByText("查看作词评分", { exact: true }).click();
   await expect(result.getByText(/最近一次模型异常.*改写.*模型输出达到长度上限.*4096\/4096 token/)).toBeVisible();
+  const setVisibility = (state, focus = false) => page.evaluate(({ state, focus }) => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
+    document.dispatchEvent(new Event("visibilitychange"));
+    if (focus) window.dispatchEvent(new Event("focus"));
+  }, { state, focus });
+  await setVisibility("hidden");
+  const readsBeforeCancel = { details: calls.runDetail.length, dashboard: calls.overview.length };
   await result.getByRole("button", continueLyrics).click();
   await expect(retryConfirmation.getByText("从本次失败的作词步骤继续，保留已有稿件和评分。", { exact: true })).toBeVisible();
   await retryConfirmation.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(retryConfirmation).toHaveCount(0);
   assert.deepEqual(calls.retry, []);
-  await details.getByRole("button", { name: "关闭", exact: true }).click();
-  await run.click();
+  assert.deepEqual({ details: calls.runDetail.length, dashboard: calls.overview.length }, readsBeforeCancel);
+  await result.getByRole("button", continueLyrics).click();
   await retryConfirmation.getByRole("button", continueLyrics).click();
   await expect(result.getByRole("heading", { name: "第 2 次执行", exact: true })).toBeVisible();
   const stop = row.getByRole("button", { name: "停止", exact: true });
   await expect(stop).toBeEnabled();
+  assert.deepEqual(calls.runDetail.slice(retryReadStart.details), [{ runId: "fixture-run" }]);
+  assert.equal(calls.overview.length - retryReadStart.dashboard, 1);
+  await expect(result.getByText(/执行中 · 配置快照 v2/)).toBeVisible();
+  await setVisibility("visible");
   await expect(run).toHaveCount(0);
   assert.deepEqual(calls.retry, [{ attemptId: "fixture-lyric-attempt" }]);
   assert.equal(calls.run.length, 3);
@@ -753,10 +965,16 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await details.getByRole("button", { name: "关闭", exact: true }).click();
   await run.click();
   await expect(result.getByRole("heading", { name: "第 2 次执行", exact: true })).toBeVisible();
-  await expect(result.getByText(/结果未知，待对账.*fixture-music-receipt/)).toBeVisible();
+  await expect(details.getByRole("alert")).toHaveText("该计划已有未结束的执行");
+  await expect(result.getByText(/提交音乐生成.*请求可能已发送.*请核对原供应商任务/)).toBeVisible();
+  const unknownStage = result.locator(".plan-stage-row").filter({ hasText: "提交音乐生成" });
+  await expect(unknownStage.getByRole("button", { name: "核对生成回执", exact: true })).toBeVisible();
+  await expect(unknownStage.getByRole("button", { name: /重试/ })).toHaveCount(0);
   await expect(retryConfirmation).toHaveCount(0);
   assert.deepEqual(calls.retry, [{ attemptId: "fixture-lyric-attempt" }]);
-  assert.equal(calls.run.length, 3);
+  assert.equal(calls.run.length, 4);
+  assert.deepEqual(runs.filter(run => run.planId === plan.id && run.source !== "publication_task").map(run => run.id),
+    ["previous-run", "fixture-run"]);
   await details.getByRole("button", { name: "关闭", exact: true }).click();
 
   stageAttempts.pop();
@@ -766,6 +984,15 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(remove).toBeEnabled();
   await expect(details.getByRole("button", { name: "删除", exact: true })).toBeEnabled();
   await details.getByRole("button", { name: "关闭", exact: true }).click();
+  await run.click();
+  await expect(result.getByRole("heading", { name: "第 3 次执行", exact: true })).toBeVisible();
+  assert.equal(calls.run.length, 5);
+  assert.notEqual(calls.run[4].requestId, calls.run[2].requestId);
+  assert.equal(runs.at(-1).id, "fixture-run-5");
+  assert.deepEqual(calls.retry, [{ attemptId: "fixture-lyric-attempt" }]);
+  await details.getByRole("button", { name: "关闭", exact: true }).click();
+  await stop.click();
+  await expect(row.getByText("已停止本次", { exact: true })).toBeVisible();
   await remove.click();
   const deletion = page.getByRole("dialog", { name: "删除计划？" });
   await expect(deletion).toBeVisible();
@@ -782,6 +1009,8 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await page.getByRole("button", { name: "＋ 新建计划", exact: true }).click();
   const future = palette.getByRole("button", { name: "新增生成平台", exact: true });
   await expect(future).toHaveCount(0);
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  const snapshotsBeforeCatalog = calls.snapshotReads.filter(method => method === "snapshot").length;
   platformWorkflow = {
     nodes: [
       { id: "lyrics", label: "AI作词", kind: "lyrics", available: true },
@@ -801,6 +1030,11 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
     ],
     defaults: { text: "doubao-text", music: "pule-music" },
   };
+  snapshotRevision++;
+  await navigation.getByRole("button", { name: "创作中心", exact: true }).click();
+  await expect.poll(() => calls.snapshotReads.filter(method => method === "snapshot").length).toBeGreaterThan(snapshotsBeforeCatalog);
+  await planCenter.click();
+  await page.getByRole("button", { name: "＋ 新建计划", exact: true }).click();
   await expect(future).toBeEnabled();
   await expect(palette.getByRole("button", { name: "网易云音乐", exact: true })).toBeDisabled();
   await dialog.getByLabel("名称", { exact: true }).fill("直连发布流程");
@@ -894,7 +1128,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   assert.equal(graphPlan.workflow.accountId, fanqie.id);
   assert.equal(graphPlan.workflow.maxRewrites, 2);
   assert.equal(graphPlan.workflow.targetScore, undefined);
-  assert.deepEqual(graphPlan.workflow.browserMusic, { provider: "yourmusic", accountId: account.id,
+  assert.deepEqual(graphPlan.workflow.browserMusic, { provider: "yourmusic", creationMode: "custom", accountId: account.id,
     coverImage: { providerId: "doubao_image", profileId: "ark-cover", modelId: "doubao-seedream-5-0-pro-260628" },
     inputs: { title: "alternateTitle", alternateTitle: "style", style: "style", lyrics: "alternateTitle" } });
   assert.equal(graphPlan.songType, "instrumental");
@@ -909,6 +1143,10 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await graphRow.getByRole("button", { name: "编辑", exact: true }).click();
   await expect(editor.getByLabel("发布平台", { exact: true })).toHaveValue("fanqie");
   await expect(editor.getByLabel("发布账号", { exact: true })).toHaveValue(fanqie.id);
+  await expect.poll(() => calls.artistList.at(-1)).toEqual({ accountId: fanqie.id });
+  await expect(editor.getByLabel("艺人信息", { exact: true }).locator("option"))
+    .toHaveText(["选择艺人", fanqieArtist.name, instrumental.name]);
+  await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
   await editor.getByRole("button", { name: "配置谱乐 AI" }).click();
   await expect(editor.getByLabel("歌名", { exact: true })).toHaveValue("alternateTitle");
   await expect(editor.getByRole("group", { name: "艺人资料", exact: true })).toContainText("纯音乐");
@@ -922,9 +1160,12 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(editor.getByLabel("汽水音乐发布账号")).toHaveValue(otherQishui.id);
   await editor.getByRole("button", { name: "配置番茄音乐" }).click();
   const savedFanqieSettings = editor.getByRole("group", { name: "番茄音乐节点配置", exact: true });
-  await expect(savedFanqieSettings.getByRole("spinbutton", { name: "每批上传上限" })).toHaveValue("1");
+  const savedBatchLimit = savedFanqieSettings.getByRole("spinbutton", { name: "每批上传上限" });
+  await expect(savedBatchLimit).toHaveValue("1");
   await expect(savedFanqieSettings.getByRole("combobox", { name: "是否签约" })).toHaveValue("false");
-  await savedFanqieSettings.getByRole("spinbutton", { name: "每批上传上限" }).fill("101");
+  await savedBatchLimit.fill("200");
+  await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
+  await savedBatchLimit.fill("201");
   await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeDisabled();
   await expect(editor.locator(".plan-workflow-edges path[marker-end]")).toHaveCount(3);
   await editor.getByRole("button", { name: "取消", exact: true }).click();
@@ -951,7 +1192,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   assert.equal(savedLocal.artistId, "");
   assert.equal(savedLocal.routing, undefined);
   await table.getByRole("row", { name: /本地发布计划/ }).getByRole("button", { name: "立刻执行", exact: true }).click();
-  await expect(details.getByText("下载目录中没有可上传的歌曲，本次已停止")).toBeVisible();
+  await expect(details.getByText("下载目录中没有识别到可用音频，本次已停止", { exact: true })).toBeVisible();
   await expect(confirmation).toHaveCount(0);
   assert.equal(calls.run.at(-1).confirmGeneration, undefined);
   assert.equal(calls.run.at(-1).confirmPublication, true);
@@ -989,7 +1230,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await save.click();
   const sunoPlan = calls.save.at(-1).plan;
   assert.equal(sunoPlan.music.route, "suno_cn_browser");
-  assert.deepEqual(sunoPlan.workflow.browserMusic, { provider: "suno_cn", accountId: sunoAccount.id,
+  assert.deepEqual(sunoPlan.workflow.browserMusic, { provider: "suno_cn", creationMode: "custom", accountId: sunoAccount.id,
     coverImage: { providerId: "doubao_image", modelId: "doubao-seedream-5-0-pro-260628", profileId: "ark-cover" },
     inputs: { title: "title", alternateTitle: "alternateTitle", style: "style", lyrics: "lyrics" } });
   await table.getByRole("row", { name: /苏诺双歌手计划/u }).getByRole("button", { name: "编辑", exact: true }).click();
@@ -1030,8 +1271,9 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await artistDetails.getByRole("button", { name: "关闭", exact: true }).click();
 
   // Exercise the task editor's write-enabled UI against the same isolated RPC fixture.
-  mode = "production";
-  await expect(page.getByRole("combobox", { name: "工作区模式" })).toHaveValue("production");
+  const workspaceMode = page.getByRole("combobox", { name: "工作区模式" });
+  await workspaceMode.selectOption("production");
+  await expect(workspaceMode).toHaveValue("production");
   await navigation.getByRole("button", { name: "任务中心", exact: true }).click();
   await page.getByRole("button", { name: "＋ 新建任务", exact: true }).click();
   await page.getByRole("button", { name: "选择关联计划", exact: true }).click();
@@ -1042,12 +1284,26 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(matchingPlan).toBeVisible();
   await expect(planPicker.getByText(updatedSinger, { exact: true })).toBeVisible();
   await matchingPlan.check();
+  const selectedPlanId = plans[0].id;
+  const readsBeforePickerFocus = calls.pickerReads.length;
+  const snapshotsBeforePickerFocus = calls.snapshotReads.length;
+  const legacyReadsBeforePickerFocus = calls.legacyReads.length;
   const index = artists.findIndex(row => row.id === instrumental.id);
   const newerName = "另一窗口保存的艺人";
   artists[index] = { ...artists[index], name: newerName, revision: artists[index].revision + 1 };
-  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await setVisibility("hidden");
+  assert.equal(calls.pickerReads.length, readsBeforePickerFocus);
+  await setVisibility("visible", true);
   await expect(planPicker.getByRole("region", { name: "执行顺序" }).getByText(newerName, { exact: true })).toBeVisible();
   await expect(planSearch).toHaveValue(updatedSinger);
+  await expect(planPicker.getByText("没有匹配的计划。", { exact: true })).toBeVisible();
+  const pickerRefreshes = calls.pickerReads.slice(readsBeforePickerFocus);
+  assert.equal(pickerRefreshes.length, 2);
+  assert.deepEqual(pickerRefreshes.find(read => read.method === "publicationTasks.plansPage")?.input,
+    { query: updatedSinger, page: 1, pageSize: 50 });
+  assert.deepEqual(pickerRefreshes.find(read => read.method === "publicationTasks.plansByIds")?.input, { ids: [selectedPlanId] });
+  assert.equal(calls.snapshotReads.length, snapshotsBeforePickerFocus);
+  assert.equal(calls.legacyReads.length, legacyReadsBeforePickerFocus);
   await planSearch.clear();
   await expect(matchingPlan).toBeChecked();
   assert.deepEqual(pageErrors, []);

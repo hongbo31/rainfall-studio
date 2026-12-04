@@ -103,10 +103,9 @@ export class DotDeliveryStore {
   }
   receipts(): DotDeliveryReceipt[] {
     return this.repo
-      .all("settings")
+      .settingsByPrefix(receiptPrefix)
       .filter(
         (row) =>
-          row.id.startsWith(receiptPrefix) &&
           row.channelId === this.channel.id &&
           row.workspaceId === this.channel.workspaceId &&
           row.receipt &&
@@ -133,8 +132,7 @@ export class DotDeliveryStore {
         // Match the existing legacy association rule: a revision alone cannot
         // disambiguate an identity reused across historical requests.
         const owners = this.repo
-          .all("settings")
-          .filter((row) => row.id.startsWith(planDotRequestPrefix))
+          .planDotRequestsByExternalItems([item.externalItemId])
           .map((row) => row.request)
           .filter(
             (r) =>
@@ -277,9 +275,7 @@ export class DotDeliveryStore {
           asset.metadata.height !== image.height
         )
           throw Error("DOT_DELIVERY_ASSET_MISMATCH");
-        const matches = this.repo
-          .all("assets")
-          .filter((row) => row.sha256 === asset.sha256);
+        const matches = this.repo.assetsBySha256(asset.sha256);
         const idMatch = this.repo.maybe("assets", asset.id);
         if (
           (idMatch && idMatch.sha256 !== asset.sha256) ||

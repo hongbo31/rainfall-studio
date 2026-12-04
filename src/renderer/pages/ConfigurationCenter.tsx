@@ -7,11 +7,13 @@ import FirstSetup from "../components/FirstSetup";
 import ThemeSettings from "../components/ThemeSettings";
 import PublicationDiagnostics from "./PublicationDiagnostics";
 import SoftwareUpdateSettings from "../components/SoftwareUpdateSettings";
+import AutomationBrowserSettings from "../components/AutomationBrowserSettings";
 
 const categories = [
   ["models", "模型 API"],
   ["prompts", "提示词管理"],
   ["inbox", "下载目录"],
+  ["automation", "浏览器自动化"],
   ["diagnostics", "诊断与历史"],
   ["appearance", "外观"],
   ["update", "客户端更新"],
@@ -55,9 +57,7 @@ export default function ConfigurationCenter({
         title="配置中心"
         action={<button onClick={() => go("publish")}>返回任务中心</button>}
       />
-      {category !== "appearance" && category !== "update" && <details className="configuration-guide"><summary>首次使用引导</summary><FirstSetup
-        onModels={() => setCategory("models")}
-      /></details>}
+      {category !== "appearance" && category !== "update" && category !== "automation" && <FirstSetup onModels={() => setCategory("models")} />}
       <div className="configuration-tabs" role="tablist" aria-label="配置分类">
         {categories.map(([id, title]) => (
           <button
@@ -83,7 +83,7 @@ export default function ConfigurationCenter({
         id={"category-panel-" + category}
         aria-labelledby={"category-" + category}
       >
-        {category === "update" ? <SoftwareUpdateSettings /> : category === "appearance" ? <ThemeSettings /> : category === "models" ? (
+        {category === "automation" ? <AutomationBrowserSettings /> : category === "update" ? <SoftwareUpdateSettings /> : category === "appearance" ? <ThemeSettings /> : category === "models" ? (
           <ApiSettings compact />
         ) : category === "prompts" ? (
           <PromptLibrary key={data.mode} />

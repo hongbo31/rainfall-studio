@@ -3,6 +3,7 @@ import type {FanqieCatalogReport} from '../../shared/fanqie-catalog';
 import {checkFanqieNewUpload} from '../../shared/fanqie-catalog';
 import type {FanqieAuthorizationResult} from '../../shared/fanqie';
 import {fanqieScope} from '../fanqie-accounts';
+import {rendererQueryRpcKey,scheduleRendererQuery} from '../query-scheduler';
 
 export default function FanqieCatalogPanel({mode, accountId, selectedTitles = []}: {mode: string; accountId?:string; selectedTitles?: string[]}) {
   const scope = fanqieScope(accountId);
@@ -14,14 +15,16 @@ export default function FanqieCatalogPanel({mode, accountId, selectedTitles = []
   const epoch = useRef(0);
   useEffect(() => {
     const current = ++epoch.current; setAuthorizationIds([]); setReport(null); setError(''); setConnected(false); setBusy(false);
-    if (mode === 'production' && window.rainfall?.fanqieCatalog) void window.rainfall.fanqieCatalog('status',scope).then(r => {
+    if (mode === 'production' && window.rainfall?.fanqieCatalog) void scheduleRendererQuery(rendererQueryRpcKey('production','fanqieCatalog.status',scope),
+      () => window.rainfall.fanqieCatalog('status',scope)).promise.then(r => {
       if (current === epoch.current && r.ok) {setConnected(r.value.connected); setReport(r.value.report);}
     }).catch(() => {});
     return () => {++epoch.current;};
   }, [mode,accountId]);
   useEffect(() => {
     if (!busy) return; const current = epoch.current;
-    const timer = setInterval(() => {void window.rainfall.fanqieCatalog('status',scope).then(r => {
+    const timer = setInterval(() => {void scheduleRendererQuery(rendererQueryRpcKey('production','fanqieCatalog.status',scope),
+      () => window.rainfall.fanqieCatalog('status',scope), true).promise.then(r => {
       if (current === epoch.current && r.ok) setProgress(r.value.progress ?? '');
     }).catch(() => {});}, 1000);
     return () => clearInterval(timer);
@@ -76,7 +79,7 @@ export default function FanqieCatalogPanel({mode, accountId, selectedTitles = []
       <small>读取于 {new Date(report.observedAt).toLocaleString()}；待授权表示尚未签约。</small>
       {selectedTitles.map(title => {
         const check = checkFanqieNewUpload(report, title);
-        return <p key={title} role="status">{title}：{check.matches.length ? '已有同名记录，请勿重复上传' : check.allowed ? '本次完整列表中未发现同名作品' : '列表未读全，暂不能排除重复'}</p>;
+        return <p key={title} role="status">{title}：{!check.allowed?'列表未读全，暂不能开始上传':check.matches.length?'官网已有同名记录；歌名相同不代表音频相同，可以继续上传':'目录读取完整，可以上传'}</p>;
       })}
     </>}
   </section>;

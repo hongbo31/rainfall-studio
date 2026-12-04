@@ -1,11 +1,12 @@
 import {assertWorkIdentityWrite} from './plan-identity';
 import fs from 'node:fs';
 import path from 'node:path';
+import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {Studio} from './studio';
 import type {Row} from './database';
 import {hash} from './database';
-import {digest} from './assets';
+import {digest,digestAsync} from './assets';
 import {inspectPcmWav} from '../shared/pcm-wav';
 import {cleanLyricText} from '../shared/tme-lyrics';
 import {TmeAiPrepareMetadataSchema} from '../shared/tme-ai-prepare';
@@ -14,13 +15,16 @@ import type {PlanAlbumBinding} from '../shared/plan-albums';
 import {CenterStore} from './plan-center/storage';
 import {planPublicationMaterialFingerprint} from './plan-center-publication';
 import {publicationOwnerActive} from './publication-tasks';
+import type {PlanArchiveCheckpoint} from './download-archive';
+import {preparePublicationFileVerification,publicationFileIdentity} from './publication-file-verification';
 
 /** Rechecked at each new Core write claim; read-only inspection and original receipts do not call this gate. */
 export function verifyPlanTmeAppendWrite(s:Studio,grant:{workId:string;publicationTaskId?:string;accountId?:string;identity:{subjectHash:string};existingAlbum?:{albumId?:string;bindingId?:string}},prepareJobId?:string){
  assertWorkIdentityWrite(s,grant);
  const task=grant.publicationTaskId?s.repo.maybe('settings','unified-publication:v1:'+grant.publicationTaskId)?.value:undefined;
  if(!publicationOwnerActive(s.repo,task?.publicationRunId))throw Error('STOP_REQUESTED');
- const links=s.all('settings').filter(r=>r.id.startsWith('plan-publication:v1:')).map(r=>r.value).filter(l=>l.workId===grant.workId&&(!grant.publicationTaskId||l.publicationTaskId===grant.publicationTaskId));
+ const links=(grant.publicationTaskId?s.repo.planPublicationLinksByTaskIds([grant.publicationTaskId]):
+  s.repo.settingsByPrefix('plan-publication:v1:',{path:'$.value.workId',values:[grant.workId]})).map(r=>r.value).filter(l=>l.workId===grant.workId);
  if(!links.length)return; // Existing standalone/legacy queue intents have no PlanCenter owner.
  if(!grant.publicationTaskId||!grant.accountId||typeof s.planAlbumService!=='function')throw Error('ALBUM_APPEND_TASK_SCOPE');
  if(!task||task.workId!==grant.workId||task.accountId!==grant.accountId||s.repo.maybe('accounts',grant.accountId)?.remoteSubject!==grant.identity.subjectHash)throw Error('ALBUM_APPEND_TASK_SCOPE');
@@ -30,20 +34,29 @@ export function verifyPlanTmeAppendWrite(s:Studio,grant:{workId:string;publicati
   const link=matches[0],run=store.get('run',link.runId);if(!run)throw Error('ALBUM_APPEND_RUN_SCOPE');
   if(run.stopRequested||['stopping','stopped','failed','completed'].includes(run.state))throw Error('STOP_REQUESTED');
   const plan=store.get('plan',run.planId);if(!plan||plan.revision!==run.planRevision)throw Error('PLAN_REVISION_CHANGED');
-  const op=service.status().operations.find(o=>o.kind==='append'&&o.runId===run.id&&o.publicationTaskId===task.id&&o.scope.accountId===grant.accountId&&o.scope.accountFingerprint===grant.identity.subjectHash&&(['qqmusic','kugou'].includes(o.scope.platform)));
+  const op=service.appendsForRun(run.id).find(o=>o.publicationTaskId===task.id&&o.scope.accountId===grant.accountId&&o.scope.accountFingerprint===grant.identity.subjectHash&&(['qqmusic','kugou'].includes(o.scope.platform)));
   if(!op||op.state!=='dispatching'||!op.authorizationHash)throw Error('ALBUM_APPEND_NOT_CLAIMED');
   const item=store.get('item',op.itemId!);if(!item||item.runId!==run.id||item.workId!==task.workId||link.itemId!==item.id||link.albumOperationId&&link.albumOperationId!==op.id)throw Error('ALBUM_APPEND_ITEM_SCOPE');
   const bound=service.bindingForRun({runId:run.id,platform,accountId:grant.accountId});
   if(!bound||link.albumBindingId!==bound.id||bound.albumId!==op.albumId||grant.existingAlbum?.albumId!==bound.albumId||bound.scope.accountFingerprint!==grant.identity.subjectHash)throw Error('ALBUM_APPEND_BINDING_SCOPE');
   if(op.prepareJobId&&op.prepareJobId!==prepareJobId||task.prepareJobId&&prepareJobId&&task.prepareJobId!==prepareJobId)throw Error('ALBUM_APPEND_PREPARATION_SCOPE');
-  if(planPublicationMaterialFingerprint(s,run,item)!==op.materialFingerprint)throw Error('ALBUM_APPEND_MATERIALS_CHANGED');
-  if(service.preview({operationId:op.id}).summaryHash!==op.authorizationHash)throw Error('ALBUM_APPEND_AUTHORIZATION_STALE');
+  const fingerprint=planPublicationMaterialFingerprint(s,run,item);
+  if(fingerprint!==op.materialFingerprint)throw Error('ALBUM_APPEND_MATERIALS_CHANGED');
+  const preview=service.preview({operationId:op.id},(runId,itemId)=>{
+   if(runId!==run.id||itemId!==item.id)throw Error('ALBUM_APPEND_ITEM_SCOPE');
+   return fingerprint;
+  });
+  if(preview.summaryHash!==op.authorizationHash)throw Error('ALBUM_APPEND_AUTHORIZATION_STALE');
  }
 }
 
 /** Resolve every TME target of this exact task. This overlay is never saved to Work/defaults. */
 export function resolvePlanTmeAlbumBinding(s:Studio,tasks:Row[],accountId?:string){
- const links=s.all('settings').filter(r=>r.id.startsWith('plan-publication:v1:')).map(r=>r.value);
+ const links=typeof s.repo.planPublicationLinksByTaskIds==='function'
+  ?s.repo.planPublicationLinksByTaskIds(tasks.map(row=>row.value.id)).map(r=>r.value)
+  :typeof s.repo.settingsByPrefix==='function'
+  ?s.repo.settingsByPrefix('plan-publication:v1:').map(r=>r.value)
+  :s.all('settings').filter(r=>r.id.startsWith('plan-publication:v1:')).map(r=>r.value);
  const bindings:PlanAlbumBinding[]=[];
  for(const row of tasks){
   const task=row.value,taskLinks=links.filter(l=>l.publicationTaskId===task.id);
@@ -66,8 +79,100 @@ export function resolvePlanTmeAlbumBinding(s:Studio,tasks:Row[],accountId?:strin
 
 /** Local, current material resolution. This is not a grant or platform authorization. */
 export const TmeAiScopeInputSchema=z.strictObject({workId:z.uuid(),publicationTaskId:z.uuid().optional(),accountId:z.uuid().optional(),createDerivative:z.boolean().optional()});
-export function resolveTmeAiPrepareScope(s:Studio,input:z.input<typeof TmeAiScopeInputSchema>){
+export function resolveTmeAiPrepareScope(s:Studio,input:z.input<typeof TmeAiScopeInputSchema>,fileDigest=digest,readPcm=inspectPcmWav){
  const i=TmeAiScopeInputSchema.parse(input);
+ const {scope,missingDerivative}=inspectScope(s,i,fileDigest,readPcm);
+ if(i.createDerivative&&missingDerivative){
+  const {source,file}=missingDerivative,dir=path.dirname(file);
+  assertOutputAncestors(dir);
+  fs.mkdirSync(dir,{recursive:true});
+  fs.copyFileSync(source,file,fs.constants.COPYFILE_EXCL);
+  verifyDerivative(file,source,scope.upload.sha256,fileDigest,readPcm);
+ }
+ return scope;
+}
+
+function verifyDerivative(file:string,source:string,sha256:string,fileDigest:typeof digest,readPcm:typeof inspectPcmWav){
+ if(fs.lstatSync(file).isSymbolicLink()||!fs.statSync(file).isFile()||fs.realpathSync(file)===fs.realpathSync(source)||fileDigest(file)!==sha256)throw Error('UPLOAD_PATH_SCOPE');
+ readPcm(file);
+}
+
+function assertOutputAncestors(dir:string){
+ for(let p=dir;p!==path.dirname(p);p=path.dirname(p)){
+  const info=fs.lstatSync(p,{throwIfNoEntry:false});
+  if(info&&!info.isDirectory())throw Error('UPLOAD_PATH_SCOPE');
+ }
+}
+
+function outputDirectoryIdentity(dir:string){
+ assertOutputAncestors(dir);
+ const info=fs.lstatSync(dir,{bigint:true,throwIfNoEntry:false});
+ return info?hash([fs.realpathSync.native(dir),String(info.dev),String(info.ino)]):null;
+}
+
+function sameOutputDirectory(dir:string,identity:string){
+ try{return outputDirectoryIdentity(dir)===identity;}
+ catch{return false;}
+}
+
+export async function resolveTmeAiPrepareScopeAsync(s:Studio,input:unknown,checkpoint:PlanArchiveCheckpoint){
+ const i=TmeAiScopeInputSchema.parse(input);
+ const inspect=(view:Studio,fileDigest:typeof digest,readPcm:typeof inspectPcmWav)=>inspectScope(view,i,fileDigest,readPcm);
+ const proof=await preparePublicationFileVerification(s,checkpoint,inspect);
+ const expected=proof.initial;
+ const assertScope=(fresh:typeof expected)=>{
+  if(fresh.materialStamp!==expected.materialStamp)throw Error('PUBLICATION_PREPARATION_CHANGED');
+  return fresh.scope;
+ };
+ const missing=expected.missingDerivative;
+ if(!i.createDerivative||!missing)return checkpoint(()=>assertScope(proof.recheck()));
+
+ const {source,file}=missing,dir=path.dirname(file);
+ const readExisting=async ()=>{
+  const existing=await preparePublicationFileVerification(s,checkpoint,inspect);
+  return checkpoint(()=>{
+   const fresh=existing.recheck();
+   if(fresh.missingDerivative)throw Error('PUBLICATION_PREPARATION_CHANGED');
+   return assertScope(fresh);
+  });
+ };
+ const directory=await checkpoint(()=>{
+  if(fs.lstatSync(file,{throwIfNoEntry:false}))return null;
+  assertScope(proof.recheck());
+  assertOutputAncestors(dir);
+  fs.mkdirSync(dir,{recursive:true});
+  return outputDirectoryIdentity(dir);
+ });
+ if(!directory)return readExisting();
+
+ const temporary=path.join(dir,`.${randomUUID()}.wav.tmp`);
+ let removeTemporary=true;
+ try{
+  try{await fs.promises.copyFile(source,temporary,fs.constants.COPYFILE_EXCL);}
+  catch(error){if((error as NodeJS.ErrnoException).code==='EEXIST')removeTemporary=false;throw error;}
+  const stamp=hash(publicationFileIdentity(temporary));
+  if(await digestAsync(temporary)!==expected.scope.upload.sha256)throw Error('UPLOAD_PATH_SCOPE');
+  const committed=await checkpoint(()=>{
+   if(!sameOutputDirectory(dir,directory))throw Error('PUBLICATION_PREPARATION_CHANGED');
+   if(fs.lstatSync(file,{throwIfNoEntry:false}))return false;
+   assertScope(proof.recheck());
+   if(hash(publicationFileIdentity(temporary))!==stamp)throw Error('PUBLICATION_PREPARATION_CHANGED');
+   try{fs.linkSync(temporary,file);}
+   catch(error){if((error as NodeJS.ErrnoException).code==='EEXIST')return false;throw error;}
+   // Publish the complete file without replacing a competing writer's result.
+   // Remove the staging name before the next checkpoint can observe its inode.
+   fs.unlinkSync(temporary);
+   removeTemporary=false;
+   return true;
+  });
+  if(committed)return expected.scope;
+ }finally{
+  if(removeTemporary&&sameOutputDirectory(dir,directory))await fs.promises.rm(temporary,{force:true});
+ }
+ return readExisting();
+}
+
+function inspectScope(s:Studio,i:z.output<typeof TmeAiScopeInputSchema>,fileDigest:typeof digest,readPcm:typeof inspectPcmWav){
  if(s.mode!=='production')throw Error('PRODUCTION_REQUIRED');
  const w=s.get('works',i.workId);
  if(w.ai&&!['generated','assisted'].includes(w.ai))throw Error('AI_PREPARATION_NOT_APPLICABLE');
@@ -84,7 +189,10 @@ export function resolveTmeAiPrepareScope(s:Studio,input:z.input<typeof TmeAiScop
  if(w.isCover===true||f.isCover===true)throw Error('AI_COVER_UPLOAD_NOT_ALLOWED');
  // Read stored defaults only. Never initialize settings during inspection.
  let c=s.repo.maybe('settings','simple-publishing:platform:v1:qqmusic')?.value??s.repo.maybe('settings','simple-publishing:platform:v1:kugou')?.value??{};
- let tasks=s.all('settings').filter(r=>r.id.startsWith('unified-publication:v1:')&&r.value?.workId===w.id&&r.value.targets?.some((t:string)=>['qqmusic','kugou'].includes(t))&&!['reviewing','published','rejected'].includes(r.value.state));
+ const publicationRows=typeof s.repo.unifiedPublicationRowsForWorks==='function'
+  ?s.repo.unifiedPublicationRowsForWorks([w.id])
+  :s.all('settings').filter(r=>r.id.startsWith('unified-publication:v1:')&&r.value?.workId===w.id).map(value=>({value}));
+ let tasks=publicationRows.filter(r=>r.value.targets?.some((t:string)=>['qqmusic','kugou'].includes(t))&&!['reviewing','published','rejected'].includes(r.value.state));
  if(i.publicationTaskId){
   const selected=s.repo.maybe('settings','unified-publication:v1:'+i.publicationTaskId)?.value;
   if(!selected||selected.workId!==w.id||!selected.targets?.some((t:string)=>['qqmusic','kugou'].includes(t)))throw Error('PUBLICATION_TASK_SCOPE');
@@ -98,7 +206,8 @@ export function resolveTmeAiPrepareScope(s:Studio,input:z.input<typeof TmeAiScop
  const accounts=taskAccounts.length?taskAccounts:configuredAccounts;
  if(accounts.length>1)throw Error('ACCOUNT_SCOPE_AMBIGUOUS');
  const accountId=accounts[0];if(i.accountId&&accountId!==i.accountId)throw Error('PREPARATION_ACCOUNT_SCOPE');
- if(accountId){const account=s.repo.maybe('accounts',accountId);if(!account||!['tme','qqmusic','kugou'].includes(account.provider))throw Error('TARGET_ACCOUNT_MISMATCH')}
+ const account=accountId?s.repo.maybe('accounts',accountId):undefined;
+ if(accountId&&(!account||!['tme','qqmusic','kugou'].includes(account.provider)))throw Error('TARGET_ACCOUNT_MISMATCH');
  const albumBinding=resolvePlanTmeAlbumBinding(s,tasks,accountId);
  const artistId=w.artistId??c.artistId,artist=artistId?s.repo.maybe('artists',artistId):undefined;
  const text=(key:string,fallback?:unknown)=>typeof f[key]==='string'&&f[key].trim()?f[key]:typeof w[key]==='string'&&w[key].trim()?w[key]:fallback;
@@ -114,24 +223,22 @@ export function resolveTmeAiPrepareScope(s:Studio,input:z.input<typeof TmeAiScop
  const lyrics=cleanLyricText(w.lyrics??'').cleaned;if(!lyrics.trim())throw Error('LYRICS_REQUIRED');
  const attached=new Set([...(w.assetHistory??[]),...(w.audioVersions??[]).map((v:Row)=>v.assetId)]);
  let uploadPath:string|undefined,uploadHash:string|undefined;
- for(const a of s.all('assets').filter(a=>attached.has(a.id)&&a.id!==audio.id&&a.kind==='audio'&&(a.parentId===audio.id||a.sourceAudioAssetId===audio.id||a.derivedFromSha256===audio.sha256))){
+ let missingDerivative:{source:string;file:string}|undefined;
+ for(const a of s.repo.assetsByIds([...attached]).filter(a=>a.id!==audio.id&&a.kind==='audio'&&(a.parentId===audio.id||a.sourceAudioAssetId===audio.id||a.derivedFromSha256===audio.sha256))){
   const file=s.locate(a.id).file;
   if(fs.realpathSync(file)===fs.realpathSync(source))continue;
-  try{inspectPcmWav(file)}catch{continue}
+  try{readPcm(file)}catch{continue}
   uploadPath=file;uploadHash=a.sha256;break;
  }
  if(!uploadPath){
   // Only a byte-for-byte copy of already valid PCM is supported here; no encoding/network.
-  inspectPcmWav(source);
+  readPcm(source);
   const dir=path.join(s.root,'prepared','tme-ai',w.id),file=path.join(dir,audio.sha256+'.wav');
-  const check=()=>{if(fs.lstatSync(file).isSymbolicLink()||!fs.statSync(file).isFile()||fs.realpathSync(file)===fs.realpathSync(source)||digest(file)!==audio.sha256)throw Error('UPLOAD_PATH_SCOPE');inspectPcmWav(file)};
-  if(fs.existsSync(file))check();
-  else if(i.createDerivative){
-   // Refuse symlinked output ancestors before writing local material.
-   for(let p=dir;p!==path.dirname(p);p=path.dirname(p))if(fs.existsSync(p)&&fs.lstatSync(p).isSymbolicLink())throw Error('UPLOAD_PATH_SCOPE');
-   fs.mkdirSync(dir,{recursive:true});fs.copyFileSync(source,file,fs.constants.COPYFILE_EXCL);check();
-  }
+  if(fs.lstatSync(file,{throwIfNoEntry:false}))verifyDerivative(file,source,audio.sha256,fileDigest,readPcm);
+  else missingDerivative={source,file};
   uploadPath=file;uploadHash=audio.sha256;
  }
- return{workId:w.id,...(i.publicationTaskId?{publicationTaskId:i.publicationTaskId}:{}),...(accountId?{accountId}:{}),variant,prepareOnly:true,sourceAudio:{assetId:audio.id,sha256:audio.sha256,variant},upload:{path:uploadPath,sha256:uploadHash!,format:'pcm_wav' as const,derivedFromSha256:audio.sha256},cover:{assetId:cover.id,sha256:cover.sha256},lyricsHash:hash(lyrics),metadata,...(metadata.albumMode==='existing'?{existingAlbum:{title:metadata.albumTitle,...(albumBinding?{albumId:albumBinding.albumId,bindingId:albumBinding.id}:{})}}:{})};
+ const scope={workId:w.id,...(i.publicationTaskId?{publicationTaskId:i.publicationTaskId}:{}),...(accountId?{accountId}:{}),variant,prepareOnly:true,sourceAudio:{assetId:audio.id,sha256:audio.sha256,variant},upload:{path:uploadPath,sha256:uploadHash!,format:'pcm_wav' as const,derivedFromSha256:audio.sha256},cover:{assetId:cover.id,sha256:cover.sha256},lyricsHash:hash(lyrics),metadata,...(metadata.albumMode==='existing'?{existingAlbum:{title:metadata.albumTitle,...(albumBinding?{albumId:albumBinding.albumId,bindingId:albumBinding.id}:{})}}:{})};
+ const materialStamp=hash([scope,w.revision,tasks.map(r=>r.value),account?.remoteSubject,albumBinding?.updatedAt]);
+ return{scope,missingDerivative,materialStamp};
 }

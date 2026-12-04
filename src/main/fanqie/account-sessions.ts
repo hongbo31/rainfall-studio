@@ -9,7 +9,7 @@ import {
 } from "../../shared/platform-accounts";
 import { accountBrowserDirectory, scopedDirectory } from "../browser-accounts";
 import { FanqieCatalogSession } from "./catalog-session";
-import { FanqieUploadBroker } from "./upload-broker";
+import { FanqieUploadBroker, type PreparedFolderReference } from "./upload-broker";
 
 const accountKey = z.string().regex(/^[a-f0-9]{64}$/);
 const pinsSchema = z.record(z.uuid(), accountKey);
@@ -33,7 +33,7 @@ type AccountSessionOptions = Pick<
   UploadOptions,
   "root" | "available" | "generation" | "work" | "pickBundle" | "trashDownload" | "openDiagnostics"
 > &
-  Pick<CatalogOptions, "launch" | "account" | "catalog" | "artists"> & {
+  Pick<CatalogOptions, "launch" | "account" | "catalog" | "artists" | "getBrowserMode"> & {
     downloads?: (accountId: string, scope?: FanqieDownloadScope) => Promise<FanqieDownloadArchive>;
   };
 
@@ -47,6 +47,56 @@ export class FanqieAccountSessions {
   private cleaning = false;
 
   constructor(private readonly options: AccountSessionOptions) {}
+
+  pinnedAccountKey(accountId: string) {
+    PlatformAccountIdSchema.parse({ accountId });
+    const root = path.join(this.options.root, 'production', 'fanqie');
+    const file = path.join(root, 'account-pins.json');
+    if (fs.existsSync(file)) {
+      const pins = pinsSchema.parse(JSON.parse(fs.readFileSync(file, 'utf8')));
+      if (pins[accountId]) return pins[accountId];
+    }
+    if (accountId !== defaultFanqieAccountId) return;
+    for (const name of ['profile.json', 'catalog.json']) {
+      const legacy = path.join(root, name);
+      if (!fs.existsSync(legacy)) continue;
+      const key = accountKey.safeParse(JSON.parse(fs.readFileSync(legacy, 'utf8')).accountKey);
+      if (key.success) return key.data;
+    }
+  }
+
+  private retentionUploads() {
+    const accounts = path.join(this.options.root, "production", "fanqie", "accounts");
+    const ids = fs.existsSync(accounts) ? fs.readdirSync(accounts, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && PlatformAccountIdSchema.safeParse({ accountId: entry.name }).success)
+      .map(entry => entry.name) : [];
+    return [defaultFanqieAccountId, ...ids].map(id => this.get(id).upload);
+  }
+
+  hasActivePreparedMaterials() {
+    return [...this.sessions.values()].some(session => session.upload.hasActivePreparedMaterials());
+  }
+
+  /** One job-reference snapshot for the whole sweep, including archived receipts. */
+  preparedRetentionSnapshot() {
+    const uploads = this.retentionUploads();
+    const folders = new Map<string, { state: PreparedFolderReference["state"];
+      refs: { upload: FanqieUploadBroker; reference: PreparedFolderReference }[] }>();
+    let unreadableJobs = false;
+    const rank = { archived: 0, receipt: 1, unknown: 2, active: 3 };
+    for (const upload of uploads) {
+      const snapshot = upload.preparedFolderSnapshot();
+      unreadableJobs ||= snapshot.unreadableJobs;
+      for (const [folder, reference] of snapshot.folders) {
+        const prior = folders.get(folder);
+        if (prior) {
+          if (rank[reference.state] > rank[prior.state]) prior.state = reference.state;
+          prior.refs.push({ upload, reference });
+        } else folders.set(folder, { state: reference.state, refs: [{ upload, reference }] });
+      }
+    }
+    return { folders, unreadableJobs, active: uploads.some(upload => upload.hasActivePreparedMaterials()) };
+  }
 
   private pin(id: string, key: string) {
     const folder = path.join(this.options.root, "production", "fanqie");

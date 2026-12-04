@@ -76,10 +76,10 @@ async function main() {
         observedAt: new Date().toISOString(),
         status: controller.status(),
         counts: {
-          textCandidates: studio.all("textCandidates").length,
-          assets: studio.all("assets").length,
-          works: studio.all("works").length,
-          operations: studio.all("operations").length,
+          textCandidates: studio.repo.count("textCandidates"),
+          assets: studio.repo.count("assets"),
+          works: studio.repo.count("works"),
+          operations: studio.repo.count("operations"),
         },
       });
       const temp = statusFile + ".partial";

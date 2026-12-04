@@ -154,6 +154,17 @@
 .publication-task-log { padding: 0; list-style: none; }
 .publication-task-log li { display: flex; gap: 16px; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .publication-task-log time { color: var(--muted); flex: none; }
+.publication-task-log-kind { color: var(--muted); flex: none; min-width: 34px; }
+.publication-task-history { box-sizing: border-box; width: min(980px, calc(100vw - 32px)); }
+.publication-task-history::backdrop { background: var(--scrim); backdrop-filter: blur(3px); }
+.publication-task-history-run { border-bottom: 1px solid var(--line); padding-block: 8px; }
+.publication-task-history-run > summary { cursor: pointer; padding-block: 4px; }
+.publication-task-history-pagination { margin-block: 8px; color: var(--muted); }
+.publication-task-history .publication-task-log li > span { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .publication-task-history .publication-task-log li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
+  .publication-task-history .publication-task-log li > span { grid-column: 1 / -1; }
+}
 
 @container task-list (max-width: 940px) {
   .publication-task-table :is(table, tbody, .publication-task-expanded, .publication-task-expanded > td) { display: block; width: 100%; }
@@ -202,3 +213,4 @@
 }
 .publication-plan-reason:is([data-kind="credits"], [data-kind="check"]) { color: var(--danger); font-weight: 600; }
 .publication-plan-config { align-self: flex-start; margin-top: 6px; min-height: 32px; }
+.publication-task-pagination { justify-content: flex-end; align-items: center; padding: 0 22px 18px; color: var(--muted); }

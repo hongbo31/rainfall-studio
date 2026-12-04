@@ -19,12 +19,14 @@ import {
 } from "electron";
 import path from "node:path";
 import fs from "node:fs";
-import { Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {createHash} from 'node:crypto';
 import { validate } from "../shared/schemas";
+import { generatedAudioSizeError } from "../shared/music-download";
 import type { Mode, RpcResult } from "../shared/contracts";
 import { startBrowserStudio } from "./browser-studio";
+import { createManagedMediaResponse } from "./managed-media-response";
 import { RemoteAssistServer } from "./remote-assist-server";
 import { isBridgeChannel, type BridgeChannel } from "../shared/bridge";
 import { CredentialVault } from "./credentials";
@@ -49,14 +51,25 @@ import {createTmeAiSubmissionBroker} from './tme/ai-submission';
 import {TmeAiCloudSessionManager} from './tme/ai-cloud-session';
 import {createAccountIdentityBroker,accountIdentityUiResponse} from './account-identity-broker';
 import {fanqieCatalogError} from './fanqie/catalog-session';
+import { FanqieDirectoryTrace } from './fanqie/directory-trace';
+import { openFanqieWorkIdLogin, withFanqieWorkIdPage } from './fanqie/work-id-page';
+import { createFanqieWorkIdRunner } from './fanqie/work-id-runner';
+import { isFanqieWorkIdMethod, type FanqieWorkIdCandidate, type FanqieWorkIdMethod, type FanqieWorkIdSave } from '../shared/fanqie-work-id-backfill';
 import {createFanqieArtists} from './fanqie/artist-creation';
 import {FanqieArtistCreationSchema, type FanqieArtistCreationScope} from '../shared/fanqie-artist';
 import {FanqieAccountSessions, splitFanqieAccountInput} from './fanqie/account-sessions';
-import {PlatformBrowserSessions} from './browser-accounts';
+import {PlatformBrowserSessions, scopedDirectory} from './browser-accounts';
+import { MiguPublication, miguPublicationFailure } from "./migu/publication";
+import { isMiguLoginMethod, MiguLoginControls } from "./migu/login-controls";
+import { MiguLoginCredentials } from "./migu/login-credentials";
+import { miguLoginTerms } from "../shared/migu-login";
+import { createPlanMiguDirectoryPublisher } from "./migu/plan-directory-publisher";
+import { runMiguPortal } from "./migu/portal";
+import { MiguPublishSelectionSchema, MiguPublishSourceSchema, MiguPublishStartSchema } from "../shared/migu";
 import { createPuleBrowserJobs } from "./pule-browser";
 import { puleAudioExtensions } from "../shared/pule-browser";
 import { platformAccountLoginUrl, platformPageUrls } from "../shared/platform-directory";
-import {AccountWorkWindowSchema, type PlatformAccount} from '../shared/platform-accounts';
+import {AccountWorkWindowSchema, PlatformAccountIdSchema, type PlatformAccount} from '../shared/platform-accounts';
 import {createPlanFanqiePublisher} from './fanqie/plan-publisher';
 import {createPlanFanqieDirectoryPublisher} from './fanqie/plan-directory-publisher';
 import {createPlanPuleRunner} from './plan-pule';
@@ -66,7 +79,12 @@ import {installNativeDiagnostics} from './native-diagnostics';
 import {createAppUpdater} from './app-updater';
 import type {AppUpdateStatus} from '../shared/app-update';
 import {cleanupExpiredDiagnostics} from './diagnostic-retention';
-import {diagnosticRetentionSweepMs} from '../shared/diagnostic-retention';
+import { createAutomationBrowserSettings } from './automation-browser-settings';
+import { automationScreenshotFile, captureAutomationFailure, listAutomationFailures } from './automation-diagnostics';
+import {cleanupExpiredCrashReports} from './runtime-artifact-retention';
+import {sweepPreparedRetention} from './fanqie/prepared-retention';
+import {schedulePreparedRetention} from './fanqie/prepared-retention-schedule';
+import {PerformanceTelemetry} from './performance-telemetry';
 import {chooseInboxBridgeProject} from './inbox-bridge';
 import {chooseDirectoryTaskSource} from './directory-tasks';
 import { DownloadArchiveRevisionSchema, downloadArchiveErrors, isConfiguredDownloadKind } from '../shared/download-archive';
@@ -77,16 +95,30 @@ import {createPlanCoverImageRunner} from './plan-cover-image';
 import {createPlatformImageGenerator} from './platform-image';
 import {platformImageFailure} from '../shared/platform-image';
 import {pathToFileURL} from 'node:url';
-import {offlineAcceptanceEnabled,offlineAcceptanceInvocationAllowed} from '../shared/offline-acceptance';
+import {offlineAcceptanceEnabled,offlineAcceptanceInvocationAllowed,offlineAudioSelectionScope,offlineBackupExportDestination,offlineBackupRestoreScope,offlineConfiguredExportRoot,offlineLyricPreviewWorkId,offlineMaterialsExportBatchId,offlinePlanDetailRunId,offlinePlanMaterialItemId,offlineTaskControlIds,offlineWorkAssetSelectionScope,offlineWorkAudioExportScope} from '../shared/offline-acceptance';
 import {startPublishWorkbench,type WorkbenchRequest} from './publish-workbench';
 import {qishuiPublishUrl,QishuiReleaseSchema} from '../shared/qishui';
 import {QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptSchema} from '../shared/qishui';
 import {PlanWorkflowQishuiSubmittedSchema,type PlanWorkflowQishuiJob} from '../shared/plan-workflow-publication';
 import {QishuiFlow} from './qishui-flow';
+import {setQishuiWindowMode} from './qishui-browser-window';
 const offlineAcceptance=offlineAcceptanceEnabled();
+const performanceHeadless=offlineAcceptance&&process.argv.includes('--rainfall-perf-headless');
 const browserOnly = process.argv.includes("--rainfall-browser");
 const browserNoOpen = browserOnly && process.argv.includes("--rainfall-browser-no-open");
 const browserFresh = browserOnly && process.argv.includes("--rainfall-browser-fresh");
+const performanceFixture=performanceHeadless||offlineAcceptance&&browserNoOpen&&browserFresh;
+const taskControlIds=performanceFixture?offlineTaskControlIds():[];
+const planDetailRunId=performanceFixture?offlinePlanDetailRunId():undefined;
+const planMaterialItemId=performanceFixture?offlinePlanMaterialItemId():undefined;
+const lyricPreviewWorkId=performanceFixture?offlineLyricPreviewWorkId():undefined;
+const audioSelectionScope=performanceFixture?offlineAudioSelectionScope()??null:undefined;
+const workAssetSelectionScope=performanceFixture?offlineWorkAssetSelectionScope():undefined;
+const workAudioExportScope=performanceFixture?offlineWorkAudioExportScope():undefined;
+const materialsExportBatchId=performanceFixture?offlineMaterialsExportBatchId():undefined;
+const backupExportDestination=performanceFixture?offlineBackupExportDestination():undefined;
+const backupRestoreScope=performanceFixture?offlineBackupRestoreScope():undefined;
+let restoringWorkspace=false;
 let browserStudio: ReturnType<typeof startBrowserStudio> | undefined;
 let appUpdater: ReturnType<typeof createAppUpdater> | undefined;
 let liveManagerForUpdate: TmeLiveManager | undefined;
@@ -94,16 +126,24 @@ const browserCaller = Symbol("authenticated browser session");
 type Invocation = Electron.IpcMainInvokeEvent | typeof browserCaller;
 type Handler = (event: Invocation, ...args: any[]) => Promise<RpcResult> | RpcResult;
 const browserHandlers = new Map<BridgeChannel, Handler>();
+const performanceTraceContext = new AsyncLocalStorage<string>();
+const performanceTraceIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
 function registerHandler(channel: string, handler: Handler) {
-  if (isBridgeChannel(channel)) browserHandlers.set(channel, handler);
-  ipcMain.handle(channel, handler);
+  const tracedHandler:Handler=(event,...args)=>{
+    if(channel!=='rainfall:call')return handler(event,...args);
+    const supplied=args[2],traceId=typeof supplied==='string'&&performanceTraceIdPattern.test(supplied)?supplied:randomUUID();
+    return performanceTraceContext.run(traceId,()=>handler(event,...args));
+  };
+  if (isBridgeChannel(channel)) browserHandlers.set(channel, tracedHandler);
+  ipcMain.handle(channel, tracedHandler);
 }
 
 async function browserDispatch(channel: BridgeChannel, args: unknown[]): Promise<RpcResult> {
   const handler = browserHandlers.get(channel);
-  if (!handler || switching || closing) return { ok: false, error: { code: "WORKSPACE_UNAVAILABLE", message: "工作区暂不可用。" } };
-  if (offlineAcceptance && !offlineAcceptanceInvocationAllowed(channel, args)) {
+  const restoreStatusRead = restoringWorkspace && channel === "rainfall:call" && (args[0] === "snapshot" || args[0] === "snapshot.revision");
+  if (!handler || closing || (switching && !restoreStatusRead)) return { ok: false, error: { code: "WORKSPACE_UNAVAILABLE", message: "工作区暂不可用。" } };
+  if (offlineAcceptance && !offlineAcceptanceInvocationAllowed(channel, args, taskControlIds, planDetailRunId, planMaterialItemId, lyricPreviewWorkId, audioSelectionScope, workAssetSelectionScope, workAudioExportScope, materialsExportBatchId, !!backupExportDestination, !!backupRestoreScope)) {
     return { ok: false, error: { code: "OFFLINE_ACCEPTANCE_ACTION_DISABLED", message: "离线验收仅允许本地素材操作与发布预检" } };
   }
   return handler(browserCaller, ...args);
@@ -128,7 +168,7 @@ const offlineInvocationCounts:Record<string,number>={};
 if(offlineAcceptance){
  const registerHandle=ipcMain.handle.bind(ipcMain);
  ipcMain.handle=(channel,listener)=>registerHandle(channel,(event,...args)=>{
-  if(!offlineAcceptanceInvocationAllowed(channel,args))return{ok:false,error:{code:'OFFLINE_ACCEPTANCE_ACTION_DISABLED',message:'离线验收仅允许本地素材操作与发布预检'}};
+  if(!offlineAcceptanceInvocationAllowed(channel,args,taskControlIds,planDetailRunId,planMaterialItemId,lyricPreviewWorkId,audioSelectionScope,workAssetSelectionScope,workAudioExportScope,materialsExportBatchId,!!backupExportDestination,!!backupRestoreScope))return{ok:false,error:{code:'OFFLINE_ACCEPTANCE_ACTION_DISABLED',message:'离线验收仅允许本地素材操作与发布预检'}};
   const method=args[0] as string;offlineInvocationCounts[method]=(offlineInvocationCounts[method]??0)+1;
   return listener(event,...args);
  });
@@ -158,6 +198,7 @@ const startupRoot=rootArgIndex>=0?process.argv[rootArgIndex+1]:undefined;
 if(rootArgIndex>=0&&(!startupRoot||!path.isAbsolute(startupRoot)))throw Error('ABSOLUTE_DATA_ROOT_REQUIRED');
 const root = resolveDataRoot(process.env.RAINFALL_DATA_ROOT??startupRoot,
   process.env.RAINFALL_PREVIEW_DATA_ROOT, app.getPath("appData"));
+const performanceTelemetry = new PerformanceTelemetry(root);
 fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
 app.setPath("userData", path.join(root, "runtime"));
 app.setPath("crashDumps", path.join(root, "runtime", "crashes"));
@@ -241,6 +282,9 @@ let coreGeneration = 0;
 let interruptTme:()=>void=()=>{};
 let importEpoch = 0;
 const apiCredentials = new ApiCredentials({
+  recordLockTiming: (name, queueWaitMs, durationMs) => performanceTelemetry.record('main', {
+    kind: 'credential-lock', name, queueWaitMs, durationMs,
+  }),
   invalidateMusicModelEvidence: async (identity) => {
     const result=await rpc('internal.planCenter.invalidateModelEvidence',identity);
     if(!result.ok)throw Error(result.error.code);
@@ -274,11 +318,51 @@ const planModels=createPlanModelBroker({credentials:apiCredentials,rpc:(method,i
 const liveMusic=createLiveMusicBroker({root,credentials:apiCredentials,rpc:(method,input)=>rpc(method,input),available:()=>mode==='production'&&!switching&&!closing});
 const liveText=createLiveTextBroker({credentials:apiCredentials,rpc:(method,input)=>rpc(method,input),available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
 const productionTransport=new WindowsUiaTransport(path.join(__dirname,'tme-uia-host.ps1'));
-const productionFlow=createProductionFlowBroker({credentials:apiCredentials,rpc:(method,input)=>rpc(method,input),available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,publication:blockedTmePublicationPort(productionTransport)});
+const productionFlow=createProductionFlowBroker({stagingDirectory:path.join(root,"staging"),credentials:apiCredentials,rpc:(method,input)=>rpc(method,input),available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,publication:blockedTmePublicationPort(productionTransport)});
 const tmeAiNative=new TmeAiNativePort(path.join(__dirname,'tme-ai-uia-host.ps1'));
 const tmeAiCloud=new TmeAiCloudSessionManager({enableExistingAlbum:true,available:()=>mode==='production'&&!switching&&!closing});
 const accountIdentity=createAccountIdentityBroker({session:tmeAiCloud,rpc:(method,input)=>rpc(method,input),available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
-const accountBrowsers = new PlatformBrowserSessions(root);
+const automationBrowsers = createAutomationBrowserSettings(root);
+const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get);
+const miguPublication = new MiguPublication({
+  stateDirectory: path.join(root, "production", "migu-publication"),
+  recordUploadHistory: async receipt => {
+    const result = await rpc("internal.migu.recordUploadHistory", receipt);
+    if (!result.ok) throw Error(result.error.code);
+  },
+  diagnosticsDirectory: path.join(root, "diagnostics"),
+  protectedDirectory: root,
+  available: () => !offlineAcceptance && mode === "production" && !switching && !closing,
+  resolveScope: async (selection, configuredDirectory) => {
+    const generation = coreGeneration, epoch = importEpoch;
+    const result = await rpc("internal.migu.publishScope", { ...selection, configuredDirectory });
+    if (generation !== coreGeneration || epoch !== importEpoch || switching || closing) throw Error("WORKSPACE_CHANGED");
+    if (!result.ok) throw Error(result.error.code);
+    return result.value;
+  },
+  captureFailure: (step, page, code, runId) => captureAutomationFailure(root, 'migu', step, page, code, runId),
+  passwordLogin: (accountId, signal) => miguLogin.passwordLogin(accountId, signal),
+  openPortal: job => accountBrowsers.withMiguPage(job.accountId, job.signal, page => runMiguPortal(page, job)),
+});
+const miguLogin = new MiguLoginControls({
+  credentials: new MiguLoginCredentials(root, safeStorage),
+  publication: miguPublication,
+  workspace: () => {
+    if (offlineAcceptance || mode !== "production" || switching || closing) throw Error("PRODUCTION_REQUIRED");
+    return coreGeneration + ":" + importEpoch;
+  },
+  account: id => browserAccount(id),
+  readCreator: async id => {
+    let creatorId: string | undefined;
+    await accountBrowsers.miguStatus(id, marker => { creatorId = /^creator:([1-9]\d{0,31})$/u.exec(marker)?.[1]; });
+    return creatorId ? { creatorId } : null;
+  },
+});
+const planMiguDirectoryPublisher = createPlanMiguDirectoryPublisher({
+  publication: miguPublication, rpc,
+  available: () => !offlineAcceptance && mode === "production" && !switching && !closing,
+  generation: () => `${coreGeneration}:${importEpoch}`,
+});
 const createMusicBrowserJobs = (suno: boolean) => createPuleBrowserJobs({
   root,
   ...(suno ? { provider: "suno_cn" as const } : {}),
@@ -305,12 +389,18 @@ const createMusicBrowserJobs = (suno: boolean) => createPuleBrowserJobs({
     if (!result.ok) throw Error(result.error.code);
     return result.value;
   },
+  recordFanqieAudio: async evidence => {
+    const result = await rpc("internal.downloadArchive.recordFanqieAudio", evidence);
+    if (!result.ok) throw Error(result.error.code);
+  },
   coverScope: async (folders, coverImage) => {
     const result = await rpc("internal.sunoCnBrowser.coverScope", { folders, coverImage });
     if (!result.ok) throw Error(result.error.code);
     return result.value;
   },
-  withPage: (id, signal, run) => suno ? accountBrowsers.withSunoCnPage(id, signal, run) : accountBrowsers.withPulePage(id, signal, run),
+  withPage: (id, signal, run, windowOptions) => suno
+    ? accountBrowsers.withSunoCnPage(id, signal, run, windowOptions)
+    : accountBrowsers.withPulePage(id, signal, run, windowOptions),
 });
 const puleJobs = createMusicBrowserJobs(false);
 const sunoCnJobs = createMusicBrowserJobs(true);
@@ -319,6 +409,18 @@ function invalidateMusicBrowserJobs(code?: string) {
   sunoCnJobs.invalidate(code);
   planPuleRunner.invalidate();
   void accountBrowsers.closeTaskWindows().catch(()=>undefined);
+}
+async function miguAction(method: string, input: any): Promise<RpcResult> {
+  if (method.startsWith("migu.templates.")) return rpc(method, input);
+  if (offlineAcceptance || mode !== "production" || switching || closing) throw Error("PRODUCTION_REQUIRED");
+  if (isMiguLoginMethod(method)) return { ok: true, value: await miguLogin.action(method, input) };
+  if (method === "migu.path") return { ok: true, value: await miguPublication.path(MiguPublishSelectionSchema.parse(input)) };
+  if (method === "migu.planPath") return { ok: true, value: await miguPublication.planPath(MiguPublishSelectionSchema.parse(input)) };
+  if (method === "migu.preview") return { ok: true, value: await miguPublication.preview(MiguPublishSourceSchema.parse(input)) };
+  if (method === "migu.run") return { ok: true, value: await miguPublication.start(MiguPublishStartSchema.parse(input)) };
+  if (method === "migu.status") return { ok: true, value: miguPublication.status(input.accountId) };
+  if (method === "migu.stop") return { ok: true, value: miguPublication.stop(input.accountId) };
+  throw Error("METHOD_NOT_ALLOWED");
 }
 const qishuiFlow = new QishuiFlow(root);
 async function qishuiAction(method:string,raw:unknown){
@@ -341,29 +443,48 @@ async function qishuiAction(method:string,raw:unknown){
  const job=qishuiFlow.status(accountId,workId);
  if(job&&job.planRunId!==planRunId)throw Error('QISHUI_EXISTING_JOB_REVIEW_REQUIRED');
  if(statusOnly)return {ok:true,value:job};
+ const browserMode=automationBrowsers.get();
+ let page: Awaited<ReturnType<typeof accountBrowsers.qishuiPage>> | undefined;
+ try {
  if(method==='publish.qishui.fill'){
   const input=QishuiFillSchema.parse(raw);
   if(scope&&(input.variant!==scope.variant||input.performer!==scope.credits.performer||
     input.composer!==scope.credits.composer||input.lyricist!==scope.credits.lyricist||!input.ai))throw Error('WORKFLOW_QISHUI_SCOPE');
   const source=await rpc('internal.qishui.work',input);await guard();
   if(!source.ok)return source;
-  await accountBrowsers.open(account,qishuiPublishUrl,workspaceGuard,source.value.artistId);
-  const page=await accountBrowsers.qishuiPage(accountId);
-  return {ok:true,value:await qishuiFlow.fill(page,input,source.value,guard)};
+  await accountBrowsers.open(account,qishuiPublishUrl,workspaceGuard,source.value.artistId,browserMode);
+  page=await accountBrowsers.qishuiPage(accountId);
+  return {ok:true,value:await qishuiFlow.fill(page,input,source.value,guard,browserMode)};
  }
+ page=await accountBrowsers.qishuiPage(accountId);
+ await guard();
+ await setQishuiWindowMode(page,browserMode);
+ if(browserMode==='visible')await page.bringToFront();
+ await guard();
  if(method==='publish.qishui.authorization'){
-  const input=QishuiAuthorizationSchema.parse(raw),page=await accountBrowsers.qishuiPage(accountId);await guard();
+  const input=QishuiAuthorizationSchema.parse(raw);
   return {ok:true,value:await qishuiFlow.authorization(page,input,guard)};
  }
  if(method==='publish.qishui.contract'){
-  const page=await accountBrowsers.qishuiPage(accountId);await guard();
   return {ok:true,value:await qishuiFlow.contract(page,{accountId,workId},guard)};
  }
  if(method==='publish.qishui.accept'){
-  const input=QishuiAcceptSchema.parse(raw),page=await accountBrowsers.qishuiPage(accountId);await guard();
+  const input=QishuiAcceptSchema.parse(raw);
   return {ok:true,value:await qishuiFlow.accept(page,input,guard)};
  }
  throw Error('METHOD_NOT_ALLOWED');
+ } catch (error) {
+  if (generation===coreGeneration&&!switching&&!closing) {
+   const operation=method.slice('publish.qishui.'.length);
+   let step=operation;
+   if(operation==='fill')try{step=qishuiFlow.status(accountId,workId)?.step??operation;}catch{/* Keep the original error. */}
+   // Legal and SMS content can appear in the same document as the authorization form.
+   await captureAutomationFailure(root,'qishui',step,
+    operation==='fill'||operation==='authorization' ? page : undefined,
+    error instanceof Error ? error.message : undefined,planRunId);
+  }
+  throw error;
+ }
 }
 function qishuiSubmission(raw:unknown){
  const input=PlanWorkflowQishuiSubmittedSchema.parse(raw);
@@ -373,6 +494,7 @@ function qishuiSubmission(raw:unknown){
  return rpc('internal.planWorkflow.qishuiSubmitted',input);
 }
 const fanqieAccounts = new FanqieAccountSessions({root,available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,
+  getBrowserMode: automationBrowsers.get,
   work:async selection=>{const result=await rpc('internal.fanqie.work',selection);if(!result.ok)throw Error(result.error.code);return result.value;},
   downloads:async (accountId,scope)=>{
     const result=await rpc('internal.fanqie.downloads',{accountId,scope});
@@ -393,6 +515,52 @@ async function browserAccount(accountId:string,artistId?:string):Promise<Platfor
 async function fanqieAccount(accountId=defaultFanqieAccountId){
   if((await browserAccount(accountId)).provider!=='fanqie')throw Error('ACCOUNT_PROVIDER_MISMATCH');
   return fanqieAccounts.get(accountId);
+}
+const fanqieWorkIdAvailable = () => !offlineAcceptance && mode === 'production' && !switching && !closing;
+async function fanqieWorkIdCore(method: 'list' | 'save', input: { accountId: string; runId: string; offset: number } | FanqieWorkIdSave) {
+  const result = await rpc(`internal.fanqie.workIds.${method}`, input);
+  if (!result.ok) throw Error(result.error.code);
+  return result.value;
+}
+const fanqieWorkIds = createFanqieWorkIdRunner({
+  available: fanqieWorkIdAvailable, generation: () => `${coreGeneration}:${importEpoch}`,
+  list: async (accountId, runId, check) => {
+    const candidates: FanqieWorkIdCandidate[] = [];
+    let offset: number | null = 0;
+    do {
+      check();
+      const page: { items: FanqieWorkIdCandidate[]; next: number | null } = await fanqieWorkIdCore('list', { accountId, runId, offset });
+      candidates.push(...page.items);
+      offset = page.next;
+    } while (offset !== null);
+    return candidates;
+  },
+  save: input => fanqieWorkIdCore('save', input),
+  withPage: async (accountId, runId, check, action) => {
+    const { catalog } = await fanqieAccount(accountId);
+    check();
+    const owner = accountId === defaultFanqieAccountId ? scopedDirectory(root, 'production', 'fanqie')
+      : scopedDirectory(root, 'production', 'fanqie', 'accounts', accountId);
+    const trace = new FanqieDirectoryTrace(scopedDirectory(owner, 'download-runs', runId), () => {}, { root, runId }).round(1);
+    return withFanqieWorkIdPage(catalog, { check, trace, expectedAccountKey: fanqieAccounts.pinnedAccountKey(accountId) }, action);
+  },
+});
+async function fanqieWorkIdAction(method: FanqieWorkIdMethod, { accountId }: { accountId: string }): Promise<RpcResult> {
+  try {
+    if (!fanqieWorkIdAvailable()) throw Error('PRODUCTION_REQUIRED');
+    if (method === 'fanqie.workIds.status') return { ok: true, value: fanqieWorkIds.status(accountId) };
+    if (method === 'fanqie.workIds.stop') return { ok: true, value: fanqieWorkIds.stop(accountId) };
+    if ((await browserAccount(accountId)).provider !== 'fanqie') throw Error('ACCOUNT_PROVIDER_MISMATCH');
+    if (!fanqieWorkIdAvailable()) throw Error('WORKSPACE_CHANGED');
+    switch (method) {
+      case 'fanqie.workIds.start': return { ok: true, value: fanqieWorkIds.start(accountId) };
+      case 'fanqie.workIds.resume': return { ok: true, value: fanqieWorkIds.resume(accountId) };
+      case 'fanqie.workIds.openLogin':
+        if (fanqieWorkIds.status(accountId)?.phase !== 'login_required') throw Error('FANQIE_WORK_ID_RUN_NOT_WAITING_FOR_LOGIN');
+        await openFanqieWorkIdLogin(fanqieAccounts.get(accountId).catalog);
+        return { ok: true, value: null };
+    }
+  } catch (error) { return { ok: false, error: fanqieCatalogError(error) }; }
 }
 async function fanqieArtistCreation(raw:unknown) {
   try {
@@ -440,6 +608,11 @@ async function platformSession(method:string,input:unknown){
     guard();
     return { ...status, workWindow: accountBrowsers.workWindow(account) };
   }
+  if (account.provider === "migu" && method === "accountSession.status") {
+    const status = await accountBrowsers.miguStatus(accountId);
+    guard();
+    return { ...status, workWindow: accountBrowsers.workWindow(account) };
+  }
   return method.endsWith('.open')
     ?accountBrowsers.open(account,platformAccountLoginUrl(account.provider),guard,artistId)
     :{...(account.provider==='qishui'?await accountBrowsers.qishuiStatus(accountId):await accountBrowsers.webStatus(accountId,official[account.provider])),workWindow:accountBrowsers.workWindow(account)};
@@ -463,13 +636,17 @@ async function publishRequest(method:string,input:unknown){
 async function stopPlanWindows(method:string,input:unknown){
   const result=await rpc(method,input);
   if(result.ok){
-    if(method==='planCenter.stop')planPuleRunner.stop(result.value.id);
-    else for(const link of result.value.linked)if(link.owned)planPuleRunner.stop(link.id);
+    const stop=(runId:string)=>{
+      planPuleRunner.stop(runId);
+      planMiguDirectoryPublisher.stop(runId);
+    };
+    if(method==='planCenter.stop')stop(result.value.id);
+    else for(const link of result.value.linked)if(link.owned)stop(link.id);
   }
   return result;
 }
 async function fanqieUploadAction(action: string, accountId: string | undefined, input: Record<string, unknown>) {
-  if (['previewDownloads', 'publishDownloads', 'reconcileDownloads', 'downloadStatus', 'openDownloadDiagnostics'].includes(action) && !accountId)
+  if (['previewDownloads', 'publishDownloads', 'reconcileDownloads', 'downloadStatus', 'openDownloadDiagnostics', 'openDownloadSigning'].includes(action) && !accountId)
     throw Error('FANQIE_DOWNLOAD_ACCOUNT_REQUIRED');
   const session = await fanqieAccount(accountId);
   const generation = coreGeneration;
@@ -500,17 +677,10 @@ async function workbenchDispatch({channel,method,input}:WorkbenchRequest){
     if(method==='publish.simple')return publishRequest(method,parsed);
     if(method==='publish.reconcile')return {ok:true,value:await unifiedPublish.reconcile((parsed as {id:string}).id)};
     if(method==='snapshot'){
-      const result=await rpc(method,parsed);
-      if(!result.ok)return result;
-      const {works,artists,assets,accounts,platformConfigurations,publicationRequests,publicationPipelineJobs,
-        publicationPendingTerms,publishSelection,targets,externalTmePublications,mode}=result.value;
-      return {ok:true,value:{mode,platformConfigurations,publicationRequests,publicationPipelineJobs,publicationPendingTerms,
-        publishSelection,targets,externalTmePublications,materialWorkbench:{materials:[],sources:[]},
-        works:works.map(({id,title,artistId,assets,selectedAudioVariant,revision}:any)=>({id,title,artistId,assets,selectedAudioVariant,revision})),
-        artists:artists.map(({id,name}:any)=>({id,name})),
-        assets:assets.map(({id,kind,bytes,sha256}:any)=>({id,kind,bytes,sha256})),
-        accounts:accounts.map(({id,name,provider}:any)=>({id,name,provider})),
-      }};
+      // The workspace snapshot is intentionally lightweight. The publishing
+      // workbench reads the visible page and its related assets/status through
+      // explicit, bounded RPCs instead of rebuilding full tables here.
+      return rpc(method,parsed);
     }
     return rpc(method,parsed);
   }catch(error){return {ok:false,error:fanqieCatalogError(error)};}
@@ -532,8 +702,8 @@ const planFanqieDirectoryPublisher=createPlanFanqieDirectoryPublisher({
 });
 const planPuleRunner=createPlanPuleRunner({rpc,credentials:apiCredentials,
   available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,
-  browser:{stagingDirectory:path.join(root,'staging'),
-    withTaskPage:(scope,signal,operation)=>accountBrowsers.withTaskMusicPage(scope,signal,operation),
+  browser:{stagingDirectory:path.join(root,'staging'),diagnosticsRoot:root,
+    withTaskPage:(scope,signal,operation,windowOptions)=>accountBrowsers.withTaskMusicPage(scope,signal,operation,windowOptions),
     withHistoryPage:(accountId,signal,read)=>accountBrowsers.withPuleHistoryPage(accountId,signal,read),
     closeTaskWindow:id=>accountBrowsers.closeTaskWindow(id)},
 });
@@ -563,13 +733,16 @@ const planAlbums=createPlanAlbumBroker({rpc:(method,input)=>rpc(method,input),av
  return{transport,account:()=>planPublications.native(()=>session.account())};
 },onAppend:()=>unifiedPublish.pump(),reconcileAppend:taskId=>unifiedPublish.reconcile(taskId)});
 const providerText=createProviderTextBroker({credentials:apiCredentials,rpc,available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
-const lyricWriting=createProviderTextBroker({queue:'lyricWriting',credentials:apiCredentials,rpc,available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
-const materialWorkbench=createMaterialWorkbenchBroker({credentials:apiCredentials,rpc,available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,chooseDirectory:()=>showOpenDialog({title:'选择只读素材目录',properties:['openDirectory']})});
+const lyricWriting=createProviderTextBroker({queue:'lyricWriting',credentials:apiCredentials,rpc,
+  available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,
+  recordTiming:event=>performanceTelemetry.record('main',event)});
+const materialWorkbench=createMaterialWorkbenchBroker({stagingDirectory:path.join(root,"staging"),credentials:apiCredentials,rpc,available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,chooseDirectory:()=>showOpenDialog({title:'选择只读素材目录',properties:['openDirectory']})});
 app.on('before-quit',()=>providerText.stop());
 app.on('before-quit',()=>lyricWriting.stop());
 setInterval(()=>{if(!offlineAcceptance)void lyricWriting.pump().catch(()=>undefined);},2000).unref();
 setInterval(()=>{if(offlineAcceptance)return;void productionFlow.pump();void unifiedPublish.pump();void providerText.pump().catch(()=>undefined);void materialWorkbench.pump().catch(()=>undefined);void planPuleRunner.pump().catch(()=>undefined);void planCoverImageRunner.pump().catch(()=>undefined);void planFanqiePublisher.pump().catch(()=>undefined);},2000).unref();
 setInterval(()=>{if(!offlineAcceptance)void planFanqieDirectoryPublisher.pump().catch(()=>undefined);},2000).unref();
+setInterval(()=>{void planMiguDirectoryPublisher.pump().catch(()=>undefined);},1000).unref();
 setInterval(()=>{
   if(offlineAcceptance)return;
   void fanqieAccounts.pumpDownloadCleanup()
@@ -577,7 +750,7 @@ setInterval(()=>{
 },15_000).unref();
 const pending = new Map<
   string,
-  { resolve: (v: any) => void; reject: (e: any) => void; timer: NodeJS.Timeout }
+  { resolve: (v: any) => void; reject: (e: any) => void; timer?: NodeJS.Timeout; startedAt: number; queueWaitMs: number; name: string; traceId: string }
 >();
 function startCore() {
   void tmeAiCloud.disconnect().catch(()=>{});
@@ -593,6 +766,15 @@ function startCore() {
     child.stdout?.on("data", (b) => console.log(b.toString()));
     child.stderr?.on("data", (b) => console.error(b.toString()));
     child.on("message", (m) => {
+      if (m?.kind === "lyric-work-ready") {
+        if (child === worker && !offlineAcceptance) lyricWriting.wake();
+        return;
+      }
+      if (m?.kind === 'core-performance') {
+        const event = m.event;
+        if (event && typeof event === 'object') performanceTelemetry.record('core', event);
+        return;
+      }
       if(m.kind==='account-identity-request'){
         const generation=coreGeneration,assertCurrent=()=>{if(child!==worker||generation!==coreGeneration)throw Error('STALE_CORE_GENERATION')};
         void accountIdentity.provider(m,assertCurrent).then(value=>{if(child===worker&&generation===coreGeneration)worker.postMessage({kind:'account-identity-result',id:m.id,ok:true,value})},error=>{if(child===worker&&generation===coreGeneration){const code=error instanceof Error&&/^[A-Z0-9_]{1,100}$/.test(error.message)?error.message:'IDENTITY_READ_FAILED';worker.postMessage({kind:'account-identity-result',id:m.id,ok:false,error:{code}})}});return;
@@ -600,7 +782,15 @@ function startCore() {
       if(m.kind==='music-provider'){
         const generation=coreGeneration;
         const assertCurrent=()=>{if(child!==worker||generation!==coreGeneration)throw Error('STALE_CORE_GENERATION')};
-        void liveMusic.provider(m,assertCurrent).then(value=>{if(child===worker&&generation===coreGeneration)worker.postMessage({kind:'music-provider-result',id:m.id,ok:true,value})},()=>{if(child===worker&&generation===coreGeneration)worker.postMessage({kind:'music-provider-result',id:m.id,ok:false})});return;
+        void liveMusic.provider(m,assertCurrent).then(value=>{
+          if(child===worker&&generation===coreGeneration)worker.postMessage({kind:'music-provider-result',id:m.id,ok:true,value});
+        },error=>{
+          if(child!==worker||generation!==coreGeneration)return;
+          const reason=error instanceof Error?error.message:'';
+          const code=[generatedAudioSizeError,'PULE_DOWNLOAD_TIMEOUT','PULE_WAV_TRANSFER_FAILED','DOWNLOAD_URL_REJECTED','DOWNLOAD_REJECTED'].includes(reason)
+            ?reason:'PROVIDER_OPERATION_FAILED';
+          worker.postMessage({kind:'music-provider-result',id:m.id,ok:false,error:{code}});
+        });return;
       }
       if (m.ready) {
         resolve();
@@ -610,14 +800,22 @@ function startCore() {
       if (p) {
         clearTimeout(p.timer);
         pending.delete(m.id);
+        performanceTelemetry.record('main', {
+          kind: 'main-rpc', name: p.name, traceId: p.traceId,
+          durationMs: performance.now() - p.startedAt, queueWaitMs: p.queueWaitMs, count: pending.size,
+        });
         p.resolve(m.result);
       }
     });
     child.on("exit", (code) => {
       if (child !== worker) return;
       interruptTme();
-      for (const p of pending.values()) {
+      for (const [id, p] of pending) {
         clearTimeout(p.timer);
+        performanceTelemetry.record('main', {
+          kind: 'main-rpc-error', name: p.name, traceId: p.traceId, durationMs: performance.now() - p.startedAt,
+          count: pending.size,
+        });
         p.reject(new Error("CORE_EXITED"));
       }
       pending.clear();
@@ -629,16 +827,35 @@ function startCore() {
     });
   });
 }
-async function rpc(method: string, input: any = {}) {
-  await ready;
+async function rpc(method: string, input: any = {}, traceId = performanceTraceContext.getStore()) {
+  const id = randomUUID();
+  const requestTraceId = typeof traceId==='string'&&performanceTraceIdPattern.test(traceId)?traceId:id;
+  const startedAt = performance.now();
+  const name = typeof method === 'string' && /^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/u.test(method) ? method : 'unknown';
+  try { await ready; }
+  catch (error) {
+    performanceTelemetry.record('main', {
+      kind: 'main-rpc-error', name, traceId: requestTraceId, durationMs: performance.now() - startedAt,
+    });
+    throw error;
+  }
+  const queueWaitMs = performance.now() - startedAt;
   return new Promise<any>((resolve, reject) => {
-    const id = randomUUID();
-    const timer = setTimeout(() => {
+    // Large managed file transfers remain pending until Core completes or the workspace closes.
+    const archiveTransfer = (method === "internal.export" && input?.kind === "backup") ||
+      (method === "internal.import" && input?.role === "backup") ||
+      (["internal.productionFlow.importAudio", "internal.materials.importAudio"].includes(method) && !!input?.stagedAudio) ||
+      (method === "internal.planPule.assets" && Array.isArray(input?.songs) && input.songs.some((song: any) => song?.file));
+    const timer = archiveTransfer ? undefined : setTimeout(() => {
       pending.delete(id);
+      performanceTelemetry.record('main', {
+        kind: 'main-rpc-timeout', name, traceId: requestTraceId,
+        durationMs: performance.now() - startedAt, queueWaitMs, count: pending.size,
+      });
       reject(new Error("OPERATION_TIMEOUT"));
     }, 180000);
-    pending.set(id, { resolve, reject, timer });
-    child.postMessage({ id, method, input });
+    pending.set(id, { resolve, reject, timer, startedAt, queueWaitMs, name, traceId: requestTraceId });
+    child.postMessage({ id, traceId: requestTraceId, method, input });
   });
 }
 function scheduleDiagnosticRetention(){
@@ -649,11 +866,66 @@ function scheduleDiagnosticRetention(){
     try{
       const report=await cleanupExpiredDiagnostics(root);
       if(report.failures)console.warn('DIAGNOSTIC_RETENTION_INCOMPLETE',report.failures);
+      const crashes=await cleanupExpiredCrashReports(root);
+      if(crashes.errors)console.warn('CRASH_REPORT_RETENTION_INCOMPLETE',crashes.errors);
+      const miguPlans=await planMiguDirectoryPublisher.prune();
+      if(miguPlans.errors)console.warn('MIGU_PLAN_STATUS_RETENTION_INCOMPLETE',miguPlans.errors);
+      console.info('RUNTIME_ARTIFACT_RETENTION',{diagnosticsDeleted:report.deleted,
+        diagnosticsTrimmed:report.trimmed,crashReportsRemoved:crashes.removed,miguPlanStatusesRemoved:miguPlans.removed});
     }catch{console.warn('DIAGNOSTIC_RETENTION_INCOMPLETE');}
     finally{running=false;}
   };
-  void sweep();
-  setInterval(()=>void sweep(),diagnosticRetentionSweepMs).unref();
+  schedulePreparedRetention(sweep);
+}
+function scheduleFanqiePreparedRetention(){
+  let running=false;
+  const sweep=async()=>{
+    if(running||mode!=='production'||switching||closing)return;
+    running=true;
+    const generation=coreGeneration;
+    try{
+      console.info('FANQIE_PREPARED_RETENTION_START');
+      const snapshot=fanqieAccounts.preparedRetentionSnapshot();
+      if(snapshot.unreadableJobs||snapshot.active){
+        console.warn('FANQIE_PREPARED_RETENTION_DEFERRED',snapshot.unreadableJobs?'unreadable-job':'active-upload');
+        return;
+      }
+      let cursor:string|undefined,scanned=0,eligible=0,removed=0,bytesRemoved=0;
+      let fresh=0,active=0,unapproved=0,unsafe=0,errors=0;
+      do{
+        if(closing||switching||mode!=='production'||generation!==coreGeneration)return;
+        const report=await sweepPreparedRetention(root,{limit:50,afterId:cursor,allowLegacy:true,
+          isActive:()=>fanqieAccounts.hasActivePreparedMaterials()||closing||switching||generation!==coreGeneration,
+          canDelete:candidate=>{
+            if(closing||switching||generation!==coreGeneration||fanqieAccounts.hasActivePreparedMaterials())return false;
+            const key=process.platform==='win32'?path.resolve(candidate.folder).toLowerCase():path.resolve(candidate.folder);
+            const reference=snapshot.folders.get(key);
+            if(!reference)return true;
+            if(reference.state==='active')return false;
+            return reference.refs.every(({upload,reference:job})=>
+              upload.canExpirePreparedFolder(candidate.folder,job));
+          },
+          beforeDelete:candidate=>{
+            if(closing||switching||generation!==coreGeneration||fanqieAccounts.hasActivePreparedMaterials())return false;
+            const key=process.platform==='win32'?path.resolve(candidate.folder).toLowerCase():path.resolve(candidate.folder);
+            const reference=snapshot.folders.get(key);
+            if(!reference)return true;
+            return reference.refs.every(({upload,reference:job})=>
+              upload.markPreparedFolderExpired(candidate.folder,new Date().toISOString(),job));
+          }});
+        scanned+=report.scanned;eligible+=report.eligible;removed+=report.removed;
+        bytesRemoved+=report.bytesRemoved;fresh+=report.fresh;active+=report.active;
+        unapproved+=report.unapproved;unsafe+=report.unsafe;errors+=report.errors;
+        if(report.done)break;
+        cursor=report.nextCursor;
+        await new Promise(resolve=>setTimeout(resolve,100));
+      }while(true);
+      console.info('FANQIE_PREPARED_RETENTION',{scanned,eligible,removed,logicalBytesRemoved:bytesRemoved,
+        fresh,active,unapproved,unsafe,errors});
+    }catch{console.warn('FANQIE_PREPARED_RETENTION_INCOMPLETE');}
+    finally{running=false;}
+  };
+  schedulePreparedRetention(sweep);
 }
 function trusted(event: Invocation) {
   if (event === browserCaller) return;
@@ -672,6 +944,7 @@ async function shutdownWorkspaceForUpdate() {
   tmeAiNative.interrupt();
   await Promise.allSettled([
     rpc("internal.close"),
+    miguPublication.close(),
     puleJobs.close(),
     sunoCnJobs.close(),
     accountBrowsers.close(),
@@ -681,6 +954,8 @@ async function shutdownWorkspaceForUpdate() {
     liveManagerForUpdate?.dispose(),
   ]);
   child?.kill();
+  await performanceTelemetry.close();
+  shutdownComplete = true;
 }
 async function safe(fn: () => any) {
   try {
@@ -702,10 +977,17 @@ async function safe(fn: () => any) {
   }
 }
 const official: Record<string, string> = {
+  miguLoginService: miguLoginTerms.service,
+  miguLoginPrivacy: miguLoginTerms.privacy,
   ...platformPageUrls,
   yourmusicWorks: "https://app.yourmusic.fun/personal",
 };
 function handlers() {
+  registerHandler('rainfall:performance-telemetry', (event, batch) => safe(async () => {
+    trusted(event);
+    const accepted = performanceTelemetry.recordBatch('renderer', batch);
+    return { ok: true, value: { accepted, ...performanceTelemetry.stats() } };
+  }));
   registerHandler("rainfall:remote-assist", (event, action, input) => safe(async () => {
     trusted(event);
     try { return { ok: true, value: await remoteAssistServer.remoteUi(action, input) }; }
@@ -797,7 +1079,7 @@ function handlers() {
     update: async (id,revision,patch) => {const r=await rpc('internal.tme.update',{id,revision,patch});if(!r.ok)throw Error(r.error.code);return r.value;},
     bind: async (id,revision,identity) => {const r=await rpc('internal.tme.bind',{id,revision,identity});if(!r.ok)throw Error(r.error.code);return r.value;},
     assertCurrent: async draft => {checkTmeScope();const r=await rpc('internal.tme.current',{id:draft.id});if(!r.ok)throw Error(r.error.code);},
-  });
+  }, root);
   const tmeScope=registerTmeBrowserHandlers((name,fn)=>registerHandler(name,fn),trusted,tme,{mode:()=>mode,generation:()=>coreGeneration,unavailable:()=>switching||closing});
   checkTmeScope = tmeScope.assertScope;
   let checkLiveScope:()=>void=()=>{throw Error('WINDOW_BINDING_REQUIRED');};
@@ -836,10 +1118,38 @@ function handlers() {
         updater.install();
         return { ok: true, value: null };
       }
+      if (typeof method === "string" && method.startsWith("migu.")) {
+        try { return await miguAction(method, validate(method, input)); }
+        catch (error) { return { ok: false, error: miguPublicationFailure(error) }; }
+      }
+      if (typeof method === 'string' && isFanqieWorkIdMethod(method))
+        return fanqieWorkIdAction(method, PlatformAccountIdSchema.parse(input));
       const parsed = validate(method, input);
+      if (method === 'publish.history.export') {
+        const generation = coreGeneration, epoch = importEpoch;
+        const result = await rpc(method, parsed);
+        if (switching || closing || generation !== coreGeneration || epoch !== importEpoch) throw Error('WORKSPACE_CHANGED');
+        return result;
+      }
+      if (method === 'automation.browser.settings') return { ok:true, value:automationBrowsers.list() };
+      if (method === 'automation.browser.configure') return { ok:true, value:automationBrowsers.set(parsed) };
+      if (method === 'automation.screenshot.list') return { ok:true, value:await listAutomationFailures(root) };
+      if (method === 'automation.screenshot.open') {
+        if (offlineAcceptance) throw Error('METHOD_NOT_ALLOWED');
+        const file = await automationScreenshotFile(root, (parsed as { id: string }).id);
+        if (await shell.openPath(file)) throw Error('AUTOMATION_SCREENSHOT_UNAVAILABLE');
+        return { ok:true, value:null };
+      }
       if (method === "planCenter.retryFanqieCleanup") {
         try {
           return { ok: true, value: await planFanqieDirectoryPublisher.retryCleanup(parsed) };
+        } catch (error) {
+          return { ok: false, error: fanqieCatalogError(error) };
+        }
+      }
+      if (method === "planCenter.releaseFanqiePending") {
+        try {
+          return { ok: true, value: await planFanqieDirectoryPublisher.releasePending(parsed) };
         } catch (error) {
           return { ok: false, error: fanqieCatalogError(error) };
         }
@@ -875,7 +1185,7 @@ function handlers() {
             case "stop": return { ok: true, value: jobs.stop(parsed) };
           }
         } catch (error) {
-          const code = error instanceof Error && /^(?:PULE_[A-Z_]+|SUNO_CN_[A-Z_]+|DOWNLOAD_ROOT_[A-Z_]+|WORKSPACE_CHANGED|IMAGE_PROFILE_REQUIRED|IMAGE_MODEL_REQUIRED|REVISION_CONFLICT)$/u.test(error.message)
+          const code = error instanceof Error && /^(?:PULE_[A-Z_]+|SUNO_CN_[A-Z_]+|MIGU_[A-Z_]+|DOWNLOAD_ROOT_[A-Z_]+|WORKSPACE_CHANGED|IMAGE_PROFILE_REQUIRED|IMAGE_MODEL_REQUIRED|REVISION_CONFLICT)$/u.test(error.message)
             ? error.message : "PULE_REQUEST_FAILED";
           return { ok: false, error: { code, message: code } };
         }
@@ -886,7 +1196,8 @@ function handlers() {
       if(method==="accountSession.status"||method==="accountSession.open"){
         try {
           return {ok:true,value:await platformSession(method,parsed)};
-        } catch(error){return {ok:false,error:fanqieCatalogError(error)};}
+        } catch(error){return {ok:false,error:error instanceof Error && error.message.startsWith("MIGU_")
+          ? miguPublicationFailure(error) : fanqieCatalogError(error)};}
       }
         if(method.startsWith('materials.'))return{ok:true,value:await materialWorkbench.ui(method.slice('materials.'.length),parsed)};
       if(method.startsWith('accountIdentity.'))return accountIdentityUiResponse(()=>accountIdentity.ui(method.slice('accountIdentity.'.length),parsed));
@@ -942,6 +1253,8 @@ function handlers() {
         return result;
       }
       if(method==='publicationTasks.stop'||method==='planCenter.stop')return stopPlanWindows(method,parsed);
+      if (method === "account.delete" && mode === "production" && !offlineAcceptance)
+        return miguLogin.deleteAccount((parsed as { accountId: string }).accountId, () => rpc(method, parsed));
       return ["apiProfile.save", "platformImage.prepareCredential", "platformImage.setDefault"].includes(method)
         ? apiCredentials.runExclusive(() => rpc(method, parsed))
         : rpc(method, parsed);
@@ -958,7 +1271,6 @@ function handlers() {
           "cover_B",
           "rights",
           "certificate",
-          "report",
           "legacy",
           "backup",
           "lyrics",
@@ -972,7 +1284,15 @@ function handlers() {
       const importGeneration=coreGeneration;
       const dialogEpoch=importEpoch;
       if(role.startsWith('coverResult')&&(!workId||typeof requestId!=='string'||!/^[a-f0-9-]{36}$/.test(requestId)))throw Error('COVER_REQUEST_REQUIRED');
-      const r = await showOpenDialog({
+      const offlineImport = offlineAcceptance && role === "backup";
+      const scopedRestore = () => {
+        const current = backupRestoreScope && offlineBackupRestoreScope();
+        return current && current.source === backupRestoreScope?.source && current.stamp === backupRestoreScope.stamp ? current : undefined;
+      };
+      const restoreScope = offlineImport ? scopedRestore() : undefined;
+      const restoreDisabled = { ok: false as const, error: { code: "OFFLINE_ACCEPTANCE_ACTION_DISABLED", message: "离线验收的备份来源不可用。" } };
+      if (offlineImport && !restoreScope) return restoreDisabled;
+      const r = restoreScope ? { canceled: false, filePaths: [restoreScope.source] } : await showOpenDialog({
         title: role === "backup" ? "选择备份恢复" : role === 'certificate' ? '选择原创证书' : "导入本地文件",
         properties: ["openFile"],
         ...(role === 'certificate' ? {filters:[{name:'原创证书',extensions:['pdf','png','jpg','jpeg','webp']}]} : {}),
@@ -1001,7 +1321,28 @@ function handlers() {
       const performImport = () =>
         rpc("internal.import", { role, workId, requestId, source: r.filePaths[0] });
       return role === "backup"
-        ? apiCredentials.runExclusive(async()=>{if(tmeScope.isBusy()||liveScope.isBusy())throw Error('TME_BUSY');tmeScope.invalidate();liveScope.invalidate();importEpoch++;switching=true;invalidateMusicBrowserJobs();try{await tmeAiCloud.disconnect();return await performImport()}finally{switching=false}})
+        ? apiCredentials.runExclusive(async () => {
+            if (tmeScope.isBusy() || liveScope.isBusy()) throw Error("TME_BUSY");
+            if (closing || switching || importGeneration !== coreGeneration || dialogEpoch !== importEpoch)
+              throw Error("WORKSPACE_CHANGED");
+            if (offlineImport && !scopedRestore()) return restoreDisabled;
+            tmeScope.invalidate();
+            liveScope.invalidate();
+            importEpoch++;
+            switching = true;
+            restoringWorkspace = true;
+            try {
+              invalidateMusicBrowserJobs();
+              await miguPublication.close();
+              await tmeAiCloud.disconnect();
+              if (closing || importGeneration !== coreGeneration) throw Error("WORKSPACE_CHANGED");
+              if (offlineImport && !scopedRestore()) return restoreDisabled;
+              return await performImport();
+            } finally {
+              restoringWorkspace = false;
+              switching = false;
+            }
+          })
         : performImport();
     }),
   );
@@ -1010,7 +1351,17 @@ function handlers() {
       trusted(e);
       if (switching || closing) throw Error("WORKSPACE_CHANGED");
       if (isConfiguredDownloadKind(kind)) {
-        const result = await rpc("internal.export", { kind, input });
+        let expectedDownloadRoot: string | undefined;
+        if (offlineAcceptance) {
+          const scoped = kind === "workAudio" ? workAudioExportScope : kind === "materials" ? materialsExportBatchId : undefined;
+          expectedDownloadRoot = scoped && offlineConfiguredExportRoot();
+          if (!expectedDownloadRoot) throw Error("OFFLINE_ACCEPTANCE_ACTION_DISABLED");
+          const generation = coreGeneration;
+          const config = await rpc("downloadArchive.read", {});
+          if (!config.ok || config.value.root !== expectedDownloadRoot || generation !== coreGeneration || switching || closing)
+            throw Error("OFFLINE_ACCEPTANCE_ACTION_DISABLED");
+        }
+        const result = await rpc("internal.export", { kind, input, ...(expectedDownloadRoot ? { expectedDownloadRoot } : {}) });
         if (!result.ok) {
           const message = downloadArchiveErrors[result.error.code];
           if (message) return { ok: false, error: { ...result.error, message } };
@@ -1018,6 +1369,12 @@ function handlers() {
         return result;
       }
       if (kind !== "backup" && kind !== "diagnostics") throw Error("KIND");
+      if (offlineAcceptance) {
+        const destination = kind === "backup" && offlineBackupExportDestination();
+        if (!destination || destination !== backupExportDestination)
+          return { ok: false, error: { code: "OFFLINE_ACCEPTANCE_ACTION_DISABLED", message: "离线验收的备份目标不可用。" } };
+        return rpc("internal.export", { kind, destination });
+      }
       const generation = coreGeneration, epoch = importEpoch;
       const ext = kind === "backup" ? "rainfall-backup.zip" : "txt";
       const r = await showSaveDialog({
@@ -1039,6 +1396,7 @@ function handlers() {
         switching = true;
         invalidateMusicBrowserJobs();
         tmeAiNative.interrupt();
+        await miguPublication.close();
         await tmeAiCloud.disconnect();
         try {
           await remoteAssistServer.close();
@@ -1090,54 +1448,20 @@ async function readMaterialCover(request: Request): Promise<Response> {
       }catch{return new Response('Not found',{status:404});}
 }
 async function readMedia(request: Request): Promise<Response> {
-      try {
-        const url = new URL(request.url);
-        const id = url.pathname.slice(1);
-        if (switching || closing || url.host !== "asset" || !/^[a-f0-9-]{36}$/.test(id))
-          return new Response("Not found", { status: 404 });
-        const generation = coreGeneration;
-        const r = await rpc("internal.locate", { id });
-        if (!r.ok || generation !== coreGeneration || switching || closing) return new Response("Missing asset", { status: 404 });
-        const { file, mime, bytes } = r.value;
-        let start = 0,
-          end = bytes - 1,
-          status = 200;
-        const range = request.headers.get("range");
-        if (range) {
-          const m = /^bytes=(\d*)-(\d*)$/.exec(range);
-          if (!m)
-            return new Response(null, {
-              status: 416,
-              headers: { "Content-Range": `bytes */${bytes}` },
-            });
-          if (!m[1]) {
-            start = Math.max(0, bytes - Number(m[2]));
-          } else {
-            start = Number(m[1]);
-            if (m[2]) end = Math.min(end, Number(m[2]));
-          }
-          if (start > end || start >= bytes)
-            return new Response(null, {
-              status: 416,
-              headers: { "Content-Range": `bytes */${bytes}` },
-            });
-          status = 206;
-        }
-        const headers: Record<string, string> = {
-          "Content-Type": mime,
-          "Accept-Ranges": "bytes",
-          "Content-Length": String(end - start + 1),
-          "Cache-Control": "no-store",
-        };
-        if (status === 206)
-          headers["Content-Range"] = `bytes ${start}-${end}/${bytes}`;
-        return new Response(
-          Readable.toWeb(fs.createReadStream(file, { start, end })) as any,
-          { status, headers },
-        );
-      } catch {
-        return new Response("Media unavailable", { status: 404 });
-      }
+  try {
+    const url = new URL(request.url);
+    const id = url.pathname.slice(1);
+    const generation = coreGeneration;
+    const epoch = importEpoch;
+    const isCurrent = () => !switching && !closing && generation === coreGeneration && epoch === importEpoch;
+    if (!isCurrent() || url.host !== "asset" || !/^[a-f0-9-]{36}$/.test(id))
+      return new Response("Not found", { status: 404 });
+    const result = await rpc("internal.locate", { id });
+    if (!result.ok || !isCurrent()) return new Response("Missing asset", { status: 404 });
+    return await createManagedMediaResponse(request, result.value, isCurrent);
+  } catch {
+    return new Response("Media unavailable", { status: 404 });
+  }
 }
 async function createDesktopWindow() {
     if (window) return window;
@@ -1185,6 +1509,7 @@ app
     if(!offlineAcceptance)scheduleDiagnosticRetention();
     startCore();
     await ready;
+    if(!offlineAcceptance)scheduleFanqiePreparedRetention();
     const updateExe = path.resolve(path.dirname(app.getPath("exe")), "..", "Update.exe");
     appUpdater = createAppUpdater({
       updater: autoUpdater,
@@ -1218,7 +1543,7 @@ app
       else setTrayEnabled(true);
     } else {
       const nativeWindow = await createDesktopWindow();
-      if (!process.argv.includes("--rainfall-background") || !sessionRuntime.status().backgroundEnabled) nativeWindow.show();
+      if (!performanceHeadless && (!process.argv.includes("--rainfall-background") || !sessionRuntime.status().backgroundEnabled)) nativeWindow.show();
     }
   })
   .catch((err) => {
@@ -1226,19 +1551,26 @@ app
     app.exit(browserFresh && err instanceof Error && err.message === "WORKSPACE_ALREADY_OWNED" ? 73 : 1);
   });
 let closing = false;
+let shutdownComplete = false;
 app.on("before-quit", (e) => {
+  if (shutdownComplete) return;
+  e.preventDefault();
+  if (closing) return;
+  closing = true;
   browserStudio?.close();
   publishWorkbench?.close();
   void tmeAiCloud.disconnect().catch(()=>{});
   tmeAiNative.interrupt();
-  if (!closing && child) {
-    e.preventDefault();
-    closing = true;
-    Promise.allSettled([rpc("internal.close"),puleJobs.close(),sunoCnJobs.close(),accountBrowsers.close(),fanqieAccounts.close(),remoteAssistServer.close()]).finally(() => {
-      child.kill();
-      app.quit();
-    });
-  }
+  const cleanup = child
+    ? [rpc("internal.close"), miguPublication.close(), puleJobs.close(), sunoCnJobs.close(), accountBrowsers.close(), fanqieAccounts.close(), remoteAssistServer.close()]
+    : [];
+  void Promise.allSettled(cleanup).then(async () => {
+    child?.kill();
+    await performanceTelemetry.close();
+  }).finally(() => {
+    shutdownComplete = true;
+    app.quit();
+  });
 });
 app.on("window-all-closed", () => { if (!browserOnly) app.quit(); });
 app.on("will-quit", () => {

@@ -1,9 +1,9 @@
 import type { Studio } from "./studio";
 import { hash } from "./database";
 import {publicationPayload} from './publication-payload';
-export function materialEntries(studio: Studio, batchId: string) {
+export function materialEntries(studio: Studio, batchId: string, exportedAt = studio.now()) {
   const batch = studio.get("batches", batchId),
-    units = studio.all("units").filter((u) => u.batchId === batchId);
+    units = studio.repo.rowsForBatch("units", batchId);
   if (!units.length) throw Error("BATCH_EMPTY");
   const files: { name: string; file?: string; text?: string }[] = [
     {
@@ -22,11 +22,12 @@ export function materialEntries(studio: Studio, batchId: string) {
     if (!prefix) {
       prefix = w.id + "-" + digest.slice(0, 8);
       seen.set(digest, prefix);
+      const payload = u.payload ?? publicationPayload(studio, w);
       files.push(
         { name: prefix + "/metadata.json", text: JSON.stringify(w, null, 2) },
         { name: prefix + "/lyrics-original.txt", text: w.lyrics },
-        { name: prefix + "/lyrics.txt", text: (u.payload??publicationPayload(studio,w)).lyrics.plainText },
-        { name: prefix + "/publication-payload.json", text: JSON.stringify(u.payload??publicationPayload(studio,w),null,2) },
+        { name: prefix + "/lyrics.txt", text: payload.lyrics.plainText },
+        { name: prefix + "/publication-payload.json", text: JSON.stringify(payload, null, 2) },
       );
       for (const [role, id] of Object.entries(w.assets)) {
         const a = studio.get("assets", id as string);
@@ -57,7 +58,7 @@ export function materialEntries(studio: Studio, batchId: string) {
         mode: batch.mode,
         snapshotHash: batch.snapshotHash,
         units: manifestUnits,
-        exportedAt: studio.now().toISOString(),
+        exportedAt: exportedAt.toISOString(),
       },
       null,
       2,

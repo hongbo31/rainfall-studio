@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { imageApiModels, supportsImageApiModel, type ApiProfile } from "../../shared/api-profiles";
 import { defaultFanqieDirectoryPreferences, fanqieDirectoryPreferencesSchema,
   type FanqieDirectoryPreferences } from "../../shared/fanqie-downloads";
 import type { GenerationRole } from "../../shared/generation-config";
 import { artistSongType, type ArtistProfile, type SecondSinger } from "../../shared/local-artist";
 import { defaultLyricTargetScore, lyricRewriteLimit, LyricScoreSchema } from "../../shared/lyric-writing";
+import { miguBatchLimit, MiguBatchLimitSchema, MiguUploadDirectorySchema, type PublicationDownloadTarget } from "../../shared/migu";
 import { accountSupportsTarget, type PlatformAccount } from "../../shared/platform-accounts";
 import { platformTargets, type PlatformConfiguration, type PlatformTarget } from "../../shared/platform-config";
 import { imageApiProviders, imageCredentialProfiles } from "../../shared/platform-image";
@@ -12,12 +13,18 @@ import {
   connectedPlanWorkflowGraph, planGenerationCountLimit, PlanGenerationCountSchema, PlanWorkflowGraphSchema,
   type PlanCenterPlan, type PlanCenterPlanInput, type PlanWorkflowGraph, type PlanWorkflowPublicationTarget,
 } from "../../shared/plan-center";
-import { isLocalPublicationWorkflow, workflowProvider, workflowPublicationPlatforms, workflowSequence } from "../../shared/plan-workflow-graph";
+import { localPublicationPlatform, workflowProvider, workflowPublicationPlatforms, workflowSequence } from "../../shared/plan-workflow-graph";
 import { browserMusicProvider, browserMusicProviders, withoutWorkflowLyrics, workflowBrowserMusic, workflowLyricFields, type WorkflowBrowserMusic } from "../../shared/plan-workflow-fields";
 import { publicationWorkflowHandler, workflowNodesCatalog, type WorkflowNodeDefinition } from "../../shared/platform-directory";
+import type { PromptSummary } from "../../shared/prompt-library";
 import { fanqieScope } from "../fanqie-accounts";
-import { localMusicians, names, useStudio, useStudioRequest } from "../context";
+import { names, useStudio, useStudioRequest } from "../context";
+import { usePlanWorkflowArtists } from "../use-plan-workflow-artists";
+import { useCenterQuery } from "../use-center-query";
+import { usePublicationPlatforms } from "../use-publication-platforms";
 import FanqieBatchFields, { type FanqieBatchDraft } from "./FanqieBatchFields";
+import MiguPlanDirectoryFields from "./MiguPlanDirectoryFields";
+import { miguCreationFields, miguErrorText, MiguTemplateSelect, useMiguTemplates } from "./MiguTemplateSelection";
 import PlanWorkflowCanvas from "./PlanWorkflowCanvas";
 import LoadingIndicator from "./LoadingIndicator";
 
@@ -25,9 +32,11 @@ const genderLabels = { female: "女声", male: "男声", other: "其他" };
 const modeLabels = { inspiration: "输入灵感", musician: "按艺人信息" };
 const defaultSchedule = { kind: "daily", localTime: "09:00" } as const;
 const musicInputLabels = { title: "歌名", alternateTitle: "B 版歌名（可选）", style: "音乐风格", lyrics: "歌词" } as const;
-type Prompt = { id: string; name: string };
+const musicInputLabel = (field: keyof typeof musicInputLabels, textMode = false) =>
+  field === "style" && textMode ? "音乐风格 / 文生灵感来源" : musicInputLabels[field];
 type ProfileIds = Partial<Record<GenerationRole, string | null>>;
 type PlatformWorkflowCatalog = { nodes: readonly WorkflowNodeDefinition[]; profiles: ApiProfile[]; defaults: ProfileIds };
+type DownloadTargetDraft = { platform: PublicationDownloadTarget["platform"] | ""; accountId: string; templateId: string };
 
 const profileLabel = (profile: ApiProfile) => profile.modelId ? `${profile.label} · ${profile.modelId}` : profile.label;
 
@@ -57,19 +66,26 @@ function musicianFields(profile?: ArtistProfile, genre?: string, template?: stri
   };
 }
 
+function canonicalBrowserMusic(config: WorkflowBrowserMusic): WorkflowBrowserMusic {
+  if (config.provider !== "suno_cn" || config.creationMode !== "text") return config;
+  const { inspiration, ...inputs } = config.inputs;
+  return { ...config, inputs: { ...inputs, style: inputs.style ?? inspiration } };
+}
+
 const lyricOutputs = (instrumental: boolean) => Object.entries(workflowLyricFields).filter(([key]) => !instrumental || key !== "lyrics");
 
-function MusicNodeSettings({ config, accounts, instrumental, upstream, inherited, hasImageProfile, onChange }: {
+function MusicNodeSettings({ config, accounts, instrumental, upstream, inherited, inheritedLabel, hasImageProfile, onChange }: {
   config: WorkflowBrowserMusic; accounts: PlatformAccount[]; instrumental: boolean; upstream: string;
-  inherited?: Record<string, string | undefined | null>; hasImageProfile: boolean;
+  inherited?: Record<string, string | undefined | null>; inheritedLabel: string; hasImageProfile: boolean;
   onChange: (value: WorkflowBrowserMusic) => void;
 }) {
   const outputs = lyricOutputs(instrumental);
   const inputs = instrumental ? withoutWorkflowLyrics(config.inputs) : config.inputs;
   const accountLabel = browserMusicProviders[config.provider].label + " 账号";
   const image = config.coverImage;
+  const textMode = config.provider === "suno_cn" && config.creationMode === "text";
   return <>
-    {inherited && <fieldset><legend>艺人资料</legend><ReadonlyFields values={inherited} /></fieldset>}
+    {inherited && <fieldset><legend>{inheritedLabel}</legend><ReadonlyFields values={inherited} /></fieldset>}
     <div className="form-grid plan-workflow-models">
     <label>{accountLabel}<select aria-label={accountLabel} value={config.accountId ?? ""} onChange={event =>
       onChange({ ...config, accountId: event.target.value || undefined })}>
@@ -94,10 +110,20 @@ function MusicNodeSettings({ config, accounts, instrumental, upstream, inherited
     </div>
     {image && !hasImageProfile && <p className="muted" role="status">请在配置中心保存所选图像渠道的 API Key。</p>}
     <p className="muted">{upstream ? `上游节点 · ${upstream}` : "请先连接上游节点。"}</p>
+    {config.provider === "suno_cn" && <label>苏诺创作模式<select aria-label="苏诺创作模式" value={config.creationMode}
+      onChange={event => onChange({ ...config, creationMode: event.target.value === "text" ? "text" : "custom" })}>
+      <option value="custom">自定义模式</option>
+      <option value="text">文生音乐</option>
+    </select></label>}
     <div className="form-grid plan-workflow-models">
-      {(Object.keys(musicInputLabels) as (keyof typeof musicInputLabels)[]).filter(key => !instrumental || key !== "lyrics").map(key =>
-        <label key={key}>{musicInputLabels[key]}<select aria-label={musicInputLabels[key]} disabled={!upstream} value={inputs[key] ?? ""} onChange={event =>
-          onChange({ ...config, inputs: { ...config.inputs, [key]: event.target.value || undefined } })}>
+      {(Object.keys(musicInputLabels) as (keyof typeof musicInputLabels)[])
+        .filter(key => key !== "lyrics" || !instrumental && !textMode).map(key =>
+        <label key={key}>{musicInputLabel(key, textMode)}<select aria-label={musicInputLabel(key, textMode)} disabled={!upstream}
+          value={(key === "style" && textMode ? inputs.style ?? inputs.inspiration : inputs[key]) ?? ""} onChange={event => {
+          const updatedInputs = { ...config.inputs, [key]: event.target.value || undefined };
+          if (key === "style" && textMode) updatedInputs.inspiration = undefined;
+          onChange({ ...config, inputs: updatedInputs });
+        }}>
           <option value="">{key === "alternateTitle" ? "留空" : "选择上游字段"}</option>
           {outputs.map(([field, label]) => <option key={field} value={field}>{label}</option>)}
         </select></label>)}
@@ -109,47 +135,69 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
   plan: PlanCenterPlan; profiles: Pick<ApiProfile, "id" | "label">[]; artistName?: string;
 }) {
   const { data } = useStudio();
+  const localPlatform = localPublicationPlatform(plan.workflow?.graph);
+  const localTarget = plan.workflow?.publications?.find(target => target.platform === localPlatform);
+  const templates = useMiguTemplates(localPlatform === "migu" ? localTarget?.accountId : undefined);
   const songType = plan.songType === "instrumental" ? "纯音乐" : "带歌词";
   if (!plan.workflow) {
     const source = { dot: "dot 素材", manual: "本地素材", provider: "模型创作", pule_prompt: "谱乐提示词", creation: "创作中心", workflow: "AI作词 → 创作中心" };
     return <ReadonlyFields values={{ 艺人信息: plan.artistSnapshot?.name ?? artistName, 内容渠道: source[plan.material.source],
       ...(plan.songType ? { 歌曲类型: songType } : {}) }} />;
   }
-  if (isLocalPublicationWorkflow(plan.workflow.graph)) {
-    const batch = plan.workflow.publications?.[0]?.fanqieBatch;
+  if (localPlatform) {
+    const batch = localTarget?.fanqieBatch;
+    const template = templates.value?.find(row => row.id === localTarget?.miguTemplateId);
+    const miguLimit = localTarget?.miguBatchLimit ?? template?.batchLimit;
     return <ReadonlyFields values={{
-      发布平台: "番茄音乐",
+      发布平台: names[localPlatform],
       发布账号: (data.accounts as PlatformAccount[] | undefined)?.find(account => account.id === plan.workflow?.accountId)?.name,
-      作品来源: "配置中心的下载目录",
+      ...(localPlatform === "migu" ? {
+        发布模板: template?.name ?? (templates.loading ? "正在读取发布模板…" : "发布模板不可用"),
+        上传目录: localTarget?.miguUploadDirectory ?? "模板默认目录（配置中心）",
+        每批上传上限: miguLimit === undefined && templates.loading ? "正在读取…" : String(miguLimit ?? miguBatchLimit),
+      } : { 作品来源: "配置中心的下载目录" }),
       ...(batch ? { 每批上传上限: String(batch.limit), 是否签约: batch.signContract ? "签署后继续" : "合同生成后继续" } : {}),
     }} />;
   }
-  const { platform, mode, inspiration, maxRewrites, targetScore = defaultLyricTargetScore } = plan.workflow;
-  const browser = workflowBrowserMusic(plan.workflow);
+  const { platform, downloadTarget, mode, inspiration, maxRewrites, targetScore = defaultLyricTargetScore } = plan.workflow;
+  const browserConfig = workflowBrowserMusic(plan.workflow);
+  const browser = browserConfig && canonicalBrowserMusic(browserConfig);
+  const browserTextMode = browser?.provider === "suno_cn" && browser.creationMode === "text";
   const browserInputs = browser && (plan.songType === "instrumental" ? withoutWorkflowLyrics(browser.inputs) : browser.inputs);
   const snapshot = plan.workflowSnapshot;
+  const templateCreation = platform === "migu" && !plan.artistId;
+  const miguSource = snapshot?.miguCreation;
   const configured = (role: GenerationRole) => {
     const route = plan.routeSnapshot?.[role];
     return [profiles.find(profile => profile.id === route?.profileId)?.label, route?.modelId].filter(Boolean).join(" · ");
   };
   return <>
     <ReadonlyFields values={{
-      艺人信息: plan.artistSnapshot?.name ?? artistName, 歌曲类型: songType, 账号: snapshot?.accountName,
+      ...(!templateCreation && { 艺人信息: plan.artistSnapshot?.name ?? artistName }), 歌曲类型: songType, 账号: snapshot?.accountName,
       ...(platform ? { 平台: names[platform] } : {}),
-      ...(plan.songType !== "instrumental" && snapshot?.artist ? singerFields(snapshot.artist, snapshot.secondSinger) : {}),
+      ...(downloadTarget && {
+        生成目录的发布平台: names[downloadTarget.platform],
+        生成目录的发布账号: data.accounts?.find((account: PlatformAccount) => account.id === downloadTarget.accountId)?.name,
+        ...(downloadTarget.platform === "migu" && { 发布模板: miguSource?.templateName ?? snapshot?.downloadTemplateName }),
+      }),
+      ...(!templateCreation && plan.songType !== "instrumental" && snapshot?.artist ? singerFields(snapshot.artist, snapshot.secondSinger) : {}),
     }} />
     <details className="plan-workflow-summary">
       <summary>{planWorkflowLabel(plan.workflow.graph, data.platformWorkflow?.nodes)}</summary>
       <ReadonlyFields values={{
-        ...musicianFields(snapshot?.artist, String(plan.artistSnapshot?.defaults.genre ?? ""), snapshot?.template?.name),
-        作词模式: modeLabels[mode], ...(mode === "inspiration" ? { 创作灵感: inspiration } : {}),
+        ...(templateCreation ? { 提示词引擎: miguSource?.prompt.name ?? snapshot?.template?.name, 语种: miguSource?.language, 曲风: miguSource?.genres.join("、") }
+          : musicianFields(snapshot?.artist, String(plan.artistSnapshot?.defaults.genre ?? ""), snapshot?.template?.name)),
+        作词模式: templateCreation && mode === "musician" ? "按发布模板" : modeLabels[mode],
+        ...(mode === "inspiration" ? { 创作灵感: inspiration } : {}),
         文本API: configured("text"), 最多改写次数: plan.songType === "instrumental" ? "无需改写歌词" : String(maxRewrites),
         ...(plan.songType !== "instrumental" ? { 目标评分: `${targetScore} 分` } : {}),
         封面图片配置: plan.outputs.cover ? configured("image") : "关闭",
         ...(browser ? {
           [browserMusicProviders[browser.provider].label + " 账号"]: data.accounts?.find((account: PlatformAccount) => account.id === browser.accountId)?.name,
-          ...Object.fromEntries(Object.entries(browserInputs ?? {}).map(([field, output]) =>
-            [musicInputLabels[field as keyof typeof musicInputLabels], workflowLyricFields[output]])),
+          ...(browser.provider === "suno_cn" ? { 苏诺创作模式: browser.creationMode === "text" ? "文生音乐" : "自定义模式" } : {}),
+          ...Object.fromEntries(Object.entries(browserInputs ?? {})
+            .filter(([field]) => field !== "inspiration" && !(browserTextMode && field === "lyrics"))
+            .map(([field, output]) => [musicInputLabel(field as keyof typeof musicInputLabels, browserTextMode), workflowLyricFields[output]])),
         } : { 音乐生成配置: configured("music") }),
       }} />
     </details>
@@ -175,15 +223,24 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
 }) {
   const { data, go } = useStudio();
   const call = useStudioRequest();
+  const publicationPlatforms = usePublicationPlatforms();
   const [title, setTitle] = useState(initial?.title ?? "");
   const [platform, setPlatform] = useState<PlatformTarget | "">(initial?.workflow?.platform ?? "");
   const [artistId, setArtistId] = useState(initial?.artistId ?? "");
   const [selectedArtistAccountId, setSelectedArtistAccountId] = useState(initial?.workflow?.accountId ?? "");
   const [fallbackAccountId, setFallbackAccountId] = useState(initial?.workflow?.accountId ?? "");
+  const [downloadDraft, setDownloadDraft] = useState<DownloadTargetDraft>(() => {
+    const saved = initial?.workflow?.downloadTarget;
+    return { platform: saved?.platform ?? "",
+      accountId: saved?.accountId ?? "", templateId: saved?.platform === "migu" ? saved.templateId : "" };
+  });
   const [countValue, setCountValue] = useState(String(initial?.count ?? 1));
   const [workflow, setWorkflow] = useState<PlanWorkflowGraph>(() => initial?.workflow
     ? structuredClone(initial.workflow.graph ?? connectedPlanWorkflowGraph) : { nodes: [], edges: [] });
-  const [selectedNodeId, setSelectedNode] = useState(isLocalPublicationWorkflow(initial?.workflow?.graph) ? "publish:fanqie" : "");
+  const [selectedNodeId, setSelectedNode] = useState(() => {
+    const localPlatform = localPublicationPlatform(initial?.workflow?.graph);
+    return localPlatform ? `publish:${localPlatform}` : "";
+  });
   const nodeSettings = useRef<HTMLFieldSetElement>(null);
   const [browserDraft, setBrowserDraft] = useState(() => {
     const config = workflowBrowserMusic(initial?.workflow);
@@ -196,6 +253,10 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   });
   const [publicationChoices, setPublicationChoices] = useState<Partial<Record<PlatformTarget, PlanWorkflowPublicationTarget>>>(() =>
     Object.fromEntries(initial?.workflow?.publications?.map(target => [target.platform, target]) ?? []));
+  const [miguBatchLimitDraft, setMiguBatchLimitDraft] = useState<string | undefined>(() => {
+    const saved = publicationChoices.migu?.miguBatchLimit;
+    return saved === undefined ? undefined : String(saved);
+  });
   const [fanqieBatchDrafts, setFanqieBatchDrafts] = useState<Partial<Record<string, Partial<FanqieBatchDraft>>>>({});
   const [fanqieAccountDefaults, setFanqieAccountDefaults] = useState<{ accountId: string; batch: FanqieDirectoryPreferences }>();
   const [mode, setMode] = useState<"inspiration" | "musician">(initial?.workflow?.mode ?? "musician");
@@ -209,25 +270,33 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   });
   const [cover, setCover] = useState(initial?.outputs.cover ?? true);
   const [initialProfiles, setProfiles] = useState<ApiProfile[]>([]);
-  const [prompts, setPrompts] = useState<Prompt[]>([]);
   const [initialDefaults, setDefaults] = useState<ProfileIds>({});
   const [loadError, setLoadError] = useState(false);
+  const [refreshingMiguSource, setRefreshingMiguSource] = useState(false);
+  const localPlatform = localPublicationPlatform(workflow);
+  const localPublication = !!localPlatform;
+  const miguCreation = !localPublication && platform === "migu";
+  const miguScope = localPlatform === "migu" || miguCreation;
+  const miguLinked = !localPublication && workflow.nodes.includes("publish:migu");
+  const showGeneration = !localPublication && (!miguScope || workflow.nodes.length > 0);
   const directory: PlatformWorkflowCatalog | undefined = data.platformWorkflow;
   const hasDirectory = !!directory;
+  const loadPrompts = useCallback((): Promise<PromptSummary[]> => call("promptLibrary.list"), [call]);
+  const promptLibrary = useCenterQuery(showGeneration ? loadPrompts : null, { key: `workflow.prompts:${data.mode}`, interval: 0 });
+  const prompts = promptLibrary.value ?? [];
 
   useEffect(() => {
+    if (hasDirectory || !showGeneration) return;
     let current = true;
-    void Promise.allSettled([hasDirectory ? undefined : call("apiProfile.list"), call("promptLibrary.list"),
-      hasDirectory ? undefined : call("generationConfig.read")])
-      .then(([list, templates, config]) => {
+    void Promise.allSettled([call("apiProfile.list"), call("generationConfig.read")])
+      .then(([list, config]) => {
         if (!current) return;
         if (list.status === "fulfilled" && list.value) setProfiles(list.value);
-        if (templates.status === "fulfilled") setPrompts(templates.value);
         if (config.status === "fulfilled" && config.value) setDefaults(config.value.roles);
-        setLoadError([list, templates, config].some(result => result.status === "rejected"));
+        setLoadError([list, config].some(result => result.status === "rejected"));
       });
     return () => { current = false; };
-  }, [call, hasDirectory]);
+  }, [call, hasDirectory, showGeneration]);
   useEffect(() => {
     nodeSettings.current?.scrollIntoView({ block: "nearest" });
   }, [selectedNodeId]);
@@ -237,9 +306,8 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const profiles = directory?.profiles ?? initialProfiles;
   const defaults = directory?.defaults ?? initialDefaults;
   const configurations: PlatformConfiguration[] = data.platformConfigurations ?? [];
-  const artists = localMusicians(data);
-  const localPublication = isLocalPublicationWorkflow(workflow);
-  const publicationPlatforms = workflowPublicationPlatforms(workflow).filter((id): id is PlatformTarget => platformTargets.some(target => target === id));
+
+  const publicationNodeTargets = workflowPublicationPlatforms(workflow).filter((id): id is PlatformTarget => platformTargets.some(target => target === id));
   const titleOf = (id: string) => catalog.find(node => node.id === id)?.label ?? id;
   const publicationAccounts = (platform: PlatformTarget) => accounts.filter(row => accountSupportsTarget(row.provider, platform));
   const defaultAccount = (target: PlatformTarget) => {
@@ -247,24 +315,50 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     const configured = configurations.find(config => config.target === target)?.accountId;
     return options.find(row => row.id === configured)?.id ?? (options.length === 1 ? options[0].id : "");
   };
-  const scopedAccounts = platform ? publicationAccounts(platform) : [];
+  const miguChoice: PlanWorkflowPublicationTarget = publicationChoices.migu ?? {
+    platform: "migu",
+    accountId: downloadDraft.platform === "migu" ? downloadDraft.accountId : defaultAccount("migu"),
+    miguTemplateId: downloadDraft.platform === "migu" ? downloadDraft.templateId || undefined : undefined,
+  };
+  const miguDirectory = MiguUploadDirectorySchema.safeParse(miguChoice.miguUploadDirectory ?? "");
+  const destination: DownloadTargetDraft = miguScope || miguLinked ? {
+    platform: "migu", accountId: miguChoice.accountId, templateId: miguChoice.miguTemplateId ?? "",
+  } : downloadDraft;
+  const downloadAccounts = destination.platform ? publicationAccounts(destination.platform) : [];
+  const downloadAccount = downloadAccounts.find(row => row.id === destination.accountId);
+  const miguTemplates = useMiguTemplates((miguScope || showGeneration) && destination.platform === "migu" ? downloadAccount?.id : undefined);
+  const miguTemplate = !miguTemplates.error
+    ? miguTemplates.value?.find(row => row.accountId === downloadAccount?.id && row.id === destination.templateId) : undefined;
+  const miguBatchLimitValue = miguBatchLimitDraft ?? String(miguTemplate?.batchLimit ?? miguBatchLimit);
+  const miguLimit = MiguBatchLimitSchema.safeParse(Number(miguBatchLimitValue)).data;
+  const downloadTarget: PublicationDownloadTarget | undefined = showGeneration && downloadAccount ? (
+    destination.platform === "fanqie" ? { platform: "fanqie", accountId: downloadAccount.id }
+      : miguTemplate ? { platform: "migu", accountId: downloadAccount.id, templateId: miguTemplate.id } : undefined
+  ) : undefined;
+  const scopedPlatform = miguScope ? "" : platform;
+  const scopedAccounts = scopedPlatform ? publicationAccounts(scopedPlatform) : [];
   const scopedAccount = scopedAccounts.find(row => row.id === fallbackAccountId);
-  const availableArtists = platform ? artists.filter(row => scopedAccount && (row.accountId === scopedAccount.id ||
-    !row.accountId && row.id === initial?.artistId && initial?.workflow?.platform === platform &&
+  const artistLookup = usePlanWorkflowArtists(showGeneration && !miguCreation && (!scopedPlatform || !!scopedAccount), scopedAccount?.id, artistId);
+  const artists = artistLookup.choices;
+  const availableArtists = scopedPlatform ? artists.filter(row => scopedAccount && (row.accountId === scopedAccount.id ||
+    !row.accountId && row.id === initial?.artistId && initial?.workflow?.platform === scopedPlatform &&
       initial?.workflow?.accountId === scopedAccount.id)) : artists;
-  const selectedArtist = artists.find(row => row.id === artistId);
+  const selectedArtist = artistLookup.selected;
   const artistAccountChanged = selectedArtist?.accountId && selectedArtist.accountId !== selectedArtistAccountId;
-  const artist = artistAccountChanged ? undefined : availableArtists.find(row => row.id === artistId);
-  const account = platform ? scopedAccount : accounts.find(row => row.id === (artist?.accountId || fallbackAccountId));
+  const artist = miguCreation || artistAccountChanged ? undefined : availableArtists.find(row => row.id === artistId);
+  const account = miguCreation ? downloadAccount : scopedPlatform ? scopedAccount
+    : accounts.find(row => row.id === (artist?.accountId || fallbackAccountId));
   const publicationTarget = (target: PlatformTarget): PlanWorkflowPublicationTarget => {
+    if (target === "migu") return miguChoice;
     const choice = publicationChoices[target];
-    if (localPublication) return choice ?? { platform: target, accountId: (platform === target && scopedAccount?.id) || defaultAccount(target) };
-    if (target !== platform) return choice ?? { platform: target, accountId: defaultAccount(target) };
+    if (localPublication) return choice ?? { platform: target, accountId: (scopedPlatform === target && scopedAccount?.id) || defaultAccount(target) };
+    if (target !== scopedPlatform) return choice ?? { platform: target, accountId: defaultAccount(target) };
     const accountId = scopedAccount?.id ?? "";
     return choice?.accountId === accountId ? choice : { platform: target, accountId };
   };
-  const publications = publicationPlatforms.map(publicationTarget);
+  const publications = publicationNodeTargets.map(publicationTarget);
   const fanqieTarget = publications.find(target => target.platform === "fanqie");
+  const localTarget = localPlatform ? publications.find(target => target.platform === localPlatform) : undefined;
   const fanqieAccountId = fanqieTarget?.accountId ?? "";
   const savedFanqieBatch = fanqieTarget?.fanqieBatch;
   useEffect(() => {
@@ -289,20 +383,24 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const fanqieBatchDraft = { limit: String(defaultBatch.limit), signContract: defaultBatch.signContract, ...fanqieBatchDrafts[fanqieAccountId] };
   const fanqieBatch = fanqieDirectoryPreferencesSchema.safeParse({ ...fanqieBatchDraft, limit: Number(fanqieBatchDraft.limit) });
   const publishes = publications.length > 0;
-  const template = prompts.find(row => row.id === artist?.promptTemplateId);
-  const instrumental = artistSongType(artist?.defaults) === "instrumental";
+  const incompatiblePublication = miguCreation && publications.some(target => target.platform !== "migu");
+  const template = prompts.find(row => row.id === (miguTemplate?.promptTemplateId ?? artist?.promptTemplateId));
+  const miguFields = miguCreation && miguTemplate ? miguCreationFields(miguTemplate, template?.name) : undefined;
+  const instrumental = miguTemplate?.instrumental ?? artistSongType(artist?.defaults) === "instrumental";
   const selectedNode = workflow.nodes.includes(selectedNodeId) ? catalog.find(node => node.id === selectedNodeId) : undefined;
   const selectedPublication = publications.find(target => "publish:" + target.platform === selectedNodeId);
   const textProvider = workflowProvider(workflow, "text"), musicProvider = workflowProvider(workflow, "music");
   const browserProvider = browserMusicProvider(musicProvider);
-  const browser: WorkflowBrowserMusic | undefined = browserProvider
-    ? browserDraft?.provider === browserProvider ? browserDraft : { provider: browserProvider, inputs: {} } : undefined;
+  const browserConfig: WorkflowBrowserMusic | undefined = browserProvider
+    ? browserDraft?.provider === browserProvider ? browserDraft : { provider: browserProvider, creationMode: "custom", inputs: {} } : undefined;
+  const browser = browserConfig && canonicalBrowserMusic(browserConfig);
   const browserAccounts = accounts.filter(row => row.provider === browserProvider);
   const browserUpstream = workflow.edges.find(link => link.to === "music:" + browserProvider)?.from;
   const imageChoice = browser?.coverImage;
   const coverProfile = imageChoice && imageCredentialProfiles(profiles, imageChoice.providerId, defaults.image).find(profile =>
     !imageChoice.profileId || profile.id === imageChoice.profileId);
-  const coverEnabled = !!browser || cover || publishes;
+  const coverRequired = publishes || !!miguTemplate;
+  const coverEnabled = !!browser || cover || coverRequired;
   const inherited = artist && {
     ...musicianFields(artist.profile, artist.defaults?.genre, template?.name),
     创作类型: instrumental ? "纯音乐" : "带歌词",
@@ -327,11 +425,19 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const targetScore = targetScoreValue === "" ? NaN : Number(targetScoreValue);
   const connectedGraph = PlanWorkflowGraphSchema.safeParse(workflow).success;
   const completeGraph = connectedGraph && workflow.nodes.every(id => catalog.some(node => node.id === id && node.available));
-  const completeGeneration = artist && account && validCount &&
+  const completeBrowserInputs = !browser || browser.provider !== "suno_cn" || browser.creationMode !== "text" ||
+    !!browser.inputs.style && (!instrumental || browser.inputs.style !== "lyrics");
+  const configuredDownload = !destination.platform || downloadTarget && (!miguTemplate || !!template && !promptLibrary.error);
+  const creativeSource = miguCreation ? miguTemplate && template : artistLookup.verified && artist;
+  const completeGeneration = creativeSource && account && validCount && configuredDownload &&
     (mode === "musician" || inspiration.trim()) && (instrumental || LyricScoreSchema.safeParse(targetScore).success);
-  const valid = !!(title.trim() && completeGraph &&
+  const completeLocalPublication = localTarget && (localTarget.platform === "migu"
+    ? !!downloadAccount && !!miguTemplate && miguDirectory.success && miguLimit !== undefined
+    : publicationAccounts("fanqie").some(row => row.id === localTarget.accountId));
+  const valid = !!(title.trim() && completeGraph && !incompatiblePublication && !refreshingMiguSource &&
     fanqieBatch.success && (!fanqieAccountId || savedFanqieBatch || accountBatch) &&
-    (localPublication ? publicationAccounts("fanqie").some(row => row.id === fanqieAccountId) : completeGeneration));
+    (localPublication ? completeLocalPublication : completeGeneration && completeBrowserInputs &&
+      (!miguLinked || !!miguTemplate && miguLimit !== undefined)));
 
   const changeWorkflow = (next: PlanWorkflowGraph) => {
     if (JSON.stringify({ nodes: workflow.nodes, edges: workflow.edges }) !== JSON.stringify({ nodes: next.nodes, edges: next.edges })) {
@@ -348,8 +454,11 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         setBrowserDraft(previous => previous && { ...previous, inputs: {} });
     }
     setWorkflow(next);
-    if (!localPublication && isLocalPublicationWorkflow(next)) setSelectedNode("publish:fanqie");
-    else if (!next.nodes.includes(selectedNodeId)) setSelectedNode("");
+    const nextLocalPlatform = localPublicationPlatform(next);
+    if (nextLocalPlatform && nextLocalPlatform !== localPlatform) {
+      if (nextLocalPlatform === "migu") setPlatform("migu");
+      setSelectedNode(`publish:${nextLocalPlatform}`);
+    } else if (!next.nodes.includes(selectedNodeId)) setSelectedNode("");
   };
 
   const renderProfile = (role: GenerationRole, label: string, available: ApiProfile[]) => {
@@ -359,15 +468,31 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       onChange={id => setProfileOverrides({ ...profileOverrides, [role]: id })}
     />;
   };
+  const changePlatform = (target: PlatformTarget | "") => {
+    setPlatform(target);
+    if (target !== "migu") {
+      setFallbackAccountId(target ? defaultAccount(target) : "");
+      setArtistId("");
+    }
+  };
+  const selectNode = (id: string) => {
+    if (id === selectedNodeId) nodeSettings.current?.scrollIntoView({ block: "nearest" });
+    else setSelectedNode(id);
+  };
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
     if (!valid || busy || !fanqieBatch.success) return;
-    if (localPublication && fanqieTarget) {
+    if (localTarget) {
+      const publication = localTarget.platform === "migu" ? {
+        platform: localTarget.platform, accountId: localTarget.accountId, miguTemplateId: localTarget.miguTemplateId,
+        miguBatchLimit: miguLimit,
+        ...(miguDirectory.data && { miguUploadDirectory: miguDirectory.data }),
+      } : { ...localTarget, fanqieBatch: fanqieBatch.data };
       onSave({
         id: initial?.id ?? crypto.randomUUID(), title: title.trim(), artistId: "", origin: initial?.origin ?? "plan",
         enabled: false, schedule: initial?.schedule ?? defaultSchedule, catchUp: initial?.catchUp,
-        workflow: { accountId: fanqieTarget.accountId, platform: "fanqie", graph: workflow,
-          publications: [{ ...fanqieTarget, fanqieBatch: fanqieBatch.data }],
+        workflow: { accountId: localTarget.accountId, platform: localTarget.platform, graph: workflow,
+          publications: [publication],
           mode: "musician", inspiration: "", maxRewrites: 0 },
         material: { source: "workflow" }, outputs: { lyrics: false, cover: false, music: false },
         text: { consent: false }, music: { route: "manual", consent: false },
@@ -380,15 +505,25 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       (defaultFor(role, profiles)?.id === defaults[role] ? "" : defaultFor(role, profiles)?.id ?? ""));
     onSave({
       ...initial,
-      id: initial?.id ?? crypto.randomUUID(), title: title.trim(), artistId, origin: initial?.origin ?? "plan", count,
+      artistSnapshot: undefined,
+      workflowSnapshot: undefined,
+      id: initial?.id ?? crypto.randomUUID(), title: title.trim(), artistId: miguCreation ? "" : artistId, origin: initial?.origin ?? "plan", count,
       enabled: false, schedule: initial?.schedule ?? defaultSchedule,
       songType: instrumental ? "instrumental" : "vocal",
       workflow: { accountId: account.id, ...(platform ? { platform } : {}), graph: workflow,
         ...(browser ? { browserMusic: { ...browser,
+          ...(miguTemplate?.instrumental && { inputs: withoutWorkflowLyrics(browser.inputs) }),
           ...(imageChoice && { coverImage: { ...imageChoice, profileId: coverProfile?.id ?? imageChoice.profileId } }) } } : {}),
         ...(publishes ? { publications: publications.filter(target => target.accountId).map(target =>
-          target.platform === "fanqie" ? { ...target, fanqieBatch: fanqieBatch.data } : target) } : {}),
-        mode, inspiration: mode === "inspiration" ? inspiration.trim() : "", maxRewrites, ...(instrumental ? {} : { targetScore }) },
+          target.platform === "fanqie" ? { ...target, fanqieBatch: fanqieBatch.data } : target.platform === "migu" ? {
+            platform: target.platform, accountId: target.accountId, miguTemplateId: target.miguTemplateId, miguBatchLimit: miguLimit,
+          } : target) } : {}),
+        ...(downloadTarget && { downloadTarget }),
+        ...(miguCreation && miguTemplate && template && {
+          miguTemplateRevision: miguTemplate.revision, miguPromptTemplateRevision: template.revision,
+        }),
+        mode, inspiration: mode === "inspiration" ? inspiration.trim() : "",
+        maxRewrites: miguCreation && instrumental ? 0 : maxRewrites, ...(instrumental ? {} : { targetScore }) },
       material: { source: "workflow" }, outputs: { lyrics: !instrumental, cover: coverEnabled, music: true },
       routing: { text: selection("text", textProfiles), image: browser ? route(coverProfile?.id ?? "") : selection("image", imageProfiles),
         music: browser ? { source: "default" } : selection("music", musicProfiles) },
@@ -401,6 +536,31 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     });
   };
 
+  const primaryAccounts = miguScope ? downloadAccounts : scopedAccounts;
+  const primaryAccount = miguScope ? downloadAccount : scopedAccount;
+  const primaryAccountId = miguScope ? miguChoice.accountId : fallbackAccountId;
+  const artistLabel = "艺人信息";
+  const artistField = <label>{artistLabel}<select aria-label={artistLabel} required disabled={!!scopedPlatform && !scopedAccount}
+    value={artistId} onFocus={() => void artistLookup.refreshRoster()} onChange={event => {
+      const id = event.target.value;
+      const chosen = availableArtists.find(row => row.id === id);
+      setArtistId(id);
+      setSelectedArtistAccountId(chosen?.accountId ?? fallbackAccountId);
+    }}>
+    <option value="">选择艺人</option>
+    {availableArtists.map(row => <option key={row.id} value={row.id} disabled={!!artistAccountChanged && row.id === artistId}>{row.name}</option>)}
+  </select></label>;
+  const countField = <label>歌曲生成次数<input required type="number" min={1} max={planGenerationCountLimit} step={1} value={countValue}
+    aria-invalid={!validCount} aria-describedby={validCount ? undefined : "plan-generation-count-error"}
+    onChange={event => setCountValue(event.target.value)} /></label>;
+  const miguTemplateField = destination.platform === "migu" && downloadAccount && <MiguTemplateSelect
+    query={miguTemplates} value={destination.templateId} onChange={id => {
+      if (miguScope || miguLinked) setPublicationChoices(previous => ({ ...previous, migu: {
+        platform: "migu", accountId: miguChoice.accountId, miguTemplateId: id || undefined,
+      } }));
+      else setDownloadDraft({ ...downloadDraft, templateId: id });
+    }} onManage={() => go("platform-accounts", "migu")} />;
+
   return <div className="plan-modal-backdrop">
     <section className="plan-editor plan-workflow-editor scroll-panel" role="dialog" aria-modal="true" aria-labelledby="plan-workflow-title"
       onKeyDown={event => { if (event.key === "Escape" && !event.defaultPrevented && !busy) onClose(); }}>
@@ -408,66 +568,93 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         <button type="button" disabled={busy} onClick={onClose}>关闭</button>
       </div>
       <form className="scroll-panel-body" onSubmit={submit}>
-        <div className={`plan-workflow-basics${platform ? " has-platform" : ""}`}>
+        <div className={`plan-workflow-basics${miguScope ? " has-migu-template" : scopedPlatform ? " has-platform" : ""}`}>
           <label>名称<input autoFocus required maxLength={200} value={title} onChange={event => setTitle(event.target.value)} /></label>
-          {!localPublication && <>
+          {localPlatform !== "fanqie" && <>
           <label>发布平台
-            <select aria-label="发布平台" title="发布步骤以画布连线为准" value={platform} onChange={event => {
-            const target = event.target.value as PlatformTarget | "";
-            setPlatform(target); setFallbackAccountId(target ? defaultAccount(target) : ""); setArtistId("");
-          }}>
+            <select aria-label="发布平台" value={miguScope ? "migu" : platform} disabled={localPlatform === "migu"}
+              title={localPlatform === "migu" ? "移除咪咕音乐节点后可切换平台" : "发布步骤由工作流程决定"}
+              onChange={event => changePlatform(event.target.value as PlatformTarget | "")}>
             <option value="">未指定</option>
-            {platformTargets.filter(target => target === platform || catalog.some(node => node.id === "publish:" + target))
-              .map(target => <option key={target} value={target}>{titleOf("publish:" + target)}</option>)}
+            {publicationPlatforms.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
           </select></label>
-          {platform && <label>发布账号<select aria-label="发布账号" required value={fallbackAccountId} onChange={event => {
-            setFallbackAccountId(event.target.value); setArtistId("");
+          {(scopedPlatform || miguScope) && <label>发布账号<select aria-label="发布账号" required value={primaryAccountId} onChange={event => {
+            const accountId = event.target.value;
+            if (miguScope) setPublicationChoices(previous => ({ ...previous, migu: { platform: "migu", accountId } }));
+            else { setFallbackAccountId(accountId); setArtistId(""); }
           }}>
-            <option value="">{scopedAccounts.length ? "选择账号" : "暂无可用账号"}</option>
-            {fallbackAccountId && !scopedAccount && <option value={fallbackAccountId} disabled>原账号不可用</option>}
-            {scopedAccounts.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+            <option value="">{primaryAccounts.length ? "选择账号" : "暂无可用账号"}</option>
+            {primaryAccountId && !primaryAccount && <option value={primaryAccountId} disabled>原账号不可用</option>}
+            {primaryAccounts.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
           </select></label>}
-          <label>艺人信息<select aria-label="艺人信息" required disabled={!!platform && !scopedAccount} value={artistId} onChange={event => {
-            const id = event.target.value;
-            const chosen = availableArtists.find(row => row.id === id);
-            setArtistId(id);
-            setSelectedArtistAccountId(chosen?.accountId ?? fallbackAccountId);
-          }}>
-            <option value="">选择艺人</option>
-            {availableArtists.map(row => <option key={row.id} value={row.id} disabled={!!artistAccountChanged && row.id === artistId}>{row.name}</option>)}
-          </select></label>
-          <label>歌曲生成次数<input required type="number" min={1} max={planGenerationCountLimit} step={1} value={countValue}
-            aria-invalid={!validCount} aria-describedby={validCount ? undefined : "plan-generation-count-error"}
-            onChange={event => setCountValue(event.target.value)} /></label>
+          {miguScope ? miguTemplateField : <>{artistField}{countField}</>}
           </>}
         </div>
-        {!localPublication && <>
-        {!platform && artist && !artist.accountId && <label>关联账号<select aria-label="关联账号" required value={fallbackAccountId}
+        {miguScope && !downloadAccounts.length && <button type="button" onClick={() => go("platform-accounts", "migu")}>添加发布账号</button>}
+        {showGeneration && <>
+        {miguCreation && <div className="form-grid plan-workflow-creative-fields">{countField}</div>}
+        {!miguCreation && <>
+        {!scopedPlatform && artist && !artist.accountId && <label>关联账号<select aria-label="关联账号" required value={fallbackAccountId}
           onChange={event => { setFallbackAccountId(event.target.value); setSelectedArtistAccountId(event.target.value); }}>
           <option value="">选择账号</option>
           {accounts.map(row => <option key={row.id} value={row.id}>{row.name} · {names[row.provider]}</option>)}
         </select></label>}
         {artist && <ReadonlyFields values={{
           ...inherited,
-          ...(!platform && artist.accountId && account ? { 账号: account.name } : {}),
+          ...(!scopedPlatform && artist.accountId && account ? { 账号: account.name } : {}),
         }} />}
-        {artistId && !artist && <p className="plan-warning" role="status">{artistAccountChanged
+        {!!artistLookup.error && <p className="plan-warning" role="status">无法核对艺人信息。<button type="button"
+          onClick={() => void artistLookup.refreshArtist()}>重试</button></p>}
+        {artistId && artistLookup.checked && !artist && !artistLookup.error && <p className="plan-warning" role="status">{artistAccountChanged
           ? "原艺人已关联到其他账号，请重新选择。" : "原艺人已移除，请重新选择。"}</p>}
         {artist?.accountId && !account && <p className="plan-warning" role="status">找不到艺人关联的账号。</p>}
-        {(!artists.length || !accounts.length || artist?.accountId && !account || platform && (!scopedAccounts.length || scopedAccount && !availableArtists.length)) &&
-          <button type="button" onClick={() => go("platform-accounts", platform || undefined)}>打开账号管理</button>}
+        {(!artists.length || !accounts.length || artist?.accountId && !account || scopedPlatform && (!scopedAccounts.length || scopedAccount && !availableArtists.length)) &&
+          <button type="button" onClick={() => go("platform-accounts", scopedPlatform || undefined)}>打开账号管理</button>}
+        </>}
+        {!miguScope && !miguLinked && <section className="migu-download-target" aria-label="生成目录">
+          <div className="migu-fields">
+            <label>生成目录的发布平台<select aria-label="生成目录的发布平台" value={downloadDraft.platform} onChange={event => {
+              const choice = event.target.value;
+              const destination = choice === "fanqie" || choice === "migu" ? choice : "";
+              setDownloadDraft({ platform: destination, accountId: destination ? defaultAccount(destination) : "", templateId: "" });
+            }}>
+              <option value="">按工作流默认</option>
+              {publicationPlatforms.map(({ id, label }) => <option key={id} value={id}
+                disabled={id !== "fanqie" && id !== "migu"}>{label}</option>)}
+            </select></label>
+            {downloadDraft.platform && <label>生成目录的发布账号<select value={downloadDraft.accountId} required
+              onChange={event => setDownloadDraft({ ...downloadDraft, accountId: event.target.value, templateId: "" })}>
+              <option value="">{downloadAccounts.length ? "选择账号" : "暂无可用账号"}</option>
+              {downloadDraft.accountId && !downloadAccount && <option value={downloadDraft.accountId} disabled>原账号不可用</option>}
+              {downloadAccounts.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+            </select></label>}
+            {miguTemplateField}
+          </div>
+          {downloadDraft.platform && !downloadAccounts.length && <button type="button"
+            onClick={() => go("platform-accounts", downloadDraft.platform)}>添加发布账号</button>}
+        </section>}
+          {miguTemplate && promptLibrary.loading && <p className="muted" role="status">正在读取提示词引擎…</p>}
+          {miguTemplate && !!promptLibrary.error && <div className="migu-feedback">
+            <p className="notice" role="alert">读取提示词引擎失败，请重试。</p>
+            <button type="button" onClick={() => void promptLibrary.refresh()}>重试读取引擎</button>
+          </div>}
+          {miguTemplate && promptLibrary.value && !promptLibrary.error && !template && <div className="migu-feedback">
+            <p className="notice" role="alert">模板的提示词引擎已不可用，请更新模板。</p>
+            <button type="button" onClick={() => go("platform-accounts", "migu")}>管理发布模板</button>
+          </div>}
         {mode === "inspiration" && <fieldset>
           <legend>原计划的创作灵感</legend>
           <label>创作灵感<textarea required maxLength={16_000} value={inspiration}
             onChange={event => setInspiration(event.target.value)} /></label>
-          <button type="button" onClick={() => setMode("musician")}>改用艺人信息</button>
+          <button type="button" onClick={() => setMode("musician")}>{miguCreation ? "改用发布模板" : "改用艺人信息"}</button>
         </fieldset>}
         </>}
-        <PlanWorkflowCanvas value={workflow} catalog={catalog} selectedNode={selectedNodeId} onSelect={setSelectedNode} onChange={changeWorkflow} />
+        <PlanWorkflowCanvas value={workflow} catalog={catalog} selectedNode={selectedNodeId} onSelect={selectNode} onChange={changeWorkflow} />
         {selectedNode && <fieldset ref={nodeSettings} className="plan-workflow-node-settings">
           <legend>{selectedNode.label}节点配置</legend>
           {(selectedNode.kind === "lyrics" || selectedNode.kind === "text") && <>
-            <ReadonlyFields values={{ 艺人信息: artist?.name, 提示词引擎: template?.name }} />
+            <ReadonlyFields values={miguCreation ? miguFields ?? { 发布模板: undefined, 提示词引擎: undefined }
+              : { 艺人信息: artist?.name, 提示词引擎: template?.name }} />
             <div className="form-grid plan-workflow-models">
               {renderProfile("text", selectedNode.kind === "text" ? `${selectedNode.label} 文本 API` : "文本 API", textProfiles)}
               {!instrumental && <label>目标评分<input type="number" min={0} max={100} step={1} required value={targetScoreValue}
@@ -484,7 +671,8 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
           </>}
           {browser && selectedNode.id === "music:" + browser.provider && <>
             <MusicNodeSettings config={browser} accounts={browserAccounts} instrumental={instrumental}
-              upstream={browserUpstream ? titleOf(browserUpstream) : ""} inherited={inherited}
+              upstream={browserUpstream ? titleOf(browserUpstream) : ""} inherited={miguCreation ? miguFields : inherited}
+              inheritedLabel={miguCreation ? "发布模板" : "艺人资料"}
               hasImageProfile={!!coverProfile} onChange={setBrowserDraft} />
             {!browserAccounts.length && <button type="button" onClick={() => go("platform-accounts", browser.provider)}>添加账号</button>}
           </>}
@@ -492,11 +680,35 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
             renderProfile("music", `${selectedNode.label} 音乐 API`, musicProfiles)}
           {selectedNode.kind === "creation" && !musicProvider && <>
             {renderProfile("music", "音乐生成配置", musicProfiles)}
-            <label className="check"><input type="checkbox" checked={coverEnabled} disabled={publishes}
-              onChange={event => setCover(event.target.checked)} />{publishes ? "生成封面（发布所需）" : "生成封面"}</label>
+            <label className="check"><input type="checkbox" checked={coverEnabled} disabled={coverRequired}
+              onChange={event => setCover(event.target.checked)} />{coverRequired ? "生成封面（发布所需）" : "生成封面"}</label>
             {coverEnabled && renderProfile("image", "封面图片配置", imageProfiles)}
           </>}
-          {selectedPublication && <>
+          {selectedPublication?.platform === "migu" && <>
+            {miguLinked && !miguScope ? <>
+              <label>咪咕发布账号<select value={miguChoice.accountId} required onChange={event => {
+                const accountId = event.target.value;
+                setPublicationChoices(previous => ({ ...previous, migu: { platform: "migu", accountId } }));
+              }}>
+                <option value="">选择咪咕发布账号</option>
+                {downloadAccounts.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+              </select></label>
+              {miguTemplateField}
+            </> : <ReadonlyFields values={{ 发布模板: miguTemplate?.name }} />}
+            <label>每批上传上限<input type="number" min={1} max={miguBatchLimit} step={1} required
+              value={miguBatchLimitValue} disabled={!miguTemplate || busy}
+              aria-invalid={miguLimit === undefined}
+              aria-describedby={miguLimit === undefined ? "plan-migu-batch-limit-error" : undefined}
+              onChange={event => setMiguBatchLimitDraft(event.target.value)} /></label>
+            {miguLimit === undefined && <p id="plan-migu-batch-limit-error" className="notice" role="alert">
+              每批上传上限须为 1–{miguBatchLimit} 的整数。
+            </p>}
+            {miguLinked ? <p className="muted">上传目录使用本次生成的素材。</p> : <MiguPlanDirectoryFields key={`${data.mode}:${selectedPublication.accountId}:${selectedPublication.miguTemplateId ?? ""}`}
+              selection={miguTemplate && { accountId: miguTemplate.accountId, templateId: miguTemplate.id }}
+              value={selectedPublication.miguUploadDirectory ?? ""} busy={busy}
+              onChange={path => setPublicationChoices(previous => ({ ...previous, migu: { ...selectedPublication, miguUploadDirectory: path } }))} />}
+          </>}
+          {selectedPublication && selectedPublication.platform !== "migu" && <>
             <label>{selectedNode.label}发布账号<select value={selectedPublication.accountId}
               disabled={!localPublication && selectedPublication.platform === platform} onChange={event => {
                 setPublicationChoices({ ...publicationChoices,
@@ -519,12 +731,19 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               <button type="button" onClick={() => go("platform-accounts", selectedPublication.platform)}>添加发布账号</button>}
           </>}
         </fieldset>}
-        {loadError && !localPublication && <p className="plan-warning" role="status">读取模型或提示词引擎失败。</p>}
-        {error && <p className="plan-error" role="alert">{error}</p>}
+        {(loadError || !miguTemplate && !!promptLibrary.error) && showGeneration &&
+          <p className="plan-warning" role="status">读取模型或提示词引擎失败。</p>}
+        {error && <p className="plan-error" role="alert">{miguErrorText({ code: error }, error)}</p>}
+        {miguCreation && ["MIGU_TEMPLATE_CHANGED", "MIGU_PROMPT_CHANGED", "MIGU_TEMPLATE_REQUIRED", "MIGU_PROMPT_REQUIRED"].includes(error) &&
+          <button type="button" disabled={busy || refreshingMiguSource} onClick={() => {
+            setRefreshingMiguSource(true);
+            void Promise.all([miguTemplates.refresh(), promptLibrary.refresh()]).finally(() => setRefreshingMiguSource(false));
+          }}>重新读取模板</button>}
+        {incompatiblePublication && <p className="plan-warning" role="status">请移除工作流程中的其他发布平台节点。</p>}
         {!connectedGraph && workflow.nodes.length > 0 && <p className="plan-warning" role="status">
           {publishes ? "发布节点需要上游作品。请连接作词和音乐生成节点，再将音乐输出连到发布节点。" : "请连接作词和音乐生成节点。"}
         </p>}
-        {!localPublication && !validCount && <p className="plan-error" id="plan-generation-count-error" role="status">
+        {showGeneration && !validCount && <p className="plan-error" id="plan-generation-count-error" role="status">
           歌曲生成次数须为 1 到 {planGenerationCountLimit} 的整数。
         </p>}
         <div className="plan-editor-footer">

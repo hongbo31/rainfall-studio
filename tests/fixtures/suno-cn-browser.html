@@ -36,6 +36,14 @@
 const byId = id => document.getElementById(id);
 const log = data => console.log("fixture:" + JSON.stringify(data));
 const scenario = "SCENARIO";
+const menuScenario = scenario.startsWith("wav-menu-");
+const resumablePair = menuScenario || ["wav-prepare-timeout", "wav-download-not-started"].includes(scenario);
+const partialRename = scenario === "text-rename-partial";
+const resumedRename = scenario === "text-rename-resume";
+const originalTitle = "Spring Water Meditation";
+const firstTitle = "窗边的灯";
+const createdAt = "2026-01-02 03:04:05";
+const rowKeys = new WeakMap();
 if (scenario.startsWith("create-label-")) {
   const count = scenario === "create-label-three" ? 3 : 2;
   byId("create").innerHTML = '<span class="app-button__content"><span class="points-action-text">创作</span><span>' + count + '首 · 10</span></span>';
@@ -47,8 +55,13 @@ const list = document.querySelector(".create-list-scroll");
 const popup = byId("menu");
 const waveDialog = byId("wave-dialog");
 const waveReady = byId("wave-ready");
-const waveAttempts = new Map();
-const menuAttempts = new Map();
+const pairKey = "fixture-original-pair";
+function recordAttempt(operation, id) {
+  const key = "fixture-" + operation + ":" + id;
+  const attempt = Number(sessionStorage.getItem(key) ?? 0) + 1;
+  sessionStorage.setItem(key, String(attempt));
+  return attempt;
+}
 let activeSong, voice = "随机", timbre = "";
 if (scenario === "wav-label-variant") byId("wave-request").textContent = "下载 WAV 音频";
 document.addEventListener("keydown", event => {
@@ -61,10 +74,11 @@ if (scenario === "signed-out" || scenario === "login-hydration") {
   if (scenario === "login-hydration") setTimeout(() => login.remove(), 650);
 }
 
-function song(id, title) {
+function song(id, title, timestamp) {
   const row = document.createElement("div");
   row.className = "song-item";
-  row.dataset.id = id;
+  rowKeys.set(row, id);
+  if (!timestamp) row.dataset.id = id;
   const label = document.createElement("span");
   label.className = "song-title";
   label.textContent = title;
@@ -73,9 +87,37 @@ function song(id, title) {
   more.textContent = "...";
   more.onclick = () => { activeSong = row; popup.hidden = false; };
   row.append(label, more);
+  if (timestamp) {
+    const meta = document.createElement("div");
+    meta.className = "song-meta";
+    meta.textContent = timestamp;
+    row.append(meta);
+  }
   return row;
 }
 list.append(song("old", "旧歌"));
+if (resumablePair && sessionStorage.getItem(pairKey)) {
+  const [aTitle, bTitle] = JSON.parse(sessionStorage.getItem(pairKey));
+  list.prepend(song("B", bTitle), song("A", aTitle));
+}
+if (partialRename || resumedRename) {
+  const textMode = document.createElement("div");
+  textMode.innerHTML = `
+    <button type="button" class="text-mode">文生音乐</button>
+    <div class="song-desc-field"><textarea></textarea></div>
+    <div class="pure-music"><input class="el-switch__input" role="switch" aria-checked="true"></div>
+    <div class="create-action"><button type="button" class="create-btn">创作两首</button></div>`;
+  document.querySelector(".c-suno").append(textMode);
+  textMode.querySelector(".text-mode").onclick = () => log("text-mode");
+  textMode.querySelector(".create-btn").onclick = () => {
+    log("text-create");
+    list.prepend(song("A", originalTitle, createdAt), song("B", originalTitle, createdAt));
+  };
+  if (resumedRename) {
+    list.prepend(song("unrelated", originalTitle, "2026-01-02 01:00:00"),
+      song("B", originalTitle, createdAt), song("A", firstTitle, createdAt));
+  }
+}
 
 byId("custom").onclick = () => { byId("fields").hidden = false; };
 if (scenario === "layout-overflow") {
@@ -130,29 +172,53 @@ byId("create").onclick = () => {
   log({ title, lyrics: byId("lyrics").value, style: byId("style").value, voice, timbre,
     instrumental: byId("pure").getAttribute("aria-checked") === "true",
     weights: ["weight", "style-weight"].map(id => Math.round(Number(byId(id).value) * 100)) });
-  const pending = document.createElement("div");
-  pending.textContent = "进行中";
-  list.prepend(pending);
-  setTimeout(() => {
-    const second = song("B", title);
-    if (scenario === "generation-repaint") {
-      second.querySelector(".song-title").remove();
-      setTimeout(() => second.replaceWith(song("B", title)), 320);
+  const generate = () => {
+    if (resumablePair) sessionStorage.setItem(pairKey, JSON.stringify([title, title]));
+    const pending = document.createElement("div");
+    pending.textContent = "进行中";
+    list.prepend(pending);
+    setTimeout(() => {
+      const second = song("B", title);
+      if (scenario === "generation-repaint") {
+        second.querySelector(".song-title").remove();
+        setTimeout(() => second.replaceWith(song("B", title)), 320);
+      }
+      list.prepend(song("A", title), second);
+      pending.remove();
+    }, 120);
+  };
+  if (scenario === "structured-lyrics") {
+    const dialog = document.createElement("div");
+    dialog.className = "lyrics-preflight-dialog";
+    for (const [choice, label] of [["original", "提交原歌词"], ["checked", "提交校验后歌词"]]) {
+      const button = document.createElement("button");
+      button.textContent = label;
+      button.onclick = () => {
+        log("lyrics-confirm:" + choice);
+        if (choice === "checked") byId("lyrics").value = "模拟平台校验后的歌词";
+        dialog.remove();
+        generate();
+      };
+      dialog.append(button);
     }
-    list.prepend(song("A", title), second);
-    pending.remove();
-  }, 120);
+    document.body.append(dialog);
+  } else generate();
 };
-byId("edit").onmouseenter = () => { byId("rename-menu").hidden = false; };
+byId("edit").onmouseenter = () => {
+  if (partialRename && rowKeys.get(activeSong) === "B") {
+    log("rename-menu-unavailable:B");
+    return;
+  }
+  byId("rename-menu").hidden = false;
+};
 byId("export").onmouseenter = () => {
   if (popup.hidden || !byId("wave-menu").hidden) return;
-  const id = activeSong.dataset.id, attempt = (menuAttempts.get(id) ?? 0) + 1;
-  menuAttempts.set(id, attempt);
+  const id = rowKeys.get(activeSong), attempt = recordAttempt("menu", id);
   if (scenario.startsWith("wav-menu-")) log(`menu:${id}:${attempt}`);
   const missing = scenario === "wav-menu-missing" ||
     scenario === "wav-menu-retry-b" && id === "B" && attempt <= 3 ||
     ["wav-menu-replaced-b", "wav-menu-stop-b"].includes(scenario) && id === "B" ||
-    scenario === "wav-menu-shared-budget" && id === "A" && [1, 4].includes(attempt);
+    scenario === "wav-menu-independent-budget" && id === "A" && [1, 4].includes(attempt);
   if (scenario.startsWith("wav-menu-")) byId("wave-request").textContent = missing ? "下载原始音频" : "下载wav音频";
   if (scenario === "wav-menu-replaced-b" && id === "B" && attempt === 1) {
     const previous = activeSong, title = previous.querySelector(".song-title").textContent;
@@ -166,8 +232,14 @@ byId("rename").onclick = () => {
   byId("rename-dialog").hidden = false;
 };
 byId("confirm").onclick = () => {
-  activeSong.querySelector(".song-title").textContent = byId("new-title").value;
-  log(`rename:${activeSong.dataset.id}:${byId("new-title").value}`);
+  const title = byId("new-title").value;
+  activeSong.querySelector(".song-title").textContent = title;
+  if (resumablePair) {
+    const pair = JSON.parse(sessionStorage.getItem(pairKey));
+    pair[rowKeys.get(activeSong) === "A" ? 0 : 1] = title;
+    sessionStorage.setItem(pairKey, JSON.stringify(pair));
+  }
+  log(`rename:${rowKeys.get(activeSong)}:${byId("new-title").value}`);
   byId("rename-dialog").hidden = true;
 };
 byId("wave-request").onclick = () => {
@@ -178,12 +250,11 @@ byId("wave-request").onclick = () => {
   }
   waveReady.hidden = true;
   waveDialog.hidden = false;
-  const songId = activeSong.dataset.id;
-  const attempt = (waveAttempts.get(songId) ?? 0) + 1;
-  waveAttempts.set(songId, attempt);
-  if (scenario === "wav-prepare-timeout" || scenario === "wav-prepare-rejected" || scenario === "wav-menu-shared-budget") {
+  const songId = rowKeys.get(activeSong);
+  const attempt = recordAttempt("prepare", songId);
+  if (scenario === "wav-prepare-timeout" || scenario === "wav-prepare-rejected" || scenario === "wav-menu-independent-budget") {
     log(`prepare:${songId}:${attempt}`);
-    if (songId === "A" && attempt === 1) {
+    if (songId === "A" && (attempt === 1 || scenario === "wav-prepare-rejected")) {
       setTimeout(() => {
         waveDialog.hidden = true;
         const notification = document.createElement("p");
@@ -196,18 +267,30 @@ byId("wave-request").onclick = () => {
   }
   setTimeout(() => { waveReady.hidden = false; }, 100);
 };
-const downloadClicks = new Map();
 byId("wave").onclick = () => {
-  log(`download:${activeSong.dataset.id}`);
-  const songId = activeSong.dataset.id;
-  const clicks = (downloadClicks.get(songId) ?? 0) + 1;
-  downloadClicks.set(songId, clicks);
-  if (["wav-download-not-started", "wav-menu-shared-budget"].includes(scenario) && songId === "A" && clicks === 1) {
+  log(`download:${rowKeys.get(activeSong)}`);
+  const songId = rowKeys.get(activeSong);
+  const clicks = recordAttempt("download", songId);
+  if (["wav-download-not-started", "wav-menu-independent-budget"].includes(scenario) && songId === "A" && clicks === 1) {
     waveDialog.hidden = true;
     return;
   }
-  const bytes = new Uint8Array(68);
-  bytes.set(new TextEncoder().encode("RIFF\u0000\u0000\u0000\u0000WAVE"));
+  const bytes = new Uint8Array(48);
+  const header = new DataView(bytes.buffer);
+  const encoder = new TextEncoder();
+  bytes.set(encoder.encode("RIFF"), 0);
+  header.setUint32(4, bytes.length - 8, true);
+  bytes.set(encoder.encode("WAVEfmt "), 8);
+  header.setUint32(16, 16, true);
+  header.setUint16(20, 1, true); // PCM
+  header.setUint16(22, 1, true); // Mono
+  header.setUint32(24, 8000, true);
+  header.setUint32(28, 16000, true);
+  header.setUint16(32, 2, true);
+  header.setUint16(34, 16, true);
+  bytes.set(encoder.encode("data"), 36);
+  header.setUint32(40, bytes.length - 44, true);
+  header.setInt16(44, songId === "A" ? 100 : 200, true);
   const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
   const link = document.createElement("a");
   link.href = url;

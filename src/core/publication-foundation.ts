@@ -22,12 +22,12 @@ export function publicationRecordingKey(platform:'tme'|'fanqie', subject:string,
   if(!['tme','fanqie'].includes(platform)||!subject?.trim() || !/^[a-f0-9]{64}$/.test(recording) || platform==='fanqie'&&!artist?.trim())throw Error('PUBLICATION_RECORDING_SCOPE_REQUIRED');
   return hash(platform==='tme'?[subject,recording]:['fanqie',subject,artist,recording]);
 }
-export function assertPublicationFile(asset:{file:string;sha256:string;bytes?:number}, policy:{error:string;maxBytes?:number;rejectSymlinks?:boolean}) {
+export function assertPublicationFile(asset:{file:string;sha256:string;bytes?:number}, policy:{error:string;maxBytes?:number;rejectSymlinks?:boolean},fileDigest=digest) {
   try {
     if(!path.isAbsolute(asset.file)||!/^[a-f0-9]{64}$/.test(asset.sha256))throw Error('FORMAT');
     const stat=fs.statSync(asset.file);
     if(!stat.isFile()||asset.bytes!==undefined&&stat.size!==asset.bytes||policy.maxBytes!==undefined&&stat.size>policy.maxBytes||
-       policy.rejectSymlinks&&fs.lstatSync(asset.file).isSymbolicLink()||digest(asset.file)!==asset.sha256)throw Error('CHANGED');
+       policy.rejectSymlinks&&fs.lstatSync(asset.file).isSymbolicLink()||fileDigest(asset.file)!==asset.sha256)throw Error('CHANGED');
   }catch{throw Error(policy.error)}
 }
 export function assertPublicationUploadReceipt(receipt:{remoteId?:string;sha256?:string}|undefined, expectedSha:string, error:string):asserts receipt is {remoteId:string;sha256:string} {

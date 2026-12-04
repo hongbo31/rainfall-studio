@@ -78,6 +78,13 @@ const files = fs
   .readdirSync("tests/integration")
   .filter((x) => x.endsWith(".test.cjs"))
   .map((x) => "tests/integration/" + x);
+files.push(
+  "tests/ark-cover-dns.test.mjs",
+  "tests/network-egress-boundaries.test.mjs",
+  "tests/lyric-title-preflight.test.mjs",
+  "tests/lyric-title-repair.test.mjs",
+  "tests/app-updater.test.mjs",
+);
 const executable =
   process.env.RAINFALL_TEST_RUNTIME === "node"
     ? process.execPath

@@ -88,9 +88,7 @@ export class InboxService {
         const itemHash = inboxHash(
           (raw as { items: unknown[] }).items[itemIndex],
         );
-        const existing = this.repo
-          .all("textCandidates")
-          .find((c) => c.itemKey === itemKey);
+        const existing = this.repo.textCandidateByItemKey(itemKey);
         if (existing) {
           if (existing.itemHash !== itemHash)
             throw Error("INBOX_IDEMPOTENCY_CONFLICT");
@@ -107,13 +105,10 @@ export class InboxService {
         const d = item.draft,
           draftId = randomUUID(),
           id = randomUUID();
-        const siblings = this.repo
-          .all("textCandidates")
-          .filter(
-            (c) =>
-              c.source.channelId === channel.id &&
-              c.externalItemId === item.externalItemId,
-          );
+        const siblings = this.repo.textCandidatesByInboxExternalItem(
+          channel.id,
+          item.externalItemId,
+        );
         if (
           siblings.some(
             (c) => c.artistId !== artistId || c.seriesId !== seriesId,

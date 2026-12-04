@@ -174,6 +174,41 @@ test('native upload stops after account changes and preserves the uncertain oper
  await assert.rejects(f.broker.ui('upload',{token:ready.token,consent:true}),/FANQIE_CATALOG_SCOPE_CHANGED/);
  assert.equal(f.broker.status().jobs[0].phase,'unknown');assert.equal(f.site.events.some(event=>event.kind==='file'||event.kind==='confirm-upload'),false);
  assert.equal(f.context.pages().filter(page=>page.url().endsWith('/uploadProduct')).length,1);assert.deepEqual(f.site.failures,[]);
+ const folder=path.join(f.root,'production/fanqie/download-runs',f.broker.status().jobs[0].diagnosticId);
+ const entries=fs.readFileSync(path.join(folder,'trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+ const failure=entries.find(entry=>entry.code==='FANQIE_CATALOG_SCOPE_CHANGED'&&entry.event==='error');
+ assert.match(failure.step,/credit/);
+ const image=fs.readFileSync(path.join(folder,failure.screenshot));
+ assert.equal(image.subarray(1,4).toString(),'PNG');
+ const evidence=path.join(f.root,'diagnostics/automation');
+ const listed=fs.readdirSync(evidence).filter(file=>file.endsWith('.json')).map(file=>JSON.parse(fs.readFileSync(path.join(evidence,file),'utf8')));
+ const screenshot=listed.find(entry=>entry.platform==='fanqie'&&entry.step===failure.step);
+ assert.equal(screenshot.runId,f.broker.status().jobs[0].diagnosticId);
+ assert.deepEqual(fs.readFileSync(path.join(evidence,screenshot.id+'.png')),image);
+});
+
+test('directory upload opens its signing window without dispatching a new upload',async t=>{
+ const built=await build({stdin:{contents:`import React from 'react';import {createRoot} from 'react-dom/client';import FanqieDownloadUpload from './src/renderer/components/FanqieDownloadUpload';createRoot(document.getElementById('root')).render(<FanqieDownloadUpload accountId="test-account" onBusy={()=>{}}/>);`,loader:'tsx',resolveDir:process.cwd()},bundle:true,write:false});
+ const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
+ t.after(()=>browser.close());
+ const page=await browser.newPage();
+ const calls=[];
+ await page.exposeBinding('fixtureUpload',(_scope,action,input)=>{
+  calls.push({action,input});
+  const batch={id:'synthetic-batch',state:'awaiting_signature',signatureStage:'complete_signing',items:[]};
+  if(action==='previewDownloads')return {ok:true,value:{batch:{...batch,signingWindowRequired:true},items:[]}};
+  if(action==='openDownloadSigning')return {ok:true,value:batch};
+  throw Error('Unexpected operation '+action);
+ });
+ await page.context().route('**/*',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:
+  `<meta charset="utf-8"><div id="root"></div><script>window.rainfall={fanqieUpload:window.fixtureUpload}</script><script>${built.outputFiles[0].text}</script>`}));
+ await page.goto('https://fixture.invalid');
+ const open=page.getByRole('button',{name:'打开签约窗口',exact:true});
+ await open.click();
+ await open.waitFor({state:'hidden'});
+ await page.getByText('请在签约页完成短信验证和签署，Rainfall 会核对官网回执。',{exact:true}).waitFor();
+ assert.deepEqual(calls,[{action:'previewDownloads',input:{accountId:'test-account'}},
+  {action:'openDownloadSigning',input:{accountId:'test-account',batchId:'synthetic-batch'}}]);
 });
 
 test('instrumental form uploads audio and cover and omits lyrics and lyricist', {timeout:60000},async t=>{

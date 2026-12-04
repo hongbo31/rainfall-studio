@@ -13,6 +13,8 @@ const { outputFiles } = await build({
     export { Repository } from './src/core/database';
     export { PlanCenterService } from './src/core/plan-center';
     export { setPlatformDefaultAccount } from './src/core/platform-config';
+    export { saveMiguTemplate } from './src/core/migu-templates';
+    export { publicationDirectoryPart } from './src/core/download-filenames';
     export { PlanCenterPlanSchema, PlanCenterRunRecordSchema, connectedPlanWorkflowGraph } from './src/shared/plan-center';
   `, resolveDir: project },
   bundle: true, write: false, platform: "node", format: "cjs", packages: "external",
@@ -151,7 +153,7 @@ test("谱乐 archive folders use the publishing account's own artist and engine"
   repo.save("promptTemplates", { id: archiveEngine, name: "6080国语苦情女歌手" });
   const artist = repo.save("accountLocalArtists", { id: randomUUID(), accountId: yourmusic,
     name: "陈白狐", profile: { singer: "陈白狐" }, promptTemplateId: generationEngine });
-  repo.save("accountLocalArtists", { id: randomUUID(), accountId: fanqie,
+  const publicationArtist = repo.save("accountLocalArtists", { id: randomUUID(), accountId: fanqie,
     name: "陈白狐", profile: { singer: "陈白狐" }, secondSinger: { name: "陈天狐" }, promptTemplateId: archiveEngine });
   repo.save("accountLocalArtists", { id: randomUUID(), accountId: fanqie,
     name: "其他艺人", profile: { singer: "其他艺人" }, secondSinger: { name: "其他歌手" }, promptTemplateId: archiveEngine });
@@ -161,10 +163,12 @@ test("谱乐 archive folders use the publishing account's own artist and engine"
   assert.deepEqual(resolvePuleDownloadArchive(repo, pule, artist), {
     archiveRoot: root,
     archiveFolderNames: { A: "素素_陈白狐_6080国语苦情女歌手", B: "素素_陈天狐_6080国语苦情女歌手" },
+    archiveFolderParts: { A: ["番茄音乐", "素素", "陈白狐"], B: ["番茄音乐", "素素", "陈天狐"] },
+    archiveAttribution: { accountId: fanqie, artistId: publicationArtist.id, promptEngine: "6080国语苦情女歌手" },
   });
   setDownloadAccount(repo, { expectedRevision: 1, accountId: tme });
   assert.deepEqual(resolvePuleDownloadArchive(repo, pule, artist), {
-    archiveRoot: root, archiveFolderNames: { A: "腾讯发布账号_陈白狐_创作引擎", B: "腾讯发布账号_陈白狐_创作引擎" },
+    archiveRoot: root, archiveFolderNames: { A: "腾讯发布账号_陈白狐_创作引擎", B: "腾讯发布账号_陈白狐_创作引擎_B" },
   });
 });
 
@@ -177,7 +181,10 @@ test("a deleted legacy archive account falls back to the sole default publicatio
   const saved = repo.get("settings", "download-archive:configuration");
   repo.save("settings", { ...saved, value: { ...saved.value, accountId: randomUUID() } });
   const folders = preparePlanDownloads(repo, { ...plan, workflow: undefined });
-  assert.deepEqual(folders.map(folder => folder.accountId), [accountId]);
+  assert.deepEqual(folders.map(({ accountId: id, parents, name }) => ({ accountId: id, parents, name })), [
+    { accountId, parents: ["番茄音乐", "默认账号"], name: "艺人资料名" },
+    { accountId, parents: ["番茄音乐", "默认账号"], name: "艺人资料名" },
+  ]);
 });
 
 test("a plan creates and reuses its directory and a publication and late certificate keep the archived material together", t => {
@@ -273,6 +280,114 @@ test("a single-singer graph archives its selected recording and materials in the
   assert.deepEqual(contentsIn(directory, ".mp3"), ["selected B recording"]);
   assert.deepEqual(contentsIn(directory, ".png"), ["shared cover"]);
   assert.deepEqual(contentsIn(directory, ".txt"), ["\uFEFF歌词\r\n下一行"]);
+});
+
+test("Fanqie plan downloads use the publishing account and both recordings share one configured singer directory", t => {
+  const { preparePlanDownloads, archiveWorkDownloads, workArchivePromptEngine } = module.exports;
+  const { plan, repo, root, studio, configure, asset } = graphArchiveFixture(t);
+  const publicationId = randomUUID();
+  repo.save("accounts", { id: publicationId, provider: "fanqie", name: "发布/账号" });
+  configure();
+  plan.workflow.downloadTarget = { platform: "fanqie", accountId: publicationId };
+  const folders = preparePlanDownloads(repo, plan);
+  assert.deepEqual(folders.map(({ accountId, parents, name, audioVersion }) => ({ accountId, parents, name, audioVersion })), [
+    { accountId: publicationId, parents: ["番茄音乐", "发布-账号"], name: "歌手-A", audioVersion: "A" },
+    { accountId: publicationId, parents: ["番茄音乐", "发布-账号"], name: "歌手-A", audioVersion: "B" },
+  ]);
+  const directory = path.join(root, "番茄音乐", "发布-账号", "歌手-A");
+  assert.equal(filesystem.fs.existsSync(directory), true);
+  const work = repo.save("works", { id: randomUUID(), artistId: plan.artistId, title: "A歌名", alternateTitle: "B歌名",
+    assets: { audio_A: asset("mp3", "first recording").id, audio_B: asset("mp3", "second recording").id } });
+  const expected = [path.join(directory, "A歌名.mp3"), path.join(directory, "B歌名.mp3")];
+  assert.deepEqual(archiveWorkDownloads(studio, work.id, folders), expected);
+  assert.deepEqual(archiveWorkDownloads(studio, work.id, folders, true), expected);
+  assert.equal(workArchivePromptEngine(repo, work.id, publicationId, "发布/账号", "歌手/A"), "国风:");
+});
+
+test("new Fanqie and saved flat run snapshots keep their own folder layout after account changes", t => {
+  const { preparePlanDownloads, archiveWorkDownloads, PlanCenterRunRecordSchema } = module.exports;
+  const { plan, repo, root, studio, configure, asset } = graphArchiveFixture(t, "第二歌手");
+  const publication = repo.save("accounts", { id: randomUUID(), provider: "fanqie", name: "发布账号" });
+  configure();
+  const legacy = preparePlanDownloads(repo, plan);
+  const oldRun = PlanCenterRunRecordSchema.parse({ id: randomUUID(), planId: plan.id, planRevision: plan.revision,
+    snapshot: plan, summaryHash: "test", requestId: randomUUID(), source: "manual", state: "waiting", stopRequested: false,
+    createdAt: "2026-12-03T00:00:00.000Z", updatedAt: "2026-12-03T00:00:00.000Z", downloadFolders: legacy });
+  const folders = preparePlanDownloads(repo, { ...plan, workflow: { ...plan.workflow,
+    publications: [{ platform: "fanqie", accountId: publication.id }] } });
+  repo.save("accounts", { ...publication, name: "改名账号" });
+  const work = repo.save("works", { id: randomUUID(), artistId: plan.artistId, title: "甲", alternateTitle: "乙",
+    assets: { audio_A: asset("mp3", "A").id, audio_B: asset("mp3", "B").id } });
+  assert.deepEqual(archiveWorkDownloads(studio, work.id, oldRun.downloadFolders), [
+    path.join(root, "创作-账号_歌手-A_国风-", "甲.mp3"), path.join(root, "创作-账号_第二歌手_国风-", "乙.mp3"),
+  ]);
+  assert.deepEqual(archiveWorkDownloads(studio, work.id, folders), [
+    path.join(root, "番茄音乐", "发布账号", "歌手-A", "甲.mp3"), path.join(root, "番茄音乐", "发布账号", "第二歌手", "乙.mp3"),
+  ]);
+});
+
+test("a later B archive in the same Fanqie singer folder gets its own companions", t => {
+  const { preparePlanDownloads, archiveWorkDownloads } = module.exports;
+  const { plan, repo, root, studio, configure, asset } = graphArchiveFixture(t);
+  const account = repo.save("accounts", { id: randomUUID(), provider: "fanqie", name: "发布账号" });
+  configure();
+  plan.workflow.downloadTarget = { platform: "fanqie", accountId: account.id };
+  const folders = preparePlanDownloads(repo, plan);
+  const work = repo.save("works", { id: randomUUID(), artistId: plan.artistId, title: "甲", alternateTitle: "乙",
+    lyrics: "共同歌词", assets: { audio_A: asset("mp3", "first").id, cover: asset("png", "cover").id } });
+  archiveWorkDownloads(studio, work.id, folders);
+  repo.save("works", { ...work, assets: { ...work.assets, audio_B: asset("mp3", "second").id } });
+  const directory = path.join(root, "番茄音乐", "发布账号", "歌手-A");
+  assert.deepEqual(archiveWorkDownloads(studio, work.id, folders), [
+    ...["mp3", "png", "txt"].map(ext => path.join(directory, "甲." + ext)),
+    ...["mp3", "png", "txt"].map(ext => path.join(directory, "乙." + ext)),
+  ]);
+});
+
+test("new publication archive folders reject a linked platform parent", t => {
+  const { preparePlanDownloads } = module.exports;
+  const { plan, repo, root, configure } = graphArchiveFixture(t);
+  const account = repo.save("accounts", { id: randomUUID(), provider: "fanqie", name: "发布账号" });
+  configure();
+  const platform = path.join(root, "番茄音乐");
+  filesystem.directory(platform);
+  filesystem.entries.get(platform).link = true;
+  plan.workflow.downloadTarget = { platform: "fanqie", accountId: account.id };
+  assert.throws(() => preparePlanDownloads(repo, plan), /DOWNLOAD_FOLDER_INVALID/);
+  assert.equal(filesystem.fs.existsSync(path.join(platform, account.name)), false);
+});
+
+test("Migu plan downloads split the recording versions under their own account template and configured names", t => {
+  const { preparePlanDownloads, archiveWorkDownloads, saveMiguTemplate, PlanCenterPlanSchema,
+    publicationDirectoryPart, resolveWorkDownloadFolder } = module.exports;
+  const { plan, repo, root, studio, configure, asset } = graphArchiveFixture(t, "第二歌手");
+  configure();
+  const account = repo.save("accounts", { id: randomUUID(), provider: "migu", name: "咪咕:账号" });
+  const template = saveMiguTemplate(repo, { accountId: account.id, name: "复古专辑",
+    promptTemplateId: plan.workflowSnapshot.template.id, language: "中文", instrumental: true, genres: ["流行"],
+    copyrightScope: "全球", copyrightProofPath: null, creatorDeclaration: "AI工具原创生成",
+    aName: "甲版目录", bName: "乙版目录" });
+  const downloadTarget = { platform: "migu", accountId: account.id, templateId: template.id };
+  const scoped = PlanCenterPlanSchema.parse({ ...plan, workflow: { ...plan.workflow, downloadTarget } });
+  const folders = preparePlanDownloads(repo, scoped);
+  assert.deepEqual(folders.map(({ parents, name, audioVersion }) => ({ parents, name, audioVersion })), [
+    { parents: ["咪咕音乐", "咪咕-账号", "复古专辑"], name: "甲版目录", audioVersion: "A" },
+    { parents: ["咪咕音乐", "咪咕-账号", "复古专辑"], name: "乙版目录", audioVersion: "B" },
+  ]);
+  const work = repo.save("works", { id: randomUUID(), artistId: plan.artistId, title: "甲歌名", alternateTitle: "乙歌名",
+    parameters: { voice: "instrumental" }, prompt: "这段曲风说明不是歌词",
+    assets: { audio_A: asset("mp3", "A").id, audio_B: asset("mp3", "B").id } });
+  const parent = path.join(root, "咪咕音乐", "咪咕-账号", "复古专辑");
+  assert.deepEqual(archiveWorkDownloads(studio, work.id, folders), [
+    path.join(parent, "甲版目录", "甲歌名.mp3"), path.join(parent, "乙版目录", "乙歌名.mp3"),
+  ]);
+  assert.deepEqual(resolveWorkDownloadFolder(repo, work.id, "B"), ["咪咕音乐", "咪咕-账号", "复古专辑", "乙版目录"]);
+  const other = repo.save("accounts", { id: randomUUID(), provider: "migu", name: "另一个账号" });
+  assert.throws(() => preparePlanDownloads(repo, { ...scoped, workflow: {
+    ...scoped.workflow, downloadTarget: { ...downloadTarget, accountId: other.id },
+  } }), /MIGU_TEMPLATE_REQUIRED/);
+  assert.equal(publicationDirectoryPart(" . "), "未命名");
+  assert.equal(publicationDirectoryPart("NUL.txt"), "_NUL.txt");
 });
 
 test("same-title recordings keep title-only files and their own companions in separate folders", t => {

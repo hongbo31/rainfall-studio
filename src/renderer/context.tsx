@@ -5,7 +5,10 @@ import type { PublishSelection } from "../shared/platform-config";
 import { workVersionCover, workVersionTitle, type WorkVersionSlot } from "../shared/work-versions";
 import { workRecordingSinger } from "../shared/local-artist";
 export type Data = Record<string, any>;
-export type StudioCallOptions = { refreshSnapshot?: boolean };
+export type StudioCallOptions = {
+  refreshSnapshot?: boolean | "background";
+  queryPriority?: "interactive" | "automatic";
+};
 export interface StudioContext {
   data: Data;
   runtime: Data;
@@ -30,7 +33,8 @@ export const Context = createContext<StudioContext>(null!);
 export const useStudio = () => useContext(Context);
 export function useStudioRequest() {
   const { call } = useStudio();
-  return useCallback((method: string, input?: unknown) => call(method, input, { refreshSnapshot: false }), [call]);
+  return useCallback((method: string, input?: unknown, queryPriority: "interactive" | "automatic" = "interactive") =>
+    call(method, input, { refreshSnapshot: false, queryPriority }), [call]);
 }
 export function localMusicians(data: Data, selectedId?: string) {
   const artists: any[] = data.accountLocalArtists ?? data.artists ?? [];
@@ -41,6 +45,7 @@ export function localMusicians(data: Data, selectedId?: string) {
 }
 export const names: Record<string, string> = {
   fanqie: "番茄音乐",
+  migu: "咪咕音乐",
   netease: "网易云音乐",
   qishui: "汽水音乐",
   qqmusic: "QQ 音乐",
@@ -124,12 +129,13 @@ export function Cover({ work, large = false, slot }: { work: any; large?: boolea
   const title = slot ? workVersionTitle(work, slot) : work.title;
   const image = slot ? workVersionCover(work, slot) : work.assets?.cover;
   const performer = slot ? workRecordingSinger(work, artist, slot === "audio_B" ? "B" : "A") : artist?.name;
+  const fallbackTone = [...String(work.id ?? work.title ?? "—")].reduce((tone, character) => tone + character.charCodeAt(0), 0) % 3;
   return (
     <div
       className={
         "cover " +
         (large ? "large" : "") +
-        (!image ? " tone" + (data.works.indexOf(work) % 3) : "")
+        (!image ? " tone" + fallbackTone : "")
       }
     >
       {image ? (

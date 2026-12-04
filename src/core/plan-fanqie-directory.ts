@@ -3,7 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import { fanqieDirectoryPreferencesSchema } from "../shared/fanqie-downloads";
 import type { PlanCenterRun, PlanWorkflowPublicationTarget } from "../shared/plan-center";
-import { isLocalPublicationWorkflow } from "../shared/plan-workflow-graph";
+import { localPublicationPlatform } from "../shared/plan-workflow-graph";
 import { defaultFanqieAccountId, PlatformAccountIdSchema } from "../shared/platform-accounts";
 import { hasPendingFanqieCleanup } from "./fanqie-download-cleanup";
 import { CenterStore } from "./plan-center/storage";
@@ -14,6 +14,7 @@ const runScope = z.strictObject({ runId: z.uuid() });
 const status = runScope.extend({
   state: z.enum(["waiting", "blocked", "stopped", "completed", "failed"]),
   reason: z.string().regex(/^[A-Z0-9_]{1,120}$/).optional(),
+  reasonDetail: z.string().max(1000).optional(),
 });
 const live = ["running", "waiting", "blocked"];
 const retryReason = "FANQIE_DIRECTORY_RECONCILING";
@@ -28,10 +29,18 @@ const directoryBatch = z.object({
   state: z.literal("needs_review"),
   preferences: fanqieDirectoryPreferencesSchema,
 });
+const pendingReceiptReleaseBatch = z.object({
+  id: z.uuid(), accountKey: fingerprint, configurationHash: fingerprint,
+  state: z.literal("needs_review"),
+  items: z.array(z.object({ state: z.string(), issue: z.string().optional() })).nonempty(),
+});
 const cleanupBatch = directoryBatch.extend({
   issue: z.literal(cleanupFailed),
   prepareContracts: z.literal(false).optional(),
-  active: z.object({ materialsRecycled: z.union([z.literal(true), z.literal("after_upload")]).optional() }).optional(),
+  active: z.object({
+    signContract: z.literal(false).optional(),
+    materialsRecycled: z.union([z.literal(true), z.literal("after_upload")]).optional(),
+  }).optional(),
   items: z.array(z.object({ state: z.literal("uploaded"), workId: z.string().regex(/^[1-9]\d{4,24}$/u) })).nonempty(),
 });
 const firstRound = z.literal(1);
@@ -92,7 +101,7 @@ function readOwnedJournal(file: string): unknown {
 
 export function fanqieDirectoryDiagnostics(root: string, run: PlanCenterRun) {
   const workflow = run.snapshot.workflow;
-  if (!run.snapshot.authorization.publish || !isLocalPublicationWorkflow(workflow?.graph)) return;
+  if (!run.snapshot.authorization.publish || localPublicationPlatform(workflow?.graph) !== "fanqie") return;
   const target = workflow?.publications?.find(row => row.platform === "fanqie");
   if (!target) return;
   try {
@@ -104,23 +113,52 @@ export function fanqieDirectoryDiagnostics(root: string, run: PlanCenterRun) {
   }
 }
 
-function matchesRunScope(batch: z.infer<typeof directoryBatch>, runId: string, target: PlanWorkflowPublicationTarget) {
-  return batch.id === runId && !batch.preferences.signContract &&
+function matchesUnsignedRunScope(batch: z.infer<typeof directoryBatch>, run: PlanCenterRun, target: PlanWorkflowPublicationTarget) {
+  const signContract = run.prepareContract ?? target.fanqieBatch?.signContract;
+  return batch.id === run.id && !batch.preferences.signContract && signContract !== true &&
     (!target.accountKey || batch.accountKey === target.accountKey) &&
     (!target.configurationHash || batch.configurationHash === target.configurationHash);
 }
 
-function readCleanupBatch(root: string, run: PlanCenterRun) {
-  if (run.reason !== cleanupFailed || run.prepareContract !== false || !run.snapshot.authorization.publish) return;
+function shouldReconcileDirectoryRetry(root: string, run: PlanCenterRun) {
+  if (run.reason !== retryReason) return false;
   const workflow = run.snapshot.workflow;
-  if (!isLocalPublicationWorkflow(workflow?.graph)) return;
+  const target = workflow?.publications?.find(row => row.platform === "fanqie");
+  if (!run.snapshot.authorization.publish || localPublicationPlatform(workflow?.graph) !== "fanqie" || !target) return true;
+  try {
+    const { batch } = fanqieRunJournalPaths(root, run.id, target.accountId);
+    const file = path.join(batch, "batch.json");
+    // A retry without its local journal starts with a fresh directory scan.
+    if (!fs.existsSync(file)) return false;
+    const journal = z.object({
+      id: z.uuid(), accountKey: fingerprint, configurationHash: fingerprint, state: z.string(),
+      issue: z.string().optional(),
+      items: z.array(z.object({ state: z.string(), issue: z.string().optional() })).optional(),
+    }).parse(readOwnedJournal(file));
+    if (journal.id !== run.id || target.accountKey && journal.accountKey !== target.accountKey ||
+        target.configurationHash && journal.configurationHash !== target.configurationHash) return true;
+    if (journal.state === "needs_review" &&
+        journal.items?.some(item => item.state === "needs_review" &&
+          (item.issue === "FANQIE_AUDIO_JOB_PENDING" || item.issue === "FANQIE_PENDING_RECEIPT_RELEASED_FOR_RETRY")))
+      return false;
+    return true;
+  } catch {
+    // An unreadable journal must be reconciled instead of silently overwritten.
+    return true;
+  }
+}
+
+function readCleanupBatch(root: string, run: PlanCenterRun) {
+  if (run.reason !== cleanupFailed || !run.snapshot.authorization.publish) return;
+  const workflow = run.snapshot.workflow;
+  if (localPublicationPlatform(workflow?.graph) !== "fanqie") return;
   const target = workflow?.publications?.find(row => row.platform === "fanqie");
   if (!target) return;
   try {
     // Read the existing account-scoped journal without reopening the publisher.
     const folders = fanqieRunJournalPaths(root, run.id, target.accountId);
     const batch = cleanupBatch.parse(readOwnedJournal(path.join(folders.batch, "batch.json")));
-    if (matchesRunScope(batch, run.id, target) && new Set(batch.items.map(item => item.workId)).size === batch.items.length)
+    if (matchesUnsignedRunScope(batch, run, target) && new Set(batch.items.map(item => item.workId)).size === batch.items.length)
       return { batch, target };
   } catch {
     return;
@@ -134,7 +172,7 @@ export function isFanqieDirectoryCleanupOnlyFailure(root: string, run: PlanCente
 export function fanqieDirectoryCleanupStatus(root: string, run: PlanCenterRun) {
   if (run.reason !== cleanupFailed && run.reason !== cleanupPending) return;
   const workflow = run.snapshot.workflow;
-  if (!run.snapshot.authorization.publish || !isLocalPublicationWorkflow(workflow?.graph)) return;
+  if (!run.snapshot.authorization.publish || localPublicationPlatform(workflow?.graph) !== "fanqie") return;
   const target = workflow?.publications?.find(row => row.platform === "fanqie");
   if (!target) return;
   try {
@@ -150,15 +188,15 @@ export function fanqieDirectoryCleanupStatus(root: string, run: PlanCenterRun) {
 
 export function isFanqieDirectoryDisconnectedBeforeUpload(root: string, run: PlanCenterRun) {
   if (run.state !== "blocked" || run.stopRequested || run.source !== "publication_task" ||
-      run.reason !== disconnected || run.prepareContract !== false || !run.snapshot.authorization.publish) return false;
+      run.reason !== disconnected || !run.snapshot.authorization.publish) return false;
   const workflow = run.snapshot.workflow;
   const target = workflow?.publications?.find(row => row.platform === "fanqie");
-  if (!target || !isLocalPublicationWorkflow(workflow?.graph)) return false;
+  if (!target || localPublicationPlatform(workflow?.graph) !== "fanqie") return false;
   try {
     const folders = fanqieRunJournalPaths(root, run.id, target.accountId);
     const batch = disconnectedBatch.parse(readOwnedJournal(path.join(folders.batch, "batch.json")));
     if (batch.prepareContracts && !batch.requireSecurityVerification) return false;
-    if (!matchesRunScope(batch, run.id, target)) return false;
+    if (!matchesUnsignedRunScope(batch, run, target)) return false;
     const tracks = new Map(batch.items.map(item => [item.id, item.title]));
     const active = new Set(batch.active.trackIds);
     if (tracks.size !== batch.items.length || active.size !== batch.active.trackIds.length ||
@@ -188,8 +226,8 @@ export function planFanqieDirectoryAction(studio: Studio, action: string, input:
   if (action === "list") {
     z.strictObject({}).parse(input);
     return store.all("run").filter(run => ["running", "waiting"].includes(run.state) && !run.stopRequested &&
-      run.snapshot.authorization.publish && isLocalPublicationWorkflow(run.snapshot.workflow?.graph)).map(run => ({
-        id: run.id, state: run.state, reconcile: run.reason === retryReason,
+      run.snapshot.authorization.publish && localPublicationPlatform(run.snapshot.workflow?.graph) === "fanqie").map(run => ({
+        id: run.id, state: run.state, reconcile: shouldReconcileDirectoryRetry(studio.root, run),
         target: run.snapshot.workflow!.publications![0], prepareContract: run.prepareContract,
       }));
   }
@@ -202,7 +240,7 @@ export function planFanqieDirectoryAction(studio: Studio, action: string, input:
   const update = action === "record" ? status.parse(input) : undefined;
   const { runId } = update ?? runScope.parse(input);
   const run = store.get("run", runId);
-  if (!run || !isLocalPublicationWorkflow(run.snapshot.workflow?.graph) || !run.snapshot.authorization.publish)
+  if (!run || localPublicationPlatform(run.snapshot.workflow?.graph) !== "fanqie" || !run.snapshot.authorization.publish)
     throw Error("FANQIE_BATCH_SCOPE_CHANGED");
 
   if (action === "diagnostics") {
@@ -216,16 +254,30 @@ export function planFanqieDirectoryAction(studio: Studio, action: string, input:
     const { batch, target } = scope;
     return { id: run.id, target: { ...target, accountKey: batch.accountKey, configurationHash: batch.configurationHash } };
   }
+  if (action === "releasePendingScope") {
+    if (run.state !== "blocked" || run.stopRequested) throw Error("FANQIE_BATCH_SCOPE_CHANGED");
+    const workflow = run.snapshot.workflow;
+    const target = workflow?.publications?.find(row => row.platform === "fanqie");
+    if (!target) throw Error("FANQIE_BATCH_SCOPE_CHANGED");
+    const folders = fanqieRunJournalPaths(studio.root, run.id, target.accountId);
+    const batch = pendingReceiptReleaseBatch.parse(readOwnedJournal(path.join(folders.batch, "batch.json")));
+    if (batch.id !== run.id || target.accountKey && target.accountKey !== batch.accountKey ||
+        target.configurationHash && target.configurationHash !== batch.configurationHash ||
+        !batch.items.some(item => item.state === "needs_review" && item.issue === "FANQIE_AUDIO_JOB_PENDING"))
+      throw Error("FANQIE_BATCH_SCOPE_CHANGED");
+    return { runId: run.id, accountId: target.accountId, accountKey: batch.accountKey, configurationHash: batch.configurationHash };
+  }
   if (update) {
-    const { state, reason } = update;
-    if (!live.includes(run.state) || run.stopRequested || (run.state === state && run.reason === reason)) return run;
-    return store.put("run", { ...run, state, reason, updatedAt: studio.now().toISOString() });
+    const { state, reason, reasonDetail } = update;
+    if (!live.includes(run.state) || run.stopRequested ||
+        (run.state === state && run.reason === reason && run.reasonDetail === reasonDetail)) return run;
+    return store.put("run", { ...run, state, reason, reasonDetail, updatedAt: studio.now().toISOString() });
   }
   if (run.stopRequested || !live.includes(run.state)) throw Error("STOP_REQUESTED");
   const issue = planWorkflowPublicationIssue(studio.repo, run.snapshot);
   if (issue) throw Error(issue);
   if (action === "current" && run.state !== "blocked") return { id: run.id };
   if (action === "retry" && (run.state === "waiting" || run.state === "blocked"))
-    return store.put("run", { ...run, state: "running", reason: retryReason, updatedAt: studio.now().toISOString() });
+    return store.put("run", { ...run, state: "running", reason: retryReason, reasonDetail: undefined, updatedAt: studio.now().toISOString() });
   throw Error("FANQIE_RECONCILIATION_REQUIRED");
 }

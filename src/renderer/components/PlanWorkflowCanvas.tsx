@@ -1,7 +1,7 @@
 import React, { useId, useRef, useState } from "react";
 import type { PlanWorkflowGraph } from "../../shared/plan-center";
 import { canConnectPlanWorkflowNodes } from "../../shared/plan-workflow-graph";
-import type { WorkflowNodeDefinition } from "../../shared/platform-directory";
+import { publicationPlatformOptions, workflowCategoryLabels, type WorkflowNodeDefinition } from "../../shared/platform-directory";
 import HelpNote from "./HelpNote";
 
 type Point = NonNullable<PlanWorkflowGraph["positions"]>[string];
@@ -225,13 +225,23 @@ export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSel
   }}>
     <legend>工作流程</legend>
     <div className="plan-workflow-palette" role="group" aria-label="流程模块">
-      {catalog.map(node => <button key={node.id} type="button"
-        draggable={canAdd(node)} aria-disabled={!canAdd(node)} title={node.reason ?? (byId.has(node.id) ? "已添加" : undefined)}
-        onClick={() => addNode(node)} onDragStart={event => {
-          if (canAdd(node)) startDrag(event, { kind: "add", id: node.id });
-          else event.preventDefault();
-        }} onDragEnd={endDrag}>{node.label}</button>)}
-      <HelpNote label="操作帮助">拖入模块或点击添加。点击节点打开配置。单独的番茄音乐节点读取配置中心的下载目录。可将右侧输出拖到左侧输入，也可依次点击两端。拖动节点名称或按方向键移动，点击连线旁的 × 可断开连接。</HelpNote>
+      {Object.entries(workflowCategoryLabels).map(([kind, label]) => {
+        const modules = kind === "publish" ? publicationPlatformOptions(catalog).map(({ node }) => node)
+          : catalog.filter(node => node.kind === kind || (kind === "creation" && node.kind === "lyrics"));
+        if (!modules.length) return null;
+        return <div key={kind} className="plan-workflow-palette-group" role="group" aria-label={label}>
+          <span className="plan-workflow-palette-label" aria-hidden="true">{label}</span>
+          <div className="plan-workflow-palette-actions">
+            {modules.map(node => <button key={node.id} type="button"
+              draggable={canAdd(node)} aria-disabled={!canAdd(node)} title={node.reason ?? (byId.has(node.id) ? "已添加" : undefined)}
+              onClick={() => addNode(node)} onDragStart={event => {
+                if (canAdd(node)) startDrag(event, { kind: "add", id: node.id });
+                else event.preventDefault();
+              }} onDragEnd={endDrag}>{node.label}</button>)}
+          </div>
+        </div>;
+      })}
+      <HelpNote label="操作帮助">拖入模块或点击添加。点击节点打开配置。咪咕接在生成节点后时上传本次生成的素材，独立发布时可指定上传目录。可将右侧输出拖到左侧输入，也可依次点击两端。拖动节点名称或按方向键移动，点击连线旁的 × 可断开连接。</HelpNote>
     </div>
     <div className={`plan-workflow-canvas${dragging?.kind === "add" ? " is-droppable" : ""}`}
       role="group" aria-label="工作流程画布" tabIndex={0} onDrop={dropNode} onDragOver={dragOver}>

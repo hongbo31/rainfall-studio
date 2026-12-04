@@ -3,6 +3,7 @@ import type { QishuiFillInput, QishuiJobStage } from "../../shared/qishui";
 import { workRecordingSinger } from "../../shared/local-artist";
 import { workVersionTitle } from "../../shared/work-versions";
 import { useStudio } from "../context";
+import { useWork, useWorkCatalog } from "../use-works";
 
 type Credits = Pick<QishuiFillInput, "performer" | "lyricist" | "composer">;
 type PlanSelection = {
@@ -57,6 +58,7 @@ export default function QishuiPublisher({ plan, accountId }: PublisherProps) {
 
 function QishuiPublishForm({ plan, accountId: debugAccountId }: PublisherProps) {
   const { data, call } = useStudio();
+  const catalog = useWorkCatalog();
   const [selectedAccount, setAccount] = useState("");
   const [selectedWork, setWork] = useState("");
   const [selectedVariant, setVariant] = useState<QishuiFillInput["variant"]>("A");
@@ -77,12 +79,13 @@ function QishuiPublishForm({ plan, accountId: debugAccountId }: PublisherProps) 
     accountId: debugAccountId ?? selectedAccount, workId: selectedWork, variant: selectedVariant, credits: manualCredits,
   };
   const { performer, lyricist, composer } = credits;
+  const { work: selectedWorkDetail } = useWork(workId);
   const ai = !!plan || manualAi;
   scope.current = `${accountId}:${workId}`;
   const accounts = data.accounts.filter((account: any) => account.provider === "qishui");
-  const manualWork = !plan && data.works.find((work: any) => work.id === workId);
+  const manualWork = !plan ? selectedWorkDetail : undefined;
   const plannedAccount = plan && accounts.find((account: any) => account.id === accountId);
-  const plannedWork = plan && data.works.find((work: any) => work.id === workId);
+  const plannedWork = plan ? selectedWorkDetail : undefined;
   const submitted = plan?.submitted || recorded;
   const resultLabel = submitted ? "用户已记录官网提交" : job ? stageLabels[job.stage] ?? "等待核对" : "待处理";
   const jobScope = { accountId, workId, ...(plan && { planRunId: plan.runId }) };
@@ -96,7 +99,7 @@ function QishuiPublishForm({ plan, accountId: debugAccountId }: PublisherProps) 
 
   const selectWork = (id: string) => {
     setWork(id);
-    const work = data.works.find((work: any) => work.id === id);
+    const work = catalog.items.find((work: any) => work.id === id) ?? (selectedWorkDetail?.id === id ? selectedWorkDetail : undefined);
     const artist = data.artists.find((artist: any) => artist.id === work?.artistId);
     const profile = artist?.accountLocalArtist ? artist.profile : undefined;
     let performer = profile?.singer ?? artist?.name ?? "";
@@ -155,8 +158,11 @@ function QishuiPublishForm({ plan, accountId: debugAccountId }: PublisherProps) 
         </select></label>}
         <label>作品<select aria-label="作品" value={workId} onChange={event => selectWork(event.target.value)}>
           <option value="">请选择</option>
-          {data.works.map((work: any) => <option key={work.id} value={work.id}>{work.title}</option>)}
+          {catalog.items.map((work: any) => <option key={work.id} value={work.id}>{work.title}</option>)}
         </select></label>
+        {catalog.hasMore && <button type="button" disabled={catalog.loadingMore} onClick={() => void catalog.loadMore()}>
+          {catalog.loadingMore ? "正在读取…" : "加载更多作品"}
+        </button>}
         <label>版本<select value={variant} disabled={!!debugAccountId && (!manualWork || !!job)}
           onChange={event => selectVersion(event.target.value === "B" ? "B" : "A")}>
           <option disabled={!!debugAccountId && !manualWork?.assets?.audio_A}>A</option>

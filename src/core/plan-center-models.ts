@@ -61,6 +61,6 @@ export function invalidatePlanModelEvidence(repo:Repository,raw:unknown):void{
     if(profile.revision!==expectedRevision)throw Error('REVISION_CONFLICT');
     if(profile.providerId!=='yourmusic'||profile.kind!=='music')throw Error('PROVIDER_NOT_CONFIGURED');
     const prefix=`plan-model-evidence:${profileId}:`,remove=repo.db.prepare('DELETE FROM settings WHERE id=?');
-    for(const row of repo.all('settings'))if(row.id.startsWith(prefix))remove.run(row.id);
+    for(const row of repo.settingsByPrefix(prefix))remove.run(row.id);
   });
 }

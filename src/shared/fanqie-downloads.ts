@@ -3,6 +3,7 @@ import type { ArtistMusicType, ArtistSongAttribute } from "./local-artist";
 import type { FanqieAuthorizationPreference } from "./fanqie";
 
 export const fanqieDownloadBatchLimit = 200;
+export const fanqieRecycledRejectionIssue = "FANQIE_SUBMISSION_VALIDATION_REJECTED";
 export const fanqieOriginalSingerSchema = z.string().trim().min(1).max(40);
 export const fanqieOriginalWorkIdSchema = z.string().trim().regex(/^[1-9]\d{4,24}$/u);
 export const fanqieDirectoryPreferencesSchema = z.strictObject({
@@ -35,6 +36,7 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_BROWSER_NAVIGATION_ABORTED: "番茄页面导航被中断；请查看执行日志中的失败步骤和 browserCode。",
   FANQIE_BROWSER_NETWORK_FAILED: "番茄页面网络连接失败或超时；请查看执行日志中的 browserCode 并核对官网状态。",
   FANQIE_BROWSER_OPERATION_FAILED: "番茄浏览器操作失败；请查看执行日志中的步骤、browserCode 和脱敏错误信息。",
+  FANQIE_METADATA_READBACK_REQUIRED: "番茄歌曲信息回读不一致；请查看执行日志中的歌曲序号和具体字段，核对后再继续。",
   FANQIE_BROWSER_NAVIGATION_TIMEOUT: "番茄页面导航超时；请查看执行日志中的导航操作和超时预算，并核对页面是否正常打开。",
   FANQIE_BROWSER_LOCATOR_TIMEOUT: "番茄页面等待控件超时；请查看执行日志中的等待控件类型、步骤和超时预算。",
   FANQIE_BROWSER_RESPONSE_TIMEOUT: "番茄页面等待网络响应超时；请查看执行日志中的请求等待步骤，并核对官网状态后再继续。",
@@ -54,7 +56,7 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_DOWNLOAD_FILE_INVALID: "材料文件不可读取，请检查目录中的实际文件。",
   FANQIE_DOWNLOAD_MATERIALS_AMBIGUOUS: "同一首歌匹配到多个材料文件，请核对目录。",
   FANQIE_DOWNLOAD_SINGER_AMBIGUOUS: "目录可能对应多位同名歌手，请核对账号的艺人信息。",
-  FANQIE_DOWNLOAD_SAME_TITLE: "目录中已有同名候选，请核对两份音频的歌名。",
+  FANQIE_DOWNLOAD_SAME_TITLE: "旧版扫描曾因歌名重复跳过；重新扫描时会按音频区分歌曲。",
   FANQIE_DOWNLOAD_COVER_REQUIRED: "缺少对应的 JPG 或 PNG 封面。",
   FANQIE_DOWNLOAD_LYRICS_REQUIRED: "没有对应 TXT 歌词时会跳过歌词上传。",
   FANQIE_DOWNLOAD_PROOF_REQUIRED: "缺少该歌曲的版权证明。请放入同目录，使用「歌曲名_版权证明」命名。",
@@ -65,9 +67,10 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_ORIGINAL_WORK_UNVERIFIED: "番茄未确认关联原作品，请核对作品 ID 和多版本发布权限。",
   FANQIE_DOWNLOADS_CHANGED: "目录材料或账号设置已变化，请重新扫描并确认。",
   FANQIE_DOWNLOADS_EMPTY: "下载目录中没有找到可识别的音频；支持 MP3、WAV、FLAC、M4A、AAC、OGG、OPUS、WMA、AIFF、APE 等常见格式。",
-  FANQIE_DOWNLOADS_NONE_READY: "歌曲已扫描，但没有通过材料检查和官网重复投稿核对的歌曲；请查看逐首阻断原因。",
+  FANQIE_DOWNLOADS_NONE_READY: "歌曲已扫描，但没有通过材料检查和音频重复核对的歌曲；请查看逐首阻断原因。",
+  FANQIE_AUDIO_ALREADY_RECORDED: "这份音频已有已确认投稿记录；系统按音频内容防重复，不会因歌名相同阻止不同音频。",
   FANQIE_DOWNLOAD_UPLOAD_NOT_CONFIRMED: "上次上传未走到确认，已核对为未上传。可以重新扫描后执行。",
-  FANQIE_TITLE_INVALID: "歌名不能为空，且须在 40 字以内。",
+  FANQIE_TITLE_INVALID: "歌名不能为空，且须在 50 字以内。",
   FANQIE_CONFIGURATION_REQUIRED: "请在账号管理为该账号保存番茄上传授权。",
   FANQIE_CONFIGURATION_CHANGED: "账号的署名或签约配置已变化，请先核对已上传作品，再重新扫描剩余歌曲。",
   FANQIE_LYRICS_INVALID: "歌词须为非空 UTF-8 文本。",
@@ -76,7 +79,7 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_AUDIO_PROPERTIES: "请检查音频时长、双声道和采样率。",
   FANQIE_COVER_FORMAT: "封面须为 JPG 或 PNG，且不超过 10 MB。",
   FANQIE_COVER_DIMENSIONS: "请使用正方形封面。",
-  FANQIE_ARTIST_NAME_NOT_FOUND: "番茄合作艺人列表中找不到对应署名。",
+  FANQIE_ARTIST_NAME_NOT_FOUND: "番茄合作艺人列表中找不到对应署名，请核对歌曲行显示的艺人名称。",
   FANQIE_ARTIST_NAME_AMBIGUOUS: "番茄合作艺人中有多个同名署名，请先在官网核对。",
   FANQIE_ARTIST_SEARCH_UNVERIFIED: "番茄合作艺人搜索未能核对，请检查账号登录后重试。",
   FANQIE_AUTHOR_NOT_FOUND: "番茄上传表单未返回匹配的艺人，请查看日志中的歌曲序号和署名字段。",
@@ -91,8 +94,18 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_AUTHOR_RETRY_CONTROL_UNVERIFIED: "番茄艺人加载失败提示未能安全点击，已暂停该歌曲，请在页面核对下拉框。",
   FANQIE_AUTHOR_LOAD_RETRIES_EXHAUSTED: "番茄艺人下拉框加载失败，已重试 3 次仍未恢复，请查看执行日志。",
   FANQIE_SINGER_ID_UNVERIFIED: "番茄页面显示了歌手候选，但未能确认其艺人 ID 与本批核对结果一致；请核对该歌曲署名和番茄艺人列表。",
-  FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS: "官网存在同名作品，请先核对其归档状态。",
+  FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS: "官网在本次上传后出现同名新作品，尚不能确认是否为这份音频；请核对投稿回执。",
   FANQIE_RECONCILIATION_REQUIRED: "歌曲的上传状态未能安全核对，已暂停以避免重复投稿；请查看执行日志中的歌曲名称和失败阶段，并核对番茄官网。",
+  FANQIE_PREPARED_MATERIAL_EXPIRED: "上传临时素材已过期。请先核对番茄官网作品记录；确认上传后的未知结果不会自动重投。",
+  FANQIE_UPLOAD_EDITOR_OPEN: "该账号仍有上传编辑页打开。请先核对原页面，处理未提交草稿后关闭编辑页，再核对投稿状态；不会自动重复上传。",
+  FANQIE_VISIBLE_EDITOR_OPEN: "番茄工作窗口仍有登录、上传或签约页面。请先处理该页面，再运行后台自动化。",
+  FANQIE_AUDIO_JOB_PENDING: "同一账号下检测到这份音频的未决上传记录。请核对这份音频的投稿状态；歌名重复本身不会触发此拦截。",
+  FANQIE_DUPLICATE_AUDIO_PENDING: "检测到同一账号、同一份音频的未决上传任务，请核对原任务和官网记录；不同音频即使歌名相同仍可上传。",
+  FANQIE_RETRY_SCOPE_CHANGED: "歌曲或原任务状态已变化，未重新上传；请重新核对官网投稿记录。",
+  FANQIE_RETRY_CONFIRMATION_REQUIRED: "请先确认官网没有该歌曲后再重试。",
+  FANQIE_PENDING_RECEIPT_NOT_FOUND: "当前计划没有可释放的未决回执。",
+  FANQIE_RELEASE_SCOPE_CHANGED: "歌曲、账号或原上传任务已变化，未释放回执；请刷新计划详情后重新核对。",
+  FANQIE_PENDING_RECEIPT_RELEASED_FOR_RETRY: "本地未决回执已释放；请返回计划列表点击“立刻执行”重新扫描并上传。",
   FANQIE_AUTHORIZATION_RECONCILIATION_REQUIRED: "请在番茄账号窗口核对已有合同。",
   FANQIE_AUTHORIZATION_WORK_MISMATCH: "合同作品与本批回执不一致，请在番茄账号窗口核对。",
   FANQIE_CATALOG_INCOMPLETE: "番茄作品列表未读全，请核对登录状态后再读。",
@@ -148,7 +161,7 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_SUBMISSION_REJECTION_UNMAPPED: "番茄提示作品信息提交失败，但歌名无法唯一匹配到本批歌曲；已暂停并保留页面，请查看执行日志。",
   FANQIE_SUBMISSION_REJECTION_RETRIES_EXHAUSTED: "番茄连续拒绝了多首作品，自动剔除和复核已达到 7 次上限；已暂停并保留页面，请人工检查剩余歌曲。",
   FANQIE_ALL_SONGS_REJECTED: "本批歌曲都被番茄拒绝，未进入签约或归档；已回收拒绝歌曲的本地音频、歌词和封面。",
-  FANQIE_SUBMISSION_VALIDATION_REJECTED: "番茄拒绝了这首作品；对应的本地音频、歌词和封面已移入系统回收站。",
+  [fanqieRecycledRejectionIssue]: "番茄拒绝了这首作品；对应的本地音频、歌词和封面已移入系统回收站。",
   FANQIE_REJECTED_MATERIALS_CLEANUP_FAILED: "番茄已拒绝这首作品，但本地素材未能全部安全移入回收站；批次已暂停，请查看执行日志后处理。",
   FANQIE_DIRECTORY_REPAIR_LIMIT: "这首歌重试后仍有字段报错，请查看执行日志中的歌曲序号和截图。",
   FANQIE_DIRECTORY_DELETE_UNVERIFIED: "未能核对出错歌曲卡片的删除入口，请查看截图。",
@@ -170,11 +183,20 @@ export type FanqieDownloadSong = {
 
 export type FanqieDownloadBatchItem = FanqieDownloadSong & {
   state: "queued" | "uploading" | "uploaded" | "skipped" | "needs_review" | "failed";
+  pendingJobId?: string;
   archiveObserved?: true;
   workId?: string;
   officialStatus?: string;
   round?: number;
 };
+
+export function isFanqieRecycledRejection(item: FanqieDownloadBatchItem) {
+  return item.state === "failed" && item.issue === fanqieRecycledRejectionIssue;
+}
+
+export function isFanqieDownloadItemSettled(item: FanqieDownloadBatchItem) {
+  return item.state === "uploaded" || item.state === "skipped" || isFanqieRecycledRejection(item);
+}
 
 export type FanqieSignatureStage = "manual_confirmation" | "generating" | "open_signing_page" | "open_existing_contract" | "verify_generated_contract" | "complete_signing";
 
@@ -189,6 +211,7 @@ export type FanqieDownloadBatch = {
   hasDiagnostics?: boolean;
   cleanupPending?: true;
   signatureStage?: FanqieSignatureStage;
+  signingWindowRequired?: boolean;
   prepareContracts?: true;
 };
 

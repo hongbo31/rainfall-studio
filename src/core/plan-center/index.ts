@@ -11,14 +11,15 @@ import type { Repository } from '../database';
 import { PlanCenterPlanSchema, PlanCenterSaveSchema, PlanCenterDeleteSchema, PlanCenterToggleSchema, PlanCenterScheduleCreationSchema, PlanCenterIdSchema, PlanCenterRunSchema, PlanCenterStopSchema, PlanCenterClaimSchema, PlanCenterRecordSchema, PlanCenterReconcileSchema, PlanCenterManualObservationSchema, PlanCenterRetrySchema, PlanCenterMaterialsSchema, PlanCenterCapabilitySchema, PlanCenterCapabilityNames, isPublicationPlan } from '../../shared/plan-center';
 import type { CreationTaskSummary, PlanCenterPlan, PlanCenterPlanInput, PlanCenterCapabilities, PlanCenterCapabilityName, PlanCenterRun, PlanCenterItem, PlanCenterStage, PlanCenterStageAttempt, PlanCenterPublishAttempt, PlanCenterAlbumBinding, PlanCenterPublishTarget, PlanCenterList, PlanCenterMigration } from '../../shared/plan-center';
 import { planRunActive, planRunBlocksDeletion, planStageCancelsOnStop } from '../../shared/plan-center';
-import { CenterStore, digest, isLegacyOwned } from './storage';
+import { CenterStore, canonical, digest, isLegacyOwned } from './storage';
 import { dueTimes } from './schedule';
 import {providerPlanProof} from '../provider-plan-text';
 import {ProviderTextJobSchema} from '../../shared/provider-text';
-import {authorizeGraphPlanExecution,freezePlanWorkflow,planWorkflowIssue,planWorkflowMusicIssue,refreshPlanArtist,verifiedPlanLyrics,withWorkflowMusicInputs} from '../plan-workflow';
+import {authorizeGraphPlanExecution,freezePlanWorkflow,planMusicLyricsFormatKey,planMusicUsesLyricInput,planWorkflowIssue,planWorkflowMusicIssue,refreshPlanArtist,verifiedPlanLyrics,withWorkflowMusicInputs} from '../plan-workflow';
 import {isLocalPublicationWorkflow,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
 import {workflowBrowserMusic} from '../../shared/plan-workflow-fields';
-import {readSunoBrowserReceipt,sunoBrowserWavsComplete} from '../../shared/plan-pule';
+import {readSunoBrowserReceipt} from '../../shared/plan-pule';
+import {structuredLyricsFormat} from '../../shared/pule-browser';
 import {readWorkflowPublication} from '../plan-workflow-publication';
 export { isLegacyOwned } from './storage';
 
@@ -70,19 +71,38 @@ export class PlanCenterService {
   list():PlanCenterList {
     return {plans:this.store.all('plan'),runs:this.store.all('run'),items:this.store.all('item'),stageAttempts:this.store.all('stage'),publishAttempts:this.store.all('publish'),occurrences:this.store.all('occurrence'),albumBindings:this.store.all('album'),migration:this.store.all('migration').at(-1)??null};
   }
+  schedulerSnapshot():Pick<PlanCenterList,'runs'|'items'|'stageAttempts'|'publishAttempts'|'albumBindings'> {
+    const runs=this.store.all('run',{field:'state',values:['running','waiting','blocked','stopping']});
+    const runIds=runs.map(run=>run.id);
+    return {
+      runs,
+      items:this.store.all('item',{field:'runId',values:runIds}),
+      stageAttempts:this.store.all('stage',{field:'runId',values:runIds}),
+      publishAttempts:this.store.all('publish',{field:'runId',values:runIds}),
+      albumBindings:this.store.all('album',{field:'createdByRunId',values:runIds}),
+    };
+  }
+  /** Re-read only runs already selected by the scheduler, including ones that finished during this tick. */
+  synchronizationSnapshot(runIds:readonly string[]):Pick<PlanCenterList,'runs'|'items'|'stageAttempts'> {
+    const runs=this.store.getMany('run',runIds);
+    const ids=runs.map(run=>run.id);
+    return {
+      runs,
+      items:this.store.all('item',{field:'runId',values:ids}),
+      stageAttempts:this.store.all('stage',{field:'runId',values:ids}),
+    };
+  }
   listCreationTasks(): CreationTaskSummary[] {
-    const plans = this.store.all('plan').filter(plan => plan.creationDraft);
+    const plans = this.store.creationPlans();
     if (!plans.length) return [];
-    const latestRuns = new Map<string, PlanCenterRun>();
-    for (const run of this.store.all('run')) {
-      if (run.snapshot.material.source !== 'creation') continue;
-      const previous = latestRuns.get(run.planId);
-      if (!previous || run.createdAt >= previous.createdAt) latestRuns.set(run.planId, run);
-    }
-    const items = new Map(this.store.all('item').map(item => [item.runId, item]));
+    const planIds = plans.map(plan => plan.id);
+    const latestRuns = new Map(this.store.latestCreationRuns(planIds).map(run => [run.planId, run]));
+    const runIds = [...latestRuns.values()].map(run => run.id);
+    const items = new Map(this.store.all('item', { field: 'runId', values: runIds }).map(item => [item.runId, item]));
+    const itemIds = [...items.values()].map(item => item.id);
     const coverErrors = new Map<string, string>();
-    for (const { id, value } of this.repo.all('settings')) {
-      if (!id.startsWith('cover-inbox:') || value?.state !== 'waiting' || typeof value.planItemId !== 'string') continue;
+    for (const { value } of this.repo.waitingCoverInboxByPlanItems(itemIds)) {
+      if (value?.state !== 'waiting' || typeof value.planItemId !== 'string') continue;
       const reason = value.reason ?? value.generation?.reason;
       if (typeof reason === 'string') coverErrors.set(value.planItemId, reason);
     }
@@ -146,8 +166,8 @@ export class PlanCenterService {
     return this.repo.transaction(()=>{
       const plan=this.read({id});
       if(plan.revision!==expectedRevision)throw Error('REVISION_CONFLICT');
-      const rows=this.list(),unfinished=rows.runs.filter(run=>run.planId===id&&!terminalRuns.has(run.state));
-      if(unfinished.some(run=>planRunBlocksDeletion(run,rows)))throw Error('ACTIVE_RUN');
+      const unfinished=this.store.activeRunsForPlan(id),activity=this.activityForRuns(unfinished.map(run=>run.id));
+      if(unfinished.some(run=>planRunBlocksDeletion(run,activity)))throw Error('ACTIVE_RUN');
       for(const run of unfinished){
         const stopped=this.stop({runId:run.id});
         onStopped?.(stopped);
@@ -201,6 +221,14 @@ export class PlanCenterService {
   preview(input:z.input<typeof PlanCenterIdSchema>) {
     return this.previewPlan(withWorkflowMusicInputs(this.read(input)));
   }
+  /** Task children freeze the current routes at dispatch time without changing the saved plan. */
+  previewForPublication(input:z.input<typeof PlanCenterIdSchema>) {
+    return this.previewPlan(this.currentPublicationPlan(input));
+  }
+  private currentPublicationPlan(input:z.input<typeof PlanCenterIdSchema>):PlanCenterPlan {
+    const plan=this.read(input);
+    return withWorkflowMusicInputs(freezePlanRoutes(this.repo,plan));
+  }
   private previewPlan(plan:PlanCenterPlan) {
     const summary={title:plan.title,artistId:plan.artistId,count:plan.count,outputs:plan.outputs,theme:plan.theme,styleTemplate:plan.styleTemplate,artistSnapshot:plan.artistSnapshot,storyContext:plan.storyContext,material:plan.material,text:plan.text,music:plan.music,routing:plan.routing,routeSnapshot:plan.routeSnapshot,routeIssue:planWorkflowIssue(this.repo,plan)??planRouteIssue(this.repo,plan),publishTargets:plan.publishTargets.filter(t=>t.enabled),fanqie:plan.fanqie,authorization:plan.authorization,...(plan.songType?{songType:plan.songType}:{})};
     return {planRevision:plan.revision,summaryHash:digest({plan,summary}),summary};
@@ -222,10 +250,12 @@ export class PlanCenterService {
     return this.repo.transaction(()=>{
       if(!!p.retrySunoRunId!==(p.confirmSunoRegeneration===true))throw Error('SUNO_RETRY_CONFIRMATION_REQUIRED');
       if(p.retrySunoRunId&&(!p.confirmSunoRegeneration||!['manual','debug'].includes(p.source)))throw Error('SUNO_RETRY_SCOPE');
-      const existing=this.store.all('run').find(r=>r.requestId===p.requestId);
+      const existing=this.store.runByRequestId(p.requestId);
       if(existing) {if(existing.planId!==p.id||existing.source!==p.source||existing.summaryHash!==p.summaryHash||existing.planRevision!==p.expectedRevision||
         (existing.prepareContract??true)!==(prepareContract??true))throw Error('REQUEST_ID_CONFLICT');return existing;}
-      const plan=withWorkflowMusicInputs(this.read({id:p.id}));
+      const plan=p.source==='publication_task'
+        ?this.currentPublicationPlan({id:p.id})
+        :withWorkflowMusicInputs(this.read({id:p.id}));
       if(plan.revision!==p.expectedRevision)throw Error('REVISION_CONFLICT');
       if(this.previewPlan(plan).summaryHash!==p.summaryHash)throw Error('SUMMARY_CONFLICT');
       const publishes=workflowPublicationPlatforms(plan.workflow?.graph).length>0;
@@ -277,7 +307,7 @@ export class PlanCenterService {
     const activeStages=attempts.filter(attempt=>['dispatching','waiting','unknown'].includes(attempt.state));
     const activePublications=this.store.all('publish',{field:'runId',values:[runId]}).some(attempt=>
       ['dispatching','submitted','reviewing','unknown'].includes(attempt.state));
-    const activeAlbum=this.store.all('album').some(binding=>binding.createdByRunId===runId&&['dispatching','unknown'].includes(binding.state));
+    const activeAlbum=this.store.all('album',{field:'createdByRunId',values:[runId]}).some(binding=>['dispatching','unknown'].includes(binding.state));
     if(!failed||failed.state!=='unknown'||!failed.reason||!sunoRepeatablePostGenerationFailures.has(failed.reason)||!receipt||
       next?.stage!=='music_submit'||next.attemptId!==failed.id||activeStages.length!==1||activeStages[0].id!==failed.id||activePublications||activeAlbum)
       throw Error('SUNO_RETRY_SCOPE');
@@ -286,13 +316,19 @@ export class PlanCenterService {
     return saved;
   }
   private hasActiveRun(planId: string) {
-    return this.store.all('run', { field: 'planId', values: [planId] })
-      .some(run => planRunActive(run));
+    return this.store.activeRunsForPlan(planId).some(run => planRunActive(run));
+  }
+  private activityForRuns(runIds: readonly string[]) {
+    return {
+      stageAttempts:this.store.all('stage',{field:'runId',values:runIds}),
+      publishAttempts:this.store.all('publish',{field:'runId',values:runIds}),
+      albumBindings:this.store.all('album',{field:'createdByRunId',values:runIds}),
+    };
   }
   private createRun(plan:PlanCenterPlan,source:PlanCenterRun['source'],requestId:string,summaryHash:string,occurrenceKey?:string,prepareContract?:boolean) {
     if(missingTheme(plan))throw Error('THEME_REQUIRED');
-    const activity={stageAttempts:this.store.all('stage'),publishAttempts:this.store.all('publish'),albumBindings:this.store.all('album')};
-    const activeRun=this.store.all('run',{field:'planId',values:[plan.id]}).find(run=>planRunBlocksDeletion(run,activity));
+    const activeRuns=this.store.activeRunsForPlan(plan.id),activity=this.activityForRuns(activeRuns.map(run=>run.id));
+    const activeRun=activeRuns.find(run=>planRunBlocksDeletion(run,activity));
     if(activeRun)throw Object.assign(Error('ACTIVE_RUN'),{activeRunId:activeRun.id});
     const workflowIssue=planWorkflowIssue(this.repo,plan)??(source!=='publication_task'&&
       workflowPublicationPlatforms(plan.workflow?.graph).length&&!plan.authorization.publish?'WORKFLOW_PUBLICATION_CONFIRMATION_REQUIRED':undefined);
@@ -360,13 +396,13 @@ export class PlanCenterService {
       const run=this.store.get('run',attempt.runId),binding=this.repo.maybe('settings','provider-plan:binding:'+attempt.itemId)?.value;
       if(!run||run.stopRequested||terminalRuns.has(run.state)||run.snapshot.material.source!=='provider')throw Error('PROVIDER_RESUME_SCOPE');
       if(!binding){
-        if(this.repo.all('settings').some(r=>(r.id.startsWith('provider-text:job:')||r.id.startsWith('provider-text:operation:'))&&r.value?.ownerKey===attempt.id))throw Error('PROVIDER_DISPATCH_RECONCILE_REQUIRED');
+        if(this.repo.settingsByPrefix('provider-text:job:',{path:'$.value.ownerKey',values:[attempt.id]}).length||this.repo.settingsByPrefix('provider-text:operation:',{path:'$.value.ownerKey',values:[attempt.id]}).length)throw Error('PROVIDER_DISPATCH_RECONCILE_REQUIRED');
         const resumed=this.store.put('stage',{...attempt,state:'dispatching',reason:undefined,updatedAt:this.now()});this.refresh(run.id);return resumed;
       }
       if(binding.ownerKey!==attempt.id||binding.runId!==run.id||binding.itemId!==attempt.itemId)throw Error('PROVIDER_RESUME_SCOPE');
       const job=ProviderTextJobSchema.parse(this.repo.maybe('settings','provider-text:job:'+binding.jobId)?.value);
       if(job.ownerKey!==attempt.id||job.runId!==run.id||job.itemId!==attempt.itemId||job.artistId!==run.snapshot.artistId||job.profileId!==run.snapshot.text.profileId||job.profileRevision!==run.snapshot.text.profileRevision||job.state!=='ready'||job.phase!=='generate'||job.operations.length||job.operationId||job.draftId||job.stopRequested||job.spentMicros||job.reservedMicros)throw Error('PROVIDER_DISPATCH_RECONCILE_REQUIRED');
-      if(this.repo.all('settings').some(r=>r.id.startsWith('provider-text:operation:')&&r.value?.jobId===job.id))throw Error('PROVIDER_DISPATCH_RECONCILE_REQUIRED');
+      if(this.repo.settingsByPrefix('provider-text:operation:',{path:'$.value.jobId',values:[job.id]}).length)throw Error('PROVIDER_DISPATCH_RECONCILE_REQUIRED');
       const resumed=this.store.put('stage',{...attempt,state:'dispatching',reason:undefined,updatedAt:this.now()});
       this.refresh(run.id);return resumed;
     });
@@ -421,7 +457,8 @@ export class PlanCenterService {
       const scope={field:'runId' as const,values:[run.id]};
       const items=selectedItem?[selectedItem]:this.store.all('item',scope);
       if(!items.length)continue;
-      const stages=this.store.all('stage',scope),required=this.stages(run.snapshot);
+      const stages=selectedItem?this.store.stagesForRunItem(run.id,selectedItem.id):this.store.all('stage',scope);
+      const required=this.stages(run.snapshot);
       for(const item of items) {
         const attempts=stages.filter(a=>a.itemId===item.id);
         for(const stage of required) {
@@ -439,7 +476,7 @@ export class PlanCenterService {
     return this.repo.transaction(()=>{
       const run=this.store.get('run',p.runId),item=this.store.get('item',p.itemId);if(!run||!item||item.runId!==run.id)throw Error('NOT_FOUND');
       if(run.stopRequested)throw Error('STOP_REQUESTED');if(terminalRuns.has(run.state))throw Error('RUN_TERMINAL');
-      const itemAttempts=this.store.all('stage',{field:'runId',values:[run.id]}).filter(a=>a.itemId===item.id);
+      const itemAttempts=this.store.stagesForRunItem(run.id,item.id);
       const attempts=itemAttempts.filter(a=>a.stage===p.stage),success=attempts.find(a=>a.state==='succeeded');
       if(p.requestHash&&attempts.length&&p.requestHash!==attempts.at(-1)!.requestHash)throw Error('REQUEST_HASH_CONFLICT');
       if(success)return success;
@@ -580,6 +617,20 @@ export class PlanCenterService {
       return saved;
     });
   }
+  resumeCoverInbox({attemptId,requestId}:{attemptId:string;requestId:string}) {
+    return this.repo.transaction(()=>{
+      const attempt=this.store.get('stage',attemptId);
+      if(!attempt||attempt.stage!=='cover'||!['failed','unknown'].includes(attempt.state)||attempt.result?.coverRequestId!==requestId)
+        throw Error('COVER_SCOPE_MISMATCH');
+      const run=this.store.get('run',attempt.runId);
+      if(run?.stopRequested)throw Error('STOP_REQUESTED');
+      if(!run||this.next({runId:run.id,itemId:attempt.itemId})?.attemptId!==attempt.id)throw Error('COVER_SCOPE_MISMATCH');
+      const resumed=this.store.put('stage',{...attempt,state:'waiting',reason:'COVER_REQUIRED',result:undefined,updatedAt:this.now()});
+      if(run.reason===attempt.reason)this.store.put('run',{...run,reason:undefined});
+      this.refresh(run.id);
+      return resumed;
+    });
+  }
   retry(input:z.input<typeof PlanCenterRetrySchema>) {
     const p=PlanCenterRetrySchema.parse(input);
     return this.repo.transaction(()=>{
@@ -588,8 +639,9 @@ export class PlanCenterService {
       if(attempt.state!=='failed')throw Error('RECONCILE_REQUIRED');
       const run=this.store.get('run',attempt.runId)!,item=this.store.get('item',attempt.itemId)!;
       if(run.stopRequested)throw Error('STOP_REQUESTED');
+      if(attempt.stage==='cover'&&attempt.result?.coverRequestId)throw Error('COVER_IMAGE_RETRY_REQUIRED');
       if(run.snapshot.material.source==='provider'&&['text_generate','text_score'].includes(attempt.stage))throw Error('PROVIDER_TEXT_RETRY_REQUIRES_NEW_RUN');
-      const attempts=this.store.all('stage').filter(a=>a.itemId===item.id&&a.stage===attempt.stage),last=attempts.at(-1)!;
+      const attempts=this.store.stagesForRunItem(run.id,item.id).filter(a=>a.stage===attempt.stage),last=attempts.at(-1)!;
       if(last.id!==attempt.id) {
         if(['unknown','waiting'].includes(last.state))throw Error('RECONCILE_REQUIRED');
         if(last.state==='dispatching')throw Error('ATTEMPT_IN_PROGRESS');
@@ -610,7 +662,10 @@ export class PlanCenterService {
         const resumed=this.store.put('stage',{...attempt,state:'dispatching',reason:undefined,updatedAt:this.now()});this.refresh(run.id);return resumed;
       }
       const limit=attempt.stage==='text_score'?run.snapshot.text.maxScoreRetries+1:3;if(attempt.ordinal>=limit)throw Error('RETRY_LIMIT');
-      return this.newAttempt(run,item,attempt.stage,attempt.ordinal+1);
+      const next=this.newAttempt(run,item,attempt.stage,attempt.ordinal+1);
+      if(attempt.stage==='music_submit'&&planMusicUsesLyricInput(run,item))
+        this.repo.save('settings',{id:planMusicLyricsFormatKey(next.id),value:structuredLyricsFormat});
+      return next;
     });
   }
   bindWork(input:{itemId:string;workId:string;versions:PlanCenterItem['versions'];selectedVersion?:'A'|'B';collectOnly?:boolean}) {
@@ -636,7 +691,9 @@ export class PlanCenterService {
         if(run.snapshot.music.versionPolicy==='first'&&p.selectedVersion!==expected)throw Error('VERSION_POLICY_FIRST');
         const version=item.versions.find(v=>v.version===p.selectedVersion);if(!version||version.assetId!==p.audioAssetId)throw Error('AUDIO_VERSION_MISMATCH');
       }
-      const {itemId,...materials}=p;const saved=this.store.put('item',{...item,materials,updatedAt:this.now()});this.refresh(item.runId);return saved;
+      const {itemId,...materials}=p;
+      if(item.materials&&canonical(item.materials)===canonical(materials))return item;
+      const saved=this.store.put('item',{...item,materials,updatedAt:this.now()});this.refresh(item.runId);return saved;
     });
   }
   private target(runId:string,platform:string,accountId:string):{run:PlanCenterRun;target:PlanCenterPublishTarget} {
@@ -756,17 +813,32 @@ export class PlanCenterService {
   }
   private recover() {
     this.repo.transaction(()=>{
-      const runs=this.store.all('run');
-      const graphs=new Map(runs.filter(run=>run.snapshot.workflow?.graph).map(run=>[run.id,run]));
-      const ids=new Set(runs.filter(run=>run.state==='stopping'&&run.stopRequested).map(run=>run.id));
-      for(const a of this.store.all('stage')){
-        if(a.state!=='dispatching'||a.stage==='lyric_write')continue;
-        const graph=graphs.get(a.runId);
-        if(graph&&(a.stage==='materials'||a.stage==='cover'))continue;
-        const localDownload=graph&&a.stage==='music_assets';
+      const ids=new Set(this.store.activeRunsInInsertionOrder().filter(run=>run.state==='stopping'&&run.stopRequested).map(run=>run.id));
+      const stages=this.store.all('stage',{field:'state',values:['dispatching','unknown']})
+        .filter(a=>a.state==='dispatching'?a.stage!=='lyric_write':a.stage==='music_submit');
+      const owners=new Map(this.store.getMany('run',stages.map(a=>a.runId)).map(run=>[run.id,run]));
+      for(const a of stages){
+        const owner=owners.get(a.runId);
+        const graph=owner?.snapshot.workflow?.graph?owner:undefined;
+        if(a.state==='unknown'&&a.stage==='music_submit'&&owner&&!owner.stopRequested&&!terminalRuns.has(owner.state)&&
+            workflowBrowserMusic(owner.snapshot.workflow)?.provider==='suno_cn'){
+          const receipt=readSunoBrowserReceipt(a.result);
+          if(receipt){
+            this.store.put('stage',{...a,state:'succeeded',reason:undefined,externalTaskId:receipt.trackingId,
+              evidenceId:receipt.trackingId,updatedAt:this.now()});
+            ids.add(a.runId);
+          }
+          continue;
+        }
+        if(a.state!=='dispatching')continue;
+        // Local materials can resume a verified file copy after a Core restart.
+        if((graph&&(a.stage==='materials'||a.stage==='cover'))||
+          (a.stage==='materials'&&owner&&!owner.stopRequested&&!terminalRuns.has(owner.state)))continue;
+        const localDownload=a.stage==='music_assets'&&
+          (!!graph||workflowBrowserMusic(owner?.snapshot.workflow)?.provider==='suno_cn');
         const receipt=a.stage==='music_submit'&&graph&&!graph.stopRequested&&!terminalRuns.has(graph.state)&&
           workflowBrowserMusic(graph.snapshot.workflow)?.provider==='suno_cn'?readSunoBrowserReceipt(a.result):undefined;
-        if(receipt&&sunoBrowserWavsComplete(receipt,!!graph?.snapshot.workflowSnapshot?.secondSinger)){
+        if(receipt){
           this.store.put('stage',{...a,state:'succeeded',reason:undefined,externalTaskId:receipt.trackingId,
             evidenceId:receipt.trackingId,updatedAt:this.now()});
         }else{
@@ -776,8 +848,12 @@ export class PlanCenterService {
         }
         ids.add(a.runId);
       }
-      for(const a of this.store.all('publish'))if(a.state==='dispatching'){this.store.put('publish',{...a,state:'unknown',reason:'RESTART_RECONCILE_REQUIRED',updatedAt:this.now()});ids.add(a.runId);}
-      for(const a of this.store.all('album'))if(a.state==='dispatching'){this.store.put('album',{...a,state:'unknown',reason:'RESTART_RECONCILE_REQUIRED',updatedAt:this.now()});if(a.createdByRunId)ids.add(a.createdByRunId);}
+      for(const a of this.store.all('publish',{field:'state',values:['dispatching']})){
+        this.store.put('publish',{...a,state:'unknown',reason:'RESTART_RECONCILE_REQUIRED',updatedAt:this.now()});ids.add(a.runId);
+      }
+      for(const a of this.store.all('album',{field:'state',values:['dispatching']})){
+        this.store.put('album',{...a,state:'unknown',reason:'RESTART_RECONCILE_REQUIRED',updatedAt:this.now()});if(a.createdByRunId)ids.add(a.createdByRunId);
+      }
       for(const id of ids)this.refresh(id);
     });
   }
@@ -785,7 +861,7 @@ export class PlanCenterService {
     return this.repo.transaction(()=>{
       const old=this.store.all('migration').at(-1);if(old?.state==='applied')return old;
       const migration:PlanCenterMigration={id:randomUUID(),state:'applied',createdAt:this.now(),entries:[]};
-      const sources:Array<{kind:'plans'|'dailyPlans'|'production-flow';row:Record<string,any>}>=[...this.repo.all('plans').map(row=>({kind:'plans' as const,row})),...this.repo.all('dailyPlans').map(row=>({kind:'dailyPlans' as const,row})),...this.repo.all('settings').filter(row=>row.id.startsWith('production-flow:plan:')&&!row.value?.managedByPlanCenter).map(row=>({kind:'production-flow' as const,row}))];
+      const sources:Array<{kind:'plans'|'dailyPlans'|'production-flow';row:Record<string,any>}>=[...this.repo.all('plans').map(row=>({kind:'plans' as const,row})),...this.repo.all('dailyPlans').map(row=>({kind:'dailyPlans' as const,row})),...this.repo.settingsByPrefix('production-flow:plan:').filter(row=>!row.value?.managedByPlanCenter).map(row=>({kind:'production-flow' as const,row}))];
       for(const {kind,row} of sources) {
         const value=kind==='production-flow'?row.value:row,legacyId=String(value.id??row.id),planId=`legacy:${kind}:${legacyId}`;
         if(isLegacyOwned(this.repo,kind,legacyId))continue;
@@ -806,7 +882,7 @@ export class PlanCenterService {
         const owned=kind==='production-flow'?{...row,value:{...value,enabled:false,scheduleOwner:'plan-center'}}:{...row,enabled:false,scheduleOwner:'plan-center'};
         const owner={id:`${kind}:${legacyId}`,kind,legacyId,planId,migrationId:migration.id};
         const legacyRuns=this.repo.all('runs').filter(r=>r.planId===legacyId),runIds=new Set(legacyRuns.map(r=>r.id));
-        const history=kind==='plans'?{runs:legacyRuns,steps:this.repo.all('steps').filter(r=>r.planId===legacyId||runIds.has(r.runId))}:kind==='dailyPlans'?{occurrences:this.repo.all('occurrences').filter(r=>r.planId===legacyId)}:{records:this.repo.all('settings').filter(r=>(r.id.startsWith('production-flow:run:')||r.id.startsWith('production-flow:occurrence:'))&&r.value?.planId===legacyId)};
+        const history=kind==='plans'?{runs:legacyRuns,steps:this.repo.all('steps').filter(r=>r.planId===legacyId||runIds.has(r.runId))}:kind==='dailyPlans'?{occurrences:this.repo.all('occurrences').filter(r=>r.planId===legacyId)}:{records:[...this.repo.settingsByPrefix('production-flow:run:',{path:'$.value.planId',values:[legacyId]}),...this.repo.settingsByPrefix('production-flow:occurrence:',{path:'$.value.planId',values:[legacyId]})]};
         this.repo.save(kind==='production-flow'?'settings':kind,owned);this.store.put('plan',plan);this.store.put('cursor',{id:plan.id,lastAt:this.now()});this.store.put('owner',owner);
         migration.entries.push({kind,sourceId:row.id,planId,original:row,ownedHash:digest(owned),planHash:digest(plan),ownerHash:digest(owner),history});
       }

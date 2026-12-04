@@ -155,6 +155,7 @@ test("app downloads save audio, the adopted lyric, cover and publication materia
     root, repo, mode: "production", now: () => new Date("2026-11-20T08:00:00Z"),
     get: (table, id) => repo.get(table, id), all: table => repo.all(table), save: (table, value) => repo.save(table, value),
     locate(id) { return locate(this, id); },
+    recordCorePerformance() {},
     lyricWritingService: () => new LyricWritingService(repo),
   };
   const asset = (ext, kind, mime, bytes) => {
@@ -187,9 +188,11 @@ test("app downloads save audio, the adopted lyric, cover and publication materia
   const initial = path.join(firstRoot, "等雨停.wav");
   fs.writeFileSync(initial, "existing download");
   const audio = await downloadArtifact(studio, "workAudio", selection);
-  assert.equal(audio.path, path.join(firstRoot, "等雨停 (2)", "等雨停.wav"));
+  const suffix = createHash("sha256").update(audioBytes).digest("hex").slice(0, 8);
+  assert.equal(audio.path, path.join(firstRoot, `等雨停 ${suffix}.wav`));
   assert.deepEqual(fs.readFileSync(audio.path), audioBytes);
   assert.equal(fs.readFileSync(initial, "utf8"), "existing download");
+  assert.equal((await downloadArtifact(studio, "workAudio", selection)).path, audio.path);
 
   setDownloadDirectory(repo, { root: secondRoot, expectedRevision: 1 });
   const txt = await downloadArtifact(studio, "lyricResult", { jobId: job.id, versionId: adopted.id });
@@ -207,9 +210,32 @@ test("app downloads save audio, the adopted lyric, cover and publication materia
   const batch = repo.save("batches", { id: randomUUID(), mode: "production", snapshotHash: "fixture" });
   repo.save("units", { id: randomUUID(), batchId: batch.id, workId: work.id, snapshot: work,
     payload: { lyrics: { plainText: work.lyrics } }, destinations: [] });
+  const occupiedMaterials = path.join(secondRoot, `Rainfall-materials-${studio.now().getTime()}.zip`);
+  fs.writeFileSync(occupiedMaterials, "other materials");
   const materials = await downloadArtifact(studio, "materials", { batchId: batch.id });
   assert.equal(path.dirname(materials.path), secondRoot);
-  assert.equal(fs.readFileSync(materials.path).subarray(0, 2).toString(), "PK");
+  const archive = fs.readFileSync(materials.path);
+  assert.equal(archive.subarray(0, 2).toString(), "PK");
+  const suffixHash = createHash("sha256").update(archive).digest("hex").slice(0, 8);
+  assert.equal(materials.path, occupiedMaterials.replace(/\.zip$/u, ` ${suffixHash}.zip`));
+  assert.equal((await downloadArtifact(studio, "materials", { batchId: batch.id })).path, materials.path);
+  assert.equal(fs.readFileSync(occupiedMaterials, "utf8"), "other materials");
   assert.equal(fs.readdirSync(firstRoot).length, 2);
-  assert.equal(fs.readdirSync(secondRoot).length, 4);
+  assert.equal(fs.readdirSync(secondRoot).length, 5);
+
+  t.mock.method(fs, "linkSync", () => { throw Object.assign(Error("unsupported"), { code: "ENOTSUP" }); });
+  const fallbackBase = path.join(secondRoot, "等雨停.wav");
+  const copyFile = fs.copyFileSync;
+  t.mock.method(fs, "copyFileSync", (source, destination, flags) => {
+    if (destination === fallbackBase && !fs.existsSync(destination)) {
+      assert.equal(flags, fs.constants.COPYFILE_EXCL);
+      fs.writeFileSync(destination, "concurrent recording", { flag: "wx" });
+    }
+    return copyFile(source, destination, flags);
+  });
+  const fallback = await downloadArtifact(studio, "workAudio", selection);
+  assert.equal(fallback.path, path.join(secondRoot, `等雨停 ${suffix}.wav`));
+  assert.deepEqual(fs.readFileSync(fallback.path), audioBytes);
+  assert.equal(fs.readFileSync(fallbackBase, "utf8"), "concurrent recording");
+  assert.equal(fs.readdirSync(secondRoot).length, 7);
 });

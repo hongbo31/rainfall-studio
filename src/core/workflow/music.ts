@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import { Repository, type Row } from "../database";
 import { hashValue, pairHash } from "../quality/scoring";
 import type { MusicAdapter } from "./yourmusic";
+import { generatedAudioSizeError } from "../../shared/music-download";
 import { MusicRequestSchema } from "../../shared/music";
 export { MusicRequestSchema };
 export class MusicService {
   private active = new Set<string>();
   private stopped = false;
+  private readonly downloadAbort = new AbortController();
   constructor(
     readonly repo: Repository,
     readonly mode: "production" | "simulation",
@@ -17,11 +19,10 @@ export class MusicService {
       dailyLimit?: number;
       productionAuthorization?:(input:z.infer<typeof MusicRequestSchema>)=>{maxCredits:number}|null;
       ingest: (bytes: Buffer, mime: string) => Promise<{ id: string }>;
+      ingestDownload?: (url: string, signal: AbortSignal) => Promise<{ id: string }>;
     },
   ) {
-    for (const op of repo
-      .all("operations")
-      .filter((o) => o.kind === "music" && o.state === "dispatching"))
+    for (const op of repo.operationsByKind("music", "dispatching"))
       repo.save("operations", {
         ...op,
         state: "unknown",
@@ -34,6 +35,7 @@ export class MusicService {
   }
   stop() {
     this.stopped = true;
+    this.downloadAbort.abort(Error("STOP_REQUESTED"));
   }
   private patch(id: string, changes: Row) {
     return this.repo.save("operations", {
@@ -59,9 +61,7 @@ export class MusicService {
     const i = MusicRequestSchema.parse(raw),
       requestHash = hashValue(i);
     return this.repo.transaction(() => {
-      const old = this.repo
-        .all("operations")
-        .find((o) => o.kind === "music" && o.requestId === i.requestId);
+      const old = this.repo.operationByKindRequest("music", i.requestId);
       if (old) {
         if (old.requestHash !== requestHash)
           throw Error("IDEMPOTENCY_CONFLICT");
@@ -87,62 +87,33 @@ export class MusicService {
         this.options.adapter.source !== "fixture"
       )
         reasons.push("SIMULATION_FIXTURE_REQUIRED");
-      const evaluation = this.repo
-        .all("evaluations")
-        .find(
-          (e) => e.draftId === draft.id && e.pairHash === i.expectedPairHash,
-        );
+      const evaluation = this.repo.evaluationByDraftPairHash(draft.id, i.expectedPairHash);
       if (evaluation?.decision.state !== "pass"&&!grant)
         reasons.push("QUALITY_NOT_PASSED");
       const session = this.repo.maybe("creativeSessions", draft.sessionId);
       if (session && session.draftId !== draft.id)
         reasons.push("DRAFT_NO_LONGER_CURRENT");
-      const pending = this.repo
-        .all("operations")
-        .filter(
-          (o) =>
-            o.kind === "music" &&
-            o.draftId === draft.id &&
-            !["blocked", "cancelled"].includes(o.state),
-        );
+      const pending = this.repo.musicOperationsByDraft(draft.id)
+        .filter(o => !["blocked", "cancelled"].includes(o.state));
       const reservedCandidates = pending.reduce(
         (n, o) => n + Math.max(2, (o.songIds ?? []).length),
         0,
       );
       if (i.candidateLimit - reservedCandidates < 2)
         reasons.push("TWO_OUTPUTS_REQUIRE_CAPACITY");
-      const attemptOperationIds = this.repo
-        .all("operations")
-        .filter(
-          (o) =>
-            o.kind === "music" && o.attemptId === (draft.turnId ?? draft.id),
-        )
-        .map((o) => o.id);
+      const attemptOperationIds = this.repo.musicOperationsByAttempt(draft.turnId ?? draft.id).map(o => o.id);
       let attemptUsed = 0;
-      for (const e of this.repo
-        .all("workflowLedger")
-        .filter((e) => attemptOperationIds.includes(e.operationId))) {
+      for (const e of this.repo.workflowLedgerByOperationIds(attemptOperationIds)) {
         if (e.kind === "reserve") attemptUsed += e.amount;
         if (e.kind === "release") attemptUsed -= e.amount;
       }
       if (i.budgetLimit - attemptUsed < reservation) reasons.push("BUDGET_INSUFFICIENT");
-      if (
-        this.repo
-          .all("operations")
-          .some(
-            (o) =>
-              o.kind === "music" &&
-              o.accountRef === i.accountRef &&
-              (o.state === "unknown" || o.costState === "unknown"),
-          )
-      )
+      if (this.repo.hasAccountProviderRiskOperation("yourmusic", i.accountRef, "music"))
         reasons.push("PROVIDER_RISK_FROZEN");
-      const entries = this.repo
-        .all("workflowLedger")
-        .filter(
-          (e) =>
-            e.date === this.now().slice(0, 10) && e.unit === (this.mode==='production'?'provider_credit':"fixture_credit"),
-        );
+      const entries = this.repo.workflowLedgerByDateUnit(
+        this.now().slice(0, 10),
+        this.mode === "production" ? "provider_credit" : "fixture_credit",
+      );
       let used = 0;
       for (const e of entries) {
         if (e.kind === "reserve") used += e.amount;
@@ -188,15 +159,7 @@ export class MusicService {
       this.stopped
     )
       return op;
-    const frozen = this.repo
-      .all("operations")
-      .some(
-        (o) =>
-          o.id !== id &&
-          o.kind === "music" &&
-          o.accountRef === op.accountRef &&
-          (o.state === "unknown" || o.costState === "unknown"),
-      );
+    const frozen = this.repo.hasAccountProviderRiskOperation("yourmusic", op.accountRef, "music");
     if (frozen)
       return this.repo.transaction(() => {
         this.ledger(op, "release", op.maxCost, op.id + ":release");
@@ -216,9 +179,7 @@ export class MusicService {
           id + ":rollover:" + op.budgetDate + ":release",
         );
         let used = 0;
-        for (const e of this.repo
-          .all("workflowLedger")
-          .filter((e) => e.date === today && e.unit === "fixture_credit")) {
+        for (const e of this.repo.workflowLedgerByDateUnit(today, "fixture_credit")) {
           if (e.kind === "reserve") used += e.amount;
           if (e.kind === "release") used -= e.amount;
         }
@@ -312,11 +273,7 @@ export class MusicService {
             accountRef: op.accountRef,
             songId,
           });
-          if (
-            !this.repo
-              .all("candidates")
-              .some((c) => c.outputIdentity === outputIdentity)
-          )
+          if (!this.repo.candidateByOutputIdentity(outputIdentity))
             this.repo.save("candidates", {
               id: randomUUID(),
               outputIdentity,
@@ -384,9 +341,7 @@ export class MusicService {
           reasons: ["OUTPUT_ID_MISMATCH"],
         });
       for (const song of r.songs) {
-        let candidate = this.repo
-          .all("candidates")
-          .find((c) => c.operationId === id && c.providerOutputId === song.id);
+        let candidate = this.repo.candidateByOperationOutput(id, song.id);
         if (!candidate || candidate.state === "ready") continue;
         if (song.status === "failed") {
           this.repo.save("candidates", {
@@ -405,9 +360,14 @@ export class MusicService {
         };
         this.repo.save("candidates", candidate);
         try {
-          const audio = await this.options.adapter.download(song.audio_url);
-          if (this.stopped || !this.repo.db.open) return;
-          const asset = await this.options.ingest(audio.bytes, audio.mime);
+          let asset: { id: string };
+          if (this.options.ingestDownload) {
+            asset = await this.options.ingestDownload(song.audio_url, this.downloadAbort.signal);
+          } else {
+            const audio = await this.options.adapter.download(song.audio_url);
+            if (this.stopped || !this.repo.db.open) return;
+            asset = await this.options.ingest(audio.bytes, audio.mime);
+          }
           if (this.stopped || !this.repo.db.open) return;
           this.repo.save("candidates", {
             ...candidate,
@@ -417,18 +377,17 @@ export class MusicService {
             readyAt: this.now(),
             providerMetadata:{model:song.model_name??op.modelId,duration:song.duration??null,title:song.title??null,createdAt:song.created_at??null},
           });
-        } catch {
+        } catch (error) {
           if (this.repo.db.open)
             this.repo.save("candidates", {
               ...candidate,
               state: "download_failed",
-              reason: "DOWNLOAD_OR_AUDIO_VALIDATION_FAILED",
+              reason: error instanceof Error && error.message === generatedAudioSizeError ? generatedAudioSizeError : "DOWNLOAD_OR_AUDIO_VALIDATION_FAILED",
             });
+          if (this.stopped || !this.repo.db.open) return;
         }
       }
-      const candidates = this.repo
-          .all("candidates")
-          .filter((c) => c.operationId === id),
+      const candidates = this.repo.candidatesByOperation(id),
         done =
           candidates.length === op.songIds.length &&
           candidates.every((c) => ["ready", "failed"].includes(c.state));
@@ -456,6 +415,6 @@ export class MusicService {
   }
   retryDownloads(id:string){
     const op=this.repo.get('operations',id);if(!['accepted','polling','download_failed'].includes(op.state)||this.active.has(id)||this.stopped||!op.songIds?.length)throw Error('DOWNLOAD_RETRY_SCOPE_REJECTED');
-    this.repo.transaction(()=>{for(const c of this.repo.all('candidates').filter(c=>c.operationId===id&&c.state==='download_failed'))this.repo.save('candidates',{...c,previousDownloadAttempts:(c.previousDownloadAttempts??0)+c.downloadAttempts,downloadAttempts:0,state:'pending',reason:'USER_REQUESTED_ORIGINAL_DOWNLOAD_RETRY'});this.patch(id,{state:'polling',nextCheckAt:this.now(),reasons:['ORIGINAL_AUDIO_DOWNLOAD_RETRY_ONLY']});this.repo.audit('music.download.retry',id,{newGeneration:false})});return this.repo.get('operations',id);
+    this.repo.transaction(()=>{for(const c of this.repo.candidatesByOperation(id).filter(c=>c.state==='download_failed'))this.repo.save('candidates',{...c,previousDownloadAttempts:(c.previousDownloadAttempts??0)+c.downloadAttempts,downloadAttempts:0,state:'pending',reason:'USER_REQUESTED_ORIGINAL_DOWNLOAD_RETRY'});this.patch(id,{state:'polling',nextCheckAt:this.now(),reasons:['ORIGINAL_AUDIO_DOWNLOAD_RETRY_ONLY']});this.repo.audit('music.download.retry',id,{newGeneration:false})});return this.repo.get('operations',id);
   }
 }

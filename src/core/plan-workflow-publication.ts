@@ -5,13 +5,13 @@ import { workRecordingSinger } from "../shared/local-artist";
 import { workVersionTitle } from "../shared/work-versions";
 import { PlanWorkflowFanqieAccountSchema, PlanWorkflowQishuiScopeSchema, PlanWorkflowQishuiSubmittedSchema, type PlanWorkflowPublicationStatus,
   type PlanWorkflowQishuiJob } from "../shared/plan-workflow-publication";
-import type { PlanCenterItem, PlanCenterRun } from "../shared/plan-center";
+import type { PlanCenterItem, PlanCenterList, PlanCenterRun } from "../shared/plan-center";
 import { isLocalPublicationWorkflow } from "../shared/plan-workflow-graph";
-import type { Repository } from "./database";
-import { archivePublicationDownloads } from "./download-archive";
+import { hash, type Repository, type Row } from "./database";
+import { archivePublicationDownloads, type PlanArchiveCheckpoint } from "./download-archive";
 import { CenterStore } from "./plan-center/storage";
 import { planWorkflowPublicationIssue } from "./plan-workflow";
-import { observeDispatch, queuePublications } from "./publication-queue";
+import { observeDispatch, prepareQueuePublications, queuePublications } from "./publication-queue";
 import type { Studio } from "./studio";
 
 const prefix = "plan-workflow-publication:";
@@ -52,7 +52,7 @@ export function workflowFanqieAccountAction(s: Studio, action: "list" | "record"
   };
   if (action === "list") {
     z.strictObject({}).parse(input);
-    return store.all("run").flatMap(run => {
+    return store.activeRunsInInsertionOrder().flatMap(run => {
       const request = pending(run);
       return request ? [{ runId: run.id, accountId: request.target.accountId }] : [];
     });
@@ -90,11 +90,11 @@ function qishuiJobs(s: Studio, run: PlanCenterRun, items: PlanCenterItem[], acco
   });
 }
 
-function enqueue(s: Studio, run: PlanCenterRun, items: PlanCenterItem[],
-  fanqieAccount?: PlanWorkflowPublicationStatus["fanqieAccount"]): PlanWorkflowPublicationStatus {
+function publicationInputs(s: Studio, run: PlanCenterRun, items: PlanCenterItem[],
+  fanqieAccount?: PlanWorkflowPublicationStatus["fanqieAccount"]) {
   const issue = planWorkflowPublicationIssue(s.repo, run.snapshot);
   if (issue) throw Error(issue);
-  const targets = run.snapshot.workflow!.publications!.map(target =>
+  const targets = run.snapshot.workflow!.publications!.filter(target => target.platform !== "migu").map(target =>
     target.platform === "fanqie" && target.accountId === fanqieAccount?.accountId ? { ...target, ...fanqieAccount } : target);
   const workIds = items.map(item => {
     const work = s.repo.get("works", item.workId!);
@@ -106,12 +106,24 @@ function enqueue(s: Studio, run: PlanCenterRun, items: PlanCenterItem[],
   });
   const qishui = targets.find(target => publicationWorkflowHandler(target.platform) === "qishui");
   const qishuiQueue = qishui ? qishuiJobs(s, run, items, qishui.accountId) : [];
-  if (qishui) archivePublicationDownloads(s, qishuiQueue.map(({ accountId, workId }) => ({ accountId, workId })));
-  const dispatch = queuePublications(s, { targets, useVersionMetadata: true, prepareContract: run.prepareContract }, workIds, run.id);
+  return { step: { targets, useVersionMetadata: true as const, prepareContract: run.prepareContract }, workIds, qishuiQueue };
+}
+
+function enqueue(s: Studio, run: PlanCenterRun, items: PlanCenterItem[],
+  fanqieAccount?: PlanWorkflowPublicationStatus["fanqieAccount"]): PlanWorkflowPublicationStatus {
+  const { step, workIds, qishuiQueue } = publicationInputs(s, run, items, fanqieAccount);
+  if (qishuiQueue.length) archivePublicationDownloads(s, qishuiQueue.map(({ accountId, workId }) => ({ accountId, workId })));
+  const dispatch = queuePublications(s, step, workIds, run.id);
   return { runId: run.id, state: "running", detail: "WORKFLOW_PUBLICATION_PENDING", dispatch, qishui: qishuiQueue };
 }
 
 function observe(s: Studio, queued: PlanWorkflowPublicationStatus, run: PlanCenterRun): PlanWorkflowPublicationStatus {
+  const publishesMigu = run.snapshot.workflow?.publications?.some(target => target.platform === "migu");
+  const migu = publishesMigu ? run.miguPublication : undefined;
+  if (publishesMigu && migu?.state !== "completed") {
+    const state = migu?.state === "failed" ? "failed" : migu?.state === "blocked" || migu?.state === "stopped" ? "action_required" : "running";
+    return { ...queued, state, detail: migu?.detail ?? "正在等待咪咕发布回执" };
+  }
   const dispatch = queued.dispatch!;
   let uploadedOnly = "";
   if (dispatch.tmeIds.length || dispatch.fanqieIds.length) {
@@ -124,19 +136,99 @@ function observe(s: Studio, queued: PlanWorkflowPublicationStatus, run: PlanCent
     if (observation.unsignedUploads) uploadedOnly = observation.detail;
   }
   if (queued.qishui.some(item => !item.submitted)) return { ...queued, state: "action_required", detail: "WORKFLOW_QISHUI_USER_REQUIRED" };
-  return { ...queued, state: "completed", detail: uploadedOnly || (queued.qishui.length ? "WORKFLOW_QISHUI_USER_RECORDED" : "WORKFLOW_PUBLICATION_SUBMITTED") };
+  return { ...queued, state: "completed", detail: uploadedOnly || migu?.detail || (queued.qishui.length ? "WORKFLOW_QISHUI_USER_RECORDED" : "WORKFLOW_PUBLICATION_SUBMITTED") };
 }
 
-export function syncWorkflowPublications(s: Studio) {
+const publicationPreparations = new WeakMap<Studio, Set<string>>();
+const maxPublicationPreparations = 2;
+
+function launchPublicationPreparation(s: Studio, runId: string, checkpoint: PlanArchiveCheckpoint) {
+  const active = publicationPreparations.get(s) ?? new Set<string>();
+  if (active.has(runId) || active.size >= maxPublicationPreparations) return;
+  active.add(runId);
+  publicationPreparations.set(s, active);
+  const store = new CenterStore(s.repo), center = s.planCenterService();
+  const current = () => {
+    const run = s.closing ? undefined : store.get("run", runId);
+    const saved = run ? readWorkflowPublication(s.repo, runId) : undefined;
+    if (!run || run.stopRequested || terminalRuns.has(run.state) || !run.snapshot.authorization.publish || saved?.dispatch) throw Error("STOP_REQUESTED");
+    return { run, saved };
+  };
+  const readScope = () => {
+    const { run, saved } = current();
+    const items = store.all("item", { field: "runId", values: [runId] });
+    const ready = new Set(store.all("stage", { field: "runId", values: [runId] })
+      .filter(stage => stage.stage === "materials" && stage.state === "succeeded").map(stage => stage.itemId));
+    if (items.length !== run.snapshot.count || !items.every(item => item.workId && ready.has(item.id)))
+      throw Error("WORKFLOW_PUBLICATION_MATERIALS_CHANGED");
+    const inputs = publicationInputs(s, run, items, saved?.fanqieAccount);
+    const works = new Map(inputs.workIds.map(id => [id, hash(s.get("works", id))]));
+    const accounts = inputs.step.targets.map(target => s.repo.maybe("accounts", target.accountId));
+    return { ...inputs, works, stamp: hash([run.snapshot, inputs, [...works], accounts]) };
+  };
+  const guardedCheckpoint: PlanArchiveCheckpoint = step => checkpoint(() => {
+    current();
+    return step();
+  });
+  void (async () => {
+    const startedAt = performance.now();
+    try {
+      const start = await checkpoint(readScope);
+      const assertCurrent = () => {
+        if (readScope().stamp !== start.stamp) throw Error("WORKFLOW_PUBLICATION_MATERIALS_CHANGED");
+      };
+      const assertWork = (work: Row) => {
+        if (hash(work) !== start.works.get(work.id)) throw Error("WORKFLOW_PUBLICATION_MATERIALS_CHANGED");
+      };
+      const saveDispatch = await prepareQueuePublications(s, start.step, start.workIds, runId, guardedCheckpoint,
+        assertCurrent, assertWork, start.qishuiQueue.map(({ accountId, workId }) => ({ accountId, workId })));
+      await checkpoint(() => s.repo.transaction(() => {
+        const { run } = current();
+        const dispatch = saveDispatch();
+        const queued: PlanWorkflowPublicationStatus = { runId, state: "running", detail: "WORKFLOW_PUBLICATION_PENDING", dispatch, qishui: start.qishuiQueue };
+        savePublication(s.repo, observe(s, queued, run));
+        center.refreshPublication(runId);
+      }));
+    } catch (error) {
+      const detail = publicationError(error);
+      if (detail === "STOP_REQUESTED" || detail === "WORKFLOW_PUBLICATION_QUEUE_CHANGED") return;
+      await checkpoint(() => {
+        try {
+          const { saved } = current();
+          savePublication(s.repo, { runId, qishui: [], ...saved, state: "action_required", detail });
+          center.refreshPublication(runId);
+        } catch (error) {
+          if (publicationError(error) !== "STOP_REQUESTED") throw error;
+        }
+      });
+    } finally {
+      active.delete(runId);
+      s.recordCorePerformancePhase("planCenter.publicationPreparation", startedAt);
+    }
+  })().catch(error => s.recordCorePerformance({ kind: "tick-error", label: publicationError(error), durationMs: 0 }));
+}
+
+function publicationError(error: unknown) {
+  return error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "WORKFLOW_PUBLICATION_PREPARE_FAILED";
+}
+
+export function syncWorkflowPublications(s: Studio, snapshot?: Pick<PlanCenterList, "runs" | "items" | "stageAttempts">,
+  checkpoint?: PlanArchiveCheckpoint) {
   if (s.mode !== "production") return;
   const store = new CenterStore(s.repo), center = s.planCenterService();
-  const rows = center.list();
+  const rows = snapshot ?? center.list();
   const ready = new Set(rows.stageAttempts.filter(step => step.stage === "materials" && step.state === "succeeded").map(step => step.itemId));
+  const itemsByRun = new Map<string, PlanCenterItem[]>();
+  for (const item of rows.items) {
+    const items = itemsByRun.get(item.runId) ?? [];
+    items.push(item);
+    itemsByRun.set(item.runId, items);
+  }
   for (const run of rows.runs) {
     if (!run.snapshot.workflow?.graph || isLocalPublicationWorkflow(run.snapshot.workflow.graph) ||
       !run.snapshot.authorization.publish || run.stopRequested ||
       terminalRuns.has(run.state)) continue;
-    const items = rows.items.filter(item => item.runId === run.id);
+    const items = itemsByRun.get(run.id) ?? [];
     if (items.length !== run.snapshot.count || !items.every(item => item.workId && ready.has(item.id))) continue;
     s.repo.transaction(() => {
       if (store.get("run", run.id)?.stopRequested) return;
@@ -148,12 +240,15 @@ export function syncWorkflowPublications(s: Studio) {
           center.refreshPublication(run.id);
           return;
         }
+        if (!next.dispatch && checkpoint) {
+          launchPublicationPreparation(s, run.id, checkpoint);
+          return;
+        }
         // A queue identity is committed with its jobs. Provider observations never enqueue it again.
         if (!next.dispatch) next = s.repo.transaction(() => enqueue(s, run, items, next.fanqieAccount));
         next = observe(s, next, run);
       } catch (error) {
-        next = { ...next, state: "action_required",
-          detail: error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "WORKFLOW_PUBLICATION_PREPARE_FAILED" };
+        next = { ...next, state: "action_required", detail: publicationError(error) };
       }
       if (JSON.stringify(saved) !== JSON.stringify(next)) savePublication(s.repo, next);
       center.refreshPublication(run.id);

@@ -3,6 +3,7 @@ import type {PlanCenterRun,PlanCenterItem,PlanCenterStageAttempt} from '../share
 import {startPlanMusic,syncPlanMusic,stopPlanMusic} from './plan-center-music';
 import {adoptPlanMusicWork} from './plan-center-assets';
 import {CenterStore} from './plan-center/storage';
+import {planWorkMatches} from './migu-creation-work';
 
 const reason=(e:unknown)=>e instanceof Error&&/^[A-Z0-9_]+$/.test(e.message)?e.message:'MUSIC_STAGE_FAILED';
 export function tickPlanMusic(s:Studio,run:PlanCenterRun,item:PlanCenterItem){
@@ -23,7 +24,7 @@ export function tickPlanMusic(s:Studio,run:PlanCenterRun,item:PlanCenterItem){
   if(run.snapshot.music.route==='manual'){
    if(!item.workId)return false;
    const work=s.get('works',item.workId),versions=item.versions;
-   if(work.artistId!==run.snapshot.artistId||!versions.length)throw Error('AUDIO_BINDING_REQUIRED');
+   if(!planWorkMatches(work,{run,item})||!versions.length)throw Error('AUDIO_BINDING_REQUIRED');
    for(const v of versions){const a=s.get('assets',v.assetId!);s.locate(a.id);if(a.sha256!==v.sha256||work.assets?.['audio_'+v.version]!==a.id)throw Error('AUDIO_BINDING_CHANGED');}
    if(next.state==='ready'){
     const claimed=service.claim({runId:run.id,itemId:item.id,stage:next.stage});

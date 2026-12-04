@@ -2,6 +2,7 @@ import { z } from "zod";
 import { apiProviders, credentialIdentitySchema, textProviderBaseUrls, type ApiProfile } from "./api-profiles";
 import { coverResolutionSchema } from "./cover-handoff";
 import { credentialFailureMessages } from "./credential-errors";
+import { httpsFailureCode } from "./https-failure";
 import { PlatformTargetSchema } from "./platform-config";
 
 const imageProviderSchema = z.enum(["openai_image", "zhipu_image", "doubao_image"]);
@@ -59,19 +60,28 @@ const imageFailureMessages: Record<string, string> = {
   IMAGE_HTTP_402: "提供商返回额度不足，请检查账号余额",
   IMAGE_HTTP_403: "请求被拒绝，请检查模型开通状态和权限",
   IMAGE_HTTP_429: "图像服务限流，请稍后重试",
-  IMAGE_DOWNLOAD_FAILED: "生成结果下载失败，请检查网络",
+  IMAGE_DOWNLOAD_FAILED: "图像已生成，结果下载失败。请先核对原结果。",
   IMAGE_DOWNLOAD_URL_REJECTED: "生成结果的下载地址校验失败",
   IMAGE_DIMENSIONS: "生成图片的分辨率异常",
   IMAGE_RESPONSE_INVALID: "图像服务返回的图片无效",
-  IMAGE_OUTCOME_UNKNOWN: "图像服务未返回生成结果",
-  HTTP_TIMEOUT: "图像服务请求超时",
+  IMAGE_OUTCOME_UNKNOWN: "图像服务未确认生成结果，请先核对原结果",
+  HTTP_ADDRESS_REJECTED: "图像服务域名未解析到可用的地址，请检查 DNS 或网络代理设置",
+  HTTP_DNS_FAILED: "无法解析图像服务域名，请检查 DNS 或网络代理设置",
+  HTTP_TLS_FAILED: "图像服务 HTTPS 安全连接失败，请检查系统时间和网络代理设置",
+  HTTP_CONNECT_TIMEOUT: "连接图像服务超时，请检查网络后重试",
+  HTTP_TIMEOUT: "图像服务请求超时，请先核对生成结果再重试",
   HTTP_REQUEST_FAILED: "图像服务连接失败，请检查网络",
+  IMAGE_HTTP_408: "图像服务等待超时，请先核对原结果",
   IMAGE_OPERATION_FAILED: "出图未完成，请检查模型配置后重试",
 };
 
 export function platformImageFailure(error: unknown) {
   const code = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  if (Object.hasOwn(imageFailureMessages, code)) return { code, message: imageFailureMessages[code] };
+  const message = Object.hasOwn(imageFailureMessages, code) ? imageFailureMessages[code] : undefined;
+  if (message && code !== "HTTP_REQUEST_FAILED") return { code, message };
   if (/^IMAGE_HTTP_4\d{2}$/u.test(code)) return { code, message: "图像服务拒绝请求" };
+  const networkCode = httpsFailureCode(error);
+  if (networkCode) return { code: networkCode, message: imageFailureMessages[networkCode] };
+  if (message) return { code, message };
   return { code: "IMAGE_OPERATION_FAILED", message: imageFailureMessages.IMAGE_OPERATION_FAILED };
 }

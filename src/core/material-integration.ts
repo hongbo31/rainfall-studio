@@ -2,21 +2,48 @@ import type {Studio} from './studio';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
+import {importProviderAudio,providerAudioSourceFields} from './provider-audio-import';
 import {CreativeDraftSchema} from '../shared/creation';
+import {WorkSelectAudioVersionSchema} from '../shared/schemas';
 import {z} from 'zod';
+import {hash} from './database';
+import type {PlanArchiveCheckpoint} from './download-archive';
+import {commitWithVerifiedPublicationAssets} from './publication-file-verification';
 const identity=z.strictObject({jobId:z.uuid()});
 const digest=(p:string)=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
-export function selectPublicationAudio(s:Studio,input:{workId:string;expectedRevision:number;version:'A'|'B'}){
+type WorkAudioSelection=z.infer<typeof WorkSelectAudioVersionSchema>;
+
+function readPublicationAudio(s:Studio,input:WorkAudioSelection){
+ const work=s.get('works',input.workId);
+ if(work.revision!==input.expectedRevision)throw Error('REVISION_CONFLICT');
+ const assetId=work.assets?.['audio_'+input.version];
+ if(input.expectedAssetId&&input.expectedAssetId!==assetId)throw Error('MATERIALS_CHANGED');
+ if(!assetId)throw Error('AUDIO_REQUIRED');
+ if(s.get('assets',assetId).kind!=='audio')throw Error('ASSET_ROLE');
+ return {work,assetId,stamp:hash([work.revision,work.selectedAudioVariant,assetId])};
+}
+
+function savePublicationAudio(s:Studio,{work,assetId}:ReturnType<typeof readPublicationAudio>,version:WorkAudioSelection['version']){
+ if(work.selectedAudioVariant===version)return work;
+ const saved=s.save('works',{...work,selectedAudioVariant:version,revision:work.revision+1,lyricsConfirmation:null,updatedAt:s.now().toISOString()});
+ s.repo.audit('work.audioVersion.select',work.id,{version,assetId});
+ return saved;
+}
+
+export function selectPublicationAudio(s:Studio,input:WorkAudioSelection){
  return s.repo.transaction(()=>{
-  const work=s.get('works',input.workId);
-  if(work.revision!==input.expectedRevision)throw Error('REVISION_CONFLICT');
-  const assetId=work.assets?.['audio_'+input.version];if(!assetId)throw Error('AUDIO_REQUIRED');
-  const asset=s.get('assets',assetId);if(asset.kind!=='audio')throw Error('ASSET_ROLE');s.locate(assetId);
-  if(work.selectedAudioVariant===input.version)return work;
-  const saved=s.save('works',{...work,selectedAudioVariant:input.version,revision:work.revision+1,lyricsConfirmation:null,updatedAt:s.now().toISOString()});
-  s.repo.audit('work.audioVersion.select',work.id,{version:input.version,assetId});
-  return saved;
+  const current=readPublicationAudio(s,input);
+  s.locate(current.assetId);
+  return savePublicationAudio(s,current,input.version);
  });
+}
+
+export function selectPublicationAudioWithVerifiedAssets(s:Studio,raw:unknown,checkpoint?:PlanArchiveCheckpoint){
+ const input=WorkSelectAudioVersionSchema.parse(raw);
+ return commitWithVerifiedPublicationAssets(s,'work.selectAudioVersion',()=>readPublicationAudio(s,input),(view,current)=>{
+  view.locate(current.assetId);
+  return ()=>savePublicationAudio(s,current,input.version);
+ },checkpoint);
 }
 
 export function materialDraft(material:{number:string;title:string;lyrics:string;style:string},artist:any){
@@ -44,7 +71,7 @@ export async function prepareMaterialWork(s:Studio,raw:unknown){
  const source=service.list().sources.find(x=>x.id===material.sourceId);if(!source)throw Error('SOURCE_NOT_FOUND');
  const coverPath=fs.realpathSync(material.checks.cover.path),root=fs.realpathSync(source.root),relative=path.relative(root,coverPath);
  if(relative.startsWith('..')||path.isAbsolute(relative)||digest(coverPath)!==material.checks.cover.sha256)throw Error('FROZEN_COVER_CHANGED');
- let work=s.all('works').find(w=>w.materialGenerationJobId===jobId);
+ let work=s.repo.workByMaterialJobId(jobId)??undefined;
  if(!work)work=s.saveWork({title:material.title,artistId:job.artistId,story:'从只读素材列表导入',lyrics:material.lyrics,prompt:material.style,parameters:{},rights:'',ai:'unknown',materialId:material.id,materialRevision:material.revision,materialContentHash:material.contentHash,materialGenerationJobId:jobId,materialSourceKey:material.sourceKey},{kind:'generation_input',provider:'user-import'});
  if(!work)throw Error('MATERIAL_WORK_REQUIRED');
  const asset=await s.importFile(coverPath,'cover',work.id,()=>{if(digest(coverPath)!==material.checks.cover.sha256)throw Error('FROZEN_COVER_CHANGED');});
@@ -54,13 +81,21 @@ export async function prepareMaterialWork(s:Studio,raw:unknown){
 }
 
 export async function importMaterialAudio(s:Studio,raw:unknown){
- const input=z.strictObject({jobId:z.uuid(),providerSongId:z.string().min(1).max(500),providerMetadata:z.record(z.string(),z.unknown()),bytes:z.instanceof(Uint8Array).refine(b=>b.byteLength>0&&b.byteLength<=256*1024*1024),mime:z.string().min(1).max(100)}).parse(raw);
- const {job}=s.materialWorkbench().getJobContext(input);
- if(!['accepted','polling','downloading','failed'].includes(job.state)||!job.providerSongIds.includes(input.providerSongId)||input.providerMetadata.id!==input.providerSongId)throw Error('ORIGINAL_ASSET_SCOPE');
+ const input=z.strictObject({jobId:z.uuid(),providerSongId:z.string().min(1).max(500),providerMetadata:z.record(z.string(),z.unknown()),...providerAudioSourceFields,mime:z.string().min(1).max(100)}).parse(raw);
+ const verifyScope=()=>{
+  const {job}=s.materialWorkbench().getJobContext(input);
+  if(!['accepted','polling','downloading','failed'].includes(job.state)||!job.providerSongIds.includes(input.providerSongId)||input.providerMetadata.id!==input.providerSongId)throw Error('ORIGINAL_ASSET_SCOPE');
+  return job;
+ };
+ const job=verifyScope();
  const key='material-audio:'+job.id+':'+createHash('sha256').update(input.providerSongId).digest('hex'),old=s.repo.maybe('settings',key)?.value;
  if(old){s.locate(old.assetId);return old;}
- const filename=path.join(s.root,'staging',randomUUID()+'.provider-audio');fs.mkdirSync(path.dirname(filename),{recursive:true});fs.writeFileSync(filename,input.bytes,{flag:'wx'});
- try{const asset=await s.importFile(filename,'audio_A');s.locate(asset.id);const value={assetId:asset.id,sha256:asset.sha256,providerSongId:input.providerSongId,jobId:job.id,providerMetadata:input.providerMetadata};s.save('settings',{id:key,value});return value;}finally{fs.unlinkSync(filename);}
+ const asset=await importProviderAudio(s,input,verifyScope);
+ verifyScope();
+ s.locate(asset.id);
+ const value={assetId:asset.id,sha256:asset.sha256,providerSongId:input.providerSongId,jobId:job.id,providerMetadata:input.providerMetadata};
+ s.save('settings',{id:key,value});
+ return value;
 }
 
 export function completeMaterialJob(s:Studio,raw:unknown){

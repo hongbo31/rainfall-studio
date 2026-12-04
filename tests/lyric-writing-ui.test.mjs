@@ -28,6 +28,40 @@ async function lyricPage(t) {
   return { page, mount };
 }
 
+test("AI lyric history loads older records in bounded pages", async t => {
+  const { page, mount } = await lyricPage(t);
+  await page.addInitScript(() => {
+    const first = { id: "first", state: "complete", phase: "generate", inspiration: "第一首", createdAt: "2026-12-02T00:00:00.000Z", versions: [] };
+    const second = { ...first, id: "second", inspiration: "第二首" };
+    let pageCalls = 0;
+    const snapshot = { mode: "production", artists: [], works: [], series: [], exceptions: [], revisions: [], runs: [], assets: [],
+      accountLocalArtists: [], resources: { finished: 0, cost: { available: 0, reserved: 0 }, candidate: { available: 0, spent: 0, reserved: 0 } } };
+    const responses = {
+      snapshot: () => snapshot,
+      runtime: () => ({}),
+      "apiProfile.list": () => [],
+      "generationConfig.read": () => ({ roles: { text: null, image: null, music: null } }),
+      "promptLibrary.list": () => [],
+    };
+    window.rainfall = { call: async (method, input) => {
+      if (method === "lyricWriting.list") {
+        pageCalls++;
+        window.historyPageCalls = pageCalls;
+        return { ok: true, value: { items: input?.cursor ? [second] : [first], hasMore: !input?.cursor,
+          nextCursor: input?.cursor ? null : { createdAt: first.createdAt, table: "lyricJobs", rowId: 1 } } };
+      }
+      if (!(method in responses)) throw Error("Unexpected call: " + method);
+      return { ok: true, value: responses[method]() };
+    } };
+  });
+  await mount();
+  await expect(page.getByText("第一首 · 已完成", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "加载更多", exact: true }).click();
+  await expect(page.getByText("第二首 · 已完成", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "加载更多", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => window.historyPageCalls)).toBe(2);
+});
+
 test("vocal score settings and all result actions use the adopted highest-scoring lyric", async t => {
   const { page, mount } = await lyricPage(t);
   const original = {
@@ -229,4 +263,62 @@ test("inspiration mode follows platform, account and artist, then shows only the
   await expect(page.getByText("晚班归途 · 已完成", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "查看", exact: true }).click();
   await expect(inspiration).toHaveValue("雨停后回家的脚步穿过巷口灯影。");
+});
+
+test("AI lyric history continues a retained title draft through the text queue", async t => {
+  const { page, mount } = await lyricPage(t);
+  const job = {
+    id: "title-repair", state: "blocked", phase: "generate", reason: "LYRIC_TITLE_REPAIR_REQUIRED",
+    titleRepairPending: true, songType: "vocal", stopRequested: false, versions: [],
+    profileLabel: "离线夹具", modelId: "fixture", currency: "CNY", inspiration: "雨幕夜车",
+    targetScore: 90, spentMicros: 1000, budgetMicros: 10000, rewrites: 0, maxRewrites: 2,
+  };
+  await page.addInitScript(job => {
+    const fixture = { job, requests: [] };
+    window.titleRepairFixture = fixture;
+    const snapshot = {
+      mode: "production", artists: [], works: [], series: [], exceptions: [], revisions: [], runs: [], assets: [],
+      accountLocalArtists: [], resources: { finished: 0, cost: { available: 0, reserved: 0 }, candidate: { available: 0, spent: 0, reserved: 0 } },
+    };
+    const responses = {
+      snapshot: () => snapshot, runtime: () => ({}),
+      "apiProfile.list": () => [],
+      "generationConfig.read": () => ({ roles: { text: null, image: null, music: null } }),
+      "promptLibrary.list": () => [],
+      "lyricWriting.list": () => [fixture.job],
+      "lyricWriting.read": () => fixture.job,
+      "lyricWriting.retryTitle": input => {
+        fixture.requests.push(input);
+        fixture.job = { ...fixture.job, state: "ready", reason: null };
+        return fixture.job;
+      },
+    };
+    window.rainfall = { call: async (method, input) => {
+      if (!(method in responses)) throw Error("Unexpected call: " + method);
+      return { ok: true, value: responses[method](input) };
+    } };
+  }, job);
+
+  await mount();
+  await page.getByRole("button", { name: "查看", exact: true }).click();
+  const retry = page.getByRole("button", { name: "继续补歌名", exact: true });
+  await expect(retry).toBeVisible({ timeout: 2000 });
+  await expect(page.getByRole("alert").filter({ hasText: "待补歌名" })).toBeVisible();
+  await retry.click();
+  expect(await page.evaluate(() => window.titleRepairFixture.requests)).toEqual([{ id: job.id, consent: true }]);
+  await expect(page.getByRole("status").filter({ hasText: "正在重新取名" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "停止后续调用" })).toBeVisible();
+  await expect(retry).toHaveCount(0);
+
+  const version = {
+    id: "preserved-draft", title: "雨线落进第七站", alternateTitle: "雨幕里的末班车",
+    lyrics: "[主歌]\n最后一班地铁越过桥面\n[副歌]\n我借着车窗等雨停", style: "Lo-fi 民谣", language: "中文", review: null,
+  };
+  await page.evaluate(version => {
+    const fixture = window.titleRepairFixture;
+    const { titleRepairPending, ...job } = fixture.job;
+    fixture.job = { ...job, state: "complete", titleRepaired: true, versions: [version], resultVersionId: version.id };
+  }, version);
+  await expect(page.getByRole("textbox", { name: "歌词", exact: true })).toHaveValue(version.lyrics);
+  await expect(page.getByRole("button", { name: "下载 TXT" })).toBeVisible();
 });

@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {build} from 'esbuild';
 import {chromium} from 'playwright-core';
+import {scrollWithPinnedClose} from './fixtures/pinned-close.mjs';
 const {outputFiles}=await build({entryPoints:['tests/fixtures/publication-scope-ui.tsx'],outdir:'build',platform:'browser',bundle:true,write:false});
 let browser;
 test.before(async()=>{browser=await launchHeadlessChromium(chromium, {args:['--disable-background-networking','--no-first-run','--no-sandbox']});});
@@ -40,18 +41,297 @@ test('desktop and browser publish centers show the task list and history without
  const {page,network}=await fixture(t);
  for(const kind of ['center','center-browser']){
   await page.evaluate(value=>window.ui.setKind(value),kind);
-  const tasks=page.getByRole('region',{name:'发布任务',exact:true});
+  const center=page.getByTestId(`publish-${kind}`);
+  const tasks=center.getByRole('region',{name:'任务列表',exact:true});
   const row=tasks.getByRole('row',{name:/已保存的发布任务/});
   await row.waitFor();
-  assert.equal(await page.getByText('平台处理与投稿记录',{exact:true}).count(),0);
-  assert.equal(await page.getByText('番茄音乐 · 测试番茄账号',{exact:true}).count(),0);
-  assert.equal(await page.getByRole('button',{name:'＋ 新建任务',exact:true}).isEnabled(),true);
+  assert.equal(await center.getByText('平台处理与投稿记录',{exact:true}).count(),0);
+  assert.equal(await center.getByText('番茄音乐 · 测试番茄账号',{exact:true}).count(),0);
+  await center.getByRole('button',{name:'＋ 新建任务',exact:true}).click();
+  const editor=center.getByRole('dialog',{name:'新建任务',exact:true});
+  await editor.getByRole('textbox',{name:'任务名称',exact:true}).waitFor();
+  await editor.getByRole('button',{name:'取消',exact:true}).click();
   await row.getByRole('button',{name:'记录',exact:true}).click();
-  const history=page.getByRole('dialog',{name:'执行记录',exact:true});
+  const history=center.getByRole('dialog',{name:'执行记录',exact:true});
   await history.getByText('测试投稿已记录',{exact:true}).waitFor();
   assert.equal(await history.getByRole('button',{name:'查看平台处理',exact:true}).count(),0);
   await history.getByRole('button',{name:'关闭',exact:true}).click();
  }
+ assert.deepEqual(network,[]);
+});
+test('task status filtering uses exact server totals and ignores a delayed previous filter',async t=>{
+ const {page,network}=await fixture(t);
+ page.setDefaultTimeout(3500);
+ const calls=()=>page.evaluate(()=>window.ui.calls.filter(call=>call.kind==='task-status').map(call=>call.input));
+ for(const kind of ['center','center-browser']){
+  await page.evaluate(value=>{window.ui.calls=[];window.ui.statusFixture=true;window.ui.setKind(value);},kind);
+  const tasks=page.getByRole('region',{name:'任务列表',exact:true});
+  const filter=tasks.getByRole('combobox');
+  const pagination=tasks.getByRole('navigation',{name:'任务列表分页'});
+  await tasks.getByText('55 项任务',{exact:true}).waitFor();
+  await filter.selectOption({label:'已完成'});
+  await pagination.getByText('第 1/2 页 · 共 53 条',{exact:true}).waitFor();
+  assert.equal(await tasks.locator('tbody > tr.publication-task-row').count(),50);
+  await pagination.getByRole('button',{name:'下一页',exact:true}).click();
+  await pagination.getByText('第 2/2 页 · 共 53 条',{exact:true}).waitFor();
+  assert.equal(await tasks.locator('tbody > tr.publication-task-row').count(),3);
+  assert.equal(await pagination.getByRole('button',{name:'下一页',exact:true}).isDisabled(),true);
+  assert.ok((await calls()).some(input=>input.status==='completed'&&input.page===2&&input.pageSize===50));
+
+  await page.evaluate(()=>{delete window.ui.resolveStatus;window.ui.deferStatus='failed';});
+  await filter.selectOption({label:'失败'});
+  await page.waitForFunction(()=>typeof window.ui.resolveStatus==='function',null,{timeout:1500});
+  await filter.selectOption({label:'等待计划'});
+  const active=tasks.getByRole('row',{name:/已保存的发布任务/});
+  await active.getByText('等待计划',{exact:true}).waitFor();
+  const waiting=(await calls()).filter(input=>input.status==='waiting');
+  assert.deepEqual(waiting[0],{query:'',status:'waiting',page:1,pageSize:50});
+  assert.deepEqual((await calls()).find(input=>input.status==='failed'),{query:'',status:'failed',page:1,pageSize:50});
+  await page.evaluate(async()=>{
+   window.ui.resolveStatus();
+   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  });
+  assert.equal(await tasks.getByText('1 项任务',{exact:true}).count(),1);
+  assert.equal(await active.count(),1);
+  assert.equal(await tasks.getByText('失败筛选专用任务',{exact:true}).count(),0);
+  assert.equal(await pagination.count(),0);
+  await tasks.getByRole('searchbox').fill('不存在的测试名称');
+  await tasks.getByText('没有符合条件的任务',{exact:true}).waitFor();
+  assert.deepEqual((await calls()).at(-1),{query:'不存在的测试名称',status:'waiting',page:1,pageSize:50});
+ }
+ assert.deepEqual(network,[]);
+});
+test('task status history opens the active older execution selected by the task list',async t=>{
+ const {page,network}=await fixture(t);
+ page.setDefaultTimeout(3500);
+ await page.clock.install();
+ for(const kind of ['center','center-browser']){
+  await page.evaluate(value=>{window.ui.calls=[];window.ui.statusFixture=true;window.ui.setKind(value);},kind);
+  const tasks=page.getByRole('region',{name:'任务列表',exact:true});
+  const filter=tasks.getByRole('combobox');
+  await filter.selectOption({label:'等待计划'});
+  const active=tasks.getByRole('row',{name:/已保存的发布任务/});
+  await active.getByText('等待计划',{exact:true}).waitFor();
+  assert.equal(await active.getByRole('button',{name:'停止',exact:true}).isEnabled(),true);
+  await active.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const progress=tasks.getByRole('region',{name:'已保存的发布任务的关联计划',exact:true});
+  await progress.getByText('沿用已有执行',{exact:true}).waitFor();
+  const expected=await page.evaluate(()=>({runId:window.ui.activeStatusTaskRunId,startedAt:window.ui.activeStatusStartedAt,planRunId:window.ui.activeStatusPlanRunId}));
+  assert.equal(await progress.locator('time').first().getAttribute('datetime'),expected.startedAt);
+  if(kind==='center'){
+   await progress.getByRole('button',{name:'查看执行',exact:true}).click();
+   assert.deepEqual(await page.evaluate(()=>window.ui.navigation),['plans',expected.planRunId]);
+  }
+  await active.getByRole('button',{name:'记录',exact:true}).click();
+  const history=page.getByRole('dialog',{name:'执行记录',exact:true});
+  await page.waitForFunction(()=>window.ui.calls.some(call=>call.method==='publicationTasks.timelinePage'),null,{timeout:1500});
+  const first=await page.evaluate(()=>window.ui.calls.find(call=>call.method==='publicationTasks.timelinePage').input);
+  assert.equal(first.runId,expected.runId,'execution history should start with the list-selected run');
+  await history.getByText(expected.runId+' 日志 001',{exact:true}).waitFor();
+  const historyPages=history.getByRole('navigation',{name:'执行记录分页'});
+  assert.equal(await historyPages.getByText('第 2/2 页 · 共 24 条',{exact:true}).count(),1);
+  assert.equal(await history.locator('details[open]').count(),1);
+  assert.match(await history.locator('details[open] summary').innerText(),/等待计划/);
+  await page.clock.fastForward(4200);
+  await page.waitForFunction(id=>window.ui.calls.filter(call=>call.method==='publicationTasks.timelinePage'&&call.input.runId===id).length>=2,
+   expected.runId,{timeout:1500});
+  await historyPages.getByRole('button',{name:'上一页',exact:true}).click();
+  await historyPages.getByText('第 1/2 页 · 共 24 条',{exact:true}).waitFor();
+  assert.equal((await page.evaluate(()=>window.ui.calls.filter(call=>call.method==='publicationTasks.historyPage').at(-1).input)).anchorRunId,undefined);
+  await history.getByRole('button',{name:'关闭',exact:true}).click();
+ }
+ assert.deepEqual(network,[]);
+});
+test('task status expansion refetches progress when the selected execution changes and ignores its old response',async t=>{
+ const {page,network}=await fixture(t);
+ page.setDefaultTimeout(3500);
+ for(const kind of ['center','center-browser']){
+  await page.evaluate(value=>{
+   window.ui.calls=[];window.ui.statusFixture=true;window.ui.nextStatusRun=false;
+   window.ui.deferStatusProgress=true;delete window.ui.resolveStatusProgress;
+   window.ui.setKind(value);
+  },kind);
+  const tasks=page.getByRole('region',{name:'任务列表',exact:true});
+  const active=tasks.getByRole('row',{name:/已保存的发布任务/});
+  const progress=tasks.getByRole('region',{name:'已保存的发布任务的关联计划',exact:true});
+  await active.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  await page.waitForFunction(()=>typeof window.ui.resolveStatusProgress==='function',null,{timeout:1500});
+  await page.evaluate(()=>window.ui.nextStatusRun=true);
+  await tasks.getByRole('combobox').selectOption('waiting');
+  await active.getByText('新的活动执行',{exact:true}).waitFor();
+  const expected=await page.evaluate(()=>({startedAt:window.ui.successorStatusStartedAt,runId:window.ui.successorStatusTaskRunId}));
+  assert.equal(await progress.locator('time').first().getAttribute('datetime'),expected.startedAt);
+  await page.waitForFunction(id=>window.ui.calls.some(call=>call.method==='publicationTasks.progress'&&call.selectedFixtureRun===id),
+   expected.runId,{timeout:1500});
+  await progress.getByText('新活动执行的计划',{exact:true}).waitFor();
+  await page.evaluate(async()=>{
+   window.ui.resolveStatusProgress();
+   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  });
+  assert.equal(await progress.getByText('借用的活动计划',{exact:true}).count(),0);
+  assert.equal(await progress.getByText('新活动执行的计划',{exact:true}).count(),1);
+ }
+ assert.deepEqual(network,[]);
+});
+test('Task Center pages execution history and loads only the expanded run',async t=>{
+ const {page,network}=await fixture(t);
+ await page.evaluate(()=>{window.ui.historyFixture=true;window.ui.setKind('center');});
+ const row=page.getByRole('row',{name:/已保存的发布任务/});
+ const historyButton=row.getByRole('button',{name:'记录',exact:true});
+ const history=page.getByRole('dialog',{name:'执行记录',exact:true});
+ const calls=()=>page.evaluate(()=>window.ui.calls.filter(call=>call.kind==='task-history'));
+ await row.waitFor();
+ assert.deepEqual(await calls(),[]);
+ await historyButton.click();
+ await page.waitForFunction(()=>window.ui.calls.some(call=>call.method==='publicationTasks.historyPage'),null,{timeout:1500});
+ const timeline=history.locator('.publication-task-log > li');
+ await history.getByText('run-a-001 日志 001',{exact:true}).waitFor();
+ assert.equal(await timeline.count(),100);
+ assert.equal(await timeline.last().locator('span').textContent(),'run-a-001 日志 100');
+ assert.equal(await history.locator('summary').count(),20);
+ assert.deepEqual((await calls()).map(({method,input})=>[method,input]),[
+  ['publicationTasks.historyPage',{id:await page.evaluate(()=>window.ui.taskA),page:1,pageSize:20,anchorRunId:'run-a-001'}],
+  ['publicationTasks.timelinePage',{id:await page.evaluate(()=>window.ui.taskA),runId:'run-a-001',page:1,pageSize:100}],
+ ]);
+ const viewport=page.viewportSize();
+ await page.setViewportSize({width:360,height:400});
+ await scrollWithPinnedClose(history.locator('summary').first(),history.getByRole('button',{name:'关闭',exact:true}));
+ await page.setViewportSize(viewport);
+ await history.getByRole('navigation',{name:'执行日志分页'}).getByRole('button',{name:'下一页'}).click();
+ await history.getByText('run-a-001 日志 101',{exact:true}).waitFor();
+ assert.equal(await timeline.count(),100);
+ await history.getByRole('navigation',{name:'执行日志分页'}).getByRole('button',{name:'最新一页'}).click();
+ await history.getByText('run-a-001 日志 201',{exact:true}).waitFor();
+ assert.equal(await timeline.count(),5);
+ await history.locator('summary').nth(1).click();
+ await history.getByText('run-a-002 日志 001',{exact:true}).waitFor();
+ assert.equal(await timeline.count(),1);
+ await history.locator('summary').nth(1).press('Enter');
+ assert.equal(await history.locator('details[open]').count(),0);
+ assert.equal(await timeline.count(),0);
+ await history.getByRole('navigation',{name:'执行记录分页'}).getByRole('button',{name:'下一页'}).click();
+ await history.getByText('run-a-021 日志 001',{exact:true}).waitFor();
+ assert.equal(await history.locator('summary').count(),4);
+ assert.equal(await timeline.count(),1);
+ assert.equal((await calls()).some(call=>call.method==='publicationTasks.history'),false);
+ await page.keyboard.press('Escape');
+ await history.waitFor({state:'hidden'});
+ assert.equal(await historyButton.evaluate(button=>button===document.activeElement),true);
+ assert.deepEqual(network,[]);
+});
+test('Task Center ignores closed history responses and retries only the failed timeline page',async t=>{
+ const {page,network}=await fixture(t);
+ await page.evaluate(()=>{window.ui.historyFixture=true;window.ui.deferTimelineRunId='run-a-001';window.ui.setKind('center-browser');});
+ const history=page.getByRole('dialog',{name:'执行记录',exact:true});
+ const openHistory=name=>page.getByRole('row',{name}).getByRole('button',{name:'记录',exact:true}).click();
+ const reads=()=>page.evaluate(()=>window.ui.calls.filter(call=>call.kind==='task-history'));
+ await openHistory(/已保存的发布任务/);
+ await page.waitForFunction(()=>!!window.ui.resolveHistoryTimeline);
+ await history.getByRole('button',{name:'关闭',exact:true}).click();
+ await page.evaluate(()=>window.ui.failNextTimeline=true);
+ await openHistory(/另一条发布任务/);
+ await history.getByRole('button',{name:'重试',exact:true}).click();
+ await history.getByText('run-b-001 日志 001',{exact:true}).waitFor();
+ await page.evaluate(()=>window.ui.resolveHistoryTimeline());
+ const count=await reads();
+ assert.equal(count.filter(call=>call.method==='publicationTasks.historyPage').length,2);
+ assert.equal(count.filter(call=>call.input.runId==='run-b-001').length,2);
+ // A completed execution should remain readable through a full polling interval.
+ await new Promise(resolve=>setTimeout(resolve,4200));
+ assert.deepEqual(await reads(),count);
+ assert.equal(await history.getByText('run-a-001 日志 001',{exact:true}).count(),0);
+ assert.equal(await history.getByText('run-b-001 日志 001',{exact:true}).count(),1);
+ assert.deepEqual(network,[]);
+});
+test('Task Center pages plan choices and preserves the confirmed cross-page execution order', async t => {
+ const {page,network}=await fixture(t);
+ const calls=()=>page.evaluate(()=>window.ui.calls.filter(call=>call.kind==='task-editor'));
+ for(const kind of ['center','center-browser']){
+  await page.evaluate(kind=>{window.ui.calls=[];window.ui.setKind(kind);},kind);
+  const row=page.getByRole('row',{name:/已保存的发布任务/});
+  await row.getByRole('button',{name:'编辑',exact:true}).click();
+  const editor=page.getByRole('dialog',{name:'编辑任务',exact:true});
+  const summary=editor.getByRole('list',{name:'计划执行顺序',exact:true});
+  await summary.getByText('关联测试计划',{exact:true}).waitFor();
+  const existingId=await page.evaluate(()=>window.ui.planOptions.at(-1).id);
+  await page.waitForFunction(()=>window.ui.calls.some(call=>call.method==='publicationTasks.plansByIds'),null,{timeout:1500});
+  assert.deepEqual((await calls()).map(({method,input})=>[method,input]),[['publicationTasks.plansByIds',{ids:[existingId]}]]);
+
+  const pick=editor.getByRole('button',{name:'选择关联计划',exact:true});
+  const picker=page.getByRole('dialog',{name:'选择关联计划',exact:true});
+  const choices=picker.locator('.publication-plan-choices > li');
+  const order=picker.locator('.publication-plan-order > li');
+  const search=picker.getByRole('searchbox',{name:'搜索计划',exact:true});
+  const choice=title=>picker.getByRole('checkbox',{name:new RegExp(title,'u')});
+  const orderTitles=()=>order.locator('.publication-plan-order-row > span').evaluateAll(spans=>spans.map(span=>span.firstChild?.textContent));
+
+  await page.evaluate(()=>window.ui.failNextPlanPage=true);
+  await pick.click();
+  await picker.getByRole('button',{name:'重试',exact:true}).click();
+  await choice('合成选择 000').waitFor();
+  assert.equal(await choices.count(),50);
+  await choice('合成选择 000').check();
+  await picker.getByRole('button',{name:'下一页',exact:true}).click();
+  await choice('合成选择 050').check();
+  assert.equal(await choices.count(),50);
+  await search.fill('末页艺人');
+  await choice('合成选择 119').check();
+  assert.equal(await choices.count(),1);
+  await picker.getByRole('button',{name:'上移 合成选择 119',exact:true}).click();
+  assert.deepEqual(await orderTitles(),['关联测试计划','合成选择 000','合成选择 119','合成选择 050']);
+  await picker.getByRole('button',{name:'取消',exact:true}).click();
+  assert.deepEqual(await summary.getByRole('listitem').allTextContents(),['关联测试计划']);
+  assert.equal((await calls()).some(call=>call.method==='publicationTasks.save'),false);
+
+  await pick.click();
+  await choice('合成选择 000').check();
+  await picker.getByRole('button',{name:'下一页',exact:true}).click();
+  await choice('合成选择 050').check();
+  await search.fill('末页艺人');
+  await choice('合成选择 119').check();
+  await picker.getByRole('button',{name:'上移 合成选择 119',exact:true}).click();
+  await picker.getByRole('button',{name:'确认关联',exact:true}).click();
+  assert.deepEqual(await summary.getByRole('listitem').allTextContents(),['关联测试计划','合成选择 000','合成选择 119','合成选择 050']);
+  await editor.getByRole('checkbox',{name:/执行关联计划及其发布步骤/}).check();
+  await editor.getByRole('button',{name:'保存任务',exact:true}).click();
+  await editor.waitFor({state:'hidden'});
+  const selected=await page.evaluate(()=>[120,0,119,50].map(index=>window.ui.planOptions[index].id));
+  const editorCalls=await calls();
+  assert.deepEqual(editorCalls.find(call=>call.method==='publicationTasks.save').input.task.steps,[{kind:'plans',planIds:selected}]);
+  assert.equal(editorCalls.some(call=>call.method==='publicationTasks.plans'),false);
+  const requests=editorCalls.filter(call=>call.method==='publicationTasks.plansPage').map(call=>call.input);
+  assert.ok(requests.every(input=>input.pageSize===50));
+  assert.ok(requests.some(input=>input.page===2&&!input.query)&&requests.some(input=>input.page===1&&input.query==='末页艺人'));
+ }
+ assert.deepEqual(network,[]);
+});
+test('Task Center leaves an empty draft unloaded and can replace a deleted linked plan', async t => {
+ const {page,network}=await fixture(t);
+ await page.evaluate(()=>{window.ui.dropLinkedPlan=true;window.ui.setKind('center');});
+ await page.getByRole('button',{name:'＋ 新建任务',exact:true}).click();
+ const draft=page.getByRole('dialog',{name:'新建任务',exact:true});
+ await draft.getByText('尚未选择计划',{exact:true}).waitFor();
+ assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(call=>call.kind==='task-editor')),[]);
+ await draft.getByRole('button',{name:'关闭',exact:true}).click();
+
+ await page.getByRole('row',{name:/已保存的发布任务/}).getByRole('button',{name:'编辑',exact:true}).click();
+ const editor=page.getByRole('dialog',{name:'编辑任务',exact:true});
+ await editor.getByText('不可用计划',{exact:true}).waitFor();
+ await editor.getByRole('checkbox',{name:/执行关联计划及其发布步骤/}).check();
+ assert.equal(await editor.getByRole('button',{name:'保存任务',exact:true}).isEnabled(),false);
+ await editor.getByRole('button',{name:'选择关联计划',exact:true}).click();
+ const picker=page.getByRole('dialog',{name:'选择关联计划',exact:true});
+ await picker.getByRole('button',{name:'移除 不可用计划',exact:true}).click();
+ await picker.getByRole('checkbox',{name:/合成选择 001/u}).check();
+ await picker.getByRole('button',{name:'确认关联',exact:true}).click();
+ await editor.getByText('合成选择 001',{exact:true}).waitFor();
+ assert.equal(await editor.getByRole('checkbox',{name:/执行关联计划及其发布步骤/}).isChecked(),false);
+ await editor.getByRole('checkbox',{name:/执行关联计划及其发布步骤/}).check();
+ await editor.getByRole('button',{name:'保存任务',exact:true}).click();
+ await editor.waitFor({state:'hidden'});
+ const saved=await page.evaluate(()=>({steps:window.ui.calls.find(call=>call.method==='publicationTasks.save').input.task.steps,
+  expectedId:window.ui.planOptions[1].id}));
+ assert.deepEqual(saved.steps,[{kind:'plans',planIds:[saved.expectedId]}]);
  assert.deepEqual(network,[]);
 });
 test('the standalone preparation panel retains the legacy request format',async t=>{

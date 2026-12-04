@@ -31,21 +31,32 @@ export type WorkflowPule = z.infer<typeof WorkflowPuleSchema>;
 
 export const WorkflowBrowserMusicSchema = WorkflowPuleSchema.extend({
   provider: z.enum(Object.keys(browserMusicProviders) as BrowserMusicProvider[]),
+  creationMode: z.enum(["custom", "text"]).default("custom"),
+  inputs: WorkflowPuleSchema.shape.inputs.extend({ inspiration: lyricField.optional() }),
   coverImage: imageChoiceSchema.partial({ profileId: true, modelId: true }).optional(),
+}).superRefine((value, ctx) => {
+  if (value.creationMode === "text" && value.provider !== "suno_cn")
+    ctx.addIssue({ code: "custom", path: ["creationMode"], message: "只有苏诺之音支持文生音乐" });
+  // `style` is the canonical source for both music style and text-to-music
+  // inspiration. Keep `inspiration` readable for plans saved by older builds.
+  if (value.creationMode === "text" && !(value.inputs.style ?? value.inputs.inspiration))
+    ctx.addIssue({ code: "custom", path: ["inputs", "style"], message: "请选择文生音乐的灵感来源" });
 });
 export type WorkflowBrowserMusic = z.infer<typeof WorkflowBrowserMusicSchema>;
 
 export function workflowBrowserMusic(workflow?: { browserMusic?: WorkflowBrowserMusic; pule?: WorkflowPule }): WorkflowBrowserMusic | undefined {
-  return workflow?.browserMusic ?? (workflow?.pule && { ...workflow.pule, provider: "yourmusic" });
+  return workflow?.browserMusic ?? (workflow?.pule && { ...workflow.pule, provider: "yourmusic", creationMode: "custom" });
 }
 
-export function workflowPuleInputsComplete(inputs: WorkflowPule["inputs"], instrumental: boolean) {
+export function workflowPuleInputsComplete(inputs: WorkflowPule["inputs"], instrumental: boolean, requireLyrics = true) {
   if (!inputs.title || !inputs.style) return false;
-  return instrumental ? !inputs.lyrics && !Object.values(inputs).includes("lyrics") : !!inputs.lyrics;
+  if (!requireLyrics) return true;
+  const mappedFields = [inputs.title, inputs.alternateTitle, inputs.style, inputs.lyrics];
+  return instrumental ? !inputs.lyrics && !mappedFields.includes("lyrics") : !!inputs.lyrics;
 }
 
-export function withoutWorkflowLyrics(inputs: WorkflowPule["inputs"]): WorkflowPule["inputs"] {
+export function withoutWorkflowLyrics<T extends WorkflowPule["inputs"]>(inputs: T): T {
   const entries = Object.entries(inputs);
   const instrumental = entries.filter(([field, source]) => field !== "lyrics" && source !== "lyrics");
-  return instrumental.length === entries.length ? inputs : Object.fromEntries(instrumental);
+  return instrumental.length === entries.length ? inputs : Object.fromEntries(instrumental) as T;
 }

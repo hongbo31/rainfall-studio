@@ -37,6 +37,10 @@
   min-width: 590px;
 }
 
+.publication-history .table-wrap .publication-history-migu {
+  min-width: 0;
+}
+
 .publication-history td {
   overflow-wrap: anywhere;
 }
@@ -52,10 +56,20 @@
   margin-top: 16px;
 }
 
-.insights-reports > summary {
-  cursor: pointer;
+.fanqie-work-id-lookup label {
+  display: block;
+  margin-bottom: 6px;
 }
 
-.insights-reports > div {
+.fanqie-work-id-lookup select {
+  width: 100%;
+}
+
+.fanqie-work-id-actions {
+  flex-wrap: wrap;
   margin-top: 16px;
+}
+
+.fanqie-work-id-issues li + li {
+  margin-top: 8px;
 }

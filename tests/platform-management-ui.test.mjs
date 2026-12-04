@@ -42,8 +42,11 @@ test("platform cards open their configured pages and execute through the matchin
   const batchTask = { id: "batch-task", title: "部分失败的测试任务", enabled: true, revision: 1, consent: true,
     execution: { kind: "manual" }, steps: [{ kind: "plans", planIds: batchPlans.map(plan => plan.id) }] };
   const batchRun = { id: "batch-run", taskId: batchTask.id, state: "partial", source: "manual",
-    detail: "执行完毕 · 成功 3 个 · 失败 1 个", startedAt: "2026-11-20T08:00:00Z", plans: batchPlans, linked: [],
+    detail: "执行完毕 · 成功 3 个 · 失败 1 个", startedAt: "2026-11-20T08:00:00Z", updatedAt: "2026-11-20T08:05:00Z", plans: batchPlans, linked: [],
     logs: [{ at: "2026-11-20T08:05:00Z", state: "running", detail: "计划失败 · 2/4 · 计划 2 · PUBLICATION_PLAN_CHANGED" }] };
+  const batchLogs = [...batchRun.logs, ...Array.from({ length: 12 }, (_, index) => ({
+    at: batchRun.logs[0].at, state: "running", detail: "发布进度 " + (index + 1),
+  }))];
   const batchProgress = batchPlans.map((plan, index) => ({ planId: plan.id, title: plan.title,
     state: index === 1 ? "failed" : "completed", ...(index === 1 ? {
       runId: "failed-plan-run", reason: "PULE_DOWNLOAD_TIMEOUT", items: [{ id: "failed-song", ordinal: 1, title: "一封信", state: "failed",
@@ -246,14 +249,27 @@ test("platform cards open their configured pages and execute through the matchin
         return ok(Object.assign(job, stopping ? { status: "stopped", code: "PULE_STOPPED" }
           : { status: "running", step: "processing", quote: undefined }));
       }
-      case "publicationTasks.list": return ok({ tasks: tasks.map(row => row.task.id === input.expandedTaskId && row.run?.id === batchRun.id
-        ? { ...row, planProgress: batchProgress } : row), plans });
-      case "publicationTasks.history": return ok(input.id === batchTask.id ? [{
-        ...batchRun,
-        logs: [...batchRun.logs, ...Array.from({ length: 12 }, (_, index) => ({
-          at: batchRun.logs[0].at, state: "running", detail: "发布进度 " + (index + 1),
-        }))],
-      }] : []);
+      case "publicationTasks.page": return ok({ tasks: tasks.map(row => row.task.id === input.expandedTaskId && row.run?.id === batchRun.id
+        ? { ...row, planProgress: batchProgress } : row), plans, total: tasks.length, page: 1, pageSize: input.pageSize ?? 50 });
+      case "publicationTasks.plans": return ok(plans);
+      case "publicationTasks.plansByIds": return ok(input.ids.flatMap(id => plans.find(plan => plan.id === id) ?? []));
+      case "publicationTasks.plansPage": {
+        const query = (input.query ?? "").trim().toLowerCase();
+        const matching = plans.filter(plan => [plan.id, plan.title, plan.artistName].some(value => value?.toLowerCase().includes(query)));
+        const pageSize = input.pageSize ?? 50;
+        const page = Math.min(input.page ?? 1, Math.max(1, Math.ceil(matching.length / pageSize)));
+        return ok({ plans: matching.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total: matching.length });
+      }
+      case "publicationTasks.history": return ok(input.id === batchTask.id ? [{ ...batchRun, logs: batchLogs }] : []);
+      case "publicationTasks.historyPage": {
+        const { id, taskId, state, source, startedAt, updatedAt, plans, linked } = batchRun;
+        const runs = input.id === batchTask.id ? [{ id, taskId, state, source, startedAt, updatedAt, plans, linked }] : [];
+        return ok({ runs, page: 1, pageSize: input.pageSize ?? 20, total: runs.length });
+      }
+      case "publicationTasks.timelinePage": {
+        const logs = input.id === batchTask.id && input.runId === batchRun.id ? batchLogs : [];
+        return ok({ logs, page: 1, pageSize: input.pageSize ?? 100, total: logs.length });
+      }
       case "publicationTasks.start": {
         taskExecutionCalls.push({ method, input });
         const row = tasks.find(row => row.task.id === input.id);
@@ -1077,7 +1093,7 @@ test("platform cards open their configured pages and execute through the matchin
   await draft.getByLabel("任务名称").fill("新任务");
   await draft.getByLabel("执行方式").selectOption("scheduled");
   const prepareContract = draft.getByRole("combobox", { name: "是否签署合同", exact: true });
-  await expect(prepareContract.locator("option")).toHaveText(["请选择", "是", "否"]);
+  await expect(prepareContract).toHaveCount(0);
   await draft.getByRole("button", { name: "选择关联计划", exact: true }).click();
   const picker = page.getByRole("dialog", { name: "选择关联计划", exact: true });
   await picker.getByRole("checkbox", { name: "待发计划" }).check();
@@ -1090,16 +1106,12 @@ test("platform cards open their configured pages and execute through the matchin
   await expect(draft.getByRole("combobox", { name: "发布账号" })).toHaveCount(0);
   await expect(draft.getByRole("button", { name: "保存任务", exact: true })).toBeDisabled();
   await draft.getByRole("checkbox", { name: /执行关联计划及其发布步骤/ }).check();
-  await expect(draft.getByRole("button", { name: "保存任务", exact: true })).toBeDisabled();
-  await prepareContract.selectOption("no");
-  await expect(draft.getByText("番茄目录发布生成待签合同后继续。", { exact: true })).toBeVisible();
-  await draft.getByRole("checkbox", { name: /执行关联计划及其发布步骤/ }).check();
   await draft.getByRole("button", { name: "保存任务", exact: true }).click();
   await expect(page.getByRole("row", { name: /新任务/ })).toBeVisible();
   assert.deepEqual(savedTasks[0].task.steps, [{ kind: "plans", planIds: ["plan-a"] }]);
-  assert.equal(savedTasks[0].task.prepareContract, false);
+  assert.equal(Object.hasOwn(savedTasks[0].task, "prepareContract"), false);
   await page.getByRole("row", { name: /新任务/ }).getByRole("button", { name: "编辑", exact: true }).click();
-  await expect(previous.getByLabel("是否签署合同")).toHaveValue("no");
+  await expect(previous.getByLabel("是否签署合同")).toHaveCount(0);
   await previous.getByRole("button", { name: "关闭", exact: true }).click();
   assert.deepEqual(checkedAccounts, []);
 

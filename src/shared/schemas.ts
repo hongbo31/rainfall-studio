@@ -9,6 +9,8 @@ import { AccountProviderSchema, AccountWorkWindowSchema, PlatformAccountIdSchema
 import { QishuiReleaseSchema,QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptSchema } from "./qishui";
 import {DirectoryTaskSchemas} from './directory-tasks';
 import { DownloadArchiveSchemas } from './download-archive';
+import { miguSchemas } from './migu';
+import { automationBrowserUpdateSchema } from './automation-browser';
 import { platformImageSchemas } from './platform-image';
 import {PlanCenterPrepareCoverWorkSchema} from './plan-center';
 import {PlanWorkflowQishuiSubmittedSchema} from './plan-workflow-publication';
@@ -20,14 +22,15 @@ import { GenerateTurnSchema, TextConfigurationSchema } from "./creation";
 import { MusicRequestSchema } from "./music";
 import { DailyPlanInputSchema, SelectionSchema } from "./daily";
 import { InboxSetupSchema } from "./inbox";
-import {PlanCenterCatalogSchema,PlanCenterSaveSchema,PlanCenterDeleteSchema,PlanCenterIdSchema,PlanCenterRunSchema,PlanCenterStopSchema,PlanCenterRetrySchema,PlanCenterBindWorkSchema,PlanCenterSelectVersionSchema,PlanCenterConfirmMaterialsSchema} from './plan-center';
+import {PlanCenterCatalogSchema,PlanCenterSaveSchema,PlanCenterDeleteSchema,PlanCenterIdSchema,PlanCenterRunSchema,PlanCenterStopSchema,PlanCenterRetrySchema,PlanCenterBindWorkSchema,PlanCenterSelectVersionSchema,PlanCenterConfirmMaterialsSchema,PlanDashboardRequestSchema,PlanCenterHistoryPageRequestSchema} from './plan-center';
 import { publicationTaskSchemas } from "./publication-tasks";
-import { PublicationHistoryQuerySchema } from "./publication-history";
+import { PublicationHistoryExportQuerySchema, PublicationHistoryQuerySchema } from "./publication-history";
+import { fanqieWorkIdSchemas } from "./fanqie-work-id-backfill";
 import { TmeInputSchema } from './tme';
 import { CoverRequestSchema, GenerateCoverSchema, RetryCoverSchema, coverResolutionSchema } from './cover-handoff';
 import { TmeObservationSchemas } from './tme-observations';
 import { SimplePublishingSchemas } from './platform-config';
-import {PlanAlbumTargetSchema,PlanAlbumSelectSchema,PlanAlbumCreateSchema,PlanAlbumRunTargetSchema,PlanAlbumOperationIdSchema,PlanAlbumAuthorizeSchema} from './plan-albums';
+import {PlanAlbumTargetSchema,PlanAlbumSelectSchema,PlanAlbumCreateSchema,PlanAlbumRunTargetSchema,PlanAlbumOperationIdSchema,PlanAlbumAuthorizeSchema,PlanAlbumStatusSchema} from './plan-albums';
 export const id = z.string().uuid();
 export const defaultsSchema = z
   .object({
@@ -48,9 +51,43 @@ export const defaultsSchema = z
 export type ArtistDefaults = z.infer<typeof defaultsSchema>;
 const obj = z.record(z.string(), z.unknown());
 const recordingSelections = z.array(z.strictObject({workId:id,slot:z.enum(['audio_A','audio_B'])})).max(200);
+export const LyricPreviewSchema = z.strictObject({ workId: z.uuid() });
+export const LyricConfirmationSchema = z.strictObject({ workId: z.uuid(), versionId: z.uuid(),
+  plainHash: z.string().regex(/^[a-f0-9]{64}$/), audioHash: z.string().regex(/^[a-f0-9]{64}$/), confirmed: z.literal(true) });
+export const WorkSelectAudioVersionSchema = z.strictObject({ workId: z.uuid(),
+  expectedRevision: z.number().int().positive(), version: z.enum(['A','B']),
+  expectedAssetId: z.string().trim().min(1).max(500).optional() });
+export const WorkSelectAssetSchema = z.object({
+  workId: id,
+  assetId: id,
+  role: z.enum(["audio_A", "audio_B", "cover", "cover_B", "video"]),
+});
 export const methodSchemas: Record<string, z.ZodType> = {
   ...MaterialMethods,
-  'work.selectAudioVersion':z.strictObject({workId:z.uuid(),expectedRevision:z.number().int().positive(),version:z.enum(['A','B'])}),
+  'work.selectAudioVersion':WorkSelectAudioVersionSchema,
+  'work.read': z.strictObject({ id: z.uuid() }),
+  'works.readMany': z.strictObject({ ids: z.array(z.uuid()).max(200) }),
+  'works.page': z.strictObject({
+    limit: z.number().int().min(1).max(100),
+    cursor: z.number().int().positive().optional(),
+    artistId: z.uuid().optional(),
+    query: z.string().trim().max(200).optional(),
+    audioOnly: z.boolean().optional(),
+  }),
+  'works.summary': z.strictObject({}),
+  'assets.readMany': z.strictObject({ ids: z.array(z.uuid()).max(200) }),
+  'assets.page': z.strictObject({
+    kind: z.enum(['audio', 'image', 'video', 'document']),
+    limit: z.number().int().min(1).max(100),
+    cursor: z.number().int().positive().optional(),
+  }),
+  'bindings.forArtist': z.strictObject({ artistId: z.uuid() }),
+  'revisions.forWork': z.strictObject({ workId: z.uuid() }),
+  'series.list': z.strictObject({}),
+  'exceptions.summary': z.strictObject({}),
+  'publicationDiagnostics.read': z.strictObject({ batchId: z.uuid().optional() }),
+  'publicationPipeline.byWorks': z.strictObject({ workIds: z.array(z.uuid()).max(100) }),
+  'publicationPipeline.byIds': z.strictObject({ ids: z.array(z.uuid()).max(100) }),
   ...GenerationConfigSchemas,
   ...promptLibrarySchemas,
   ...lyricWritingSchemas,
@@ -59,12 +96,13 @@ export const methodSchemas: Record<string, z.ZodType> = {
   ...Object.fromEntries(Object.entries(AccountIdentityPublicActions).map(([action,schema])=>['accountIdentity.'+action,schema])),
   ...DirectoryTaskSchemas,
   ...DownloadArchiveSchemas,
+  ...miguSchemas,
   ...platformImageSchemas,
   ...SimplePublishingSchemas,
   ...TmeObservationSchemas,
   'publish.quick': z.strictObject({workIds:z.array(id).min(1).max(100),targets:z.array(z.enum(['netease','qishui','qqmusic','kugou','douyin'])).min(1).max(5),recordings:recordingSelections,accountOverrides:z.partialRecord(z.enum(['netease','qishui','qqmusic','kugou','douyin']),id).default({})}),
-  'lyrics.preview': z.strictObject({workId:z.uuid()}),
-  'lyrics.confirm': z.strictObject({workId:z.uuid(),versionId:z.uuid(),plainHash:z.string().regex(/^[a-f0-9]{64}$/),audioHash:z.string().regex(/^[a-f0-9]{64}$/),confirmed:z.literal(true)}),
+  'lyrics.preview': LyricPreviewSchema,
+  'lyrics.confirm': LyricConfirmationSchema,
   'publication.payload': z.strictObject({workId:z.uuid()}),
   'cover.request': CoverRequestSchema,
   'cover.generate': GenerateCoverSchema,
@@ -91,18 +129,24 @@ export const methodSchemas: Record<string, z.ZodType> = {
   "candidate.select": SelectionSchema,
   "conversation.generate": GenerateTurnSchema,
   "music.prepare": MusicRequestSchema,
-  "music.list": z.strictObject({}),
+  "music.list": z.strictObject({ draftId: z.uuid().nullable() }),
   "music.reconcile": z.strictObject({ id: z.uuid() }),
   "music.retryDownloads": z.strictObject({ id: z.uuid() }),
   "conversation.list": z.strictObject({}),
   "textConfig.list": z.strictObject({}),
-  "inbox.status": z.strictObject({}),
+  "configuration.setupStatus": z.strictObject({}),
+  "inbox.status": z.strictObject({ includeHistory: z.boolean().default(true) }),
   "inbox.bridge.chooseDirectory": z.strictObject({}),
   "inbox.bridge.pause": z.strictObject({expectedRevision:z.number().int().nonnegative()}),
   "inbox.bridge.resume": z.strictObject({expectedRevision:z.number().int().nonnegative()}),
   "inbox.configure": InboxSetupSchema,
   "inbox.pause": z.strictObject({}),
-  "inbox.listCandidates": z.strictObject({}),
+  "inbox.listCandidates": z.strictObject({
+    currentOnly: z.boolean().default(true),
+    query: z.string().max(120).default(""),
+    before: z.number().int().positive().optional(),
+    limit: z.number().int().min(1).max(100).default(50),
+  }),
   "inbox.selectMusicInput": z.strictObject({ candidateId: z.uuid(), confirmed: z.literal(true) }),
   "inbox.getReceipt": z.strictObject({
     batchId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/),
@@ -115,8 +159,13 @@ export const methodSchemas: Record<string, z.ZodType> = {
   "apiProfile.save": saveApiProfileSchema,
   runtime: z.object({}),
   snapshot: z.object({}),
+  'snapshot.revision': z.object({}),
   'runtime.settings':z.strictObject({}),
   'runtime.configure':z.strictObject({backgroundEnabled:z.boolean(),loginAtStartup:z.boolean()}),
+  'automation.browser.settings':z.strictObject({}),
+  'automation.browser.configure':automationBrowserUpdateSchema,
+  'automation.screenshot.list':z.strictObject({}),
+  'automation.screenshot.open':z.strictObject({id}),
   "artist.save": z.object({
     id: id.optional(),
     name: z.string().trim().min(1).max(artistNameLimit).optional(),
@@ -127,6 +176,7 @@ export const methodSchemas: Record<string, z.ZodType> = {
   }),
   "artist.delete": z.strictObject({ id, expected: z.number().int().positive(), confirmed: z.literal(true) }),
   "accountLocalArtist.list": z.strictObject({ accountId: id.optional() }),
+  "accountLocalArtist.read": z.strictObject({ id }),
   "accountLocalArtist.save": z.strictObject({
     id: id.optional(),
     expected: z.number().int().positive().optional(),
@@ -172,7 +222,7 @@ export const methodSchemas: Record<string, z.ZodType> = {
     expected: z.number().int().optional(),
     title: z.string().trim().min(1).max(200),
     alternateTitle: z.string().trim().min(1).max(200).nullable().optional(),
-    artistId: id,
+    artistId: id.nullable(),
     story: z.string().max(20000),
     lyrics: z.string().max(100000),
     prompt: z.string().max(100000),
@@ -180,13 +230,9 @@ export const methodSchemas: Record<string, z.ZodType> = {
     seriesId: z.string().max(100).optional(),
     rights: z.string().max(4000),
     ai: z.enum(["unknown", "generated", "assisted", "none"]),
-  }),
+  }).refine(input => input.artistId !== null || !!input.id, "ARTIST_REQUIRED"),
   "work.version": z.object({ id }),
-  "work.selectAsset": z.object({
-    workId: id,
-    assetId: id,
-    role: z.enum(["audio_A", "audio_B", "cover", "cover_B", "video"]),
-  }),
+  "work.selectAsset": WorkSelectAssetSchema,
   "series.save": z.object({
     id: id.optional(),
     title: z.string().trim().min(1).max(200),
@@ -220,6 +266,7 @@ export const methodSchemas: Record<string, z.ZodType> = {
     id,
     step: z.enum(["lyrics", "candidate", "cover", "finished"]),
   }),
+  "run.forWork": z.object({ workId: id }),
   "budget.save": z.object({
     costLimit: z.number().int().min(0).max(10000000),
     candidateLimit: z.number().int().min(0).max(10000),
@@ -273,8 +320,9 @@ export const methodSchemas: Record<string, z.ZodType> = {
     kind: z.enum(["network", "unknown", "rejected"]),
   }),
   "exception.retry": z.object({ id }),
-  "metrics.read": z.object({}),
   "publish.history": PublicationHistoryQuerySchema,
+  "publish.history.export": PublicationHistoryExportQuerySchema,
+  ...fanqieWorkIdSchemas,
   "cover.task": z.object({ workId: id, brief: z.string().max(10000) }),
   "video.prepare": z.object({ workId: id, recordingSlot:z.enum(['audio_A','audio_B']).optional() }),
   "goal.complete": z.object({ workId: id, planId: id.optional() }),
@@ -287,7 +335,7 @@ export function validate(method: string, input: unknown) {
   }
   if(method.startsWith('planAlbums.')){
     const albumSchemas:Record<string,z.ZodType>={
-      'planAlbums.status':z.strictObject({}),'planAlbums.catalog':PlanAlbumTargetSchema,
+      'planAlbums.status':PlanAlbumStatusSchema,'planAlbums.catalog':PlanAlbumTargetSchema,
       'planAlbums.select':PlanAlbumSelectSchema,'planAlbums.prepareCreate':PlanAlbumCreateSchema,
       'planAlbums.prepareAppend':PlanAlbumRunTargetSchema.extend({itemId:z.string().min(1).max(500)}),
       'planAlbums.preview':PlanAlbumOperationIdSchema,
@@ -298,11 +346,12 @@ export function validate(method: string, input: unknown) {
   }
   const planSchemas:Record<string,z.ZodType>={
     'planCenter.list':z.strictObject({}),'planCenter.read':PlanCenterIdSchema,'planCenter.catalog':PlanCenterCatalogSchema,
-    'planCenter.dashboard':z.strictObject({}),'planCenter.history':PlanCenterIdSchema,'planCenter.runDetail':PlanCenterStopSchema,
+    'planCenter.dashboard':PlanDashboardRequestSchema,'planCenter.history':PlanCenterIdSchema,'planCenter.historyPage':PlanCenterHistoryPageRequestSchema,'planCenter.runDetail':PlanCenterStopSchema,
     'planCenter.status':z.strictObject({}),'planCenter.dotStatus':z.strictObject({}),'planCenter.exportDotRequests':z.strictObject({}),
     'planCenter.fanqieStatus':z.strictObject({}),'planCenter.retryFanqie':z.strictObject({runId:z.uuid()}),
     'planCenter.retryFanqieDirectory':z.strictObject({runId:z.uuid()}),
     'planCenter.retryFanqieCleanup':z.strictObject({runId:z.uuid()}),
+    'planCenter.releaseFanqiePending':z.strictObject({runId:z.uuid()}),
     'planCenter.openFanqieDiagnostics':z.strictObject({runId:z.uuid()}),
     'planCenter.musicStatus':z.strictObject({}),'planCenter.publicationStatus':z.strictObject({}),
     'planCenter.bindWork':PlanCenterBindWorkSchema,'planCenter.prepareCoverWork':PlanCenterPrepareCoverWorkSchema,'planCenter.selectVersion':PlanCenterSelectVersionSchema,

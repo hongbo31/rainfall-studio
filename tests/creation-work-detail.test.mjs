@@ -29,7 +29,7 @@ test("creation center lists recordings without parent rows and opens each versio
       config: { genre: "民谣", voice: "female" }, assets: {}, assetHistory: [],
     };
     const data = {
-      mode: "production",
+      mode: "production", revisionToken: "0",
       artists: [{ id: "artist", name: "测试音乐人", defaults: {} }],
       works: [
         { ...work, id: "generated", title: "雨中来信", alternateTitle: "晚风回信", lyrics: "等你回来", provider: "yourmusic",
@@ -44,8 +44,9 @@ test("creation center lists recordings without parent rows and opens each versio
       assets: [audioA, audioB].map(id => ({ id, kind: "audio", ext: "wav", metadata: { duration: "90" } })),
     };
     const replies = {
-      snapshot: data,
       runtime: {},
+      "works.summary": { total: data.works.length, audioA: data.works.filter(work => work.assets.audio_A).length, recent: data.works.slice().reverse().slice(0, 3) },
+      "works.page": { items: data.works.slice().reverse(), nextCursor: null },
       "apiProfile.list": [],
       "generationConfig.read": { roles: { image: null, music: null } },
       "creationTasks.taskStatus": [
@@ -56,6 +57,21 @@ test("creation center lists recordings without parent rows and opens each versio
     };
     window.rainfall = {
       call: async (method, input) => {
+        if (method === "snapshot") return { ok: true, value: structuredClone(data) };
+        if (method === "snapshot.revision") return { ok: true, value: data.revisionToken };
+        if (method === "work.read") {
+          const work = data.works.find(item => item.id === input.id);
+          if (!work) throw Error("NOT_FOUND");
+          return { ok: true, value: work };
+        }
+        if (method === "assets.readMany") {
+          window.testAssetReadIds = input.ids;
+          return { ok: true, value: data.assets.filter(asset => input.ids.includes(asset.id)) };
+        }
+        if (method === "works.readMany") {
+          return { ok: true, value: data.works.filter(work => input.ids.includes(work.id)) };
+        }
+        if (method === "series.list") return { ok: true, value: structuredClone(data.series) };
         if (method === "publish.selection.save") {
           window.testPublishSelection = input;
           return { ok: true, value: input };
@@ -64,12 +80,14 @@ test("creation center lists recordings without parent rows and opens each versio
           window.testSeriesInput = input;
           const series = { ...input, id: "new-series" };
           data.series.push(series);
+          data.revisionToken = String(Number(data.revisionToken) + 1);
           return { ok: true, value: series };
         }
         if (method === "work.save") {
           const saved = data.works.find(item => item.id === input.id);
           if (saved.revision !== input.expected) throw Error("REVISION_CONFLICT");
           Object.assign(saved, input, { revision: input.expected + 1 });
+          data.revisionToken = String(Number(data.revisionToken) + 1);
           return { ok: true, value: saved };
         }
         if (!(method in replies)) throw Error(`Unexpected call: ${method}`);
@@ -165,6 +183,9 @@ test("creation center lists recordings without parent rows and opens each versio
   await detail.getByText("分享给 AI", { exact: true }).click();
   await expect(detail.getByRole("button", { name: "下载 A 版", exact: true })).toHaveCount(0);
   await detail.getByRole("button", { name: "下载 B 版", exact: true }).click();
+  expect(await page.evaluate(() => window.testAssetReadIds)).toEqual([
+    "00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-000000000001",
+  ]);
   expect(await page.evaluate(() => window.testWorkExport)).toEqual({
     kind: "workAudio",
     input: { workId: "generated", version: "B", assetId: "00000000-0000-4000-8000-000000000001" },

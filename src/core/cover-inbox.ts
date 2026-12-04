@@ -7,6 +7,8 @@ import type {PlanCenterRun} from '../shared/plan-center';
 import {digest} from './assets';
 import {paidCoverModelId,supportsImageApiModel,supportsManualCover} from '../shared/api-profiles';
 import {frozenRouteModelMatches} from '../shared/generation-config';
+import {CenterStore} from './plan-center/storage';
+import {planWorkMatches} from './migu-creation-work';
 import {GenerateCoverSchema,RetryCoverSchema,COVER_API_IMAGE_MAX_BYTES,coverAssetRole,type CoverVariant} from '../shared/cover-handoff';
 const prefix='cover-inbox:';
 const names=['cover.png','cover.jpg','cover.jpeg','cover.webp'];
@@ -51,8 +53,9 @@ export function preparePlanCoverInbox(s:Studio,itemId:string,workId:string,activ
   if(!(error instanceof Error)||error.message!=='COVER_CONTEXT_CHANGED')throw error;
   const previous=s.repo.maybe('settings',prefix+binding.requestId)?.value as InboxEntry|undefined;
   if(previous?.generation){
-   const rows=s.planCenterService().list(),item=rows.items.find(row=>row.id===itemId&&row.workId===workId);
-   if(versionBCoverRequired(rows.runs.find(run=>run.id===item?.runId)?.snapshot,s.repo.maybe('works',workId))){
+   const store=new CenterStore(s.repo),item=store.get('item',itemId);
+   const run=item?.workId===workId?store.get('run',item.runId):undefined;
+   if(versionBCoverRequired(run?.snapshot,s.repo.maybe('works',workId))){
     const stale={...previous,reason:'COVER_CONTEXT_CHANGED'};
     if(previous.reason!==stale.reason)saveEntry(s,stale);
     return stale;
@@ -99,7 +102,7 @@ export function watchCoverInbox(s:Studio,requestId:string,planItemId?:string):In
     '生图服务或外部工具也可将最终图片写入这里；request.json 内含本首提示词。',
   ].join('\r\n'));
   const manualGeneration=request.manualGeneration===true;
-  for(const row of s.repo.all('settings').filter(r=>r.id.startsWith(prefix)&&r.value?.workId===request.workId&&r.value?.state==='waiting'&&r.value.variant===request.variant&&r.value.planItemId===planItemId&&!!r.value.manualGeneration===manualGeneration))
+  for(const row of s.repo.coverInboxRows({workId:request.workId}).filter(r=>r.value?.state==='waiting'&&r.value.variant===request.variant&&r.value.planItemId===planItemId&&!!r.value.manualGeneration===manualGeneration))
     s.save('settings',{...row,value:{...row.value,state:'superseded'}});
   const value:InboxEntry={requestId:request.id,workId:request.workId,directory,state:'waiting',expectedNames:names,createdAt:s.now().toISOString(),
     ...(request.variant?{variant:request.variant}:{}),...(planItemId?{planItemId}:{}),
@@ -107,15 +110,25 @@ export function watchCoverInbox(s:Studio,requestId:string,planItemId?:string):In
   saveEntry(s,value);return value;
 }
 export function coverInboxStatus(s:Studio,workId?:string):InboxEntry[]{
-  return s.repo.all('settings').filter(r=>r.id.startsWith(prefix)&&(!workId||r.value?.workId===workId)).map(r=>r.value);
+  return (workId?s.repo.coverInboxRows({workId}):s.repo.settingsByPrefix(prefix)).map(r=>r.value);
 }
-function activeCover(s:Studio,entry:InboxEntry,work:{assets?:{audio_A?:string;audio_B?:string}}){
- if(!entry.planItemId)return false;
- const center=s.planCenterService(),rows=center.list(),item=rows.items.find(row=>row.id===entry.planItemId&&row.workId===entry.workId);
- const needsB=versionBCoverRequired(rows.runs.find(run=>run.id===item?.runId)?.snapshot,work);
- if(entry.variant?!needsB:needsB&&!work.assets?.audio_A)return false;
- const next=item&&center.next({runId:item.runId,itemId:item.id});
- return next?.stage==='cover'&&next.state==='waiting';
+function waitingCoverEntries(s:Studio):InboxEntry[]{
+  return s.repo.coverInboxRows({state:'waiting'}).map(row=>row.value);
+}
+function activeCover(s:Studio,entry:InboxEntry,work:Record<string,any>){
+ if(!entry.planItemId)return;
+ const center=s.planCenterService(),store=new CenterStore(s.repo);
+ const item=store.get('item',entry.planItemId);
+ if(!item||item.workId!==entry.workId)return;
+ const run=store.get('run',item.runId);
+ if(run?.snapshot.workflowSnapshot?.miguCreation&&!planWorkMatches(work,{run,item}))return;
+ const needsB=versionBCoverRequired(run?.snapshot,work);
+ if(entry.variant?!needsB:needsB&&!work.assets?.audio_A)return;
+ const next=center.next({runId:item.runId,itemId:item.id});
+ if(next?.stage!=='cover'||!run)return;
+ if(next.state==='waiting'&&next.reason==='COVER_REQUIRED')return {run,next};
+ if((next.state==='failed'||next.state==='unknown')&&next.attemptId&&store.get('stage',next.attemptId)?.result?.coverRequestId===entry.requestId)
+  return {run,next};
 }
 export function recoverCoverImages(s:Studio){
  for(const entry of coverInboxStatus(s)){
@@ -127,9 +140,11 @@ export function recoverCoverImages(s:Studio){
 const coverScope=z.strictObject({requestId:z.uuid()});
 const coverBytes=coverScope.extend({bytes:z.instanceof(Uint8Array).refine(v=>v.byteLength>0&&v.byteLength<=COVER_API_IMAGE_MAX_BYTES)});
 const coverFailure=coverScope.extend({reason:z.string().regex(/^[A-Z0-9_]+$/).max(200),unknown:z.boolean()});
+const imageRejections=new Set(['IMAGE_HTTP_400','IMAGE_HTTP_401','IMAGE_HTTP_402','IMAGE_HTTP_403','IMAGE_HTTP_404','IMAGE_HTTP_422','IMAGE_HTTP_429']);
 export function planCoverImage(s:Studio,action:string,raw:unknown){
  if(s.mode!=='production')throw Error('PRODUCTION_REQUIRED');
- const service=s.planCenterService(),rows=service.list();
+ const service=s.planCenterService(),store=new CenterStore(s.repo);
+ const retry=action==='retryImage'||action==='retryZhipu';
  const context=(entry:InboxEntry)=>{
   const work=s.repo.maybe('works',entry.workId);
   if(entry.state!=='waiting'||!work||(entry.variant&&!work.assets?.audio_B))return;
@@ -138,31 +153,32 @@ export function planCoverImage(s:Studio,action:string,raw:unknown){
   const model=route?.modelId;
   if(request.workId!==entry.workId||request.variant!==entry.variant||!supportsImageApiModel(request.provider,model)||
     route?.capability!=='image_api'||request.provider!==route.providerId||!route.profileId||!route.profileRevision)return;
+  const active=entry.manualGeneration?undefined:activeCover(s,entry,work);
   if(entry.manualGeneration){
-   if(!request.manualGeneration||!supportsManualCover(request.provider)||rows.items.some(item=>item.workId===entry.workId))return;
+   if(!request.manualGeneration||!supportsManualCover(request.provider)||store.itemForWork(entry.workId))return;
   }else{
-   if(!entry.planItemId||work.assets?.[coverAssetRole(entry.variant)])return;
-   const item=rows.items.find(row=>row.id===entry.planItemId&&row.workId===entry.workId);
-   const run=rows.runs.find(row=>row.id===item?.runId);
-   const needsB=versionBCoverRequired(run?.snapshot,work);
-   if(entry.variant?!needsB:needsB&&!work.assets?.audio_A)return;
-   const next=item&&service.next({runId:item.runId,itemId:item.id});
-   if(next?.stage!=='cover'||next.state!=='waiting'||next.reason!=='COVER_REQUIRED')return;
-   const frozen=run?.snapshot.routeSnapshot?.image;
+   if(!active||work.assets?.[coverAssetRole(entry.variant)]||(!retry&&active.next.state!=='waiting'))return;
+   const frozen=active.run.snapshot.routeSnapshot?.image;
    if(frozen?.profileId!==route.profileId||frozen?.profileRevision!==route.profileRevision||
-      frozen?.providerId!==route.providerId||frozen?.modelId!==route.modelId)return;
+      frozen?.providerId!==route.providerId||frozen?.modelId!==route.modelId){
+    if(action==='list')saveEntry(s,{...entry,generation:{state:'failed',reason:'COVER_GENERATION_CONFIG_CHANGED'}});
+    return;
+   }
   }
   const profile=s.repo.maybe('settings','api-profile:'+route.profileId);
   if(!profile||profile.providerId!==route.providerId||profile.revision!==route.profileRevision||
-    !frozenRouteModelMatches(route,profile.providerId,profile.modelId))return;
-  return {requestId:entry.requestId,profileId:route.profileId,expectedRevision:route.profileRevision,model,
-   ...(route.modelOverride?{modelId:model}:{}),...(entry.manualGeneration?{manualGeneration:true}:{})};
+    !frozenRouteModelMatches(route,profile.providerId,profile.modelId)){
+   if(action==='list'&&!entry.manualGeneration)saveEntry(s,{...entry,generation:{state:'failed',reason:'COVER_GENERATION_CONFIG_CHANGED'}});
+   return;
+  }
+  return {active,task:{requestId:entry.requestId,profileId:route.profileId,expectedRevision:route.profileRevision,model,
+   ...(route.modelOverride?{modelId:model}:{}),...(entry.manualGeneration?{manualGeneration:true}:{})}};
  };
  if(action==='list'){
   z.strictObject({}).parse(raw);
-  return coverInboxStatus(s).flatMap(entry=>{
+  return waitingCoverEntries(s).flatMap(entry=>{
    if(entry.state!=='waiting'||entry.generation||(!entry.manualGeneration&&!entry.planItemId))return [];
-   const task=context(entry);
+   const task=context(entry)?.task;
    if(!task&&entry.manualGeneration)saveEntry(s,{...entry,generation:{state:'failed',reason:'COVER_GENERATION_CONFIG_CHANGED'}});
    return task?[task]:[];
   });
@@ -172,24 +188,32 @@ export function planCoverImage(s:Studio,action:string,raw:unknown){
  if(!entry)throw Error('COVER_SCOPE_MISMATCH');
  if(action==='failure'){
   const input=coverFailure.parse(raw);
-  if(entry.state==='waiting'&&(!entry.generation||entry.generation.state==='dispatching'))
-   saveEntry(s,{...entry,generation:{state:input.unknown?'unknown':'failed',reason:input.reason}});
+  if(entry.state==='waiting'&&(!entry.generation||entry.generation.state==='dispatching')){
+   // Core may have committed the dispatch even if Main never received its acknowledgement.
+   const unknown=input.unknown||(entry.generation?.state==='dispatching'&&!imageRejections.has(input.reason));
+   saveEntry(s,{...entry,generation:{state:unknown?'unknown':'failed',reason:input.reason}});
+  }
   return;
  }
- const task=context(entry);
- if(!task)throw Error('COVER_SCOPE_MISMATCH');
+ const scope=context(entry);
+ if(!scope)throw Error('COVER_SCOPE_MISMATCH');
+ const {task,active}=scope;
  const request=s.coverHandoff().exportRequest(entry.requestId);
- if(action==='retryImage'||action==='retryZhipu'){
+ if(retry){
   const {workId,confirmedModelId}=RetryCoverSchema.parse(raw);
   if(entry.workId!==workId||!entry.planItemId||!supportsManualCover(request.provider)||
     (action==='retryZhipu'&&request.provider!=='zhipu_image'))throw Error('COVER_SCOPE_MISMATCH');
   if(paidCoverModelId(task.model)!==confirmedModelId)throw Error('IMAGE_MODEL_CONFIRMATION_REQUIRED');
-  if(entry.generation?.state!=='failed'&&entry.generation?.state!=='unknown')throw Error('COVER_GENERATION_PENDING');
+  if(entry.generation?.state==='unknown')throw Error('COVER_IMAGE_OUTCOME_UNCONFIRMED');
+  if(entry.generation?.state!=='failed')throw Error('COVER_GENERATION_PENDING');
   const directory=folder(s,entry.workId,entry.requestId);
   if([...names,generatedFile].some(name=>fs.existsSync(path.join(directory,name))))throw Error('COVER_IMPORT_PENDING');
-  const queued={...entry,generation:undefined,reason:null};
-  saveEntry(s,queued);
-  return queued;
+  return s.repo.transaction(()=>{
+   if(active?.next.state==='failed'&&active.next.attemptId)service.resumeCoverInbox({attemptId:active.next.attemptId,requestId});
+   const queued={...entry,generation:undefined,reason:null};
+   saveEntry(s,queued);
+   return queued;
+  });
  }
  const directory=folder(s,entry.workId,entry.requestId);
  if(!entry.manualGeneration&&names.some(name=>fs.existsSync(path.join(directory,name))))throw Error('COVER_IMPORT_PENDING');
@@ -209,7 +233,7 @@ export function planCoverImage(s:Studio,action:string,raw:unknown){
 }
 
 export async function scanCoverInbox(s:Studio){
-  for(const state of coverInboxStatus(s).filter(r=>r.state==='waiting')){
+  for(const state of waitingCoverEntries(s)){
     try{
       const directory=folder(s,state.workId,state.requestId);
       const files=state.manualGeneration?[]:names.filter(name=>fs.existsSync(path.join(directory,name)));
@@ -230,17 +254,21 @@ export async function scanCoverInbox(s:Studio){
       if(info.size>50*1024**2)throw Error('COVER_INBOX_FILE_TOO_LARGE');
       if(state.planItemId){
        const sha256=digest(file);
-       if(s.all('works').some(work=>work.id!==state.workId&&[work.assets?.cover,state.variant&&work.assets?.cover_B].some(id=>id&&s.repo.maybe('assets',id)?.sha256===sha256)))
+       if(s.repo.workHasCoverSha256(sha256,state.workId,!!state.variant))
         throw Error('COVER_INBOX_DUPLICATE_IMAGE');
       }
       const assertWaiting=()=>{
        const current=s.repo.maybe('settings',prefix+state.requestId)?.value as InboxEntry|undefined;
        const latest=s.get('works',state.workId);
-       if(current?.state!=='waiting'||(current.planItemId&&(!activeCover(s,current,latest)||latest.assets?.[role])))
+        const active=current?.planItemId?activeCover(s,current,latest):undefined;
+        if(current?.state!=='waiting'||(current.planItemId&&(!active||latest.assets?.[role])))
         throw Error('COVER_INBOX_SUPERSEDED');
+        return active;
       };
       const receipt=await s.coverHandoff().receiveFile(file,state.workId,state.requestId,'image',generated,assertWaiting);
-      assertWaiting();
+      const active=assertWaiting();
+      if(active&&active.next.state!=='waiting'&&active.next.attemptId)
+       s.planCenterService().resumeCoverInbox({attemptId:active.next.attemptId,requestId:state.requestId});
       if(!state.manualGeneration)await s.call('work.selectAsset',{workId:state.workId,role,assetId:receipt.assetId});
       s.save('settings',{id:prefix+state.requestId,value:{...state,state:'received',assetId:receipt.assetId,receiptId:receipt.id,reason:null,receivedAt:s.now().toISOString()}});
     }catch(e){

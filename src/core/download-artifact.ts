@@ -4,11 +4,11 @@ import type { ConfiguredDownloadKind } from "../shared/download-archive";
 import { lyricResultText, lyricResultVersion } from "../shared/lyric-writing";
 import { safeWorkFilenameStem } from "../shared/work-analysis";
 import { exportCover } from "./assets";
-import { zip } from "./backup";
 import { resolveNamedDownloadFolder, resolveWorkDownloadFolder, saveConfiguredDownload } from "./download-archive";
-import { materialEntries } from "./materials";
+import { exportConfiguredMaterials } from "./configured-materials-export";
+import type { ConfiguredExportControl } from "./configured-export-files";
 import type { Studio } from "./studio";
-import { exportWorkAudio, workAudioExportInfo } from "./work-audio-share";
+import { exportConfiguredWorkAudio } from "./configured-audio-export";
 import { exportWorkCertificate, workCertificateExportInfo } from "./work-certificate";
 
 const lyricSelection = z.strictObject({ jobId: z.uuid(), versionId: z.uuid() });
@@ -18,13 +18,10 @@ const coverTaskSelection = workSelection.extend({
   brief: z.string().optional(), editedText: z.string().max(200_000).optional(),
 });
 
-export function downloadArtifact(s: Studio, kind: ConfiguredDownloadKind, input: unknown) {
+export function downloadArtifact(s: Studio, kind: ConfiguredDownloadKind, input: unknown,
+  control?: ConfiguredExportControl) {
   switch (kind) {
-    case "workAudio": {
-      const { filename, version } = workAudioExportInfo(s, input);
-      const { workId } = workSelection.extend({ version: z.enum(["A", "B"]) }).parse(input);
-      return saveConfiguredDownload(s.repo, filename, file => exportWorkAudio(s, input, file), resolveWorkDownloadFolder(s.repo, workId, version));
-    }
+    case "workAudio": return exportConfiguredWorkAudio(s, input, control);
     case "workCertificate": {
       const { filename } = workCertificateExportInfo(s, input);
       return saveConfiguredDownload(s.repo, filename, file => exportWorkCertificate(s, input, file), resolveWorkDownloadFolder(s.repo, z.object({ workId: z.uuid() }).parse(input).workId));
@@ -68,10 +65,7 @@ export function downloadArtifact(s: Studio, kind: ConfiguredDownloadKind, input:
     }
     case "materials": {
       const { batchId } = z.strictObject({ batchId: z.uuid() }).parse(input);
-      return saveConfiguredDownload(s.repo, `Rainfall-materials-${s.now().getTime()}.zip`, async file => {
-        await zip(file, materialEntries(s, batchId));
-        return { uploaded: false };
-      });
+      return exportConfiguredMaterials(s, batchId, control);
     }
   }
 }

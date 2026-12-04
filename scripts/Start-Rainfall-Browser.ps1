@@ -6,6 +6,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'Browser-ArtifactRetention.ps1')
+. (Join-Path $PSScriptRoot 'Build-QaArtifactRetention.ps1')
 $workspace = if ($env:RAINFALL_WEB_WORKSPACE) {
     [IO.Path]::GetFullPath($env:RAINFALL_WEB_WORKSPACE, $source)
 } else {
@@ -81,9 +83,70 @@ try {
 # Each launch reads a private snapshot so a rebuild cannot change files an active session uses.
 $snapshot = Join-Path $dependencies ('source-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $snapshot | Out-Null
+New-RainfallBrowserSnapshotMarker -Snapshot $snapshot
 foreach ($name in @('src','assets','scripts','templates','package.json','package-lock.json','tsconfig.json')) {
     Copy-Item -LiteralPath (Join-Path $source $name) -Destination $snapshot -Recurse
 }
+# Keep each running browser session on its own source snapshot, but reuse the compiled
+# desktop output when the exact staged inputs are unchanged.
+$originalSmsApkDirectory = $env:RAINFALL_SMS_APK_DIR
+$resolvedSmsApkDirectory = if ($originalSmsApkDirectory) {
+    [IO.Path]::GetFullPath($originalSmsApkDirectory, $source)
+} else {
+    Join-Path (Split-Path $source -Parent) ((Split-Path $source -Leaf) + '-build/android-sms')
+}
+$env:RAINFALL_SMS_APK_DIR = $resolvedSmsApkDirectory
+$fingerprintParts = [System.Collections.Generic.List[string]]::new()
+$fingerprintParts.Add("node=$version")
+$fingerprintParts.Add("lock=$lockHash")
+$fingerprintParts.Add("updateFeed=$($env:RAINFALL_UPDATE_FEED_URL)")
+foreach ($name in @('src','assets','scripts','templates','package.json','package-lock.json','tsconfig.json')) {
+    $item = Join-Path $snapshot $name
+    if (Test-Path -LiteralPath $item -PathType Container) {
+        $inputs = Get-ChildItem -LiteralPath $item -File -Recurse -Force | Sort-Object FullName
+    } else {
+        $inputs = @(Get-Item -LiteralPath $item -Force)
+    }
+    foreach ($file in $inputs) {
+        $relative = [IO.Path]::GetRelativePath($snapshot, $file.FullName).Replace('\','/')
+        $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $fingerprintParts.Add("$relative=$digest")
+    }
+}
+foreach ($name in @('Rainfall-Remote-Assist.apk','Rainfall-Remote-Assist.apk.sha256','Rainfall-SMS.apk','Rainfall-SMS.apk.sha256')) {
+    $file = Join-Path $resolvedSmsApkDirectory $name
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+        $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+        $fingerprintParts.Add("sms/$name=$digest")
+    }
+}
+$fingerprintText = [string]::Join("`n", [string[]]$fingerprintParts)
+$buildFingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($fingerprintText))).ToLowerInvariant()
+$configuredBuildCache = if ($env:RAINFALL_WEB_BUILD_CACHE) {
+    [IO.Path]::GetFullPath($env:RAINFALL_WEB_BUILD_CACHE, $source)
+} else {
+    Join-Path (Split-Path $source -Parent) ((Split-Path $source -Leaf) + '-build/browser-preview-builds')
+}
+$buildCache = Join-Path $configuredBuildCache $buildFingerprint
+$buildCacheMarker = Join-Path $buildCache '.build-ready'
+$requiredBuildFiles = @(
+    'build/main.cjs','build/preload.cjs','build/core.cjs','build/dot-inbox-host.cjs',
+    'build/vault.cjs','build/api-credentials.cjs','build/live-music.cjs','build/quality.cjs',
+    'build/tme-browser.cjs','build/ui/index.html'
+)
+$cacheHit = $false
+if (Test-Path -LiteralPath $buildCacheMarker -PathType Leaf) {
+    $markerMatches = (Get-Content -LiteralPath $buildCacheMarker -Raw).Trim() -eq $buildFingerprint
+    $missingBuildFiles = @($requiredBuildFiles | Where-Object { !(Test-Path -LiteralPath (Join-Path $buildCache $_) -PathType Leaf) })
+    $cacheHit = $markerMatches -and $missingBuildFiles.Count -eq 0 -and
+        (Test-Path -LiteralPath (Join-Path $buildCache 'build/ui/assets') -PathType Container)
+}
+if ($cacheHit) {
+    try { Copy-Item -LiteralPath (Join-Path $buildCache 'build') -Destination $snapshot -Recurse }
+    catch { $cacheHit = $false; Write-Warning 'The reusable build cache could not be copied; rebuilding this private session.' }
+}
+if ($cacheHit) { Write-Output "RAINFALL_BUILD_CACHE=hit:$buildFingerprint" }
+else { Write-Output "RAINFALL_BUILD_CACHE=miss:$buildFingerprint" }
 # The source runtime uses the same bundled media tool layout as the portable release.
 $mediaTools = if ($env:RAINFALL_MEDIA_TOOLS) {
     [IO.Path]::GetFullPath($env:RAINFALL_MEDIA_TOOLS, $source)
@@ -93,23 +156,41 @@ $mediaTools = if ($env:RAINFALL_MEDIA_TOOLS) {
 if ((Test-Path -LiteralPath (Join-Path $mediaTools 'ffmpeg.exe')) -and
     (Test-Path -LiteralPath (Join-Path $mediaTools 'ffprobe.exe'))) {
     $tools = Join-Path $snapshot 'tools'
-    New-Item -ItemType Directory -Path $tools | Out-Null
-    New-Item -ItemType Junction -Path (Join-Path $tools 'media') -Target $mediaTools | Out-Null
+    New-Item -ItemType Directory -Path $tools -Force | Out-Null
+    $mediaLink = Join-Path $tools 'media'
+    if (!(Test-Path -LiteralPath $mediaLink)) { New-Item -ItemType Junction -Path $mediaLink -Target $mediaTools | Out-Null }
 } else {
     Write-Warning 'For audio import and video export, set RAINFALL_MEDIA_TOOLS to a folder containing ffmpeg.exe and ffprobe.exe.'
 }
-$originalSmsApkDirectory = $env:RAINFALL_SMS_APK_DIR
-$env:RAINFALL_SMS_APK_DIR = if ($originalSmsApkDirectory) {
-    [IO.Path]::GetFullPath($originalSmsApkDirectory, $source)
+if (!$cacheHit) {
+    Push-Location -LiteralPath $snapshot
+    try {
+        & $node 'scripts/build-desktop.mjs'
+        if ($LASTEXITCODE -ne 0) { throw 'Rainfall Studio build failed.' }
+    } finally {
+        Pop-Location
+        $env:RAINFALL_SMS_APK_DIR = $originalSmsApkDirectory
+    }
+    $cacheTemp = Join-Path $configuredBuildCache ('.building-' + $buildFingerprint + '-' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $configuredBuildCache -Force | Out-Null
+        New-Item -ItemType Directory -Path $cacheTemp | Out-Null
+        Copy-Item -LiteralPath (Join-Path $snapshot 'build') -Destination $cacheTemp -Recurse
+        Set-Content -LiteralPath (Join-Path $cacheTemp '.build-ready') -Value $buildFingerprint -Encoding utf8NoBOM
+        try { [IO.Directory]::Move($cacheTemp, $buildCache) }
+        catch {
+            $publishedMarker = Test-Path -LiteralPath $buildCacheMarker -PathType Leaf
+            $publishedMissingFiles = @($requiredBuildFiles | Where-Object { !(Test-Path -LiteralPath (Join-Path $buildCache $_) -PathType Leaf) })
+            if (!$publishedMarker -or $publishedMissingFiles.Count -gt 0) { Write-Warning 'The compiled build could not be added to the reusable cache; this session will use its private build.' }
+            Remove-Item -LiteralPath $cacheTemp -Recurse -Force
+        }
+    } catch {
+        if (Test-Path -LiteralPath $cacheTemp -PathType Container) {
+            try { Remove-Item -LiteralPath $cacheTemp -Recurse -Force } catch { }
+        }
+        Write-Warning 'The reusable build cache could not be written; this session will use its private build.'
+    }
 } else {
-    Join-Path (Split-Path $source -Parent) ((Split-Path $source -Leaf) + '-build/android-sms')
-}
-Push-Location -LiteralPath $snapshot
-try {
-    & $node 'scripts/build-desktop.mjs'
-    if ($LASTEXITCODE -ne 0) { throw 'Rainfall Studio build failed.' }
-} finally {
-    Pop-Location
     $env:RAINFALL_SMS_APK_DIR = $originalSmsApkDirectory
 }
 Write-Output "RAINFALL_STAGED_SOURCE=$snapshot"
@@ -155,7 +236,31 @@ Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 Write-Host "Rainfall data: $env:RAINFALL_DATA_ROOT"
 Write-Host 'Keep this window open while using Rainfall Studio.'
 $process = Start-Process -FilePath $electron -ArgumentList @(('"{0}"' -f $snapshot), '--rainfall-browser', '--rainfall-browser-fresh') `
-    -WorkingDirectory $snapshot -WindowStyle Hidden -Wait -PassThru
+    -WorkingDirectory $snapshot -WindowStyle Hidden -PassThru
+function Invoke-BrowserRetentionSweep {
+    try {
+        Write-Host 'RAINFALL_BROWSER_ARTIFACT_RETENTION_START'
+        $report = Invoke-RainfallBrowserArtifactRetention -Workspace $workspace -CurrentSnapshot $snapshot `
+            -BuildCacheRoot $configuredBuildCache -CurrentBuildFingerprint $buildFingerprint
+        Write-Host "RAINFALL_BROWSER_ARTIFACT_RETENTION $($report | ConvertTo-Json -Compress)"
+        $qaBuildRoot = Join-Path (Split-Path $source -Parent) ((Split-Path $source -Leaf) + '-build')
+        if (Test-Path -LiteralPath $qaBuildRoot -PathType Container) {
+            $qaReport = Invoke-RainfallQaArtifactRetention -BuildRoot $qaBuildRoot
+            Write-Host "RAINFALL_QA_ARTIFACT_RETENTION $($qaReport | ConvertTo-Json -Compress)"
+        }
+    } catch {
+        Write-Warning "Browser artifact retention skipped: $($_.Exception.Message)"
+    }
+}
+$retentionDay = Get-RainfallBeijingRetentionDay
+Invoke-BrowserRetentionSweep
+while (!$process.WaitForExit(30000)) {
+    $today = Get-RainfallBeijingRetentionDay
+    if ($today -ne $retentionDay) {
+        $retentionDay = $today
+        Invoke-BrowserRetentionSweep
+    }
+}
 if ($process.ExitCode -eq 73) {
     throw '作品库正在被另一个 Rainfall Studio 实例使用。请从客户端或右下角托盘选择「退出应用」，然后再双击此 BAT。'
 }
