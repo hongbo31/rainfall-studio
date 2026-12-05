@@ -46,7 +46,7 @@ const fixture = build({
           {view === 'accounts' ? <PlatformAccounts initialProvider="migu" />
             : view === 'management' ? <PlatformManagement />
             : view === 'lyrics' ? <LyricWriting onTransfer={() => {}} />
-            : <PlanWorkflowForm initial={initial} busy={false} error=""
+            : <PlanWorkflowForm key={initial?.id ?? 'new-plan'} initial={initial} busy={false} error=""
                 onClose={() => {}} onSave={plan => { window.savedPlan = plan; }} />}
         </Context.Provider>);
       };
@@ -166,6 +166,7 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
   await editor.getByLabel("创作者声明").selectOption(draft.creatorDeclaration);
   await editor.getByLabel("A名称").fill(draft.aName);
   await editor.getByLabel("B名称").fill(draft.bName);
+  await expect(editor.getByLabel("封面分辨率")).toHaveValue("1440 × 1440");
   const uploadLimit = editor.getByLabel("每批上传上限");
   await expect(uploadLimit).toHaveValue("10");
   await expect(uploadLimit.locator("option")).toHaveText(Array.from({ length: 10 }, (_, index) => `${index + 1} 首`));
@@ -173,10 +174,10 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
   await editor.getByRole("button", { name: "保存模板" }).click();
   await expect(editor).toBeHidden();
   const creation = calls.find(row => row.method === "migu.templates.save");
-  assert.deepEqual(creation.input, { accountId: primary.id, ...draft, batchLimit: 2 });
+  assert.deepEqual(creation.input, { accountId: primary.id, ...draft, batchLimit: 2, coverResolution: 1440 });
 
   const legacyPath = "C:\\fixture\\old-proof.pdf";
-  const { copyrightProofMode, ...legacy } = saved;
+  const { copyrightProofMode, coverResolution, ...legacy } = saved;
   saved = { ...legacy, copyrightProofPath: legacyPath };
   await page.getByRole("button", { name: secondary.name, exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("读取发布模板失败");
@@ -187,6 +188,11 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
   await page.getByRole("button", { name: "编辑模板 国风模板" }).click();
   const editing = page.getByRole("dialog", { name: "编辑咪咕发布模板" });
   await expect(editing.getByLabel("模板名称")).toHaveValue(draft.name);
+  const resolution = editing.getByLabel("封面分辨率");
+  await expect(resolution).toHaveValue("1440 × 1440");
+  await resolution.fill("1800 × 1600");
+  await expect(editing.getByRole("button", { name: "保存模板" })).toBeDisabled();
+  await resolution.fill("1800 × 1800");
   await expect(editing.getByLabel("每批上传上限")).toHaveValue("2");
   await expect(editing.getByRole("combobox", { name: "版权证明（可选）", exact: true })).toHaveValue("统一发布协议");
   await expect(editing.getByText(legacyPath, { exact: true })).toHaveCount(0);
@@ -195,8 +201,12 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
   const edit = calls.filter(row => row.method === "migu.templates.save").at(-1);
   assert.equal(edit.input.copyrightProofMode, "统一发布协议");
   assert.equal(edit.input.batchLimit, 2);
+  assert.equal(edit.input.coverResolution, 1800);
   assert.equal(Object.hasOwn(edit.input, "copyrightProofPath"), false);
   assert.equal(calls.some(row => row.method === "migu.chooseProof"), false);
+  await page.getByRole("button", { name: "编辑模板 国风模板" }).click();
+  await expect(editing.getByLabel("封面分辨率")).toHaveValue("1800 × 1800");
+  await editing.getByRole("button", { name: "关闭", exact: true }).click();
   await page.getByRole("button", { name: "删除模板 国风模板" }).click();
   const confirmation = page.getByRole("dialog", { name: "删除发布模板" });
   await confirmation.getByRole("button", { name: "确认删除" }).click();
@@ -309,29 +319,28 @@ test("Migu platform management scopes the folder and batch, polls without refres
   await expect(dialog.getByText("已清理 0 个本地文件", { exact: true })).toBeVisible();
 });
 
-test("a generation plan scopes destination templates independently and adopts the Migu engine and song type", async t => {
+test("the plan editor hides the directory platform and preserves saved destinations and linked Migu routing", async t => {
   const artist = { id: "artist", name: "创作艺人", accountId: fanqie.id, promptTemplateId: "artist-engine",
     defaults: { voice: "female" } };
   const { page } = await start(t, (method, input) => {
     if (method === "migu.templates.list") return ok(input.accountId === primary.id ? [template] : []);
     return fail("FIXTURE_UNEXPECTED_CALL");
   });
-  await page.evaluate(({ value, artist, fanqie }) => window.showFixture("plan", value, {
+  const previousPlan = {
     id: "previous-plan", title: "隔离创作计划", artistId: artist.id, count: 1,
-    workflow: { accountId: fanqie.id, platform: "fanqie", mode: "musician", inspiration: "", maxRewrites: 2 },
+    workflow: { accountId: fanqie.id, platform: "fanqie", mode: "musician", inspiration: "", maxRewrites: 2,
+      downloadTarget: { platform: "migu", accountId: primary.id, templateId: template.id } },
     outputs: { lyrics: true, cover: false, music: true }, music: { route: "pule", versionPolicy: "first" },
-  }), { value: { ...data, accountLocalArtists: [artist], platformWorkflow: { profiles: [], defaults: {} } }, artist, fanqie });
+  };
+  const value = { ...data, accountLocalArtists: [artist], platformWorkflow: { profiles: [], defaults: {} } };
+  const edit = initial => page.evaluate(({ value, initial }) => window.showFixture("plan", value, initial), { value, initial });
+  await edit(previousPlan);
   const editor = page.getByRole("dialog", { name: "编辑计划" });
   const save = editor.getByRole("button", { name: "保存计划" });
   await expect(save).toBeEnabled();
-  const destination = editor.getByLabel("生成目录的发布平台");
-  await destination.selectOption("migu");
-  const account = editor.getByLabel("生成目录的发布账号");
-  await account.selectOption(secondary.id);
-  await expect(editor.getByText("该账号暂无发布模板。", { exact: true })).toBeVisible();
-  await expect(save).toBeDisabled();
-  await account.selectOption(primary.id);
-  await editor.getByLabel("发布模板").selectOption(template.id);
+  await expect(editor.getByLabel("生成目录的发布平台", { exact: true })).toHaveCount(0);
+  await expect(editor.getByLabel("生成目录的发布账号", { exact: true })).toHaveCount(0);
+  await expect(editor.getByRole("combobox", { name: "发布平台", exact: true })).toHaveValue("fanqie");
   const lyric = editor.getByRole("button", { name: "配置AI作词", exact: true });
   await lyric.click();
   await expect(editor.getByRole("group", { name: "AI作词节点配置" }).getByText("咪咕作词引擎", { exact: true })).toBeVisible();
@@ -344,14 +353,6 @@ test("a generation plan scopes destination templates independently and adopts th
   assert.equal(captured.songType, "instrumental");
   assert.equal(captured.outputs.lyrics, false);
   assert.equal(captured.outputs.cover, true);
-
-  await destination.selectOption("fanqie");
-  await account.selectOption(fanqie.id);
-  await save.click();
-  assert.deepEqual(await page.evaluate(() => window.savedPlan.workflow.downloadTarget), { platform: "fanqie", accountId: fanqie.id });
-  await destination.selectOption("");
-  await save.click();
-  assert.equal(await page.evaluate(() => Object.hasOwn(window.savedPlan.workflow, "downloadTarget")), false);
 
   await editor.getByRole("group", { name: "流程模块" }).getByRole("button", { name: "咪咕音乐", exact: true }).click();
   await editor.getByRole("button", { name: "创作中心输出", exact: true }).click();
@@ -367,6 +368,15 @@ test("a generation plan scopes destination templates independently and adopts th
   assert.equal(linked.artistId, artist.id);
   assert.deepEqual(linked.workflow.downloadTarget, { platform: "migu", accountId: primary.id, templateId: template.id });
   assert.deepEqual(linked.workflow.publications, [{ platform: "migu", accountId: primary.id, miguTemplateId: template.id, miguBatchLimit: 2 }]);
+
+  await edit({ ...previousPlan, id: "missing-template-plan", workflow: { ...previousPlan.workflow,
+    downloadTarget: { ...previousPlan.workflow.downloadTarget, accountId: secondary.id } } });
+  const useDefault = editor.getByRole("button", { name: "改用工作流默认目录", exact: true });
+  await expect(useDefault).toBeVisible();
+  await expect(save).toBeDisabled();
+  await useDefault.click();
+  await save.click();
+  assert.equal(await page.evaluate(() => Object.hasOwn(window.savedPlan.workflow, "downloadTarget")), false);
 });
 
 test("a new Migu plan connects AI lyrics to Suno and Migu publishing by keyboard", async t => {
@@ -374,6 +384,7 @@ test("a new Migu plan connects AI lyrics to Suno and Migu publishing by keyboard
     ? ok(input.accountId === primary.id ? [template] : []) : fail("FIXTURE_UNEXPECTED_CALL"));
   await page.evaluate(value => window.showFixture("plan", { ...value, platformWorkflow: { profiles: [], defaults: {} } }), data);
   const editor = page.getByRole("dialog", { name: "新建计划" });
+  await expect(editor.getByLabel("生成目录的发布平台", { exact: true })).toHaveCount(0);
   await editor.getByRole("textbox", { name: "名称", exact: true }).fill("新建苏诺咪咕计划");
   await editor.getByRole("combobox", { name: "发布平台", exact: true }).selectOption("migu");
   await editor.getByRole("combobox", { name: "发布账号", exact: true }).selectOption(primary.id);

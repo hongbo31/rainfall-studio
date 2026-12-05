@@ -1,0 +1,45 @@
+.qishui-studio {
+  display: grid;
+  gap: 12px;
+  min-inline-size: 0;
+  container: qishui-studio / inline-size;
+}
+.qishui-studio > button,
+.qishui-studio-run > button { justify-self: start; }
+.qishui-studio :is(form, fieldset) { min-inline-size: 0; margin: 0; }
+.qishui-studio-fields,
+.qishui-studio-run,
+.qishui-existing-publication {
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+  border-radius: 10px;
+  padding: 16px;
+}
+.qishui-studio-fields,
+.qishui-studio-run { display: grid; gap: 16px; }
+.qishui-studio :is(label, p) { margin: 0; overflow-wrap: anywhere; }
+.qishui-studio-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.qishui-studio-options label { min-inline-size: 0; }
+.qishui-studio-options select { text-overflow: ellipsis; }
+.qishui-studio-prompt-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.qishui-studio-footer { border-top: 1px solid var(--line); padding-top: 12px; }
+.qishui-studio-footer button { margin-inline-start: auto; }
+.qishui-studio-run summary,
+.qishui-existing-publication > summary { cursor: pointer; }
+.qishui-studio-run details p { margin-top: 8px; white-space: pre-wrap; }
+.qishui-existing-publication { margin-top: 12px; }
+.qishui-existing-publication[open] > summary { margin-bottom: 12px; }
+@container qishui-studio (max-width: 390px) {
+  .qishui-studio-options { grid-template-columns: minmax(0, 1fr); }
+  .qishui-studio-footer button { width: 100%; }
+}

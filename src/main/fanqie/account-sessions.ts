@@ -31,7 +31,7 @@ type CatalogOptions = ConstructorParameters<typeof FanqieCatalogSession>[0];
 type UploadOptions = ConstructorParameters<typeof FanqieUploadBroker>[0];
 type AccountSessionOptions = Pick<
   UploadOptions,
-  "root" | "available" | "generation" | "work" | "pickBundle" | "trashDownload" | "openDiagnostics"
+  "root" | "available" | "generation" | "work" | "pickBundle" | "trashDownload" | "openDiagnostics" | "generateMissingCover"
 > &
   Pick<CatalogOptions, "launch" | "account" | "catalog" | "artists" | "getBrowserMode"> & {
     downloads?: (accountId: string, scope?: FanqieDownloadScope) => Promise<FanqieDownloadArchive>;

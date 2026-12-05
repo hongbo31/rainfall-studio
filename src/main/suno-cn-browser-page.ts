@@ -1,11 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { Download, ElementHandle, Locator, Page } from "playwright-core";
+import { createHash } from "node:crypto";
+import type { Download, ElementHandle, Locator, Page, Request, Response } from "playwright-core";
 import { platformPageUrls, sunoCnOrigin } from "../shared/platform-directory";
-import { planPuleSunoRows, type PlanPuleSunoRows } from "../shared/plan-pule";
+import { planPuleSunoRows, sunoCreationTime, type PlanPuleSunoRows } from "../shared/plan-pule";
 import { puleDownloadRetryLimit, textareaValue, type PuleVersion } from "../shared/pule-browser";
 import type { PulePageHooks, PulePageInput } from "./pule-browser-page";
 import { browserConnectionFailure, navigatePlatformPage } from "./browser-navigation";
 import type { SunoWavDiagnostic } from "../shared/automation-browser";
+import { sizeOpenedBrowserPage } from "./browser-window";
 
 // WAV preparation can remain pending on the provider after generation has completed.
 // Keep it separate from generation time and allow callers to override it per execution.
@@ -18,10 +20,59 @@ const moreSelector = '.icon-more, button[aria-label="更多操作"]';
 const pendingSelector = /^\s*(?:进行中|排队中|生成中|正在生成)[.。…]*\s*$/u;
 const createSelector = /^创作(?:\s*2\s*首)?(?:\s*[·｜|（(].*)?$/u;
 const wavMenuLabel = /^\s*下载\s*WAV\s*音频\s*$/iu;
+const wavMenuStableMs = 220;
 const waveMenuUnavailable = "SUNO_CN_WAV_MENU_UNAVAILABLE";
 const sunoVersions = ["A", "B"] as const;
 const providerRetryDelays = [30_000, 60_000, 120_000] as const;
 const visible = (locator: Locator) => locator.filter({ visible: true });
+
+async function wavMenuActionReady(action: ElementHandle) {
+  return action.evaluate((node, label) => {
+    if (!node.isConnected || !(node instanceof HTMLElement) || !new RegExp(label, "iu").test(node.innerText)) return false;
+    const unavailable = ':disabled, [inert], [aria-disabled="true"], [aria-busy="true"], ' +
+      '[data-disabled]:not([data-disabled="false"]), [data-loading="true"], [data-state="loading"]';
+    if (node.closest(unavailable)) return false;
+    const style = getComputedStyle(node);
+    return node.getClientRects().length > 0 && style.visibility === "visible" && style.pointerEvents !== "none";
+  }, wavMenuLabel.source);
+}
+
+/** Observe requests during WAV preparation without recording request contents or changing routing. */
+function observeSunoWavNetwork(page: Page, attempt: SunoWavAttempt) {
+  const network = attempt.network ??= { requests: 0, failedRequests: 0, httpErrorResponses: 0 };
+  const observed = new WeakMap<Request, number>();
+  const onRequest = (request: Request) => {
+    if (!["fetch", "xhr"].includes(request.resourceType())) return;
+    const url = new URL(request.url());
+    if (url.protocol !== "https:" || !(url.hostname === "suno.cn" || url.hostname.endsWith(".suno.cn"))) return;
+    observed.set(request, performance.now());
+    network.requests++;
+  };
+  const onResponse = (response: Response) => {
+    const started = observed.get(response.request());
+    if (started === undefined) return;
+    network.slowestResponseMs = Math.max(network.slowestResponseMs ?? 0, Math.round(performance.now() - started));
+    const status = response.status();
+    if (status >= 400 && status <= 599) {
+      network.httpErrorResponses++;
+      network.lastHttpErrorStatus = status;
+    }
+  };
+  const onFailed = (request: Request) => {
+    if (!observed.has(request)) return;
+    const error = /^net::(ERR_[A-Z0-9_]{1,64})$/u.exec(request.failure()?.errorText ?? "")?.[1];
+    network.failedRequests++;
+    if (error) network.lastBrowserError = error;
+  };
+  page.on("request", onRequest);
+  page.on("response", onResponse);
+  page.on("requestfailed", onFailed);
+  return () => {
+    page.off("request", onRequest);
+    page.off("response", onResponse);
+    page.off("requestfailed", onFailed);
+  };
+}
 
 async function keepWorkspaceInView(model: Locator) {
   await model.evaluate(element => {
@@ -55,41 +106,71 @@ async function readyPair(page: Page, rows: Locator, baseline: ElementHandle[], t
   }
 }
 
-async function readProviderRows(page: Page, rows: ElementHandle[]) {
-  return page.evaluate(({ rows, listSelector, itemSelector, titleSelector, createdAtSelector }) => rows.map(node => {
-    if (!(node instanceof Element) || !node.isConnected || !node.matches(itemSelector) || !node.closest(listSelector))
-      return { title: "" };
-    const providerId = node.getAttribute("data-id")?.trim();
-    const title = node.querySelector(titleSelector)?.textContent?.trim() ?? "";
-    const createdAt = node.querySelector(createdAtSelector)?.textContent?.trim();
-    return { ...(providerId ? { providerId } : {}), title, ...(createdAt ? { createdAt } : {}) };
-  }), { rows, listSelector, itemSelector, titleSelector, createdAtSelector });
+type SunoProviderRow = PlanPuleSunoRows[number];
+
+async function readProviderRowEvidence(page: Page, handles?: ElementHandle[]) {
+  const observed = await page.evaluate(({ handles, listSelector, itemSelector, titleSelector, createdAtSelector, moreSelector }) => {
+    const rows = handles ?? [...document.querySelectorAll(`${listSelector} ${itemSelector}`)];
+    return rows.map(node => {
+      if (!(node instanceof Element) || !node.isConnected || !node.matches(itemSelector) || !node.closest(listSelector))
+        return { title: "", hasMore: false };
+      const providerId = node.getAttribute("data-id")?.trim();
+      const title = node.querySelector(titleSelector)?.textContent?.trim() ?? "";
+      const meta = node.querySelector(createdAtSelector);
+      const metaText = meta?.textContent?.trim();
+      const timeTexts = [...(meta ?? node.querySelector(".song-content"))?.querySelectorAll("time, span, div") ?? []]
+        .filter(element => !element.childElementCount && !element.closest(".song-title, .song-tags, [aria-hidden='true']"))
+        .map(element => element.textContent?.trim() ?? "")
+        .filter(value => value.length <= 100);
+      const images = node.querySelectorAll("img");
+      const image = images.length === 1 ? images[0] : undefined;
+      return { providerId, title, metaText, timeTexts, coverUrl: image?.currentSrc || image?.src, hasMore: !!node.querySelector(moreSelector) };
+    });
+  }, { handles, listSelector, itemSelector, titleSelector, createdAtSelector, moreSelector });
+  return observed.map(({ providerId, title, metaText, timeTexts, coverUrl, hasMore }) => {
+    const times = new Set(timeTexts?.map(sunoCreationTime).filter(Boolean));
+    const createdAt = (metaText && sunoCreationTime(metaText)) || (times.size === 1 ? [...times][0] : metaText);
+    const coverKey = createdAt && sunoCoverKey(coverUrl);
+    const row: SunoProviderRow = { title, ...(providerId ? { providerId } : {}),
+      ...(createdAt ? { createdAt } : {}), ...(coverKey ? { coverKey } : {}) };
+    return { row, hasMore };
+  });
 }
 
-async function waitForResumeRow(rows: Locator, rowInfo: PlanPuleSunoRows[number], version: PuleVersion,
-  timeout: number, poll: number, guard: () => Promise<void>) {
+async function readProviderRows(page: Page, handles: ElementHandle[]) {
+  return (await readProviderRowEvidence(page, handles)).map(({ row }) => row);
+}
+
+function sunoCoverKey(src?: string) {
+  if (!src) return;
+  try {
+    const url = new URL(src);
+    if (url.protocol === "https:" && url.pathname !== "/" && !url.username && !url.password)
+      return createHash("sha256").update(url.origin + url.pathname).digest("hex");
+  } catch { /* A placeholder or missing image cannot identify a song. */ }
+}
+
+function matchesProviderRow(current: SunoProviderRow, saved: SunoProviderRow, allowedTitles: readonly string[]) {
+  if (!allowedTitles.includes(current.title)) return false;
+  if (saved.providerId) return current.providerId === saved.providerId;
+  if (!saved.createdAt || current.createdAt !== (sunoCreationTime(saved.createdAt) ?? saved.createdAt)) return false;
+  return saved.coverKey ? current.coverKey === saved.coverKey : current.title === saved.title;
+}
+
+async function waitForResumeRow(page: Page, rowInfo: PlanPuleSunoRows[number], version: PuleVersion,
+  titles: readonly string[], timeout: number, poll: number, guard: () => Promise<void>) {
   const deadline = Date.now() + timeout;
   let previousSnapshot = "";
   let stablePolls = 0;
   let matches: number[] = [];
   do {
     await guard();
-    const snapshot = await rows.evaluateAll((elements, selectors) => elements.map(element => ({
-      providerId: element.getAttribute("data-id")?.trim() ?? "",
-      title: element.querySelector(selectors.titleSelector)?.textContent?.trim() ?? "",
-      createdAt: element.querySelector(selectors.createdAtSelector)?.textContent?.trim() ?? "",
-      hasMore: !!element.querySelector(selectors.moreSelector),
-    })), { titleSelector, createdAtSelector, moreSelector });
-    const serialized = JSON.stringify(snapshot);
+    const snapshot = await readProviderRowEvidence(page);
+    matches = snapshot.flatMap(({ row }, index) => matchesProviderRow(row, rowInfo, titles) ? [index] : []);
+    const serialized = JSON.stringify(matches.map(index => [index, snapshot[index].hasMore]));
     stablePolls = serialized === previousSnapshot ? stablePolls + 1 : 1;
     previousSnapshot = serialized;
-    matches = snapshot.flatMap((row, index) => {
-      const matchesIdentity = rowInfo.providerId
-        ? row.providerId === rowInfo.providerId
-        : row.title === rowInfo.title && row.createdAt === rowInfo.createdAt;
-      return matchesIdentity && row.hasMore ? [index] : [];
-    });
-    if (stablePolls >= 2 && matches.length === 1) return matches[0];
+    if (stablePolls >= 2 && matches.length === 1 && snapshot[matches[0]].hasMore) return matches[0];
     if (stablePolls >= 2 && matches.length > 1)
       throw Error(`SUNO_CN_WAV_RECOVERY_MATCH_COUNT_${version}_${matches.length > 99 ? "99_PLUS" : matches.length}`);
     const remaining = deadline - Date.now();
@@ -135,8 +216,10 @@ function controlFailure(step: SunoFormControlStep, error: unknown) {
 type SunoBrowserOptions = Partial<typeof timeouts> & {
   versions?: readonly PuleVersion[];
   prepareOnly?: boolean;
+  downloadPinnedRowsIfNeeded?: boolean;
   resumeRows?: PlanPuleSunoRows;
   prepareRetryDelays?: readonly number[];
+  frequencyCooldown?: number;
 };
 type SunoWavAttempt = Omit<SunoWavDiagnostic, "version" | "phase" | "elapsedMs"> & {
   startedAt: number;
@@ -148,9 +231,13 @@ type SunoDownloadState = {
   attempts: Partial<Record<PuleVersion, SunoWavAttempt>>;
   menuRefreshes: number;
   pageVersion?: PuleVersion;
+  renamePending?: boolean;
 };
 class ReopenSunoDownloadPage extends Error {}
 class SwitchSunoDownloadTab extends Error {}
+class SunoFrequencyLimit extends Error {
+  constructor() { super("SUNO_CN_FREQUENT_OPERATION"); }
+}
 
 const pagesWithRepeatedRequests = new WeakSet<Page>();
 const downloadTabs = new WeakMap<Page, { active?: Page }>();
@@ -182,6 +269,7 @@ async function openSunoDownloadTab(owner: Page, control: number) {
   }
   const previous = tabs.active;
   tabs.active = tab;
+  await sizeOpenedBrowserPage(tab.context(), tab);
   await tab.evaluate(() => { window.opener = null; });
   await previous?.close().catch(() => undefined);
   return tab;
@@ -193,7 +281,8 @@ class SunoWavFailure extends Error {
   constructor(code: string, version: PuleVersion, phase: SunoWavDiagnostic["phase"], attempt: SunoWavAttempt, cause?: unknown) {
     super(code, { cause });
     const { startedAt, deadline: _deadline, ...counts } = attempt;
-    this.wav = { ...counts, version, phase, elapsedMs: Math.round(performance.now() - startedAt) };
+    this.wav = { ...counts, ...(counts.network && { network: { ...counts.network } }), version, phase,
+      elapsedMs: Math.round(performance.now() - startedAt) };
   }
 }
 
@@ -208,6 +297,7 @@ export async function runSunoCnBrowser(page: Page, input: PulePageInput, hooks: 
   };
   let active = page;
   let reopening = false;
+  let frequencyRefreshed = false;
   let providerTimeout: SunoWavFailure | undefined;
   const switchTab = async () => {
     await hooks.guard();
@@ -220,7 +310,21 @@ export async function runSunoCnBrowser(page: Page, input: PulePageInput, hooks: 
       await runSunoCnBrowserPass(active, input, hooks, options, downloadState, reopening);
       break;
     } catch (error) {
-      if (error instanceof ReopenSunoDownloadPage) reopening = true;
+      if (error instanceof SunoFrequencyLimit) {
+        const cooldown = options.frequencyCooldown ?? 60_000;
+        const version = downloadState.pageVersion;
+        const attempt = version && downloadState.attempts[version];
+        if (frequencyRefreshed || !downloadState.resumeRows || attempt && performance.now() + cooldown >= attempt.deadline) throw error;
+        // Honor the provider's warning before making another request on the same account and original works.
+        const deadline = performance.now() + cooldown;
+        while (performance.now() < deadline) {
+          await hooks.guard();
+          if (active.isClosed() || new URL(active.url()).origin !== sunoCnOrigin) throw error;
+          await delay(Math.min(options.poll ?? timeouts.poll, Math.max(1, Math.ceil(deadline - performance.now()))));
+        }
+        frequencyRefreshed = true;
+        reopening = true;
+      } else if (error instanceof ReopenSunoDownloadPage) reopening = true;
       else if (error instanceof SwitchSunoDownloadTab) await switchTab();
       else if (error instanceof SunoWavFailure && error.message === "SUNO_CN_WAV_PROVIDER_TIMEOUT_" + error.wav.version) {
         if (providerTimeout) throw Object.assign(Error("SUNO_CN_WAV_PROVIDER_TIMEOUT_AB", { cause: error }), { wav: error.wav });
@@ -239,7 +343,7 @@ export async function runSunoCnBrowser(page: Page, input: PulePageInput, hooks: 
     tabs.active = undefined;
   }
   if (providerTimeout) throw providerTimeout;
-  if (options.prepareOnly && !options.resumeRows) return;
+  if (options.prepareOnly) return;
   await hooks.step("cover");
   for (const version of versions) {
     const title = version === "A" ? input.title : input.alternateTitle ?? input.title;
@@ -263,6 +367,10 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
   const guard = async () => {
     await hooks.guard();
     if (new URL(page.url()).origin !== sunoCnOrigin) throw Error("SUNO_CN_PAGE_CHANGED");
+  };
+  const frequencyNotice = visible(page.getByText(/^请勿频繁操作[。！!]?$/u));
+  const checkFrequencyNotice = async () => {
+    if (await frequencyNotice.count()) throw new SunoFrequencyLimit();
   };
   let downloadAbort: AbortController | undefined;
   let downloadEvent: Promise<void> | undefined;
@@ -293,6 +401,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       await guard();
       await signedIn();
       if (capturedDownload) return capturedDownload;
+      await checkFrequencyNotice();
       if (downloadCaptureError) throw downloadCaptureError;
       const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
       if (downloadEvent) await Promise.race([downloadEvent, delay(Math.min(poll, remaining))]);
@@ -302,8 +411,31 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     if (downloadCaptureError) throw downloadCaptureError;
     return capturedDownload;
   };
+  const voucherDialog = visible(page.getByRole("dialog", { name: "限时权益优惠券", exact: true }));
+  const giftTitle = visible(page.getByText(/^\s*(?:🎁\s*)?限时免费大礼包\s*$/u));
+  // The gift overlay can be rendered without an accessible dialog container.
+  const giftPanel = giftTitle.locator('xpath=ancestor::*[.//*[contains(normalize-space(.), "领取大礼包")]][1]')
+    .filter({ has: page.getByRole("button", { name: /^(?:\s*0\s*元\s*)?领取大礼包\s*$/u }) });
+  const dismissActivityVoucher = async () => {
+    const panel = await voucherDialog.count() ? voucherDialog : giftPanel;
+    if (!await panel.count()) return false;
+    await guard();
+    try {
+      const namedClose = visible(panel.getByRole("button", { name: /^(?:关闭此对话框|关闭弹窗|关闭|close|[×✕])$/iu }));
+      const close = await namedClose.count() ? namedClose
+        : visible(panel.locator("button.el-dialog__headerbtn, button.dialog-close, button.close-btn"));
+      await close.click({ timeout: controlBudget() });
+      await panel.waitFor({ state: "hidden", timeout: controlBudget() });
+    } catch (error) {
+      await guard();
+      if (await panel.count()) throw controlFailure("PROMO", error);
+    }
+    await guard();
+    return true;
+  };
   const click = async (locator: Locator) => {
     await guard();
+    await dismissActivityVoucher();
     await visible(locator).click({ timeout: control });
   };
   const login = visible(page.getByRole("button", { name: "登录", exact: true }));
@@ -350,6 +482,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     controlStep = "LAYOUT";
     await keepWorkspaceInView(model);
     controlStep = "PROMO";
+    await dismissActivityVoucher();
     const promo = visible(page.getByRole("dialog", { name: "新人签到赠送", exact: true }));
     const dismiss = promo.getByRole("button", { name: "关闭此对话框", exact: true });
     if (await dismiss.count() === 1) await click(dismiss);
@@ -468,7 +601,8 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       for (const [index, rowInfo] of resumeRows.entries()) {
         await guard();
         if (!rowInfo.providerId && !rowInfo.createdAt) throw Error("SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING");
-        const rowIndex = await waitForResumeRow(rows, rowInfo, index === 0 ? "A" : "B", controlBudget(), poll, guard);
+        const allowedTitles = [rowInfo.title, titles[index], input.title];
+        const rowIndex = await waitForResumeRow(page, rowInfo, index === 0 ? "A" : "B", allowedTitles, controlBudget(), poll, guard);
         const row = rows.nth(rowIndex);
         await visible(row).waitFor({ state: "visible", timeout: controlBudget() }).catch(() => {
           throw Error(`SUNO_CN_WAV_RECOVERY_ROW_NOT_VISIBLE_${index === 0 ? "A" : "B"}`);
@@ -477,14 +611,10 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         if (!handle) throw Error(`SUNO_CN_WAV_RECOVERY_ROW_DISAPPEARED_${index === 0 ? "A" : "B"}`);
         pair.push(handle);
         const [currentRow] = await readProviderRows(page, [handle]);
-        const allowedTitles = new Set([rowInfo.title, titles[index], input.title]);
         const more = await handle.$(moreSelector);
         const hasMore = !!more;
         await more?.dispose();
-        const sameIdentity = rowInfo.providerId
-          ? currentRow.providerId === rowInfo.providerId
-          : currentRow.title === rowInfo.title && currentRow.createdAt === rowInfo.createdAt;
-        if (!currentRow.title || !allowedTitles.has(currentRow.title) || !hasMore || !sameIdentity)
+        if (!currentRow.title || !hasMore || !matchesProviderRow(currentRow,rowInfo,allowedTitles))
           throw Error(`SUNO_CN_WAV_RECOVERY_ROW_CHANGED_${index === 0 ? "A" : "B"}`);
         pageTitles[index] = currentRow.title;
       }
@@ -492,6 +622,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       const sameRow = await page.evaluate(([first, second]) => first === second, pair);
       await guard();
       if (sameRow) throw Error("SUNO_CN_WAV_RECOVERY_PAIR_CONFLICT");
+      originalRows = await readProviderRows(page, pair);
     } else {
       await hooks.beforeGeneration?.();
       const submit = textMode
@@ -501,6 +632,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       let previousTitle: string | undefined;
       for (;;) {
         await guard();
+        await dismissActivityVoucher();
         await signedIn();
         if (await pending.count()) {
           if (waitDeadline === undefined) {
@@ -553,6 +685,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       await guard();
       if (await vocalConflict.count()) throw Error("SUNO_CN_VOCAL_STYLE_CONFLICT");
       if (await insufficientCredits.count()) throw Error("SUNO_CN_INSUFFICIENT_CREDITS");
+      await dismissActivityVoucher();
       const optimizedCount = await optimizedLyrics.count();
       if (optimizedCount === 1) {
         await click(optimizedLyrics).catch(async error => {
@@ -575,6 +708,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         await guard();
         if (await vocalConflict.count()) throw Error("SUNO_CN_VOCAL_STYLE_CONFLICT");
         if (await insufficientCredits.count()) throw Error("SUNO_CN_INSUFFICIENT_CREDITS");
+        await dismissActivityVoucher();
         for (const original of lyricChecks) {
           if (!approved.has(original) && await visible(original).count() === 1) {
             approved.add(original);
@@ -594,8 +728,10 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       if (!textMode && input.title === previousTitle) throw Error("SUNO_CN_FIRST_TITLE_UNCHANGED");
       originalRows = await readProviderRows(page, pair);
       if (originalRows.some(row => !row.title)) throw Error("SUNO_CN_RESULT_UNCLEAR");
-      if (textMode) pageTitles.splice(0, pageTitles.length, ...originalRows.map(row => row.title));
-      const initialRows = planPuleSunoRows.safeParse(originalRows);
+      pageTitles.splice(0, pageTitles.length, ...originalRows.map(row => row.title));
+      const withoutCover = originalRows.map(({coverKey: _coverKey, ...row}) => row);
+      const basicRows = planPuleSunoRows.safeParse(withoutCover);
+      const initialRows = basicRows.success ? basicRows : planPuleSunoRows.safeParse(originalRows);
       await hooks.identify(ids, initialRows.success ? initialRows.data : undefined);
       if (initialRows.success) downloadState.resumeRows = initialRows.data;
     }
@@ -605,12 +741,13 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       await guard();
       const rows = await readProviderRows(page, pair);
       for (const [index, row] of rows.entries()) {
-        const original = originalRows[index];
+        const original = downloadState.resumeRows?.[index] ?? originalRows[index];
         const unchanged = original.providerId ? row.providerId === original.providerId
-          : !original.createdAt || row.createdAt === original.createdAt;
+          : (!original.createdAt || row.createdAt === (sunoCreationTime(original.createdAt) ?? original.createdAt)) && (!original.coverKey || row.coverKey === original.coverKey);
         if (row.title !== pageTitles[index] || !unchanged) throw Error("SUNO_CN_RESULT_UNCLEAR");
       }
-      const verified = planPuleSunoRows.safeParse(rows);
+      const verified = planPuleSunoRows.safeParse(rows.map(({coverKey, ...row}, index) =>
+        downloadState.resumeRows?.[index].coverKey ? { ...row, coverKey } : row));
       if (verified.success) {
         await guard();
         await hooks.identify(ids, verified.data);
@@ -620,10 +757,11 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     const assertSong = async (row: ElementHandle, expected: string) => {
       await guard();
       const [current] = await readProviderRows(page, [row]);
-      const original = downloadState.resumeRows?.[pair.indexOf(row)];
+      const index = pair.indexOf(row);
+      const original = downloadState.resumeRows?.[index] ?? originalRows[index];
       const sameIdentity = !original || (original.providerId
         ? current.providerId === original.providerId
-        : current.createdAt === original.createdAt);
+        : (!original.createdAt || current.createdAt === (sunoCreationTime(original.createdAt) ?? original.createdAt)) && (!original.coverKey || current.coverKey === original.coverKey));
       if (current.title !== expected || !sameIdentity) throw Error("SUNO_CN_RESULT_UNCLEAR");
     };
     const openMenus = visible(page.locator(".menu_popover, .menu_popover_sub"));
@@ -649,13 +787,19 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         return !(await moreMenuOpen(row));
       };
       const menuItem = async (row: ElementHandle, expected: string, heading: string,
-        label: string | RegExp, failure: string, timeout = () => control) => {
+        label: string | RegExp, failure: string, timeout = () => control, onWavMenuReady?: (elapsedMs: number) => void) => {
+        await dismissActivityVoucher();
         await assertSong(row, expected);
+        await checkFrequencyNotice();
         const more = await row.$(moreSelector);
         if (!more) throw Error(failure);
         try {
           const popupId = await more.evaluate(element => element.closest("[aria-controls]")?.getAttribute("aria-controls") ?? null);
           await more.click({ timeout: timeout() });
+          if (await dismissActivityVoucher() && !await moreMenuOpen(row)) {
+            await assertSong(row, expected);
+            await more.click({ timeout: timeout() });
+          }
           const popup = popupId && /^[\w:-]+$/u.test(popupId) ? page.locator(`[id="${popupId}"]`) : undefined;
           const scopedHeading = popup ? visible(popup.getByText(heading, { exact: true })) : undefined;
           const headingText = scopedHeading && await scopedHeading.count()
@@ -664,6 +808,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           await headingText.hover({ timeout: timeout() });
         } catch (error) {
           await guard();
+          await checkFrequencyNotice();
           throw Error(failure, { cause: error });
         } finally { await more.dispose(); }
         await assertSong(row, expected);
@@ -672,13 +817,51 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           const menuAction = await legacyItem.count()
             ? legacyItem
             : visible(page.getByText(label, { exact: true }));
-          await menuAction.click({ timeout: timeout() });
+          if (!onWavMenuReady) {
+            await menuAction.click({ timeout: timeout() });
+            return;
+          }
+          const started = performance.now(), deadline = started + timeout();
+          const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
+          const observeAgain = () => delay(Math.min(100, poll, remaining()));
+          while (performance.now() < deadline) {
+            await assertSong(row, expected);
+            await checkFrequencyNotice();
+            if (await dismissActivityVoucher() && !await moreMenuOpen(row)) throw Error(failure);
+            if (await menuAction.count() !== 1) {
+              await observeAgain();
+              continue;
+            }
+            const action = await menuAction.elementHandle({ timeout: remaining() });
+            try {
+              const stableSince = performance.now();
+              while (performance.now() < deadline && await wavMenuActionReady(action) && await menuAction.count() === 1) {
+                if (performance.now() - stableSince >= wavMenuStableMs) {
+                  await assertSong(row, expected);
+                  await signedIn();
+                  if (performance.now() >= deadline || !await wavMenuActionReady(action)) break;
+                  onWavMenuReady(Math.round(performance.now() - started));
+                  await action.click({ timeout: remaining() });
+                  return;
+                }
+                await observeAgain();
+                await guard();
+              }
+            } finally {
+              await action.dispose();
+            }
+            await observeAgain();
+          }
+          throw Error(failure);
         } catch (error) {
           await guard();
+          await checkFrequencyNotice();
           throw Error(failure, { cause: error });
         }
       };
-      if (!resumeRows && textMode) {
+      const shouldRename = !resumeRows || downloadState.renamePending;
+      if (shouldRename && textMode) {
+        downloadState.renamePending = true;
         await hooks.step("rename");
         const rename = visible(page.locator('[role="dialog"], .el-dialog').filter({
           has: page.getByText("修改歌曲名称", { exact: true }),
@@ -686,30 +869,53 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         for (const index of [0, 1]) {
           const currentTitle = pageTitles[index], targetTitle = titles[index];
           if (currentTitle === targetTitle) continue;
-          await menuItem(pair[index], currentTitle, "编辑管理", "修改歌曲名称", "SUNO_CN_RENAME_MENU_UNAVAILABLE");
-          await rename.getByRole("textbox").fill(targetTitle, { timeout: control });
-          await click(rename.getByRole("button", { name: /^(确定|确认)$/u }));
+          try {
+            await menuItem(pair[index], currentTitle, "编辑管理", "修改歌曲名称", "SUNO_CN_RENAME_MENU_UNAVAILABLE");
+          } catch (error) {
+            if (!options.downloadPinnedRowsIfNeeded || downloadState.resumeRows || await rename.count() ||
+                !(error instanceof Error) || error.message !== "SUNO_CN_RENAME_MENU_UNAVAILABLE" ||
+                !await closeMoreMenu(pair[index])) throw error;
+            break;
+          }
+          try {
+            await checkFrequencyNotice();
+            await rename.getByRole("textbox").fill(targetTitle, { timeout: control });
+            await click(rename.getByRole("button", { name: /^(确定|确认)$/u }));
+          } catch (error) {
+            await guard();
+            await checkFrequencyNotice();
+            throw error;
+          }
+          await checkFrequencyNotice();
           await page.waitForFunction(({ row, title }) =>
             row instanceof Element && row.isConnected && row.querySelector(".song-title")?.textContent?.trim() === title,
-            { row: pair[index], title: targetTitle }, { timeout: control }).catch(() => { throw Error("SUNO_CN_RENAME_UNCONFIRMED"); });
+            { row: pair[index], title: targetTitle }, { timeout: control }).catch(async () => {
+              await guard();
+              await checkFrequencyNotice();
+              throw Error("SUNO_CN_RENAME_UNCONFIRMED");
+            });
           pageTitles[index] = targetTitle;
           // One successful rename can distinguish previously identical title and timestamp pairs.
           await checkpointOriginalRows();
         }
-      } else if (!resumeRows && titles[1] !== input.title) {
+      } else if (shouldRename && titles[1] !== pageTitles[1]) {
+        downloadState.renamePending = true;
         await hooks.step("rename");
         const rename = visible(page.locator('[role="dialog"], .el-dialog').filter({
           has: page.getByText("修改歌曲名称", { exact: true }),
         }));
         try {
-          await menuItem(pair[1], input.title, "编辑管理", "修改歌曲名称", "SUNO_CN_RENAME_MENU_UNAVAILABLE");
+          await menuItem(pair[1], pageTitles[1], "编辑管理", "修改歌曲名称", "SUNO_CN_RENAME_MENU_UNAVAILABLE");
           await rename.getByRole("textbox").fill(titles[1], { timeout: control });
           await click(rename.getByRole("button", { name: /^(确定|确认)$/u }));
+          await checkFrequencyNotice();
           await page.waitForFunction(({ row, title }) =>
             row instanceof Element && row.isConnected && row.querySelector(".song-title")?.textContent?.trim() === title,
             { row: pair[1], title: titles[1] }, { timeout: control }).catch(() => { throw Error("SUNO_CN_RENAME_UNCONFIRMED"); });
+          pageTitles[1] = titles[1];
         } catch (error) {
           await guard();
+          await checkFrequencyNotice();
           const actualTitle = await pair[1].evaluate((row, selector) =>
             row instanceof Element ? row.querySelector(selector)?.textContent?.trim() : undefined, titleSelector);
           const renameFailure = error instanceof Error &&
@@ -720,10 +926,11 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         }
       }
 
-      if (!resumeRows) {
+      if (shouldRename) {
+        downloadState.renamePending = false;
         if (!textMode) await checkpointOriginalRows();
-        if (options.prepareOnly) return;
       }
+      if (options.prepareOnly && (!options.downloadPinnedRowsIfNeeded || downloadState.resumeRows)) return;
 
       const dialog = visible(page.locator(".download-dialog-body").filter({
         has: page.getByText("WAV 音频下载", { exact: true }),
@@ -747,6 +954,11 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         const attempt = downloadState.attempts[version] ??= {
           startedAt: performance.now(), deadline: performance.now() + prepare * (puleDownloadRetryLimit + 1),
           prepareRequests: 0, menuRetries: 0, providerRetries: 0, providerRefreshes: 0, stalledRefreshes: 0, receiveRetries: 0,
+        };
+        let wavClickAt: number | undefined;
+        const recordPreparationSignal = () => {
+          if (wavClickAt !== undefined)
+            attempt.firstPreparationSignalMs ??= Math.round(performance.now() - wavClickAt);
         };
         const failure = (code: string, phase: SunoWavDiagnostic["phase"], cause?: unknown) =>
           new SunoWavFailure(code, version, phase, attempt, cause);
@@ -772,10 +984,15 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           while (performance.now() < attempt.deadline) {
             await guard();
             await signedIn();
-            if (capturedDownload) return "download";
+            if (capturedDownload) {
+              recordPreparationSignal();
+              return "download";
+            }
+            await checkFrequencyNotice();
             if (downloadCaptureError) throw downloadCaptureError;
             const dialogs = await dialog.count();
             if (dialogs > 1) throw failure("SUNO_CN_WAV_MULTIPLE_DIALOGS_" + version, "prepare");
+            if (dialogs === 1) recordPreparationSignal();
             if (await ready()) return "ready";
             // Only an observable increase extends the current preparation window.
             if (dialogs === 1) {
@@ -789,7 +1006,10 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
               if (performance.now() >= lastProgress + prepare) return "stalled";
             } else {
               const notice = await newProviderNotice(priorNotices);
-              if (notice) return notice;
+              if (notice) {
+                recordPreparationSignal();
+                return notice;
+              }
               if (performance.now() >= signalDeadline) return open ? "handoff-missing" : "not-started";
             }
             await delay(timeLeft(poll));
@@ -832,7 +1052,11 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
               if (!await dialog.count()) {
                 try {
                   if (attempt.prepareRequests) pagesWithRepeatedRequests.add(page);
-                  await menuItem(row, title, "下载导出", wavMenuLabel, waveMenuUnavailable, () => timeLeft(control));
+                  await menuItem(row, title, "下载导出", wavMenuLabel, waveMenuUnavailable, () => timeLeft(control), elapsed => {
+                    attempt.menuReadyMs = elapsed;
+                    attempt.firstPreparationSignalMs = undefined;
+                    wavClickAt = performance.now();
+                  });
                   attempt.prepareRequests++;
                 } catch (error) {
                   if (!(error instanceof Error) || error.message !== waveMenuUnavailable) throw error;
@@ -884,10 +1108,12 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
               await assertSong(row, title);
               if (capturedDownload) return capturedDownload;
               try {
+                await dismissActivityVoucher();
                 await wave.click({ timeout: timeLeft(control) });
               } catch (error) {
                 await guard();
                 if (capturedDownload) return capturedDownload;
+                await checkFrequencyNotice();
                 throw failure("SUNO_CN_WAV_CONFIRM_UNAVAILABLE", "receive", error);
               }
               const file = await waitForNativeDownload(timeLeft(downloadStart));
@@ -912,7 +1138,8 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         };
 
         beginDownloadCapture();
-        const file = await prepareDownload();
+        const stopNetworkObservation = observeSunoWavNetwork(page, attempt);
+        const file = await prepareDownload().finally(stopNetworkObservation);
         await assertSong(row, title);
         await hooks.audioProgress?.("downloading", version);
         await hooks.step("receive");

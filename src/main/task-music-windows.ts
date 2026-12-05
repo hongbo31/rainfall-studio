@@ -2,6 +2,7 @@ import type { BrowserContext, Page } from "playwright-core";
 import { z } from "zod";
 import { puleOrigin } from "../shared/pule-browser";
 import { inspectPuleSession } from "./pule-session";
+import { sizeOpenedBrowserPage } from "./browser-window";
 
 const scopeSchema = z.strictObject({ runId: z.uuid(), accountId: z.uuid(), provider: z.enum(["yourmusic", "suno_cn"]) });
 export type TaskMusicWindowScope = z.infer<typeof scopeSchema>;
@@ -44,6 +45,7 @@ export async function openIsolatedPuleTaskWindow(launch: LaunchTaskMusicWindow, 
   try {
     signal.throwIfAborted();
     const page = await opened.context.newPage();
+    await sizeOpenedBrowserPage(opened.context, page);
     if (login?.sessionStorage.length) {
       await page.addInitScript(({ origin, values }) => {
         if (window !== window.top || location.origin !== origin) return;

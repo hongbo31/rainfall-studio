@@ -137,7 +137,7 @@ function TrackLoaded({ id, slot, work, refreshWork }: {
   );
   const runQuery = useCenterQuery(loadRun, { key: `track.run:${id}`, interval: 2000 });
   const run = runQuery.value;
-  const prepare=async()=>{await persist();if(JSON.stringify(latest.current)!==saved.current){notify('当前编辑尚未保存，请先保存再准备发布。');return;}setSelected([id]);go('accounts','diagnostics');};
+  const prepare=async()=>{await persist();if(JSON.stringify(latest.current)!==saved.current){notify('当前编辑尚未保存，请先保存再准备发布。');return;}setSelected([id]);go('publish-preparation');};
   return (
     <>
       <PageHead

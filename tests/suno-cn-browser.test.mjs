@@ -24,7 +24,102 @@ const { runSunoCnBrowser, puleStartSchema, createPuleBrowserJobs, PlatformBrowse
   captureAutomationFailure, listAutomationFailures, platformPageUrls, sunoCnOrigin } = createRequire(import.meta.url)(bundle);
 const html = await fs.readFile(new URL("./fixtures/suno-cn-browser.html", import.meta.url), "utf8");
 
-for (const scenario of ["retry", "reload recovers", "A blocked", "both blocked", "exhausted", "stalled", "still stalled", "late download", "cross-version", "progress", "stop", "transfer"]) {
+for (const scenario of ["rename", "download", "still limited", "missing identity", "identity changed"]) {
+  test(`苏诺操作频繁恢复 ${scenario}`, { timeout: 15_000 }, async t => {
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const context = await browser.newContext({ acceptDownloads: true });
+    let loads = 0;
+    await context.route("**/*", route => {
+      if (route.request().url() !== sunoCnOrigin + "/home/") return route.abort();
+      loads++;
+      const body = html.replace("SCENARIO", "text-rename-partial").replace("</script>", `
+        const scenarioKind = ${JSON.stringify(scenario)};
+        function limited() {
+          const modal = document.createElement('div');
+          modal.setAttribute('role', 'dialog');
+          modal.textContent = '请勿频繁操作';
+          document.body.append(modal);
+        }
+        function pairFromStorage() {
+          const titles = JSON.parse(sessionStorage.getItem(pairKey));
+          const pair = ['A', 'B'].map((id, index) => {
+            const row = song(id, titles[index], createdAt);
+            if (scenarioKind !== 'missing identity') {
+              const img = document.createElement('img');
+              const coverId = scenarioKind === 'identity changed' && ${loads} > 1 && id === 'A' ? 'other' : id;
+              img.src = '/covers/' + coverId + '.jpg?refresh=${loads}';
+              row.append(img);
+            }
+            return row;
+          });
+          list.replaceChildren(...(${loads} > 1 ? pair.reverse() : pair));
+        }
+        if (sessionStorage.getItem(pairKey)) pairFromStorage();
+        document.querySelector('.create-btn').onclick = () => {
+          log('generated');
+          sessionStorage.setItem(pairKey, JSON.stringify([originalTitle, originalTitle]));
+          pairFromStorage();
+        };
+        byId('edit').onmouseenter = () => {
+          if ((scenarioKind === 'rename' || scenarioKind === 'identity changed') && ${loads} === 1) { limited(); return; }
+          byId('rename-menu').hidden = false;
+        };
+        const confirmRename = byId('confirm').onclick;
+        byId('confirm').onclick = () => {
+          if (scenarioKind === 'missing identity' && ${loads} === 1 || scenarioKind === 'still limited') {
+            byId('rename-dialog').hidden = true;
+            limited();
+            return;
+          }
+          const id = rowKeys.get(activeSong);
+          const titles = JSON.parse(sessionStorage.getItem(pairKey));
+          titles[id === 'B' ? 1 : 0] = byId('new-title').value;
+          sessionStorage.setItem(pairKey, JSON.stringify(titles));
+          confirmRename();
+        };
+        const requestWave = byId('wave-request').onclick;
+        byId('wave-request').onclick = () => {
+          if (scenarioKind === 'download' && rowKeys.get(activeSong) === 'B' && ${loads} === 1) {
+            byId('wave-menu').hidden = popup.hidden = true;
+            limited();
+            return;
+          }
+          requestWave();
+        };
+      </script>`);
+      return route.fulfill({ contentType: "text/html; charset=utf-8", body });
+    });
+    const page = await context.newPage();
+    const traces = [], saved = [], checkpoints = [], charges = [];
+    page.on("console", message => {
+      if (message.text().startsWith("fixture:")) traces.push(JSON.parse(message.text().slice(8)));
+    });
+    const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom", creationMode: "text",
+      title: "窗边的灯", alternateTitle: "灯外的雨", style: "五音助眠", inspiration: "五音助眠", lyrics: "", instrumental: true };
+    const run = runSunoCnBrowser(page, input, { guard: () => {}, step: () => {}, validateAudio: () => {},
+      beforeCharge: kind => charges.push(kind), identify: (_ids, rows) => checkpoints.push(rows),
+      approveCover: () => {}, generateCover: () => {}, saveWave: async (version, _id, file) => {
+        saved.push([version, (await fs.readFile(await file.path())).readInt16LE(44)]);
+      } }, { control: 900, generation: 2000, lyricPreflight: 60, prepare: 950, downloadStart: 350, poll: 20,
+      frequencyCooldown: 100, prepareOnly: scenario !== "download" });
+    if (scenario === "identity changed") {
+      await assert.rejects(run, { message: "SUNO_CN_WAV_RECOVERY_MATCH_COUNT_A_0" });
+      assert.ok(!traces.some(line => typeof line === "string" && line.startsWith("rename:")));
+    } else if (["still limited", "missing identity"].includes(scenario)) await assert.rejects(run, { message: "SUNO_CN_FREQUENT_OPERATION" });
+    else await run;
+    assert.deepEqual(charges, ["generation"]);
+    assert.equal(traces.filter(line => line === "generated").length, 1);
+    assert.equal(loads, scenario === "missing identity" ? 1 : 2);
+    assert.deepEqual(saved, scenario === "download" ? [["A", 100], ["B", 200]] : []);
+    if (scenario === "rename" || scenario === "download") {
+      assert.deepEqual(checkpoints.at(-1).map(row => row.title), [input.title, input.alternateTitle]);
+      assert.ok(checkpoints[0].every(row => row.coverKey && !row.providerId));
+    }
+  });
+}
+
+for (const scenario of ["menu hydration", "network evidence", "retry", "reload recovers", "A blocked", "both blocked", "exhausted", "stalled", "still stalled", "late download", "cross-version", "progress", "stop", "transfer"]) {
   test(`苏诺原 WAV 准备恢复 ${scenario}`, { timeout: 16_000 }, async t => {
     const browser = await launchHeadlessChromium(chromium);
     t.after(() => browser.close());
@@ -32,16 +127,48 @@ for (const scenario of ["retry", "reload recovers", "A blocked", "both blocked",
     const page = await context.newPage();
     let documents = 0;
     await context.route("**/*", route => {
+      if (route.request().url() === sunoCnOrigin + "/fixture-wav-failed") return route.abort("timedout");
+      if (route.request().url() === sunoCnOrigin + "/fixture-wav-response")
+        return route.fulfill({ status: 503, body: "unavailable" });
       if (route.request().url() !== sunoCnOrigin + "/home/") return route.abort();
       documents++;
       const body = html.replace("SCENARIO", "default").replace("</script>", `
         list.replaceChildren(song("A", firstTitle), song("B", originalTitle, createdAt));
+        const fixtureCase = ${JSON.stringify(scenario)};
+        if (fixtureCase === "menu hydration") {
+          const openExport = byId("export").onmouseenter;
+          byId("export").onmouseenter = () => {
+            if (!byId("wave-menu").hidden) return;
+            openExport();
+            if (rowKeys.get(activeSong) !== "B") return;
+            const submenu = byId("wave-menu");
+            submenu.setAttribute("aria-busy", "true");
+            setTimeout(() => {
+              submenu.removeAttribute("aria-busy");
+              log("menu-ready:B");
+            }, 330);
+          };
+        }
         const menuClick = byId("wave-request").onclick;
         byId("wave-request").onclick = () => {
           const version = rowKeys.get(activeSong);
+          if (byId("wave-menu").getAttribute("aria-busy") === "true") {
+            log("clicked-too-early:" + version);
+            return;
+          }
           const attempt = recordAttempt("wav-recovery", version);
           log("request:" + version + ":" + attempt);
-          const scenario = ${JSON.stringify(scenario)};
+          const scenario = fixtureCase;
+          if (scenario === "menu hydration") return menuClick();
+          if (scenario === "network evidence" && version === "B") {
+            popup.hidden = byId("wave-menu").hidden = true;
+            void Promise.allSettled([fetch("/fixture-wav-failed"), fetch("/fixture-wav-response")]).then(() => {
+              const notice = document.createElement("p");
+              notice.textContent = "获取wav文件超时，请稍后重试";
+              document.body.append(notice);
+            });
+            return;
+          }
           if (scenario === "cross-version") {
             popup.hidden = byId("wave-menu").hidden = true;
             waveReady.hidden = true;
@@ -118,11 +245,24 @@ for (const scenario of ["retry", "reload recovers", "A blocked", "both blocked",
         saved.push({ version, id, title, sample: bytes.readInt16LE(44) });
       },
     }, {
-      control: 850, prepare: 700, downloadStart: 350, prepareRetryDelays: [140, 170, 210], poll: 20,
+      control: 850, prepare: 700, downloadStart: 350,
+      prepareRetryDelays: scenario === "network evidence" ? [] : [140, 170, 210], poll: 20,
       resumeRows: [{ providerId: "A", title: input.title }, { title: "Spring Water Meditation", createdAt: "2026-01-02 03:04:05" }],
     });
     const first = { version: "A", id: input.requestId + ":A", title: input.title, sample: 100 };
     const second = { version: "B", id: input.requestId + ":B", title: input.alternateTitle, sample: 200 };
+    if (scenario === "network evidence") {
+      await assert.rejects(run, error => {
+        assert.equal(error.message, "SUNO_CN_WAV_PROVIDER_TIMEOUT_B");
+        assert.equal(error.wav.network.requests, 2);
+        assert.equal(error.wav.network.lastHttpErrorStatus, 503);
+        assert.equal(error.wav.network.lastBrowserError, "ERR_TIMED_OUT");
+        assert.equal(error.wav.network.failedRequests, 1);
+        return true;
+      });
+      assert.deepEqual(saved, [first]);
+      return;
+    }
     if (scenario === "A blocked" || scenario === "both blocked") {
       await assert.rejects(run, { message: scenario === "A blocked" ? "SUNO_CN_WAV_PROVIDER_TIMEOUT_A" : "SUNO_CN_WAV_PROVIDER_TIMEOUT_AB" });
       assert.deepEqual(saved, scenario === "A blocked" ? [second] : []);
@@ -160,6 +300,10 @@ for (const scenario of ["retry", "reload recovers", "A blocked", "both blocked",
       await run;
       assert.deepEqual(saved, [first, second]);
       assert.deepEqual(context.pages(), [page]);
+      if (scenario === "menu hydration") {
+        assert.equal(trace.includes("clicked-too-early:B"), false);
+        assert.ok(trace.indexOf("menu-ready:B") < trace.indexOf("request:B:1"));
+      }
     }
     assert.equal(documents, ["stalled", "still stalled", "exhausted", "reload recovers", "retry"].includes(scenario) ? 2
       : scenario === "cross-version" ? 3 : 1);
@@ -240,6 +384,32 @@ test("苏诺之音文生音乐在 B 版改名失败前保存原曲检查点，�
   ]);
 });
 
+
+test("Suno downloads from the live pair when the title and timestamp cannot identify either row after reopening", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const context = await browser.newContext({ acceptDownloads: true });
+  let documents = 0;
+  await context.route("**/*", route => {
+    if (route.request().url() !== sunoCnOrigin + "/home/") return route.abort();
+    documents++;
+    return route.fulfill({ contentType: "text/html; charset=utf-8", body: html.replace("SCENARIO", "text-rename-partial") });
+  });
+  const page = await context.newPage();
+  const title = "Spring Water Meditation", requestId = randomUUID();
+  const saved = [], charged = [];
+  await runSunoCnBrowser(page, { requestId, accountId: randomUUID(), artistId: randomUUID(), mode: "custom",
+    creationMode: "text", title, alternateTitle: title, inspiration: "五音助眠", style: "五音助眠", lyrics: "", instrumental: true }, {
+    guard: () => {}, step: () => {}, validateAudio: () => {}, beforeCharge: kind => charged.push(kind),
+    identify: (_ids, rows) => assert.equal(rows, undefined),
+    saveWave: async (version, id, file) => saved.push([version, id, (await fs.readFile(await file.path())).readInt16LE(44)]),
+    approveCover: () => assert.fail("Unexpected cover request"), generateCover: () => assert.fail("Unexpected cover work"),
+  }, { prepareOnly: true, downloadPinnedRowsIfNeeded: true, control: 1200, generation: 2000, lyricPreflight: 80,
+    prepare: 1600, downloadStart: 750, poll: 25 });
+  assert.equal(documents, 1);
+  assert.deepEqual(charged, ["generation"]);
+  assert.deepEqual(saved, [["A", requestId + ":A", 100], ["B", requestId + ":B", 200]]);
+});
 
 for (const scenario of ["recovers", "exhausts", "identity changes"]) {
   test(`苏诺之音原 WAV 菜单重试 ${scenario}`, { timeout: 15_000 }, async t => {
@@ -330,6 +500,54 @@ for (const scenario of ["recovers", "exhausts", "identity changes"]) {
   });
 }
 
+for (const scenario of ["显示时长", "新版时间节点", "同名同秒"]) {
+  test(`苏诺之音按创作时间续取原 WAV ${scenario}`, { timeout: 12_000 }, async t => {
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const context = await browser.newContext({ acceptDownloads: true });
+    const createdAt = "2026-12-05 16:02:29";
+    const body = html.replace("SCENARIO", "default").replace("</script>", `
+      const variant = ${JSON.stringify(scenario)};
+      const originals = [['B','戏中醉不归','03:57'],['A','油彩印成章','04:12']].map(([id,title,duration]) => {
+        const row = song(id,title,${JSON.stringify(createdAt)} + ' · ' + duration);
+        if (variant === '新版时间节点') {
+          const content = row.querySelector('.song-meta');
+          content.className = 'song-content';
+          const time = document.createElement('time');
+          time.textContent = content.textContent;
+          content.replaceChildren(time);
+        }
+        return row;
+      });
+      const other = song('B','油彩印成章', variant === '同名同秒' ? ${JSON.stringify(createdAt)} + ' · 04:45' : '2026-12-05 15:58:49 · 04:12');
+      if (variant === '同名同秒') other.querySelector('.icon-more').remove();
+      list.replaceChildren(other,...originals);
+    </script>`);
+    await context.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+      ? route.fulfill({ contentType: "text/html; charset=utf-8", body }) : route.abort());
+    const page = await context.newPage();
+    const saved = [];
+    const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom",
+      title: "油彩印成章", alternateTitle: "戏中醉不归", style: "国风戏腔", lyrics: "", instrumental: true };
+    const run = runSunoCnBrowser(page, input, {
+      guard: () => {}, step: () => {}, validateAudio: () => {},
+      beforeGeneration: () => assert.fail("Recovery must not start another generation"),
+      beforeCharge: () => assert.fail("Recovery must not charge generation credits"),
+      identify: () => assert.fail("Recovery must use the saved original pair"),
+      approveCover: () => assert.fail("Recovery does not request cover credits"), generateCover: () => {},
+      saveWave: async (version, _id, file) => saved.push([version, (await fs.readFile(await file.path())).readInt16LE(44)]),
+    }, { control: 1200, prepare: 1800, downloadStart: 700, poll: 25,
+      resumeRows: [{ title: input.title, createdAt }, { title: input.alternateTitle, createdAt: `${createdAt} · 03:57` }] });
+    if (scenario === "同名同秒") {
+      await assert.rejects(run, { message: "SUNO_CN_WAV_RECOVERY_MATCH_COUNT_A_2" });
+      assert.deepEqual(saved, []);
+    } else {
+      await run;
+      assert.deepEqual(saved, [["A", 100], ["B", 200]]);
+    }
+  });
+}
+
 test("苏诺之音续取拒绝将同一条官网作品用于 A、B 两版", { timeout: 10_000 }, async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
@@ -394,6 +612,90 @@ test("苏诺之音收到歌词原稿后沿用平台校验稿确认", async t => 
   assert.ok(receipts.length);
   for (const pair of receipts) assert.deepEqual(pair, ["A", "B"]);
 });
+
+test("苏诺原 WAV 关闭挡住下载菜单的限时免费大礼包并继续下载原作品", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const context = await browser.newContext({ acceptDownloads: true });
+  const body = html.replace("SCENARIO", "default").replace("</script>", `
+    let offered = false;
+    byId('create').onclick = () => {
+      log('generated');
+      const title = byId('title').value;
+      list.prepend(song('A', title, createdAt), song('B', title, createdAt));
+    };
+    document.addEventListener('click', event => {
+      if (offered || !event.target.closest('.icon-more')) return;
+      offered = true;
+      const overlay = document.createElement('div');
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:2200;background:#0008;display:grid;place-items:center';
+      overlay.innerHTML = '<section><h2>🎁 限时免费大礼包</h2><button aria-label="关闭此对话框">×</button><button>0 元领取大礼包</button></section>';
+      overlay.querySelector('[aria-label]').onclick = () => { log('gift-closed'); popup.hidden = true; overlay.remove(); };
+      overlay.querySelector('button:last-child').onclick = () => log('gift-claimed');
+      document.body.append(overlay);
+    });
+  </script>`);
+  await context.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+    ? route.fulfill({ contentType: "text/html; charset=utf-8", body }) : route.abort());
+  const page = await context.newPage();
+  const traces = [], saved = [];
+  page.on("console", message => {
+    if (message.text().startsWith("fixture:")) traces.push(JSON.parse(message.text().slice(8)));
+  });
+  await runSunoCnBrowser(page, {
+    requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom",
+    title: "窗边的灯", instrumental: true, style: "安静", lyrics: "",
+  }, {
+    guard: () => {}, step: () => {}, beforeCharge: () => {}, identify: (_ids, rows) => assert.equal(rows, undefined),
+    approveCover: () => assert.fail("Unexpected cover approval"), generateCover: () => {},
+    saveWave: async (version, _id, file) => saved.push([version, (await fs.readFile(await file.path())).readInt16LE(44)]),
+  }, { prepareOnly: true, downloadPinnedRowsIfNeeded: true, control: 1100, generation: 2000, lyricPreflight: 80, prepare: 1800, poll: 20 });
+  assert.deepEqual(saved, [["A", 100], ["B", 200]]);
+  assert.equal(traces.filter(event => event === "gift-closed").length, 1);
+  assert.equal(traces.includes("gift-claimed"), false);
+  assert.equal(traces.filter(event => event === "generated").length, 1);
+});
+
+for (const when of ["open", "generating"]) {
+  test(`苏诺之音关闭活动优惠券 ${when}`, async t => {
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const body = html.replace("SCENARIO", "default").replace("</script>", `
+      function offerVoucher() {
+        const overlay = document.createElement("div");
+        overlay.style.cssText = "position:fixed;inset:0;z-index:2156;background:#0008;display:grid;place-items:center";
+        overlay.innerHTML = '<div role="dialog" aria-modal="true" aria-label="限时权益优惠券"><header><span role="heading" aria-level="2">限时权益优惠券</span><button aria-label="关闭此对话框">×</button></header><button>立即免费领取</button></div>';
+        overlay.querySelector("header button").onclick = () => { log("voucher-closed"); overlay.remove(); };
+        overlay.querySelector("div > button").onclick = () => log("voucher-claimed");
+        document.body.append(overlay);
+      }
+      if (${JSON.stringify(when)} === "open") offerVoucher();
+      else byId("create").addEventListener("click", () => setTimeout(offerVoucher, 50));
+    </script>`);
+    await context.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+      ? route.fulfill({ contentType: "text/html; charset=utf-8", body })
+      : route.abort());
+    const page = await context.newPage();
+    const traces = [], charges = [], receipts = [];
+    page.on("console", message => {
+      if (message.text().startsWith("fixture:")) traces.push(JSON.parse(message.text().slice(8)));
+    });
+    await runSunoCnBrowser(page, {
+      requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom",
+      title: "窗边的灯", instrumental: true, style: "安静", lyrics: "",
+    }, {
+      guard: () => {}, step: () => {}, beforeCharge: kind => charges.push(kind),
+      identify: (_ids, rows) => receipts.push(rows.map(row => row.providerId)),
+      approveCover: () => assert.fail("preparing the receipt must not request a cover"),
+      saveWave: () => assert.fail("preparing the receipt must not download a WAV"),
+    }, { prepareOnly: true, control: 1500, generation: 2000, lyricPreflight: 100, poll: 25 });
+    assert.equal(traces.filter(event => event === "voucher-closed").length, 1);
+    assert.equal(traces.includes("voucher-claimed"), false);
+    assert.deepEqual(charges, ["generation"]);
+    assert.deepEqual(receipts.at(-1), ["A", "B"]);
+  });
+}
 
 for (const scenario of ["clears", "times out", "stops", "ignores a song title"]) {
   test(`苏诺之音 existing generation ${scenario}`, async t => {

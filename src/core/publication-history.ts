@@ -13,6 +13,7 @@ import { externalTmeReceipts } from "./external-tme-receipt";
 import { fanqieUploadHistory } from "./fanqie-publication-history";
 import { fanqieFileWorkIdSource, fanqiePlanWorkIdSource, fanqieUserWorkIdSource, readFanqieWorkIdMappings, resolvedFanqieWorkId } from "./fanqie-work-id-backfill";
 import { miguUploadHistory } from "./migu-publication-history";
+import { qishuiStudioUploadHistory } from "./qishui-studio";
 import type { Studio } from "./studio";
 
 const pageSize = 50;
@@ -394,6 +395,12 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
         promptRef: { workId: job.workId, runId, accountId: job.accountId, singer: label(job.credits?.performer) },
         uploaded: timestamp(job.submittedAt, "recorded"),
       }, job.submittedAt);
+    }
+    for (const receipt of qishuiStudioUploadHistory(repo, query.accountId)) {
+      record("qishui", `studio:${receipt.accountId}:${receipt.requestId}`, {
+        title: receipt.title, accountId: receipt.accountId, status: "reviewing", source: "platform",
+        promptEngine: receipt.promptEngine, uploaded: timestamp(receipt.at, "recorded"),
+      }, receipt.at);
     }
     endPhase("qishui.receipt-map", phaseStarted);
     endPhase("qishui", qishuiStartedAt);

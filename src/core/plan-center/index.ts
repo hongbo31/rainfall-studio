@@ -16,10 +16,10 @@ import { dueTimes } from './schedule';
 import {providerPlanProof} from '../provider-plan-text';
 import {ProviderTextJobSchema} from '../../shared/provider-text';
 import {authorizeGraphPlanExecution,freezePlanWorkflow,planMusicLyricsFormatKey,planMusicUsesLyricInput,planWorkflowIssue,planWorkflowMusicIssue,refreshPlanArtist,verifiedPlanLyrics,withWorkflowMusicInputs} from '../plan-workflow';
-import {isLocalPublicationWorkflow,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
+import {isLocalPublicationWorkflow,isQishuiStudioWorkflow,qishuiStudioUsesLyrics,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
 import {workflowBrowserMusic} from '../../shared/plan-workflow-fields';
 import {readSunoBrowserReceipt} from '../../shared/plan-pule';
-import {structuredLyricsFormat} from '../../shared/pule-browser';
+import {structuredLyricsFormat,sunoWavIdentityMissing} from '../../shared/pule-browser';
 import {readWorkflowPublication} from '../plan-workflow-publication';
 export { isLegacyOwned } from './storage';
 
@@ -336,7 +336,7 @@ export class PlanCenterService {
     const routeIssue=workflowIssue??planRouteIssue(this.repo,plan);if(routeIssue)plan={...plan,needsConfiguration:[routeIssue,...plan.needsConfiguration]};
     let downloadFolders: PlanCenterRun['downloadFolders'];
     try {
-      if(!local&&!workflowIssue){
+      if(!local&&!workflowIssue&&!isQishuiStudioWorkflow(plan.workflow?.graph)){
         downloadFolders = this.options.prepareDownloads?.(plan);
         if(plan.workflow?.graph&&!downloadFolders?.length)throw Error('DOWNLOAD_ROOT_REQUIRED');
       }
@@ -408,6 +408,8 @@ export class PlanCenterService {
     });
   }
   private stages(plan:PlanCenterPlan):PlanCenterStage[] {
+    if(isQishuiStudioWorkflow(plan.workflow?.graph))
+      return qishuiStudioUsesLyrics(plan.workflow?.graph)?['lyric_write','music_submit']:['music_submit'];
     if(plan.workflow)return ['lyric_write','music_submit','music_assets',...(plan.outputs.cover?['cover' as const]:[]),'materials'];
     if(plan.material.source==='creation')return [...(plan.outputs.music?['music_submit' as const,'music_assets' as const]:[]),...(plan.outputs.cover?['cover' as const]:[]),'materials'];
     if(plan.material.source==='pule_prompt')return ['music_submit','music_assets','cover','materials'];
@@ -417,7 +419,18 @@ export class PlanCenterService {
   private stageGate(run:PlanCenterRun,item:PlanCenterItem,stage:PlanCenterStage):{state:string;reason?:string} {
     const profileIssue=frozenRouteIssue(this.repo,run.snapshot);if(profileIssue)return{state:'blocked',reason:profileIssue};
     const configurationIssue=run.snapshot.needsConfiguration[0];
-    if(configurationIssue)return {state:'blocked',reason:run.snapshot.routing||configurationIssue.startsWith('DOWNLOAD_')?configurationIssue:'LEGACY_CONFIGURATION_REQUIRED'};
+    const qishuiStudio=isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
+    if(configurationIssue)return {state:'blocked',reason:qishuiStudio||run.snapshot.routing||configurationIssue.startsWith('DOWNLOAD_')?configurationIssue:'LEGACY_CONFIGURATION_REQUIRED'};
+    if(qishuiStudio){
+      const plan=run.snapshot, issue=planWorkflowIssue(this.repo,plan,'run');
+      if(issue)return {state:'blocked',reason:issue};
+      if(!plan.authorization.music||!plan.music.consent)return {state:'blocked',reason:'MUSIC_GRANT_REQUIRED'};
+      if(stage==='lyric_write'&&(!plan.authorization.text||!plan.text.consent))return {state:'blocked',reason:'TEXT_AUTHORIZATION_REQUIRED'};
+      if(item.ordinal>1&&this.store.all('item',{field:'runId',values:[run.id]}).some(previous=>
+        previous.ordinal<item.ordinal&&previous.state!=='completed'))
+        return {state:'waiting_workflow',reason:'PREVIOUS_WORKFLOW_PENDING'};
+      return {state:'ready'};
+    }
     if(stage==='dot'&&run.snapshot.material.source==='manual')return {state:'waiting_materials',reason:'MANUAL_MATERIAL_REQUIRED'};
     const cap=names[stage];
     if(cap&&!this.capabilities()[cap].available)return {state:stage==='dot'?'waiting_external_dot':'blocked',reason:this.capabilities()[cap].reason};
@@ -426,8 +439,10 @@ export class PlanCenterService {
     if(stage==='lyric_write'){
       const plan=run.snapshot, issue=planWorkflowIssue(this.repo,plan,'run');
       if(issue)return {state:'blocked',reason:issue};
+      const canContinueAfterMissingWav=workflowBrowserMusic(plan.workflow)?.provider==='suno_cn';
       if(plan.workflow?.graph&&item.ordinal>1&&this.store.all('item',{field:'runId',values:[run.id]}).some(previous=>
-        previous.ordinal<item.ordinal&&!['completed','waiting_publication'].includes(previous.state)))
+        previous.ordinal<item.ordinal&&!['completed','waiting_publication'].includes(previous.state)&&
+        !(canContinueAfterMissingWav&&previous.state==='failed'&&previous.reason===sunoWavIdentityMissing)))
         return {state:'waiting_workflow',reason:'PREVIOUS_WORKFLOW_PENDING'};
       if(!plan.authorization.text||!plan.text.consent)return {state:'blocked',reason:'TEXT_AUTHORIZATION_REQUIRED'};
       if(!(plan.routeSnapshot?.music.channel==='pule'||plan.routeSnapshot?.music.capability==='music_browser')||!plan.authorization.music||!plan.music.consent||plan.music.creditPolicy?.mode!=='uncapped_existing_credits')
@@ -631,7 +646,7 @@ export class PlanCenterService {
       return resumed;
     });
   }
-  retry(input:z.input<typeof PlanCenterRetrySchema>) {
+  retry(input:z.input<typeof PlanCenterRetrySchema>, withSunoWavEvidence=false) {
     const p=PlanCenterRetrySchema.parse(input);
     return this.repo.transaction(()=>{
       const attempt=this.store.get('stage',p.attemptId);if(!attempt)throw Error('NOT_FOUND');
@@ -661,7 +676,15 @@ export class PlanCenterService {
         if(!child?.managedMusic||binding?.childRunId!==child.id||child.managedStopped||child.state==='unknown'||child.paused)throw Error('MANAGED_MUSIC_RESUME_REQUIRED');
         const resumed=this.store.put('stage',{...attempt,state:'dispatching',reason:undefined,updatedAt:this.now()});this.refresh(run.id);return resumed;
       }
-      const limit=attempt.stage==='text_score'?run.snapshot.text.maxScoreRetries+1:3;if(attempt.ordinal>=limit)throw Error('RETRY_LIMIT');
+      const limit=attempt.stage==='text_score'?run.snapshot.text.maxScoreRetries+1:3;
+      if(attempt.ordinal>=limit&&!(withSunoWavEvidence&&attempt.stage==='music_assets'&&attempt.reason===sunoWavIdentityMissing))
+        throw Error('RETRY_LIMIT');
+      if(run.state==='failed'&&isQishuiStudioWorkflow(run.snapshot.workflow?.graph)){
+        if(run.source==='publication_task')throw Error('PLAN_TASK_OWNED_RUN');
+        if(item.state!=='failed')throw Error('RUN_TERMINAL');
+        if(this.hasActiveRun(run.planId))throw Error('ACTIVE_RUN');
+        this.store.put('run',{...run,state:'running',reason:undefined,updatedAt:this.now()});
+      }
       const next=this.newAttempt(run,item,attempt.stage,attempt.ordinal+1);
       if(attempt.stage==='music_submit'&&planMusicUsesLyricInput(run,item))
         this.repo.save('settings',{id:planMusicLyricsFormatKey(next.id),value:structuredLyricsFormat});
@@ -776,9 +799,18 @@ export class PlanCenterService {
     if(isLocalPublicationWorkflow(run.snapshot.workflow?.graph))return;
     const workflowPublishes=run.snapshot.authorization.publish&&workflowPublicationPlatforms(run.snapshot.workflow?.graph).length>0;
     const workflowPublication=workflowPublishes?readWorkflowPublication(this.repo,run.id):undefined;
+    const qishuiStudio=isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
+    if(qishuiStudio)items.sort((left,right)=>left.ordinal-right.ordinal);
     const required=this.stages(run.snapshot);
     let complete=0,blocked=false,waiting=false,blockedReason:string|undefined;
+    let missingSunoWav=false,hasOtherWork=false;
+    let qishuiFailure:PlanCenterStageAttempt|undefined;
     for(const item of items) {
+      if(qishuiFailure){
+        if(item.state!=='completed'&&item.state!=='stopped')
+          this.store.put('item',{...item,state:'stopped',reason:undefined,updatedAt:now});
+        continue;
+      }
       const next=required.find(s=>!stages.some(a=>a.itemId===item.id&&a.stage===s&&a.state==='succeeded'));
       if(!next) {
         if(workflowPublishes&&workflowPublication?.state!=='completed'){
@@ -800,20 +832,27 @@ export class PlanCenterService {
         continue;
       }
       const attempt=stages.filter(a=>a.itemId===item.id&&a.stage===next).at(-1),gate=attempt?{state:attempt.state==='dispatching'?'running':attempt.state,reason:attempt.reason}:this.stageGate(run,item,next);
-      if(['blocked','failed','not_found','unknown'].includes(gate.state)) {blocked=true;blockedReason??=gate.reason;}
+      // Preserve the failed song's receipt. Restart reconciliation still gets a chance to recover a saved result.
+      if(qishuiStudio&&attempt&&(['failed','not_found'].includes(attempt.state)||
+        attempt.state==='unknown'&&attempt.reason!=='RESTART_RECONCILE_REQUIRED'))qishuiFailure=attempt;
+      else if(next==='music_assets'&&gate.state==='failed'&&gate.reason===sunoWavIdentityMissing) missingSunoWav=true;
+      else if(['blocked','failed','not_found','unknown'].includes(gate.state)) {blocked=true;blockedReason??=gate.reason;}
+      else if(['ready','running','waiting'].includes(gate.state)) hasOtherWork=true;
       waiting ||= gate.state.startsWith('waiting');
       this.store.put('item',{...item,...gate,updatedAt:now});
     }
     const latestFailure=stages.filter(attempt=>['failed','unknown'].includes(attempt.state)&&attempt.reason)
       .sort((left,right)=>Date.parse(left.updatedAt)-Date.parse(right.updatedAt)).at(-1);
     const hasNewFailure=!!latestFailure&&(!run.lastFailureAt||Date.parse(latestFailure.updatedAt)>=Date.parse(run.lastFailureAt));
-    this.store.put('run',{...run,state:complete===items.length?'completed':workflowPublication?.state==='failed'?'failed':blocked?'blocked':waiting?'waiting':'running',
-      ...(blockedReason?{reason:blockedReason}:{}),
+    if(missingSunoWav&&!hasOtherWork){blocked=true;blockedReason??=sunoWavIdentityMissing;}
+    this.store.put('run',{...run,state:qishuiFailure?'failed':complete===items.length?'completed':workflowPublication?.state==='failed'?'failed':blocked?'blocked':waiting?'waiting':'running',
+      ...(qishuiFailure||blockedReason||run.reason===sunoWavIdentityMissing?{reason:qishuiFailure?.reason??blockedReason}:{}),
       ...(hasNewFailure?{lastFailureReason:latestFailure!.reason,lastFailureAt:latestFailure!.updatedAt}:{}),updatedAt:now});
   }
   private recover() {
     this.repo.transaction(()=>{
-      const ids=new Set(this.store.activeRunsInInsertionOrder().filter(run=>run.state==='stopping'&&run.stopRequested).map(run=>run.id));
+      const ids=new Set(this.store.activeRunsInInsertionOrder().filter(run=>run.state==='stopping'&&run.stopRequested||
+        run.state==='blocked'&&!run.stopRequested&&isQishuiStudioWorkflow(run.snapshot.workflow?.graph)).map(run=>run.id));
       const stages=this.store.all('stage',{field:'state',values:['dispatching','unknown']})
         .filter(a=>a.state==='dispatching'?a.stage!=='lyric_write':a.stage==='music_submit');
       const owners=new Map(this.store.getMany('run',stages.map(a=>a.runId)).map(run=>[run.id,run]));

@@ -80,7 +80,7 @@ const call=async(method:string,input:any={})=>{
    return result;
   }
   const tasks=w.ui.historyFixture?[{task:publicationTask,run:largeHistory[0]},{task:historyTaskB,run:largeHistory.at(-1)}]:
-   [{task:publicationTask,run}];
+   [{task:w.ui.updatedTask??publicationTask,run}];
   return {tasks,plans:[plan],total:tasks.length,page:1,pageSize:50};
  }
  if(method==='publicationTasks.progress'&&w.ui.statusFixture){
@@ -95,6 +95,14 @@ const call=async(method:string,input:any={})=>{
   }
   return result;
  }
+ if(method==='publicationTasks.progress')return [{planId:plan.id,title:plan.title,state:'completed',items:[]}];
+ if(method==='publicationTasks.togglePlan'){
+  w.ui.calls.push({method,input});
+  const current:PublicationTask=w.ui.updatedTask??publicationTask;
+  if(input.id!==current.id||input.planId!==plan.id||input.expectedRevision!==current.revision)throw Error('REVISION_CONFLICT');
+  w.ui.updatedTask={...current,revision:current.revision+1,disabledPlanIds:input.enabled?[]:[plan.id]};
+  return w.ui.updatedTask;
+ }
  if(['publicationTasks.plans','publicationTasks.plansByIds','publicationTasks.plansPage','publicationTasks.save'].includes(method))w.ui.calls.push({kind:'task-editor',method,input});
  const availableOptions=w.ui.dropLinkedPlan?planOptions.filter(option=>option.id!==plan.id):planOptions;
  if(method==='publicationTasks.plans')return availableOptions;
@@ -102,7 +110,8 @@ const call=async(method:string,input:any={})=>{
  if(method==='publicationTasks.plansPage'){
   if(w.ui.failNextPlanPage){w.ui.failNextPlanPage=false;throw Error('选择计划读取失败');}
   const query=(input.query??'').trim().toLocaleLowerCase(),pageSize=input.pageSize??50;
-  const matching=availableOptions.filter(option=>[option.title,option.artistName,option.id].some(value=>value.toLocaleLowerCase().includes(query)));
+  const matching=availableOptions.filter(option=>[option.title,option.artistName,option.id].some(value=>value.toLocaleLowerCase().includes(query))&&
+   (!input.platform||input.platform===(option.id===planOptions[119].id?'fanqie':'qqmusic')));
   const page=Math.min(input.page??1,Math.max(1,Math.ceil(matching.length/pageSize)));
   return {plans:matching.slice((page-1)*pageSize,page*pageSize),page,total:matching.length,pageSize};
  }

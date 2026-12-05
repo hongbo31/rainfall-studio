@@ -310,3 +310,29 @@ test("prunes Fanqie trace rows and expires only owned screenshots", async () => 
   assert.deepEqual(rows.map(row => row.sequence), [2]);
   await assert.rejects(fs.access(screenshotFile));
 });
+
+test("diagnostic sweeps expire browser failure pairs at the Beijing date boundary", async () => {
+  const dataRoot = path.join(temporaryRoot, "automation-retention-data");
+  const diagnostics = path.join(dataRoot, "diagnostics", "automation");
+  const now = Date.parse("2026-12-05T06:00:00.000Z");
+  await fs.mkdir(diagnostics, { recursive: true });
+
+  async function writeFailure(id, at, modificationTime) {
+    const files = [path.join(diagnostics, id + ".json"), path.join(diagnostics, id + ".png")];
+    await fs.writeFile(files[0], JSON.stringify({ id, platform: "suno_cn", at, step: "rename", hasScreenshot: true }));
+    await fs.writeFile(files[1], "synthetic screenshot");
+    for (const file of files) await fs.utimes(file, modificationTime, modificationTime);
+    return files;
+  }
+
+  const old = await writeFailure("62b4d9b5-6ad2-439f-9143-2e1fdc4c527a",
+    "2026-11-28T15:59:59.999Z", new Date(now));
+  const retained = await writeFailure("2f04e250-8194-425e-906d-568b82411cb8",
+    "2026-11-28T16:00:00.000Z", new Date("2026-11-26T00:00:00.000Z"));
+
+  const later = await cleanupExpiredDiagnostics(dataRoot, now);
+  assert.equal(later.deleted, 2);
+  assert.equal(later.failures, 0);
+  for (const file of old) await assert.rejects(fs.access(file), { code: "ENOENT" });
+  for (const file of retained) await fs.access(file);
+});

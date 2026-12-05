@@ -118,7 +118,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   await page.addScriptTag({ content: renderer.outputFiles.find(file => file.path.endsWith(".js")).text });
   await page.getByRole("button", { name: "配置中心", exact: true }).click();
   const tabs = page.getByRole("tablist", { name: "配置分类" }).getByRole("tab");
-  await expect(tabs).toHaveText(["模型 API", "提示词管理", "下载目录", "诊断与历史", "外观"]);
+  await expect(tabs).toHaveText(["模型 API", "提示词管理", "下载目录", "浏览器自动化", "外观", "客户端更新"]);
   await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
   await page.getByRole("button", { name: "账号管理", exact: true }).click();
 
@@ -360,4 +360,83 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect(studio.get("artists", secondArtist.id).accountId).toBeUndefined();
   expect((await call("platformConfig.list")).find(row => row.target === "fanqie").accountId).toBeNull();
   expect((await call("downloadArchive.read")).accountId).toBeNull();
+});
+
+test("Qishui lists style names and edits or creates templates in a right-side dialog without artist management", async t => {
+  const qishui = { id: randomUUID(), name: "汽水原账号", provider: "qishui" };
+  const otherQishui = { id: randomUUID(), name: "汽水另一账号", provider: "qishui" };
+  const templates = new Map([[qishui.id, [{ id: qishui.id, name: "原有模版", isDefault: true, settings: {
+    accountId: qishui.id, promptTemplateId: null, songType: "instrumental", region: "china", artistLink: "none", voice: "male",
+  } }]]]);
+  const { outputFiles } = await build({
+    stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
+      import React from "react";
+      import { createRoot } from "react-dom/client";
+      import { Context } from "./src/renderer/context";
+      import PlatformAccounts from "./src/renderer/pages/PlatformAccounts";
+      import "./src/renderer/account-style.css";
+      window.renderAccounts = (accounts, artists) => {
+        const call = window.fixtureCall;
+        window.rainfall = { call: async (method, input) => ({ ok: true, value: await call(method, input) }) };
+        createRoot(document.body).render(<Context.Provider value={{
+          data: { accounts, accountLocalArtists: artists, mode: "production" }, runtime: {}, call, notify: () => {}
+        }}><PlatformAccounts initialProvider="qishui" /></Context.Provider>);
+      };
+    ` }, bundle: true, write: false, outdir: "build",
+  });
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.exposeFunction("fixtureCall", (method, input) => {
+    if (method === "qishui.studio.styles.list") return templates.get(input.accountId) ?? [];
+    if (method === "qishui.studio.styles.save") {
+      const { accountId, templateId, name, ...settings } = input;
+      const previous = templates.get(accountId) ?? [];
+      const index = previous.findIndex(row => row.id === templateId);
+      const saved = { id: templateId ?? randomUUID(), name, isDefault: index === 0 || !previous.length,
+        settings: { accountId, ...settings } };
+      templates.set(accountId, index < 0 ? [...previous, saved] : previous.map((row, i) => i === index ? saved : row));
+      return saved;
+    }
+    if (method === "accountSession.status") return { opened: false };
+    if (method === "promptLibrary.list") return [];
+    throw Error(method);
+  });
+  await page.addStyleTag({ content: outputFiles.find(file => file.path.endsWith(".css")).text });
+  await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js")).text });
+  await page.evaluate(({ accounts, artists }) => window.renderAccounts(accounts, artists), {
+    accounts: [qishui, otherQishui], artists: [{ id: randomUUID(), name: "汽水原有艺人", accountId: qishui.id }],
+  });
+  const accountList = page.getByRole("region", { name: "平台账号列表" });
+  await accountList.getByRole("button", { name: qishui.name, exact: true }).click();
+  const promptPanel = page.getByRole("region", { name: "风格模版", exact: true });
+  await expect(page.getByRole("region", { name: "艺人信息", exact: true })).toHaveCount(0);
+  await expect(page.getByText("管理艺人", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("汽水原有艺人", { exact: true })).toHaveCount(0);
+  await expect(promptPanel.getByRole("heading", { name: "风格模版", exact: true })).toBeVisible();
+  await expect(promptPanel.getByRole("combobox")).toHaveCount(0);
+  const edit = promptPanel.getByRole("button", { name: "编辑 原有模版", exact: true });
+  await edit.click();
+  const editor = page.getByRole("dialog", { name: "编辑风格模版" });
+  await expect(editor.getByRole("combobox", { name: "创作类型", exact: true })).toHaveValue("instrumental");
+  const bounds = await editor.boundingBox();
+  expect(bounds.x).toBeGreaterThan(0);
+  expect(Math.abs(bounds.x + bounds.width - page.viewportSize().width)).toBeLessThanOrEqual(1);
+  const region = editor.getByRole("combobox", { name: "发行范围", exact: true });
+  await region.selectOption("mainland");
+  await editor.getByRole("button", { name: "保存模版" }).click();
+  await expect(editor).toHaveCount(0);
+  await expect.poll(() => templates.get(qishui.id)[0].settings.region).toBe("mainland");
+  const add = promptPanel.getByRole("button", { name: "新增模版", exact: true });
+  await add.click();
+  const creator = page.getByRole("dialog", { name: "新增风格模版" });
+  await creator.getByLabel("模版名称").fill("新的风格");
+  await creator.getByRole("button", { name: "保存模版" }).click();
+  await expect(creator).toHaveCount(0);
+  await expect(promptPanel.getByText("新的风格", { exact: true })).toBeVisible();
+  await accountList.getByRole("button", { name: otherQishui.name, exact: true }).click();
+  await expect(promptPanel.getByText("暂无风格模版")).toBeVisible();
+  await accountList.getByRole("button", { name: qishui.name, exact: true }).click();
+  await edit.click();
+  await expect(region).toHaveValue("mainland");
 });

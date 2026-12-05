@@ -77,10 +77,11 @@ import {createUnifiedPublishBroker,createTmeAiTransportProvider} from './tme/uni
 import {externalReceiptBarrier,persistExternalReceiptBarrier,persistExternalReceiptStop} from './tme/external-receipt-barrier';
 import {installNativeDiagnostics} from './native-diagnostics';
 import {createAppUpdater} from './app-updater';
+import {createElectronDeltaFetcher, prepareAppUpdateDelta} from './app-update-delta';
 import type {AppUpdateStatus} from '../shared/app-update';
 import {cleanupExpiredDiagnostics} from './diagnostic-retention';
 import { createAutomationBrowserSettings } from './automation-browser-settings';
-import { automationScreenshotFile, captureAutomationFailure, listAutomationFailures } from './automation-diagnostics';
+import { automationScreenshotFile, captureAutomationFailure, listAutomationFailures, readAutomationFailureHistory } from './automation-diagnostics';
 import {cleanupExpiredCrashReports} from './runtime-artifact-retention';
 import {sweepPreparedRetention} from './fanqie/prepared-retention';
 import {schedulePreparedRetention} from './fanqie/prepared-retention-schedule';
@@ -91,7 +92,7 @@ import { DownloadArchiveRevisionSchema, downloadArchiveErrors, isConfiguredDownl
 import { defaultFanqieAccountId } from '../shared/platform-accounts';
 import {createProviderTextBroker} from './provider-text';
 import {createMaterialWorkbenchBroker} from './material-workbench';
-import {createPlanCoverImageRunner} from './plan-cover-image';
+import {createPlanCoverImageRunner, resizeCover} from './plan-cover-image';
 import {createPlatformImageGenerator} from './platform-image';
 import {platformImageFailure} from '../shared/platform-image';
 import {pathToFileURL} from 'node:url';
@@ -101,6 +102,10 @@ import {qishuiPublishUrl,QishuiReleaseSchema} from '../shared/qishui';
 import {QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptSchema} from '../shared/qishui';
 import {PlanWorkflowQishuiSubmittedSchema,type PlanWorkflowQishuiJob} from '../shared/plan-workflow-publication';
 import {QishuiFlow} from './qishui-flow';
+import { QishuiStudio, type QishuiPlanExecution } from "./qishui-studio";
+import { qishuiStudioSchemas, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
+import type { PlanCenterRun } from "../shared/plan-center";
+import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
 import {setQishuiWindowMode} from './qishui-browser-window';
 const offlineAcceptance=offlineAcceptanceEnabled();
 const performanceHeadless=offlineAcceptance&&process.argv.includes('--rainfall-perf-headless');
@@ -408,6 +413,7 @@ function invalidateMusicBrowserJobs(code?: string) {
   puleJobs.invalidate(code);
   sunoCnJobs.invalidate(code);
   planPuleRunner.invalidate();
+  qishuiStudio.invalidate();
   void accountBrowsers.closeTaskWindows().catch(()=>undefined);
 }
 async function miguAction(method: string, input: any): Promise<RpcResult> {
@@ -423,6 +429,130 @@ async function miguAction(method: string, input: any): Promise<RpcResult> {
   throw Error("METHOD_NOT_ALLOWED");
 }
 const qishuiFlow = new QishuiFlow(root);
+const qishuiStudio = new QishuiStudio(root, async checkpoint => {
+  const result = await rpc("internal.qishui.studio.checkpoint", checkpoint);
+  if (!result.ok) throw Error(result.error.code);
+});
+
+function qishuiStudioWorkspaceGuard() {
+  const generation = coreGeneration;
+  return () => {
+    if (offlineAcceptance || mode !== "production" || switching || closing || generation !== coreGeneration)
+      throw Error("WORKSPACE_CHANGED");
+  };
+}
+
+async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudioSettings, guard: () => void,
+  plan?: QishuiPlanExecution): Promise<QishuiStudioRun> {
+  const { accountId, requestId } = input;
+  guard();
+  const current = qishuiStudio.status(accountId);
+  if (current?.requestId === requestId) return current;
+  const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
+  guard();
+  if (!previous.ok) throw Error(previous.error.code);
+  if (previous.value) return previous.value;
+  const account = await browserAccount(accountId);
+  guard();
+  if (account.provider !== "qishui" || settings.accountId !== accountId) throw Error("QISHUI_ACCOUNT_REQUIRED");
+  return qishuiStudio.start(input, settings, guard,
+    check => accountBrowsers.openQishuiStudio(account, check), plan);
+}
+
+async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResult> {
+  if (method === "qishui.studio.settings" || method === "qishui.studio.save" ||
+    method === "qishui.studio.styles.list" || method === "qishui.studio.styles.save") return rpc(method, raw);
+  const guard = qishuiStudioWorkspaceGuard();
+  guard();
+  const { accountId } = qishuiStudioSchemas["qishui.studio.status"].parse({ accountId: (raw as { accountId: string }).accountId });
+  const account = await browserAccount(accountId);
+  guard();
+  if (account.provider !== "qishui") throw Error("QISHUI_ACCOUNT_REQUIRED");
+  switch (method) {
+    case "qishui.studio.status": {
+      const current = qishuiStudio.status(accountId);
+      if (current) return { ok: true, value: current };
+      const result = await rpc("internal.qishui.studio.readRun", { accountId });
+      guard();
+      return result;
+    }
+    case "qishui.studio.stop":
+      return { ok: true, value: qishuiStudio.stop(accountId, qishuiStudioSchemas[method].parse(raw).requestId) };
+    case "qishui.studio.openRun":
+      await qishuiStudio.openRun(accountId, qishuiStudioSchemas[method].parse(raw).requestId);
+      return { ok: true, value: null };
+    case "qishui.studio.authorize":
+      return { ok: true, value: qishuiStudio.authorize(accountId, qishuiStudioSchemas[method].parse(raw).requestId) };
+    case "qishui.studio.start": {
+      const input = qishuiStudioSchemas[method].parse(raw);
+      const result = await rpc("qishui.studio.settings", { accountId });
+      guard();
+      if (!result.ok) return result;
+      if (!result.value) throw Error("QISHUI_STUDIO_SETTINGS_REQUIRED");
+      return { ok: true, value: await startQishuiStudio(input, result.value as QishuiStudioSettings, guard) };
+    }
+    default: throw Error("METHOD_NOT_ALLOWED");
+  }
+}
+
+let qishuiPlansPumping = false;
+async function startPlanExecution(input: unknown) {
+  const generation = coreGeneration;
+  const result = await rpc("planCenter.run", input);
+  if (!result.ok || offlineAcceptance || mode !== "production" || switching || closing || generation !== coreGeneration) return result;
+  const run = result.value as PlanCenterRun;
+  const workflow = run.snapshot.workflow;
+  if (!workflow || !isQishuiStudioWorkflow(workflow.graph) || !["manual", "debug"].includes(run.source) ||
+    run.stopRequested || !["running", "waiting"].includes(run.state))
+    return result;
+  const guard = qishuiStudioWorkspaceGuard();
+  void qishuiStudio.preparePlan(workflow.accountId, run.id, guard, async check => {
+    check();
+    const account = await browserAccount(workflow.accountId);
+    check();
+    return accountBrowsers.openQishuiStudio(account, check);
+  });
+  void pumpQishuiPlans().catch(() => undefined);
+  return result;
+}
+
+async function pumpQishuiPlans() {
+  if (qishuiPlansPumping || offlineAcceptance || mode !== "production" || switching || closing) return;
+  qishuiPlansPumping = true;
+  const guard = qishuiStudioWorkspaceGuard();
+  try {
+    const jobs = await rpc("internal.planWorkflow.qishuiStudioJobs");
+    guard();
+    if (!jobs.ok) throw Error(jobs.error.code);
+    const plans: Array<Omit<QishuiPlanExecution, "check"> & { input: QishuiStudioInput; settings: QishuiStudioSettings }> = jobs.value;
+    await Promise.allSettled(plans.map(async ({ runId, input, settings, promptEngine }) => {
+      const check = async () => {
+        guard();
+        const result = await rpc("internal.planWorkflow.qishuiStudioCheck", { runId, requestId: input.requestId });
+        guard();
+        if (!result.ok || result.value !== true) throw Error("QISHUI_STUDIO_STOPPED");
+      };
+      await check();
+      let status: QishuiStudioRun;
+      try {
+        status = await startQishuiStudio(input, settings, guard, { runId, check, promptEngine });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "";
+        if (["QISHUI_STUDIO_BUSY", "QISHUI_STUDIO_STOPPED", "WORKSPACE_CHANGED"].includes(reason)) return;
+        status = { requestId: input.requestId, state: "failed", step: "opening-studio",
+          reason: /^QISHUI_[A-Z0-9_]{1,70}$/u.test(reason) ? reason : "QISHUI_STUDIO_CONTROL_CHANGED" };
+      }
+      guard();
+      const { terms: _terms, ...progress } = status;
+      const recorded = await rpc("internal.planWorkflow.qishuiStudioRecord", { runId, status: progress });
+      guard();
+      if (recorded.ok && recorded.value?.planCompleted === true) await qishuiStudio.closePlanPages(runId);
+    }));
+  } finally {
+    qishuiPlansPumping = false;
+  }
+}
+
 async function qishuiAction(method:string,raw:unknown){
  const value=raw as {accountId:string;workId:string;planRunId?:string};
  const {accountId,workId,planRunId}=QishuiJobSchema.parse({accountId:value.accountId,workId:value.workId,planRunId:value.planRunId});
@@ -500,6 +630,29 @@ const fanqieAccounts = new FanqieAccountSessions({root,available:()=>mode==='pro
     const result=await rpc('internal.fanqie.downloads',{accountId,scope});
     if(!result.ok)throw Error(result.error.code);
     return result.value;
+  },
+  generateMissingCover:async (title,check)=>{
+    const generation=coreGeneration,epoch=importEpoch;
+    const guard=()=>{
+      if(offlineAcceptance||mode!=='production'||switching||closing||generation!==coreGeneration||epoch!==importEpoch)
+        throw Error('WORKSPACE_CHANGED');
+    };
+    guard();
+    const result=await rpc('internal.fanqie.coverProfile');
+    if(!result.ok)throw Error(result.error.code);
+    const profile=result.value;
+    if(!profile)throw Error('FANQIE_DOWNLOAD_COVER_API_REQUIRED');
+    const status=await apiCredentials.apiCredentialStatus({profileId:profile.profileId});
+    guard();
+    if(!status.configured)throw Error('FANQIE_DOWNLOAD_COVER_API_REQUIRED');
+    const prompt=`给歌曲《${title}》创作一张正方形的发行封面。围绕歌名营造画面氛围，避免文字、水印、商标和可识别的名人肖像。`;
+    try {
+      return await resizeCover(await apiCredentials.generatePlanCover(profile,prompt,check,guard,1440),1440,'jpeg');
+    } catch(error) {
+      guard();
+      if(error instanceof Error&&/^(?:FANQIE_|STOP_REQUESTED|WORKSPACE_CHANGED)/u.test(error.message))throw error;
+      throw Error('FANQIE_DOWNLOAD_COVER_GENERATION_FAILED',{cause:error});
+    }
   },
   trashDownload:file=>shell.trashItem(file),
   openDiagnostics:async file=>{if(await shell.openPath(file))throw Error('FANQIE_DIAGNOSTICS_OPEN_FAILED');},
@@ -624,7 +777,9 @@ async function prepareQishuiRelease(input:unknown){
   const result=await rpc('internal.qishui.prepare',selection);
   if(!result.ok)return result;
   if(generation!==coreGeneration||switching||closing)throw Error('WORKSPACE_CHANGED');
-  const session=await platformSession('accountSession.open',{accountId:account.id});
+  const session=await accountBrowsers.open(account,qishuiPublishUrl,()=>{
+    if(mode!=='production'||generation!==coreGeneration||switching||closing)throw Error('WORKSPACE_CHANGED');
+  });
   if(generation!==coreGeneration||switching||closing)throw Error('WORKSPACE_CHANGED');
   return {ok:true,value:{...result.value,session}};
 }
@@ -639,6 +794,7 @@ async function stopPlanWindows(method:string,input:unknown){
     const stop=(runId:string)=>{
       planPuleRunner.stop(runId);
       planMiguDirectoryPublisher.stop(runId);
+      qishuiStudio.stopPlan(runId);
     };
     if(method==='planCenter.stop')stop(result.value.id);
     else for(const link of result.value.linked)if(link.owned)stop(link.id);
@@ -743,6 +899,7 @@ setInterval(()=>{if(!offlineAcceptance)void lyricWriting.pump().catch(()=>undefi
 setInterval(()=>{if(offlineAcceptance)return;void productionFlow.pump();void unifiedPublish.pump();void providerText.pump().catch(()=>undefined);void materialWorkbench.pump().catch(()=>undefined);void planPuleRunner.pump().catch(()=>undefined);void planCoverImageRunner.pump().catch(()=>undefined);void planFanqiePublisher.pump().catch(()=>undefined);},2000).unref();
 setInterval(()=>{if(!offlineAcceptance)void planFanqieDirectoryPublisher.pump().catch(()=>undefined);},2000).unref();
 setInterval(()=>{void planMiguDirectoryPublisher.pump().catch(()=>undefined);},1000).unref();
+setInterval(() => { void pumpQishuiPlans().catch(() => undefined); }, 2000).unref();
 setInterval(()=>{
   if(offlineAcceptance)return;
   void fanqieAccounts.pumpDownloadCleanup()
@@ -1122,6 +1279,14 @@ function handlers() {
         try { return await miguAction(method, validate(method, input)); }
         catch (error) { return { ok: false, error: miguPublicationFailure(error) }; }
       }
+      if (typeof method === "string" && method.startsWith("qishui.studio.")) {
+        try { return await qishuiStudioAction(method, validate(method, input)); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          const code = /^(QISHUI_[A-Z0-9_]{1,70}|WORKSPACE_CHANGED)$/u.test(message) ? message : "REQUEST_REJECTED";
+          return { ok: false, error: { code, message: code } };
+        }
+      }
       if (typeof method === 'string' && isFanqieWorkIdMethod(method))
         return fanqieWorkIdAction(method, PlatformAccountIdSchema.parse(input));
       const parsed = validate(method, input);
@@ -1133,7 +1298,10 @@ function handlers() {
       }
       if (method === 'automation.browser.settings') return { ok:true, value:automationBrowsers.list() };
       if (method === 'automation.browser.configure') return { ok:true, value:automationBrowsers.set(parsed) };
-      if (method === 'automation.screenshot.list') return { ok:true, value:await listAutomationFailures(root) };
+      if (method === 'automation.screenshot.history')
+        return { ok:true, value:await readAutomationFailureHistory(root,(parsed as {date?:string}).date) };
+      if (method === 'automation.screenshot.list')
+        return { ok:true, value:await listAutomationFailures(root,(parsed as {runId?:string}).runId) };
       if (method === 'automation.screenshot.open') {
         if (offlineAcceptance) throw Error('METHOD_NOT_ALLOWED');
         const file = await automationScreenshotFile(root, (parsed as { id: string }).id);
@@ -1152,6 +1320,21 @@ function handlers() {
           return { ok: true, value: await planFanqieDirectoryPublisher.releasePending(parsed) };
         } catch (error) {
           return { ok: false, error: fanqieCatalogError(error) };
+        }
+      }
+      if (method === "planCenter.importSunoWav") {
+        try {
+          if (offlineAcceptance) throw Error("PRODUCTION_REQUIRED");
+          const imported = await planPuleRunner.importOriginalSunoWav((parsed as {attemptId:string}).attemptId, async (version, title) => {
+            const choice = await showOpenDialog({ title: `补录 ${version} 版原 WAV · ${title}`, properties: ["openFile"],
+              filters: [{ name: "原 WAV 音频", extensions: ["wav"] }] });
+            return choice.canceled ? null : choice.filePaths[0];
+          });
+          return { ok: true, value: imported };
+        } catch (error) {
+          const code = error instanceof Error && /^[A-Z][A-Z0-9_]{2,120}$/u.test(error.message)
+            ? error.message : "SUNO_CN_WAV_IMPORT_FAILED";
+          return { ok: false, error: { code, message: code } };
         }
       }
       if (method === "planCenter.openFanqieDiagnostics") {
@@ -1253,6 +1436,7 @@ function handlers() {
         return result;
       }
       if(method==='publicationTasks.stop'||method==='planCenter.stop')return stopPlanWindows(method,parsed);
+      if(method==='planCenter.run')return startPlanExecution(parsed);
       if (method === "account.delete" && mode === "production" && !offlineAcceptance)
         return miguLogin.deleteAccount((parsed as { accountId: string }).accountId, () => rpc(method, parsed));
       return ["apiProfile.save", "platformImage.prepareCredential", "platformImage.setDefault"].includes(method)
@@ -1511,12 +1695,20 @@ app
     await ready;
     if(!offlineAcceptance)scheduleFanqiePreparedRetention();
     const updateExe = path.resolve(path.dirname(app.getPath("exe")), "..", "Update.exe");
+    const currentVersion = app.getVersion();
     appUpdater = createAppUpdater({
       updater: autoUpdater,
-      currentVersion: app.getVersion(),
+      currentVersion,
       feedUrl: process.env.RAINFALL_UPDATE_FEED_URL ?? "",
       squirrelInstalled: !browserOnly && process.platform === "win32" && app.isPackaged && fs.existsSync(updateExe),
       squirrelFirstRun: process.argv.includes("--squirrel-firstrun"),
+      prepareDeltaFeed: offlineAcceptance ? undefined : feedUrl => prepareAppUpdateDelta({
+        feedUrl,
+        currentVersion,
+        packagesDirectory: path.join(path.dirname(updateExe), "packages"),
+        temporaryRoot: path.join(root, "runtime"),
+        fetch: createElectronDeltaFetcher(net.request),
+      }),
     });
     protocol.handle("app", (request) => {
       const url = new URL(request.url);

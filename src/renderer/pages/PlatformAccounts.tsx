@@ -17,6 +17,7 @@ import LocalArtistCreator, { type LocalArtist } from "../components/LocalArtistC
 import MiguLoginCredentials from "../components/MiguLoginCredentials";
 import { miguErrorText } from "../components/MiguTemplateSelection";
 import MiguTemplates from "../components/MiguTemplates";
+import QishuiStudioSettings from "../components/QishuiStudioSettings";
 import { accountLoginLabels, accountLoginState, accountLoginText, type AccountSessionStatus } from "../account-session";
 
 function AccountDetails({ account, artists, status, onStatus }: {
@@ -385,7 +386,8 @@ export default function PlatformAccounts({
           {selected && <React.Fragment key={data.mode + ":" + selected.id}>
             <AccountDetails account={selected} artists={accountArtists} status={production ? sessions[selected.id] : undefined}
               onStatus={status => setSession(selected.id, status)} />
-            {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> : selected.provider !== "yourmusic" && (
+            {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> :
+              selected.provider === "qishui" ? <QishuiStudioSettings accountId={selected.id} /> : selected.provider !== "yourmusic" && (
               <LocalArtistCreator account={selected} artists={accountArtists} unassigned={unassignedArtists} />
             )}
           </React.Fragment>}

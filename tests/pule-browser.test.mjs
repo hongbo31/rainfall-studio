@@ -1270,12 +1270,13 @@ test("谱乐 uses the selected publishing account and artist independently of it
   const prompt = await call("promptLibrary.save", { id: randomUUID(), name: "咪咕纯音乐", content: "隔离提示词", expectedRevision: null });
   const template = await call("migu.templates.save", { accountId: migu.id, name: "器乐", promptTemplateId: prompt.id,
     language: "中文", instrumental: true, genres: ["流行"], copyrightScope: "全球", copyrightProofPath: null,
-    creatorDeclaration: "AI工具原创生成", aName: "一版", bName: "二版" });
+    creatorDeclaration: "AI工具原创生成", aName: "一版", bName: "二版", coverResolution: 1800 });
   const miguPublication = { platform: "migu", accountId: migu.id, templateId: template.id };
   for (const [method, accountId] of [
     ["internal.puleBrowser.scope", accounts[0].id], ["internal.sunoCnBrowser.scope", sunoAccount.id],
   ]) {
     const scope = await call(method, { accountId, artistId: artist.id, publication: miguPublication });
+    assert.equal(scope.coverResolution, 1800);
     assert.equal(scope.songType, "instrumental");
     assert.deepEqual(scope.singers, { A: "陈白狐", B: "陈天狐" });
     assert.deepEqual(scope.archiveFolderParts, {

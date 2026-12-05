@@ -12,17 +12,23 @@ export const planPuleScope=z.strictObject({
 });
 export const planPuleAttempt=planPuleScope.extend({attemptId:z.string().min(1).max(500)});
 const wavHash = z.string().regex(/^[a-f0-9]{64}$/u).nullable();
+export function sunoCreationTime(value: string) {
+  const match = /^(\d{4})[-/](\d{2})[-/](\d{2})[\sT]+(\d{2}:\d{2}:\d{2})(?:(?:\s*[·•｜|]\s*|\s+)(?:时长\s*[:：]?\s*)?\d{1,3}:\d{2}(?::\d{2})?)?$/u.exec(value.trim());
+  return match ? `${match[1]}-${match[2]}-${match[3]} ${match[4]}` : undefined;
+}
 const sunoProviderRow = z.strictObject({
   // Treat provider IDs as opaque values. Recovery compares the DOM attribute by
   // exact string instead of interpolating it into a CSS selector.
   providerId: z.string().trim().min(1).max(500).refine(value => !/[\u0000-\u001f\u007f]/u.test(value)).optional(),
   title: z.string().min(1).max(1000),
   createdAt: z.string().trim().min(1).max(100).optional(),
+  coverKey: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
 }).refine(row => !!row.providerId || !!row.createdAt);
 const sunoProviderRowPair = z.tuple([sunoProviderRow, sunoProviderRow]).refine(rows => {
   if (rows[0].providerId && rows[1].providerId)
     return rows[0].providerId !== rows[1].providerId;
-  return rows[0].title !== rows[1].title || rows[0].createdAt !== rows[1].createdAt;
+  return rows[0].title !== rows[1].title || rows[0].createdAt !== rows[1].createdAt ||
+    !!rows[0].coverKey && !!rows[1].coverKey && rows[0].coverKey !== rows[1].coverKey;
 });
 export const planPuleSunoRows = sunoProviderRowPair;
 export type PlanPuleSunoRows = z.infer<typeof planPuleSunoRows>;
@@ -66,7 +72,9 @@ function mergeSunoProviderRow(saved: PlanPuleSunoRows[number], incoming: PlanPul
     if (saved.providerId !== incoming.providerId) throw Error('MUSIC_RECEIPT_INVALID');
   } else {
     if (!incoming.createdAt) return saved;
-    if (saved.createdAt !== incoming.createdAt) throw Error('MUSIC_RECEIPT_INVALID');
+    if (!saved.createdAt || (sunoCreationTime(saved.createdAt) ?? saved.createdAt) !==
+        (sunoCreationTime(incoming.createdAt) ?? incoming.createdAt)) throw Error('MUSIC_RECEIPT_INVALID');
+    if (saved.coverKey && saved.coverKey !== incoming.coverKey) throw Error('MUSIC_RECEIPT_INVALID');
   }
   if (!incoming.createdAt && saved.createdAt) return { ...incoming, createdAt: saved.createdAt };
   return incoming;

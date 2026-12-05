@@ -2,12 +2,97 @@ import { z } from "zod";
 import { maxPublicationWorks } from "./platform-config";
 
 export const qishuiOrigin = "https://music.douyin.com";
+export const qishuiCreateUrl = qishuiOrigin + "/studio/create";
 export const qishuiPublishUrl = qishuiOrigin + "/console/publish?source=nav";
+export const qishuiModels = ["Sodance v3.0", "MiniMax v2.6", "TemPolor v4.1a", "音潮 v3.0",
+  "SeedMusic v1.0 preview", "TemPolor v4.0", "Sway v5.5"] as const;
+export const qishuiRegions = { global: "全球", china: "中国（含港澳台）", mainland: "中国大陆" } as const;
+export const qishuiPromptLimit = 1000;
+export const qishuiInstrumentalStyleSuffix = "\n纯音乐，无人声、无歌词。";
+const account = z.strictObject({ accountId: z.uuid() });
+export const QishuiStudioSettingsSchema = account.extend({
+  promptTemplateId: z.uuid().nullable(),
+  songType: z.enum(["vocal", "instrumental"]),
+  region: z.enum(["global", "china", "mainland"]),
+  artistLink: z.literal("none"),
+  voice: z.enum(["male", "female"]),
+});
+export type QishuiStudioSettings = z.infer<typeof QishuiStudioSettingsSchema>;
+const styleName = z.string().trim().min(1).max(60).normalize();
+export const QishuiStyleInputSchema = QishuiStudioSettingsSchema.extend({
+  templateId: z.uuid().optional(), name: styleName,
+});
+export type QishuiStyleTemplate = { id: string; name: string; isDefault: boolean; settings: QishuiStudioSettings };
+
+export function resolveQishuiPlanStyle(styles: readonly QishuiStyleTemplate[], selection: {
+  styleTemplateId?: string;
+  promptTemplateId?: string;
+}) {
+  if (selection.styleTemplateId) return styles.find(style => style.id === selection.styleTemplateId);
+  const defaultStyle = styles.find(style => style.isDefault);
+  const legacyPromptId = selection.promptTemplateId;
+  if (!legacyPromptId || defaultStyle?.settings.promptTemplateId === legacyPromptId) return defaultStyle;
+  const matches = styles.filter(style => style.settings.promptTemplateId === legacyPromptId);
+  if (matches.length === 1) return matches[0];
+}
+
+const studioInput = account.extend({
+  requestId: z.uuid(),
+  creationMode: z.enum(["inspiration", "professional"]),
+  model: z.enum(qishuiModels).optional(),
+  inspiration: z.string().trim().max(qishuiPromptLimit),
+  style: z.string().trim().max(qishuiPromptLimit),
+  lyrics: z.string().max(2000),
+});
+export type QishuiStudioInput = z.infer<typeof studioInput>;
+export const qishuiStudioSchemas = {
+  "qishui.studio.settings": account,
+  "qishui.studio.save": QishuiStudioSettingsSchema,
+  "qishui.studio.styles.list": account,
+  "qishui.studio.styles.save": QishuiStyleInputSchema,
+  "qishui.studio.start": studioInput,
+  "qishui.studio.status": account,
+  "qishui.studio.stop": account.extend({ requestId: z.uuid() }),
+  "qishui.studio.openRun": account.extend({ requestId: z.uuid() }),
+  "qishui.studio.authorize": account.extend({ requestId: z.uuid(), confirmed: z.literal(true) }),
+};
+export type QishuiStudioRun = {
+  requestId: string;
+  state: "running" | "authorization" | "completed" | "failed" | "stopped" | "unknown";
+  step: string;
+  title?: string;
+  reason?: string;
+  terms?: string;
+  screenshotId?: string;
+};
+export const QishuiStudioCheckpointSchema = account.extend({
+  requestId: z.uuid(),
+  phase: z.enum(["generating", "submitting", "reviewing"]),
+  title: z.string().trim().min(1).max(200).optional(),
+  promptTemplateId: z.uuid().nullable(),
+  promptEngine: z.string().optional(),
+  at: z.iso.datetime(),
+});
+export type QishuiStudioCheckpoint = z.infer<typeof QishuiStudioCheckpointSchema>;
+
+export const qishuiStudioStepLabels: Record<string, string> = {
+  "opening-studio": "正在打开汽水创作台",
+  "filling-creation": "正在设置创作参数",
+  generating: "正在等待两首候选歌曲",
+  "opening-release": "正在打开全曲发行",
+  "waiting-release-data": "正在等待完整版音频和抖音音频片段加载",
+  "filling-release": "正在填写发行选项",
+  "waiting-authorization": "正在等待官网弹出歌曲授权确认",
+  "reviewing-authorization": "等待确认歌曲授权",
+  "submitting-release": "正在提交授权",
+  "waiting-review": "正在等待审核回执",
+  "in-review": "已完成作品上传，审核中",
+};
 export const QishuiReleaseSchema = z.strictObject({
   accountId: z.uuid(),
   workIds: z.array(z.uuid()).min(1).max(maxPublicationWorks),
 });
-export type QishuiSessionState = "closed" | "login_required" | "release_page" | "release_form" | "unverified";
+export type QishuiSessionState = "closed" | "login_required" | "studio_ready" | "release_page" | "release_form" | "unverified";
 
 export const QishuiFillSchema = z.strictObject({
   accountId:z.uuid(), workId:z.uuid(), planRunId:z.uuid().optional(), variant:z.enum(['A','B']),

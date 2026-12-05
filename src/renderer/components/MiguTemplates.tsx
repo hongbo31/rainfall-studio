@@ -1,26 +1,30 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { COVER_RESOLUTION_MAX, COVER_RESOLUTION_MIN, coverResolutionInputSchema } from "../../shared/cover-handoff";
 import {
-  miguBatchLimit, miguCopyrightProofMode, miguCopyrightScopes, miguCreatorDeclarations, miguGenres, miguLanguages,
+  miguBatchLimit, miguCopyrightProofMode, miguCopyrightScopes, miguCoverResolution, miguCreatorDeclarations, miguGenres, miguLanguages,
   MiguTemplateInputSchema, type MiguTemplate,
 } from "../../shared/migu";
 import type { PromptSummary } from "../../shared/prompt-library";
 import { useStudio, useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
+import { formatCoverResolution } from "./ArtistProfileFields";
 import HelpNote from "./HelpNote";
 import { MiguBatchLimitSelect, miguErrorCode, miguErrorText, MiguTemplateReadError, useMiguTemplates } from "./MiguTemplateSelection";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import "../platform-management.css";
 
 type TemplateFields = Omit<MiguTemplate, "id" | "accountId" | "revision" | "copyrightProofMode" | "copyrightProofPath">;
-type TemplateDraft = Omit<TemplateFields, "language" | "copyrightScope" | "creatorDeclaration"> & {
+type TemplateDraft = Omit<TemplateFields, "language" | "copyrightScope" | "creatorDeclaration" | "coverResolution"> & {
   language: TemplateFields["language"] | "";
   copyrightScope: TemplateFields["copyrightScope"] | "";
   creatorDeclaration: TemplateFields["creatorDeclaration"] | "";
+  coverResolution: string;
 };
 
 const emptyTemplate: TemplateDraft = {
   name: "", promptTemplateId: "", language: "", instrumental: false, genres: [],
   copyrightScope: "", creatorDeclaration: "", aName: "", bName: "", batchLimit: miguBatchLimit,
+  coverResolution: formatCoverResolution(miguCoverResolution),
 };
 
 function GenrePicker({ value, onChange }: {
@@ -56,7 +60,8 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
   const [draft, setDraft] = useState<TemplateDraft>(() => {
     if (!template) return emptyTemplate;
     const { id, accountId, revision, copyrightProofMode, copyrightProofPath, ...draft } = template;
-    return { ...draft, batchLimit: draft.batchLimit ?? miguBatchLimit };
+    return { ...draft, batchLimit: draft.batchLimit ?? miguBatchLimit,
+      coverResolution: formatCoverResolution(draft.coverResolution ?? miguCoverResolution) };
   });
   const [saving, setSaving] = useState(false);
   const [issue, setIssue] = useState<{ code?: string; message: string }>();
@@ -71,8 +76,9 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
     draft[field].trim() && !fields[field].safeParse(draft[field]).success);
   const distinctNames = draft.aName.trim().normalize().toLocaleLowerCase("en-US") !==
     draft.bName.trim().normalize().toLocaleLowerCase("en-US");
+  const { data: coverResolution } = coverResolutionInputSchema.safeParse(draft.coverResolution);
   const valid = draft.name.trim() && draft.aName.trim() && draft.bName.trim() && !badName && distinctNames && knownPrompt &&
-    draft.language && draft.genres.length && draft.copyrightScope && draft.creatorDeclaration;
+    draft.language && draft.genres.length && draft.copyrightScope && draft.creatorDeclaration && coverResolution !== undefined;
 
   function patch<K extends keyof TemplateDraft>(key: K, value: TemplateDraft[K]) {
     setDraft(previous => ({ ...previous, [key]: value }));
@@ -86,7 +92,7 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
     setIssue(undefined);
     try {
       await request("migu.templates.save", {
-        ...draft, accountId, copyrightProofMode: miguCopyrightProofMode,
+        ...draft, accountId, coverResolution, copyrightProofMode: miguCopyrightProofMode,
         name: draft.name.trim(), aName: draft.aName.trim(), bName: draft.bName.trim(),
         ...(template && { templateId: template.id, expectedRevision: template.revision }),
       });
@@ -140,9 +146,14 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
         <label>B名称<input required value={draft.bName} maxLength={fields.bName.maxLength ?? undefined}
           onChange={event => patch("bName", event.target.value)} /></label>
         <MiguBatchLimitSelect label="每批上传上限" value={draft.batchLimit} onChange={value => patch("batchLimit", value)} />
+        <label>封面分辨率<input required value={draft.coverResolution} aria-invalid={coverResolution === undefined}
+          maxLength={20} onChange={event => patch("coverResolution", event.target.value)} /></label>
       </fieldset>
       {badName && <p className="notice" role="alert">模板名称、A名称和B名称须能用作文件夹名称。</p>}
       {!distinctNames && draft.aName.trim() && draft.bName.trim() && <p className="notice" role="alert">A名称和B名称须不同。</p>}
+      {coverResolution === undefined && <p className="notice" role="alert">
+        请输入边长为 {COVER_RESOLUTION_MIN}–{COVER_RESOLUTION_MAX} 像素的正方形尺寸，例如 1440 × 1440。
+      </p>}
       {prompts.loading && <p className="muted" role="status">正在读取提示词引擎…</p>}
       {!!prompts.error && <div className="migu-feedback">
         <p className="notice" role="alert">读取提示词引擎失败，请重试。</p>

@@ -1,5 +1,5 @@
-import React, { useCallback, useId, useState } from "react";
-import { automationPlatformNames, defaultAutomationBrowserMode, type AutomationBrowserPreference, type AutomationFailure } from "../../shared/automation-browser";
+import React, { useCallback, useEffect, useId, useState } from "react";
+import { automationPlatformNames, defaultAutomationBrowserMode, type AutomationBrowserPreference, type AutomationFailureHistory } from "../../shared/automation-browser";
 import { useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 
@@ -12,17 +12,35 @@ const missingScreenshot: Record<string, string> = {
   "capture-unreadable": "页面截图不可读取",
 };
 
+const beijingTime = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "numeric", day: "numeric",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+
 export default function AutomationBrowserSettings() {
   const headingId = useId();
+  const dateLabelId = useId();
   const request = useStudioRequest();
   const readSettings = useCallback((): Promise<AutomationBrowserPreference> => request("automation.browser.settings"), [request]);
   const settings = useCenterQuery(readSettings, { key: "automation.browser.settings", interval: 0 });
-  const readFailures = useCallback((): Promise<AutomationFailure[]> => request("automation.screenshot.list"), [request]);
-  const failures = useCenterQuery(readFailures, { key: "automation.screenshot.list", interval: 10_000 });
-  const [openError, setOpenError] = useState("");
+  const [requestedDate, setRequestedDate] = useState<string>();
+  const [lastDays, setLastDays] = useState<AutomationFailureHistory["days"]>([]);
+  const readHistory = useCallback((): Promise<AutomationFailureHistory> =>
+    request("automation.screenshot.history", requestedDate ? { date: requestedDate } : {}), [request, requestedDate]);
+  const history = useCenterQuery(readHistory, { key: "automation.screenshot.history:" + (requestedDate ?? ""), interval: 10_000 });
+  const days = history.value?.days ?? lastDays;
+  const today = days[0]?.date;
+  const selectedDate = history.value?.date ?? requestedDate ?? today ?? "";
+  const [openErrorDate, setOpenErrorDate] = useState<string>();
   const [saved, setSaved] = useState<AutomationBrowserPreference>();
   const [saving, setSaving] = useState(false);
   const [saveResult, setSaveResult] = useState<"saved" | "failed">();
+
+  useEffect(() => {
+    if (!history.value) return;
+    setLastDays(history.value.days);
+    if (requestedDate && history.value.date !== requestedDate) setRequestedDate(undefined);
+  }, [history.value, requestedDate]);
 
   const save = async (mode: string) => {
     setSaving(true);
@@ -35,9 +53,9 @@ export default function AutomationBrowserSettings() {
   };
 
   const open = async (id: string) => {
-    setOpenError("");
+    setOpenErrorDate(undefined);
     try { await request("automation.screenshot.open", { id }); }
-    catch { setOpenError("无法打开截图，文件可能已过期。"); }
+    catch { setOpenErrorDate(selectedDate); }
   };
 
   return <>
@@ -62,14 +80,29 @@ export default function AutomationBrowserSettings() {
     <section className="panel" aria-label="最近执行失败">
       <div className="button-row">
         <h2>最近执行失败</h2>
-        <button type="button" onClick={() => void failures.refresh()}>刷新</button>
+        <button type="button" onClick={() => void history.refresh()}>刷新</button>
       </div>
-      {openError && <p className="notice" role="alert">{openError}</p>}
-      {!!failures.error && <p role="alert">无法读取执行截图。</p>}
-      {failures.value?.length === 0 && <p className="muted">暂无失败记录</p>}
-      {!!failures.value?.length && <ul>
-        {failures.value.map(failure => <li key={failure.id}>
-          <time dateTime={failure.at}>{new Date(failure.at).toLocaleString()}</time>
+      {days.length > 0 && <div className="form-grid">
+        <label>
+          <span id={dateLabelId}>日期（北京时间）</span>
+          <select aria-labelledby={dateLabelId} value={selectedDate} onChange={event => {
+            const date = event.currentTarget.value;
+            setOpenErrorDate(undefined);
+            setRequestedDate(date === today ? undefined : date);
+          }}>
+            {days.map(({ date, count }) => <option key={date} value={date}>
+              {date === today && "今天 · "}{date} · {count} 条
+            </option>)}
+          </select>
+        </label>
+      </div>}
+      {openErrorDate === selectedDate && <p className="notice" role="alert">无法打开截图，文件可能已过期。</p>}
+      {!!history.error && <p role="alert">无法读取失败记录。</p>}
+      {history.loading && <p className="muted" role="status">正在读取失败记录…</p>}
+      {history.value?.failures.length === 0 && <p className="muted">当天暂无失败记录</p>}
+      {!!history.value?.failures.length && <ul>
+        {history.value.failures.map(failure => <li key={failure.id}>
+          <time dateTime={failure.at}>{beijingTime.format(new Date(failure.at))}</time>
           {` · ${automationPlatformNames[failure.platform]} · ${failure.step}`}
           {failure.code && ` · ${failure.code}`} {failure.hasScreenshot
             ? <button type="button" aria-label={`查看截图 · ${automationPlatformNames[failure.platform]} · ${failure.step}`} onClick={() => void open(failure.id)}>查看截图</button>

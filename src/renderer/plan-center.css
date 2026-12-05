@@ -91,11 +91,15 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
   flex-wrap: wrap;
   gap: 6px;
 }
-.plan-row-actions button {
+.plan-row-actions > button {
+  flex: none;
+  inline-size: calc(2em + 22px);
   min-height: 32px;
   padding: 4px 10px;
   white-space: nowrap;
 }
+.plan-row-actions > button:first-child { inline-size: calc(4em + 22px); }
+.plan-row-actions .loading-spinner { vertical-align: middle; }
 .plan-row-actions button:first-child:not(:disabled), .plan-history { color: var(--accent); }
 .plan-run-status { color: var(--muted); }
 .plan-run-status:is(.is-running, .is-stopping) { color: var(--accent); }
@@ -368,4 +372,6 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 .plan-manual-reconciliation label { display: grid; gap: 4px; }
 .plan-manual-reconciliation textarea { min-height: 72px; resize: vertical; }
 .plan-manual-reconciliation p { margin: 0; font-size: 12px; }
+.plan-list-control { display: inline-flex; align-items: center; gap: 8px; }
+.plan-toolbar .plan-list-control select { min-width: 9rem; }
 .plan-list-pagination { justify-content: flex-end; align-items: center; margin-top: 16px; color: var(--muted); }

@@ -1,5 +1,5 @@
 import React, { useCallback, useState } from "react";
-import type { AutomationFailure, AutomationPlatform } from "../../shared/automation-browser";
+import type { AutomationFailure } from "../../shared/automation-browser";
 import { useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 
@@ -30,11 +30,39 @@ export default function AutomationScreenshotButton({ screenshotId, screenshotRea
   </>;
 }
 
-export function AutomationRunScreenshot({ runId, platform }: { runId: string; platform: AutomationPlatform }) {
+export function useAutomationRunFailures(runId?: string, updatedAt?: string) {
   const request = useStudioRequest();
-  const read = useCallback((): Promise<AutomationFailure[]> => request("automation.screenshot.list"), [request]);
-  const failures = useCenterQuery(read, { key: "automation.screenshot.list", interval: 0 });
-  const failure = failures.value?.find(item => item.runId === runId && item.platform === platform);
+  const read = useCallback((): Promise<AutomationFailure[]> => request("automation.screenshot.list", { runId }), [request, runId]);
+  return useCenterQuery(runId ? read : null, { key: `automation.screenshot.list:${runId}:${updatedAt ?? ""}`, interval: 0 }).value;
+}
+
+type StageEvidence = { id: string; stage: string; state: string; reason?: string; updatedAt?: string; platform?: string; browserError?: string };
+const generationSteps = new Set(["opening", "login", "form", "upload", "waiting_existing_generation", "processing", "generation", "rename"]);
+const downloadSteps = new Set(["opening", "download", "receive"]);
+export const failedAutomationStage = ({state}: Pick<StageEvidence, "state">) =>
+  ["failed", "unknown", "not_found", "blocked", "confirmed_unsent"].includes(state);
+
+export function automationStageFailure(failures: AutomationFailure[] | undefined, stage: StageEvidence) {
+  if (!failedAutomationStage(stage) || !failures?.length) return;
+  const exact = failures.find(row => row.attemptId === stage.id);
+  if (exact) return exact;
+  const stageTime = Date.parse(stage.updatedAt ?? "");
+  if (!Number.isFinite(stageTime)) return;
+  // Legacy captures did not carry attempt identity. Require a scoped reason and nearby timestamp.
+  const legacy = failures.filter(row => {
+    if (row.attemptId || !row.code || Math.abs(Date.parse(row.at) - stageTime) > 30_000) return false;
+    const sameReason = row.code === stage.reason || row.code === stage.browserError ||
+      (row.code === "PLAN_MUSIC_FAILED" && stage.reason === "SUNO_CN_BROWSER_INTERRUPTED");
+    if (!sameReason) return false;
+    if (stage.stage === "music_submit") return generationSteps.has(row.step);
+    if (stage.stage === "music_assets") return downloadSteps.has(row.step);
+    if (stage.stage === "publication") return row.platform === stage.platform;
+    return row.step === stage.stage;
+  });
+  if (legacy.length === 1) return legacy[0];
+}
+
+export function AutomationFailureScreenshot({ failure }: { failure?: AutomationFailure }) {
   return failure ? <AutomationScreenshotButton key={failure.id} screenshotId={failure.hasScreenshot ? failure.id : undefined}
     screenshotReason={failure.screenshotReason} /> : null;
 }

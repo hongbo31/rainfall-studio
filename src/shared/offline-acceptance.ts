@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-const localMethods=new Set(['runtime','snapshot','snapshot.revision','apiProfile.list','platformConfig.list','platformConfig.setAccount','materials.list','materials.chooseDirectory','materials.scan','materials.pause','materials.resume','materials.selectVersion','work.selectAudioVersion','publish.selection.save','publish.simple.requests.list','publish.simple.pendingTerms.list','tme.observations.list','publish.preview','publish.simple','publish.history','planCenter.dashboard','planCenter.history','planCenter.fanqieStatus','planAlbums.status','publicationTasks.list','publicationTasks.page','publicationTasks.plans','publicationTasks.progress','assets.readMany','assets.page','bindings.forArtist','revisions.forWork','works.page','works.readMany','works.summary','series.list','exceptions.summary','publicationDiagnostics.read','publicationPipeline.byWorks','publicationPipeline.byIds']);
+const localMethods=new Set(['runtime','snapshot','snapshot.revision','apiProfile.list','platformConfig.list','platformConfig.setAccount','materials.list','materials.chooseDirectory','materials.scan','materials.pause','materials.resume','materials.selectVersion','work.selectAudioVersion','publish.selection.save','publish.simple.requests.list','publish.simple.pendingTerms.list','tme.observations.list','publish.preview','publish.simple','publish.history','planCenter.dashboard','planCenter.history','planCenter.listPreferences','planCenter.saveListPreferences','planCenter.fanqieStatus','planAlbums.status','publicationTasks.list','publicationTasks.page','publicationTasks.plans','publicationTasks.progress','assets.readMany','assets.page','bindings.forArtist','revisions.forWork','works.page','works.readMany','works.summary','series.list','exceptions.summary','publicationDiagnostics.read','publicationPipeline.byWorks','publicationPipeline.byIds']);
 for(const method of ['previewScan','chooseRebindDirectory','updatePreview','confirmImport'])localMethods.add('materials.'+method);
 localMethods.add('publish.history.export');
 localMethods.add('configuration.setupStatus');
@@ -11,6 +11,7 @@ localMethods.add('publicationTasks.historyPage');
 localMethods.add('publicationTasks.timelinePage');
 localMethods.add('planCenter.historyPage');
 localMethods.add('planCenter.legacyHistory');
+localMethods.add('automation.screenshot.history');
 localMethods.add('planCenter.read');
 localMethods.add('accountLocalArtist.list');
 localMethods.add('accountLocalArtist.read');

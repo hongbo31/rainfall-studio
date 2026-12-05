@@ -56,6 +56,7 @@ type ScheduledBatch=z.infer<typeof scheduledBatchInput>;
 type Options = {root:string;stateDirectory?:string;session:FanqieCatalogSession;available:()=>boolean;generation:()=>number;pickBundle:()=>Promise<string|null>;
   work?:(selection:FanqieWorkSelection)=>Promise<FanqieWorkSource>;
   downloads?:(scope?:FanqieDownloadScope)=>Promise<FanqieDownloadArchive>;
+  generateMissingCover?:import('./directory-sidecars').GenerateFanqieDirectoryCover;
   materials?:typeof prepareFanqieWorkMaterials;verify?:typeof verifyFanqieMaterials;execute?:typeof executeFanqieNativeUpload;
   authorize?:typeof authorizeFanqieRecords;executeDirectoryForm?:typeof executeFanqieDirectoryForm;
   trashDownload?:(file:string)=>Promise<void>;openDiagnostics?:(folder:string)=>Promise<void>};

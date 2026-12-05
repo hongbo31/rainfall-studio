@@ -14,8 +14,10 @@ import { useCenterQuery } from "../use-center-query";
 import ChoiceButtons from "../components/ChoiceButtons";
 import HelpHint from "../components/HelpHint";
 import LyricInspirationArtist from "../components/LyricInspirationArtist";
+import LyricBlueprintResult from "../components/LyricBlueprintResult";
 import LyricReviewNotes from "../components/LyricReviewNotes";
 import { miguCreationFields, miguErrorText, MiguTemplateSelect, useMiguTemplates } from "../components/MiguTemplateSelection";
+import type { QishuiStudioSettings } from "../../shared/qishui";
 import { planExecutionMessage, unsentTextReasons } from "../plan-execution-labels";
 import type { LocalArtist } from "../components/LocalArtistCreator";
 
@@ -154,23 +156,30 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
   const scope = inspirationMode ? inspirationScope : musicianScope;
   const { platform, accountId, artistId, templateId } = scope;
   const miguCreation = platform === "migu";
+  const qishuiCreation = platform === "qishui";
+  const accountCreation = miguCreation || qishuiCreation;
   const accounts: PlatformAccount[] = (data.accounts ?? []).filter((account: PlatformAccount) => platform && accountSupportsTarget(account.provider, platform));
   const account = accounts.find(item => item.id === accountId);
   const roster = account ? artists.filter(item => item.accountId === account.id) : [];
-  const artist = miguCreation ? undefined : (inspirationMode ? roster : artists).find(item => item.id === artistId);
+  const artist = accountCreation ? undefined : (inspirationMode ? roster : artists).find(item => item.id === artistId);
+  const readQishui = useCallback((): Promise<QishuiStudioSettings | null> =>
+    request("qishui.studio.settings", { accountId }), [request, accountId]);
+  const qishuiQuery = useCenterQuery(qishuiCreation && account ? readQishui : null,
+    { key: `qishui-lyric-settings:${data.mode}:${accountId}`, interval: 0 });
+  const qishui = qishuiQuery.value?.accountId === accountId && !qishuiQuery.error ? qishuiQuery.value : undefined;
   const miguTemplates = useMiguTemplates(miguCreation ? account?.id : undefined);
   const miguTemplate = !miguTemplates.error
     ? miguTemplates.value?.find(item => item.id === templateId && item.accountId === account?.id) : undefined;
-  const songType = miguTemplate ? miguTemplate.instrumental ? "instrumental" : "vocal" : artistSongType(artist?.defaults);
+  const songType = qishui?.songType ?? (miguTemplate ? miguTemplate.instrumental ? "instrumental" : "vocal" : artistSongType(artist?.defaults));
   const instrumental = songType === "instrumental";
-  const configureLyricScore = !inspirationMode && !!(miguTemplate || artist) && !instrumental;
+  const configureLyricScore = !inspirationMode && !!(miguTemplate || qishui || artist) && !instrumental;
   const targetScore = targetScoreValue === "" ? NaN : Number(targetScoreValue);
   const production = data.mode === "production";
   const loadPrompts = useCallback((): Promise<PromptSummary[]> => request("promptLibrary.list"), [request]);
   const promptLibrary = useCenterQuery(production ? loadPrompts : null, { key: `lyricWriting.prompts:${data.mode}`, interval: 0 });
   const linkedTemplate = !promptLibrary.error
-    ? promptLibrary.value?.find(item => item.id === (miguTemplate?.promptTemplateId ?? artist?.promptTemplateId)) : undefined;
-  const creationSourceReady = miguCreation ? !!account && !!miguTemplate && !!linkedTemplate : !!artist && (!inspirationMode || !!account);
+    ? promptLibrary.value?.find(item => item.id === (qishui?.promptTemplateId ?? miguTemplate?.promptTemplateId ?? artist?.promptTemplateId)) : undefined;
+  const creationSourceReady = accountCreation ? !!account && !!(miguTemplate || qishui) && !!linkedTemplate : !!artist && (!inspirationMode || !!account);
   const runningId = job && active(job) ? job.id : null;
   const canStart = creationSourceReady && !!profile && apiReady && consent && !busy && !runningId &&
     (!configureLyricScore || LyricScoreSchema.safeParse(targetScore).success);
@@ -203,14 +212,16 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
       setConfigRefresh(count => count + 1);
       void promptLibrary.refresh();
       if (miguCreation) void miguTemplates.refresh();
+      if (qishuiCreation && accountId) void qishuiQuery.refresh();
     };
     window.addEventListener("focus", refreshConfig);
     return () => window.removeEventListener("focus", refreshConfig);
-  }, [production, miguCreation, promptLibrary.refresh, miguTemplates.refresh]);
+  }, [production, miguCreation, qishuiCreation, accountId, promptLibrary.refresh, miguTemplates.refresh, qishuiQuery.refresh]);
 
   useEffect(() => {
     setConsent(false);
-  }, [profileId, profileRevision, artist?.id, artist?.revision, miguTemplate?.id, miguTemplate?.revision, linkedTemplate?.revision]);
+  }, [profileId, profileRevision, artist?.id, artist?.revision, miguTemplate?.id, miguTemplate?.revision, linkedTemplate?.revision,
+    qishui?.accountId, qishui?.songType, qishui?.voice, qishui?.promptTemplateId, qishui?.region]);
 
   useEffect(() => {
     if (!production || !credentialProfileId || !profileRevision) return;
@@ -292,7 +303,10 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
       const config = { id: crypto.randomUUID(), profileId: profile.id, profileRevision: profile.revision, followDefault, consent: true };
       const scoring = configureLyricScore ? { targetScore } : {};
       let result: LyricJob;
-      if (account && miguTemplate && linkedTemplate) {
+      if (qishui && linkedTemplate) {
+        result = await call("lyricWriting.startQishui", { ...config, qishuiSettings: qishui,
+          promptTemplateRevision: linkedTemplate.revision, mode, maxRewrites: configureLyricScore ? rewrites : 0, ...scoring });
+      } else if (account && miguTemplate && linkedTemplate) {
         result = await call("lyricWriting.startMigu", { ...config, accountId: account.id, templateId: miguTemplate.id,
           templateRevision: miguTemplate.revision, promptTemplateRevision: linkedTemplate.revision, mode,
           maxRewrites: configureLyricScore ? rewrites : 0, ...scoring });
@@ -376,21 +390,22 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
           <form onSubmit={start}>
             <ChoiceButtons label="作词方式" value={mode} onChange={value => { setMode(value as typeof mode); setConsent(false); }}
               choices={[{ value: "inspiration", label: "灵感模式" },
-                { value: "musician", label: musicianScope.platform === "migu" ? "按发布模板" : "按艺人信息" }]} />
-            <div className={inspirationMode || miguCreation ? "lyric-inspiration-selects" : "form-grid"}>
+                { value: "musician", label: musicianScope.platform === "migu" ? "按发布模板"
+                  : musicianScope.platform === "qishui" ? "按汽水账号" : "按艺人信息" }]} />
+            <div className={inspirationMode || accountCreation ? "lyric-inspiration-selects" : "form-grid"}>
               <label>发布平台<select aria-label="发布平台" value={platform} required={inspirationMode} onChange={event => {
                 changeScope({ ...emptyScope, platform: event.target.value as PlatformTarget | "" });
               }}>
                 <option value="">{inspirationMode ? "选择发布平台" : "按艺人所属平台"}</option>
-                {publicationPlatforms.filter(item => inspirationMode || item.id === "migu")
+                {publicationPlatforms.filter(item => inspirationMode || item.id === "migu" || item.id === "qishui")
                   .map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
               </select></label>
-              {(inspirationMode || miguCreation) && <label>发布账号<select aria-label="发布账号" value={account?.id ?? ""} required disabled={!accounts.length}
+              {(inspirationMode || accountCreation) && <label>发布账号<select aria-label="发布账号" value={account?.id ?? ""} required disabled={!accounts.length}
                 onChange={event => changeScope({ ...emptyScope, platform, accountId: event.target.value })}>
                 <option value="">{!platform ? "先选择发布平台" : accounts.length ? "选择发布账号" : "暂无账号"}</option>
                 {accounts.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select></label>}
-              {miguCreation ? account && <MiguTemplateSelect query={miguTemplates} value={templateId} disabled={busy}
+              {qishuiCreation ? null : miguCreation ? account && <MiguTemplateSelect query={miguTemplates} value={templateId} disabled={busy}
                 onChange={id => changeScope({ ...scope, templateId: id })} onManage={() => go("platform-accounts", "migu")} />
                 : inspirationMode ? <label>艺人信息<select aria-label="艺人信息" value={artist?.id ?? ""} required disabled={!roster.length}
                   onChange={event => changeScope({ ...scope, artistId: event.target.value })}>
@@ -402,9 +417,22 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
                   {artists.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
                 </select></label>}
             </div>
-            {platform && (!accounts.length || (account && !miguCreation && !roster.length)) && <div className="button-row">
+            {platform && (!accounts.length || (account && !accountCreation && !roster.length)) && <div className="button-row">
               <button type="button" onClick={() => go("platform-accounts", account?.provider ?? platform)}>打开账号管理</button>
             </div>}
+            {qishuiCreation && account && <>
+              {qishuiQuery.loading || promptLibrary.loading ? <p role="status">正在读取汽水创作配置…</p>
+                : qishui && linkedTemplate ? <dl className="plan-workflow-fields" aria-label="汽水创作配置">
+                  <div><dt>提示词引擎</dt><dd>{linkedTemplate.name}</dd></div>
+                  <div><dt>创作类型</dt><dd>{instrumental ? "纯音乐" : "带歌词"}</dd></div>
+                  {!instrumental && <div><dt>性别</dt><dd>{qishui.voice === "male" ? "男" : "女"}</dd></div>}
+                </dl> : <div className="button-row">
+                  {!!(qishuiQuery.error || promptLibrary.error) && <button type="button" onClick={() => {
+                    void qishuiQuery.refresh(); void promptLibrary.refresh();
+                  }}>重新读取</button>}
+                  <button type="button" onClick={() => go("platform-accounts", "qishui")}>配置汽水提示词引擎</button>
+                </div>}
+            </>}
             {miguTemplate && <>
               <dl className="plan-workflow-fields" aria-label="发布模板资料">
                 {Object.entries(miguCreationFields(miguTemplate, linkedTemplate?.name)).map(([label, value]) =>
@@ -444,7 +472,7 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
               <span id="lyric-text-api-status" className="muted" role="status">{apiStatus}</span>
               <button type="button" onClick={() => go("accounts", "models")}>打开模型 API</button>
             </div>
-            {!inspirationMode && !miguCreation && !artists.length && <div className="button-row"><button type="button" onClick={() => go("platform-accounts")}>添加艺人信息</button></div>}
+            {!inspirationMode && !accountCreation && !artists.length && <div className="button-row"><button type="button" onClick={() => go("platform-accounts")}>添加艺人信息</button></div>}
             <label className="inline-check"><input type="checkbox" checked={consent} onChange={e => setConsent(e.target.checked)} />
               同意发送创作资料，按所选模型计价调用文本 API，最多 {inspirationMode ? 2 : instrumental ? 1 : 2 + rewrites * 2} 次
             </label>
@@ -465,9 +493,11 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
             : !active(job) && <p role="status">{stateText(job)}</p>}
           {titleRepairAction}
           <LyricNetworkDiagnostic issue={job.textIssue} />
+          {(active(job) || !inspirationResult) && <LyricBlueprintResult selection={job.blueprint} />}
         </section>}
         {!active(job) && inspirationResult && <section className="panel" aria-label="灵感结果">
           {titleRepairResult}
+          <LyricBlueprintResult selection={job.blueprint} />
           <div className="form-grid">
             <label>歌名 1<input readOnly value={inspirationResult.title} /></label>
             <label>歌名 2<input readOnly value={inspirationResult.alternateTitle} /></label>
@@ -489,7 +519,9 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
         <ol className="lyric-steps">
           <li><strong>读取创作资料</strong><p>{job.miguCreation
             ? [job.miguCreation.templateName, job.templateName].filter(Boolean).join(" · ")
-            : job.musicianName ? `${job.musicianName} · ${job.templateName ?? "内置作词提示词"}` : job.inspiration}</p></li>
+            : job.musicianName ? `${job.musicianName} · ${job.templateName ?? "内置作词提示词"}` : job.inspiration}</p>
+            <LyricBlueprintResult selection={job.blueprint} />
+          </li>
           {job.versions.map((item, index) => <li key={item.id}>
             <strong>{instrumentalJob ? "生成两组歌名与风格" : index === 0 ? "生成歌词、风格与两组歌名" : `第 ${item.rewriteNumber ?? index} 轮改写`}</strong>
             {item.creativeSummary && <p>{item.creativeSummary}</p>}

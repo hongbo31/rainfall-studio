@@ -9,7 +9,8 @@ import {
 } from "../shared/plan-center";
 import { readSunoBrowserReceipt } from "../shared/plan-pule";
 import { workflowBrowserMusic } from "../shared/plan-workflow-fields";
-import { localPublicationPlatform, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
+import { isQishuiStudioWorkflow, localPublicationPlatform, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
+import { qishuiStudioStepLabels } from "../shared/qishui";
 import { miguErrors } from "../shared/migu";
 import { diagnosticRetentionMs, diagnosticRetentionSweepMs } from "../shared/diagnostic-retention";
 import { fanqieDownloadIssues } from "../shared/fanqie-downloads";
@@ -75,6 +76,11 @@ function sunoSubmissionFailure(run: PlanCenterRun, items: PlanCenterItem[], atte
 }
 
 function settledMusicFailure(run: PlanCenterRun, items: PlanCenterItem[], attempts: PlanCenterStageAttempt[]) {
+  if (run.source === "publication_task" && isQishuiStudioWorkflow(run.snapshot.workflow?.graph)) {
+    const attempt = attempts.find(row => row.stage === "music_submit" && row.state === "unknown" &&
+      items.some(item => item.id === row.itemId && item.state === "unknown"));
+    if (attempt) return { attemptId: attempt.id, reason: attempt.reason ?? "QISHUI_GENERATION_RECEIPT_UNKNOWN" };
+  }
   if (workflowBrowserMusic(run.snapshot.workflow)?.provider !== "yourmusic")
     return sunoSubmissionFailure(run, items, attempts);
   if (run.source !== "publication_task") return;
@@ -183,6 +189,7 @@ function planActivities(store: CenterStore, run: PlanCenterRun, items: PlanCente
   };
   const rows: PublicationTaskActivity[] = [];
   const isMigu = localPublicationPlatform(run.snapshot.workflow?.graph) === "migu";
+  const qishuiStudio = isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
   const planReason = isMigu ? miguRunDetail(run) : run.reason;
   rows.push(activity({
     sourceId: `plan:${run.id}`, fingerprintValue: [run.state, run.stopRequested, planReason], at: run.updatedAt,
@@ -197,9 +204,11 @@ function planActivities(store: CenterStore, run: PlanCenterRun, items: PlanCente
   }));
   for (const attempt of store.all("stage", scope)) {
     const { item } = itemLabel(attempt.itemId);
-    const label = planStageLabels[attempt.stage] ?? attempt.stage;
+    const qishuiStep = qishuiStudio && attempt.stage === "music_submit" && typeof attempt.result?.step === "string"
+      ? qishuiStudioStepLabels[attempt.result.step] : undefined;
+    const label = qishuiStep ?? planStageLabels[attempt.stage] ?? attempt.stage;
     rows.push(activity({
-      sourceId: `stage:${attempt.id}`, fingerprintValue: [attempt.state, attempt.reason, !!attempt.externalTaskId], at: attempt.updatedAt,
+      sourceId: `stage:${attempt.id}`, fingerprintValue: [attempt.state, attempt.reason, !!attempt.externalTaskId, qishuiStep], at: attempt.updatedAt,
       kind: "step", planId: run.planId, planRunId: run.id, itemId: attempt.itemId,
       itemOrdinal: item?.ordinal, itemTitle: typeof item?.material?.title === "string" ? item.material.title : undefined,
       stage: attempt.stage,
@@ -298,9 +307,14 @@ function planProgress(store: CenterStore, { task, run }: PublicationTaskList["ta
     } else if (link) {
       result.state = "failed";
       result.reason = "PUBLICATION_PLAN_RUN_MISSING";
+    } else if (run?.disabledPlanIds?.includes(planId)) {
+      result.state = "skipped";
+      result.reason = "PUBLICATION_TASK_PLAN_DISABLED";
     } else if (run?.skippedPlanIds?.includes(planId)) {
       result.state = "skipped";
       result.reason = "PUBLICATION_PLAN_SCHEDULE_SKIPPED";
+    } else if (!run && task.disabledPlanIds?.includes(planId)) {
+      result.state = "skipped";
     } else if (!current && (!run || run.detail === "PUBLICATION_PLAN_UNAVAILABLE")) {
       result.state = "failed";
       result.reason = "PUBLICATION_PLAN_UNAVAILABLE";
@@ -387,11 +401,14 @@ function taskService(s: Studio) {
           activities,
         };
       }
+      const qishuiStudio = isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
+      if (qishuiStudio && state === "waiting" && items.some(item => item.reason === "QISHUI_STUDIO_AUTHORIZATION_REQUIRED"))
+        return { state: "action_required", detail: "请在本次汽水计划详情确认歌曲授权", activities };
       const publication = state === "blocked" ? readWorkflowPublication(s.repo, id) : undefined;
       const failure = state === "blocked" ? blockedPlanFailure(items, publication) : undefined;
       if (!failure && publication && awaitsPublicationConfirmation(store, publication))
         return { state: "action_required", detail: publication.detail, activities };
-      const musicFailure = state === "blocked" && workflowBrowserMusic(run.snapshot.workflow)
+      const musicFailure = state === "blocked" && (qishuiStudio || workflowBrowserMusic(run.snapshot.workflow))
         ? settledMusicFailure(run, items, store.all("stage", { field: "runId", values: [id] })) : undefined;
       return { state,
         detail: run.reason ?? items.find(item => item.reason)?.reason,
@@ -472,8 +489,8 @@ export function callPublicationTasks(s: Studio, method: string, input: unknown) 
         return option ? [option] : [];
       }));
     }
-    const { query, page, pageSize } = PublicationPlanPageRequestSchema.parse(input ?? {});
-    const result = s.repo.publicationPlanPickerPage(query, page, pageSize);
+    const { query, page, pageSize, platform } = PublicationPlanPageRequestSchema.parse(input ?? {});
+    const result = s.repo.publicationPlanPickerPage(query, page, pageSize, platform);
     const options = result.rows.map(row => planOption(PlanCenterPlanSchema.parse(row.value)));
     return { plans: markRepeated(options), page: result.page, total: result.total, pageSize } satisfies PublicationPlanPage;
   }
@@ -494,6 +511,7 @@ export function callPublicationTasks(s: Studio, method: string, input: unknown) 
     case "publicationTasks.start": return service.start(input);
     case "publicationTasks.stop": return service.stop(PublicationTaskIdSchema.parse(input).id);
     case "publicationTasks.toggle": return service.toggle(input);
+    case "publicationTasks.togglePlan": return service.togglePlan(input);
     case "publicationTasks.delete": return service.delete(input);
     default: throw Error("METHOD_NOT_ALLOWED");
   }

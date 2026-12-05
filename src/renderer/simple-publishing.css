@@ -334,8 +334,7 @@
 .simple-request details {
   margin-top: 12px;
 }
-.simple-request summary,
-.publication-diagnostics > summary {
+.simple-request summary {
   cursor: pointer;
   color: var(--text);
   font-size: 12px;
@@ -421,12 +420,6 @@
 }
 .configuration-center .button-row {
   align-items: center;
-}
-.configuration-center .publication-diagnostics > summary {
-  font-size: 15px;
-}
-.configuration-center .publication-diagnostics[open] > summary {
-  margin-bottom: 24px;
 }
 .compact-help-row {
   display: flex;

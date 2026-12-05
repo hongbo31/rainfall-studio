@@ -77,6 +77,14 @@
 .publication-task-execution { font-variant-numeric: tabular-nums; }
 .publication-task-plan-names { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .publication-task-row-actions .publication-task-actions { gap: 6px; }
+.publication-task-row-actions .publication-task-actions > button {
+  flex: none;
+  inline-size: calc(2em + 22px);
+  min-inline-size: 0;
+}
+.publication-task-row-actions .publication-task-actions > button:first-child {
+  inline-size: calc(4em + 22px);
+}
 .publication-task-row-actions button, .publication-plan-open {
   padding: 5px 10px;
   min-height: 34px;
@@ -139,7 +147,42 @@
 .publication-plan-card-actions { display: flex; align-items: start; gap: 10px; margin-top: 7px; }
 .publication-plan-stages { flex: 1; min-width: 0; }
 .publication-plan-stages > summary { cursor: pointer; color: var(--muted); padding-block: 5px; font-size: 13px; }
-.publication-plan-open { margin-left: auto; }
+.publication-plan-card-controls {
+  margin-inline-start: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.publication-plan-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 9px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.publication-plan-switch > span {
+  display: flex;
+  align-items: center;
+  width: 24px;
+  height: 14px;
+  padding-inline: 2px;
+  border: 1px solid var(--muted);
+  border-radius: 999px;
+  box-sizing: border-box;
+}
+.publication-plan-switch > span::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.publication-plan-switch[aria-checked="true"] > span { justify-content: flex-end; border-color: var(--accent); }
+.publication-plan-switch[aria-checked="true"] > span::before { background: var(--accent); }
 .publication-plan-item { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 8px; overflow-wrap: anywhere; }
 .publication-plan-item p { margin: 2px 0; font-size: 13px; }
 .publication-plan-item-head span { color: var(--muted); font-size: 12px; }

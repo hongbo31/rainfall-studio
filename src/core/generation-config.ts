@@ -11,6 +11,7 @@ import { supportsImageApiModel, musicApiChannel, textProviderBaseUrls } from "..
 import { artistRecordingSingers } from "../shared/local-artist";
 import type { PlanCenterPlan } from "../shared/plan-center";
 import { browserMusicProviders, workflowBrowserMusic } from "../shared/plan-workflow-fields";
+import { isQishuiStudioWorkflow, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
 const key = "generation-config:v1";
 export type GenerationDefaults = {
   revision: number;
@@ -132,6 +133,7 @@ export function freezePlanRoutes(
 ): PlanCenterPlan {
   if (!plan.routing) return plan;
   const browser = workflowBrowserMusic(plan.workflow);
+  const qishuiStudio = isQishuiStudioWorkflow(plan.workflow?.graph);
   const browserRoute = browser && browserMusicProviders[browser.provider].route;
   const snapshot: RouteSnapshot = {
     defaultsRevision: readGenerationConfig(repo).revision,
@@ -147,6 +149,7 @@ export function freezePlanRoutes(
   if (
     plan.outputs.music &&
     !browser &&
+    !qishuiStudio &&
     plan.music.consent &&
     plan.authorization.music &&
     (plan.music.profileId !== music.profileId ||
@@ -173,7 +176,7 @@ export function freezePlanRoutes(
       ? {
           ...plan.music,
           route:
-            browserRoute ?? (music.channel === "pule"
+            qishuiStudio ? "manual" : browserRoute ?? (music.channel === "pule"
               ? "pule"
               : music.providerId === "suno"
                 ? "suno_official"
@@ -190,7 +193,8 @@ export function planRouteIssue(
   plan: PlanCenterPlan,
 ): string | undefined {
   if (!plan.routing || !plan.routeSnapshot) return;
-  const roles: GenerationRole[] = [
+  const roles: GenerationRole[] = isQishuiStudioWorkflow(plan.workflow?.graph)
+    ? qishuiStudioUsesLyrics(plan.workflow?.graph) ? ["text"] : [] : [
     ...(plan.workflow || plan.material.source === "provider" && plan.songType !== "instrumental" ? ["text" as const] : []),
     ...(plan.outputs.cover && plan.material.source !== "pule_prompt" ? ["image" as const] : []),
     ...(plan.outputs.music && !workflowBrowserMusic(plan.workflow) ? ["music" as const] : []),
@@ -281,7 +285,8 @@ export function frozenRouteIssue(
   plan: PlanCenterPlan,
 ): string | undefined {
   if (!plan.routeSnapshot) return;
-  const roles: GenerationRole[] = [
+  const roles: GenerationRole[] = isQishuiStudioWorkflow(plan.workflow?.graph)
+    ? qishuiStudioUsesLyrics(plan.workflow?.graph) ? ["text"] : [] : [
     ...(plan.workflow || plan.material.source === "provider" && plan.songType !== "instrumental" ? ["text" as const] : []),
     ...(plan.outputs.cover && plan.material.source !== "pule_prompt" ? ["image" as const] : []),
     ...(plan.outputs.music && !workflowBrowserMusic(plan.workflow) ? ["music" as const] : []),

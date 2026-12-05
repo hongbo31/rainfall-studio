@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {PlatformAccountIdSchema} from '../shared/platform-accounts';
 import {diagnosticRetentionMs} from '../shared/diagnostic-retention';
 import {pruneFanqieTraceFile} from './fanqie/directory-trace';
+import {pruneExpiredAutomationFailures} from './automation-diagnostics';
 
 type RetentionReport={deleted:number;trimmed:number;failures:number};
 type Entry={name:string;path:string;directory:boolean};
@@ -82,12 +83,9 @@ export async function cleanupExpiredDiagnostics(dataRoot:string,now=Date.now()):
     }
   };
   await processDiagnostics(path.join(root,'diagnostics'));
-  const automation=path.join(root,'diagnostics','automation');
-  if(await ownedDirectory(path.dirname(automation),report)&&await ownedDirectory(automation,report)){
-    for(const entry of await entries(automation,report)){
-      if(!entry.directory&&/^[0-9a-f-]{36}\.(?:json|png)$/iu.test(entry.name))await removeOld(entry.path);
-    }
-  }
+  const automation=await pruneExpiredAutomationFailures(root,now);
+  report.deleted+=automation.deleted;
+  report.failures+=automation.failures;
 
   const production=path.join(root,'production'),fanqie=path.join(production,'fanqie');
   const migu=path.join(production,'migu-publication');

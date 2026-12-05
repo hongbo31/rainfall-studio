@@ -10,6 +10,10 @@ export async function inspectQishuiSession(page: Page): Promise<QishuiSessionSta
   const login = page.getByPlaceholder("请输入手机号", { exact: true });
   const loginButton = page.getByRole("button", { name: "登录/注册", exact: true });
   if (await login.isVisible() || await loginButton.isVisible()) return "login_required";
+  if (url.pathname.replace(/\/$/, "") === "/studio/create") {
+    const create = page.getByTestId("create-mode-buttons");
+    if (await create.count() === 1 && await create.isVisible()) return "studio_ready";
+  }
   if (url.pathname.replace(/\/$/, "") === "/console/complete-publish") {
     const heading = page.getByRole("heading", { name: "发布全曲", exact: true });
     const title = page.getByRole("textbox", { name: "歌曲标题*", exact: true });

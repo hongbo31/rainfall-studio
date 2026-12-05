@@ -93,6 +93,8 @@ export const COVER_IMAGE_POLICY = {
   square: true,
 };
 
+export type CoverFallback = { reason: string; unknown: boolean };
+
 export const COVER_RESOLUTION_MIN = COVER_IMAGE_POLICY.minEdge;
 export const COVER_RESOLUTION_MAX = 4096;
 export const coverResolutionSchema = z.number().int().min(COVER_RESOLUTION_MIN).max(COVER_RESOLUTION_MAX);

@@ -153,7 +153,7 @@ export default function CreationWorkspace({ draft, update, selection, onOpenWork
     setOpeningPublish(true);
     try {
       await setPublishSelection?.({ workIds: selectedIds, targets: [], accountOverrides: publishSelection?.accountOverrides ?? {} });
-      go("accounts", "diagnostics");
+      go("publish-preparation");
     } catch (error) {
       notify(error instanceof Error ? error.message : "无法保存所选作品");
     } finally {

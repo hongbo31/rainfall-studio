@@ -19,7 +19,7 @@ import {
   coverResolutionSchema,
   coverAssetRole,
   songCoverPrompt, recordingCoverPrompt,
-  type CoverVariant,
+  type CoverFallback, type CoverVariant,
 } from "../shared/cover-handoff";
 
 function localFile(source: string) {
@@ -230,7 +230,7 @@ export class CoverHandoff {
     workId: string,
     requestId: string,
     kind: "manifest" | "image",
-    generated?: { model: string; sha256: string },
+    generated?: { model: string; sha256: string; fallback?: CoverFallback },
     beforeReceive?:()=>void,
   ) {
     assertPlanCoverWork(this.s,workId);
@@ -330,6 +330,7 @@ export class CoverHandoff {
           throw Error("IDEMPOTENCY_CONFLICT");
         return concurrent.receipt;
       }
+      const fallback=generated?.fallback;
       const receipt = {
         id: randomUUID(),
         requestId,
@@ -339,13 +340,14 @@ export class CoverHandoff {
         receiptHash,
         resultId,
         state: "received",
-        source: generated ? "image-api" : kind === "manifest" ? "external-manifest" : "user-import",
-        provenance: generated ? { producer: request.provider, model: generated.model, generatedAt: null } : manifest?.provenance ?? {
-          producer: "user-import",
+        source: fallback ? "local-fallback" : generated ? "image-api" : kind === "manifest" ? "external-manifest" : "user-import",
+        provenance: generated && !fallback ? { producer: request.provider, model: generated.model, generatedAt: null } : manifest?.provenance ?? {
+          producer: fallback ? "rainfall-studio" : "user-import",
           model: null,
           generatedAt: null,
         },
-        generationVerified: !!generated,
+        generationVerified: !!generated && !fallback,
+        ...(fallback ? { fallback } : {}),
         image: {
           sha256,
           mime,

@@ -34,6 +34,15 @@ export function isLocalPublicationWorkflow(graph?: Parameters<typeof localPublic
   return !!localPublicationPlatform(graph);
 }
 
+export const qishuiStudioNode = "music:qishui_studio";
+export function isQishuiStudioWorkflow(graph?: Parameters<typeof localPublicationPlatform>[0]) {
+  return !!graph?.nodes.includes(qishuiStudioNode);
+}
+
+export function qishuiStudioUsesLyrics(graph?: Parameters<typeof localPublicationPlatform>[0]) {
+  return !!graph?.edges.some(edge => edge.to === qishuiStudioNode);
+}
+
 export const PlanWorkflowGraphSchema = z.strictObject({
   nodes: z.array(nodeId).min(1).max(24),
   edges: z.array(edge).max(23),
@@ -42,6 +51,12 @@ export const PlanWorkflowGraphSchema = z.strictObject({
   const nodes = new Set(graph.nodes);
   if (Object.keys(graph.positions ?? {}).some(id => !nodes.has(id))) return false;
   if (isLocalPublicationWorkflow(graph)) return true;
+  if (isQishuiStudioWorkflow(graph)) {
+    if (graph.nodes.length === 1) return graph.edges.length === 0;
+    const [link] = graph.edges;
+    return graph.nodes.length === 2 && nodes.size === 2 && graph.edges.length === 1 &&
+      nodes.has(link!.from) && nodeKind(link!.from) === "text" && link!.to === qishuiStudioNode;
+  }
   const kinds = graph.nodes.map(nodeKind);
   if (nodes.size !== graph.nodes.length || graph.edges.length !== nodes.size - 1 ||
     kinds.filter(kind => kind === "text").length !== 1 || kinds.filter(kind => kind === "music").length > 1 ||

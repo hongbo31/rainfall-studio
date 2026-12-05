@@ -1,8 +1,10 @@
+import type { LyricBlueprintSelection } from "./lyric-blueprints";
 import { z } from "zod";
 import type { TextPricing } from "./api-profiles";
 import { songTypeSchema, type SongType } from "./local-artist";
 import { MiguCreationRevisionSchema, type MiguCreationSnapshot } from "./migu";
 import { PlatformTargetSchema } from "./platform-config";
+import { QishuiStudioSettingsSchema } from "./qishui";
 import { promptContentLength, promptContentLimit } from "./prompt-library";
 
 export const defaultLyricTargetScore = 90;
@@ -41,12 +43,20 @@ export const LyricMiguStartSchema = LyricStartFieldsSchema.pick({
   id: true, mode: true, profileId: true, profileRevision: true, followDefault: true,
   budgetMicros: true, targetScore: true, maxRewrites: true, consent: true,
 }).extend(MiguCreationRevisionSchema.shape);
+export const LyricQishuiStartSchema = LyricStartFieldsSchema.pick({
+  id: true, mode: true, profileId: true, profileRevision: true, followDefault: true,
+  budgetMicros: true, targetScore: true, maxRewrites: true, consent: true,
+}).extend({
+  qishuiSettings: QishuiStudioSettingsSchema,
+  promptTemplateRevision: z.number().int().positive(),
+});
 export const LyricSuggestSchema = id.extend({ requestId: z.uuid(), consent: z.literal(true) });
 export const LyricRetryTitleSchema = id.extend({ consent: z.literal(true) });
 export const lyricWritingSchemas = {
   "lyricWriting.start": LyricStartSchema,
   "lyricWriting.startInspiration": LyricInspirationStartSchema,
   "lyricWriting.startMigu": LyricMiguStartSchema,
+  "lyricWriting.startQishui": LyricQishuiStartSchema,
   "lyricWriting.list": z.strictObject({
     limit: z.number().int().min(1).max(100).optional(),
     cursor: z.strictObject({ createdAt: z.string().min(1).max(80), table: z.enum(["lyricJobs", "inspirationJobs"]), rowId: z.number().int().positive() }).nullable().optional(),
@@ -151,7 +161,9 @@ export type LyricJob = {
   currency: TextPricing["currency"];
   musicianName: string | null;
   templateName: string | null;
+  blueprint?: LyricBlueprintSelection;
   miguCreation?: Pick<MiguCreationSnapshot, "accountId" | "templateId" | "templateRevision" | "templateName" | "language" | "genres" | "instrumental">;
+  qishuiCreation?: { accountId: string; songType: SongType; voice: "male" | "female" };
   inspiration: string;
   songType?: SongType;
   versions: LyricVersion[];

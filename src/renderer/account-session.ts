@@ -26,6 +26,7 @@ const puleLabels: Record<PuleSessionState, string> = {
 const qishuiLabels: Record<QishuiSessionState, string> = {
   closed: "窗口未打开",
   login_required: "请在窗口登录",
+  studio_ready: "已进入汽水创作台",
   release_page: "已进入发布后台",
   release_form: "已打开全曲发布表单",
   unverified: "发布页待核对",
@@ -41,7 +42,7 @@ export function accountLoginState(status?: AccountSessionStatus, authStatus?: st
   if (status?.loginState) return status.loginState;
   if (status?.puleState === "login_required" || status?.qishuiState === "login_required") return "expired";
   if (status?.puleState === "signed_in" ||
-      status?.qishuiState === "release_page" || status?.qishuiState === "release_form" || status?.profileVerified) return "valid";
+      status?.qishuiState === "studio_ready" || status?.qishuiState === "release_page" || status?.qishuiState === "release_form" || status?.profileVerified) return "valid";
   return authStatus === "reauth_required" ? "expired" : "unknown";
 }
 

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { imageChoiceSchema } from "./platform-image";
+import type { QishuiStudioInput } from "./qishui";
 
 export const browserMusicProviders = {
   yourmusic: { label: "谱乐 AI", route: "pule_browser" },
@@ -28,6 +29,25 @@ export const WorkflowPuleSchema = z.strictObject({
   }),
 });
 export type WorkflowPule = z.infer<typeof WorkflowPuleSchema>;
+
+export const WorkflowQishuiInputsSchema = WorkflowPuleSchema.shape.inputs.pick({ style: true, lyrics: true })
+  .extend({ inspiration: lyricField.optional() });
+export type WorkflowQishuiInputs = z.infer<typeof WorkflowQishuiInputsSchema>;
+export const defaultWorkflowQishuiInputs = { inspiration: "style", style: "style", lyrics: "lyrics" } as const satisfies WorkflowQishuiInputs;
+
+export function workflowQishuiInputFields(creationMode: QishuiStudioInput["creationMode"],
+  instrumental: boolean): readonly (keyof WorkflowQishuiInputs)[] {
+  if (creationMode === "inspiration") return ["inspiration"];
+  return instrumental ? ["style"] : ["lyrics", "style"];
+}
+
+export function workflowQishuiInputsComplete(inputs: WorkflowQishuiInputs | undefined,
+  creationMode: QishuiStudioInput["creationMode"], instrumental: boolean) {
+  return workflowQishuiInputFields(creationMode, instrumental).every(field => {
+    const source = inputs?.[field];
+    return !!source && (!instrumental || source !== "lyrics");
+  });
+}
 
 export const WorkflowBrowserMusicSchema = WorkflowPuleSchema.extend({
   provider: z.enum(Object.keys(browserMusicProviders) as BrowserMusicProvider[]),

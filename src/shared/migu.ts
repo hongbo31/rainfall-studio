@@ -1,9 +1,11 @@
 import { z } from "zod";
+import { coverResolutionSchema } from "./cover-handoff";
 import { miguLoginErrors, miguLoginSchemas, type MiguIdentityConfirmation } from "./migu-login";
 
 export const miguOrigin = "https://poke.migu.cn";
 export const miguPortalUrl = miguOrigin + "/?page=13&type=song#/home/videoTalent/homepage";
 export const miguBatchLimit = 10;
+export const miguCoverResolution = 1440;
 export const MiguBatchLimitSchema = z.number().int().min(1).max(miguBatchLimit);
 export const miguLanguages = ["中文", "英语", "日语", "韩语"] as const;
 export const miguGenres = [
@@ -65,6 +67,7 @@ const miguTemplateFields = miguAccount.extend({
 });
 export const MiguTemplateSchema = miguTemplateFields.extend({
   id: z.uuid(), revision, copyrightProofPath: legacyProofPath.default(null), batchLimit: MiguBatchLimitSchema.default(miguBatchLimit),
+  coverResolution: coverResolutionSchema.default(miguCoverResolution),
 });
 export type MiguTemplate = z.infer<typeof MiguTemplateSchema>;
 export const MiguCreationRevisionSchema = MiguPublishSelectionSchema.extend({
@@ -73,12 +76,14 @@ export const MiguCreationRevisionSchema = MiguPublishSelectionSchema.extend({
 export const MiguCreationSnapshotSchema = MiguCreationRevisionSchema.omit({ promptTemplateRevision: true }).extend({
   ...miguTemplateFields.pick({ language: true, genres: true, instrumental: true, aName: true, bName: true }).shape,
   templateName: miguTemplateFields.shape.name,
+  coverResolution: coverResolutionSchema.optional(),
   prompt: z.strictObject({ id: z.uuid(), revision, name: z.string().min(1), content: z.string().min(1) }),
 });
 export type MiguCreationSnapshot = z.infer<typeof MiguCreationSnapshotSchema>;
 export const MiguTemplateInputSchema = miguTemplateFields.extend({
   templateId: z.uuid().optional(), expectedRevision: revision.optional(), copyrightProofPath: legacyProofPath.optional(),
   batchLimit: MiguBatchLimitSchema.optional(),
+  coverResolution: coverResolutionSchema.optional(),
 }).refine(input => !!input.templateId === !!input.expectedRevision, "MIGU_TEMPLATE_REVISION_REQUIRED");
 export const MiguTemplateDeleteSchema = MiguPublishSelectionSchema.extend({ expectedRevision: revision });
 export const MiguPublishSourceSchema = MiguPublishSelectionSchema.extend({

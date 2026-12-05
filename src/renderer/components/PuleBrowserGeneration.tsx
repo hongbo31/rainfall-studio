@@ -44,6 +44,7 @@ const errors: Record<string, string> = {
   SUNO_CN_INSUFFICIENT_CREDITS: "官网在提交前拦截，请核对苏诺之音账号积分。",
   SUNO_CN_RENAME_MENU_UNAVAILABLE: "官网未出现「修改歌曲名称」菜单，请核对生成歌曲。",
   SUNO_CN_RENAME_UNCONFIRMED: "未能确认歌曲名称已保存，请到官网核对。",
+  SUNO_CN_FREQUENT_OPERATION: "苏诺之音提示操作频繁，请稍后在官网继续处理原歌曲。",
   SUNO_CN_WAV_MENU_UNAVAILABLE: "官网未出现 WAV 下载菜单，请在专属窗口核对已生成歌曲。",
   SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING: "未能唯一确认原作品，请在官网核对后下载原 WAV。",
   SUNO_CN_WAV_PREPARE_FAILED: "官网未完成 WAV 转换，请在「我的创作」核对原歌曲。",
@@ -381,7 +382,7 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
               <ArtistPromptSelect value={miguTemplate?.promptTemplateId ?? artist.promptTemplateId ?? ""} />
               <label>创作类型<input readOnly value={songType === "instrumental" ? "纯音乐" : "带歌词"} /></label>
               <label>风格<input readOnly value={artist.defaults?.genre ?? ""} /></label>
-              <label>封面分辨率<input readOnly value={formatCoverResolution(artist.defaults?.coverResolution)} /></label>
+              <label>封面分辨率<input readOnly value={formatCoverResolution(miguTemplate?.coverResolution ?? artist.defaults?.coverResolution)} /></label>
               <ArtistProfileFields value={profileDraft(artist.profile, artist.secondSinger)} />
             </div>
           </fieldset>}

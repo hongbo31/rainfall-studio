@@ -4,7 +4,7 @@
 
 ## 现场原因
 
-- 02:43 手动启动的计划已将该首歌的 A/B 音频入库。02:47:31 封面阶段进入 `COVER_REQUIRED`，收件记录写入 `failed/HTTP_ADDRESS_REJECTED`。直到 08:09 停止，计划显示等待约 5 小时 22 分钟。02:43 启动的旧浏览器快照 `source-5e0d0eb7` 于方舟派发前拒绝了系统提供的地址。方舟当时只解析出 `198.18.0.110`。该地址属于非全球可达的基准测试网段。 [IANA 特殊用途地址](https://www.iana.org/assignments/iana-ipv4-special-registry)
+- 02:43 手动启动的「谱乐AI_国风技法随机结构」已将《门环上的铜绿》的 A/B 音频入库。02:47:31 封面阶段进入 `COVER_REQUIRED`，收件记录写入 `failed/HTTP_ADDRESS_REJECTED`。直到 08:09 停止，计划显示等待约 5 小时 22 分钟。02:43 启动的旧浏览器快照 `source-5e0d0eb7` 于方舟派发前拒绝了系统提供的地址。方舟当时只解析出 `198.18.0.110`。该地址属于非全球可达的基准测试网段。 [IANA 特殊用途地址](https://www.iana.org/assignments/iana-ipv4-special-registry)
 - 12 月 2 日 20:00 至本次停止共查到 19 笔相同模型的封面收件，10 笔成功收到，午夜后 9 笔同码失败，涉及 7 个计划定义。封面收件箱保存了原因，原计划阶段仍停在 `waiting/COVER_REQUIRED`。原来仅为方舟编写的回退位于开发工作树，实际 E 盘启动源码尚未包含。
 - 平台管理两次图像操作只记录了本地范围校验和约 2 毫秒的调用耗时，历史操作的原始错误码未落盘。用实际旧快照和实测地址离线复现时，图像 POST 次数为零，旧错误映射将 `HTTP_ADDRESS_REJECTED` 显示为 `IMAGE_OPERATION_FAILED`。
 
@@ -20,6 +20,6 @@
 - 实际 E 盘检出的隔离副本 61 项定向测试通过。含 DNS 及平台界面 49 项，以及计划/恢复 12 项。最终启动快照另外通过 7 项模拟 Main/Core/SQLite 闭环与 2 项 HTTP 408、503 提示用例。验证覆盖派发前停止零 POST、分段响应到期单次 POST、重复提交保护、旧记录和原请求续取。
 - 完整计划套件改前 47 通过、22 失败，候选 49 通过、22 失败。标准集成门禁改前 202 通过、40 失败，候选 237 通过、40 失败。两组的失败名称各自与基线一致。原 HTTPS 状态回归的虚拟上下文补齐 `AbortSignal` 后通过。TypeScript 检查与 Windows 共用 Main、Core、preload、Renderer 构建通过。
 - 现场系统 DNS 对七个被查域名中的六个给出 `198.18.*`。最终快照在同机获得七个公网地址。豆包、智谱、OpenAI、DeepSeek 的无密钥模型 GET 通过 TLS 并返回 401，谱乐只读 GET 返回 200。OpenAI 的阿里优先试验曾遇证书或连接异常，Cloudflare 优先的最终共用顺序通过上述实测。
-- 修复已合入 `../rainfall-studio`。同一个 `Start-Rainfall-Browser.bat` 的 `-BuildOnly` 生成 `source-319e42a7`，与复用构建缓存的关键文件哈希相同。当前会话为旧快照，下次通过原入口启动后生效。正式库作只读核验，真实付费生成、线上收图和 Windows 可见安装版验收仍待允许后进行。
+- 修复已合入 实际浏览器入口对应的源码。同一个 `Start-Rainfall-Browser.bat` 的 `-BuildOnly` 生成 `source-319e42a7`，与复用构建缓存的关键文件哈希相同。当前会话为旧快照，下次通过原入口启动后生效。正式库作只读核验，真实付费生成、线上收图和 Windows 可见安装版验收仍待允许后进行。
 
 回退补丁在源码同级构建目录 `rainfall-studio-build/rf038-cover-dns-service/cover-provider-recovery.patch`，可先在启动检出执行 `git apply -R -p2 --check` 检查本轮范围。`original`、`updated` 保存对照。保留现有作品、封面收件、运行快照及以原始回执为准的重试记录。

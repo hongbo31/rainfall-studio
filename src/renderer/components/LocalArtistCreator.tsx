@@ -175,9 +175,7 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
     setDeleteTarget(null);
   };
 
-  return (
-    <>
-    <section className="panel local-artist-creator" aria-label="艺人信息">
+  const artistManagement = <>
       <div className="section-title">
         <h2>艺人信息</h2>
         <div className="account-actions">
@@ -224,7 +222,11 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
           ))}
         </ul>
       ) : <p className="muted">此账号暂无艺人</p>}
-    </section>
+  </>;
+
+  return (
+    <>
+    <section className="panel local-artist-creator" aria-label="艺人信息">{artistManagement}</section>
     {creationTarget && <FanqieArtistCreationDialog artist={creationTarget} accountName={account.name}
       onCancel={() => setCreationTarget(null)} onConfirm={image => void createOnFanqie(creationTarget, image)} />}
     {editor && <section className="artist-editor-drawer" id={drawerId} ref={drawer} tabIndex={-1} aria-label="艺人编辑">
