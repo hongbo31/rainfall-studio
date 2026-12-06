@@ -1,5 +1,9 @@
 # Rainfall Studio 项目交接
 
+## Windows 客户端 preview.22（2026-12-06）
+
+本轮包含 AI 作词提示和跨首重复控制，以及汽水创作与发行恢复。使用 preview.21 正式包校验差分。[构建与发布交接](2026-12-06-preview22-github-release.md)
+
 ## Windows 客户端 preview.21 发布（2026-12-05）
 
 整合本轮开发源码，配套 GitHub Latest 更新清单、安装包以及经过验证的差分附件。[发行与构建交接](2026-12-05-preview21-github-release.md)

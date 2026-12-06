@@ -173,7 +173,7 @@ test("实际计划同一歌曲的第二次作词沿用蓝本，另一次执行�
   const laterPrompt = JSON.parse(later.messages[1].content);
   assert.equal(laterPrompt.referenceTracks.length, 1);
   assert.notEqual(laterPrompt.referenceTracks[0].title, initialTracks[0].title);
-  assert.ok(laterPrompt.titleAvoidance.recentTitles.includes("灯影刚过旧城墙"));
+  assert.doesNotMatch(JSON.stringify(later.messages), /titleAvoidance|灯影刚过旧城墙|雪水漫进石阶/u);
   assert.equal(library.read(promptId).recent, 2);
 });
 
@@ -221,6 +221,6 @@ test("Studio 导入的蓝本进入手动灵感请求，重开后保留记录并�
   const nextPayload = JSON.parse(next.messages[1].content);
   assert.equal(nextPayload.referenceTracks.length, 1);
   assert.notEqual(nextPayload.referenceTracks[0].title, payload.referenceTracks[0].title);
-  assert.ok(nextPayload.titleAvoidance.recentTitles.includes("城南最后一盏灯"));
+  assert.doesNotMatch(JSON.stringify(next.messages), /titleAvoidance|城南最后一盏灯|等风的人还在门口/u);
   assert.equal((await studio.call("promptLibrary.blueprints.read", { id: promptId })).recent, 2);
 });

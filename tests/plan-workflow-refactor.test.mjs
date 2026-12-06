@@ -1964,7 +1964,8 @@ test("a plan title repair retry continues its preserved instrumental draft after
     const repair = x.lyrics.claim(job.id);
     const payload = JSON.parse(repair.messages[1].content);
     assert.equal(payload.purpose, "title_repair");
-    if (n === 1) assert.ok(payload.rejectedTitles.includes(draft.title + "2026"));
+    assert.equal(payload.retry, n === 1);
+    assert.doesNotMatch(JSON.stringify(repair.messages), /rejectedTitles|窗外的薄雾/u);
     record(repair, { title: [draft.title + "2026"] });
   }
   const failedJob = x.lyrics.read(job.id);

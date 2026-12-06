@@ -46,6 +46,11 @@ export default function PlanLyricReview({ jobId, diagnosticsOnly = false, label 
     {error && <p role="alert">暂时无法读取{recordName}。收起再展开可重试。</p>}
     {job && <>
       <LyricBlueprintResult selection={job.blueprint} />
+      {job.similarityIssue && <p role={job.similarityIssue.resolved ? "status" : "alert"}>
+        {job.similarityIssue.resolved ? "已改写并通过重复片段复核" : "与同一提示词引擎的近期采用稿存在重复片段"}
+        {job.similarityIssue.referenceTitle && ` · 《${job.similarityIssue.referenceTitle}》`}
+        {job.similarityIssue.matchedLines.length > 0 && ` · ${job.similarityIssue.matchedLines.join(" / ")}`}
+      </p>}
       {job.reviewIssue && <p>{reviewIssueLabels[job.reviewIssue]}</p>}
       {textIssue && <p>最近一次模型异常 · {textPhases[textIssue.phase]} · {planExecutionMessage(textIssue.reason)}
         {textIssue.httpStatus !== null && ` · HTTP ${textIssue.httpStatus}`}

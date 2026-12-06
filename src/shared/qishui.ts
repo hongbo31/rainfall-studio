@@ -75,6 +75,15 @@ export const QishuiStudioCheckpointSchema = account.extend({
 });
 export type QishuiStudioCheckpoint = z.infer<typeof QishuiStudioCheckpointSchema>;
 
+export const qishuiStudioCreationErrors = {
+  QISHUI_STUDIO_MODE_UNAVAILABLE: "未能在汽水官网切换到所选创作模式",
+  QISHUI_STUDIO_INSPIRATION_UNVERIFIED: "未能确认汽水官网已写入完整的灵感内容",
+  QISHUI_STUDIO_PURE_MUSIC_UNVERIFIED: "未能确认汽水官网的纯音乐开关已切换",
+  QISHUI_STUDIO_LYRICS_UNVERIFIED: "未能确认汽水官网已写入完整的歌词",
+  QISHUI_STUDIO_STYLE_UNVERIFIED: "未能确认汽水官网已写入完整的风格描述",
+  QISHUI_STUDIO_VOICE_UNVERIFIED: "未能确认汽水官网已选中配置的人声性别",
+};
+
 export const qishuiStudioStepLabels: Record<string, string> = {
   "opening-studio": "正在打开汽水创作台",
   "filling-creation": "正在设置创作参数",

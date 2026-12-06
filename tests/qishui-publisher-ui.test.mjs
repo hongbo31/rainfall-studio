@@ -5,6 +5,43 @@ import { chromium, expect } from "@playwright/test";
 import { build } from "esbuild";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
+test("汽水历史执行保留候选歌名、官网入口和失败截图", async t => {
+  const { outputFiles } = await build({
+    stdin: { resolveDir: path.resolve(import.meta.dirname, ".."), loader: "tsx", contents: `
+      import React from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { Context } from './src/renderer/context';
+      import QishuiStudioAutomation from './src/renderer/components/QishuiStudioAutomation';
+      const value = { data: { mode: 'production' }, call: window.fixtureCall };
+      createRoot(document.getElementById('root')).render(<Context.Provider value={value}>
+        <QishuiStudioAutomation accountId="original-account" requestScope="original-request"
+          savedFailure={{ step: 'opening-release', reason: 'QISHUI_CANDIDATE_UNAVAILABLE',
+            title: '历史诊断测试曲', screenshotId: 'original-screenshot' }} onBusy={() => {}} />
+      </Context.Provider>);
+    ` }, bundle: true, write: false,
+  });
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const commands = [];
+  await page.exposeFunction("fixtureCall", (method, input) => {
+    if (method === "qishui.studio.status") return { requestId: "original-request", state: "unknown",
+      step: "generating", reason: "QISHUI_GENERATION_RECEIPT_UNKNOWN" };
+    commands.push({ method, input });
+    return null;
+  });
+  await page.setContent('<div id="root"></div>');
+  await page.addScriptTag({ content: outputFiles[0].text });
+  await expect(page.getByRole("status")).toContainText("《历史诊断测试曲》 · 已生成 · 未打开全曲发行");
+  await page.getByRole("button", { name: "查看官网窗口" }).click();
+  await page.getByRole("button", { name: "查看失败截图" }).click();
+  await expect.poll(() => commands).toEqual([
+    { method: "qishui.studio.openRun", input: { accountId: "original-account", requestId: "original-request" } },
+    { method: "automation.screenshot.open", input: { id: "original-screenshot" } },
+  ]);
+  await expect(page.getByRole("button", { name: "开始生成" })).toHaveCount(0);
+});
+
 test("the Qishui execution drawer fills its width and stacks inputs in a narrow window", async t => {
   const { outputFiles } = await build({
     stdin: { resolveDir: path.resolve(import.meta.dirname, ".."), loader: "tsx", contents: `

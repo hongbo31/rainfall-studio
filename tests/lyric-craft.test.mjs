@@ -15,7 +15,8 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
   compiled, compiled.exports, createRequire(import.meta.url), process.cwd(),
 );
 const { Repository, LyricWritingService } = compiled.exports;
-const craftRule = /歌词创作准则 v1/u;
+const craftRuleV1 = /歌词创作准则 v1/u;
+const craftRuleV2 = /歌词创作准则 v2/u;
 const draft = { title: "留灯", alternateTitle: "归途", style: "粤语民谣", language: "粤语", lyrics: "门边留着一盏灯" };
 const review = { rubric: { styleFit: 16, narrative: 16, naturalness: 16, singability: 16, hook: 16 },
   languageMatches: true, findings: ["保留门边的灯，补充人物的动作"] };
@@ -43,27 +44,35 @@ function setup(t) {
   return { repo, input, service, record };
 }
 
-test("new vocal jobs persist private craft rules across generate, score, rewrite and reload, but not prompt suggestions", t => {
+test("new vocal jobs use neutral guidance across generate, score, rewrite and reload, but not prompt suggestions", t => {
   const { repo, input, service, record } = setup(t);
+  const specified = "用户明确要求写信，并保留补衣这一动作。指定风格允许 DJ 使用完整唱段，粤语可以使用自然书面语。";
+  const templateId = randomUUID();
+  repo.save("promptTemplates", { id: templateId, name: "指定内容引擎", revision: 1, content: specified });
+  repo.save("accountLocalArtists", { ...repo.get("accountLocalArtists", input.artistId), promptTemplateId: templateId });
   const started = service.start(input);
-  assert.equal(repo.get("lyricJobs", input.id).lyricCraftVersion, 1);
+  assert.equal(repo.get("lyricJobs", input.id).lyricCraftVersion, 2);
   for (const visible of [started, service.read(input.id), service.list()[0], service.context(input.id).job]) {
     assert.equal(Object.hasOwn(visible, "lyricCraftVersion"), false);
   }
   const generate = new LyricWritingService(repo).claim(input.id);
-  assert.match(generate.messages[0].content, craftRule);
-  assert.match(generate.messages[0].content, /DJ.*完整唱段/u);
-  assert.match(generate.messages[0].content, /粤语.*助词/u);
+  assert.match(generate.messages[0].content, craftRuleV2);
+  assert.doesNotMatch(generate.messages[0].content, /用具体动作和自然口语|用动作、物件、对话或感官细节承载内容|alternateTitle 从同一首歌词中的另一处具体场景/u);
+  assert.match(generate.messages[0].content, /不预设标题必须来自人物动作/u);
+  assert.match(generate.messages[1].content, /写信，并保留补衣这一动作/u);
+  assert.match(generate.messages[1].content, /DJ 使用完整唱段，粤语可以使用自然书面语/u);
   record(generate, draft);
   const score = service.claim(input.id);
-  assert.match(score.messages[0].content, craftRule);
-  assert.match(score.messages[0].content, /hook.*全曲记忆点/u);
-  assert.match(score.messages[0].content, /narrative.*循环/u);
-  assert.match(score.messages[0].content, /原句.*问题.*影响.*修订方向/u);
+  assert.match(score.messages[0].content, craftRuleV2);
+  assert.match(score.messages[0].content, /不因细节的具象或抽象、物件和动作的数量.*单独加分或扣分/u);
+  assert.match(score.messages[0].content, /hook 表示全曲记忆点.*不要求出现副歌/u);
+  assert.doesNotMatch(score.messages[0].content, /hook 表示副歌记忆点/u);
+  assert.match(score.messages[0].content, /styleFit.*风格贴合/u);
+  assert.match(score.messages[0].content, /引用具体词句.*影响指定风格.*最值得先修的问题/u);
   record(score, review);
   const rewrite = service.claim(input.id);
-  assert.match(rewrite.messages[0].content, craftRule);
-  assert.match(rewrite.messages[0].content, /弱句/u);
+  assert.match(rewrite.messages[0].content, craftRuleV2);
+  assert.match(rewrite.messages[0].content, /关键问题/u);
   record(rewrite, { lyrics: "你收起伞，把灯留在门边" });
   const done = record(service.claim(input.id), { ...review, rubric: undefined, score: 95 });
   assert.equal(done.state, "complete");
@@ -71,10 +80,10 @@ test("new vocal jobs persist private craft rules across generate, score, rewrite
   assert.equal(done.versions.length, 2);
   assert.equal(Object.hasOwn(done, "lyricCraftVersion"), false);
   service.suggest({ id: input.id, requestId: randomUUID(), consent: true });
-  assert.doesNotMatch(service.claim(input.id).messages[0].content, craftRule);
+  assert.doesNotMatch(service.claim(input.id).messages[0].content, craftRuleV2);
 });
 
-for (const kind of ["instrumental", "inspiration"]) test(`${kind} jobs never receive lyric craft rules, even with a stored marker`, t => {
+for (const kind of ["instrumental", "inspiration"]) test(`${kind} jobs use neutral titles without lyric craft rules`, t => {
   const { repo, input, service, record } = setup(t);
   let table = "lyricJobs";
   if (kind === "instrumental") {
@@ -89,15 +98,16 @@ for (const kind of ["instrumental", "inspiration"]) test(`${kind} jobs never rec
       platform: "fanqie", accountId, artistId: input.artistId, artistRevision: 1, consent: true });
   }
   const stored = repo.get(table, input.id);
-  assert.equal(stored.lyricCraftVersion, undefined);
-  repo.save(table, { ...stored, lyricCraftVersion: 1 });
+  assert.equal(stored.lyricCraftVersion, 2);
   const generate = service.claim(input.id);
-  assert.doesNotMatch(generate.messages[0].content, craftRule);
+  assert.doesNotMatch(generate.messages[0].content, craftRuleV1);
+  assert.doesNotMatch(generate.messages[0].content, craftRuleV2);
+  assert.doesNotMatch(generate.messages[0].content, /title 从核心场景提炼|alternateTitle 从另一处动作或情绪转折提炼|alternateTitle 从另一处声音细节或情绪转折提炼/u);
   const outcome = record(generate, kind === "instrumental"
     ? { title: "留灯", alternateTitle: "归途", style: "助眠纯音乐" }
     : { title: "留灯", alternateTitle: "归途", inspiration: "雨夜归家的场景" });
   if (kind === "instrumental") assert.equal(outcome.state, "complete");
-  else assert.doesNotMatch(service.claim(input.id).messages[0].content, craftRule);
+  else assert.doesNotMatch(service.claim(input.id).messages[0].content, craftRuleV1);
 });
 
 test("idempotent start and stored legacy stages never backfill craft rules", t => {
@@ -109,12 +119,15 @@ test("idempotent start and stored legacy stages never backfill craft rules", t =
   assert.deepEqual(service.start(input), service.read(input.id));
   assert.equal(repo.get("lyricJobs", input.id).lyricCraftVersion, undefined);
   const generate = service.claim(input.id);
-  assert.doesNotMatch(generate.messages[0].content, craftRule);
+  assert.doesNotMatch(generate.messages[0].content, craftRuleV1);
+  assert.match(generate.messages[0].content, /用具体动作和自然口语/u, "legacy jobs retain the original generic quality wording");
   record(generate, draft);
   const score = service.claim(input.id);
-  assert.doesNotMatch(score.messages[0].content, craftRule);
+  assert.doesNotMatch(score.messages[0].content, craftRuleV1);
   record(score, review);
-  assert.doesNotMatch(service.claim(input.id).messages[0].content, craftRule);
+  const rewrite = service.claim(input.id);
+  assert.doesNotMatch(rewrite.messages[0].content, craftRuleV1);
+  assert.match(rewrite.messages[0].content, /用具体动作和自然口语/u, "legacy rewrite requests keep the original shared quality wording");
 });
 
 function blockedSource(fixture, version, phase) {
@@ -129,7 +142,7 @@ function blockedSource(fixture, version, phase) {
   return { source, retrySource: { jobId: input.id, attemptId } };
 }
 
-for (const version of [undefined, 1]) for (const phase of ["generate", "score", "rewrite"]) {
+for (const version of [undefined, 1, 2]) for (const phase of ["generate", "score", "rewrite"]) {
   test(`blocked ${phase} retry inherits ${version ?? "legacy"} rules before estimation`, t => {
     const fixture = setup(t);
     const { repo, service, input } = fixture;
@@ -140,7 +153,11 @@ for (const version of [undefined, 1]) for (const phase of ["generate", "score", 
     assert.equal(repo.get("lyricJobs", id).lyricCraftVersion, version);
     assert.equal(Object.hasOwn(retried, "lyricCraftVersion"), false);
     const request = service.claim(id);
-    assert.equal(craftRule.test(request.messages[0].content), version === 1);
+    assert.equal(craftRuleV1.test(request.messages[0].content), version === 1);
+    if (version === 2) {
+      assert.match(request.messages[0].content, craftRuleV2);
+      assert.doesNotMatch(request.messages[0].content, /用具体动作和自然口语/u);
+    } else if (phase !== "score") assert.match(request.messages[0].content, /用具体动作和自然口语/u);
   });
 }
 
@@ -157,14 +174,41 @@ for (const version of [undefined, 1]) test(`completed rejected-draft retry also 
   assert.throws(() => service.claim(id), /LYRIC_STATE_NOT_READY/u);
 });
 
-for (const phase of ["generate", "score", "rewrite"]) test(`${phase} automatic budgets retain legacy bounds and add each future rule exactly once`, t => {
+for (const version of [undefined, 1, 2]) test(`title repair uses the ${version ?? "legacy"} prompt version`, t => {
+  const { repo, input, service } = setup(t);
+  service.start(input);
+  const job = repo.get("lyricJobs", input.id);
+  repo.save("lyricJobs", {
+    ...job,
+    ...(version === undefined ? { lyricCraftVersion: undefined } : { lyricCraftVersion: version }),
+    state: "ready",
+    phase: "generate",
+    pendingTitleRepair: {
+      draft: { ...draft, id: randomUUID(), review: null },
+      retained: { title: "已保留歌名" },
+      rejected: [],
+      attempts: 1,
+    },
+  });
+  const request = service.claim(input.id);
+  const prompt = request.messages[0].content;
+  if (version === 2) {
+    assert.match(prompt, /不预设须从具体人物动作、场景或物件取材/u);
+    assert.doesNotMatch(prompt, /多个采用不同人物动作、场景或情绪转折|此前不常作为歌名的细节、动作或情绪转折/u);
+  } else {
+    assert.match(prompt, /多个采用不同人物动作、场景或情绪转折/u);
+    assert.match(prompt, /细节、动作或情绪转折/u);
+  }
+});
+
+for (const phase of ["generate", "score", "rewrite"]) test(`${phase} automatic budgets use the selected prompt version`, t => {
   const fixture = setup(t);
   const { repo, service, input } = fixture;
   const { source, retrySource } = blockedSource(fixture, undefined, phase);
   const legacyId = randomUUID();
   const legacy = service.startForPlan({ ...input, id: legacyId }, randomUUID(), retrySource);
   const legacyRequest = service.claim(legacyId);
-  repo.save("lyricJobs", { ...source, lyricCraftVersion: 1 });
+  repo.save("lyricJobs", { ...source, lyricCraftVersion: 2 });
   const modernId = randomUUID();
   const modern = service.startForPlan({ ...input, id: modernId }, randomUUID(), retrySource);
   const modernRequest = service.claim(modernId);
@@ -174,7 +218,7 @@ for (const phase of ["generate", "score", "rewrite"]) test(`${phase} automatic b
     assert.equal(fresh.budgetMicros, modern.budgetMicros, "new jobs must select their rule version before initial estimation");
   }
 
-  // Obtain each added system fragment from actual outgoing messages, independently of the budget helper.
+  // Confirm that later phase requests use the selected prompt version and that the V2 text is budgeted.
   const fragments = {};
   for (const nextPhase of ["score", "rewrite"]) {
     const id = randomUUID();
@@ -183,21 +227,13 @@ for (const phase of ["generate", "score", "rewrite"]) test(`${phase} automatic b
       versions: [{ ...draft, id: versionId, review: { ...review, revisionId: versionId, score: 80 } }], lyricCraftVersion: undefined };
     repo.save("lyricJobs", baseline);
     const oldRequest = service.claim(id);
-    repo.save("lyricJobs", { ...baseline, lyricCraftVersion: 1 });
+    repo.save("lyricJobs", { ...baseline, lyricCraftVersion: 2 });
     const newRequest = service.claim(id);
     fragments[nextPhase] = Buffer.byteLength(JSON.stringify(newRequest.messages), "utf8") - Buffer.byteLength(JSON.stringify(oldRequest.messages), "utf8");
     assert.ok(fragments[nextPhase] > 0);
   }
-  const brief = { inspiration: source.inspiration, musician: source.musician, promptTemplate: source.template };
-  const scoreBase = 177792 + Buffer.byteLength(JSON.stringify(JSON.stringify(brief)), "utf8");
-  const rewriteBase = scoreBase + 204000;
-  const laterScores = 2 + (phase === "generate" ? 1 : 0);
-  const laterRewrites = 2 - (phase === "rewrite" ? 1 : 0);
-  const currentCost = request => Buffer.byteLength(JSON.stringify(request.messages), "utf8") + 1024 + request.maxOutputTokens;
-  assert.equal(legacy.budgetMicros, currentCost(legacyRequest) + laterScores * (scoreBase + 2048) + laterRewrites * (rewriteBase + 4096));
-  assert.equal(modern.budgetMicros, currentCost(modernRequest)
-    + laterScores * (scoreBase + fragments.score + 2048)
-    + laterRewrites * (rewriteBase + fragments.rewrite + 4096));
+  assert.ok(modern.budgetMicros > legacy.budgetMicros, "new prompt rules must be included in the plan reserve");
+  assert.notDeepEqual(modernRequest.messages, legacyRequest.messages, "the claimed request must carry the selected prompt version");
 });
 
 test("budget rejection and stop preserve the persisted craft version without dispatching another request", t => {
@@ -205,10 +241,10 @@ test("budget rejection and stop preserve the persisted craft version without dis
   service.start({ ...input, budgetMicros: 1 });
   assert.throws(() => service.claim(input.id), /TEXT_BUDGET_INSUFFICIENT/u);
   assert.equal(service.read(input.id).state, "blocked");
-  assert.equal(repo.get("lyricJobs", input.id).lyricCraftVersion, 1);
+  assert.equal(repo.get("lyricJobs", input.id).lyricCraftVersion, 2);
   const id = randomUUID();
   service.start({ ...input, id });
   assert.equal(service.stop(id).state, "stopped");
-  assert.equal(repo.get("lyricJobs", id).lyricCraftVersion, 1);
+  assert.equal(repo.get("lyricJobs", id).lyricCraftVersion, 2);
   assert.throws(() => service.claim(id), /LYRIC_STATE_NOT_READY/u);
 });

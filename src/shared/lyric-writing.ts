@@ -161,6 +161,7 @@ export type LyricJob = {
   currency: TextPricing["currency"];
   musicianName: string | null;
   templateName: string | null;
+  similarityIssue?: { referenceTitle: string; matchedLines: string[]; resolved?: boolean };
   blueprint?: LyricBlueprintSelection;
   miguCreation?: Pick<MiguCreationSnapshot, "accountId" | "templateId" | "templateRevision" | "templateName" | "language" | "genres" | "instrumental">;
   qishuiCreation?: { accountId: string; songType: SongType; voice: "male" | "female" };
@@ -221,7 +222,7 @@ export function highestScoredLyricVersion(versions: LyricVersion[]) {
   let best: LyricVersion | undefined;
   for (const version of versions) {
     const review = version.review;
-    if (!review) continue;
+    if (!review || !review.languageMatches || review.revisionId !== version.id || !version.lyrics) continue;
     if (!best?.review || review.score > best.review.score ||
       (review.score === best.review.score && (review.languageMatches || !best.review.languageMatches))) best = version;
   }

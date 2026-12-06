@@ -478,9 +478,21 @@ async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResu
     }
     case "qishui.studio.stop":
       return { ok: true, value: qishuiStudio.stop(accountId, qishuiStudioSchemas[method].parse(raw).requestId) };
-    case "qishui.studio.openRun":
-      await qishuiStudio.openRun(accountId, qishuiStudioSchemas[method].parse(raw).requestId);
+    case "qishui.studio.openRun": {
+      const { requestId } = qishuiStudioSchemas[method].parse(raw);
+      try {
+        await qishuiStudio.openRun(accountId, requestId);
+      } catch (error) {
+        if (!(error instanceof Error) || !["QISHUI_WINDOW_REQUIRED", "QISHUI_STUDIO_RUN_CHANGED"].includes(error.message)) throw error;
+        const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
+        guard();
+        if (!previous.ok || !previous.value) throw error;
+        const page = await accountBrowsers.openQishuiStudio(account, guard);
+        await setQishuiWindowMode(page, "visible");
+        await page.bringToFront();
+      }
       return { ok: true, value: null };
+    }
     case "qishui.studio.authorize":
       return { ok: true, value: qishuiStudio.authorize(accountId, qishuiStudioSchemas[method].parse(raw).requestId) };
     case "qishui.studio.start": {

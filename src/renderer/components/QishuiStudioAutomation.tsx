@@ -1,11 +1,12 @@
 import React, { useCallback, useId, useRef, useState } from "react";
-import { qishuiInstrumentalStyleSuffix, qishuiModels, qishuiPromptLimit, qishuiRegions, qishuiStudioStepLabels as steps, type QishuiStudioInput, type QishuiStudioRun,
+import { qishuiInstrumentalStyleSuffix, qishuiModels, qishuiPromptLimit, qishuiRegions, qishuiStudioCreationErrors, qishuiStudioStepLabels as steps, type QishuiStudioInput, type QishuiStudioRun,
   type QishuiStudioSettings } from "../../shared/qishui";
 import type { SavedPrompt } from "../../shared/prompt-library";
 import { useStudio, useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 
 const errors: Record<string, string> = {
+  ...qishuiStudioCreationErrors,
   QISHUI_STUDIO_LOGIN_REQUIRED: "请先在该账号的专属登录窗口登录汽水音乐。",
   QISHUI_STUDIO_LOGIN_OR_PAGE_REQUIRED: "未进入经典创作模式，请核对登录和官网页面。",
   QISHUI_STUDIO_SETTINGS_REQUIRED: "请先在账号管理保存汽水创作与发行设置。",
@@ -16,6 +17,10 @@ const errors: Record<string, string> = {
   QISHUI_GENERATION_ALREADY_RUNNING: "官网还有歌曲正在生成，请等完成后再执行。",
   QISHUI_GENERATION_AMBIGUOUS: "生成已提交，无法唯一确认本次候选歌曲，请在官网核对。",
   QISHUI_GENERATION_TIMEOUT: "等待两首候选歌曲超时，请查看官网作品记录。",
+  QISHUI_CANDIDATE_UNAVAILABLE: "请在官网「我的资产」中找到本次歌曲，打开「发行全曲」。",
+  QISHUI_RELEASE_ENTRY_UNAVAILABLE: "本次歌曲的「发行全曲」按钮暂不可操作，请查看官网窗口。",
+  QISHUI_RELEASE_PAGE_UNVERIFIED: "未能确认本次歌曲的官方发行页，请查看官网窗口。",
+  QISHUI_RELEASE_PUBLISH_UNAVAILABLE: "发行页的「发布歌曲」按钮暂不可操作，请查看官网窗口。",
   QISHUI_GENERATION_RECEIPT_UNKNOWN: "生成结果待核对，请查看官网作品记录。",
   QISHUI_RELEASE_SONG_MISMATCH: "发行页歌名与本次候选不符，流程已暂停。",
   QISHUI_RELEASE_PREFILLED_AUDIO_INVALID: "官网标记预填的完整版音频校验失败，请查看官网窗口或失败截图。",
@@ -27,9 +32,10 @@ const errors: Record<string, string> = {
   QISHUI_RELEASE_RECEIPT_UNKNOWN: "尚未确认审核回执，请查看官网作品状态。",
 };
 
-export default function QishuiStudioAutomation({ accountId, requestScope, onBusy }: {
+export default function QishuiStudioAutomation({ accountId, requestScope, savedFailure, onBusy }: {
   accountId: string;
   requestScope?: string;
+  savedFailure?: Pick<QishuiStudioRun, "step" | "reason" | "title" | "screenshotId">;
   onBusy: (busy: boolean) => void;
 }) {
   const request = useStudioRequest();
@@ -52,7 +58,11 @@ export default function QishuiStudioAutomation({ accountId, requestScope, onBusy
   const progress = useCenterQuery(readStatus, { key: `qishui-run:${data.mode}:${accountId}`, interval: 1800 });
   const settings = settingsQuery.value;
   const candidate = progress.value;
-  const run = !requestScope || candidate?.requestId === requestScope ? candidate : undefined;
+  const savedRun: QishuiStudioRun | undefined = requestScope && savedFailure ? {
+    ...savedFailure, requestId: requestScope, state: "unknown",
+  } : undefined;
+  const scopedRun = !requestScope || candidate?.requestId === requestScope ? candidate : undefined;
+  const run = savedRun && (!scopedRun || scopedRun.reason === "QISHUI_GENERATION_RECEIPT_UNKNOWN") ? savedRun : scopedRun;
   const active = run?.state === "running" || run?.state === "authorization";
   const pure = settings?.songType === "instrumental";
   const advanced = creationMode === "professional";
@@ -153,10 +163,12 @@ export default function QishuiStudioAutomation({ accountId, requestScope, onBusy
     </p>}
     {run && <section className="qishui-studio-run" aria-label="本次执行">
       <p role="status">{run.title && `《${run.title}》 · `}
-        {run.state === "stopped" ? "已停止后续操作" : run.state === "failed" ? "执行失败"
+        {run.reason === "QISHUI_CANDIDATE_UNAVAILABLE" ? "已生成 · 未打开全曲发行"
+          : run.state === "stopped" ? "已停止后续操作" : run.state === "failed" ? "执行失败"
           : run.state === "unknown" ? "结果待核对"
             : requestScope && run.state === "authorization" ? "本次执行停在旧版授权步骤" : steps[run.step]}</p>
-      {run.reason && <p role="alert">{steps[run.step]} · {errors[run.reason] ?? "官网页面或控件无法确认，请查看对应窗口。"}</p>}
+      {run.reason && <p role="alert">{run.reason !== "QISHUI_CANDIDATE_UNAVAILABLE" && `${steps[run.step]} · `}
+        {errors[run.reason] ?? "官网页面或控件无法确认，请查看对应窗口。"}</p>}
       {!requestScope && run.state === "authorization" && run.terms && <>
         <details open><summary>本次歌曲授权条款</summary><p>{run.terms}</p></details>
         <label className="check"><input type="checkbox" checked={confirmedRun === run.requestId} disabled={busy}

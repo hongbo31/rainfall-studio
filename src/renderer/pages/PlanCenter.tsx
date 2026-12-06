@@ -15,7 +15,7 @@ import QishuiPublisher from '../components/QishuiPublisher';
 import QishuiStudioAutomation from '../components/QishuiStudioAutomation';
 import LoadingIndicator from '../components/LoadingIndicator';
 import {MiguFailureScreenshotDetails} from '../components/MiguAutomation';
-import {AutomationFailureScreenshot,automationStageFailure,failedAutomationStage,useAutomationRunFailures} from '../components/AutomationScreenshotButton';
+import AutomationScreenshotButton,{AutomationFailureScreenshot,automationStageFailure,failedAutomationStage,useAutomationRunFailures} from '../components/AutomationScreenshotButton';
 import {usePlanCenterData,usePlanCenterListPreferences} from '../use-plan-center-data';
 import {usePublicationPlatforms} from '../use-publication-platforms';
 import {useWorkCatalog} from '../use-works';
@@ -591,7 +591,11 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
       {!currentRun.stopRequested&&qishuiStudioRun&&runDetail?.stageAttempts
        .filter(stage=>stage.itemId===item.id&&stage.stage==='music_submit'&&stage.externalTaskId&&['waiting','unknown','dispatching'].includes(stage.state))
        .map(stage=><QishuiStudioAutomation key={stage.externalTaskId} accountId={currentRun.snapshot.workflow!.accountId}
-         requestScope={stage.externalTaskId!} onBusy={()=>{}}/>)}
+         requestScope={stage.externalTaskId!} savedFailure={stage.state==='unknown'&&typeof stage.result?.step==='string' ? {
+           step:stage.result.step,reason:stage.reason,
+           title:typeof stage.result?.title==='string'?stage.result.title:undefined,
+           screenshotId:typeof stage.result?.screenshotId==='string'?stage.result.screenshotId:undefined,
+         } : undefined} onBusy={()=>{}}/>)}
       {!currentRun.stopRequested&&workflowPublication?.qishui.filter(job=>job.workId===item.workId).map(job=>
        <QishuiPublisher key={`${job.runId}:${job.accountId}:${job.workId}`} plan={job} />)}
       {currentRun.snapshot.workflow&&item.material?.source==='workflow'&&
@@ -666,7 +670,9 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
           <p>{message(a.reason)}</p>
           <button type="button" onClick={()=>go('accounts','models')}>打开配置中心核对文本 API</button>
          </div>}
-         <AutomationFailureScreenshot failure={automationStageFailure(automationFailures,{...a,browserError})??originalDownloadFailure}/>
+         {qishuiStudioRun&&a.stage==='music_submit'&&a.state==='failed'&&typeof a.result?.screenshotId==='string'
+          ? <AutomationScreenshotButton screenshotId={a.result.screenshotId}/>
+          : <AutomationFailureScreenshot failure={automationStageFailure(automationFailures,{...a,browserError})??originalDownloadFailure}/>}
          {mayImportSunoWav&&<button disabled={busy} onClick={()=>void act(()=>call('planCenter.importSunoWav',{attemptId:a.id}))}>
           补录原 WAV</button>}
          {mayRetry&&!mayImportSunoWav&&(providerTextNeedsNewRun(currentRun,a)

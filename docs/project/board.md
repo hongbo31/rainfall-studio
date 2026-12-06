@@ -1,6 +1,8 @@
 # Rainfall Studio 项目台账
 
-更新时间为 2026-12-05，北京时间。负责人为 xb。
+更新时间为 2026-12-06，北京时间。负责人为 xb。
+
+2026-12-06，Windows preview.22 整合 AI 作词提示与跨首重复控制，以及汽水创作和发行修复。使用公开 preview.21 基包生成差分。[发布交接](../../handoff/2026-12-06-preview22-github-release.md)
 
 2026-12-05，本轮 Windows 发布版本为 preview.21，已整合蓝本曲库和最新计划与平台改动。[发布交接](../../handoff/2026-12-05-preview21-github-release.md)
 

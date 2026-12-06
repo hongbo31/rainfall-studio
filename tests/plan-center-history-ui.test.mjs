@@ -45,15 +45,18 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
         }
         if (method === 'planCenter.runDetail') {
           const run = runs.find(entry => entry.id === input.runId);
-          if (run.executionNumber === 1) {
-            const reason = 'QISHUI_AUTHORIZATION_UNVERIFIED';
+          if (run.executionNumber === 1 || run.executionNumber === 4) {
+            const preSubmitFailure = run.executionNumber === 4;
+            const stageState = preSubmitFailure ? 'failed' : 'unknown';
+            const reason = preSubmitFailure ? 'QISHUI_STUDIO_INSPIRATION_UNVERIFIED' : 'QISHUI_AUTHORIZATION_UNVERIFIED';
             const snapshot = { ...plan, count: 2, workflow: { accountId: 'qishui-account', platform: 'qishui',
               graph: { nodes: ['music:qishui_studio'], edges: [] } } };
-            const items = [{ id: 'qishui-song-1', ordinal: 1, state: 'unknown', reason, versions: [] },
+            const items = [{ id: 'qishui-song-1', ordinal: 1, state: stageState, reason, versions: [] },
               { id: 'qishui-song-2', ordinal: 2, state: 'stopped', versions: [] }];
             return { run: { ...run, state: 'failed', snapshot, reason, lastFailureReason: reason },
-              executionNumber: 1, items, stageAttempts: [{ id: 'qishui-submit', itemId: items[0].id,
-                stage: 'music_submit', state: 'unknown', externalTaskId: 'qishui-request', reason,
+              executionNumber: run.executionNumber, items, stageAttempts: [{ id: 'qishui-submit', itemId: items[0].id,
+                stage: 'music_submit', state: stageState, externalTaskId: 'qishui-request', reason,
+                result: preSubmitFailure ? { screenshotId: '00000000-0000-4000-8000-000000000042' } : undefined,
                 createdAt, updatedAt: createdAt }], publishAttempts: [], execution: {} };
           }
           if (run.executionNumber === 2) {
@@ -162,4 +165,11 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
   await expect(dialog.getByRole("button", { name: "查看官网窗口", exact: true })).toBeVisible();
   await expect(dialog.getByRole("button", { name: "同意授权并发布", exact: true })).toHaveCount(0);
   await expect(dialog.getByRole("checkbox", { name: /我已核对本次授权协议/u })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => window.openOldRun("run-4"));
+  await expect(dialog.getByRole("heading", { name: "第 4 次执行", exact: true })).toBeVisible();
+  const inspirationFailure = dialog.locator(".plan-stage-row").filter({ hasText: "未能确认汽水官网已写入完整的灵感内容" });
+  await inspirationFailure.getByRole("button", { name: "查看失败截图" }).click();
+  assert.deepEqual((await reads()).at(-1),
+    { method: "automation.screenshot.open", input: { id: "00000000-0000-4000-8000-000000000042" } });
 });

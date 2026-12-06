@@ -68,6 +68,7 @@ function excludedSongs(content: string) {
 
 export function replaceBlueprintExamples(template: string) {
   const sample = /(?:格式|风格描述)(?:示例|范例|样例)[^《]{0,35}《|(?:蓝本(?:歌曲|曲目|借鉴|一|二)?|参考歌曲)\s*[:：]\s*《|(?:DJ|舞曲|老歌|曲风|类型)[^《]{0,35}(?:例如|如)\s*《/iu;
+  const explicitReference = /((?:格式|风格描述)(?:示例|范例|样例)[^《]{0,35}|(?:蓝本(?:歌曲|曲目|借鉴|一|二)?|参考歌曲)\s*[:：]\s*|(?:DJ|舞曲|老歌|曲风|类型)[^《]{0,35}(?:例如|如)\s*)《([^》\r\n]+)》/iu;
   let sourceTable = false;
   return template.split("\n").map(line => {
     if (!/^\s*\|/u.test(line)) sourceTable = false;
@@ -75,6 +76,17 @@ export function replaceBlueprintExamples(template: string) {
     if (blueprintBlacklist.test(line)) return line;
     return line.split(/([。；;])/u).map(part => {
       if (!sourceTable && !sample.test(part)) return part;
+      if (!sourceTable) {
+        // Only replace the title directly marked as a reference. Other quoted
+        // titles in the same sentence may be user-required lyrics or imagery.
+        const match = explicitReference.exec(part);
+        explicitReference.lastIndex = 0;
+        if (!match || match.index === undefined) return part;
+        const afterReference = part.slice(match.index + match[0].length);
+        const listedExamples = afterReference.match(/^(?:(?:\s*[（(][^）)]*[）)])?\s*(?:与|和|及|、|\+|＋)\s*《[^》\r\n]+》)+/u)?.[0] ?? "";
+        const replacement = `${match[1]}《参考曲名》${listedExamples.replace(songTitle, "〈参考曲名〉")}`;
+        return part.slice(0, match.index) + replacement + part.slice(match.index + match[0].length + listedExamples.length);
+      }
       return part.replace(songTitle, (match, _title, offset: number) => {
         // Even a reference example may include an independent literary instruction.
         const prefix = part.slice(Math.max(0, offset - 14), offset);

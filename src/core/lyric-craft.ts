@@ -1,7 +1,7 @@
 import type { LyricJob } from "../shared/lyric-writing";
 
-export const currentLyricCraftVersion = 1;
-type CraftJob = Pick<LyricJob, "kind" | "songType" | "phase"> & { lyricCraftVersion?: 1 };
+export const currentLyricCraftVersion = 2;
+type CraftJob = Pick<LyricJob, "kind" | "songType" | "phase"> & { lyricCraftVersion?: 1 | 2 };
 
 // Persisted jobs keep their version. Add a new version rather than changing v1 for in-flight jobs.
 const craftV1 = {
@@ -27,9 +27,27 @@ const craftV1 = {
   ].join(""),
 };
 
+const craftV2 = {
+  shared: [
+    "歌词创作准则 v2：遵循本轮用户明确要求和所选提示词引擎。表达是否合适按本首的主题、风格、自然度和可唱性判断；不因细节的具象或抽象、物件和动作的数量而单独加分或扣分。语种和方言遵循本轮明确要求。",
+  ].join(""),
+  generate: [
+    "句长、语义分组、自然语音重音、换气、韵脚与密度共同服务本首风格；不以固定字数代替可唱性，不为押韵扭曲语序。完成后内部通读弱句、段落联系与语言自然度再输出。",
+    "乐器、音色和编曲说明写入 style 或简短独立制作标注，不挤占可唱正文；维持要求的 JSON 字段，不输出内部构思过程。",
+  ].join(""),
+  score: [
+    "沿用原评分字段、分值与输出格式，不要求必须讲故事或有副歌。",
+  ].join(""),
+  rewrite: [
+    "按评审意见优先修复影响本首表达或可唱性的关键问题；保留用户指定内容和有效重复。复核段落、重音、气口、语种及曲风，按原格式返回完整歌词并简述实际修改。",
+  ].join(""),
+};
+
 export function lyricCraftGuidance(job: CraftJob, phase = job.phase): string {
-  if (job.lyricCraftVersion !== 1 || job.kind === "inspiration" || job.songType !== "vocal" || phase === "prompt") return "";
-  return craftV1.shared + craftV1[phase];
+  const version = job.lyricCraftVersion;
+  if ((version !== 1 && version !== 2) || job.kind === "inspiration" || job.songType !== "vocal" || phase === "prompt") return "";
+  const guidance = version === 2 ? craftV2 : craftV1;
+  return guidance.shared + guidance[phase];
 }
 
 export function lyricCraftInputBytes(job: CraftJob, phase: "score" | "rewrite"): number {

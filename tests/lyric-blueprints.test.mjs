@@ -104,7 +104,7 @@ test("AI作词请求先登记蓝本，再发送已选曲并继续独立拦重名
   assert.equal(prompt.referenceTracks.length, 2);
   assert.match(request.messages[0].content, /referenceTracks/u);
   assert.doesNotMatch(prompt.promptTemplate, /固定示范曲/u);
-  assert.ok(Array.isArray(prompt.titleAvoidance.recentTitles));
+  assert.equal(prompt.titleAvoidance, undefined);
   const selected = service.read(input.id).blueprint;
   assert.equal(selected.tracks.length, 2);
   assert.equal(library.read(id).recent, 2);
@@ -128,6 +128,7 @@ test("预算失败会回滚蓝本选择，同一引擎下次和另一作词可�
   service.start(exhausted);
   const request = service.claim(exhausted.id);
   assert.deepEqual(JSON.parse(request.messages[1].content).referenceTracks, []);
+  assert.match(request.messages[0].content, /为空时跳过模板中的选曲、检索、提炼、分析/u);
   assert.equal(library.read(id).recent, 1);
 });
 
@@ -241,6 +242,8 @@ test("识别 Markdown 蓝本数量并移除曲名范例，保留原有意象指�
     "随机抽取 **2** 首蓝本。",
     "### 风格描述示例（以《固定甲》与《固定乙》为蓝本时）",
     "蓝本：《固定甲》（某人） + 《固定乙》（某人）。",
+    "参考歌曲：《样曲》，固定副歌原样保留《潮水回到桥下》。",
+    "DJ慢摇男性歌手的女声采样必须保留。",
     "| 蓝本歌曲 | 主题 |",
     "| 《表格固定曲》 | 温柔 |",
     "所有意象只取自《诗经》。",
@@ -256,6 +259,8 @@ test("识别 Markdown 蓝本数量并移除曲名范例，保留原有意象指�
   assert.equal(brief.referenceTracks.length, 2);
   assert.ok(brief.referenceTracks.every(track => !track.title.includes("固定禁用曲")));
   assert.match(brief.promptTemplate, /《诗经》/u);
+  assert.match(brief.promptTemplate, /固定副歌原样保留《潮水回到桥下》/u);
+  assert.match(brief.promptTemplate, /DJ慢摇男性歌手的女声采样必须保留/u);
   assert.match(brief.promptTemplate, /《固定禁用曲》/u);
   assert.doesNotMatch(brief.promptTemplate, /固定甲|固定乙|表格固定曲/u);
 });

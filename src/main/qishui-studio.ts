@@ -1,16 +1,18 @@
 import type { Page } from "playwright-core";
 import type { QishuiStudioCheckpoint, QishuiStudioInput, QishuiStudioRun, QishuiStudioSettings } from "../shared/qishui";
 import { captureAutomationFailure } from "./automation-diagnostics";
+import { navigatePlatformPage } from "./browser-navigation";
 import { setQishuiWindowMode } from "./qishui-browser-window";
-import { qishuiOrigin } from "../shared/qishui";
+import { qishuiCreateUrl, qishuiOrigin } from "../shared/qishui";
 import { authorizeQishuiRelease, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, prepareQishuiCreation } from "./qishui-studio-page";
 
+type OwnedPages = { accountId: string; tabs: Set<Page>; studio?: Page };
 type Task = {
   view: QishuiStudioRun;
   settings: QishuiStudioSettings;
   page?: Page;
-  pages: Set<Page>;
+  pages: OwnedPages;
   guard: () => void;
   stopped: boolean;
   dispatched: boolean;
@@ -26,7 +28,7 @@ export type QishuiPlanExecution = { runId: string; check: () => Promise<void>; p
 export class QishuiStudio {
   private readonly tasks = new Map<string, Task>();
   private readonly prepared = new Map<string, PreparedStudio>();
-  private readonly planPages = new Map<string, Set<Page>>();
+  private readonly planPages = new Map<string, OwnedPages>();
 
   constructor(private readonly root: string,
     private readonly checkpoint: (record: QishuiStudioCheckpoint) => Promise<void>) {}
@@ -48,6 +50,7 @@ export class QishuiStudio {
   preparePlan(accountId: string, runId: string, workspace: () => void, open: OpenStudio) {
     const existing = this.prepared.get(accountId);
     if (existing?.runId === runId) return existing.page;
+    if (this.planPages.get(runId)?.accountId === accountId) return;
     if (["running", "authorization"].includes(this.status(accountId)?.state ?? "")) return;
     if (existing) this.closePrepared(accountId, existing);
     const entry: PreparedStudio = { runId, stopped: false, page: Promise.resolve().then(() => open(() => {
@@ -66,23 +69,24 @@ export class QishuiStudio {
 
   private trackPage(task: Task, page: Page) {
     task.page = page;
-    if (task.pages.has(page) || page.isClosed()) return;
-    task.pages.add(page);
+    if (task.pages.tabs.has(page) || page.isClosed()) return;
+    task.pages.tabs.add(page);
     const runId = task.planRunId;
     if (runId) this.planPages.set(runId, task.pages);
     page.once("close", () => {
-      task.pages.delete(page);
-      if (runId && !task.pages.size && this.planPages.get(runId) === task.pages) this.planPages.delete(runId);
+      task.pages.tabs.delete(page);
+      if (task.pages.studio === page) task.pages.studio = undefined;
+      if (runId && !task.pages.tabs.size && this.planPages.get(runId) === task.pages) this.planPages.delete(runId);
     });
   }
 
-  private async closePages(pages: Set<Page>) {
+  private async closePages(pages: Iterable<Page>) {
     await Promise.allSettled([...pages].map(page => page.close()));
   }
 
   async closePlanPages(runId: string) {
     const pages = this.planPages.get(runId);
-    if (pages) await this.closePages(pages);
+    if (pages) await this.closePages(pages.tabs);
   }
 
   start(input: QishuiStudioInput, settings: QishuiStudioSettings, workspace: () => void,
@@ -94,10 +98,12 @@ export class QishuiStudio {
     if (input.creationMode === "professional" && !input.style) throw Error("QISHUI_STYLE_REQUIRED");
     if (input.creationMode === "professional" && settings.songType === "vocal" && !input.lyrics.trim())
       throw Error("QISHUI_LYRICS_REQUIRED");
+    const pages = plan && this.planPages.get(plan.runId);
+    if (pages && pages.accountId !== input.accountId) throw Error("QISHUI_ACCOUNT_REQUIRED");
     const task: Task = {
       view: { requestId: input.requestId, state: "running", step: "opening-studio" },
       settings,
-      pages: (plan && this.planPages.get(plan.runId)) ?? new Set<Page>(),
+      pages: pages ?? { accountId: input.accountId, tabs: new Set<Page>() },
       guard: () => {
         workspace();
         if (task.stopped) throw Error("QISHUI_STUDIO_STOPPED");
@@ -115,7 +121,20 @@ export class QishuiStudio {
     try {
       const entry = this.prepared.get(input.accountId);
       let page: Page | undefined;
-      if (entry && entry.runId === task.planRunId) {
+      const studio = task.pages.studio;
+      if (studio && !studio.isClosed() && new URL(studio.url()).origin === qishuiOrigin) {
+        page = studio;
+        task.page = page;
+        task.guard();
+        // Reset the previous round's form and details in the same owned tab.
+        try {
+          await navigatePlatformPage(page, qishuiCreateUrl, 20_000, { platform: "ACCOUNT", origin: qishuiOrigin, guard: task.guard });
+        } catch (error) {
+          task.guard();
+          if (!studio.isClosed()) throw error;
+          page = undefined;
+        }
+      } else if (entry && entry.runId === task.planRunId) {
         const ready = await entry.page;
         task.guard();
         if (this.prepared.get(input.accountId) === entry) {
@@ -125,6 +144,7 @@ export class QishuiStudio {
       }
       page ??= await open(task.guard);
       this.trackPage(task, page);
+      task.pages.studio = page;
       this.progress(task, "filling-creation");
       const studioGuard = await prepareQishuiCreation(page, input, settings, task.guard);
       this.progress(task, "generating");
@@ -194,8 +214,12 @@ export class QishuiStudio {
           this.progress(task, "waiting-review");
         });
         await this.record(task, "reviewing");
+        if (task.planRunId && page !== task.pages.studio) {
+          await this.closePages([page]);
+          task.page = task.pages.studio;
+        }
         task.view = { ...task.view, state: "completed", step: "in-review" };
-        if (!task.planRunId) await this.closePages(task.pages);
+        if (!task.planRunId) await this.closePages(task.pages.tabs);
       } catch (error) {
         await this.fail(task, error);
       } finally {
@@ -233,6 +257,7 @@ export class QishuiStudio {
   }
 
   private stopped(task: Task) {
+    task.pages.studio = undefined;
     task.view = { ...task.view, state: "stopped", terms: undefined };
   }
 
@@ -245,6 +270,7 @@ export class QishuiStudio {
     const reason = /^(QISHUI_[A-Z0-9_]{1,70}|WORKSPACE_CHANGED)$/u.test(message) ? message : "QISHUI_STUDIO_CONTROL_CHANGED";
     const { screenshotId } = await captureAutomationFailure(this.root, "qishui", task.authorizing ? "accept" : task.view.step,
       task.page, reason, task.view.requestId);
+    task.pages.studio = undefined;
     task.view = { ...task.view, state: task.dispatched ? "unknown" : "failed", terms: undefined, reason, screenshotId };
   }
 }
