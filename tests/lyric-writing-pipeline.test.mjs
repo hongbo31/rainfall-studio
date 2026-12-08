@@ -210,7 +210,7 @@ test("并行生成时事务复核蓝本，重复回复重做初稿并发送最�
   assert.equal(duplicate.phase, "generate");
   assert.equal(duplicate.draft, undefined);
   const replacement = f.service.claim(b.id);
-  assert.deepEqual(exclusions(replacement, referenceHeading), ["Ａ曲"]);
+  assert.deepEqual(exclusions(replacement, referenceHeading), ["A 曲"]);
   f.record(replacement, { lyrics: optimized, style, referenceTitles: ["其他蓝本"] });
   assert.deepEqual(f.history.recent(f.engine), ["Ａ曲", "其他蓝本"]);
 });

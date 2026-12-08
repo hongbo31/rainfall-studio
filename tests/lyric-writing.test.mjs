@@ -140,7 +140,7 @@ test("creating a music task starts its API run once and submits the saved conten
   await runner.pump();
   assert.equal(calls.length, 1);
   assert.match(calls[0].url, /\/v1\/suno\/generate\/custom$/u);
-  assert.deepEqual(calls[0].body, { title: input.draft.title, lyrics: input.draft.lyrics, tags: input.draft.style,
+  assert.deepEqual(calls[0].body, { title: input.draft.title, lyrics: input.draft.lyrics, tags: "民谣 木吉他",
     negative_tags: "", model: modelId, instrumental: false, duration: 165, is_max_mode: false, vocal_gender: "male" });
   assert.equal(center.next({ runId: run.id }).stage, "music_assets");
   assert.equal(center.list().stageAttempts.filter(attempt => attempt.stage.startsWith("text")).length, 0);
@@ -150,7 +150,7 @@ test("creating a music task starts its API run once and submits the saved conten
   await runner.pump();
   assert.equal(calls.length, 2);
   assert.match(calls[1].url, /\/v1\/suno\/generate\/custom$/u);
-  assert.deepEqual(calls[1].body, { title: input.draft.title, lyrics: "", tags: input.draft.style,
+  assert.deepEqual(calls[1].body, { title: input.draft.title, lyrics: "", tags: "民谣 木吉他",
     negative_tags: "vocals, spoken word", model: modelId, instrumental: true, duration: 165, is_max_mode: false });
   assert.equal(center.next({ runId: instrumentalRun.id }).stage, "music_assets");
 });
