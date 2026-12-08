@@ -1,5 +1,7 @@
 # Rainfall Studio 项目交接
 
+2026-12-08，preview.24 已发布并设为 GitHub Latest：`main` 与 tag `v0.12.0-preview.24` 的构建提交为 `8a631764c4753b8e4d54b14e5068670c758cd373`。Setup 内 3,566 项载荷和随包组件通过隔离校验；preview.23→.24 差分 2,133,584 字节；定向回归 134/134、TypeScript 通过。8 个 Release 资产远端 digest/大小匹配；API Latest、公开 Latest 302 跳转和安装包/更新包 HTTP 206 首尾字节均指向 .24。原工作检出、正式数据和桌面入口保持不变；未做可见客户端安装验收。[资产哈希、改动范围和回退](2026-12-08-preview24-release.md)
+
 2026-12-08，preview.23 已发布：GitHub `main` 和 tag `v0.12.0-preview.23` 包含提交 `cc965e1c6dba01a0946edb5063a546d4eb6dfaa3`，Release 已设为 Latest。Windows x64 Setup、Squirrel 完整包和 2.76 MB 差分包通过本机与公开下载核验；Setup 内 3,566 个载荷清单项全匹配。更新器 37/37、歌词/流程/豆包 66/66；性能目录 333 项中 329 通过、1 项主机策略跳过，3 项并行敏感失败单文件重跑通过。原始开发检出、正式数据和桌面入口未动；可见客户端点击更新与安装未验。[资产哈希、影响范围和回退](2026-12-08-preview23-release.md)
 
 2026-12-08 preview.23 发布续轮：从 GitHub preview.22 与 E 盘当前开发历史的隔离合并候选构建；合并 435 项工作区改动前核对文件哈希，避免触碰原检出和桌面入口。构建、测试与 Releases 校验结果见 [preview.23 发布交接](2026-12-08-preview23-release.md)。
