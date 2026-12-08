@@ -8,7 +8,6 @@ import { pipeline } from "node:stream/promises";
 import type { TLSSocket } from "node:tls";
 import { awaitBeforeAbort } from "./await-before-abort";
 import { connectPublicHttps } from "./public-https";
-import { normalizeLyricBlueprintSource } from "../../shared/lyric-blueprints";
 export { publicIpv4 } from "./public-dns";
 import { parseDraft, type CreativeDraft } from "../../shared/creation";
 import { doubaoCoverEndpoint, zhipuCoverDownloadHosts, zhipuCoverEndpoint } from "../../shared/api-profiles";
@@ -23,7 +22,7 @@ export type HttpRequest = {
   body?: unknown;
   binary?: boolean;
   audioDestination?: string;
-  purpose?: "doubao_image" | "image_credential_check" | "provider_text" | "lyric_blueprint_chart";
+  purpose?: "doubao_image" | "image_credential_check" | "provider_text";
   textPhase?: "generate" | "score" | "rewrite";
   onNetworkPhase?: (phase: "connected" | "dispatch_allowed" | "write_finished" | "response_headers" | "response_complete", elapsedMs: number) => void;
   signal?: AbortSignal;
@@ -50,11 +49,6 @@ export function safeMusicUrl(value: string) {
     throw Error("DOWNLOAD_URL_REJECTED");
   return u;
 }
-function isLyricBlueprintChartUrl(url: URL) {
-  try { return normalizeLyricBlueprintSource(url.href) === url.href; }
-  catch { return false; }
-}
-
 // All provider requests use an authenticated TLS connection to a checked public address.
 export const nodeHttpsTransport: HttpTransport = async (input) => {
   if(process.env.RAINFALL_OFFLINE_ACCEPTANCE==='1')throw Error('OFFLINE_ACCEPTANCE_NETWORK_DISABLED');
@@ -67,13 +61,9 @@ export const nodeHttpsTransport: HttpTransport = async (input) => {
   const zhipuImage = !imageCheck && u.hostname === "open.bigmodel.cn";
   const zhipuDownload = zhipuCoverDownloadHosts.some(host => host === u.hostname);
   const providerText = input.purpose === "provider_text";
-  const blueprintChart = input.purpose === "lyric_blueprint_chart";
-  if (blueprintChart && (!isLyricBlueprintChartUrl(u) || input.method !== "GET" ||
-    input.headers !== undefined || input.body !== undefined || input.binary || input.audioDestination !== undefined))
-    throw Error("HTTP_HOST_REJECTED");
   if (
     u.protocol !== "https:" ||
-    (!blueprintChart && !["api.yourmusic.fun", "oss.yourmusic.fun", "api.deepseek.com", "ark.cn-beijing.volces.com", "api.openai.com", "open.bigmodel.cn", ...zhipuCoverDownloadHosts].includes(u.hostname)) ||
+    !["api.yourmusic.fun", "oss.yourmusic.fun", "api.deepseek.com", "ark.cn-beijing.volces.com", "api.openai.com", "open.bigmodel.cn", ...zhipuCoverDownloadHosts].includes(u.hostname) ||
     u.username ||
     u.password ||
     (u.port && u.port !== "443")
@@ -109,7 +99,7 @@ export const nodeHttpsTransport: HttpTransport = async (input) => {
   // use a total deadline so a partial response cannot hold a generation slot indefinitely.
   const timeout = musicDownload ? generatedAudioTransferTimeoutMs : openAiImage ? 180000 : zhipuImage || doubaoImage ? 90000 :
     input.method==='POST'&&u.hostname==='api.yourmusic.fun'&&['/v1/suno/generate/prompt','/v1/suno/generate/custom'].includes(u.pathname)?120000:30000;
-  const preflightDeadline = providerText ? AbortSignal.timeout(10_000) : blueprintChart ? AbortSignal.timeout(6_000) : undefined;
+  const preflightDeadline = providerText ? AbortSignal.timeout(10_000) : undefined;
   let inResponse = false;
   let signal = preflightDeadline ? input.signal ? AbortSignal.any([input.signal,preflightDeadline]) : preflightDeadline
     : input.signal ?? AbortSignal.timeout(timeout);
@@ -119,7 +109,7 @@ export const nodeHttpsTransport: HttpTransport = async (input) => {
     catch { /* Diagnostics must never change a paid request's outcome. */ }
   };
   const body = input.body === undefined ? undefined : JSON.stringify(input.body);
-  const max = musicDownload ? generatedAudioMaxBytes : (blueprintChart ? 1 : zhipuDownload ? 8 : input.binary ? 50 : openAiImage || doubaoImage ? 12 : 2) * 1024 * 1024;
+  const max = musicDownload ? generatedAudioMaxBytes : (zhipuDownload ? 8 : input.binary ? 50 : openAiImage || doubaoImage ? 12 : 2) * 1024 * 1024;
   const sizeError = musicDownload ? generatedAudioSizeError : "HTTP_SIZE_LIMIT";
   let socket: TLSSocket | undefined;
   const close = () => socket?.destroy();
@@ -161,8 +151,7 @@ function sendProviderRequest(url: URL, input: HttpRequest, socket: TLSSocket, si
       url,
       {
         method: input.method,
-        headers: input.purpose === "lyric_blueprint_chart"
-          ? { Accept: "text/html", "Accept-Encoding": "identity" } : input.headers,
+        headers: input.headers,
         signal,
         // Use this exact authenticated connection, without an Agent or a second DNS lookup.
         createConnection: () => socket,
@@ -212,8 +201,7 @@ function sendProviderRequest(url: URL, input: HttpRequest, socket: TLSSocket, si
           try {
             const bytes = Buffer.concat(chunks);
             let body: unknown = bytes;
-            if (input.purpose === "lyric_blueprint_chart") body = bytes.toString("utf8");
-            else if (!input.binary) {
+            if (!input.binary) {
               try { body = JSON.parse(bytes.toString("utf8")); }
               catch { body = null; }
             }

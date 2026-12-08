@@ -9,7 +9,7 @@ const { outputFiles } = await build({
   stdin: { contents: `export { Repository } from './src/core/database';
     export { LyricWritingService } from './src/core/lyric-writing';
     export { Studio } from './src/core/studio';
-    export { lyricResultText, lyricResultVersion, highestScoredLyricVersion } from './src/shared/lyric-writing';
+    export { lyricResultText, lyricResultVersion } from './src/shared/lyric-writing';
     export { prepareCreationTask, startCreationTask, materializeCreationTaskWork } from './src/core/creation-tasks';
     export { PlanCenterService } from './src/core/plan-center';
     export { saveMiguTemplate } from './src/core/migu-templates';
@@ -29,15 +29,7 @@ const compiled = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
   compiled, compiled.exports, createRequire(import.meta.url), process.cwd(),
 );
-const { Repository, LyricWritingService, lyricResultText, lyricResultVersion, highestScoredLyricVersion, ProviderTextAdapter, ApiCredentials, saveGenerationConfig, createProviderTextBroker } = compiled.exports;
-
-test("highest scored lyric fallback only returns a version with a matching, language-compliant review", () => {
-  const invalid = { id: "invalid", lyrics: "错语种歌词", review: { revisionId: "invalid", score: 99, languageMatches: false, findings: ["语种不符"] } };
-  const stale = { id: "stale", lyrics: "未复核歌词", review: { revisionId: "other", score: 100, languageMatches: true, findings: [] } };
-  const valid = { id: "valid", lyrics: "合规歌词", review: { revisionId: "valid", score: 70, languageMatches: true, findings: ["符合语种"] } };
-  assert.equal(highestScoredLyricVersion([invalid, stale]), undefined);
-  assert.equal(highestScoredLyricVersion([invalid, stale, valid]), valid);
-});
+const { Repository, LyricWritingService, lyricResultText, lyricResultVersion, ProviderTextAdapter, ApiCredentials, saveGenerationConfig, createProviderTextBroker } = compiled.exports;
 
 test("a submitted creation draft waits for an explicit run or one-time schedule", t => {
   const { prepareCreationTask, startCreationTask, materializeCreationTaskWork, PlanCenterService } = compiled.exports;
@@ -1375,83 +1367,14 @@ test("the existing text adapter runs the inspiration flow and stops after ten re
   const job = service.read(input.id);
   assert.equal(calls.length, 22);
   assert.equal(job.rewrites, 10);
-  assert.equal(job.state, "rejected");
-  assert.equal(job.reason, "LYRIC_NO_COMPLIANT_VERSION");
+  assert.equal(job.state, "complete");
   assert.equal(job.versions.length, 11);
   assert.ok(job.versions.every(version => version.review.score === 97 && !version.review.languageMatches));
-  assert.equal(job.resultVersionId, undefined);
+  assert.equal(job.resultVersionId, job.versions[10].id);
   assert.equal(timings.filter(timing => timing.name === "generate.response").length, 1);
   assert.equal(timings.filter(timing => timing.name === "score.response").length, 11);
   assert.equal(timings.filter(timing => timing.name === "rewrite.response").length, 10);
   assert.equal(Map.groupBy(timings, timing => timing.traceId).size, 22);
-});
-
-test("a plan with an inspiration field still applies its selected prompt engine and locally rewrites cross-song matches", t => {
-  const { repo, service, input, result } = setup(t);
-  const artistId = randomUUID(), templateId = randomUUID();
-  repo.save("promptTemplates", { id: templateId, name: "国风技法引擎", revision: 3,
-    content: "国风男声，中文歌词；保留用户指定的句子。" });
-  repo.save("accountLocalArtists", { id: artistId, name: "女声歌手", revision: 1,
-    promptTemplateId: templateId, profile: { gender: "female" }, defaults: { voice: "female", genre: "国风", language: "中文" } });
-  const startPlanSong = (id, attemptId, inspiration, maxRewrites = 1) => service.startForPlan({ ...input, id, mode: "inspiration",
-    inspiration, artistId, templateId, maxRewrites }, attemptId);
-  const recordFor = (id, request, body) => service.record({ id, operationId: request.operationId, result: result(request, body) });
-
-  const firstId = randomUUID(), sameItemAttempt = randomUUID();
-  startPlanSong(firstId, sameItemAttempt, "雨夜回家");
-  const first = service.claim(firstId);
-  assert.match(JSON.parse(first.messages[1].content).promptTemplate, /国风男声/u);
-  assert.doesNotMatch(first.messages[0].content, /本次计划的主唱为女声/u);
-  recordFor(firstId, first, { title: "旧灯", alternateTitle: "夜雨", style: "国风", language: "中文",
-    lyrics: "灯花落尽第三回\n窗沿雨声未停" });
-  const firstScore = service.claim(firstId);
-  const adopted = recordFor(firstId, firstScore, { score: 96, languageMatches: true, findings: ["语句自然"] });
-  assert.equal(adopted.state, "complete");
-  assert.ok(adopted.resultVersionId);
-
-  const secondId = randomUUID();
-  startPlanSong(secondId, randomUUID(), "旧城雨夜");
-  const second = service.claim(secondId);
-  recordFor(secondId, second, { title: "新灯", alternateTitle: "檐雨", style: "国风", language: "中文",
-    lyrics: "灯花落尽第三回\n旧巷雨声未停" });
-  const secondScore = service.claim(secondId);
-  const flagged = recordFor(secondId, secondScore, { score: 97, languageMatches: true, findings: ["句子通顺"] });
-  assert.equal(flagged.state, "ready");
-  assert.equal(flagged.phase, "rewrite");
-  assert.equal(flagged.similarityIssue.referenceTitle, "旧灯");
-  assert.match(flagged.similarityIssue.matchedLines[0], /灯花落尽第三回/u);
-
-  const rewrite = service.claim(secondId);
-  const rewriteBody = JSON.parse(rewrite.messages[1].content);
-  assert.match(rewrite.messages[0].content, /只改写当前歌词中列出的重复片段/u);
-  assert.match(rewriteBody.crossSongSimilarity.matchedLines[0], /灯花落尽第三回/u);
-  recordFor(secondId, rewrite, { lyrics: "窗灯照过旧门牌\n旧巷雨声未停", creativeSummary: "替换重复句并保留主题" });
-  const revisedScore = service.claim(secondId);
-  const completed = recordFor(secondId, revisedScore, { score: 94, languageMatches: true, findings: ["符合引擎风格"] });
-  assert.equal(completed.state, "complete");
-  assert.equal(completed.similarityIssue.resolved, true);
-  assert.equal(completed.resultVersionId, completed.versions.at(-1).id);
-
-  const sameItemRetryId = randomUUID();
-  startPlanSong(sameItemRetryId, sameItemAttempt, "雨夜回家");
-  const sameItemDraft = service.claim(sameItemRetryId);
-  recordFor(sameItemRetryId, sameItemDraft, { title: "旧灯重试", alternateTitle: "夜雨重试", style: "国风", language: "中文",
-    lyrics: "灯花落尽第三回\n窗沿雨声未停" });
-  const sameItemScore = service.claim(sameItemRetryId);
-  const sameItemCompleted = recordFor(sameItemRetryId, sameItemScore, { score: 95, languageMatches: true, findings: ["符合要求"] });
-  assert.equal(sameItemCompleted.state, "complete");
-  assert.equal(sameItemCompleted.similarityIssue, undefined);
-
-  const languageFailureId = randomUUID();
-  startPlanSong(languageFailureId, randomUUID(), "秋夜回家", 0);
-  const languageDraft = service.claim(languageFailureId);
-  recordFor(languageFailureId, languageDraft, { title: "秋门", alternateTitle: "雨巷", style: "国风", language: "中文",
-    lyrics: "秋雨敲过旧城门\n檐下还留半盏灯" });
-  const languageScore = service.claim(languageFailureId);
-  const unadopted = recordFor(languageFailureId, languageScore, { score: 99, languageMatches: false, findings: ["语种不符合模板"] });
-  assert.equal(unadopted.state, "rejected");
-  assert.equal(unadopted.reason, "LYRIC_NO_COMPLIANT_VERSION");
-  assert.equal(unadopted.resultVersionId, undefined);
 });
 
 test("lyrics follow the configured text API using its model, price and saved credential", async t => {

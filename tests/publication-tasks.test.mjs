@@ -23,8 +23,6 @@ const code = buildSync({ stdin: { contents: `
   export { planFanqieAction } from './src/core/plan-fanqie';
   export { planFanqieDirectoryAction } from './src/core/plan-fanqie-directory';
   export { planMiguDirectoryAction } from './src/core/plan-migu-directory';
-  export { planQishuiStudioAction } from './src/core/plan-qishui-studio';
-  export { saveQishuiStudioSettings } from './src/core/qishui-studio';
   export { createPlanFanqieDirectoryPublisher } from './src/main/fanqie/plan-directory-publisher';
   export { queuePublications } from './src/core/publication-queue';
   export { UnifiedPublicationService } from './src/core/unified-publication';
@@ -94,64 +92,6 @@ test("publication tasks finish linked plans in order without a separate upload",
   assert.deepEqual(f.uploads, []);
   assert.equal(f.service.list()[0].run.dispatch, undefined);
   assert.equal(f.service.list()[0].run.state, "completed");
-});
-
-test("linked plan switches skip pending plans in order without stopping active plans or affecting another task", t => {
-  const f = fixture(t, 3);
-  const [first, middle, last] = f.plans.map(plan => plan.id);
-  const toggle = (task, planId, enabled) => f.restart().togglePlan({ id: task.id, planId, enabled, expectedRevision: task.revision });
-  let task = f.service.save({ task: f.task, expectedRevision: null });
-  const other = f.service.save({ task: { ...f.task, id: randomUUID(), steps: [{ kind: "plans", planIds: [middle] }] }, expectedRevision: null });
-  const start = task => f.service.start({ id: task.id, requestId: randomUUID(), expectedRevision: task.revision });
-  const run = start(task);
-  const old = task;
-  task = toggle(task, middle, false);
-  assert.throws(() => toggle(old, last, false), /REVISION_CONFLICT/);
-  assert.throws(() => toggle(task, randomUUID(), false), /PUBLICATION_PLAN_UNAVAILABLE/);
-  task = toggle(task, first, false);
-  f.restart().tick();
-  assert.deepEqual(f.runs.map(row => row.planId), [first]);
-  assert.deepEqual(f.stopped, []);
-  f.runs[0].state = "completed";
-  f.restart().tick();
-  assert.deepEqual(f.runs.map(row => row.planId), [first, last]);
-  task = toggle(task, middle, true);
-  f.runs[1].state = "completed";
-  f.restart().tick();
-  const saved = f.service.history(task.id).find(row => row.id === run.id);
-  assert.equal(saved.state, "completed");
-  assert.deepEqual(saved.disabledPlanIds, [middle]);
-  assert.deepEqual(saved.linked.map(link => link.planId), [first, last]);
-  assert.deepEqual(start(other).linked.map(link => link.planId), [middle]);
-  task = f.service.save({ task: f.task, expectedRevision: task.revision });
-  assert.deepEqual(task.disabledPlanIds, [first]);
-  task = f.service.save({ task: { ...f.task, steps: [{ kind: "plans", planIds: [middle, last] }] }, expectedRevision: task.revision });
-  assert.equal(task.disabledPlanIds, undefined);
-});
-
-test("linked plan switches consume all-off scheduled occurrences and reject all-off manual starts", t => {
-  const f = fixture(t, 2);
-  const [first, second] = f.plans.map(plan => plan.id);
-  const executions = [];
-  f.ports.scheduledPlanConflicts = planIds => { executions.push(planIds); return []; };
-  let task = f.service.save({ task: { ...f.task, execution: { kind: "scheduled", unit: "hour", minute: 15 } }, expectedRevision: null });
-  const toggle = (planId, enabled) => { task = f.service.togglePlan({ id: task.id, planId, enabled, expectedRevision: task.revision }); };
-  toggle(first, false);
-  toggle(second, false);
-  assert.throws(() => f.service.start({ id: task.id, expectedRevision: task.revision, requestId: randomUUID() }), /PUBLICATION_TASK_NO_ENABLED_PLANS/);
-  f.clock("2026-11-19T03:16:00Z");
-  f.restart().tick();
-  assert.deepEqual(f.service.history(task.id), []);
-  assert.deepEqual(executions, []);
-  f.clock("2026-11-19T04:16:00Z");
-  toggle(second, true);
-  f.restart().tick();
-  assert.deepEqual(f.runs, []);
-  f.clock("2026-11-19T05:15:00Z");
-  f.restart().tick();
-  assert.deepEqual(f.runs.map(run => run.planId), [second]);
-  assert.deepEqual(executions, [[second], [second]]);
-  assert.deepEqual(f.service.history(task.id)[0].disabledPlanIds, [first]);
 });
 
 test("publication task dashboard pages definitions in Core and searches linked plan titles", t => {
@@ -656,33 +596,6 @@ function planLinkFixture(t, repo = new Repository(":memory:")) {
     steps: [{ kind: "plans", planIds }] });
   return { repo, center, store, send, plan, task, studio, tick: () => tickPublicationTasks(studio), clock: next => { time = new Date(next); } };
 }
-
-test("linked plan picker filters configured platforms before paging and combines the artist search", t => {
-  const f = planLinkFixture(t);
-  const sample = f.plan("离线样例");
-  const add = (title, config) => {
-    const id = randomUUID();
-    f.repo.save("settings", { id: "plan-center:plan:" + id, value: { ...sample, id, title, ...config } });
-    return id;
-  };
-  const legacy = platform => ({ platform, accountId: randomUUID(), album: { mode: "existing", albumId: "123" } });
-  const qq = add("旧发布设置", { publishTargets: [legacy("qqmusic")] });
-  const closed = add("关闭的发布设置", { publishTargets: [{ ...legacy("qqmusic"), enabled: false }] });
-  const multi = add("多平台设置", { publishTargets: [legacy("qqmusic"), legacy("fanqie")] });
-  const accountId = randomUUID();
-  const directory = add("番茄目录计划", { artistId: "", material: { source: "workflow" },
-    outputs: { lyrics: false, cover: false, music: false },
-    workflow: { accountId, platform: "fanqie", mode: "musician", inspiration: "", maxRewrites: 0,
-      graph: { nodes: ["publish:fanqie"], edges: [] }, publications: [{ platform: "fanqie", accountId }],
-    } });
-  const picker = (input = {}) => f.send("plansPage", input);
-  const filtered = [1, 2].map(page => picker({ platform: "qqmusic", query: "Plan artist", page, pageSize: 1 }));
-  assert.deepEqual(filtered.map(row => row.total), [2, 2]);
-  assert.deepEqual(new Set(filtered.flatMap(row => row.plans.map(plan => plan.id))), new Set([qq, multi]));
-  assert.deepEqual(new Set(picker({ platform: "fanqie" }).plans.map(plan => plan.id)), new Set([multi, directory]));
-  assert.equal(picker({ platform: "qqmusic", query: "离线样例" }).total, 0);
-  assert.ok(picker().plans.some(plan => plan.id === closed));
-});
 
 for (const source of ["manual", "scheduled"]) test(`a new ${source} task ignores an unsaved legacy override and waits for each plan's own Fanqie receipt`, async t => {
   const f = planLinkFixture(t);
@@ -2072,41 +1985,6 @@ for (const hasReceipt of [true, false]) test(`Suno CN ${hasReceipt ? "with missi
   assert.equal(current().planFailures[0].reason, hasReceipt ? "WORKFLOW_SUNO_CN_WAV_RECOVERY_REQUIRED" : "WORKFLOW_SUNO_CN_BROWSER_RECEIPT_UNKNOWN");
   assert.deepEqual(f.store.get("stage", attemptId), retained);
   assert.equal(f.store.all("stage", { field: "runId", values: [run.id] }).length, 1);
-});
-
-test("Qishui Studio task waits for release consent and advances after an unknown receipt", t => {
-  const f = planLinkFixture(t);
-  const accountId = randomUUID();
-  f.repo.save("accounts", { id: accountId, provider: "qishui", name: "汽水账号" });
-  mod.exports.saveQishuiStudioSettings(f.repo, {
-    accountId, promptTemplateId: null, songType: "instrumental", region: "global", artistLink: "none", voice: "female",
-  });
-  const music = f.plan("汽水创作与发行", {
-    artistId: "", material: { source: "workflow" }, outputs: { lyrics: false, music: true, cover: false },
-    workflow: { accountId, platform: "qishui", mode: "musician", inspiration: "", maxRewrites: 0,
-      graph: { nodes: ["music:qishui_studio"], edges: [] },
-      qishuiStudio: { creationMode: "inspiration", inspiration: "雨夜", style: "", lyrics: "" } },
-  });
-  const next = f.plan("下个计划");
-  const task = f.send("save", { task: f.task([music.id, next.id]), expectedRevision: null });
-  f.send("start", { id: task.id, expectedRevision: task.revision, requestId: randomUUID() });
-  f.tick();
-  const action = (method, input = {}) => mod.exports.planQishuiStudioAction(f.studio, "qishuiStudio" + method, input);
-  const [job] = action("Jobs");
-  const status = { requestId: job.input.requestId, title: "雨夜", step: "reviewing-authorization", state: "authorization" };
-  action("Record", { runId: job.runId, status });
-  f.tick();
-  const current = () => f.send("history", { id: task.id })[0];
-  assert.equal(current().state, "action_required");
-  assert.deepEqual(current().linked.map(link => link.planId), [music.id]);
-  action("Record", { runId: job.runId, status: {
-    ...status, step: "waiting-review", state: "unknown", reason: "QISHUI_RELEASE_RECEIPT_UNKNOWN",
-  } });
-  assert.deepEqual(action("Jobs"), []);
-  f.tick();
-  assert.deepEqual(current().linked.map(link => link.planId), [music.id, next.id]);
-  assert.deepEqual(current().planFailures, [{ planId: music.id, reason: "QISHUI_RELEASE_RECEIPT_UNKNOWN" }]);
-  assert.equal(f.store.all("stage", { field: "runId", values: [job.runId] })[0].externalTaskId, job.input.requestId);
 });
 
 test("an exhausted Pule receipt check lets the next plan run while preserving the unknown paid attempt", t => {

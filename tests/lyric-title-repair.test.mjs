@@ -52,19 +52,16 @@ function fixture(t, { instrumental = false, persistent = false, language = "中�
     id: randomUUID(), promptEngineId, createdAt: "2026-12-03T01:00:00Z", state: "complete", phase: "generate",
     songType: "instrumental", inspiration: "", versions: [{ title, alternateTitle, id: randomUUID(), style: "安静钢琴", review: null }],
   });
-  const start = (budgetMicros = 1_000_000_000, attemptId) => {
-    const input = {
-      id: randomUUID(), profileId, profileRevision: 1, artistId, mode: "musician", inspiration: "", maxRewrites: 0,
-      budgetMicros, consent: true,
-    };
-    return attemptId ? service.startForPlan(input, attemptId) : service.start(input);
-  };
+  const start = (budgetMicros = 1_000_000_000) => service.start({
+    id: randomUUID(), profileId, profileRevision: 1, artistId, mode: "musician", inspiration: "", maxRewrites: 0,
+    budgetMicros, consent: true,
+  });
   const startInspiration = () => service.startInspiration({ id: randomUUID(), profileId, profileRevision: 1,
     platform: "fanqie", accountId, artistId, artistRevision: 1, consent: true });
   return {
     get repo() { return repo; },
     get service() { return service; },
-    start, startInspiration, seed, artistId,
+    start, startInspiration, seed,
     reopen() {
       repo.close();
       repo = new Repository(dbPath);
@@ -113,34 +110,6 @@ test("an unused title pair goes directly to scoring after the only generation", 
   assert.equal(qualify(x.service, accepted).state, "complete");
 });
 
-test("a plan checks earlier output titles and artist works locally", t => {
-  const x = fixture(t, { instrumental: true });
-  const [runId, priorItemId, itemId, attemptId] = Array.from({ length: 4 }, () => randomUUID());
-  const at = "2026-12-04T00:00:00Z";
-  x.repo.save("settings", { id: "plan-center:item:" + priorItemId, value: {
-    id: priorItemId, runId, ordinal: 1, material: { title: instrumentalDraft.title },
-  } });
-  x.repo.save("settings", { id: "plan-center:item:" + itemId, value: { id: itemId, runId, ordinal: 2 } });
-  x.repo.save("settings", { id: "plan-center:stage:" + attemptId, value: { id: attemptId, runId, itemId,
-    stage: "lyric_write", ordinal: 1, idempotencyKey: attemptId, requestHash: attemptId, state: "waiting",
-    createdAt: at, updatedAt: at,
-  } });
-  x.repo.save("artists", { id: x.artistId, name: "离线艺人" });
-  x.repo.save("works", { id: randomUUID(), artistId: x.artistId, title: instrumentalDraft.alternateTitle, createdAt: at });
-  const job = x.start(undefined, attemptId);
-  const initial = x.service.claim(job.id);
-  assert.doesNotMatch(JSON.stringify(initial.messages), /窗边纸月|衣角上的夏天/u);
-  assert.equal(record(x.service, initial, instrumentalDraft).titleRepairPending, true);
-  const { request } = checkedRepair(x.service, job.id, ["title", "alternateTitle"], {});
-  assert.doesNotMatch(JSON.stringify(request.messages), /窗边纸月|衣角上的夏天/u);
-  const result = record(x.service, request, {
-    title: [instrumentalDraft.title, "潮退之岸"], alternateTitle: [instrumentalDraft.alternateTitle, "盘旋灰鸥"],
-  });
-  assert.equal(result.state, "complete");
-  assert.equal(result.versions[0].title, "潮退之岸");
-  assert.equal(result.versions[0].alternateTitle, "盘旋灰鸥");
-});
-
 for (const item of [
   { name: "only the primary title collides with a historical alternate", history: ["潮声绕屋", vocalDraft.title],
     draft: vocalDraft, requested: ["title"], retained: { alternateTitle: vocalDraft.alternateTitle },
@@ -173,9 +142,10 @@ for (const item of [
     assert.equal(payload.draft.lyrics, item.draft.lyrics);
     assert.equal(payload.draft.style, item.draft.style);
     assert.equal(payload.draft.language, item.draft.language);
-    assert.equal(payload.retry, false);
-    assert.equal(payload.titleAvoidance, undefined);
-    assert.equal(payload.rejectedTitles, undefined);
+    for (const field of item.requested) {
+      const original = item.draft[field].replace(/[\s\p{P}]/gu, "");
+      if (!Object.values(item.retained).includes(original)) assert.ok(payload.rejectedTitles.includes(original));
+    }
     const accepted = record(x.service, request, item.replacements);
     assert.equal(accepted.id, job.id);
     assert.equal(accepted.phase, "score");

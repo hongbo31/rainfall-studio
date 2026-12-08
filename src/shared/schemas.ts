@@ -6,18 +6,17 @@ import { artistMusicTypeSchema, artistNameLimit, artistProfileSchema, artistSong
 import { fanqieOriginalSingerSchema, fanqieOriginalWorkIdSchema } from "./fanqie-downloads";
 import { FanqieArtistCreationSchema } from "./fanqie-artist";
 import { AccountProviderSchema, AccountWorkWindowSchema, PlatformAccountIdSchema } from "./platform-accounts";
-import { QishuiReleaseSchema,QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptSchema,qishuiStudioSchemas } from "./qishui";
+import { QishuiReleaseSchema,QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptSchema } from "./qishui";
 import {DirectoryTaskSchemas} from './directory-tasks';
 import { DownloadArchiveSchemas } from './download-archive';
 import { miguSchemas } from './migu';
-import { automationBrowserUpdateSchema, automationFailureHistoryRequestSchema } from './automation-browser';
+import { automationBrowserUpdateSchema } from './automation-browser';
 import { platformImageSchemas } from './platform-image';
-import {PlanCenterListPreferencesPatchSchema,PlanCenterPrepareCoverWorkSchema} from './plan-center';
+import {PlanCenterPrepareCoverWorkSchema} from './plan-center';
 import {PlanWorkflowQishuiSubmittedSchema} from './plan-workflow-publication';
 import { saveApiProfileSchema } from "./api-profiles";
 import { promptLibrarySchemas } from "./prompt-library";
 import { lyricWritingSchemas } from "./lyric-writing";
-import { lyricBlueprintSchemas } from "./lyric-blueprints";
 import { puleBrowserSchemas, sunoCnBrowserSchemas } from "./pule-browser";
 import { GenerateTurnSchema, TextConfigurationSchema } from "./creation";
 import { MusicRequestSchema } from "./music";
@@ -92,14 +91,12 @@ export const methodSchemas: Record<string, z.ZodType> = {
   ...GenerationConfigSchemas,
   ...promptLibrarySchemas,
   ...lyricWritingSchemas,
-  ...lyricBlueprintSchemas,
   ...puleBrowserSchemas,
   ...sunoCnBrowserSchemas,
   ...Object.fromEntries(Object.entries(AccountIdentityPublicActions).map(([action,schema])=>['accountIdentity.'+action,schema])),
   ...DirectoryTaskSchemas,
   ...DownloadArchiveSchemas,
   ...miguSchemas,
-  ...qishuiStudioSchemas,
   ...platformImageSchemas,
   ...SimplePublishingSchemas,
   ...TmeObservationSchemas,
@@ -167,8 +164,7 @@ export const methodSchemas: Record<string, z.ZodType> = {
   'runtime.configure':z.strictObject({backgroundEnabled:z.boolean(),loginAtStartup:z.boolean()}),
   'automation.browser.settings':z.strictObject({}),
   'automation.browser.configure':automationBrowserUpdateSchema,
-  'automation.screenshot.list':z.strictObject({runId:z.uuid().optional()}),
-  'automation.screenshot.history':automationFailureHistoryRequestSchema,
+  'automation.screenshot.list':z.strictObject({}),
   'automation.screenshot.open':z.strictObject({id}),
   "artist.save": z.object({
     id: id.optional(),
@@ -350,7 +346,6 @@ export function validate(method: string, input: unknown) {
   }
   const planSchemas:Record<string,z.ZodType>={
     'planCenter.list':z.strictObject({}),'planCenter.read':PlanCenterIdSchema,'planCenter.catalog':PlanCenterCatalogSchema,
-    'planCenter.listPreferences':z.strictObject({}),'planCenter.saveListPreferences':PlanCenterListPreferencesPatchSchema,
     'planCenter.dashboard':PlanDashboardRequestSchema,'planCenter.history':PlanCenterIdSchema,'planCenter.historyPage':PlanCenterHistoryPageRequestSchema,'planCenter.runDetail':PlanCenterStopSchema,
     'planCenter.status':z.strictObject({}),'planCenter.dotStatus':z.strictObject({}),'planCenter.exportDotRequests':z.strictObject({}),
     'planCenter.fanqieStatus':z.strictObject({}),'planCenter.retryFanqie':z.strictObject({runId:z.uuid()}),
@@ -366,7 +361,6 @@ export function validate(method: string, input: unknown) {
     'planCenter.preview':PlanCenterIdSchema,'planCenter.run':PlanCenterRunSchema,
     'planCenter.qishuiSubmitted':PlanWorkflowQishuiSubmittedSchema,
     'planCenter.stop':PlanCenterStopSchema,'planCenter.retry':PlanCenterRetrySchema,
-    'planCenter.importSunoWav':PlanCenterRetrySchema,
     'planCenter.checkMusicReceipt':PlanCenterRetrySchema,
     'planCenter.rollbackMigration':z.strictObject({}),'planCenter.legacyHistory':PlanCenterIdSchema,
   };

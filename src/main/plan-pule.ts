@@ -7,7 +7,7 @@ import {generatedAudioMaxBytes,generatedAudioSizeError,type GeneratedAudioFile} 
 import {planPuleAudioParts,planPuleReceipt,planPuleReleaseIndex,readSunoBrowserReceipt,verifyPlanPuleAudioFile,type PlanPuleCustomDraft,type PlanPuleReceipt,
   type PlanPuleAssetProgress,type PlanPuleRetention,type PlanPuleTask,type PuleBrowserReceiptLookup,type PuleBrowserReceiptMatch} from '../shared/plan-pule';
 import type {BrowserMusicProvider} from '../shared/plan-workflow-fields';
-import {cleanPuleGeneratedText,sunoCnPreflightBlocked,sunoWavIdentityMissing,type PuleStep,type PuleVersion} from '../shared/pule-browser';
+import {cleanPuleGeneratedText,sunoCnPreflightBlocked,type PuleStep,type PuleVersion} from '../shared/pule-browser';
 import {workVersionTitle} from '../shared/work-versions';
 import type { YourMusicAdapter } from '../core/workflow/yourmusic';
 import type {CreativeDraft} from '../shared/creation';
@@ -95,8 +95,6 @@ async function stageSunoWaves(browser: BrowserPort, task: BrowserTask, signal: A
   onFailure: TaskMusicWindowOptions['onFailure']) {
   const requestId=randomUUID();
   const custom=cleanBrowserDraft(task.custom);
-  const versions:readonly PuleVersion[]=task.retention?.kind==='single'
-    ?[task.retention.preferredIndex===0?'A':'B']:['A','B'];
   let receipt: PlanPuleReceipt|undefined;
   await withMusicPage(browser,task,signal,page => (browser.runSuno??runSunoCnBrowser)(page,{
     requestId, accountId:task.browser.accountId, artistId:task.browser.artistId, mode:'custom',
@@ -112,20 +110,9 @@ async function stageSunoWaves(browser: BrowserPort, task: BrowserTask, signal: A
       if(songIds.length!==2||songIds[0]!==requestId+':A'||songIds[1]!==requestId+':B')throw Error('MUSIC_RECEIPT_INVALID');
       receipt=await checkpoint({trackingId:'suno-cn:'+requestId,songIds,...(sunoRows?{sunoRows}:{})});
     },
-    saveWave:async(version,id,download,title,deadline)=>{
-      const index=version==='A'?0:1;
-      if(!receipt||receipt.sunoRows||!versions.includes(version)||receipt.songIds[index]!==id||
-          title!==workVersionTitle(custom,index===0?'audio_A':'audio_B')||receipt.sunoWavs?.sha256[index])
-        throw Error('PLAN_MUSIC_ASSET_SCOPE');
-      await check();
-      const target=preparePlanAudioFile(browser.stagingDirectory,planPuleAudioParts(task,version,requestId));
-      const file=await stagePlanPuleWave(download,target,check,deadline);
-      const sha256:[string|null,string|null]=[...(receipt.sunoWavs?.sha256??[null,null])];
-      sha256[index]=file.sha256;
-      receipt=await checkpoint({...receipt,sunoWavs:{requestId,sha256}});
-    },
+    saveWave:async()=>{throw Error('PLAN_MUSIC_ASSET_SCOPE');},
     generateCover:async()=>{},
-  },{prepareOnly:true,downloadPinnedRowsIfNeeded:true,versions}),{onFailure});
+  },{prepareOnly:true}),{onFailure});
   if(!receipt)throw Error('MUSIC_RECEIPT_INVALID');
   return planPuleReceipt.parse(receipt);
 }
@@ -156,14 +143,14 @@ async function stageSunoAssets(browser:BrowserPort,task:BrowserTask,signal:Abort
   progress:(reason:PlanPuleAssetProgress)=>Promise<void>,step:(step:PuleStep)=>Promise<void>,checkpoint:(receipt:PlanPuleReceipt)=>Promise<PlanPuleReceipt>,
   onFailure:TaskMusicWindowOptions['onFailure']) {
   const custom=cleanBrowserDraft(task.custom),receipt=readSunoBrowserReceipt(task.receipt);
-  if(!receipt)throw Error(sunoWavIdentityMissing);
+  if(!receipt)throw Error('SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING');
   const {songs,requestId}=await readSunoWaves(browser,task,signal);
   const wanted:readonly PuleVersion[]=task.retention?.kind==='single'
     ?[task.retention.preferredIndex===0?'A':'B']:['A','B'];
   const missing=wanted.filter(version=>!songs[version==='B'?1:0]);
   let current:PlanPuleReceipt=receipt;
   if(missing.length){
-    if(!receipt.sunoRows)throw Error(sunoWavIdentityMissing);
+    if(!receipt.sunoRows)throw Error('SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING');
     await withMusicPage(browser,task,signal,page=>(browser.runSuno??runSunoCnBrowser)(page,{
       requestId,accountId:task.browser.accountId,artistId:task.browser.artistId,mode:'custom',
       ...custom,creationMode:custom.creationMode,inspiration:custom.inspiration,gender:custom.vocalGender,timbre:task.browser.timbre,
@@ -325,7 +312,7 @@ export function createPlanPuleRunner(options:Options){
         const onFailure:TaskMusicWindowOptions['onFailure']=diagnosticsRoot
           ? (page,error)=>captureAutomationFailure(diagnosticsRoot,provider,lastPageStep,provider==='suno_cn'?sunoDiagnosticPage(page,error):page,
             error instanceof Error&&/^[A-Z0-9_]+$/u.test(error.message)?error.message:
-              error instanceof Error&&error.name==='TimeoutError'?'PULE_BROWSER_CONTROL_TIMEOUT':'PLAN_MUSIC_FAILED',task.runId,error,scope.attemptId)
+              error instanceof Error&&error.name==='TimeoutError'?'PULE_BROWSER_CONTROL_TIMEOUT':'PLAN_MUSIC_FAILED',task.runId,error)
           : undefined;
         await check();
         if(task.stage==='music_submit'&&task.browser.coverProfileId){
@@ -507,10 +494,7 @@ export function createPlanPuleRunner(options:Options){
       const reason=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:'PLAN_MUSIC_FAILED';
       if(task.browser?.provider==='suno_cn'&&task.stage==='music_submit'){
         if(sunoReceipt){
-          const missingOriginals=task.retention?.kind==='single'
-            ? !sunoReceipt.sunoWavs?.sha256[task.retention.preferredIndex]
-            : !sunoReceipt.sunoWavs?.sha256.every(Boolean);
-          await record('succeeded',!sunoReceipt.sunoRows&&missingOriginals?reason:undefined,sunoReceipt);
+          await record('succeeded',undefined,sunoReceipt);
           return;
         }
         const uncertain=paid&&!sunoCnPreflightBlocked(reason);
@@ -531,55 +515,6 @@ export function createPlanPuleRunner(options:Options){
   };
 
   return {
-    async importOriginalSunoWav(attemptId:string,choose:(version:PuleVersion,title:string)=>Promise<string|null>){
-      const browser=options.browser,generation=options.generation();
-      const controller=new AbortController();
-      const check=()=>{
-        controller.signal.throwIfAborted();
-        if(!options.available()||generation!==options.generation())throw Error('WORKSPACE_CHANGED');
-      };
-      check();
-      if(!browser)throw Error('SUNO_CN_WAV_IMPORT_SCOPE');
-      const {scope,receipt,missing,titles}:{scope:PlanPuleTask;receipt:NonNullable<ReturnType<typeof readSunoBrowserReceipt>>;
-        missing:PuleVersion[];titles:string[]}=
-        await rpc('prepareManualSunoWav',{attemptId});
-      check();
-      if(active.has(scope.runId))throw Error('SUNO_CN_WAV_IMPORT_BUSY');
-      active.set(scope.runId,controller);
-      const written:string[]=[];
-      let commitStarted=false;
-      try{
-        const requestId=receipt.trackingId.slice('suno-cn:'.length);
-        const sha256:[string|null,string|null]=[...(receipt.sunoWavs?.sha256??[null,null])];
-        await rpc('prepareManualSunoWav',{attemptId});
-        for(const [offset,version] of missing.entries()){
-          const selected=await choose(version,titles[offset]);
-          check();
-          if(!selected)return false;
-          await rpc('prepareManualSunoWav',{attemptId});
-          check();
-          const source=await fs.promises.realpath(selected),stat=await fs.promises.stat(source);
-          const parts=planPuleAudioParts({...scope,attemptId},version,requestId);
-          const destination=path.join(browser.stagingDirectory,...parts);
-          if(!stat.isFile()||path.extname(source).toLowerCase()!=='.wav'||source.toLowerCase()===destination.toLowerCase())
-            throw Error('SUNO_CN_WAV_IMPORT_FORMAT');
-          if(stat.size<1||stat.size>generatedAudioMaxBytes)throw Error(generatedAudioSizeError);
-          const target=preparePlanAudioFile(browser.stagingDirectory,parts);
-          const file=await stagePlanPuleWave({saveAs:path=>fs.promises.copyFile(source,path,fs.constants.COPYFILE_EXCL),
-            cancel:async()=>{}},target,check);
-          written.push(target);
-          sha256[version==='A'?0:1]=file.sha256;
-        }
-        if(sha256[0]&&sha256[0]===sha256[1])throw Error('SUNO_CN_WAV_IMPORT_DUPLICATE');
-        check();
-        commitStarted=true;
-        await rpc('resumeManualSunoWav',{attemptId,receipt:{...receipt,sunoWavs:{requestId,sha256}}});
-        return true;
-      }finally{
-        if(!commitStarted)removePlanAudioFiles(written);
-        if(active.get(scope.runId)===controller)active.delete(scope.runId);
-      }
-    },
     async pump(){
       if(scanning||!options.available())return;
       scanning=true;

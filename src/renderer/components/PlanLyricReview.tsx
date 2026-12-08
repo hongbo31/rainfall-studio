@@ -3,7 +3,6 @@ import { highestScoredLyricVersion, legacyLyricTargetScore, lyricResultVersion, 
 import { useStudioRequest } from "../context";
 import { planExecutionMessage } from "../plan-execution-labels";
 import LyricReviewNotes from "./LyricReviewNotes";
-import LyricBlueprintResult from "./LyricBlueprintResult";
 
 const reviewIssueLabels: Record<LyricReviewIssue, string> = {
   json: "评分结果无法解析为 JSON。",
@@ -20,14 +19,13 @@ const transportStages: Record<NonNullable<NonNullable<LyricJob["textIssue"]>["tr
   response_headers: "收到响应头", response_complete: "响应接收完成",
 };
 
-export default function PlanLyricReview({ jobId, diagnosticsOnly = false, label }: { jobId: string; diagnosticsOnly?: boolean; label?: string }) {
+export default function PlanLyricReview({ jobId, diagnosticsOnly = false }: { jobId: string; diagnosticsOnly?: boolean }) {
   const call = useStudioRequest();
   const [job, setJob] = useState<LyricJob | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const selected = job && (job.resultVersionId ? lyricResultVersion(job) : highestScoredLyricVersion(job.versions));
   const textIssue = job?.textIssue;
-  const recordName = diagnosticsOnly ? "作词记录" : "评分";
 
   const load = async () => {
     if (loading || job) return;
@@ -41,16 +39,10 @@ export default function PlanLyricReview({ jobId, diagnosticsOnly = false, label 
   return <details className="plan-lyric-review" onToggle={event => {
     if (event.target === event.currentTarget && event.currentTarget.open) void load();
   }}>
-    <summary>{label ?? (diagnosticsOnly ? "查看作词诊断" : "查看作词评分")}</summary>
-    {loading && <p role="status">正在读取{recordName}…</p>}
-    {error && <p role="alert">暂时无法读取{recordName}。收起再展开可重试。</p>}
+    <summary>{diagnosticsOnly ? "查看作词诊断" : "查看作词评分"}</summary>
+    {loading && <p role="status">正在读取评分…</p>}
+    {error && <p role="alert">暂时无法读取评分。收起再展开可重试。</p>}
     {job && <>
-      <LyricBlueprintResult selection={job.blueprint} />
-      {job.similarityIssue && <p role={job.similarityIssue.resolved ? "status" : "alert"}>
-        {job.similarityIssue.resolved ? "已改写并通过重复片段复核" : "与同一提示词引擎的近期采用稿存在重复片段"}
-        {job.similarityIssue.referenceTitle && ` · 《${job.similarityIssue.referenceTitle}》`}
-        {job.similarityIssue.matchedLines.length > 0 && ` · ${job.similarityIssue.matchedLines.join(" / ")}`}
-      </p>}
       {job.reviewIssue && <p>{reviewIssueLabels[job.reviewIssue]}</p>}
       {textIssue && <p>最近一次模型异常 · {textPhases[textIssue.phase]} · {planExecutionMessage(textIssue.reason)}
         {textIssue.httpStatus !== null && ` · HTTP ${textIssue.httpStatus}`}

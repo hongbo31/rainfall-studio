@@ -9,13 +9,13 @@ import {paidCoverModelId,supportsImageApiModel,supportsManualCover} from '../sha
 import {frozenRouteModelMatches} from '../shared/generation-config';
 import {CenterStore} from './plan-center/storage';
 import {planWorkMatches} from './migu-creation-work';
-import {GenerateCoverSchema,RetryCoverSchema,COVER_API_IMAGE_MAX_BYTES,coverAssetRole,type CoverFallback,type CoverVariant} from '../shared/cover-handoff';
+import {GenerateCoverSchema,RetryCoverSchema,COVER_API_IMAGE_MAX_BYTES,coverAssetRole,type CoverVariant} from '../shared/cover-handoff';
 const prefix='cover-inbox:';
 const names=['cover.png','cover.jpg','cover.jpeg','cover.webp'];
 const generatedFile='generated.jpg';
 type ImageAttempt=
  | {state:'dispatching'}
- | {state:'downloaded';model:string;sha256:string;fallback?:CoverFallback}
+ | {state:'downloaded';model:string;sha256:string}
  | {state:'failed'|'unknown';reason:string};
 type InboxEntry={
  requestId:string;workId:string;directory:string;
@@ -138,12 +138,8 @@ export function recoverCoverImages(s:Studio){
 }
 
 const coverScope=z.strictObject({requestId:z.uuid()});
-const failureDetails=z.strictObject({reason:z.string().regex(/^[A-Z0-9_]+$/).max(200),unknown:z.boolean()});
-const coverBytes=coverScope.extend({
- bytes:z.instanceof(Uint8Array).refine(v=>v.byteLength>0&&v.byteLength<=COVER_API_IMAGE_MAX_BYTES),
- fallback:failureDetails.optional(),
-});
-const coverFailure=coverScope.extend(failureDetails.shape);
+const coverBytes=coverScope.extend({bytes:z.instanceof(Uint8Array).refine(v=>v.byteLength>0&&v.byteLength<=COVER_API_IMAGE_MAX_BYTES)});
+const coverFailure=coverScope.extend({reason:z.string().regex(/^[A-Z0-9_]+$/).max(200),unknown:z.boolean()});
 const imageRejections=new Set(['IMAGE_HTTP_400','IMAGE_HTTP_401','IMAGE_HTTP_402','IMAGE_HTTP_403','IMAGE_HTTP_404','IMAGE_HTTP_422','IMAGE_HTTP_429']);
 export function planCoverImage(s:Studio,action:string,raw:unknown){
  if(s.mode!=='production')throw Error('PRODUCTION_REQUIRED');
@@ -221,16 +217,10 @@ export function planCoverImage(s:Studio,action:string,raw:unknown){
  }
  const directory=folder(s,entry.workId,entry.requestId);
  if(!entry.manualGeneration&&names.some(name=>fs.existsSync(path.join(directory,name))))throw Error('COVER_IMPORT_PENDING');
- if(action==='receive'){
-  const input=coverBytes.parse(raw);
-  const fallback=input.fallback;
-  const dispatching=entry.generation?.state==='dispatching';
-  if(fallback?(entry.manualGeneration||!active||(entry.generation!==undefined&&!dispatching)):!dispatching)
-   throw Error('COVER_SCOPE_MISMATCH');
+ if(action==='receive'&&entry.generation?.state==='dispatching'){
   const file=path.join(directory,generatedFile);
-  fs.writeFileSync(file,input.bytes,{flag:'wx'});
-  saveEntry(s,{...entry,generation:{state:'downloaded',model:task.model,sha256:digest(file),
-   ...(fallback?{fallback:{...fallback,unknown:fallback.unknown||(dispatching&&!imageRejections.has(fallback.reason))}}:{})}});
+  fs.writeFileSync(file,coverBytes.parse(raw).bytes,{flag:'wx'});
+  saveEntry(s,{...entry,generation:{state:'downloaded',model:task.model,sha256:digest(file)}});
   return;
  }
  coverScope.parse(raw);
@@ -250,7 +240,7 @@ export async function scanCoverInbox(s:Studio){
       if(files.length>1)throw Error('COVER_INBOX_MULTIPLE_IMAGES');
       const generation=state.generation;
       const generated=!files.length&&generation?.state==='downloaded'
-       ? generation:undefined;
+       ? {model:generation.model,sha256:generation.sha256}:undefined;
       if(!files.length&&!generated)continue;
       const work=s.get('works',state.workId);
       const role=coverAssetRole(state.variant);

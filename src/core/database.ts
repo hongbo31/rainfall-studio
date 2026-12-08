@@ -7,7 +7,6 @@ import { defaultFanqieAccountId } from "../shared/platform-accounts";
 import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import type { LyricJobHistoryCursor } from "../shared/lyric-writing";
-import type { PlatformTarget } from "../shared/platform-config";
 import type { PublicationTaskHistoryEntry, PublicationTaskRunLog } from "../shared/publication-tasks";
 import { artistProfileSchema, secondSingerSchema } from "../shared/local-artist";
 export type Row = Record<string, any>;
@@ -649,34 +648,6 @@ export class Repository {
       "CREATE INDEX IF NOT EXISTS lyric_jobs_created_at_idx ON lyricJobs(CASE WHEN json_valid(data) THEN json_extract(data, '$.createdAt') END)",
       "CREATE INDEX IF NOT EXISTS inspiration_jobs_created_at_idx ON inspirationJobs(CASE WHEN json_valid(data) THEN json_extract(data, '$.createdAt') END)",
     ].join(";"));
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS lyric_blueprint_tracks (
-        id INTEGER PRIMARY KEY,
-        engineId TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS lyric_blueprint_track_engine ON lyric_blueprint_tracks(engineId);
-      CREATE TABLE IF NOT EXISTS lyric_blueprint_aliases (
-        engineId TEXT NOT NULL,
-        identityKey TEXT NOT NULL,
-        trackId INTEGER NOT NULL REFERENCES lyric_blueprint_tracks(id),
-        PRIMARY KEY(engineId, identityKey)
-      );
-      CREATE INDEX IF NOT EXISTS lyric_blueprint_alias_track ON lyric_blueprint_aliases(trackId);
-      CREATE TABLE IF NOT EXISTS lyric_blueprint_evidence (
-        trackId INTEGER NOT NULL REFERENCES lyric_blueprint_tracks(id) ON DELETE CASCADE,
-        sourceUrl TEXT NOT NULL,
-        imported INTEGER NOT NULL CHECK(imported IN (0, 1)),
-        data TEXT NOT NULL,
-        PRIMARY KEY(trackId, sourceUrl)
-      );
-      CREATE TABLE IF NOT EXISTS lyric_blueprint_usage (
-        sequence INTEGER PRIMARY KEY,
-        engineId TEXT NOT NULL,
-        trackId INTEGER NOT NULL REFERENCES lyric_blueprint_tracks(id)
-      );
-      CREATE INDEX IF NOT EXISTS lyric_blueprint_usage_track ON lyric_blueprint_usage(engineId, trackId);
-      CREATE INDEX IF NOT EXISTS lyric_blueprint_usage_order
-        ON lyric_blueprint_usage(engineId, sequence DESC)`);
     // Legacy scheduling only needs explicitly enabled plans; avoid decoding every
     // plan row on each scheduler tick when the library grows.
     this.applyIndexDdl(`CREATE INDEX IF NOT EXISTS plans_legacy_enabled_schedule_idx ON plans(id)
@@ -3046,7 +3017,7 @@ export class Repository {
     this.reportQuery({ name: "plan-center.definition-count", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: 1 });
     return result.total;
   }
-  publicationPlanPickerPage(query: string, page: number, pageSize: number, platform?: PlatformTarget): { rows: Row[]; page: number; total: number } {
+  publicationPlanPickerPage(query: string, page: number, pageSize: number): { rows: Row[]; page: number; total: number } {
     const startedAt = performance.now();
     const term = query.trim().toLocaleLowerCase();
     const field = (key: string) => `json_extract(plan.data, '$.value.${key}')`;
@@ -3072,26 +3043,8 @@ export class Repository {
       COALESCE(${field("title")}, '') || ' ' || ${artistName} || ' ' || COALESCE(${field("id")}, '')
     ), ?) > 0 END` : "";
     const args = term ? [term] : [];
-    const platformPredicate = platform ? `AND CASE WHEN json_valid(plan.data) THEN (
-      ${field("workflow.platform")} = ?
-      OR EXISTS (
-        SELECT 1 FROM json_each(${field("workflow.graph.nodes")}) WHERE value = ?
-      )
-      OR EXISTS (
-        SELECT 1 FROM json_each(${field("workflow.publications")}) AS target
-        WHERE CASE WHEN target.type = 'object' THEN json_extract(target.value, '$.platform') END = ?
-      )
-      OR EXISTS (
-        SELECT 1 FROM json_each(${field("publishTargets")}) AS target
-        WHERE CASE WHEN target.type = 'object' THEN (
-          json_extract(target.value, '$.platform') = ? AND COALESCE(json_extract(target.value, '$.enabled'), 1) = 1
-        ) END
-      )
-      OR (? = 'fanqie' AND ${field("fanqie")} IS NOT NULL)
-    ) END` : "";
-    if (platform) args.push(platform, "publish:" + platform, platform, platform, platform);
     const from = `FROM settings AS plan INDEXED BY settings_publication_picker_v2_created_idx ${term ? searchFrom : ""}
-      WHERE plan.id GLOB 'plan-center:plan:*' AND ${publicationPickerEligible("plan.data")} ${predicate} ${platformPredicate}`;
+      WHERE plan.id GLOB 'plan-center:plan:*' AND ${publicationPickerEligible("plan.data")} ${predicate}`;
     const count = this.prepare(`SELECT count(*) AS total ${from}`).get(...args) as { total: number };
     const actualPage = Math.min(page, Math.max(1, Math.ceil(count.total / pageSize)));
     const rawRows = this.prepare(`SELECT plan.data ${from}
@@ -3113,34 +3066,26 @@ export class Repository {
       GROUP BY ${title} HAVING count(*)>1`).all(JSON.stringify([...new Set(titles)])) as { title: string }[];
     return new Set(rows.map(row => row.title));
   }
-  planCenterDefinitionPage(query: string, page: number, limit: number, platform?: PlatformTarget): { rows: Row[]; page: number; total: number } {
+  planCenterDefinitionPage(query: string, page: number, limit: number): { rows: Row[]; page: number; total: number } {
     const normalizedQuery = query.trim();
     const safePage = Math.max(1, Math.min(1_000_000, Math.floor(page)));
-    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
-    const nameFilter = normalizedQuery
-      ? "AND instr(lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.title') END), lower(@query))>0"
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const predicate = normalizedQuery
+      ? "AND instr(lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.title') END), lower(?))>0"
       : "";
-    const platformFilter = platform ? `AND CASE WHEN json_valid(data) THEN (
-      json_extract(data, '$.value.workflow.platform') = @platform
-      OR EXISTS (SELECT 1 FROM json_each(data, '$.value.workflow.graph.nodes') AS node
-        WHERE node.value = 'publish:' || @platform)
-      OR EXISTS (SELECT 1 FROM json_each(data, '$.value.publishTargets') AS target
-        WHERE CASE WHEN target.type = 'object' THEN json_extract(target.value, '$.platform') END = @platform)
-      OR (@platform = 'fanqie' AND json_type(data, '$.value.fanqie') = 'object')
-    ) END` : "";
-    const predicate = `WHERE id GLOB 'plan-center:plan:*' ${nameFilter} ${platformFilter}`;
-    const params = { ...(normalizedQuery && { query: normalizedQuery }), ...(platform && { platform }) };
     const startedAt = performance.now();
     const count = this.prepare(`SELECT count(*) AS total FROM settings INDEXED BY settings_plan_center_definition_created_idx
-      ${predicate}`).get(params) as { total: number };
+      WHERE id GLOB 'plan-center:plan:*' ${predicate}`)
+      .get(...(normalizedQuery ? [normalizedQuery] : [])) as { total: number };
     const sqlMs = performance.now() - startedAt;
     const total = Number(count.total);
     const actualPage = Math.min(safePage, Math.max(1, Math.ceil(total / safeLimit)));
     const safeOffset = (actualPage - 1) * safeLimit;
     const pageStartedAt = performance.now();
-    const rawRows = this.prepare(`SELECT data FROM settings ${predicate}
+    const rawRows = this.prepare(`SELECT data FROM settings
+      WHERE id GLOB 'plan-center:plan:*' ${predicate}
       ORDER BY CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdAt') END DESC, rowid ASC
-      LIMIT @limit OFFSET @offset`).all({ ...params, limit: safeLimit, offset: safeOffset }) as { data: string }[];
+      LIMIT ? OFFSET ?`).all(...(normalizedQuery ? [normalizedQuery, safeLimit, safeOffset] : [safeLimit, safeOffset])) as { data: string }[];
     const pageSqlMs = performance.now() - pageStartedAt;
     const jsonStartedAt = performance.now();
     const rows = rawRows.map(row => JSON.parse(row.data));

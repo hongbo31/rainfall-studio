@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DateTime } from "luxon";
 import {
-  PublicationTaskDeleteSchema, PublicationTaskPlanToggleSchema, PublicationTaskSaveSchema, PublicationTaskStartSchema, PublicationTaskToggleSchema,
-  enabledPublicationTaskPlanIds,
+  PublicationTaskDeleteSchema, PublicationTaskSaveSchema, PublicationTaskStartSchema, PublicationTaskToggleSchema,
   publicationRunActive, publicationRunActivityCursorKey, publicationRunKey, publicationRunLogKey, publicationTaskKey, publicationTaskNeedsPlanConfirmation,
   type PublicationDispatch, type PublicationExecution, type PublicationPlan, type PublicationRunState,
   type PublicationTask, type PublicationTaskActivity, type PublicationTaskList, type PublicationTaskPage, type PublicationTaskRun, type PublicationTaskRunLog,
@@ -298,9 +297,7 @@ export class PublicationTaskService {
       if (previous?.deleted || (previous?.revision ?? null) !== input.expectedRevision) throw Error("REVISION_CONFLICT");
       if (this.taskHasActiveWork(input.task.id)) throw Error("PUBLICATION_TASK_ACTIVE");
       if (this.resolvePlans(input.task).length !== input.task.steps[0].planIds.length) throw Error("PUBLICATION_PLAN_UNAVAILABLE");
-      const disabledPlanIds = input.task.steps[0].planIds.filter(id => previous?.disabledPlanIds?.includes(id));
-      return this.putTask({ ...input.task, ...(disabledPlanIds.length && { disabledPlanIds }),
-        revision: (previous?.revision ?? 0) + 1, enabled: previous?.enabled ?? true, cursor: this.now() });
+      return this.putTask({ ...input.task, revision: (previous?.revision ?? 0) + 1, enabled: previous?.enabled ?? true, cursor: this.now() });
     });
   }
   toggle(raw: unknown) {
@@ -309,23 +306,6 @@ export class PublicationTaskService {
       const task = this.task(id, expectedRevision);
       if (this.taskHasActiveWork(id)) throw Error("PUBLICATION_TASK_ACTIVE");
       return this.putTask({ ...task, enabled, revision: task.revision + 1, cursor: this.now() });
-    });
-  }
-  togglePlan(raw: unknown) {
-    const { id, planId, expectedRevision, enabled } = PublicationTaskPlanToggleSchema.parse(raw);
-    return this.repo.transaction(() => {
-      const task = this.task(id, expectedRevision);
-      if (!task.steps[0].planIds.includes(planId)) throw Error("PUBLICATION_PLAN_UNAVAILABLE");
-      const disabled = new Set(task.disabledPlanIds);
-      if (enabled === !disabled.has(planId)) return task;
-      if (enabled) disabled.delete(planId);
-      else disabled.add(planId);
-      const updated = { ...task, revision: task.revision + 1 };
-      if (disabled.size) updated.disabledPlanIds = [...disabled];
-      else delete updated.disabledPlanIds;
-      // When resuming an all-off task, don't catch up occurrences from its paused period.
-      if (enabled && disabled.size === task.steps[0].planIds.length - 1) updated.cursor = this.now();
-      return this.putTask(updated);
     });
   }
   delete(raw: unknown) {
@@ -363,7 +343,6 @@ export class PublicationTaskService {
       const task = this.task(id, expectedRevision);
       if (!task.enabled) throw Error("PUBLICATION_TASK_DISABLED");
       if (this.taskHasActiveWork(id)) throw Error("PUBLICATION_TASK_ACTIVE");
-      if (!enabledPublicationTaskPlanIds(task).length) throw Error("PUBLICATION_TASK_NO_ENABLED_PLANS");
       return this.startTask(task, requestId, "manual");
     });
     // Start the first linked plan in the same foreground action. Later plans stay
@@ -427,11 +406,9 @@ export class PublicationTaskService {
         const due = latestPublicationOccurrence(current.execution, current.cursor, now);
         if (!due || !current.enabled) return;
         if (!this.occurrenceOccupied(current.id, due)) {
-          const planIds = enabledPublicationTaskPlanIds(current);
-          if (planIds.length) {
-            const skippedPlanIds = this.ports.scheduledPlanConflicts(planIds, due);
-            if (skippedPlanIds.length < planIds.length) this.startTask(current, due, "scheduled", skippedPlanIds);
-          }
+          const planIds = current.steps[0].planIds;
+          const skippedPlanIds = this.ports.scheduledPlanConflicts(planIds, due);
+          if (skippedPlanIds.length < planIds.length) this.startTask(current, due, "scheduled", skippedPlanIds);
         }
         // Consume this occurrence even if an execution is already in progress.
         this.putTask({ ...current, cursor: due });
@@ -481,27 +458,15 @@ export class PublicationTaskService {
       failedPlans.add(link.planId);
       run = this.recordPlanFailure(run, link.planId, reason);
     }
-    let deferredPlanIds = run.deferredPlanIds ?? [];
+    const deferredPlanIds = run.deferredPlanIds ?? [];
     const current = observed.find(row => !failedPlans.has(row.link.planId) && row.result?.state !== "completed");
-    const disabledPlans = new Set(run.disabledPlanIds);
-    const unresolved = planIds.filter(id => !failedPlans.has(id) && !skippedPlans.has(id) && !disabledPlans.has(id) &&
-      !run.linked.some(link => link.planId === id));
-    if (!current && unresolved.length) {
-      const disabled = new Set(this.task(run.taskId).disabledPlanIds);
-      while (unresolved.length && disabled.has(unresolved[0])) {
-        const id = unresolved.shift()!;
-        disabledPlans.add(id);
-        deferredPlanIds = deferredPlanIds.filter(planId => planId !== id);
-        run = this.note(withDeferredPlanIds({ ...run, disabledPlanIds: [...disabledPlans] }, deferredPlanIds), "running",
-          "已跳过关闭的计划 · " + describePlan(run, id));
-      }
-    }
+    const unresolved = planIds.filter(id => !failedPlans.has(id) && !skippedPlans.has(id) && !run.linked.some(link => link.planId === id));
     // Keep each task's plans sequential: don't launch a later plan while an earlier
     // linked run is still active, but let completed, failed, stopped, and blocked
     // outcomes release the next plan in the same tick that observes the result.
     const nextId = current ? undefined : unresolved[0];
     const status = (linked: PublicationTaskRun["linked"], deferred = deferredPlanIds) => {
-      const scheduled = new Set([...linked.map(link => link.planId), ...failedPlans, ...skippedPlans, ...disabledPlans]);
+      const scheduled = new Set([...linked.map(link => link.planId), ...failedPlans, ...skippedPlans]);
       if (current) {
         const actionRequired = current.result?.state === "action_required";
         return {
@@ -522,7 +487,6 @@ export class PublicationTaskService {
       }
       try {
         this.repo.transaction(() => {
-          if (run.snapshot.steps[1] && next.publishes) throw Error("PUBLICATION_PLAN_CONFIRMATION_REQUIRED");
           const includePlanPublication = run.snapshot.consent === true && !run.snapshot.steps[1];
           const occupied = run.source === "scheduled" && this.ports.scheduledPlanConflicts([nextId], run.requestId).length > 0;
           const id = occupied ? null :
@@ -536,7 +500,7 @@ export class PublicationTaskService {
               const updated = withDeferredPlanIds(run, deferred);
               const nextStatus = status(updated.linked, deferred);
               const conflictDetail = "等待计划 " + describePlan(run, nextId) + " · 另一次执行尚未结束" +
-                ` · 其他计划已调度 ${new Set([...run.linked.map(link => link.planId), ...failedPlans, ...skippedPlans, ...disabledPlans]).size}/${planIds.length}`;
+                ` · 其他计划已调度 ${new Set([...run.linked.map(link => link.planId), ...failedPlans, ...skippedPlans]).size}/${planIds.length}`;
               this.note(updated, nextStatus.state, conflictDetail);
             }
             return;
@@ -561,7 +525,7 @@ export class PublicationTaskService {
             const updated = withDeferredPlanIds({ ...run, linked: updatedLinks }, deferred);
             const nextStatus = status(updatedLinks, deferred);
             this.note(updated, nextStatus.state, "沿用计划已有执行 · " + describePlan(run, nextId) +
-              ` · 已调度 ${new Set([...updatedLinks.map(link => link.planId), ...failedPlans, ...skippedPlans, ...disabledPlans]).size}/${planIds.length}`);
+              ` · 已调度 ${new Set([...updatedLinks.map(link => link.planId), ...failedPlans, ...skippedPlans]).size}/${planIds.length}`);
           }
         } else this.recordPlanFailure(run, nextId, errorDetail(error));
       }
@@ -572,16 +536,14 @@ export class PublicationTaskService {
       this.note(run, nextStatus.state, nextStatus.detail);
       return;
     }
-    const skippedCount = skippedPlans.size + disabledPlans.size;
-    const succeeded = planIds.length - failedPlans.size - skippedCount;
+    const succeeded = planIds.length - failedPlans.size - skippedPlans.size;
     if (failedPlans.size) {
-      const skipped = skippedCount ? ` · 跳过 ${skippedCount} 个` : "";
+      const skipped = skippedPlans.size ? ` · 跳过 ${skippedPlans.size} 个` : "";
       this.note(run, succeeded ? "partial" : "failed", `执行完毕 · 成功 ${succeeded} 个 · 失败 ${failedPlans.size} 个${skipped}`);
       return;
     }
-    if (skippedCount) {
-      const label = run.source === "scheduled" ? "定时执行" : "手动执行";
-      this.note(run, succeeded ? "completed" : "stopped", `${label} · 完成 ${succeeded} 个 · 跳过 ${skippedCount} 个`);
+    if (skippedPlans.size) {
+      this.note(run, succeeded ? "completed" : "stopped", `定时执行 · 完成 ${succeeded} 个 · 跳过 ${skippedPlans.size} 个`);
       return;
     }
     this.note(run, "completed", "关联计划已全部完成");

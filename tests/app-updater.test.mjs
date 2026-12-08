@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import test from "node:test";
-import { setImmediate as nextTurn } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 import { buildSync } from "esbuild";
 
@@ -113,86 +112,4 @@ test("only an eligible installed client can request an update", () => {
   assert.equal(fresh.updater.status().state, "idle");
   assert.equal(fresh.updater.check().state, "checking");
   assert.equal(fresh.checks.length, 1);
-});
-
-const stagedFeedUrl = "C:\\updates\\rainfall-delta-test";
-const standardFeedUrl = "https://updates.example.test/releases/";
-
-test("a verified delta is handed to Squirrel once and released after download", async () => {
-  const prepareCalls = [];
-  let disposals = 0;
-  const { updater, squirrel, checks, installs } = fixture({
-    prepareDeltaFeed: async feed => {
-      prepareCalls.push(feed);
-      return { url: stagedFeedUrl, dispose: async () => { disposals++; } };
-    },
-  });
-
-  assert.equal(updater.check().state, "checking");
-  updater.check();
-  await nextTurn();
-  assert.deepEqual(prepareCalls, [standardFeedUrl]);
-  assert.deepEqual(checks, [stagedFeedUrl]);
-
-  squirrel.emit("update-available");
-  assert.equal(updater.status().state, "downloading");
-  assert.equal(disposals, 0);
-  squirrel.emit("update-downloaded", {}, undefined, "1.0.1");
-  await nextTurn();
-  assert.equal(updater.status().state, "downloaded");
-  assert.equal(disposals, 1);
-  assert.deepEqual(installs, []);
-  updater.install();
-  assert.deepEqual(installs, [true]);
-});
-
-test("a terminal native delta failure releases the staged feed and retries the full feed once", async () => {
-  let disposals = 0;
-  const { updater, squirrel, checks } = fixture({
-    prepareDeltaFeed: async () => ({
-      url: stagedFeedUrl,
-      dispose: async () => { disposals++; },
-    }),
-  });
-
-  updater.check();
-  await nextTurn();
-  squirrel.emit("update-available");
-  squirrel.emit("error", new Error("delta reconstruction failed"));
-  assert.equal(updater.check().pending, true);
-  await nextTurn();
-  assert.deepEqual(checks, [stagedFeedUrl, standardFeedUrl]);
-  assert.equal(disposals, 1);
-  squirrel.emit("error", new Error("full feed unavailable"));
-  await nextTurn();
-  assert.equal(updater.status().failure, "check-failed");
-  assert.equal(updater.status().pending, undefined);
-  assert.equal(checks.length, 2);
-});
-
-test("an unavailable staged update falls back to the normal feed", async () => {
-  let disposals = 0;
-  const { updater, squirrel, checks } = fixture({
-    prepareDeltaFeed: async () => ({
-      url: stagedFeedUrl,
-      dispose: async () => { disposals++; },
-    }),
-  });
-  updater.check();
-  await nextTurn();
-  squirrel.emit("update-not-available");
-  await nextTurn();
-  assert.deepEqual(checks, [stagedFeedUrl, standardFeedUrl]);
-  assert.equal(disposals, 1);
-  squirrel.emit("update-not-available");
-  assert.equal(updater.status().state, "up-to-date");
-});
-
-test("when delta preparation fails, the installed client checks the standard full feed", async () => {
-  const { updater, checks } = fixture({ prepareDeltaFeed: async () => { throw new Error("index unavailable"); } });
-  updater.check();
-  assert.deepEqual(checks, []);
-  await nextTurn();
-  assert.deepEqual(checks, [standardFeedUrl]);
-  assert.equal(updater.status().state, "checking");
 });

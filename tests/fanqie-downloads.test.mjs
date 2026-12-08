@@ -281,64 +281,11 @@ function uploadFixture(f) {
   return { options, broker, uploads, forms, contracts, rows, pages, configure, preview, addRow, opens: () => opens };
 }
 
-test("Fanqie directory uploads generate missing sidecars only after confirmation", async t => {
-  const f = archiveFixture(t);
-  const folder = f.song(folderA, "无封面", { cover: false, lyrics: false });
-  f.song(folderA, "资料齐全");
-  const pure = f.song("素素_纯音乐艺人_轻音乐", "纯音乐", { lyrics: false });
-  f.write(folderB, { "另一首_B_abcd1234abcd.wav": "legacy recording" });
-  const { options, configure, uploads } = uploadFixture(f);
-  options.session.ensureOpen = async () => {};
-  const generated = [];
-  const broker = new FanqieUploadBroker({ ...options, async generateMissingCover(title, check) {
-    await check();
-    generated.push(title);
-    return Buffer.from("fixture cover bytes");
-  } });
-  await configure(undefined, broker);
-  const before = await broker.ui("previewDownloads");
-  assert.deepEqual(generated, []);
-  assert.equal(before.items.find(item => item.title === "无封面").issue, undefined);
-  assert.equal(fs.existsSync(path.join(folder, "无封面.jpg")), false);
-  const result = await broker.ui("publishDownloads", { fingerprint: before.fingerprint, consent: true });
-  assert.equal(result.state, "awaiting_signature", result.issue);
-  assert.deepEqual(generated.sort(), ["另一首 - B", "无封面"].sort());
-  assert.equal(fs.readFileSync(path.join(folder, "无封面.txt"), "utf8").trim(), "暂无歌词");
-  assert.equal(fs.readFileSync(path.join(folder, "资料齐全.TXT"), "utf8"), "\ufeff隔离歌词");
-  assert.equal(fs.readFileSync(path.join(folder, "资料齐全.PNG"), "utf8"), "cover fixture");
-  assert.equal(fs.readFileSync(path.join(pure, "纯音乐.txt"), "utf8").trim(), "纯音乐，请欣赏");
-  assert.equal(uploads.length, 4);
-  assert.ok(f.scan().items.every(item => item.source?.cover && item.source?.lyrics));
-});
-
-test("Fanqie directory uploads keep a cover supplied during generation and isolate failures per song", async t => {
-  const f = archiveFixture(t);
-  const folder = f.song(folderA, "后来有封面", { cover: false, lyrics: false });
-  f.song(folderA, "服务失败", { cover: false, lyrics: false });
-  const { options, configure, uploads } = uploadFixture(f);
-  options.session.ensureOpen = async () => {};
-  const broker = new FanqieUploadBroker({ ...options, async generateMissingCover(title, check) {
-    if (title === "服务失败") throw Error("FANQIE_DOWNLOAD_COVER_GENERATION_FAILED");
-    await check();
-    fs.writeFileSync(path.join(folder, title + ".png"), "supplied cover");
-    return Buffer.from("unused generated cover");
-  } });
-  await configure(undefined, broker);
-  const { fingerprint } = await broker.ui("previewDownloads");
-  const result = await broker.ui("publishDownloads", { fingerprint, consent: true });
-  assert.deepEqual(uploads.map(item => item.title), ["后来有封面"]);
-  assert.equal(fs.readFileSync(uploads[0].assets.cover.file, "utf8"), "supplied cover");
-  assert.equal(fs.existsSync(path.join(folder, "后来有封面.jpg")), false);
-  assert.equal(result.items.find(item => item.title === "服务失败").issue, "FANQIE_DOWNLOAD_COVER_GENERATION_FAILED");
-  assert.equal(fs.readFileSync(path.join(folder, "服务失败.txt"), "utf8").trim(), "暂无歌词");
-});
-
-for (const scenario of ["completes after the verified directory is empty", "uploads a newly scanned song", "repairs a newly scanned song",
+for (const scenario of ["completes after the verified directory is empty", "uploads a newly scanned song",
   "blocks submission when a second cover appears during preflight"]) {
   test(`Fanqie plan reuses its startup page and ${scenario}`, async t => {
     const f = archiveFixture(t);
-    const repairNextSong = scenario === "repairs a newly scanned song";
-    const addNextSong = scenario === "uploads a newly scanned song" || repairNextSong;
+    const addNextSong = scenario === "uploads a newly scanned song";
     const addConflictingCover = scenario === "blocks submission when a second cover appears during preflight";
     const source = addConflictingCover ? f.write(folderA, {
       "第一首_A_aaaaaaaaaaaa.wav": "recording fixture",
@@ -350,8 +297,7 @@ for (const scenario of ["completes after the verified directory is empty", "uplo
     t.after(() => browser.close());
     const context = await browser.newContext({ serviceWorkers: "block" });
     const home = new URL("/creator/music/home", catalogUrl).href;
-    const publish = new URL("/creator/music/publishWorks", catalogUrl).href;
-    await context.route("**/*", route => [home, publish].includes(route.request().url())
+    await context.route("**/*", route => route.request().url() === home
       ? route.fulfill({ body: "番茄创作首页" }) : route.abort());
     const startup = await context.newPage();
     const extraPages = [];
@@ -361,10 +307,7 @@ for (const scenario of ["completes after the verified directory is empty", "uplo
     session.inspect = options.session.inspect;
     session.resolveDirectorySingers = options.session.resolveDirectorySingers;
     const scopes = [];
-    const generated = [];
-    const broker = new FanqieUploadBroker({ ...options, stateDirectory, session,
-      ...(repairNextSong ? { generateMissingCover: async title => { generated.push(title); return Buffer.from("cover fixture"); } } : {}),
-      downloads: async scope => {
+    const broker = new FanqieUploadBroker({ ...options, stateDirectory, session, downloads: async scope => {
       scopes.push(scope);
       if (scope && addConflictingCover) f.write(folderA, { "第一首_封面_dddddddddddd.png": "conflicting cover" });
       return f.scan(scope);
@@ -391,8 +334,7 @@ for (const scenario of ["completes after the verified directory is empty", "uplo
     rows[0].contract = { state: "awaiting_signature", id: "987654321012345600" };
     observeVerification(f.root, first, stateDirectory);
     fs.unlinkSync(path.join(source, "第一首.WAV"));
-    if (addNextSong) f.song(folderA, "第二首", repairNextSong ? { cover: false, lyrics: false } : {});
-    else await startup.goto(publish);
+    if (addNextSong) f.song(folderA, "第二首");
 
     const result = await broker.publishPlanDirectory(plan, "reconcile", check);
     assert.equal(result.items[0].state, "uploaded");
@@ -405,7 +347,6 @@ for (const scenario of ["completes after the verified directory is empty", "uplo
       const second = result.items.find(item => item.title === "第二首");
       assert.deepEqual(scopes.filter(Boolean).at(-1), { tracks: [{ id: second.id, folder: folderA }] });
       assert.equal(extraPages.length, 0);
-      if (repairNextSong) assert.deepEqual(generated, ["第二首"]);
     } else {
       assert.equal(result.state, "complete");
       assert.equal(result.round, 1);
@@ -1708,7 +1649,6 @@ async function signingFixture(t, titles, signContract = true, generation) {
   const previews = [];
   let generationAttempts = 0;
   const authorize = options.authorize;
-  options.session.ensureOpen = () => options.session.ui("open");
   options.session.run = async action => action(context, () => {});
   options.authorize = async (...args) => {
     const page = previews[0] ?? await context.newPage();
@@ -1738,7 +1678,7 @@ async function signingFixture(t, titles, signContract = true, generation) {
     directoryPreferences: {limit: 1, signContract}});
   const preview = await broker.ui("previewDownloads");
   const first = await broker.ui("publishDownloads", {fingerprint: preview.fingerprint, consent: true});
-  assert.equal(first.state, "awaiting_signature", first.issue);
+  assert.equal(first.state, "awaiting_signature");
   const wait = async (ready, message, timeout = 4500) => {
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
@@ -1811,8 +1751,6 @@ test("requires the new security verification page before waiting for a signed re
   const initialStage = await stage();
   const unrelated = await context.newPage();
   await unrelated.goto(verifyOrigin + "/sms");
-  const otherPublishPage = await context.newPage();
-  await otherPublishPage.goto(fixture.releaseUrl);
   await page.evaluate(() => {
     document.querySelector("button").onclick = event => {event.target.textContent = "合同生成中";};
   });
@@ -1824,7 +1762,7 @@ test("requires the new security verification page before waiting for a signed re
   await page.evaluate(() => {document.querySelector("button").textContent = "确认签署";});
   await wait(async () => (await downloadStatus()).issue === "FANQIE_CONTRACT_GENERATION_FAILED",
     "a return to the confirm button records the failed generation");
-  assert.equal(context.pages().length, 3, "Rainfall waits for the user's next action");
+  assert.equal(context.pages().length, 2, "Rainfall waits for the user's next action");
   await manualConfirm.click();
   await wait(async () => await stage() === "generating", "the user's new click clears the old generation failure");
   assert.equal((await downloadStatus()).issue, undefined);
@@ -1895,13 +1833,11 @@ test("requires the new security verification page before waiting for a signed re
   ]);
   await wait(() => fs.existsSync(secondMarker), "the usual security verification step remains supported");
   await secondSigning.goto(verifyOrigin + "/signed");
-  await second.goto(fixture.releaseUrl);
   Object.assign(rows[1], {stage: "reviewing", officialStatus: "审核中"});
   await wait(async () => (await downloadStatus()).state === "complete", "the signed receipts complete the full batch", 18_000);
   await wait(() => second.isClosed() && signing.isClosed() && secondSigning.isClosed(),
     "the finished upload and both verified signing pages close");
   assert.equal(unrelated.isClosed(), false, "a page opened outside this run remains available");
-  assert.equal(otherPublishPage.isClosed(), false, "an unrelated tab on the same page stays open");
   assert.deepEqual(refused, []);
 });
 

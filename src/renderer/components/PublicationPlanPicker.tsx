@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { publicationTaskPlanLimit, type PublicationPlan, type PublicationPlanPage } from "../../shared/publication-tasks";
-import { publicationPlatforms, type PlatformTarget } from "../../shared/platform-config";
 import { useStudio, useStudioRequest } from "../context";
 import { rendererQueryRpcKey } from "../query-scheduler";
 import { useCenterQuery } from "../use-center-query";
@@ -32,7 +31,7 @@ export default function PublicationPlanPicker({ initialPlans, initialIds, onConf
     plans: new Map(initialPlans.map(plan => [plan.id, plan])),
   }));
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<{ query: string; page: number; platform?: PlatformTarget }>({ query: "", page: 1 });
+  const [filter, setFilter] = useState({ query: "", page: 1 });
   const dialog = useRef<HTMLDialogElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const heading = useId();
@@ -56,7 +55,7 @@ export default function PublicationPlanPicker({ initialPlans, initialIds, onConf
 
   useEffect(() => {
     if (!searchPending) return;
-    const timer = setTimeout(() => setFilter(current => ({ ...current, query: term, page: 1 })), 250);
+    const timer = setTimeout(() => setFilter({ query: term, page: 1 }), 250);
     return () => clearTimeout(timer);
   }, [searchPending, term]);
 
@@ -129,13 +128,6 @@ export default function PublicationPlanPicker({ initialPlans, initialIds, onConf
       <section aria-label="计划中心的计划" aria-busy={loading}>
         <label>搜索计划<input ref={search} type="search" value={query} onChange={event => setQuery(event.target.value)}
           maxLength={500} placeholder="按计划名称或艺人查找" /></label>
-        <label>发布平台<select value={filter.platform ?? ""} onChange={event => {
-          const platform = publicationPlatforms.find(option => option.id === event.target.value)?.id;
-          setFilter({ query: term, page: 1, ...(platform && { platform }) });
-        }}>
-          <option value="">全部平台</option>
-          {publicationPlatforms.map(platform => <option key={platform.id} value={platform.id}>{platform.label}</option>)}
-        </select></label>
         {loading ? <p role="status"><LoadingIndicator label="正在读取计划…" /></p> :
           !!pageQuery.error ? <p className="plan-error" role="alert">读取计划失败。
             <button type="button" onClick={() => void pageQuery.refresh()}>重试</button>
@@ -151,13 +143,13 @@ export default function PublicationPlanPicker({ initialPlans, initialIds, onConf
               </label>
             </li>;
           })}
-        </ul> : <p className="muted">{query || filter.platform ? "没有匹配的计划。" : "计划中心暂无可关联的音乐计划。"}</p>}
+        </ul> : <p className="muted">{query ? "没有匹配的计划。" : "计划中心暂无可关联的音乐计划。"}</p>}
         {(!page || pageCount > 1) && <nav className="button-row" aria-label="计划选择分页">
           {page && <span>第 {page.page}/{pageCount} 页</span>}
           <button type="button" aria-disabled={!canPrevious} disabled={!!page && !canPrevious}
-            onClick={() => { if (canPrevious) setFilter({ ...filter, page: page.page - 1 }); }}>上一页</button>
+            onClick={() => { if (canPrevious) setFilter({ query: filter.query, page: page.page - 1 }); }}>上一页</button>
           <button type="button" aria-disabled={!canNext} disabled={!!page && !canNext}
-            onClick={() => { if (canNext) setFilter({ ...filter, page: page.page + 1 }); }}>下一页</button>
+            onClick={() => { if (canNext) setFilter({ query: filter.query, page: page.page + 1 }); }}>下一页</button>
         </nav>}
       </section>
       <section aria-label="执行顺序">

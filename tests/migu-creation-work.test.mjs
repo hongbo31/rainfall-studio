@@ -14,7 +14,7 @@ const { outputFiles } = await build({
   stdin: { resolveDir: project, contents: `
     export { Repository } from './src/core/database';
     export { Studio } from './src/core/studio';
-    export { saveMiguTemplate, listMiguTemplates, resolveMiguPublishScope } from './src/core/migu-templates';
+    export { saveMiguTemplate, resolveMiguPublishScope } from './src/core/migu-templates';
     export { setDownloadDirectory, archivePlanWorkDownloads } from './src/core/download-archive';
     export { readGenerationConfig, saveGenerationConfig } from './src/core/generation-config';
     export { tickPlanCenter } from './src/core/plan-center-integration';
@@ -26,7 +26,6 @@ const { outputFiles } = await build({
     export { planMiguDirectoryAction } from './src/core/plan-migu-directory';
     export { MiguPublication } from './src/main/migu/publication';
     export { createPlanMiguDirectoryPublisher } from './src/main/migu/plan-directory-publisher';
-    export { createPlanCoverImageRunner } from './src/main/plan-cover-image';
   ` },
   bundle: true, write: false, platform: "node", format: "cjs", packages: "external",
 });
@@ -34,10 +33,10 @@ const module = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
   module, module.exports, createRequire(import.meta.url), project,
 );
-const { Repository, Studio, saveMiguTemplate, listMiguTemplates, setDownloadDirectory, archivePlanWorkDownloads, readGenerationConfig,
+const { Repository, Studio, saveMiguTemplate, setDownloadDirectory, archivePlanWorkDownloads, readGenerationConfig,
   saveGenerationConfig, tickPlanCenter, planPuleAction, planCoverImage, scanCoverInbox, coverInboxStatus,
   assetPath, exportCover, CenterStore, planWorkMatches, resolveMiguPublishScope,
-  planMiguDirectoryAction, MiguPublication, createPlanMiguDirectoryPublisher, createPlanCoverImageRunner } = module.exports;
+  planMiguDirectoryAction, MiguPublication, createPlanMiguDirectoryPublisher } = module.exports;
 
 test("a Migu template execution saves a work without an artist row", t => {
   const repo = new Repository(":memory:");
@@ -66,8 +65,7 @@ test("a Migu template execution saves a work without an artist row", t => {
   assert.equal(planWorkMatches({ ...work, miguCreation: undefined }, { run, item }), false);
 });
 
-for (const [instrumental, coverError, coverResolution] of [[true, "IMAGE_HTTP_400", 1800], [true, "HTTP_TIMEOUT", 1600], [false, null, 1536]])
-test(`Migu ${instrumental ? "instrumental" : "vocal"} plan archives both Suno versions with one shared cover (${coverError ?? "image API"})`, async t => {
+for (const instrumental of [true, false]) test(`Migu ${instrumental ? "instrumental" : "vocal"} plan imports A/B, confirms a shared cover and archives without artists`, async t => {
   const parent = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(parent, "rainfall-migu-work-"));
   const directory = path.join(root, "downloads");
@@ -87,8 +85,7 @@ test(`Migu ${instrumental ? "instrumental" : "vocal"} plan archives both Suno ve
   repo.save("promptTemplates", { id: promptTemplateId, name: "咪咕引擎", revision: 1, content: "以夜晚的海风为主题" });
   const templateFields = { accountId, name: "原模板", aName: "首版", bName: "另版", promptTemplateId, instrumental,
     language: "中文", genres: ["古典"], copyrightScope: "全球", creatorDeclaration: "AI工具原创生成" };
-  const initial = saveMiguTemplate(repo, templateFields);
-  assert.equal(listMiguTemplates(repo, { accountId })[0].coverResolution, 1440);
+  const template = saveMiguTemplate(repo, templateFields);
   const textId = randomUUID(), imageId = randomUUID(), modelId = "fixture-text", imageModel = "doubao-seedream-5-0-pro-260628";
   repo.save("settings", { id: "api-profile:" + textId, label: "测试文本", kind: "text", providerId: "deepseek", modelId,
     executionEnabled: false, revision: 1, textPricing: { currency: "USD", modelId,
@@ -99,7 +96,7 @@ test(`Migu ${instrumental ? "instrumental" : "vocal"} plan archives both Suno ve
   const draft = { id: randomUUID(), title: "无艺人制作", artistId: "", count: 1,
     schedule: { kind: "daily", localTime: "08:00" }, material: { source: "workflow" },
     outputs: { lyrics: !instrumental, music: true, cover: true },
-    workflow: { platform: "migu", accountId, downloadTarget: { platform: "migu", accountId, templateId: initial.id },
+    workflow: { platform: "migu", accountId, downloadTarget: { platform: "migu", accountId, templateId: template.id },
       graph: { nodes: ["lyrics", "music:suno_cn"], edges: [{ from: "lyrics", to: "music:suno_cn" }] },
       mode: "musician", inspiration: "", maxRewrites: 1,
       browserMusic: { provider: "suno_cn", accountId: musicAccountId,
@@ -109,19 +106,12 @@ test(`Migu ${instrumental ? "instrumental" : "vocal"} plan archives both Suno ve
   if (!instrumental) {
     draft.workflow.graph.nodes.push("publish:migu");
     draft.workflow.graph.edges.push({ from: "music:suno_cn", to: "publish:migu" });
-    draft.workflow.publications = [{ platform: "migu", accountId, miguTemplateId: initial.id, miguBatchLimit: 1 }];
+    draft.workflow.publications = [{ platform: "migu", accountId, miguTemplateId: template.id, miguBatchLimit: 1 }];
   }
   const plan = await s.call("planCenter.save", { plan: draft, expectedRevision: null });
-  assert.equal(plan.workflowSnapshot.miguCreation.coverResolution, 1440);
-  const edit = { ...templateFields, templateId: initial.id, expectedRevision: initial.revision };
-  assert.throws(() => saveMiguTemplate(repo, { ...edit, coverResolution: 0 }));
-  const { revision } = saveMiguTemplate(repo, { ...edit, coverResolution });
-  const template = saveMiguTemplate(repo, { ...edit, expectedRevision: revision });
-  assert.equal(listMiguTemplates(repo, { accountId })[0].coverResolution, coverResolution);
   const { summaryHash } = await s.call("planCenter.preview", { id: plan.id });
   const run = await s.call("planCenter.run", { id: plan.id, expectedRevision: plan.revision, summaryHash,
     requestId: randomUUID(), source: "manual", confirmGeneration: true, ...(!instrumental && { confirmPublication: true }) });
-  assert.equal(run.snapshot.workflowSnapshot.miguCreation.coverResolution, coverResolution);
   const store = new CenterStore(repo);
   const [item] = store.all("item", { field: "runId", values: [run.id] });
   assert.deepEqual(planMiguDirectoryAction(s, "list", {}), []);
@@ -171,58 +161,26 @@ test(`Migu ${instrumental ? "instrumental" : "vocal"} plan archives both Suno ve
   assert.equal(work.lyrics, instrumental ? "" : vocal);
   assert.deepEqual(bound.versions.map(version => version.version), ["A", "B"]);
   assert.equal(repo.all("artists").length, 0);
-  assert.equal(work.config.coverResolution, coverResolution);
   tickPlanCenter(s);
   const [cover] = coverInboxStatus(s, work.id);
   assert.ok(cover);
   assert.deepEqual(planMiguDirectoryAction(s, "list", {}), []);
   assert.equal(s.coverHandoff().get(cover.requestId).context.artist, undefined);
   const coverTask = planCoverImage(s, "prepare", { requestId: cover.requestId });
-  assert.equal(coverTask.coverResolution, coverResolution);
   assert.match(coverTask.prompt, /海风/u);
   assert.doesNotMatch(coverTask.prompt, /艺人|undefined/u);
-  let providerCalls = 0;
-  const runner = createPlanCoverImageRunner({
-    async rpc(method, input) { return { ok: true, value: planCoverImage(s, method.split(".").at(-1), input) }; },
-    available: () => true, generation: () => 1,
-    credentials: {
-      apiCredentialStatus: async () => ({ configured: true }),
-      async generatePlanCover(_scope, _prompt, beforeSend, _assertActive, size) {
-        await beforeSend();
-        assert.equal(size, coverResolution);
-        providerCalls++;
-        if (coverError) throw Error(coverError);
-        return sharp({ create: { width: 512, height: 512, channels: 3, background: "#243753" } }).jpeg().toBuffer();
-      },
-    },
-  });
-  await runner.pump();
-  await runner.pump();
-  assert.equal(providerCalls, 1, "cover recovery must not send another paid request");
+  planCoverImage(s, "dispatch", { requestId: cover.requestId });
+  const coverBytes = await sharp({ create: { width: 512, height: 512, channels: 3, background: "#243753" } }).jpeg().toBuffer();
+  planCoverImage(s, "receive", { requestId: cover.requestId, bytes: coverBytes });
   const older = new Date(Date.now() - 5000);
   fs.utimesSync(path.join(cover.directory, "generated.jpg"), older, older);
   await scanCoverInbox(s);
   tickPlanCenter(s);
-  const coverReceipt = s.coverHandoff().verifiedSelectedReceipt(work.id).receipt;
-  const coverStage = s.planCenterService().list().stageAttempts.find(row => row.itemId === item.id && row.stage === "cover");
-  assert.equal(coverReceipt.source, coverError ? "local-fallback" : "image-api");
-  assert.equal(coverReceipt.generationVerified, !coverError);
-  assert.equal(coverReceipt.image.width, coverResolution);
-  assert.equal(coverReceipt.image.height, coverResolution);
-  assert.equal(coverStage.state, "succeeded");
-  if (coverError) {
-    assert.equal(coverReceipt.fallback.reason, coverError);
-    assert.equal(coverReceipt.fallback.unknown, coverError === "HTTP_TIMEOUT");
-    assert.equal(coverStage.result.source, "local-fallback");
-    assert.match(coverStage.reason, new RegExp(coverError));
-  }
   tickPlanCenter(s);
   assert.equal(store.get("run", run.id).state, instrumental ? "completed" : "waiting");
   for (const [folder, name] of [["首版", title], ["另版", alternateTitle]]) {
     const target = path.join(directory, "咪咕音乐", "咪咕测试账号", "原模板", folder);
     assert.deepEqual(fs.readdirSync(target).sort(), instrumental ? [`${name}.jpg`, `${name}.wav`] : [`${name}.jpg`, `${name}.txt`, `${name}.wav`]);
-    const { width, height } = await sharp(path.join(target, `${name}.jpg`)).metadata();
-    assert.deepEqual([width, height], [coverResolution, coverResolution]);
     if (!instrumental) assert.equal(fs.readFileSync(path.join(target, `${name}.txt`), "utf8").replace(/^\uFEFF/u, ""), vocal);
   }
   if (!instrumental) {

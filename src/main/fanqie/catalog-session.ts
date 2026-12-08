@@ -8,7 +8,6 @@ import {readFanqieCatalogPages} from './catalog';
 import {readFanqieDirectoryCatalog} from './catalog-lookup';
 import {isOfficialSignInRoute,launchAccountBrowser} from '../browser-accounts';
 import {openBackgroundOfficialPage} from '../background-page';
-import {showBrowserPage} from '../browser-window';
 import {navigatePlatformPage} from '../browser-navigation';
 import {fanqieAccountTab, fanqieArtistUrl, fanqieHomeUrl, fanqieProfileUrl as accountPage, fanqieUploadFormUrl, withFanqieReadFrame} from './directory-page';
 import {fanqieOrigin} from '../../shared/fanqie';
@@ -453,7 +452,7 @@ export class FanqieCatalogSession {
       if (this.context) {
         const page = this.context.pages().find(p => !p.isClosed());
         if (page) {
-          if (foreground) await showBrowserPage(page);
+          if (foreground) await page.bringToFront();
           this.assertCurrent(generation);
           return {...this.status(), busy: false};
         }

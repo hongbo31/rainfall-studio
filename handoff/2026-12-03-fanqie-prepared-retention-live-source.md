@@ -2,7 +2,7 @@
 
 ## 原因与范围
 
-实际浏览器入口 `Start-Rainfall-Browser.bat` 每次从本仓库复制一份独立源码快照；先前清理功能只在隔离工作树中，现有 BAT 仍会运行旧代码。浏览器数据根 目录 的 `prepared/fanqie` 约 197.27 GiB。用户要求在 BAT 或客户端启动时立即开始清理已到期的程序临时副本。
+实际浏览器入口 `Start-Rainfall-Browser.bat` 每次从本仓库复制一份独立源码快照；先前清理功能只在隔离工作树中，现有 E 盘 BAT 仍会运行旧代码。浏览器数据根 `E:\WYX\wyx\rainfall-studio-browser-dev\data` 的 `prepared/fanqie` 约 197.27 GiB。用户要求在 BAT 或客户端启动时立即开始清理已到期的程序临时副本。
 
 ## 改动
 

@@ -11,6 +11,7 @@
 .migu-fields label { margin: 0; }
 .migu-feedback code,
 .migu-templates strong { overflow-wrap: anywhere; }
+.migu-download-target { margin-block: 12px 20px; }
 .migu-automation { gap: 16px; }
 .migu-run-result { padding-top: 12px; border-top: 1px solid var(--line); }
 .migu-run-result details { width: 100%; }

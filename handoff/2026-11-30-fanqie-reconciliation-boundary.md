@@ -38,7 +38,7 @@
 - 定向 `git diff --check` 通过（只有仓库行尾转换提示）。
 - 未构建安装包、未做真实官网或Windows原生验收，未更新桌面入口；当前安装客户端不自动获得源码修复。
 
-验证输出：同级构建目录中的验收日志。
+验证输出：`E:/WYX/wyx/rainfall-studio-build/fanqie-reconciliation-20261130-2d1c63e3`。
 主输出：`directory-tests.log`、`baseline-source-tests.log`、`typecheck.log`、`baseline-typecheck.log`。
 该目录是隔离验证产物，不是正式歌曲库。
 

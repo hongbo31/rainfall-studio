@@ -42,7 +42,6 @@ import { listFanqieWorkIdCandidates, saveFanqieWorkId } from './fanqie-work-id-b
 import { FanqieWorkIdSaveSchema, type FanqieWorkIdCandidate } from '../shared/fanqie-work-id-backfill';
 import { miguErrors, MiguPublishSelectionSchema } from '../shared/migu';
 import {resolveQishuiWork} from './qishui-work';
-import { readQishuiStudioRun, recordQishuiStudioCheckpoint } from "./qishui-studio";
 import {recordWorkflowQishuiSubmission, workflowQishuiScope} from './plan-workflow-publication';
 import {PlanWorkflowQishuiScopeSchema} from '../shared/plan-workflow-publication';
 import {z} from 'zod';
@@ -58,7 +57,6 @@ import { imageChoiceSchema } from "../shared/platform-image";
 import {isPlanFanqieFileAction,planFanqieAction,planFanqieFileActionAsync,recoverPlanFanqie} from './plan-fanqie';
 import {planFanqieDirectoryAction} from './plan-fanqie-directory';
 import {planMiguDirectoryAction} from './plan-migu-directory';
-import {planQishuiStudioAction} from './plan-qishui-studio';
 import {planPuleAction} from './plan-pule';
 import {executePlanCenterRunDetail} from './plan-center-integration';
 import {executePlanMaterialFileAction,isPlanMaterialFileAction} from './plan-center-assets';
@@ -276,9 +274,8 @@ if (!startFanqieDownloadWorker() && port) {
   const tmeSubmissionPrefix='internal.tmeAiSubmission.';
   const fanqieScanner = createFanqieDownloadScanner(__filename);
   const workIdScans = new Map<string, { accountId: string; candidates: FanqieWorkIdCandidate[]; expiresAt: number }>();
-  const concurrentReadMethods = new Set(['planCenter.dashboard', 'planCenter.listPreferences', 'planCenter.history', 'publicationTasks.list', 'publicationTasks.page', 'publicationTasks.plans', 'publicationTasks.progress']);
+  const concurrentReadMethods = new Set(['planCenter.dashboard', 'planCenter.history', 'publicationTasks.list', 'publicationTasks.page', 'publicationTasks.plans', 'publicationTasks.progress']);
   concurrentReadMethods.add('planCenter.historyPage');
-  concurrentReadMethods.add('promptLibrary.blueprints.read');
   concurrentReadMethods.add('planCenter.legacyHistory');
   concurrentReadMethods.add('publicationTasks.plansPage');
   concurrentReadMethods.add('publicationTasks.plansByIds');
@@ -430,10 +427,6 @@ if (!startFanqieDownloadWorker() && port) {
     }
     if (method === 'internal.fanqie.work') return resolveFanqieWorkAsync(studio,input,fanqieCheckpoint);
     if (method === 'internal.fanqie.downloads') return fanqieScanner.scan(studio,input);
-    if (method === 'internal.fanqie.coverProfile') {
-      if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
-      return resolveMusicBrowserCoverProfile(studio.repo);
-    }
     if (method === 'internal.fanqie.artistScope') return resolveFanqieArtistCreation(studio,input);
     if (method === 'internal.fanqie.workIds.list' || method === 'internal.fanqie.workIds.save') {
       if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
@@ -467,14 +460,6 @@ if (!startFanqieDownloadWorker() && port) {
       return resolvePlatformImage(studio.repo,input);
     }
     if (method === 'internal.qishui.work') return resolveQishuiWork(studio,input);
-    if (method === "internal.qishui.studio.readRun" || method === "internal.qishui.studio.checkpoint") {
-      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
-      if (method.endsWith(".checkpoint")) return recordQishuiStudioCheckpoint(studio.repo, input);
-      const { accountId, requestId } = z.strictObject({ accountId: z.uuid(), requestId: z.uuid().optional() }).parse(input);
-      return readQishuiStudioRun(studio.repo, accountId, requestId);
-    }
-    if (method.startsWith('internal.planWorkflow.qishuiStudio'))
-      return planQishuiStudioAction(studio,method.slice('internal.planWorkflow.'.length),input);
     if (method === 'internal.planWorkflow.qishuiScope') {
       const {readOnly,...scope}=PlanWorkflowQishuiScopeSchema.extend({readOnly:z.boolean()}).parse(input);
       return workflowQishuiScope(studio,scope,readOnly);
@@ -517,7 +502,7 @@ if (!startFanqieDownloadWorker() && port) {
       const singers = artistRecordingSingers({
         accountLocalArtist: true, profile: artist.profile, secondSinger: artist.secondSinger,
       }) ?? { A: artist.name, B: artist.secondSinger?.name ?? artist.name };
-      const resolution = coverResolutionSchema.safeParse(miguTemplate?.coverResolution ?? artist.defaults?.coverResolution);
+      const resolution = coverResolutionSchema.safeParse(artist.defaults?.coverResolution);
       const songType = miguTemplate ? miguTemplate.instrumental ? "instrumental" : "vocal" : artistSongType(artist.defaults);
       return {
         accountName: account.name,
@@ -683,8 +668,7 @@ if (!startFanqieDownloadWorker() && port) {
               ? e.message
               : "OPERATION_FAILED";
         const lyricSetupSqliteKind = typeof data.method === "string" &&
-          (data.method === "lyricWriting.start" || data.method === "lyricWriting.startInspiration" || data.method === "lyricWriting.startMigu" ||
-            data.method === "lyricWriting.startQishui")
+          (data.method === "lyricWriting.start" || data.method === "lyricWriting.startInspiration" || data.method === "lyricWriting.startMigu")
           ? sqliteFailureKind(e) : undefined;
         port.postMessage({
           id: data.id,
@@ -705,10 +689,7 @@ if (!startFanqieDownloadWorker() && port) {
         });
       }
     };
-    if (data.method === 'promptLibrary.blueprints.sync') {
-      // Network reads stay outside the request and scheduler queues.
-      void respond();
-    } else if (data.method === 'planCenter.runDetail') {
+    if (data.method === 'planCenter.runDetail') {
       void planRunDetailQueue.enqueueRead(respond, data.method, traceId).catch(postQueueError);
     } else if (data.method === 'internal.locate') {
       void mediaQueue.enqueueRead(respond, data.method, traceId).catch(postQueueError);
@@ -794,13 +775,6 @@ if (!startFanqieDownloadWorker() && port) {
       studio.recordCorePerformance({kind:'tick-error',label:code,durationMs:0});
     });
   }, coreTickIntervalMs).unref();
-  const refreshBlueprintCatalog = () => {
-    if (studio.mode === "production" && !studio.closing && !pendingWorkspaceRestore &&
-        process.env.RAINFALL_OFFLINE_ACCEPTANCE !== "1")
-      void studio.refreshLyricBlueprints().catch(() => undefined);
-  };
-  setTimeout(refreshBlueprintCatalog, 2_000).unref();
-  setInterval(refreshBlueprintCatalog, 60_000).unref();
   port.postMessage({ ready: true });
 }
 export {};

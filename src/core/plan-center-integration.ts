@@ -1,6 +1,5 @@
 import {z} from 'zod';
 import type {Studio} from './studio';
-import {defaultPlanCenterListPreferences,PlanCenterListPreferencesSchema,PlanCenterListPreferencesPatchSchema} from '../shared/plan-center';
 import {PlanCenterService} from './plan-center';
 import {CenterStore} from './plan-center/storage';
 import {preparePlanCoverWork,assertPlanCoverWork} from './plan-cover-work';
@@ -14,7 +13,7 @@ import {tickPlanMusic} from './plan-center-music-stages';
 import {syncPlanFanqie,planFanqieJobs,retryPlanFanqieBatch} from './plan-fanqie';
 import {planFanqieDirectoryAction} from './plan-fanqie-directory';
 import {coverInboxStatus,preparePlanCoverInbox,versionBCoverRequired} from './cover-inbox';
-import type {CoverFallback,CoverVariant} from '../shared/cover-handoff';
+import type {CoverVariant} from '../shared/cover-handoff';
 import {tickProviderPlanText,stopProviderPlanText,materializeProviderTextFinal} from './provider-plan-text';
 import {materializeCreationTaskWork} from './creation-tasks';
 import {refreshPlanArtist,tickPlanLyrics,workflowKeepsBothRecordings} from './plan-workflow';
@@ -25,7 +24,7 @@ import {archivePlanWorkDownloads,archivePlanWorkDownloadsAsync,preparePlanDownlo
 import {PlanCenterCatalogSchema,PlanCenterSaveSchema,PlanCenterDeleteSchema,PlanCenterIdSchema,PlanCenterRunSchema,PlanCenterStopSchema,PlanCenterRetrySchema,PlanDashboardRequestSchema,PlanCenterHistoryPageRequestSchema} from '../shared/plan-center';
 import type {PlanCenterRun,PlanCenterStageAttempt} from '../shared/plan-center';
 import {planRunHasOutstandingWork} from '../shared/plan-center';
-import {isLocalPublicationWorkflow,isQishuiStudioWorkflow} from '../shared/plan-workflow-graph';
+import {isLocalPublicationWorkflow} from '../shared/plan-workflow-graph';
 import {hash} from './database';
 const isAttempt=(value:unknown):value is PlanCenterStageAttempt=>!!value&&typeof (value as any).id==='string';
 const idleDotCheckedAt=new WeakMap<Studio,number>();
@@ -81,15 +80,6 @@ function queuePlanArchive(s: Studio, checkpoint: PlanArchiveCheckpoint, run: Pla
   };
   if (lane.running < maxActiveArchives) start();
   else lane.pending.push(start);
-}
-
-function coverOrigin(receipt:{generationVerified:boolean;fallback?:CoverFallback}){
- const {generationVerified,fallback}=receipt;
- return {source:fallback?'local-fallback':generationVerified?'image-api':'user-import-final-cover',generationVerified,fallback};
-}
-
-function fallbackCoverReason(fallback?:CoverFallback){
- return fallback?`COVER_LOCAL_FALLBACK_USED · ${fallback.reason}`:undefined;
 }
 
 function localAttempt(s:Studio,runId:string,itemId:string,stage:'cover'|'materials',next:{state:string;attemptId?:string},execute:(attempt:PlanCenterStageAttempt)=>void){
@@ -158,12 +148,6 @@ export function executePlanCenterRunDetail(s:Studio,raw:unknown,checkpoint?:Plan
  return readPlanRunDetailWithVerifiedAssets(s,runId,checkpoint);
 }
 
-const planListPreferencesKey = 'plan-center:list-preferences';
-function readPlanListPreferences(s:Studio) {
- const saved=s.repo.maybe('settings',planListPreferencesKey)?.value;
- return PlanCenterListPreferencesSchema.safeParse(saved).data??defaultPlanCenterListPreferences;
-}
-
 export function executePlanCenter(s:Studio,method:string,raw:unknown){
  const service=s.planCenterService();
  switch(method){
@@ -172,21 +156,11 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
    const rows=service.list();
    return {...rows,plans:rows.plans.map(plan=>refreshPlanArtist(s.repo,plan))};
   }
-  case 'planCenter.listPreferences':empty.parse(raw);return readPlanListPreferences(s);
-  case 'planCenter.saveListPreferences':{
-   const patch=PlanCenterListPreferencesPatchSchema.parse(raw);
-   return s.repo.transaction(()=>{
-    const current=readPlanListPreferences(s);
-    const value={platform:patch.platform===undefined?current.platform:patch.platform,pageSize:patch.pageSize??current.pageSize};
-    s.repo.save('settings',{id:planListPreferencesKey,value});
-    return value;
-   });
-  }
   case 'planCenter.dashboard':{
    const input=PlanDashboardRequestSchema.parse(raw);
    const store=new CenterStore(s.repo),recordPhase=(label:string,startedAt:number)=>s.recordCorePerformancePhase?.(`planCenter.dashboard.${label}`,startedAt);
    return 'page' in input
-    ?readPlanDashboardPage(store,input.page,input.query,recordPhase,input)
+    ?readPlanDashboardPage(store,input.page,input.query,recordPhase)
     :readPlanDashboard(store,recordPhase);
   }
   case 'planCenter.history':return readPlanHistory(new CenterStore(s.repo),PlanCenterIdSchema.parse(raw).id);
@@ -225,10 +199,7 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
   case 'planCenter.preview':return service.preview(PlanCenterIdSchema.parse(raw));
   case 'planCenter.run':{
    const input=PlanCenterRunSchema.parse(raw);
-   if(s.mode!=='production'){
-    const graph=service.read({id:input.id}).workflow?.graph;
-    if(isLocalPublicationWorkflow(graph)||isQishuiStudioWorkflow(graph))throw Error('PRODUCTION_REQUIRED');
-   }
+   if(s.mode!=='production'&&isLocalPublicationWorkflow(service.read({id:input.id}).workflow?.graph))throw Error('PRODUCTION_REQUIRED');
    return service.run(input);
   }
   case 'planCenter.checkMusicReceipt':return requestPlanPuleRecovery(s,PlanCenterRetrySchema.parse(raw).attemptId,'graph');
@@ -393,13 +364,14 @@ export function tickPlanCenter(s:Studio, archiveCheckpoint?: PlanArchiveCheckpoi
       s.locate(asset.id);
       const result={assetId:asset.id,sha256:asset.sha256};
       if(!inbox.some(entry=>entry.planItemId===latestItem.id&&entry.variant===variant&&entry.assetId===asset.id))
-       return {...result,source:'user-import-final-cover',generationVerified:false,fallback:undefined};
+       return {...result,source:'user-import-final-cover',generationVerified:false};
       const {receipt,request}=s.coverHandoff().verifiedSelectedReceipt(boundWork.id,asset.id,variant);
-      return {...result,receiptId:receipt.id,requestId:request.id,contextHash:request.contextHash,...coverOrigin(receipt)};
+      return {...result,receiptId:receipt.id,requestId:request.id,contextHash:request.contextHash,
+       source:receipt.generationVerified?'image-api':'user-import-final-cover',generationVerified:receipt.generationVerified};
      };
      const a=needsPrimary&&boundCover?evidence(boundCover):null,b=evidence(alternate,'B');
      const primary=a??b;
-     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:primary.assetId,reason:fallbackCoverReason(primary.fallback??b.fallback),
+     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:primary.assetId,
       result:{...primary,generationVerified:primary.generationVerified&&b.generationVerified,covers:{...(a?{A:a}:{}),B:b}}});
      return;
     }
@@ -418,23 +390,21 @@ export function tickPlanCenter(s:Studio, archiveCheckpoint?: PlanArchiveCheckpoi
       if(run.snapshot.material.source==='provider'&&!boundWork?.assets?.cover){service.record({attemptId:attempt.id,status:'waiting',reason:'COVER_REQUIRED'});return;}
       throw error;
      }
-     const origin=coverOrigin(proof.receipt);
-     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:proof.receipt.id,reason:fallbackCoverReason(origin.fallback),
-      result:{assetId:proof.asset.id,sha256:proof.asset.sha256,requestId:proof.request.id,receiptId:proof.receipt.id,contextHash:proof.request.contextHash,finalPairHash:binding.finalPairHash,...origin}});return;
+     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:proof.receipt.id,result:{assetId:proof.asset.id,sha256:proof.asset.sha256,requestId:proof.request.id,receiptId:proof.receipt.id,contextHash:proof.request.contextHash,finalPairHash:binding.finalPairHash,source:proof.receipt.generationVerified?'image-api':'user-import-final-cover',generationVerified:proof.receipt.generationVerified}});return;
     }
     if(boundCover){
      s.locate(boundCover.id);
-     let origin:{source:string;generationVerified:boolean;fallback?:CoverFallback}={source:'user-bound-existing-work',generationVerified:false};
+     let source='user-bound-existing-work',generationVerified=false;
      if(customCreation||run.snapshot.material.source==='pule_prompt'||run.snapshot.songType==='instrumental'||run.snapshot.distinctLyrics){
-      origin.source=typeof boundWork?.coverSource==='string'?boundWork.coverSource:'user-import-final-cover';
+      source=typeof boundWork?.coverSource==='string'?boundWork.coverSource:'user-import-final-cover';
       const inbox=coverInboxStatus(s,latestItem.workId).find(entry=>entry.planItemId===latestItem.id&&entry.assetId===boundCover.id);
       if(inbox||run.snapshot.songType==='instrumental'||run.snapshot.distinctLyrics){
        const proof=s.coverHandoff().verifiedSelectedReceipt(latestItem.workId!);
-       origin=coverOrigin(proof.receipt);
+       generationVerified=proof.receipt.generationVerified;
+       source=generationVerified?'image-api':'user-import-final-cover';
       }
      }
-     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:boundCover.id,reason:fallbackCoverReason(origin.fallback),
-      result:{assetId:boundCover.id,sha256:boundCover.sha256,...origin}});return;
+     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:boundCover.id,result:{assetId:boundCover.id,sha256:boundCover.sha256,source,generationVerified}});return;
     }
     const asset=imported?.cover?.assetId?s.repo.maybe('assets',imported.cover.assetId):null;
     if(score?.result?.rewriteCount)service.record({attemptId:attempt.id,status:'failed',reason:'COVER_REFRESH_REQUIRED'});

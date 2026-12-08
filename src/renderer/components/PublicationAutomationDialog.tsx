@@ -9,7 +9,6 @@ import MiguAutomation from "./MiguAutomation";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PublicationPipelineProgress from "./PublicationPipelineProgress";
 import QishuiPublisher from "./QishuiPublisher";
-import QishuiStudioAutomation from "./QishuiStudioAutomation";
 import { useWorkCatalog } from "../use-works";
 import { useCenterQuery } from "../use-center-query";
 
@@ -41,8 +40,7 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
   const migu = platform === "migu";
   const handler = data.mode === "production" && !runtime.offlineAcceptance && (migu || node.available)
     ? migu ? "migu" : publicationWorkflowHandler(platform) : undefined;
-  return <PlatformAutomationPanel title={`${node.label} · ${migu ? "目录发布" : handler === "fanqie" ? "目录上传"
-    : handler === "qishui" ? "创作与发行" : "自动化调试"}`}
+  return <PlatformAutomationPanel title={`${node.label} · ${migu ? "目录发布" : handler === "fanqie" ? "目录上传" : "自动化调试"}`}
     onClose={onClose} closeDisabled={uploading}>
     <label>发布账号<select aria-label="发布账号" value={account?.id ?? ""} disabled={!accounts.length || uploading}
       onChange={event => setAccountId(event.target.value)}>
@@ -54,10 +52,7 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
     {!handler && <p className="muted">{migu ? "请在真实本地库执行咪咕目录发布。"
       : node.available ? "当前工作区支持本地材料预检" : "自动上传待接入 · 可执行本地材料预检"}</p>}
     {handler === "migu" ? account && <MiguAutomation key={account.id} accountId={account.id} onBusy={setUploading} />
-      : handler === "qishui" ? account && <React.Fragment key={account.id}>
-        <QishuiStudioAutomation accountId={account.id} onBusy={setUploading} />
-        <details className="qishui-existing-publication"><summary>发布已有作品</summary><QishuiPublisher accountId={account.id} /></details>
-      </React.Fragment>
+      : handler === "qishui" ? account && <QishuiPublisher accountId={account.id} />
       : handler === "fanqie" ? account && <FanqieDownloadUpload key={account.id} accountId={account.id} onBusy={setUploading} />
       : !migu && <PublicationAutomationForm key={`${handler}:${account?.id}`} platform={platform} account={account} kind={handler ?? "preview"} />}
   </PlatformAutomationPanel>;

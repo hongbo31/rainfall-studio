@@ -29,8 +29,6 @@ function outcome(batch: FanqieDownloadBatch) {
   const pendingReceipts = batch.items.filter(item => item.state === "needs_review" && item.issue === "FANQIE_AUDIO_JOB_PENDING");
   const duplicateAudio = batch.items.filter(item => item.state === "needs_review" && item.issue === "FANQIE_DUPLICATE_AUDIO_PENDING");
   const missingCovers = batch.items.filter(item => item.issue === "FANQIE_DOWNLOAD_COVER_REQUIRED");
-  const coverFailures = batch.items.filter(item => item.issue === "FANQIE_DOWNLOAD_COVER_GENERATION_FAILED" ||
-    item.issue === "FANQIE_DOWNLOAD_COVER_API_REQUIRED");
   const titles = (items: typeof pendingReceipts) =>
     `${items.slice(0, 5).map(item => `《${item.title}》`).join("、")}${items.length > 5 ? `等另外 ${items.length - 5} 首` : ""}`;
   const missingCoverDetail = (() => {
@@ -53,7 +51,6 @@ function outcome(batch: FanqieDownloadBatch) {
     pendingReceipts.length ? `可释放的未决回执：${titles(pendingReceipts)}。` : "",
     duplicateAudio.length ? `重复音频待核对：${titles(duplicateAudio)}；此类歌曲不会通过释放回执解除保护。` : "",
     missingCoverDetail ?? "",
-    coverFailures.length ? `封面待补齐的歌曲：${titles(coverFailures)}。` : "",
   ].filter(Boolean).join(" ") || undefined;
   const pendingDetail = pendingDetailText && (pendingDetailText.length > 1000
     ? `${pendingDetailText.slice(0, 999)}…` : pendingDetailText);
@@ -64,7 +61,7 @@ function outcome(batch: FanqieDownloadBatch) {
   const failed = batch.items.find(item => item.state === "failed" && !isFanqieRecycledRejection(item));
   const issue = batch.issue ?? failed?.issue;
   if (issue || failed)
-    return { state: "failed", reason: issue ?? failedReason, reasonDetail: pendingDetail };
+    return { state: "failed", reason: issue ?? failedReason };
   const uploaded = batch.items.filter(item => item.state === "uploaded").length;
   const rejected = batch.items.filter(isFanqieRecycledRejection).length;
   if (uploaded) return {

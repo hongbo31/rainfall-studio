@@ -229,7 +229,7 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
       {!!count && !active && <p className="muted">本批最多处理 {count} 首</p>}
       <label className="inline-check">
         <input type="checkbox" checked={consent} disabled={!canConfirm} onChange={event => setConsent(event.target.checked)} />
-        确认发布权、AI 标注、署名和现有歌词。允许补齐素材和生成待签合同，缺封面按默认图像 API 计费。
+        确认本批及后续批次的发布权、AI 标注、歌手和歌词已核对，允许生成待签合同
       </label>
       <button type="submit" className="primary" disabled={!canConfirm || !consent}>
         {cleanupBatch ? "重试回收" : reconcileBatch ? "核对投稿并继续" : "执行上传"}
@@ -261,7 +261,6 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
           <small title={item.folder}>{item.folder} / {item.audioName}</small>
           {item.release && <small>{item.release.musicType === "cover" ? "翻唱" : "原创"} · {item.release.songAttribute === "multi_version" ? "多版本" : "原版"} · {item.release.ai ? "AI 作品" : "非 AI 作品"}{item.release.proofRequired ? " · 需版权证明" : ""}</small>}
           {item.issue && <small>{issueText(item.issue, item.title, undefined, item.singer)}</small>}
-          {!item.issue && item.needsCover && <small>上传前自动生成封面</small>}
         </li>)}
       </ul>}
     </section>

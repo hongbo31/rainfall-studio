@@ -18,7 +18,7 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
 );
 const { Repository, LyricWritingService } = compiled.exports;
 
-test("generation and repair keep the last 500 songs out of model messages while rejecting matching titles locally", t => {
+test("generation request forbids the current engine's last 500 songs before model dispatch", t => {
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
   const profileId = randomUUID(), templateId = randomUUID(), otherTemplateId = randomUUID(), artistId = randomUUID();
@@ -37,22 +37,22 @@ test("generation and repair keep the last 500 songs out of model messages while 
   const autoId = randomUUID();
   service.start({ id: autoId, profileId, profileRevision: 1, mode: "musician", inspiration: "", artistId,
     maxRewrites: 0, consent: true });
+  const autoBudgetBefore = repo.get("lyricJobs", autoId).budgetMicros;
   const base = repo.get("lyricJobs", id);
 
-  // These songs arrive while this job is queued. The local check must use
+  // These songs arrive while this job is queued. The preflight list must use
   // the dispatch-time 500-song window, including both candidate titles.
   for (let n = 0; n <= 500; n++) {
     repo.save("lyricJobs", { ...base, id: randomUUID(), createdAt: new Date(Date.parse(base.createdAt) + n + 1).toISOString(),
       state: "complete", promptEngineId: `template:${templateId}`,
-      versions: [{ id: randomUUID(), title: `近作${n}`, alternateTitle: `备选${n}`, style: "轻柔叙事",
-        lyrics: "旧稿里特有的月光织网句", review: null },
+      versions: [{ id: randomUUID(), title: `近作${n}`, alternateTitle: `备选${n}`, style: "轻柔叙事", review: null },
         ...(n === 500 ? [
           { id: randomUUID(), title: "多稿甲", alternateTitle: "多稿乙", style: "轻柔叙事", review: null },
           { id: randomUUID(), title: "多稿丙", alternateTitle: "多稿丁", style: "轻柔叙事", review: null },
         ] : [])] });
   }
   // A job created earlier can finish later. The rolling window follows when
-  // its title was actually accepted.
+  // its title was actually accepted, and still sends every title in 500 songs.
   repo.save("lyricJobs", { ...base, id: randomUUID(), createdAt: new Date(Date.parse(base.createdAt) - 1000).toISOString(),
     titleRecordedAt: "2026-12-04T00:00:00.000Z", state: "complete", promptEngineId: `template:${templateId}`,
     versions: [{ id: randomUUID(), title: "迟到的新歌", alternateTitle: "迟到备选", style: "轻柔叙事", review: null }] });
@@ -61,24 +61,34 @@ test("generation and repair keep the last 500 songs out of model messages while 
     versions: [{ id: randomUUID(), title: "别的引擎作品", alternateTitle: "别的引擎备选", style: "电子舞曲", review: null }] });
 
   const request = service.claim(id);
-  const assertIsolated = ({ messages }) =>
-    assert.doesNotMatch(JSON.stringify(messages), /titleAvoidance|rejectedTitles|近作500|备选500|迟到的新歌|多稿乙|别的引擎作品|月光织网/u);
-  assertIsolated(request);
-  assert.equal(repo.get("lyricJobs", id).titleAvoidance.recentTitles, undefined);
+  const avoidance = JSON.parse(request.messages[1].content).titleAvoidance;
+  assert.ok(avoidance.recentTitles.includes("近作500"));
+  assert.ok(avoidance.recentTitles.includes("备选500"));
+  assert.ok(avoidance.recentTitles.includes("迟到的新歌"));
+  assert.ok(avoidance.recentTitles.includes("迟到备选"));
+  assert.ok(avoidance.recentTitles.includes("近作2"));
+  assert.ok(avoidance.recentTitles.includes("备选2"));
+  assert.ok(!avoidance.recentTitles.includes("近作1"));
+  assert.ok(!avoidance.recentTitles.includes("近作0"));
+  assert.ok(!avoidance.recentTitles.includes("备选0"));
+  assert.ok(!avoidance.recentTitles.includes("别的引擎作品"));
+  assert.match(request.messages[0].content, /title.*alternateTitle.*(?:禁止|不得|不能)/su);
+  assert.doesNotMatch(request.messages[0].content, /仅是参考歌名/u);
   const autoRequest = service.claim(autoId);
-  assertIsolated(autoRequest);
+  assert.ok(JSON.parse(autoRequest.messages[1].content).titleAvoidance.recentTitles.includes("近作500"));
+  assert.ok(repo.get("lyricJobs", autoId).budgetMicros > autoBudgetBefore);
 
   service.record({ id: autoId, operationId: autoRequest.operationId, result: {
     operationId: autoRequest.operationId, providerId: autoRequest.providerId, requestedModelId: autoRequest.modelId,
     providerRequestId: "accepted-title", providerModel: autoRequest.modelId, finishReason: "stop", httpStatus: 200,
     usage: { promptTokens: 100, completionTokens: 100, cachedTokens: 0 },
-    content: JSON.stringify({ title: "近作1", alternateTitle: "别的引擎作品", style: "轻柔叙事" }),
+    content: JSON.stringify({ title: "窗边新曲", alternateTitle: "雨后新曲", style: "轻柔叙事" }),
     status: "complete", reason: null,
   } });
   assert.equal(repo.get("lyricJobs", autoId).titleRecordedAt, "2026-12-03T01:00:00.000Z");
-  assert.equal(service.read(autoId).versions[0].title, "近作1");
 
-  // The local check catches the collision even though the model did not receive the old title.
+  // Model instructions reduce collisions; the final check still protects the
+  // library if a provider ignores the forbidden-title list.
   const collision = service.record({ id, operationId: request.operationId, result: {
     operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
     providerRequestId: "fixture", providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
@@ -89,7 +99,6 @@ test("generation and repair keep the last 500 songs out of model messages while 
   assert.equal(collision.state, "ready");
   assert.deepEqual(collision.versions, []);
   const repair = service.claim(id);
-  assertIsolated(repair);
   assert.equal(repair.jobId, id);
   assert.equal(repair.phase, "generate");
   const payload = JSON.parse(repair.messages[1].content);
@@ -97,12 +106,5 @@ test("generation and repair keep the last 500 songs out of model messages while 
   assert.deepEqual(payload.requestedTitles, ["title"]);
   assert.deepEqual(payload.retainedTitles, { alternateTitle: "新名字" });
   assert.equal(payload.draft.style, "轻柔叙事");
-  const repaired = service.record({ id, operationId: repair.operationId, result: {
-    operationId: repair.operationId, providerId: repair.providerId, requestedModelId: repair.modelId,
-    providerRequestId: "repair-window", providerModel: repair.modelId, finishReason: "stop", httpStatus: 200,
-    usage: { promptTokens: 100, completionTokens: 100, cachedTokens: 0 },
-    content: JSON.stringify({ title: ["近作2", "迟到的新歌", "多稿乙", "备选500", "溪桥候雨"] }),
-    status: "complete", reason: null,
-  } });
-  assert.equal(repaired.versions[0].title, "溪桥候雨");
+  assert.ok(payload.titleAvoidance.recentTitles.includes("近作500"));
 });

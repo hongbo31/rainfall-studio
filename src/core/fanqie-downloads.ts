@@ -17,7 +17,6 @@ import { defaultFanqieDirectoryRelease, fanqieDownloadBatchLimit, fanqieOriginal
 import type { FanqieInput } from "../shared/fanqie";
 
 export type FanqieDownloadFile = DownloadFileSnapshot;
-type FanqieDownloadSource = { audio: FanqieDownloadFile; cover: FanqieDownloadFile; lyrics?: FanqieDownloadFile; proof?: FanqieDownloadFile };
 export type FanqieDownloadTrack = FanqieDownloadSong & {
   artistId?: string;
   credits?: FanqieInput["authors"];
@@ -25,8 +24,7 @@ export type FanqieDownloadTrack = FanqieDownloadSong & {
   formTitle?: string;
   originalTitle?: string;
   relatedFiles?: string[];
-  source?: FanqieDownloadSource;
-  coverRepair?: { source: Omit<FanqieDownloadSource, "cover">; filename: string };
+  source?: { audio: FanqieDownloadFile; cover: FanqieDownloadFile; lyrics?: FanqieDownloadFile; proof?: FanqieDownloadFile };
 };
 export type FanqieDownloadScanCounts = {
   configuredArtistCount?: number;
@@ -252,7 +250,7 @@ function scanRecordings(directory: string, entries: fs.Dirent[], scope: SingerFo
     try {
       const coverName = match(stem, coverExtensions) ?? (archived &&
         (archived[2].toUpperCase() === "B" ? match(archived[1], coverExtensions, "封面 B") : undefined)) ??
-        (archived ? match(archived[1], coverExtensions, "封面") ?? match(stem + "_发布封面", coverExtensions) : undefined);
+        (archived ? match(archived[1], coverExtensions, "封面") : undefined);
       // Whether a lyric attachment exists is determined by the matching TXT file, not the artist's local song-type default.
       const lyricsName = match(stem, [".txt"]) ?? (archived ? match(archived[1], [".txt"], "歌词") : undefined);
       const savedProof = release.proofRequired ? preferredMaterial(savedProofs.get(key(stem)), proofExtensions) : undefined;
@@ -266,20 +264,18 @@ function scanRecordings(directory: string, entries: fs.Dirent[], scope: SingerFo
       if (singer.issue) throw Error(singer.issue);
       if (encryptedAudioExtensions.has(path.extname(audioName).toLowerCase())) throw Error("FANQIE_AUDIO_ENCRYPTED_SOURCE");
       if (!formTitle || Array.from(formTitle).length > 50) throw Error("FANQIE_TITLE_INVALID");
-      if (release.proofRequired && !proofName)
-        throw Error(typeof coverName === "string" ? "FANQIE_DOWNLOAD_PROOF_REQUIRED" : "FANQIE_DOWNLOAD_COVER_REQUIRED");
+      if (typeof coverName !== "string") throw Error("FANQIE_DOWNLOAD_COVER_REQUIRED");
+      if (release.proofRequired && !proofName) throw Error("FANQIE_DOWNLOAD_PROOF_REQUIRED");
       if (release.musicType === "cover" && !release.originalSinger) throw Error("FANQIE_DOWNLOAD_ORIGINAL_SINGER_REQUIRED");
       if (release.songAttribute === "multi_version" && !release.originalWorkId) throw Error("FANQIE_DOWNLOAD_ORIGINAL_WORK_REQUIRED");
       const audio = archivedAudio ?? snapshotFile(audioFile);
+      const cover = snapshotFile(path.join(directory, coverName));
       const lyrics = lyricsName ? snapshotFile(path.join(directory, lyricsName)) : undefined;
       const proof = proofName ? snapshotFile(path.join(directory, proofName)) : undefined;
       if (audio.bytes < 1 || audio.bytes > 200 * 1024 * 1024) throw Error("FANQIE_AUDIO_FORMAT");
+      if (cover.bytes < 1 || cover.bytes > 10 * 1024 * 1024) throw Error("FANQIE_COVER_FORMAT");
       if (lyrics && lyrics.bytes > 1024 * 1024) throw Error("FANQIE_LYRICS_INVALID");
       if (proof && (proof.bytes < 1 || proof.bytes > 200 * 1024 * 1024)) throw Error("FANQIE_DOWNLOAD_PROOF_INVALID");
-      if (typeof coverName !== "string") return { ...track, issue: "FANQIE_DOWNLOAD_COVER_REQUIRED",
-        coverRepair: { source: { audio, lyrics, proof }, filename: stem + (archived ? "_发布封面.jpg" : ".jpg") } };
-      const cover = snapshotFile(path.join(directory, coverName));
-      if (cover.bytes < 1 || cover.bytes > 10 * 1024 * 1024) throw Error("FANQIE_COVER_FORMAT");
       return { ...track, source: { audio, cover, lyrics, proof } };
     } catch (error) {
       const issue = error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "FANQIE_DOWNLOAD_FILE_INVALID";

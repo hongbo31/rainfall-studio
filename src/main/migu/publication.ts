@@ -551,7 +551,7 @@ export class MiguPublication {
           status.step = step;
           if (isMiguLoginStep(step)) {
             if (passwordLogin) persist();
-            this.trace(status, detail === "creator-id-reload" ? { detail } : {});
+            this.trace(status);
           } else {
             this.trace(status, detail && /^[a-z0-9_-]{1,80}$/iu.test(detail) ? { detail } : {});
           }

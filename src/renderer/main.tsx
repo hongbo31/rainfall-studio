@@ -32,7 +32,6 @@ const MemoPlatformManagement = React.memo(React.lazy(() => import("./pages/Platf
 const MemoOverview = React.memo(Overview);
 const MemoTrack = React.memo(React.lazy(() => import("./pages/Track")));
 const MemoPublishCenter = React.memo(React.lazy(() => import("./pages/PublishCenter")));
-const MemoPublicationPreparation = React.memo(React.lazy(() => import("./pages/PublicationPreparation")));
 const MemoInsights = React.memo(React.lazy(() => import("./pages/Insights")));
 const MemoConfigurationCenter = React.memo(React.lazy(() => import("./pages/ConfigurationCenter")));
 const MemoPlatformAccounts = React.memo(React.lazy(() => import("./pages/PlatformAccounts")));
@@ -59,7 +58,7 @@ function App() {
       targets: [],
       accountOverrides: {},
     }),
-    [configurationCategory, setConfigurationCategory] = useState<"models" | "inbox" | "automation">("models"),
+    [configurationCategory, setConfigurationCategory] = useState<"models" | "inbox" | "diagnostics" | "automation">("models"),
     [toast, setToast] = useState(""),
     [audio, setAudio] = useState<any>(null),
     [fatal, setFatal] = useState(""),
@@ -196,7 +195,7 @@ function App() {
     if (p !== pageRef.current) pageChangeStartedAt.current = { page: p, startedAt: performance.now() };
     setPage(p);
     if (p === "accounts") {
-      setConfigurationCategory(workId === "inbox" || workId === "automation" ? workId : "models");
+      setConfigurationCategory(workId === "inbox" || workId === "diagnostics" || workId === "automation" ? workId : "models");
     } else if (p === "platform-accounts" || p === "plans") setId(workId ?? "");
     else if (workId) setId(workId);
     window.scrollTo(0, 0);
@@ -258,7 +257,7 @@ function App() {
         <p>{fatal || "正在打开本地作品库…"}</p>
       </div>
     );
-  const title = pages.find((x) => x[0] === page)?.[2] || (page === "publish-preparation" ? "发布材料" : "作品详情");
+  const title = pages.find((x) => x[0] === page)?.[2] || "作品详情";
   return (
     <Context.Provider value={context}>
       {runtime.previewFixture&&<div className="plan-fixture-ribbon">离线交互演示 · 全部账号与数据为隔离测试样本</div>}
@@ -378,8 +377,6 @@ function App() {
                 <MemoTrack key={id} id={id} />
               ) : page === "publish" ? (
                 <MemoPublishCenter key={data.mode} />
-              ) : page === "publish-preparation" ? (
-                <MemoPublicationPreparation key={data.mode} />
               ) : page === "insights" ? (
                 <MemoInsights />
               ) : page === "accounts" ? (

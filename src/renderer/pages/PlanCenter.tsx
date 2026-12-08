@@ -12,22 +12,20 @@ import PlanAlbumOperations from '../components/PlanAlbumOperations';
 import PlanWorkflowForm, {PlanWorkflowSummary, planWorkflowLabel} from '../components/PlanWorkflowForm';
 import PlanLyricReview from '../components/PlanLyricReview';
 import QishuiPublisher from '../components/QishuiPublisher';
-import QishuiStudioAutomation from '../components/QishuiStudioAutomation';
 import LoadingIndicator from '../components/LoadingIndicator';
 import {MiguFailureScreenshotDetails} from '../components/MiguAutomation';
-import AutomationScreenshotButton,{AutomationFailureScreenshot,automationStageFailure,failedAutomationStage,useAutomationRunFailures} from '../components/AutomationScreenshotButton';
-import {usePlanCenterData,usePlanCenterListPreferences} from '../use-plan-center-data';
+import {AutomationRunScreenshot} from '../components/AutomationScreenshotButton';
+import {usePlanCenterData} from '../use-plan-center-data';
 import {usePublicationPlatforms} from '../use-publication-platforms';
 import {useWorkCatalog} from '../use-works';
 import type {PlanWorkflowPublicationStatus} from '../../shared/plan-workflow-publication';
 import {musicAssetProgressLabel,needsOutcomeCheck,noStageReason,planExecutionMessage as message,planStageLabels as stageLabels,
  planStageStatus,showsStageDiagnostics,sunoWavFailureMessage,textProviderCreditsRequired} from '../plan-execution-labels';
-import {isLocalPublicationWorkflow,isQishuiStudioWorkflow,localPublicationPlatform,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
+import {isLocalPublicationWorkflow,localPublicationPlatform,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
 import {browserMusicProviders,workflowBrowserMusic} from '../../shared/plan-workflow-fields';
-import {planDashboardPageSizes,planGenerationCountLimit,planHistoryPageSize,planRunActive} from '../../shared/plan-center';
+import {planDashboardPageSize,planGenerationCountLimit,planHistoryPageSize,planRunActive} from '../../shared/plan-center';
 import {canResumeLyricResponse} from '../../shared/lyric-writing';
 import {downloadArchiveFolderParts} from '../../shared/download-archive';
-import {sunoWavIdentityMissing} from '../../shared/pule-browser';
 import {workflowNodesCatalog} from '../../shared/platform-directory';
 import type {PlanCenterPlan, PlanCenterPlanInput, PlanCenterReconcileObservation, PlanCenterRunDetail, PlanCenterRun, PlanCenterStageAttempt, PlanRunSummary} from '../../shared/plan-center';
 
@@ -151,9 +149,6 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const [workflowEditor,setWorkflowEditor]=useState<{plan?:PlanCenterPlan}|null>(null);
  const [search,setSearch]=useState('');
  const [listPage,setListPage]=useState(1);
- const {preferences,preferencesLoading,savePreferences}=usePlanCenterListPreferences();
- const platform=publicationPlatforms.find(option=>option.id===preferences.platform)?.id;
- const listQuery=preferencesLoading?null:{page:listPage,query:search.trim(),platform,pageSize:preferences.pageSize};
  const [detail,setDetail]=useState<PlanCenterPlan|null>(null);
  const [historyPosition,setHistoryPosition]=useState<{id:string;page:number}>();
  const [legacyOpenId,setLegacyOpenId]=useState<string>();
@@ -167,7 +162,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const detailId=detail?.id;
  const requestedHistoryPage=historyPosition&&historyPosition.id===detailId?historyPosition.page:1;
  const legacyOpen=!!detailId&&legacyOpenId===detailId;
- const {dashboard,history,legacy,run:runQuery,refresh}=usePlanCenterData(detailId,selected,listQuery,
+ const {dashboard,history,legacy,run:runQuery,refresh}=usePlanCenterData(detailId,selected,listPage,search.trim(),
   requestedHistoryPage,legacyOpen);
  const runDetail=runQuery.value;
  const problem=actionError||errorCode(dashboard.error);
@@ -229,14 +224,11 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const patch=(value:Partial<PlanCenterPlan>)=>setEditing(p=>p?{...p,...value}:p);
  const patchRoutes=(routing:any,profiles:any[],defaults:any)=>{if(!editing)return;const resolved=(role:string)=>profiles.find(p=>p.id===(routing[role].source==='default'?defaults.roles[role]:routing[role].profileId));const t=resolved('text'),m=resolved('music');patch({routing,text:{...editing.text,profileId:t?.id,profileRevision:t?.revision,modelId:t?.modelId??undefined,consent:false},music:{...editing.music,route:m?.providerId==='yourmusic'?'pule':m?.providerId==='suno'?'suno_official':'manual',profileId:m?.id,profileRevision:m?.revision,modelId:m?.modelId??undefined,consent:false},authorization:{...editing.authorization,text:false,music:false}})};
  const currentRun=runDetail?.run;
- const currentBrowserMusic=workflowBrowserMusic(currentRun?.snapshot.workflow);
- const hasFailedStage=runDetail?.stageAttempts.some(failedAutomationStage)||runDetail?.publishAttempts.some(failedAutomationStage);
- const browserRunFailed=!!currentBrowserMusic&&!!currentRun&&['blocked','failed'].includes(currentRun.state);
- const automationFailures=useAutomationRunFailures(hasFailedStage||browserRunFailed?currentRun?.id:undefined,currentRun?.updatedAt);
  const fanqieCleanup=runDetail?.fanqieCleanup;
  const cleanupNote=fanqieCleanup==='recycled'?'FANQIE_DOWNLOAD_CLEANUP_RECOVERED':
   fanqieCleanup==='queued'?'FANQIE_DOWNLOAD_CLEANUP_PENDING':undefined;
  const execution=runDetail?.execution;
+ const currentBrowserMusic=workflowBrowserMusic(currentRun?.snapshot.workflow);
  const taskExecution=currentRun?.source==='publication_task';
  const localPlatform=localPublicationPlatform(currentRun?.snapshot.workflow?.graph);
  const localRun=!!localPlatform;
@@ -265,8 +257,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
   });
  };
  const runItems=runDetail?.items??[];
- const qishuiStudioRun=isQishuiStudioWorkflow(currentRun?.snapshot.workflow?.graph);
- const workPicker=useWorkCatalog({artistId:currentRun?.snapshot.artistId,audioOnly:true,enabled:!!currentRun&&!qishuiStudioRun&&currentRun.snapshot.music.route==='manual'&&runItems.some(item=>!item.workId)});
+ const workPicker=useWorkCatalog({artistId:currentRun?.snapshot.artistId,audioOnly:true,enabled:!!currentRun&&currentRun.snapshot.music.route==='manual'&&runItems.some(item=>!item.workId)});
  const lastFailureReason=currentRun?.lastFailureReason??runDetail?.stageAttempts.filter(attempt=>
   ['failed','unknown'].includes(attempt.state)&&!!attempt.reason).sort((left,right)=>
    Date.parse(left.updatedAt)-Date.parse(right.updatedAt)).at(-1)?.reason;
@@ -347,8 +338,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
    if(!editing||!platform)return;
    patch({publishTargets:[...editing.publishTargets,{platform,accountId:'',enabled:true,album:{mode:'new',title:''}}]});
  };
- const pageSize=dashboard.value?.pageSize??preferences.pageSize;
- const listLoading=preferencesLoading||dashboard.loading;
+ const pageSize=dashboard.value?.pageSize??planDashboardPageSize;
  const totalPlans=dashboard.value?.total??0;
  const pageCount=Math.max(1,Math.ceil(totalPlans/pageSize));
  const currentPage=dashboard.value?.page??Math.min(listPage,pageCount);
@@ -390,23 +380,13 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const stopButton=(run:PlanRunSummary,label='停止后续步骤')=><button type="button" disabled={busy||run.stopRequested}
   onClick={()=>void act(()=>call('planCenter.stop',{runId:run.id}))}>{label}</button>;
  const showGenerationCost=pagePlans.some(({plan})=>plan.workflow
-  ?!isLocalPublicationWorkflow(plan.workflow.graph)||workflowPublicationPlatforms(plan.workflow.graph).includes('fanqie')
+  ?!isLocalPublicationWorkflow(plan.workflow.graph)
   :plan.authorization.text||plan.authorization.music);
  const showPublicationConsent=pagePlans.some(({plan})=>workflowPublicationPlatforms(plan.workflow?.graph).length>0);
  return <section className="plan-center" aria-label="计划中心">
   <div className="plan-heading"><h1>计划中心</h1><button className="primary" disabled={busy} onClick={()=>editWorkflow()}>＋ 新建计划</button></div>
   <div className="plan-toolbar">
    <input type="search" aria-label="搜索计划名称" placeholder="搜索计划名称" value={search} onChange={event=>{setSearch(event.target.value);setListPage(1);}}/>
-   <label className="plan-list-control">发布平台
-    <select value={platform??""} disabled={preferencesLoading} onChange={event=>{
-     const chosen=publicationPlatforms.find(option=>option.id===event.currentTarget.value)?.id??null;
-     savePreferences({platform:chosen});
-     setListPage(1);
-    }}>
-     <option value="">全部平台</option>
-     {publicationPlatforms.map(option=><option key={option.id} value={option.id}>{option.label}</option>)}
-    </select>
-   </label>
    <HelpNote label="运行与停止">停止后续步骤后，已提交的外部请求仍会更新结果。</HelpNote>
    {(showGenerationCost||showPublicationConsent)&&<span className="muted" id="plan-execution-notice">
     {showGenerationCost&&'生成按服务计费。'}
@@ -417,7 +397,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
   {!detail&&selected&&runQuery.loading&&<p role="status"><LoadingIndicator label="正在读取执行结果…" /></p>}
   {!detail&&selected&&!!runQuery.error&&<p className="plan-error" role="alert">{message(errorCode(runQuery.error))}</p>}
   <div className="plan-table-frame">
-   <table className="plan-table" aria-label="计划列表" aria-busy={listLoading}>
+   <table className="plan-table" aria-label="计划列表" aria-busy={dashboard.loading}>
     <thead><tr><th scope="col">名称</th><th scope="col">创建时间</th><th scope="col">执行结果</th><th scope="col">操作</th></tr></thead>
     <tbody>
      {pagePlans.map(({plan,active:running,latest:recent,deleteBlocked:locked})=>{
@@ -432,9 +412,8 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
         {running&&!blockedRun?stopButton(running,'停止'):<button type="button" disabled={busy}
          aria-describedby={showGenerationCost||showPublicationConsent?'plan-execution-notice':undefined}
          onClick={()=>void startExecution(plan)}>立刻执行</button>}
-        <button type="button" disabled={busy} aria-busy={opening} aria-label={opening?'正在读取…':undefined}
-         onClick={()=>void openEdit(plan)}>
-         {opening?<span className="loading-spinner" aria-hidden="true" />:'编辑'}
+        <button type="button" disabled={busy} aria-busy={opening} onClick={()=>void openEdit(plan)}>
+         {opening?<LoadingIndicator label="正在读取…" />:'编辑'}
         </button>
         <button type="button" disabled={busy} onClick={()=>void openDetail(plan)}>详情</button>
         <button type="button" className="plan-delete-button" disabled={busy||locked}
@@ -443,26 +422,18 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
       </tr>;
      })}
      {pagePlans.length===0&&<tr><td colSpan={4} className="plan-table-empty" role="status">
-      {listLoading?<LoadingIndicator label="正在读取计划…" />:dashboard.value
-       ?(search.trim()||platform?'未找到匹配的计划':'暂无计划')
+      {dashboard.loading?<LoadingIndicator label="正在读取计划…" />:dashboard.value
+       ?(search.trim()?'未找到匹配的计划':'暂无计划')
        :<><span>计划列表读取失败</span> <button type="button" onClick={()=>void dashboard.refresh()}>重试</button></>}
      </td></tr>}
     </tbody>
    </table>
   </div>
-  <nav aria-label="计划列表分页" className="button-row plan-list-pagination">
-   <label className="plan-list-control">每页条数
-    <select value={preferences.pageSize} disabled={preferencesLoading} onChange={event=>{
-     savePreferences({pageSize:Number(event.currentTarget.value) as (typeof planDashboardPageSizes)[number]});
-     setListPage(1);
-    }}>
-     {planDashboardPageSizes.map(size=><option key={size} value={size}>{size}</option>)}
-    </select>
-   </label>
-   {dashboard.value&&<span>第 {currentPage}/{pageCount} 页 · 共 {totalPlans} 条</span>}
-   <button type="button" disabled={!dashboard.value||currentPage<=1} onClick={()=>setListPage(currentPage-1)}>上一页</button>
-   <button type="button" disabled={!dashboard.value||currentPage>=pageCount} onClick={()=>setListPage(currentPage+1)}>下一页</button>
-  </nav>
+  {totalPlans>pageSize&&<nav aria-label="计划列表分页" className="button-row plan-list-pagination">
+   <span>第 {currentPage}/{pageCount} 页 · 共 {totalPlans} 条</span>
+   <button type="button" disabled={currentPage<=1} onClick={()=>setListPage(currentPage-1)}>上一页</button>
+   <button type="button" disabled={currentPage>=pageCount} onClick={()=>setListPage(currentPage+1)}>下一页</button>
+  </nav>}
   {detailPlan&&!deleting&&<div className="plan-modal-backdrop">
    <section ref={detailDialog} tabIndex={-1} className="plan-editor plan-detail-dialog scroll-panel" role="dialog"
     aria-modal="true" aria-labelledby="plan-detail-title"
@@ -538,8 +509,8 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
      {cleanupNote?<p role="status">{message(cleanupNote)}</p>:lastFailureReason?<p>上次失败原因：{message(lastFailureReason)}</p>:currentRun.reason?<p>{message(currentRun.reason)}</p>:
       ['blocked','failed'].includes(currentRun.state)&&<p>{noStageReason}</p>}
      {currentRun.reasonDetail&&<p role="status">{currentRun.reasonDetail}</p>}
-     {!hasFailedStage&&browserRunFailed&&<AutomationFailureScreenshot
-      failure={automationFailures?.find(failure=>failure.platform===currentBrowserMusic?.provider)}/>}
+     {currentBrowserMusic&&['blocked','failed'].includes(currentRun.state)&&
+      <AutomationRunScreenshot runId={currentRun.id} platform={currentBrowserMusic.provider}/>}
      {miguRun&&<section className="migu-feedback" aria-label="咪咕发布结果">
       {miguRun.detail&&miguRun.detail!==currentRun.reasonDetail&&miguRun.detail!==message(currentRun.reason)&&
        <p role="status">{message(miguRun.detail)}</p>}
@@ -587,25 +558,16 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
      {!currentRun.stopRequested&&resumableBatches.map(runId=><p key={runId} role="status">番茄批次待核对 · {message(fanqieBatch.find((job:any)=>job.runId===runId)?.reason)}
       <button disabled={busy} onClick={()=>void act(()=>call('planCenter.retryFanqie',{runId}))}>继续番茄批次</button>
      </p>)}
-     {runItems.map(item=><div className="plan-item-detail" key={item.id}><h3>{currentRun.snapshot.creationDraft?.title??(typeof item.material?.title==='string'?item.material.title:(qishuiStudioRun?'歌曲 ':'独立主题 ')+item.ordinal)}</h3><p>{item.reason==='QISHUI_LYRICS_IN_PROGRESS'?message(item.reason):[message(item.state),item.reason?message(item.reason):['blocked','failed','unknown','not_found'].includes(item.state)?noStageReason:''].filter(Boolean).join(' · ')}</p>
-      {!currentRun.stopRequested&&qishuiStudioRun&&runDetail?.stageAttempts
-       .filter(stage=>stage.itemId===item.id&&stage.stage==='music_submit'&&stage.externalTaskId&&['waiting','unknown','dispatching'].includes(stage.state))
-       .map(stage=><QishuiStudioAutomation key={stage.externalTaskId} accountId={currentRun.snapshot.workflow!.accountId}
-         requestScope={stage.externalTaskId!} savedFailure={stage.state==='unknown'&&typeof stage.result?.step==='string' ? {
-           step:stage.result.step,reason:stage.reason,
-           title:typeof stage.result?.title==='string'?stage.result.title:undefined,
-           screenshotId:typeof stage.result?.screenshotId==='string'?stage.result.screenshotId:undefined,
-         } : undefined} onBusy={()=>{}}/>)}
+     {runItems.map(item=><div className="plan-item-detail" key={item.id}><h3>{currentRun.snapshot.creationDraft?.title??(typeof item.material?.title==='string'?item.material.title:'独立主题 '+item.ordinal)}</h3><p>{message(item.state)} · {item.reason?message(item.reason):['blocked','failed','unknown','not_found'].includes(item.state)?noStageReason:''}</p>
       {!currentRun.stopRequested&&workflowPublication?.qishui.filter(job=>job.workId===item.workId).map(job=>
        <QishuiPublisher key={`${job.runId}:${job.accountId}:${job.workId}`} plan={job} />)}
-      {currentRun.snapshot.workflow&&item.material?.source==='workflow'&&
-       (!isQishuiStudioWorkflow(currentRun.snapshot.workflow.graph)||!!item.material.lyricJobId)&&<details><summary>AI作词结果</summary>
+      {currentRun.snapshot.workflow&&item.material?.source==='workflow'&&<details><summary>AI作词结果</summary>
        <p>歌名一 · {String(item.material.title??'')}</p>
        <p>歌名二 · {String(item.material.alternateTitle??'')}</p>
        <strong>风格描述</strong><pre>{String(item.material.musicPrompt)}</pre>
        {currentRun.snapshot.songType!=='instrumental'&&<><strong>歌词</strong><pre>{String(item.material.lyrics)}</pre></>}
       </details>}
-      {!qishuiStudioRun&&<details><summary>材料与版本</summary>
+      <details><summary>材料与版本</summary>
       {currentRun.snapshot.creationDraft && <div className="plan-linked-assets">
        <h4>创作任务内容</h4>
        <p>{currentRun.snapshot.songType==='instrumental'?'纯音乐':'带歌词'}</p>
@@ -620,22 +582,13 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
       {currentRun.downloadFolders?.map(folder => <p key={folder.accountId + ":" + (folder.audioVersion ?? folder.name)}>
        下载目录 · <code>{[folder.root.replace(/[\\/]+$/u,''), ...downloadArchiveFolderParts(folder)].join(folder.root.includes('\\')?'\\':'/')}</code>
       </p>)}
-      <code>{item.expectedExternalItemId}</code><pre>{JSON.stringify({artistSnapshot:currentRun.snapshot.artistSnapshot,storyContext:currentRun.snapshot.storyContext,routeSnapshot:currentRun.snapshot.routeSnapshot,theme:currentRun.snapshot.theme,styleTemplate:currentRun.snapshot.styleTemplate,independentThemeOrdinal:item.ordinal,outputs:currentRun.snapshot.outputs,externalItemId:item.expectedExternalItemId},null,2)}</pre><p>渠道：{currentRun.snapshot.material.source} · {currentRun.snapshot.material.channel||'待配置'}</p>{!!item.material?.finalDraftId&&<><h4>模型评估对应稿件</h4><p>{String(item.material.title??'')} · {String(item.material.finalDraftId)}</p><pre>{String(item.material.lyrics??'')}</pre></>}{item.versions.map(v=><p key={v.version}>版本 {v.version} · {v.assetId??v.externalId??'待返回'}</p>)}</details>}{runDetail?.stageAttempts.filter(a=>a.itemId===item.id).map(a=>{
+      <code>{item.expectedExternalItemId}</code><pre>{JSON.stringify({artistSnapshot:currentRun.snapshot.artistSnapshot,storyContext:currentRun.snapshot.storyContext,routeSnapshot:currentRun.snapshot.routeSnapshot,theme:currentRun.snapshot.theme,styleTemplate:currentRun.snapshot.styleTemplate,independentThemeOrdinal:item.ordinal,outputs:currentRun.snapshot.outputs,externalItemId:item.expectedExternalItemId},null,2)}</pre><p>渠道：{currentRun.snapshot.material.source} · {currentRun.snapshot.material.channel||'待配置'}</p>{!!item.material?.finalDraftId&&<><h4>模型评估对应稿件</h4><p>{String(item.material.title??'')} · {String(item.material.finalDraftId)}</p><pre>{String(item.material.lyrics??'')}</pre></>}{item.versions.map(v=><p key={v.version}>版本 {v.version} · {v.assetId??v.externalId??'待返回'}</p>)}</details>{runDetail?.stageAttempts.filter(a=>a.itemId===item.id).map(a=>{
      const reviewFailure=lyricReviewFailure(a)||lyricResponseFailure(a);
-     const blueprintAvailable=a.result?.hasLyricBlueprint===true;
      const reviewAvailable=a.stage==='lyric_write'&&
-      (blueprintAvailable||a.state==='unknown'||currentRun.snapshot.songType!=='instrumental'&&
+      (a.state==='unknown'||currentRun.snapshot.songType!=='instrumental'&&
        (reviewFailure||lyricScoreFailure(a)||a.state==='succeeded'||a.reason==='TEXT_CONTENT_FILTERED'));
        const coverRecovery=coverRecoveryRequestId(a);
-       const mayRetry=!coverRecovery&&!currentRun.stopRequested&&isLatestFailedStage(a,runDetail.stageAttempts)&&
-        !(qishuiStudioRun&&currentRun.state==='failed'&&currentRun.source==='publication_task');
-       const mayImportSunoWav=mayRetry&&a.stage==='music_assets'&&a.reason===sunoWavIdentityMissing;
-       const originalSunoSubmit=a.stage==='music_assets'&&a.reason===sunoWavIdentityMissing
-        ? runDetail.stageAttempts.find(stage=>stage.itemId===a.itemId&&stage.stage==='music_submit'&&stage.state==='succeeded')
-        : undefined;
-       const originalDownloadFailure=originalSunoSubmit&&automationFailures?.find(failure=>failure.platform==='suno_cn'&&
-        failure.step==='download'&&failure.attemptId===originalSunoSubmit.id);
-       const browserError=typeof a.result?.browserError==='string'?a.result.browserError:originalDownloadFailure?.code;
+       const mayRetry=!coverRecovery&&!currentRun.stopRequested&&isLatestFailedStage(a,runDetail.stageAttempts);
        const assetProgress=a.stage==='music_assets'&&a.state==='waiting'&&musicAssetProgressLabel(a.reason);
        const titleA=typeof item.material?.title==='string'?item.material.title:currentRun.snapshot.creationDraft?.title;
        const assetFailure=a.stage==='music_assets'&&sunoWavFailureMessage(a.reason,
@@ -670,12 +623,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
           <p>{message(a.reason)}</p>
           <button type="button" onClick={()=>go('accounts','models')}>打开配置中心核对文本 API</button>
          </div>}
-         {qishuiStudioRun&&a.stage==='music_submit'&&a.state==='failed'&&typeof a.result?.screenshotId==='string'
-          ? <AutomationScreenshotButton screenshotId={a.result.screenshotId}/>
-          : <AutomationFailureScreenshot failure={automationStageFailure(automationFailures,{...a,browserError})??originalDownloadFailure}/>}
-         {mayImportSunoWav&&<button disabled={busy} onClick={()=>void act(()=>call('planCenter.importSunoWav',{attemptId:a.id}))}>
-          补录原 WAV</button>}
-         {mayRetry&&!mayImportSunoWav&&(providerTextNeedsNewRun(currentRun,a)
+         {mayRetry&&(providerTextNeedsNewRun(currentRun,a)
           ? <HelpNote label="重新执行">停止本次计划后重新执行。文本阶段暂不支持单独重试，新执行需重新核对额度。</HelpNote>
           : <button disabled={busy} onClick={()=>{
            if(reviewFailure||lyricTitleFailure(a)){setError('');setRetryConfirm({plan:detailPlan,run:currentRun,attempt:a});}
@@ -686,22 +634,21 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
           ? currentBrowserMusic
            ? <button type="button" onClick={()=>go('platform-accounts',currentBrowserMusic.provider)}>
               打开{browserMusicProviders[currentBrowserMusic.provider].label}账号管理</button>
-           : !qishuiStudioRun&&<button disabled={busy} onClick={()=>void act(()=>call('planCenter.checkMusicReceipt',{attemptId:a.id}))}>核对生成回执</button>
+           : <button disabled={busy} onClick={()=>void act(()=>call('planCenter.checkMusicReceipt',{attemptId:a.id}))}>核对生成回执</button>
           : <HelpNote label="核对结果">请在原供应商账号核对是否已收到请求及该次结果。</HelpNote>)}
         </div>
-        {(diagnostics||setupDiagnostic||browserError||!!a.observations?.length)&&<details className="plan-stage-diagnostics">
+        {(diagnostics||setupDiagnostic||typeof a.result?.browserError==='string'||!!a.observations?.length)&&<details className="plan-stage-diagnostics">
          <summary>阶段诊断</summary>
          {diagnostics&&<p>{diagnostics}</p>}
          {setupDiagnostic&&<p>{setupDiagnostic}</p>}
          {!a.reason&&<p>{noStageReason}</p>}
-         {browserError&&<p>{message(browserError)}</p>}
+         {typeof a.result?.browserError==='string'&&<p>{message(a.result.browserError)}</p>}
          {!!a.observations?.length&&<StageReconciliationObservations observations={a.observations}/>}
         </details>}
         {!coverRecovery&&checkOutcome&&['unknown','dispatching','waiting'].includes(a.state)&&<ManualReconciliationEntry busy={busy}
          onSave={(status,reason)=>void act(()=>call('planCenter.recordReconciliation',{attemptId:a.id,status,reason}))}/>}
       {reviewAvailable&&a.externalTaskId&&<PlanLyricReview jobId={a.externalTaskId}
-       diagnosticsOnly={currentRun.snapshot.songType==='instrumental'}
-       label={blueprintAvailable&&a.state==='succeeded'&&currentRun.snapshot.songType==='instrumental'?'查看蓝本歌曲':undefined}/>}
+       diagnosticsOnly={currentRun.snapshot.songType==='instrumental'}/>}
        </React.Fragment>;
       })}{runDetail?.publishAttempts.filter(a=>a.itemId===item.id).map(a=>{
        const checkOutcome=needsOutcomeCheck(a.state,a.reason);
@@ -709,13 +656,12 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
        return <React.Fragment key={a.id}>
         <p>{names[a.platform]??a.platform} / {a.accountId} · <span className={checkOutcome?'plan-stage-check':undefined}>{planStageStatus(a.state,a.reason,'publication')}</span>
          {a.reason&&` · ${message(a.reason)}`}</p>
-        <AutomationFailureScreenshot failure={automationStageFailure(automationFailures,{...a,stage:'publication'})}/>
         {diagnostics&&<details className="plan-stage-diagnostics"><summary>阶段诊断</summary>
          <p>{diagnostics}</p>{!a.reason&&<p>{noStageReason}</p>}
         </details>}
        </React.Fragment>;
-      })}{!qishuiStudioRun&&<><ProviderPlanStatus status={execution?.providerText?.find((job:any)=>job.itemId===item.id)}/><PlanRunAssets item={item} run={currentRun} catalog={runDetail?.catalog} workPicker={workPicker} status={execution} busy={busy} act={act}
-       coverRequestId={coverRecoveryRequestId(runDetail?.stageAttempts.findLast(attempt=>attempt.itemId===item.id&&attempt.stage==='cover'))}/></>}</div>)}
+      })}<ProviderPlanStatus status={execution?.providerText?.find((job:any)=>job.itemId===item.id)}/><PlanRunAssets item={item} run={currentRun} catalog={runDetail?.catalog} workPicker={workPicker} status={execution} busy={busy} act={act}
+       coverRequestId={coverRecoveryRequestId(runDetail?.stageAttempts.findLast(attempt=>attempt.itemId===item.id&&attempt.stage==='cover'))}/></div>)}
      {currentRun.snapshot.material.source==='dot'&&<div className="plan-dot-export">
       <button disabled={busy} onClick={()=>void act(async()=>setDotExport(await call('planCenter.exportDotRequests')),{refreshScope:'none'})}>导出 dot 请求清单</button>
       {dotExport&&<p role="status">本地请求清单：<code>{dotExport.file}</code> · {dotExport.requestCount} 项 · 桥投影 {dotExport.bridgeProjection?.state??'未配置'}</p>}

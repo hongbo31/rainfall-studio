@@ -23,7 +23,6 @@ import { exportPublicationHistory } from "./publication-history-export";
 import {requestPlanPuleRecovery} from './plan-pule';
 import { readDownloadArchive, setDownloadAccount, setDownloadDirectory } from './download-archive';
 import { deleteMiguTemplate, listMiguTemplates, saveMiguTemplate } from './migu-templates';
-import { listQishuiStyles, qishuiStudioSettings, saveQishuiStudioSettings, saveQishuiStyle } from "./qishui-studio";
 import { Repository, hash, type RepositoryQuerySample, type Row, type Table } from "./database";
 import type {PlanAlbumService} from './plan-albums';
 import {createPlanAlbumService,executePlanAlbums} from './plan-albums-integration';
@@ -38,8 +37,6 @@ import { prepareImageCredentialProfile, setDefaultImageProfile } from "./platfor
 import { workflowNodesCatalog } from "../shared/platform-directory";
 import { deletePrompt, getPrompt, listPrompts, savePrompt } from "./prompt-library";
 import { LyricWritingService } from "./lyric-writing";
-import { LyricBlueprintLibrary } from "./lyric-blueprints";
-import { fetchLyricBlueprintChart } from "./lyric-blueprint-chart";
 import { deleteLocalArtist } from "./local-artists";
 import { assignAccountLocalArtist, copyAccountLocalArtist, deleteAccountLocalArtist, listAccountLocalArtists, saveAccountLocalArtist } from "./account-local-artists";
 import { CreationService } from "./workflow/creation";
@@ -166,24 +163,6 @@ export class Studio {
   private directory?: DirectoryTaskController;
   private providerText?: ProviderTextService;
   private lyricWriting?: LyricWritingService;
-  private blueprintLibrary?: { repo: Repository; service: LyricBlueprintLibrary };
-
-  private lyricBlueprintLibrary() {
-    if (this.blueprintLibrary?.repo !== this.repo)
-      this.blueprintLibrary = { repo: this.repo, service: new LyricBlueprintLibrary(this.repo, this.now) };
-    return this.blueprintLibrary.service;
-  }
-
-  async refreshLyricBlueprints(id?: string) {
-    if (this.mode !== "production") throw Error("PRODUCTION_REQUIRED");
-    const repo = this.repo;
-    const assertActive = () => {
-      if (this.repo !== repo || this.closing || this.mode !== "production") throw Error("WORKSPACE_CHANGED");
-    };
-    const library = this.lyricBlueprintLibrary();
-    const readChart = (source: string) => fetchLyricBlueprintChart(source, { now: this.now() });
-    return id ? library.sync(id, readChart, assertActive) : library.refreshDue(readChart, assertActive);
-  }
   lyricWritingService() {
     if (this.lyricWriting?.repo !== this.repo) {
       const repo = this.repo;
@@ -586,23 +565,14 @@ export class Studio {
       case 'migu.templates.list': return listMiguTemplates(this.repo, v);
       case 'migu.templates.save': return saveMiguTemplate(this.repo, v);
       case 'migu.templates.delete': return deleteMiguTemplate(this.repo, v);
-      case "qishui.studio.settings": return qishuiStudioSettings(this.repo, v.accountId);
-      case "qishui.studio.save": return saveQishuiStudioSettings(this.repo, v);
-      case "qishui.studio.styles.list": return listQishuiStyles(this.repo, v.accountId);
-      case "qishui.studio.styles.save": return saveQishuiStyle(this.repo, v);
       case 'generationConfig.save': return saveGenerationConfig(this.repo,v);
       case "promptLibrary.list": return listPrompts(this.repo, v.query);
       case "promptLibrary.get": return getPrompt(this.repo, v.id);
       case "promptLibrary.save": return savePrompt(this.repo, v, this.now());
       case "promptLibrary.delete": return deletePrompt(this.repo, v);
-      case "promptLibrary.blueprints.read": return this.lyricBlueprintLibrary().read(v.id);
-      case "promptLibrary.blueprints.save": return this.lyricBlueprintLibrary().save(v);
-      case "promptLibrary.blueprints.sync": return this.refreshLyricBlueprints(v.id);
-      case "promptLibrary.blueprints.import": return this.lyricBlueprintLibrary().import(v);
       case "lyricWriting.start": return this.lyricWritingService().start(v);
       case "lyricWriting.startInspiration": return this.lyricWritingService().startInspiration(v);
       case "lyricWriting.startMigu": return this.lyricWritingService().startMigu(v);
-      case "lyricWriting.startQishui": return this.lyricWritingService().startQishui(v);
       case "lyricWriting.list": return this.lyricWritingService().list(
         v.limit !== undefined || v.cursor !== undefined ? v : undefined);
       case "lyricWriting.read": return this.lyricWritingService().read(v.id);
@@ -1130,7 +1100,6 @@ export class Studio {
     if (origin && (v.artistId || (!existingMigu && (old || planScope?.item.workId)))) throw Error("PLAN_WORK_SCOPE");
     const miguParameters = migu ? {
       ...v.parameters, genre: migu.genres.join("、"), language: migu.language,
-      ...(migu.coverResolution !== undefined && { coverResolution: migu.coverResolution }),
       voice: migu.instrumental ? "instrumental" : v.parameters?.voice ?? baseDefaults.voice,
     } : undefined;
     const artist = migu ? undefined : this.get("artists", v.artistId);

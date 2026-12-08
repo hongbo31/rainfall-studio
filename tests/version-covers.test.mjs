@@ -185,7 +185,7 @@ test(`the plan cover runner reports ${failureCode ?? "missing credentials"} with
   assert.deepEqual(calls, [["list", {}], ["failure", { requestId, unknown: false, reason: failureCode ?? "CREDENTIAL_REQUIRED" }]]);
 });
 
-test("a failed CDN lookup uses a local cover and never repeats the image POST", async () => {
+test("a failed CDN lookup after generation records a download problem and never repeats the image POST", async () => {
   const requestId = randomUUID(), profileId = randomUUID();
   const profile = { id: profileId, kind: "image", providerId: "zhipu_image", modelId: "cogview-3-flash",
     revision: 1, label: "fixture", executionEnabled: false };
@@ -205,17 +205,12 @@ test("a failed CDN lookup uses a local cover and never repeats the image POST", 
       const action = method.split(".").at(-1);
       calls.push([action, input]);
       if (action === "list") return { ok: true, value: [{ requestId, profileId, expectedRevision: 1 }] };
-      return { ok: true, value: action === "prepare" ? { prompt: "fixture", coverResolution: 512 } : null };
+      return { ok: true, value: action === "prepare" ? { prompt: "fixture" } : null };
     },
   });
   await runner.pump();
   assert.deepEqual(requests, ["POST", "GET"]);
-  const [action, input] = calls.at(-1);
-  assert.equal(action, "receive");
-  assert.equal(input.requestId, requestId);
-  assert.deepEqual(input.fallback, { unknown: true, reason: "IMAGE_DOWNLOAD_FAILED" });
-  const image = await sharp(Buffer.from(input.bytes)).metadata();
-  assert.deepEqual([image.format, image.width, image.height], ["jpeg", 512, 512]);
+  assert.deepEqual(calls.at(-1), ["failure", { requestId, unknown: true, reason: "IMAGE_DOWNLOAD_FAILED" }]);
 });
 
 function creationCoverFixture(t, onlyB = false) {

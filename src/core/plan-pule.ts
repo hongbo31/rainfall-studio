@@ -12,8 +12,8 @@ import {planPuleAttempt,planPuleAssetProgress,planPuleAudioLimit,planPuleAudioPa
   withinPuleSubmissionWindow,type PlanPuleCustomDraft,type PlanPuleReceipt,type PlanPuleRetention,type PlanPuleTask} from '../shared/plan-pule';
 import {parseDraft} from '../shared/creation';
 import {cleanPuleGeneratedText,isStructuredLyricsFormat,normalizedLyricsFormat,puleLyricsSchema,structuredLyricsFormat,textareaValue} from '../shared/pule-browser';
-import type {PuleStep,PuleVersion} from '../shared/pule-browser';
-import {PuleStepSchema,sunoWavIdentityMissing} from '../shared/pule-browser';
+import type {PuleStep} from '../shared/pule-browser';
+import {PuleStepSchema} from '../shared/pule-browser';
 import {workVersionTitle} from '../shared/work-versions';
 import {creationWorkFields} from './creation-tasks';
 import {planMusicLyricsFormatKey,planMusicUsesLyricInput,workflowCreationDraft,workflowKeepsBothRecordings} from './plan-workflow';
@@ -57,7 +57,6 @@ const browserRecoveryBackoff=[5000,25000,60000,120000];
 const finishedBrowserRuns=new Set(['completed','stopped','failed']);
 const musicAssetScope=planPuleScope.extend({stage:z.literal('music_assets')});
 const musicAssetAttempt=planPuleAttempt.extend({stage:z.literal('music_assets')});
-const sunoWavImportScope=z.strictObject({attemptId:z.string().min(1).max(500)});
 const assetWaitLimit=20*60_000;
 const assetQueryErrorLimit=5;
 const assetClaimFailures=new Set(['PROFILE_REVISION_CHANGED','MUSIC_RECEIPT_INVALID','MUSIC_GRANT_REQUIRED',
@@ -299,7 +298,7 @@ function planTask(s:Studio,scope:PlanPuleTask) {
     ? workflowKeepsBothRecordings(plan) ? {kind:'pair'}
       : {kind:'single',preferredIndex:parseInt(digest(item.id).slice(0,2),16)%2===0?0:1}
     : undefined;
-  return {service,store,run,item,next,attempt,original,brief,receipt,draft,custom,retention,browser,lyricsFormat,
+  return {service,store,run,item,next,attempt,brief,receipt,draft,custom,retention,browser,lyricsFormat,
     profileId:music.profileId,profileRevision:music.profileRevision,modelId:music.modelId};
 }
 
@@ -351,22 +350,6 @@ function currentAssetAttempt(s:Studio,scope:z.infer<typeof musicAssetScope>,atte
   const attempt=new CenterStore(s.repo).get('stage',next.attemptId);
   if(attempt?.runId===scope.runId&&attempt.itemId===scope.itemId&&attempt.stage===scope.stage&&
       ['dispatching','waiting'].includes(attempt.state))return attempt;
-}
-
-function manualSunoWavTask(s:Studio,attemptId:string) {
-  const failed=new CenterStore(s.repo).get('stage',attemptId);
-  if(failed?.stage!=='music_assets'||failed.state!=='failed'||failed.reason!==sunoWavIdentityMissing)
-    throw Error('SUNO_CN_WAV_IMPORT_SCOPE');
-  const scope={runId:failed.runId,itemId:failed.itemId,stage:'music_assets' as const};
-  const task=planTask(s,scope),receipt=readSunoBrowserReceipt(task.receipt),draft=task.custom;
-  if(task.run.stopRequested||task.next?.attemptId!==attemptId||task.attempt?.id!==attemptId||
-      task.browser?.provider!=='suno_cn'||!draft||!receipt||receipt.sunoRows)
-    throw Error('SUNO_CN_WAV_IMPORT_SCOPE');
-  const versions:readonly PuleVersion[]=task.retention?.kind==='single'
-    ?[task.retention.preferredIndex===0?'A':'B']:['A','B'];
-  const missing=versions.filter(version=>!receipt.sunoWavs?.sha256[version==='A'?0:1]);
-  if(!missing.length)throw Error('SUNO_CN_WAV_IMPORT_SCOPE');
-  return {scope,receipt,missing,titles:missing.map(version=>workVersionTitle(draft,version==='A'?'audio_A':'audio_B'))};
 }
 
 async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.infer<typeof planSongs>}) {
@@ -637,25 +620,6 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
         evidenceId:receipt.trackingId,result:receipt});
     });
   }
-  if(action==='prepareManualSunoWav')return manualSunoWavTask(s,sunoWavImportScope.parse(raw).attemptId);
-  if(action==='resumeManualSunoWav'){
-    const input=sunoWavImportScope.extend({receipt:planPuleReceipt}).parse(raw);
-    return s.repo.transaction(()=>{
-      const {scope,receipt,missing}=manualSunoWavTask(s,input.attemptId);
-      const incoming=readSunoBrowserReceipt(input.receipt);
-      const hashes=incoming?.sunoWavs?.sha256;
-      const verified=receipt.sunoWavs?.sha256??[null,null];
-      if(!incoming||incoming.sunoRows||!hashes||hashes[0]&&hashes[0]===hashes[1]||
-          hashes.some((hash,index)=>missing.includes(index===0?'A':'B')?!hash:hash!==verified[index]))
-        throw Error('SUNO_CN_WAV_IMPORT_SCOPE');
-      const saved=mergeSunoBrowserReceipt(receipt,incoming);
-      const attempt=service.retry({attemptId:input.attemptId},true);
-      const resumed=service.record({attemptId:attempt.id,status:'waiting',reason:'MUSIC_ASSETS_CHECKING',
-        externalTaskId:saved.trackingId,evidenceId:saved.trackingId,result:saved});
-      s.repo.audit('planCenter.sunoOriginalWav.imported',attempt.id,{runId:scope.runId,versions:missing});
-      return resumed;
-    });
-  }
   if(action==='assets'){
     const input=planPuleAttempt.extend({songs:planSongs}).parse(raw);
     return saveSong(s,input);
@@ -679,10 +643,8 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
         if(!suno&&receipt.sunoWavs)throw Error('MUSIC_RECEIPT_INVALID');
         if(task.browser)assertNewBrowserReceipt(task,receipt);
       }
-      const browserError=input.browserError??(suno&&input.stage==='music_assets'&&input.reason===sunoWavIdentityMissing&&
-        task.original?.reason!==sunoWavIdentityMissing?task.original?.reason:undefined);
       return service.record({attemptId:input.attemptId,status:input.status,reason:input.reason,
-        ...(browserError&&!receipt?{result:{...task.attempt.result,browserError}}:{}),
+        ...(input.browserError&&!receipt?{result:{...task.attempt.result,browserError:input.browserError}}:{}),
         ...(receipt?{externalTaskId:receipt.trackingId,evidenceId:receipt.trackingId,result:receipt}:{})});
     });
   }

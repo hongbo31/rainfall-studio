@@ -26,16 +26,10 @@ function creatorPage(mode) {
     const id = document.querySelector(".head-number2");
     const menu = document.querySelector(".video-menu");
     const events = window.loginFixture = [];
-    if (mode === "already" || mode === "late-identity" || mode.startsWith("identity-after-refresh")) {
+    if (mode === "already" || mode === "late-identity") {
       if (mode === "late-identity") {
         id.hidden = true;
         setTimeout(() => { id.hidden = false; }, 650);
-      }
-      if (mode.startsWith("identity-after-refresh")) {
-        const visits = Number(sessionStorage.getItem("migu-fixture-visits") ?? 0) + 1;
-        sessionStorage.setItem("migu-fixture-visits", String(visits));
-        events.push("homepage:" + visits);
-        id.hidden = visits === 1 || mode === "identity-after-refresh-missing";
       }
       return;
     }
@@ -120,7 +114,7 @@ function passportPage(mode) {
   </script>`;
 }
 
-test("Migu password sign-in is scoped to the official form and confirmed batch", { timeout: 120_000, concurrency: 3 }, async t => {
+test("Migu password sign-in is scoped to the official form and confirmed batch", { timeout: 60_000, concurrency: 3 }, async t => {
   const [{ runMiguPortal }, browser] = await Promise.all([portalModule(), chromium.launch({ channel: "chrome", headless: true, chromiumSandbox: true })]);
   t.after(() => browser.close());
   await mkdir(buildRoot, { recursive: true });
@@ -201,41 +195,6 @@ test("Migu password sign-in is scoped to the official form and confirmed batch",
       assert.equal(credentialCalls.read, 0);
       assert.deepEqual((await browserLog()).events, []);
     })),
-    t.test("a cached account without its creator ID reloads once and resumes the original batch", async t => {
-      const { publication, credentialCalls, steps, browserLog } = await run(t, "identity-after-refresh", input => {
-        input.verifyLogin = async (marker, recheck) => {
-          assert.equal(marker, "creator:9999990001");
-          await recheck();
-        };
-      });
-      assert.deepEqual((await publication).publishedTitles, [title]);
-      assert.equal(credentialCalls.read, 0);
-      assert.deepEqual(steps.slice(0, 3), ["checking-login", "checking-login", "opening-audio-upload"]);
-      const log = await browserLog();
-      assert.deepEqual(log.events, ["homepage:2"]);
-      assert.equal(log.submissions.length, 1);
-    }),
-    t.test("a cached account still missing its ID after one reload never uploads", async t => {
-      const { publication, credentialCalls, browserLog } = await run(t, "identity-after-refresh-missing");
-      await assert.rejects(publication, { message: "MIGU_IDENTITY_UNVERIFIED" });
-      assert.equal(credentialCalls.read, 0);
-      assert.deepEqual(await browserLog(), { events: ["homepage:2"], uploads: [], submissions: [] });
-    }),
-    t.test("a verified creator may briefly lose its ID during a page transition", async t => {
-      const { publication, credentialCalls, browserLog } = await run(t, "already", (input, page) => {
-        input.verifyLogin = async (marker, recheck) => {
-          assert.equal(marker, "creator:9999990001");
-          await recheck();
-          await page.locator(".head-number2").evaluate(element => {
-            element.hidden = true;
-            setTimeout(() => { element.hidden = false; }, 600);
-          });
-        };
-      });
-      assert.deepEqual((await publication).publishedTitles, [title]);
-      assert.equal(credentialCalls.read, 0);
-      assert.equal((await browserLog()).submissions.length, 1);
-    }),
     ...[
       ["foreign-frame", "MIGU_LOGIN_FORM_UNVERIFIED", 0, false],
       ["foreign-terms", "MIGU_LOGIN_TERMS_REQUIRED", 0, false],
