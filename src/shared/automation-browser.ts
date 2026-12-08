@@ -20,6 +20,7 @@ export type AutomationBrowserPreference = z.infer<typeof automationBrowserUpdate
 export const legacyAutomationBrowserModesSchema = z.partialRecord(automationPlatformSchema, automationBrowserModeSchema);
 const automationEvidencePlatformSchema = automationPlatformSchema.or(z.enum(["qishui", "tme"]));
 export type AutomationEvidencePlatform = z.infer<typeof automationEvidencePlatformSchema>;
+export const automationAttemptIdSchema = z.string().min(1).max(300).regex(/^[a-z0-9_.:-]+$/iu);
 
 export const sunoWavDiagnosticSchema = z.object({
   version: z.enum(["A", "B"]),
@@ -32,6 +33,16 @@ export const sunoWavDiagnosticSchema = z.object({
   stalledRefreshes: z.number().int().nonnegative(),
   receiveRetries: z.number().int().nonnegative(),
   providerNotice: z.enum(["timeout", "conversion-rejected"]).optional(),
+  menuReadyMs: z.number().int().nonnegative().optional(),
+  firstPreparationSignalMs: z.number().int().nonnegative().optional(),
+  network: z.object({
+    requests: z.number().int().nonnegative(),
+    failedRequests: z.number().int().nonnegative(),
+    httpErrorResponses: z.number().int().nonnegative(),
+    lastHttpErrorStatus: z.number().int().min(400).max(599).optional(),
+    lastBrowserError: z.string().regex(/^ERR_[A-Z0-9_]{1,64}$/u).optional(),
+    slowestResponseMs: z.number().int().nonnegative().optional(),
+  }).optional(),
 });
 export type SunoWavDiagnostic = z.infer<typeof sunoWavDiagnosticSchema>;
 
@@ -42,8 +53,16 @@ export const automationFailureSchema = z.object({
   step: z.string().max(96),
   code: z.string().max(96).optional(),
   runId: z.uuid().optional(),
+  attemptId: automationAttemptIdSchema.optional(),
   hasScreenshot: z.boolean(),
   screenshotReason: z.string().max(48).optional(),
   sunoWav: sunoWavDiagnosticSchema.optional(),
 });
 export type AutomationFailure = z.infer<typeof automationFailureSchema>;
+
+export const automationFailureHistoryRequestSchema = z.strictObject({ date: z.iso.date().optional() });
+export type AutomationFailureHistory = {
+  date: string;
+  days: { date: string; count: number }[];
+  failures: AutomationFailure[];
+};

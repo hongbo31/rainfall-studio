@@ -76,6 +76,19 @@ export const QishuiStudioCheckpointSchema = account.extend({
 export type QishuiStudioCheckpoint = z.infer<typeof QishuiStudioCheckpointSchema>;
 
 export const qishuiStudioCreationErrors = {
+  QISHUI_GENERATE_UNAVAILABLE: "汽水官网没有显示可用的生成按钮；请核对创作模式、模型、输入内容和页面提示。",
+  QISHUI_GENERATE_BUTTON_OBSCURED: "汽水生成按钮滚动到视口后，按钮内部仍未找到安全点击位置；可能被页面浮层遮挡。本次未提交，请关闭遮挡内容后重试。",
+  QISHUI_GENERATE_BUTTON_NOT_ACTIONABLE: "汽水生成按钮可见，但页面变化期间未能通过安全点击检查；可能有悬停动画、位置变化或浮层拦截。本次未提交，请查看失败截图后重试。",
+  QISHUI_STUDIO_LOGIN_REQUIRED: "汽水页面显示当前账号未登录或需要登录后创作；请先在该账号的汽水专属窗口完成登录，再重新运行。",
+  QISHUI_STUDIO_PAGE_LOADING_TIMEOUT: "汽水创作页在 25 秒内仍未完成加载；请检查官网窗口和网络连接后重试。",
+  QISHUI_STUDIO_CREATION_ENTRY_MISSING: "已打开汽水官网，但没有找到创作入口；页面结构可能已变化，请查看本次失败截图。",
+  QISHUI_STUDIO_CREATION_ENTRY_CLICK_FAILED: "找到汽水创作入口，但入口不可点击；可能被弹窗遮挡或官网控件已变化，请查看失败截图。",
+  QISHUI_STUDIO_CREATION_ENTRY_AMBIGUOUS: "汽水页面出现多个创作入口，无法安全确定操作目标；请查看本次失败截图。",
+  QISHUI_STUDIO_CREATION_PANEL_TIMEOUT: "汽水创作入口已识别，但创作模式面板在 25 秒内没有打开；请查看官网窗口和失败截图。",
+  QISHUI_STUDIO_CREATION_PANEL_AMBIGUOUS: "汽水页面出现多个创作模式面板，无法安全确定操作目标；请查看本次失败截图。",
+  QISHUI_STUDIO_PAGE_CHANGED: "自动化页面已离开汽水创作台，操作已停止；请确认汽水专属窗口仍停留在创作页后重试。",
+  // Keep this message for older saved runs; new executions use the specific reasons above.
+  QISHUI_STUDIO_LOGIN_OR_PAGE_REQUIRED: "未能识别汽水登录状态或创作入口；请查看历史执行截图和日志。",
   QISHUI_STUDIO_MODE_UNAVAILABLE: "未能在汽水官网切换到所选创作模式",
   QISHUI_STUDIO_INSPIRATION_UNVERIFIED: "未能确认汽水官网已写入完整的灵感内容",
   QISHUI_STUDIO_PURE_MUSIC_UNVERIFIED: "未能确认汽水官网的纯音乐开关已切换",
@@ -90,6 +103,7 @@ export const qishuiStudioStepLabels: Record<string, string> = {
   generating: "正在等待两首候选歌曲",
   "opening-release": "正在打开全曲发行",
   "waiting-release-data": "正在等待完整版音频和抖音音频片段加载",
+  "opening-release-settings": "正在确认汽水发布设置已打开",
   "filling-release": "正在填写发行选项",
   "waiting-authorization": "正在等待官网弹出歌曲授权确认",
   "reviewing-authorization": "等待确认歌曲授权",

@@ -57,7 +57,8 @@ test("creation center lists recordings without parent rows and opens each versio
     };
     window.rainfall = {
       call: async (method, input) => {
-        if (method === "snapshot") return { ok: true, value: structuredClone(data) };
+        if (method === "creationTasks.taskStatus") window.testTaskStatusReads = (window.testTaskStatusReads ?? 0) + 1;
+        if (method === "snapshot" || method === "snapshot.workspace") return { ok: true, value: structuredClone(data) };
         if (method === "snapshot.revision") return { ok: true, value: data.revisionToken };
         if (method === "work.read") {
           const work = data.works.find(item => item.id === input.id);
@@ -72,6 +73,10 @@ test("creation center lists recordings without parent rows and opens each versio
           return { ok: true, value: data.works.filter(work => input.ids.includes(work.id)) };
         }
         if (method === "series.list") return { ok: true, value: structuredClone(data.series) };
+        if (method === "series.page") return { ok: true, value: {
+          items: structuredClone(data.series.slice(input.cursor ?? 0, (input.cursor ?? 0) + input.limit)),
+          nextCursor: data.series.length > (input.cursor ?? 0) + input.limit ? (input.cursor ?? 0) + input.limit : null,
+        } };
         if (method === "publish.selection.save") {
           window.testPublishSelection = input;
           return { ok: true, value: input };
@@ -132,6 +137,18 @@ test("creation center lists recordings without parent rows and opens each versio
   await draftTitle.fill("还在写的新歌");
   await search.fill("民谣");
   await expect(list.getByText("等待生成")).toBeVisible();
+  const taskStatusReads = await page.evaluate(() => window.testTaskStatusReads);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await new Promise(resolve => setTimeout(resolve, 4500));
+  expect(await page.evaluate(() => window.testTaskStatusReads)).toBe(taskStatusReads);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(() => page.evaluate(() => window.testTaskStatusReads), { timeout: 1000 }).toBeGreaterThan(taskStatusReads);
   await expect(list.getByRole("button", { name: /等待生成/ })).toHaveCount(0);
   await expect(list.getByText("雨中来信", { exact: true })).toHaveCount(1);
   await expect(list.getByText("晚风回信", { exact: true })).toHaveCount(1);

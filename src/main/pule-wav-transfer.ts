@@ -29,7 +29,7 @@ function waveLinkSongId(request: Request): string | undefined {
   } catch { /* The request does not identify a usable song. */ }
 }
 
-export async function preparePuleWave<T>(page: Page, prepare: () => Promise<T | undefined>) {
+export async function preparePuleWave<T>(page: Page, prepare: (requestObserved: () => boolean) => Promise<T | undefined>) {
   // The official WAV dialog may request musicSongId instead of the row's public songId.
   const ids = new Set<string>();
   let invalid = false;
@@ -41,7 +41,7 @@ export async function preparePuleWave<T>(page: Page, prepare: () => Promise<T | 
   };
   page.on("request", onRequest);
   try {
-    const control = await prepare();
+    const control = await prepare(() => ids.size > 0 || invalid);
     if (invalid || ids.size > 1) throw Error("PULE_WAV_IDENTITY_UNCONFIRMED");
     if (control === undefined) throw Error(ids.size ? "PULE_WAV_LINK_TIMEOUT" : "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
     return { control, preparedSongId: ids.values().next().value };

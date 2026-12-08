@@ -19,7 +19,7 @@ const largeText = "构成完整的历史载荷".repeat(85);
 function seedJob(repo, table, tablePrefix, index, createdAt, state = "complete") {
   const id = tablePrefix + String(index).padStart(5, "0");
   const job = { id, ...(table === "inspirationJobs" ? { kind: "inspiration" } : {}), state, phase: "generate",
-    reason: null, inspiration: "归家与灯火".repeat(8), musicianName: "测试艺人", createdAt, songType: "vocal",
+    ...(state === "ready" && table === "lyricJobs" ? { pipelineVersion: 1 } : {}), reason: null, inspiration: "归家与灯火".repeat(8), musicianName: "测试艺人", createdAt, songType: "vocal",
     versions: [{ id: "version-" + id, title: "歌名 " + id, alternateTitle: "备选 " + id, style: largeText, lyrics: largeText, review: null }] };
   repo.db.prepare("INSERT INTO " + table + "(id,data) VALUES(?,?)").run(id, JSON.stringify(job));
 }
@@ -38,9 +38,9 @@ test("AI lyric history uses bounded indexed pages, preserves tie order, and avoi
   });
   insert();
   seedJob(repo, "lyricJobs", "dispatching-", 0, "2026-12-01T00:00:00.000Z", "dispatching");
-  seedJob(repo, "inspirationJobs", "ready-", 0, "2026-12-01T00:00:00.000Z", "ready");
+  seedJob(repo, "lyricJobs", "ready-", 0, "2026-12-01T00:00:00.000Z", "ready");
   const service = new LyricWritingService(repo);
-  assert.equal(samples.some(sample => sample.name === "all.lyricJobs" || sample.name === "all.inspirationJobs"), false, "startup recovery must only read dispatching tasks");
+  assert.equal(samples.some(sample => sample.name === "all.lyricJobs" || sample.name === "all.inspirationJobs"), false, "startup recovery must only read indexed active states");
   assert.equal(samples.filter(sample => sample.name === "lyric-writing.jobs-by-state.dispatching").length, 1);
   assert.equal(service.ready().length, 1, "ready work is still returned from the indexed state read");
   assert.equal(repo.get("lyricJobs", "dispatching-00000").state, "unknown", "startup recovery still marks interrupted dispatches for review");

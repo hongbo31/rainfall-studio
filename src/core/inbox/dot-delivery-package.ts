@@ -4,10 +4,10 @@ import {
   DeliveryReadySchema,
   DeliveryManifestSchema,
 } from "../../shared/dot-delivery";
-import { read, json, sha } from "./dot-delivery-files";
+import { readAsync, json, sha } from "./dot-delivery-files";
 import { verifyDeliveryImage } from "./dot-delivery-image";
-export function readDeliveryReady(folder: string, id: string) {
-  const bytes = read(path.join(folder, "READY.json"), 4096);
+export async function readDeliveryReady(folder: string, id: string) {
+  const bytes = await readAsync(path.join(folder, "READY.json"), 4096);
   try {
     const ready = DeliveryReadySchema.parse(json(bytes));
     if (ready.deliveryId !== id) throw Error("DELIVERY_ID_MISMATCH");
@@ -21,16 +21,20 @@ export async function readDeliveryPackage(
   folder: string,
   id: string,
   workspaceRef: string,
+  check = () => {},
 ) {
-  const { ready, bytes: readyBytes } = readDeliveryReady(folder, id);
-  const manifestBytes = read(path.join(folder, "manifest.json"), 65536);
+  check();
+  const { ready, bytes: readyBytes } = await readDeliveryReady(folder, id);
+  check();
+  const manifestBytes = await readAsync(path.join(folder, "manifest.json"), 65536);
   if (sha(manifestBytes) !== ready.manifestSha256)
     throw Error("DELIVERY_SYNC_PENDING");
   const manifest = DeliveryManifestSchema.parse(json(manifestBytes));
   if (manifest.deliveryId !== id) throw Error("DELIVERY_ID_MISMATCH");
   if (manifest.targetWorkspaceRef !== workspaceRef)
     throw Error("INBOX_WORKSPACE_MISMATCH");
-  const textBytes = read(path.join(folder, manifest.text.file), 1024 * 1024);
+  check();
+  const textBytes = await readAsync(path.join(folder, manifest.text.file), 1024 * 1024);
   if (sha(textBytes) !== manifest.text.sha256)
     throw Error("DELIVERY_SYNC_PENDING");
   const textPackage = InboxPackageSchema.parse(json(textBytes));
@@ -61,7 +65,8 @@ export async function readDeliveryPackage(
     throw Error("DELIVERY_COVER_SCOPE");
   const images = [];
   for (const descriptor of manifest.images) {
-    const bytes = read(path.join(folder, descriptor.file), 20 * 1024 * 1024);
+    check();
+    const bytes = await readAsync(path.join(folder, descriptor.file), 20 * 1024 * 1024);
     if (bytes.length !== descriptor.bytes || sha(bytes) !== descriptor.sha256)
       throw Error("DELIVERY_SYNC_PENDING");
     images.push({
@@ -70,6 +75,7 @@ export async function readDeliveryPackage(
       verified: await verifyDeliveryImage(bytes, descriptor),
     });
   }
+  check();
   return {
     ready,
     readyBytes,

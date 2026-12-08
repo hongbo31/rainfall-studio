@@ -1,10 +1,12 @@
 import {recordPlanModelEvidence,invalidatePlanModelEvidence} from './plan-center-models';
+import { doubaoLyricSchemas } from "../shared/doubao-lyrics";
 import {executeInternalPlanAlbums,executePlanAlbumFileAction,isPlanAlbumFileAction} from './plan-albums-integration';
 import {prepareMaterialWork,importMaterialAudio,completeMaterialJob,selectPublicationAudioWithVerifiedAssets} from './material-integration';
 export {prepareMaterialWork,importMaterialAudio,completeMaterialJob};
 export {materialDraft} from './material-integration';
 export {offlineAcceptanceEnabled} from '../shared/offline-acceptance';
-import {planCoverImage,recoverCoverImages} from './cover-inbox';
+import {planCoverImage,recoverCoverImages,scanCoverInbox} from './cover-inbox';
+import {exportPlanDotRequestsAsync} from './plan-center-dot';
 export {MaterialWorkbenchService} from './material-workbench';
 import {executeUnifiedPublication,executeUnifiedPublicationFileAction,isUnifiedPublicationFileAction} from "./unified-publication-integration";
 import { materialEntries } from "./materials";
@@ -14,6 +16,7 @@ import { Studio } from "./studio";
 import { AsyncResource } from "node:async_hooks";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { createCoreRequestQueue, coreTickIntervalMs } from "./request-queue";
+import { advancePublicationTasksForPlanOutcomes, createPublicationTaskPlanOutcomeWake } from "./publication-task-integration";
 import { captureBackupDestination } from "./backup-export";
 import fs from "node:fs";
 import path from "node:path";
@@ -42,6 +45,7 @@ import { listFanqieWorkIdCandidates, saveFanqieWorkId } from './fanqie-work-id-b
 import { FanqieWorkIdSaveSchema, type FanqieWorkIdCandidate } from '../shared/fanqie-work-id-backfill';
 import { miguErrors, MiguPublishSelectionSchema } from '../shared/migu';
 import {resolveQishuiWork} from './qishui-work';
+import { readQishuiStudioRun, recordQishuiStudioCheckpoint } from "./qishui-studio";
 import {recordWorkflowQishuiSubmission, workflowQishuiScope} from './plan-workflow-publication';
 import {PlanWorkflowQishuiScopeSchema} from '../shared/plan-workflow-publication';
 import {z} from 'zod';
@@ -57,6 +61,7 @@ import { imageChoiceSchema } from "../shared/platform-image";
 import {isPlanFanqieFileAction,planFanqieAction,planFanqieFileActionAsync,recoverPlanFanqie} from './plan-fanqie';
 import {planFanqieDirectoryAction} from './plan-fanqie-directory';
 import {planMiguDirectoryAction} from './plan-migu-directory';
+import {planQishuiStudioAction} from './plan-qishui-studio';
 import {planPuleAction} from './plan-pule';
 import {executePlanCenterRunDetail} from './plan-center-integration';
 import {executePlanMaterialFileAction,isPlanMaterialFileAction} from './plan-center-assets';
@@ -172,6 +177,7 @@ export async function importLegacy(s: Studio, file: string) {
 }
 const port = (process as any).parentPort;
 if (!startFanqieDownloadWorker() && port) {
+  port.postMessage({kind:'core-module-loaded'});
   const networkPending=new Map<string,{resolve:(value:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
   const receivedMusicErrors=new Set<string>([generatedAudioSizeError,'PULE_DOWNLOAD_TIMEOUT','PULE_WAV_TRANSFER_FAILED','DOWNLOAD_URL_REJECTED','DOWNLOAD_REJECTED']);
   const network = (action: 'submit'|'query'|'download', operationId: string, audio?: {url:string;downloadId:string}) => new Promise<any>((resolve, reject) => {
@@ -238,16 +244,29 @@ if (!startFanqieDownloadWorker() && port) {
   coreHealthTimer.unref();
   process.once('exit',()=>{clearInterval(coreHealthTimer);coreEventLoopDelay.disable();});
   const identityBridge=createAccountIdentityBridge(port,{invalidated:()=>studio.accountIdentityService().invalidateSessions()});
-  const studio = new Studio(
+  let pendingWorkspaceRestore: Promise<void> | undefined;
+  let workspaceRestoreEpoch = 0;
+  const queue = createCoreRequestQueue(timing => {
+    studio.recordCorePerformance(timing);
+  });
+  const notifyPlanOutcomePending = createPublicationTaskPlanOutcomeWake(
+    advance => queue.enqueue(advance, "publicationTasks.planOutcome"),
+    repo => {
+      if (!pendingWorkspaceRestore) advancePublicationTasksForPlanOutcomes(studio, repo);
+    },
+    () => studio.recordCorePerformance({kind:"tick-error", label:"PUBLICATION_TASK_OUTCOME_WAKE_FAILED", durationMs:0}),
+  );
+  const studio: Studio = new Studio(
     process.argv[2],
     process.argv[3] === "simulation" ? "simulation" : "production",
     {musicAdapter:liveAdapter,accountIdentityAdapter:identityBridge.adapter,
       onLyricWorkReady:()=>port.postMessage({kind:'lyric-work-ready'}),
+      onDoubaoWorkChanged:()=>port.postMessage({kind:'doubao-work-changed'}),
+      onPlanOutcomePending:notifyPlanOutcomePending,
+      inboxCheckpoint:step=>queue.enqueue(step, 'inbox.checkpoint'),
       onCorePerformance:event=>port.postMessage({kind:'core-performance',event})},
   );
-  const queue = createCoreRequestQueue(timing => {
-    studio.recordCorePerformance(timing);
-  });
+  const runtimeSetupStartedAt = performance.now();
   const publicationArchiveQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
   const tmeRegistrationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
   const publicationMetadataQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
@@ -261,7 +280,6 @@ if (!startFanqieDownloadWorker() && port) {
   const backupExportQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
   const restoreQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
   const restoreAbort = new AbortController();
-  let pendingWorkspaceRestore: Promise<void> | undefined;
   let configuredExportAbort = new AbortController();
   const pendingConfiguredExports = new Set<Promise<void>>();
   const backupDatabaseTransfers = new Set<ReturnType<Studio["db"]["backup"]>>();
@@ -269,13 +287,46 @@ if (!startFanqieDownloadWorker() && port) {
   const fanqieVerificationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
   const unifiedVerificationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
   const fanqieCheckpoint = <T>(step: () => T) => queue.enqueue(step, 'fanqie.fileVerificationCheckpoint');
+  let pendingInboxScan: Promise<void> | undefined;
+  const startInboxScan = () => {
+    if (pendingInboxScan || studio.closing || restoreAbort.signal.aborted || pendingWorkspaceRestore ||
+        !studio.repo.maybe('settings', 'inbox-channel')?.enabled) return;
+    const startedAt = performance.now();
+    pendingInboxScan = studio.scanInbox().catch(() => {
+      if (!studio.closing && !restoreAbort.signal.aborted && !pendingWorkspaceRestore)
+        studio.recordCorePerformance({kind:'tick-error',label:'INBOX_SCAN_FAILED',durationMs:0});
+    }).finally(() => {
+      studio.recordCorePerformancePhase('inbox.scan.background', startedAt);
+      pendingInboxScan = undefined;
+    });
+  };
+  let pendingCoverInboxScan: Promise<void> | undefined;
+  const startCoverInboxScan = () => {
+    if (pendingCoverInboxScan || studio.closing || restoreAbort.signal.aborted || pendingWorkspaceRestore) return;
+    const repo = studio.repo;
+    const restoreEpoch = workspaceRestoreEpoch;
+    const isCurrent = () => !studio.closing && !restoreAbort.signal.aborted && studio.repo === repo && workspaceRestoreEpoch === restoreEpoch;
+    const checkpoint = <T>(step: () => T) => queue.enqueue(() => {
+      if (!isCurrent()) throw Error('WORKSPACE_CHANGED');
+      return step();
+    }, 'coverInbox.checkpoint');
+    const startedAt = performance.now();
+    pendingCoverInboxScan = scanCoverInbox(studio, checkpoint, isCurrent).catch(() => {
+      if (isCurrent()) studio.recordCorePerformance({kind:'tick-error',label:'COVER_INBOX_SCAN_FAILED',durationMs:0});
+    }).finally(() => {
+      studio.recordCorePerformancePhase('coverInbox.scan.background', startedAt);
+      pendingCoverInboxScan = undefined;
+    });
+  };
   const fanqiePlanPrefix='internal.planFanqie.';
   const unifiedPublishPrefix='internal.unifiedPublish.';
   const tmeSubmissionPrefix='internal.tmeAiSubmission.';
   const fanqieScanner = createFanqieDownloadScanner(__filename);
   const workIdScans = new Map<string, { accountId: string; candidates: FanqieWorkIdCandidate[]; expiresAt: number }>();
-  const concurrentReadMethods = new Set(['planCenter.dashboard', 'planCenter.history', 'publicationTasks.list', 'publicationTasks.page', 'publicationTasks.plans', 'publicationTasks.progress']);
+  const concurrentReadMethods = new Set(['snapshot.revision', 'planCenter.dashboard', 'planCenter.listPreferences', 'planCenter.history', 'publicationTasks.list', 'publicationTasks.page', 'publicationTasks.plans', 'publicationTasks.progress']);
+  concurrentReadMethods.add('series.page');
   concurrentReadMethods.add('planCenter.historyPage');
+  concurrentReadMethods.add('promptLibrary.blueprints.read');
   concurrentReadMethods.add('planCenter.legacyHistory');
   concurrentReadMethods.add('publicationTasks.plansPage');
   concurrentReadMethods.add('publicationTasks.plansByIds');
@@ -283,11 +334,24 @@ if (!startFanqieDownloadWorker() && port) {
   concurrentReadMethods.add('publicationTasks.timelinePage');
   concurrentReadMethods.add('publish.history.export');
   let concurrentReadLaneRepo: typeof studio.repo | undefined;
-  void queue.enqueue(() => studio.scanInbox(), 'startup.scanInbox').catch(() => undefined);
+  startInboxScan();
+  if (studio.mode === "production") studio.doubaoLyricsService();
   recoverPlanFanqie(studio);
   recoverCoverImages(studio);
   const execute = async (method: string, input: any, configuredExportSignal?: AbortSignal,
     backupTarget?: ReturnType<typeof captureBackupDestination>) => {
+    if (method === 'planCenter.exportDotRequests') {
+      z.strictObject({}).parse(input);
+      const repo = studio.repo;
+      const epoch = workspaceRestoreEpoch;
+      const isCurrent = () => !studio.closing && studio.repo === repo && workspaceRestoreEpoch === epoch &&
+        !restoreAbort.signal.aborted;
+      const checkpoint = <T>(step: () => T) => queue.enqueue(() => {
+        if (!isCurrent()) throw Error('WORKSPACE_CHANGED');
+        return step();
+      }, 'planCenter.exportDotRequests.checkpoint');
+      return exportPlanDotRequestsAsync(studio, checkpoint, isCurrent);
+    }
     if (method === 'planCenter.runDetail') return executePlanCenterRunDetail(studio, input,
       step => queue.enqueue(AsyncResource.bind(step), 'planCenter.runDetail.checkpoint'));
     if (isPlanMaterialFileAction(method)) return executePlanMaterialFileAction(studio, method, input,
@@ -330,6 +394,21 @@ if (!startFanqieDownloadWorker() && port) {
       if(action==='note')return service.note(input);
       if(action==='stop')return service.stop(input.ownerKey);
       throw Error('METHOD_NOT_ALLOWED');
+    }
+    if (method.startsWith("doubaoLyrics.") || method.startsWith("internal.doubaoLyrics.")) {
+      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+      const doubaoLyrics = studio.doubaoLyricsService();
+      switch (method) {
+        case "doubaoLyrics.start": return doubaoLyrics.start(input);
+        case "doubaoLyrics.startReviewed": return doubaoLyrics.startReviewed(input);
+        case "doubaoLyrics.status": return doubaoLyrics.status(doubaoLyricSchemas["doubaoLyrics.status"].parse(input));
+        case "doubaoLyrics.stop": return doubaoLyrics.stop(doubaoLyricSchemas["doubaoLyrics.stop"].parse(input));
+        case "internal.doubaoLyrics.ready": return doubaoLyrics.ready();
+        case "internal.doubaoLyrics.next": return doubaoLyrics.next(input.requestId);
+        case "internal.doubaoLyrics.answer": return doubaoLyrics.answer(input.requestId, input.reply, input.turnId);
+        case "internal.doubaoLyrics.fail": return doubaoLyrics.fail(input.requestId, input.reason, input.turnId);
+        default: throw Error("METHOD_NOT_ALLOWED");
+      }
     }
     if (method.startsWith("internal.lyricWriting.")) {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
@@ -427,6 +506,10 @@ if (!startFanqieDownloadWorker() && port) {
     }
     if (method === 'internal.fanqie.work') return resolveFanqieWorkAsync(studio,input,fanqieCheckpoint);
     if (method === 'internal.fanqie.downloads') return fanqieScanner.scan(studio,input);
+    if (method === 'internal.fanqie.coverProfile') {
+      if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
+      return resolveMusicBrowserCoverProfile(studio.repo);
+    }
     if (method === 'internal.fanqie.artistScope') return resolveFanqieArtistCreation(studio,input);
     if (method === 'internal.fanqie.workIds.list' || method === 'internal.fanqie.workIds.save') {
       if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
@@ -460,6 +543,14 @@ if (!startFanqieDownloadWorker() && port) {
       return resolvePlatformImage(studio.repo,input);
     }
     if (method === 'internal.qishui.work') return resolveQishuiWork(studio,input);
+    if (method === "internal.qishui.studio.readRun" || method === "internal.qishui.studio.checkpoint") {
+      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+      if (method.endsWith(".checkpoint")) return recordQishuiStudioCheckpoint(studio.repo, input);
+      const { accountId, requestId } = z.strictObject({ accountId: z.uuid(), requestId: z.uuid().optional() }).parse(input);
+      return readQishuiStudioRun(studio.repo, accountId, requestId);
+    }
+    if (method.startsWith('internal.planWorkflow.qishuiStudio'))
+      return planQishuiStudioAction(studio,method.slice('internal.planWorkflow.'.length),input);
     if (method === 'internal.planWorkflow.qishuiScope') {
       const {readOnly,...scope}=PlanWorkflowQishuiScopeSchema.extend({readOnly:z.boolean()}).parse(input);
       return workflowQishuiScope(studio,scope,readOnly);
@@ -502,7 +593,7 @@ if (!startFanqieDownloadWorker() && port) {
       const singers = artistRecordingSingers({
         accountLocalArtist: true, profile: artist.profile, secondSinger: artist.secondSinger,
       }) ?? { A: artist.name, B: artist.secondSinger?.name ?? artist.name };
-      const resolution = coverResolutionSchema.safeParse(artist.defaults?.coverResolution);
+      const resolution = coverResolutionSchema.safeParse(miguTemplate?.coverResolution ?? artist.defaults?.coverResolution);
       const songType = miguTemplate ? miguTemplate.instrumental ? "instrumental" : "vocal" : artistSongType(artist.defaults);
       return {
         accountName: account.name,
@@ -599,7 +690,7 @@ if (!startFanqieDownloadWorker() && port) {
             {
               mode: studio.mode,
               versions: process.versions,
-              capabilities: studio.snapshot().capabilities,
+              capabilities: studio.snapshotWorkspace().capabilities,
               externalRequests: studio.externalRequests,
               corePerformance: studio.corePerformanceSnapshot(),
               audit: studio
@@ -652,7 +743,15 @@ if (!startFanqieDownloadWorker() && port) {
                 return execute(data.method, data.input);
               }),data.method,traceId);
             } finally {
-              // File jobs may have queued checkpoints. Let their cleanup finish before Main kills Core.
+              // Cancelled scans may still have checkpoints to retire in the writer queue.
+              const scans = [pendingCoverInboxScan, pendingInboxScan].filter(Boolean);
+              if (scans.length) {
+                let deadline: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  await Promise.race([Promise.allSettled(scans),
+                    new Promise<void>(resolve => { deadline = setTimeout(resolve, 1_000); })]);
+                } finally { clearTimeout(deadline); }
+              }
               await Promise.allSettled([...pendingManagedImports, ...pendingConfiguredExports, pendingWorkspaceRestore]);
             }
           }
@@ -668,7 +767,8 @@ if (!startFanqieDownloadWorker() && port) {
               ? e.message
               : "OPERATION_FAILED";
         const lyricSetupSqliteKind = typeof data.method === "string" &&
-          (data.method === "lyricWriting.start" || data.method === "lyricWriting.startInspiration" || data.method === "lyricWriting.startMigu")
+          (data.method === "lyricWriting.start" || data.method === "lyricWriting.startInspiration" || data.method === "lyricWriting.startMigu" ||
+            data.method === "lyricWriting.startQishui")
           ? sqliteFailureKind(e) : undefined;
         port.postMessage({
           id: data.id,
@@ -697,11 +797,14 @@ if (!startFanqieDownloadWorker() && port) {
       managedImportAbort.abort();
       configuredExportAbort.abort();
       restoreAbort.abort(Error('WORKSPACE_CHANGED'));
+      studio.interruptInboxScan();
       mediaLookup.invalidate();
       void respond();
     } else if (restoring) {
       if (restoreAbort.signal.aborted) return postQueueError(Error('WORKSPACE_CHANGED'));
       if (pendingWorkspaceRestore) return postQueueError(Error('RESTORE_IN_PROGRESS'));
+      workspaceRestoreEpoch++;
+      studio.interruptInboxScan();
       configuredExportAbort.abort();
       pendingWorkspaceRestore = restoreQueue.enqueue(respond, data.method, traceId).catch(postQueueError).finally(() => {
         pendingWorkspaceRestore = undefined;
@@ -744,6 +847,8 @@ if (!startFanqieDownloadWorker() && port) {
       void respond().finally(() => studio.recordCorePerformance({
         kind:'request', label:data.method, traceId, queueWaitMs:0, durationMs:performance.now()-startedAt,
       }));
+    } else if (data.method === 'planCenter.exportDotRequests') {
+      void unifiedVerificationQueue.enqueueRead(respond,data.method,traceId).catch(postQueueError);
     } else if (typeof data.method==='string'&&(isPlanAlbumFileAction(data.method)||
       scopedFileAction||
       data.method==='internal.tmeAiSubmission.inspectWork'||
@@ -769,12 +874,14 @@ if (!startFanqieDownloadWorker() && port) {
   });
   setInterval(() => {
     void queue.tick(() => studio.withPerformanceTrace(undefined,'tick',()=>studio.closing || pendingWorkspaceRestore ? undefined :
-      studio.tick(step => queue.enqueue(step, 'planCenter.archiveCheckpoint'))), 'studio.tick').catch((error:any) => {
+      studio.tick(step => queue.enqueue(step, 'planCenter.archiveCheckpoint'), startCoverInboxScan, startInboxScan)), 'studio.tick').catch((error:any) => {
       const code=typeof error?.code==='string'&&/^[A-Z0-9_]+$/.test(error.code)?error.code:
         typeof error?.message==='string'&&/^[A-Z0-9_]+$/.test(error.message)?error.message:'UNEXPECTED_ERROR';
       studio.recordCorePerformance({kind:'tick-error',label:code,durationMs:0});
     });
   }, coreTickIntervalMs).unref();
+  port.postMessage({kind:'core-performance',event:{kind:'core-startup',name:'runtime-setup',
+    durationMs:performance.now()-runtimeSetupStartedAt}});
   port.postMessage({ ready: true });
 }
 export {};

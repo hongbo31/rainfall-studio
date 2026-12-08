@@ -4,190 +4,147 @@ import { createHash, randomUUID } from "node:crypto";
 import { TextDecoder } from "node:util";
 import { InboxId, InboxPackageSchema } from "../../shared/inbox";
 import { InboxService } from "./service";
+import {
+  archiveInboxPackage, assertPackageCurrent, openInboxDirectory, quarantineInboxEntry,
+  readInboxPackage, writeInboxJson,
+} from "./receiver-files";
+export { assertInboxPath } from "./receiver-files";
 
-export function assertInboxPath(target: string) {
-  const absolute = path.resolve(target),
-    parsed = path.parse(absolute);
-  let current = parsed.root;
-  for (const part of absolute.slice(parsed.root.length).split(path.sep)) {
-    if (!part) continue;
-    current = path.join(current, part);
-    try {
-      if (fs.lstatSync(current).isSymbolicLink())
-        throw Error("INBOX_LINK_REJECTED");
-    } catch (e: any) {
-      if (e.code !== "ENOENT") throw e;
-    }
-  }
+type Checkpoint = <T>(step: () => T) => Promise<T>;
+type Directory = Awaited<ReturnType<typeof openInboxDirectory>>;
+const incomingLimit = 100;
+const receiptPageSize = 128;
+const cancellation = new Set(["INBOX_SCAN_CANCELLED", "WORKSPACE_CHANGED"]);
+function errorCode(error: unknown, fallback: string) {
+  return error instanceof Error && /^[A-Z][A-Z0-9_]+$/u.test(error.message) ? error.message : fallback;
 }
-function ensureDir(folder: string) {
-  assertInboxPath(folder);
-  fs.mkdirSync(folder, { recursive: true });
-  assertInboxPath(folder);
-  if (!fs.lstatSync(folder).isDirectory())
-    throw Error("INBOX_DIRECTORY_REJECTED");
-}
-function readFile(file: string) {
-  assertInboxPath(file);
-  const before = fs.lstatSync(file);
-  if (!before.isFile() || before.nlink !== 1 || before.size > 1024 * 1024)
-    throw Error("INBOX_FILE_REJECTED");
-  const fd = fs.openSync(
-    file,
-    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    const pinned = fs.fstatSync(fd);
-    if (
-      !pinned.isFile() ||
-      pinned.ino !== before.ino ||
-      pinned.dev !== before.dev ||
-      pinned.size !== before.size ||
-      pinned.nlink !== 1
-    )
-      throw Error("INBOX_FILE_CHANGED");
-    const bytes = Buffer.alloc(pinned.size + 1),
-      length = fs.readSync(fd, bytes, 0, bytes.length, 0);
-    if (length !== pinned.size) throw Error("INBOX_FILE_CHANGED");
-    const after = fs.fstatSync(fd);
-    if (after.mtimeMs !== pinned.mtimeMs || after.size !== pinned.size)
-      throw Error("INBOX_FILE_CHANGED");
-    return bytes.subarray(0, length);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
+
 export class InboxReceiver {
   private stopped = false;
   private running = false;
+  private receiptSweep?: { after: number; through: number };
   lastError: string | null = null;
   lastScanAt: string | null = null;
+
   constructor(
     readonly service: InboxService,
     readonly root: string,
+    private readonly checkpoint: Checkpoint = async step => step(),
   ) {}
-  stop() {
-    this.stopped = true;
-  }
-  private writeJson(folder: string, name: string, value: unknown) {
-    ensureDir(folder);
-    const dest = path.join(folder, name);
-    assertInboxPath(dest);
-    if (fs.existsSync(dest)) {
-      const stat = fs.lstatSync(dest);
-      if (!stat.isFile() || stat.nlink !== 1)
-        throw Error("INBOX_FILE_REJECTED");
+
+  stop() { this.stopped = true; }
+
+  private readonly assertCurrent = () => {
+    if (this.stopped) throw Error("INBOX_SCAN_CANCELLED");
+  };
+
+  private async repairReceiptPage(receipts: Directory) {
+    const repo = this.service.repo;
+    const { sweep, rows } = await this.checkpoint(() => {
+      this.assertCurrent();
+      const sweep = this.receiptSweep ?? { after: 0, through: repo.inboxReceiptScanEndRowId() };
+      return { sweep, rows: repo.inboxReceiptRowsForChannel(this.service.channel.id, sweep.after, sweep.through, receiptPageSize) };
+    });
+    for (const row of rows) {
+      this.assertCurrent();
+      try {
+        await writeInboxJson(receipts, InboxId.parse(row.receipt.batchId) + ".json", row.receipt, this.assertCurrent);
+      } catch (error) {
+        const code = errorCode(error, "INBOX_IO_FAILED");
+        if (this.stopped || cancellation.has(code)) throw error;
+        this.lastError = code;
+      }
+      this.receiptSweep = { after: row.rowId, through: sweep.through };
     }
-    const temporary = path.join(folder, randomUUID() + ".partial");
-    const fd = fs.openSync(temporary, "wx", 0o600);
+    if (rows.length < receiptPageSize || this.receiptSweep?.after === sweep.through) this.receiptSweep = undefined;
+  }
+
+  private async receiveFile(incoming: Directory, file: string, name: string,
+    processed: Directory, rejected: Directory, receipts: Directory) {
+    let source;
     try {
-      fs.writeFileSync(fd, JSON.stringify(value, null, 2));
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
+      source = await readInboxPackage(incoming, file);
+    } catch (error) {
+      this.assertCurrent();
+      const code = errorCode(error, "INBOX_IO_FAILED");
+      this.lastError = code;
+      if (code === "INBOX_FILE_REJECTED" || code === "INBOX_LINK_REJECTED") {
+        const id = randomUUID();
+        if (quarantineInboxEntry(incoming, file, rejected, id, this.assertCurrent))
+          await writeInboxJson(rejected, id + ".error.json", { status: "rejected", code }, this.assertCurrent);
+      }
+      return;
     }
-    assertInboxPath(dest);
-    fs.renameSync(temporary, dest);
+
+    const digest = createHash("sha256").update(source.bytes).digest("hex");
+    let receipt;
+    try {
+      const raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(source.bytes));
+      const envelope = InboxPackageSchema.parse(raw);
+      if (name !== envelope.batchId + ".json") throw Error("INBOX_FILENAME_MISMATCH");
+      receipt = await this.checkpoint(() => {
+        this.assertCurrent();
+        assertPackageCurrent(incoming, file, source);
+        return this.service.importPackage(raw);
+      });
+    } catch (error) {
+      const code = errorCode(error, "INBOX_SCHEMA_REJECTED");
+      if (this.stopped || cancellation.has(code)) throw error;
+      if (/^SQLITE_[A-Z0-9_]+$/u.test((error as NodeJS.ErrnoException)?.code ?? "")) {
+        this.lastError = (error as NodeJS.ErrnoException).code!;
+        return;
+      }
+      this.lastError = code;
+      // A producer may still be replacing the incoming file. Retry the new inode on a later scan.
+      if (code === "INBOX_FILE_CHANGED" || code === "INBOX_DIRECTORY_CHANGED") return;
+      assertPackageCurrent(incoming, file, source);
+      // Conflict diagnostics are digest-addressed and cannot overwrite a successful receipt.
+      await writeInboxJson(rejected, digest + ".error.json", { status: "rejected", fileHash: digest, code }, this.assertCurrent);
+      await archiveInboxPackage(incoming, file, rejected, digest, source, this.assertCurrent);
+      return;
+    }
+
+    // If export is interrupted after the database commits, leave the input intact.
+    // The next scan reads the already-committed receipt and keeps the original IDs.
+    await writeInboxJson(receipts, InboxId.parse(receipt.batchId) + ".json", receipt, this.assertCurrent);
+    await archiveInboxPackage(incoming, file, processed, digest, source, this.assertCurrent);
   }
-  private archive(file: string, folder: string, digest: string) {
-    ensureDir(folder);
-    assertInboxPath(file);
-    const dest = path.join(folder, digest + "-" + path.basename(file));
-    assertInboxPath(dest);
-    if (fs.existsSync(dest)) {
-      if (!readFile(dest).equals(readFile(file)))
-        throw Error("INBOX_ARCHIVE_CONFLICT");
-      fs.unlinkSync(file);
-    } else fs.renameSync(file, dest);
-  }
+
   async scanOnce() {
     if (this.stopped || this.running) return;
     this.running = true;
     try {
-      ensureDir(this.root);
-      const incoming = path.join(this.root, "incoming"),
-        receipts = path.join(this.root, "receipts");
-      for (const name of ["incoming", "processed", "rejected", "receipts"])
-        ensureDir(path.join(this.root, name));
-      // Rebuild committed acknowledgements independently of whether incoming was archived.
-      for (const row of this.service.repo
-        .all("inboxReceipts")
-        .filter((r) => r.channelId === this.service.channel.id))
-        this.writeJson(
-          receipts,
-          InboxId.parse(row.receipt.batchId) + ".json",
-          row.receipt,
-        );
-      const directory = fs.opendirSync(incoming);
-      let count = 0;
+      await openInboxDirectory(this.root);
+      const folders = [];
+      for (const name of ["incoming", "processed", "rejected", "receipts"]) {
+        this.assertCurrent();
+        folders.push(await openInboxDirectory(path.join(this.root, name)));
+      }
+      const [incoming, processed, rejected, receipts] = folders;
+      this.assertCurrent();
+      const directory = await fs.promises.opendir(incoming.path);
       try {
-        let entry;
-        while (!this.stopped && (entry = directory.readSync()) && count < 100) {
+        let count = 0;
+        while (!this.stopped && count < incomingLimit) {
+          const entry = await directory.read();
+          if (!entry) break;
           if (!entry.name.endsWith(".json") || entry.isDirectory()) continue;
           count++;
-          const file = path.join(incoming, entry.name);
-          let bytes: Buffer;
           try {
-            bytes = readFile(file);
-          } catch (e: any) {
-            this.lastError = e.message;
-            // Oversized / hard-linked regular files are moved by directory entry only.
-            // Never read their contents; leave changed-in-flight files for a later scan.
-            if (["INBOX_FILE_REJECTED", "INBOX_LINK_REJECTED"].includes(e.message)) {
-              // Check ancestors, but never follow a rejected leaf junction/symlink.
-              assertInboxPath(path.dirname(file));
-              const rejectedEntry = fs.lstatSync(file);
-              if (rejectedEntry.isFile() || rejectedEntry.isSymbolicLink()) {
-                const rejected = path.join(this.root, "rejected"),
-                  id = randomUUID();
-                ensureDir(rejected);
-                fs.renameSync(file, path.join(rejected, id + "-" + entry.name));
-                this.writeJson(rejected, id + ".error.json", {
-                  status: "rejected",
-                  code: e.message,
-                });
-              }
-            }
-            continue;
-          }
-          const digest = createHash("sha256").update(bytes).digest("hex");
-          let receipt;
-          try {
-            const raw = JSON.parse(
-              new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-            );
-            const p = InboxPackageSchema.parse(raw);
-            if (entry.name !== p.batchId + ".json")
-              throw Error("INBOX_FILENAME_MISMATCH");
-            receipt = this.service.importPackage(raw);
-          } catch (e: any) {
-            // Conflict diagnostics are digest-addressed. Never overwrite a successful receipt.
-            const code = /^[A-Z][A-Z0-9_]+$/.test(e.message)
-              ? e.message
-              : "INBOX_SCHEMA_REJECTED";
-            this.writeJson(
-              path.join(this.root, "rejected"),
-              digest + ".error.json",
-              { status: "rejected", fileHash: digest, code },
-            );
-            this.archive(file, path.join(this.root, "rejected"), digest);
+            await this.receiveFile(incoming, path.join(incoming.path, entry.name), entry.name, processed, rejected, receipts);
+          } catch (error) {
+            const code = errorCode(error, "INBOX_IO_FAILED");
+            if (this.stopped || cancellation.has(code)) throw error;
             this.lastError = code;
-            continue;
           }
-          // IO failures after commit leave incoming intact; next scan returns the persisted IDs.
-          this.writeJson(receipts, receipt.batchId + ".json", receipt);
-          this.archive(file, path.join(this.root, "processed"), digest);
         }
-      } finally {
-        directory.closeSync();
-      }
+      } finally { await directory.close(); }
+      this.assertCurrent();
+      await this.repairReceiptPage(receipts);
       this.lastScanAt = new Date().toISOString();
-    } catch (e: any) {
-      this.lastError = /^[A-Z][A-Z0-9_]+$/.test(e.message)
-        ? e.message
-        : "INBOX_IO_FAILED";
-    } finally {
-      this.running = false;
-    }
+    } catch (error) {
+      const code = errorCode(error, "INBOX_IO_FAILED");
+      if (!this.stopped && !cancellation.has(code)) this.lastError = code;
+    } finally { this.running = false; }
   }
 }

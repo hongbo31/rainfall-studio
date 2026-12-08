@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Repository } from '../database';
+import type { PlatformTarget } from '../../shared/platform-config';
 import { PlanCenterPlanSchema, PlanCenterRunRecordSchema, PlanCenterItemSchema, PlanCenterStageAttemptSchema, PlanCenterPublishAttemptSchema, PlanCenterOccurrenceSchema, PlanCenterAlbumBindingSchema, PlanCenterMigrationSchema } from '../../shared/plan-center';
 import type { PlanCenterPlan, PlanCenterRun, PlanCenterItem, PlanCenterStageAttempt, PlanCenterPublishAttempt, PlanCenterOccurrence, PlanCenterAlbumBinding, PlanCenterMigration } from '../../shared/plan-center';
 export function canonical(value: unknown): string {
@@ -49,8 +50,8 @@ export class CenterStore {
   dashboardRuns(planIds:readonly string[]):PlanCenterRun[] {
     return this.repo.planCenterDashboardRuns(planIds).map(r=>this.validate('run',r.value));
   }
-  dashboardPlanPage(query:string,page:number,limit:number) {
-    const result=this.repo.planCenterDefinitionPage(query,page,limit);
+  dashboardPlanPage(query:string,page:number,limit:number,platform?:PlatformTarget) {
+    const result=this.repo.planCenterDefinitionPage(query,page,limit,platform);
     return {plans:result.rows.map(row=>this.validate('plan',row.value)),page:result.page,total:result.total};
   }
   historyPage(planId:string,page:number,pageSize:number) {

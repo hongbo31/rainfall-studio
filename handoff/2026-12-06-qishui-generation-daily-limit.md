@@ -16,7 +16,7 @@
 
 - `tests/qishui-studio-page.test.mjs`：37 项通过。
 - `node_modules/.bin/tsc.cmd --noEmit`：通过。
-- `Start-Rainfall-Browser.bat -BuildOnly`：通过，产物位于 浏览器验证目录。
+- `Start-Rainfall-Browser.bat -BuildOnly`：通过，产物位于 `[本机路径]`。
 - 未操作真实账号或提交真实生成请求；未启动、重启可见客户端或更新桌面入口。既有客户端下次正常启动后才会加载新版本。
 
 ## 回退

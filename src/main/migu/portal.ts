@@ -2,12 +2,12 @@ import { basename, extname } from "node:path";
 import type { Locator, Page } from "playwright-core";
 import { miguBatchLimit, miguErrors, miguOrigin, miguPortalUrl } from "../../shared/migu";
 import type { MiguPasswordLogin } from "../../shared/migu-login";
-import { readMiguMaskedAccount, resolveMiguPasswordLogin, verifyMiguCreator } from "./password-login";
+import { readMiguMaskedAccount, resolveMiguPasswordLogin, verifyMiguAuthenticated } from "./password-login";
 import { browserConnectionFailure, navigatePlatformPage } from "../browser-navigation";
 import {
   clickMigu, exactText, miguControl, miguDialogTimeout, miguDraftArea, miguDraftRow, MiguPortalError, miguName, miguPage, miguPortalLoginMarker, miguText,
   miguPageLoading, waitMiguDialogClosed, waitMiguDialogReady,
-  openMiguDrafts, pollMigu, scanMiguDrafts, selectMiguDrafts, showMiguDraftPage, verifyMiguMaterialTargets, verifyMiguSelection, waitMigu, type MiguPortalPage,
+  openMiguDrafts, pollMigu, scanMiguDrafts, selectMiguDrafts, showMiguDraftPage, verifyMiguMaterialTargets, verifyMiguSelection, waitMigu, waitMiguPortalReady, type MiguPortalPage,
 } from "./portal-page";
 import {
   closeMiguResult, deleteMiguFailure, observeMiguConfirmation, stopMiguConfirmation, waitMiguOutcomes,
@@ -242,18 +242,16 @@ async function runMiguPortalSteps(page: Page, input: MiguPortalInput, reportFail
     login = result.marker;
     checkAuthorization = result.check;
   } else {
-    const readLogin = () => miguPortalLoginMarker(page).catch(() => undefined);
-    // The header can appear before the account identifiers in the sidebar.
-    const marker = await pollMigu(signal, 10_000, async () => {
-      const value = await readLogin();
-      return value?.startsWith("creator:") ? value : undefined;
-    }) ?? await readLogin();
-    if (marker === undefined) throw new MiguPortalError("咪咕平台账号" + input.accountName + "未登录，请先在账号管理登录缓存登录状态");
-    login = marker;
+    const state = await waitMiguPortalReady(page, signal);
+    await stage("checking-login", state.state === "authenticated" ? "already-authenticated" : "login-required");
+    if (state.state !== "authenticated") {
+      throw new MiguPortalError("咪咕平台账号" + input.accountName + "未登录，请先在账号管理登录缓存登录状态");
+    }
+    login = state.marker;
   }
   const strictLoginCheck = input.passwordLogin ? async () => {
     await checkAuthorization?.();
-    await verifyMiguCreator(page, login, signal);
+    await verifyMiguAuthenticated(page, login, signal);
   } : undefined;
   const portal = miguPage(page, login, signal, input.beforeFileUpload, strictLoginCheck);
   const maskedAccount = input.verifyLogin && input.passwordLogin ? await readMiguMaskedAccount(page) : undefined;

@@ -128,7 +128,7 @@ test("platform cards open their configured pages and execute through the matchin
   await page.exposeFunction("studioCall", (method, input = {}) => {
     switch (method) {
       case "runtime": return ok({});
-      case "snapshot": return ok({ mode: "production", accounts, artists, accountLocalArtists: artists,
+      case "snapshot": case "snapshot.workspace": return ok({ mode: "production", accounts, artists, accountLocalArtists: artists,
         works, assets: [], series: [], exceptions: [], resources: { finished: 0, cost: {}, candidate: {} },
         platformConfigurations: [platformConfiguration, { target: "fanqie", accountId: "fanqie-a", revision: 2 }],
         platformWorkflow: platformWorkflow ?? { profiles: modelProfiles, defaults: defaults.roles } });
@@ -218,6 +218,8 @@ test("platform cards open their configured pages and execute through the matchin
       case "sunoCnBrowser.status": return ok([savedSunoCoverJob]);
       case "sunoCnBrowser.history": return ok([{ id: "legacy-suno-job", accountId: "suno-cn-a", title: "已生成的苏诺曲",
         status: "needs_review", step: "download", code: "PULE_BROWSER_INTERRUPTED", songIds: ["A", "B"], files: [] }, savedSunoCoverJob]);
+      case "sunoCnBrowser.historyPage": return ok({ rows: [{ id: "legacy-suno-job", accountId: "suno-cn-a", title: "已生成的苏诺曲",
+        status: "needs_review", step: "download", code: "PULE_BROWSER_INTERRUPTED", songIds: ["A", "B"], files: [] }, savedSunoCoverJob], total: 2 });
       case "sunoCnBrowser.retryCovers":
         sunoCoverRetries.push(input);
         savedSunoCoverJob = { ...savedSunoCoverJob, status: "completed", code: undefined, coverErrorCode: undefined,
@@ -230,6 +232,13 @@ test("platform cards open their configured pages and execute through the matchin
       case "puleBrowser.history":
         puleHistoryReads += 1;
         return ok([...puleJobs.values()].reverse().concat(archivedPuleJobs));
+      case "puleBrowser.historyPage": {
+        puleHistoryReads += 1;
+        const entries = [...puleJobs.values()].reverse().concat(archivedPuleJobs);
+        const offset = input.cursor ? Number(input.cursor) : 0;
+        return ok({ rows: entries.slice(offset, offset + 50), total: entries.length,
+          ...(offset + 50 < entries.length ? { nextCursor: String(offset + 50) } : {}) });
+      }
       case "puleBrowser.chooseAudio": return ok({ token: "cover-audio", name: "翻唱素材.wav" });
       case "puleBrowser.start": {
         puleStarts += 1;
@@ -869,7 +878,7 @@ test("platform cards open their configured pages and execute through the matchin
   await page.keyboard.press("Escape");
   await expect(puleHistory).toHaveCount(0);
   await expect(viewPuleHistory).toBeFocused();
-  archivedPuleJobs.push(...Array.from({ length: 25 }, (_, index) => ({
+  archivedPuleJobs.push(...Array.from({ length: 55 }, (_, index) => ({
     id: "past-" + index, title: "较早的制作 " + index, status: "completed", step: "cover", files: [],
     updatedAt: new Date(Date.UTC(2026, 10, 20, 0, 24 - index)).toISOString(),
   })));
@@ -945,9 +954,12 @@ test("platform cards open their configured pages and execute through the matchin
   assert.equal(puleHistoryReads, 1);
   await viewPuleHistory.click();
   const jobs = puleHistory.getByRole("list", { name: "谱乐 AI 制作任务", exact: true });
+  await expect(jobs.getByRole("listitem")).toHaveCount(50);
   const bJob = jobs.getByRole("listitem").filter({ has: page.getByText("谱乐乙", { exact: true }) });
   await expect(bJob.getByRole("status")).toHaveText(/请在谱乐 AI 窗口登录/);
   await expect(jobs.getByText("较早的制作 24", { exact: true })).toBeVisible();
+  await puleHistory.getByRole("button", { name: "加载更多", exact: true }).click();
+  await expect(jobs.getByText("较早的制作 54", { exact: true })).toBeVisible();
   await expect(bJob.locator("time")).toHaveAttribute("datetime", puleJobs.get("pule-b").updatedAt);
   assert.equal(puleCalls.length, 1);
   assert.deepEqual({ ...puleCalls[0].input, requestId: "id" }, {

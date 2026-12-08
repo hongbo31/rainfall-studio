@@ -504,7 +504,7 @@ export class TmeDraftService {
         identity.subject,
         d.assets.audio?.sha256,
       ]);
-      const prior = this.s.all("claims").find((c) => c.claimKey === key);
+      const prior = this.s.repo.claimByKey(key);
       if (prior && prior.unitId !== id)
         throw Error("DUPLICATE_REMOTE_RECORDING");
       if (

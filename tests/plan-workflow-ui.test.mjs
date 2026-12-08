@@ -573,6 +573,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
         calls.snapshotReads.push(method);
         return ok(String(snapshotRevision));
       case "snapshot":
+      case "snapshot.workspace":
         calls.snapshotReads.push(method);
         await snapshotGate?.promise;
         return ok({ mode, revisionToken: String(snapshotRevision), accounts, artists, accountLocalArtists: artists,
@@ -691,7 +692,8 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
           textIssue: { phase: "rewrite", reason: "TEXT_OUTPUT_TRUNCATED", httpStatus: 200, finishReason: "length",
             hasReceipt: true, completionTokens: 4096, maxOutputTokens: 4096 },
           versions: [{ id: "fixture-lyric-v1", title: "窗灯", review: { score: 76, languageMatches: true, findings: ["保留副歌"] } }] });
-        return ok({ id: input.id, state: "rejected", rewrites: 2, maxRewrites: 2, versions: [
+        return ok({ id: input.id, state: "rejected", rewrites: 2, maxRewrites: 2,
+          resultVersionId: "fixture-lyric-v1", versions: [
           { id: "fixture-lyric-v1", title: "窗灯", review: { score: 78, languageMatches: true,
             rubric: { styleFit: 18, narrative: 16, naturalness: 16, singability: 13, hook: 15 }, findings: ["副歌尾句的断句需更自然"] } },
           { id: "fixture-lyric-v2", title: "窗灯", review: { score: 72, languageMatches: true, findings: ["改写后重音不齐"] } },
@@ -849,18 +851,13 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await canvas.getByRole("button", { name: "配置AI作词", exact: true }).click();
   const writer = dialog.getByRole("group", { name: "AI作词节点配置" });
   await expect(writer.getByText(artist.name, { exact: true })).toBeVisible();
-  await expect(writer.getByRole("combobox")).toHaveCount(2);
-  const target = writer.getByRole("spinbutton", { name: "目标评分" });
-  await expect(target).toHaveValue("90");
+  await expect(writer.getByRole("combobox", { name: "文本 API" })).toHaveCount(1);
+  await expect(writer.getByRole("button", { name: "配置文本 API" })).toBeVisible();
   await expect(writer.getByText("歌名二", { exact: true })).toBeVisible();
   await expect(save).toBeDisabled();
   const output = canvas.getByRole("button", { name: "AI作词输出" });
   const input = canvas.getByRole("button", { name: "创作中心输入" });
   await output.dragTo(input);
-  await expect(save).toBeEnabled();
-  await target.fill("101");
-  await expect(save).toBeDisabled();
-  await target.fill("92");
   await expect(save).toBeEnabled();
   await canvas.getByRole("button", { name: "断开连接" }).click();
   await expect(save).toBeDisabled();
@@ -891,7 +888,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const oldSnapshot = structuredClone(plans[0]);
   const plan = calls.save[0].plan;
   assert.deepEqual(plan.workflow, { accountId: account.id,
-    graph: { nodes: ["lyrics", "creation"], edges: [{ from: "lyrics", to: "creation" }] }, mode: "musician", inspiration: "", maxRewrites: 5, targetScore: 92 });
+    graph: { nodes: ["lyrics", "creation"], edges: [{ from: "lyrics", to: "creation" }] }, mode: "musician", inspiration: "", maxRewrites: 0 });
   assert.equal(plan.artistId, artist.id);
   assert.equal(plan.count, 2);
   assert.equal(plan.outputs.cover, true);
@@ -918,11 +915,11 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
 
   const editor = page.getByRole("dialog", { name: "编辑计划" });
   await t.test("the open workflow editor refreshes its selected artist without losing the draft", async () => {
-    const snapshotReadsBeforeEdit = calls.snapshotReads.length;
+    const snapshotReadsBeforeEdit = calls.snapshotReads.filter(method => method === "snapshot.workspace").length;
     await row.getByRole("button", { name: "编辑", exact: true }).click();
     await expect(editor.getByRole("button", { name: "断开连接" })).toBeVisible();
     await editor.getByRole("button", { name: "配置AI作词", exact: true }).click();
-    await expect(editor.getByRole("spinbutton", { name: "目标评分" })).toHaveValue("92");
+    await expect(editor.getByRole("group", { name: "AI作词节点配置" }).getByRole("button", { name: "配置文本 API" })).toBeVisible();
     await editor.getByRole("button", { name: "配置创作中心", exact: true }).click();
     await expect(editor.getByRole("group", { name: "创作中心节点配置", exact: true })
       .getByRole("checkbox", { name: "生成封面", exact: true })).toBeChecked();
@@ -956,7 +953,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
     saving.resolve();
     saving = undefined;
     await expect(editor).toHaveCount(0);
-    assert.equal(calls.snapshotReads.length, snapshotReadsBeforeEdit);
+    assert.equal(calls.snapshotReads.filter(method => method === "snapshot.workspace").length, snapshotReadsBeforeEdit);
     assert.equal(calls.save[1].expectedRevision, 1);
     assert.equal(calls.save[1].plan.count, 3);
     assert.equal(calls.save[1].plan.outputs.cover, false);
@@ -1022,6 +1019,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(taskPanel.getByText("下载歌曲 · 正在获取原曲", { exact: true })).toBeVisible();
   await expect(taskPanel.getByText("ORIGINAL_ASSETS_PENDING")).toHaveCount(0);
   musicAssets.reason = "MUSIC_ASSETS_DOWNLOADING_B";
+  snapshotRevision++;
   await expect(taskPanel.getByText("下载歌曲 · 正在下载 B 版", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "查看执行", exact: true }).click();
   const details = page.getByRole("dialog", { name: "计划详情", exact: true });
@@ -1067,8 +1065,8 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const result = details.getByRole("region", { name: "执行结果", exact: true });
   const back = details.getByRole("button", { name: "返回执行记录", exact: true });
   await expect(result.getByRole("heading", { name: "第 2 次执行", exact: true })).toBeVisible();
-  await result.getByText("查看作词评分", { exact: true }).click();
-  await expect(page.getByText(/最高分稿 78 分.*目标 95 分/)).toBeVisible();
+  await result.getByText("查看作词记录", { exact: true }).click();
+  await expect(result.getByText("第 1 稿 · 78 分", { exact: true })).toBeVisible();
   await expect(result.getByText(/风格贴合 18\/20.*文本可唱性 13\/20/)).toBeVisible();
   await expect(page.getByText("副歌尾句的断句需更自然", { exact: true })).toBeVisible();
   await expect(page.getByText(/第 2 稿.*72 分/)).toBeVisible();
@@ -1088,23 +1086,23 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const retryConfirmation = page.getByRole("dialog", { name: "继续本次执行？", exact: true });
   await openLatestExecution();
   await expect(result.getByText(/AI作词.*改写次数已用完/)).toBeVisible();
-  await expect(result.getByRole("button", { name: "采用最高分稿并继续（按服务计费）", exact: true })).toBeVisible();
+  await expect(result.getByRole("button", { name: "重试（按服务计费）", exact: true })).toBeVisible();
   await details.getByRole("button", { name: "关闭", exact: true }).click();
   assert.deepEqual(calls.retry, []);
   stageAttempts[0].reason = "LYRIC_REVIEW_INVALID";
-  const retryReview = { name: "重新评分（按服务计费）", exact: true };
+  const retryReview = { name: "重试作词阶段", exact: true };
   await openLatestExecution();
-  await result.getByText("查看作词评分", { exact: true }).click();
+  await result.getByText("查看作词评分与请求", { exact: true }).click();
   await expect(result.getByText("评审意见字段格式错误。", { exact: true })).toBeVisible();
   await result.getByRole("button", retryReview).click();
-  await expect(retryConfirmation.getByText("将使用已保存的歌词重新评分。", { exact: true })).toBeVisible();
+  await expect(retryConfirmation.getByText("将使用已保存的歌词继续。", { exact: true })).toBeVisible();
   await retryConfirmation.getByRole("button", { name: "取消", exact: true }).click();
   assert.deepEqual(calls.retry, []);
   await details.getByRole("button", { name: "关闭", exact: true }).click();
   stageAttempts[0].reason = "TEXT_OUTPUT_TRUNCATED";
   const continueLyrics = { name: "继续作词（按服务计费）", exact: true };
   await openLatestExecution();
-  await result.getByText("查看作词评分", { exact: true }).click();
+  await result.getByText("查看作词评分与请求", { exact: true }).click();
   await expect(result.getByText(/最近一次模型异常.*改写.*模型输出达到长度上限.*4096\/4096 token/)).toBeVisible();
   const setVisibility = (state, focus = false) => page.evaluate(({ state, focus }) => {
     Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
@@ -1137,7 +1135,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await details.getByRole("button", { name: /第 1 次执行/ }).click();
   await expect(result.getByRole("heading", { name: "第 1 次执行", exact: true })).toBeVisible();
   await expect(result.getByRole("heading", { name: "上一次的歌曲", exact: true })).toBeVisible();
-  await expect(result.getByText("查看作词评分", { exact: true })).toHaveCount(0);
+  await expect(result.getByText("查看作词记录", { exact: true })).toHaveCount(0);
   await details.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(page.getByRole("region", { name: "执行结果", exact: true })).toHaveCount(0);
   await stop.click();
@@ -1151,6 +1149,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   blockedRun.state = "blocked";
   blockedRun.stopRequested = false;
   blockedItem.state = "unknown";
+  snapshotRevision++;
   stageAttempts.push({ id: "fixture-music-attempt", itemId: blockedItem.id, runId: blockedRun.id, ordinal: 1,
     stage: "music_submit", state: "unknown", externalTaskId: "fixture-music-receipt" });
   await row.getByRole("button", { name: "详情", exact: true }).click();
@@ -1177,6 +1176,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
 
   stageAttempts.pop();
   blockedItem.state = "failed";
+  snapshotRevision++;
   await row.getByRole("button", { name: "详情", exact: true }).click();
   await expect(row.getByText("已阻塞", { exact: true })).toBeVisible();
   await expect(remove).toBeEnabled();
@@ -1208,7 +1208,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const future = palette.getByRole("button", { name: "新增生成平台", exact: true });
   await expect(future).toHaveCount(0);
   await dialog.getByRole("button", { name: "关闭", exact: true }).click();
-  const snapshotsBeforeCatalog = calls.snapshotReads.filter(method => method === "snapshot").length;
+  const snapshotsBeforeCatalog = calls.snapshotReads.filter(method => method === "snapshot.workspace").length;
   platformWorkflow = {
     nodes: [
       { id: "lyrics", label: "AI作词", kind: "lyrics", available: true },
@@ -1230,13 +1230,13 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   };
   snapshotRevision++;
   await navigation.getByRole("button", { name: "创作中心", exact: true }).click();
-  await expect.poll(() => calls.snapshotReads.filter(method => method === "snapshot").length).toBeGreaterThan(snapshotsBeforeCatalog);
+  await expect.poll(() => calls.snapshotReads.filter(method => method === "snapshot.workspace").length).toBeGreaterThan(snapshotsBeforeCatalog);
   await planCenter.click();
   await page.getByRole("button", { name: "＋ 新建计划", exact: true }).click();
   await expect(future).toBeEnabled();
   await expect(palette.getByRole("button", { name: "网易云音乐", exact: true })).toBeDisabled();
   await dialog.getByLabel("名称", { exact: true }).fill("直连发布流程");
-  const publishingPlatform = dialog.getByLabel("发布平台", { exact: true });
+  const publishingPlatform = dialog.getByRole("combobox", { name: "发布平台", exact: true });
   const artistPicker = dialog.getByLabel("艺人信息", { exact: true });
   await publishingPlatform.selectOption("fanqie");
   await expect(artistPicker).toBeDisabled();
@@ -1287,7 +1287,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(dialog.getByLabel("DeepSeek 文本 API").locator("option")).toHaveText([
     "匹配配置 · DeepSeek 配置 · deepseek-test", "DeepSeek 配置 · deepseek-test",
   ]);
-  await dialog.getByLabel("最多改写次数").selectOption("2");
+  await expect(dialog.getByLabel("最多改写次数")).toHaveCount(0);
   await canvas.getByRole("button", { name: "配置谱乐 AI" }).click();
   const generation = dialog.getByRole("group", { name: "谱乐 AI节点配置" });
   await expect(generation.getByLabel("音乐 API")).toHaveCount(0);
@@ -1324,7 +1324,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   assert.ok(graphPlan.workflow.graph.positions["publish:qishui"].y > 0);
   assert.equal(graphPlan.workflow.platform, "fanqie");
   assert.equal(graphPlan.workflow.accountId, fanqie.id);
-  assert.equal(graphPlan.workflow.maxRewrites, 2);
+  assert.equal(graphPlan.workflow.maxRewrites, 0);
   assert.equal(graphPlan.workflow.targetScore, undefined);
   assert.deepEqual(graphPlan.workflow.browserMusic, { provider: "yourmusic", creationMode: "custom", accountId: account.id,
     coverImage: { providerId: "doubao_image", profileId: "ark-cover", modelId: "doubao-seedream-5-0-pro-260628" },
@@ -1339,7 +1339,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   assert.equal(graphPlan.authorization.publish, false);
   const graphRow = table.getByRole("row", { name: /直连发布流程/ });
   await graphRow.getByRole("button", { name: "编辑", exact: true }).click();
-  await expect(editor.getByLabel("发布平台", { exact: true })).toHaveValue("fanqie");
+  await expect(editor.getByRole("combobox", { name: "发布平台", exact: true })).toHaveValue("fanqie");
   await expect(editor.getByLabel("发布账号", { exact: true })).toHaveValue(fanqie.id);
   await expect.poll(() => calls.artistList.at(-1)).toEqual({ accountId: fanqie.id });
   await expect(editor.getByLabel("艺人信息", { exact: true }).locator("option"))
@@ -1484,7 +1484,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await matchingPlan.check();
   const selectedPlanId = plans[0].id;
   const readsBeforePickerFocus = calls.pickerReads.length;
-  const snapshotsBeforePickerFocus = calls.snapshotReads.length;
+  const snapshotsBeforePickerFocus = calls.snapshotReads.filter(method => method === "snapshot.workspace").length;
   const legacyReadsBeforePickerFocus = calls.legacyReads.length;
   const index = artists.findIndex(row => row.id === instrumental.id);
   const newerName = "另一窗口保存的艺人";
@@ -1500,7 +1500,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   assert.deepEqual(pickerRefreshes.find(read => read.method === "publicationTasks.plansPage")?.input,
     { query: updatedSinger, page: 1, pageSize: 50 });
   assert.deepEqual(pickerRefreshes.find(read => read.method === "publicationTasks.plansByIds")?.input, { ids: [selectedPlanId] });
-  assert.equal(calls.snapshotReads.length, snapshotsBeforePickerFocus);
+  assert.equal(calls.snapshotReads.filter(method => method === "snapshot.workspace").length, snapshotsBeforePickerFocus);
   assert.equal(calls.legacyReads.length, legacyReadsBeforePickerFocus);
   await planSearch.clear();
   await expect(matchingPlan).toBeChecked();

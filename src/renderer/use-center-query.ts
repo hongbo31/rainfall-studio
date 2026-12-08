@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { recordRendererQuery } from './performance-observer';
-import { isRendererQueryCancelled, scheduleRendererQuery } from './query-scheduler';
+import { isRendererQueryCancelled, rendererQueryError, scheduleRendererQuery } from './query-scheduler';
 
 const queryTimeoutMs = 20_000;
 const maxConcurrentReads = 2;
@@ -20,10 +20,12 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
   key?: string;
   interval?: number;
   keepErrorUntilSuccess?: boolean;
+  revisionProbe?: () => Promise<string>;
 }) {
   const key = options?.key ?? load;
   const interval = options?.interval ?? 4000;
   const keepErrorUntilSuccess = options?.keepErrorUntilSuccess ?? false;
+  const revisionProbe = options?.revisionProbe;
   const [result, setResult] = useState<{ key: typeof key; value?: T; error?: unknown }>();
   const trigger = useRef<(() => Promise<void>) | undefined>(undefined);
   useEffect(() => {
@@ -34,6 +36,10 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
     const demands = new Set<QueryDemand>();
     let pending: QueryDemand | undefined;
     let timer: ReturnType<typeof setTimeout>;
+    let cachedRevision: string | undefined;
+    let cachedValue: T | undefined;
+    let hasCachedValue = false;
+    let hasError = result?.key === key && !!result.error;
     const visible = () => document.visibilityState !== 'hidden';
     const current = (order: number) => mounted && order === latestRefresh;
     const finish = (demand: QueryDemand) => {
@@ -48,17 +54,24 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
     };
     const showTimeout = (demand: QueryDemand) => {
       if (current(demand.order)) {
+        hasError = true;
         setResult(previous => ({ key, value: previous?.key === key ? previous.value : undefined,
           error: new Error('读取超时，请重试') }));
       }
       finish(demand);
     };
     const setReadError = (order: number, error: unknown) => {
-      if (current(order)) setResult(previous => ({ key,
-        value: previous?.key === key ? previous.value : undefined, error }));
+      if (current(order)) {
+        hasError = true;
+        setResult(previous => ({ key,
+          value: previous?.key === key ? previous.value : undefined, error }));
+      }
     };
-    const clearReadError = () => setResult(previous => previous?.key === key && previous.error
-      ? { ...previous, error: undefined } : previous);
+    const clearReadError = () => {
+      if (!hasError) return;
+      hasError = false;
+      setResult(previous => previous?.key === key && previous.error ? { ...previous, error: undefined } : previous);
+    };
     let read: (automatic?: boolean) => Promise<void>;
     const scheduleNext = (order: number) => {
       if (current(order) && interval > 0 && visible()) {
@@ -87,11 +100,34 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
       if (!keepErrorUntilSuccess) clearReadError();
       armTimeout(demand);
       const startedAt = performance.now();
-      const scheduled = scheduleRendererQuery(key, load, demand.automatic);
-      demand.cancelRead = scheduled.cancel;
-      demand.readStarted = scheduled.isRunning;
-      void scheduled.promise.then(value => {
-        if (current(demand.order)) setResult({ key, value });
+      const readValue = async () => {
+        let revision: string | undefined;
+        if (revisionProbe) {
+          try { revision = await revisionProbe(); }
+          catch { /* A failed probe must not hide a current list. */ }
+          if (demand.settled || !mounted || (demand.automatic && !visible()))
+            throw rendererQueryError('RENDERER_QUERY_CANCELLED', '页面读取已取消');
+          if (demand.automatic && revision !== undefined && hasCachedValue && revision === cachedRevision)
+            return { value: cachedValue as T, unchanged: true };
+        }
+        const scheduled = scheduleRendererQuery(key, load, demand.automatic);
+        demand.cancelRead = scheduled.cancel;
+        demand.readStarted = scheduled.isRunning;
+        const value = await scheduled.promise;
+        if (current(demand.order)) {
+          cachedRevision = revision;
+          cachedValue = value;
+          hasCachedValue = true;
+        }
+        return { value, unchanged: false };
+      };
+      void readValue().then(({ value, unchanged }) => {
+        if (current(demand.order)) {
+          const hadError = hasError;
+          hasError = false;
+          if (!unchanged || hadError) setResult(previous => previous?.key === key && previous.value === value && !previous.error
+            ? previous : { key, value });
+        }
       }).catch(error => {
         if (!isRendererQueryCancelled(error)) setReadError(demand.order, error);
       }).finally(() => {
@@ -152,7 +188,8 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
         }
         return;
       }
-      void read(true);
+      // A resumed page must reconcile volatile or externally changed details as well.
+      void read();
     };
     if (interval > 0) document.addEventListener('visibilitychange', visibilityChanged);
     trigger.current = read;
@@ -175,7 +212,7 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
         pending = undefined;
       }
     };
-  }, [key, load, interval, keepErrorUntilSuccess]);
+  }, [key, load, interval, keepErrorUntilSuccess, revisionProbe]);
   const refresh = useCallback(() => trigger.current?.() ?? Promise.resolve(), []);
   const current = load && result?.key === key ? result : undefined;
   return { value: current?.value, error: current?.error, loading: !!load && current?.value === undefined && !current?.error, refresh };

@@ -24,7 +24,9 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
       });
       const legacyHistory = { runs: [{ title: '迁移前的离线执行' }] };
       window.historyReads = [];
+      window.historyRevision = '1';
       async function call(method, input) {
+        if (method === 'snapshot.revision') return window.historyRevision;
         if (method === 'planCenter.dashboard') return { rows: [{ plan }], page: 1, pageSize: 50, total: 1 };
         if (method === 'planCenter.read') {
           if (input.id !== plan.id) throw Error('NOT_FOUND');
@@ -45,6 +47,20 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
         }
         if (method === 'planCenter.runDetail') {
           const run = runs.find(entry => entry.id === input.runId);
+          if (run.executionNumber === 1 || run.executionNumber === 4) {
+            const preSubmitFailure = run.executionNumber === 4;
+            const stageState = preSubmitFailure ? 'failed' : 'unknown';
+            const reason = preSubmitFailure ? 'QISHUI_STUDIO_INSPIRATION_UNVERIFIED' : 'QISHUI_AUTHORIZATION_UNVERIFIED';
+            const snapshot = { ...plan, count: 2, workflow: { accountId: 'qishui-account', platform: 'qishui',
+              graph: { nodes: ['music:qishui_studio'], edges: [] } } };
+            const items = [{ id: 'qishui-song-1', ordinal: 1, state: stageState, reason, versions: [] },
+              { id: 'qishui-song-2', ordinal: 2, state: 'stopped', versions: [] }];
+            return { run: { ...run, state: 'failed', snapshot, reason, lastFailureReason: reason },
+              executionNumber: run.executionNumber, items, stageAttempts: [{ id: 'qishui-submit', itemId: items[0].id,
+                stage: 'music_submit', state: stageState, externalTaskId: 'qishui-request', reason,
+                result: preSubmitFailure ? { screenshotId: '06313785-c0be-4de0-b9ef-f25581c8ab64' } : undefined,
+                createdAt, updatedAt: createdAt }], publishAttempts: [], execution: {} };
+          }
           if (run.executionNumber === 2) {
             const reason = 'SUNO_CN_WAV_PROVIDER_TIMEOUT_A';
             const item = { id: 'item-2', ordinal: 1, state: 'failed', reason, versions: [],
@@ -54,9 +70,26 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
             return { run: { ...run, state: 'blocked', snapshot: { ...plan, workflow: { browserMusic: { provider: 'suno_cn' } } } },
               executionNumber: 2, items: [item], stageAttempts: [attempt], publishAttempts: [], execution: {} };
           }
+          if (run.executionNumber === 3) {
+            const reason = 'SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING';
+            const item = { id: 'item-3', ordinal: 1, state: 'failed', reason, versions: [] };
+            return { run: { ...run, state: 'blocked' }, executionNumber: 3, items: [item], stageAttempts: [
+              { id: 'submit-3', itemId: item.id, stage: 'music_submit', state: 'succeeded', createdAt, updatedAt: createdAt },
+              { id: 'download-3', itemId: item.id, stage: 'music_assets', state: 'failed', reason, createdAt, updatedAt: createdAt },
+            ], publishAttempts: [], execution: {} };
+          }
           return { run, executionNumber: run.executionNumber, items: [], stageAttempts: [], publishAttempts: [], execution: {} };
         }
-        if (method === 'automation.screenshot.list') return [];
+        if (method === 'qishui.studio.status') return { requestId: 'qishui-request', state: 'authorization',
+          step: 'reviewing-authorization', title: '已生成的汽水歌曲', terms: '历史执行的授权条款' };
+        if (method === 'automation.screenshot.list') return input.runId === 'run-2' ? [{
+          id: '1bec5194-348e-49fc-b281-61ba7b57c4c6', runId: 'run-2', attemptId: 'download-2',
+          platform: 'suno_cn', step: 'download', at: createdAt, hasScreenshot: true,
+        }] : input.runId === 'run-3' ? [{
+          id: '2361a22d-fe58-4335-a94c-06a033202748', runId: 'run-3', attemptId: 'submit-3',
+          platform: 'suno_cn', step: 'download', code: 'SUNO_CN_WAV_MENU_UNAVAILABLE', at: createdAt, hasScreenshot: true,
+        }] : [];
+        if (method === 'automation.screenshot.open') { window.historyReads.push({ method, input }); return null; }
         if (method === 'planCenter.retry') {
           window.historyReads.push({ method, input });
           return {};
@@ -66,7 +99,7 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
       const context = { data: { mode: 'simulation', artists: [] }, runtime: {}, call };
       function Fixture() {
         const [selected, select] = useState('');
-        window.openOldRun = () => select('run-2');
+        window.openOldRun = (id = 'run-2') => select(id);
         return <Context.Provider value={context}><PlanCenter initialRunId={selected} /></Context.Provider>;
       }
       createRoot(document.body).render(<Fixture />);
@@ -76,6 +109,7 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
   const page = await browser.newPage();
+  await page.clock.install();
   await page.route("**/*", route => route.abort());
   await page.addScriptTag({ content: outputFiles[0].text });
   await page.getByRole("button", { name: "详情", exact: true }).click();
@@ -87,6 +121,11 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
   await expect(visibleRuns).toHaveCount(20, { timeout: 1500 });
   await expect(visibleRuns.first()).toContainText("第 43 次执行");
   assert.deepEqual(await reads(), [{ method: "planCenter.historyPage", input: { id: "plan-history", page: 1 } }]);
+  await page.clock.runFor(4_100);
+  assert.equal((await reads()).filter(read => read.method === "planCenter.historyPage").length, 1);
+  await page.evaluate(() => { window.historyRevision = '2'; });
+  await page.clock.runFor(4_100);
+  await page.waitForFunction(() => window.historyReads.filter(read => read.method === 'planCenter.historyPage').length === 2);
   await pager.getByRole("button", { name: "下一页", exact: true }).click();
   await expect(visibleRuns.first()).toContainText("第 23 次执行");
   await expect(visibleRuns).toHaveCount(20);
@@ -107,8 +146,38 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
   await page.evaluate(() => window.openOldRun());
   await expect(dialog.getByRole("heading", { name: "第 2 次执行", exact: true })).toBeVisible();
   await expect(dialog.getByText(/A 版《原曲甲》.*官网获取原 WAV 超时.*B 版原 WAV 已校验/u)).toBeVisible();
+  await dialog.locator(".plan-stage-row").getByRole("button", { name: "查看失败截图", exact: true }).click();
+  assert.deepEqual((await reads()).filter(read => read.method === "automation.screenshot.open"),
+    [{ method: "automation.screenshot.open", input: { id: "1bec5194-348e-49fc-b281-61ba7b57c4c6" } }]);
   await dialog.getByRole("button", { name: "重试下载原曲", exact: true }).click();
   assert.deepEqual((await reads()).filter(read => read.method === "planCenter.retry"),
     [{ method: "planCenter.retry", input: { attemptId: "download-2" } }]);
   assert.ok((await reads()).every(read => read.method !== "planCenter.history"));
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => window.openOldRun("run-3"));
+  await expect(dialog.getByRole("heading", { name: "第 3 次执行", exact: true })).toBeVisible();
+  const missingIdentity = dialog.locator(".plan-stage-row").filter({ hasText: "原执行缺少作品标识" });
+  await expect(missingIdentity.getByRole("button", { name: "补录原 WAV" })).toBeVisible();
+  await missingIdentity.getByRole("button", { name: "查看失败截图" }).click();
+  assert.deepEqual((await reads()).at(-1),
+    { method: "automation.screenshot.open", input: { id: "2361a22d-fe58-4335-a94c-06a033202748" } });
+  await dialog.getByText("阶段诊断", { exact: true }).click();
+  await expect(dialog.getByText("苏诺之音歌曲已生成，无法打开原 WAV 下载菜单", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => window.openOldRun("run-1"));
+  await expect(dialog.getByRole("heading", { name: "第 1 次执行", exact: true })).toBeVisible();
+  await expect(dialog.getByText(/失败 · 配置快照/)).toBeVisible();
+  await expect(dialog.locator(".plan-item-detail").filter({ hasText: "歌曲 2" })).toContainText("已停止本次");
+  await expect(dialog.getByRole("button", { name: "停止后续步骤", exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "核对生成回执", exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "查看官网窗口", exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "同意授权并发布", exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("checkbox", { name: /我已核对本次授权协议/u })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => window.openOldRun("run-4"));
+  await expect(dialog.getByRole("heading", { name: "第 4 次执行", exact: true })).toBeVisible();
+  const inspirationFailure = dialog.locator(".plan-stage-row").filter({ hasText: "未能确认汽水官网已写入完整的灵感内容" });
+  await inspirationFailure.getByRole("button", { name: "查看失败截图" }).click();
+  assert.deepEqual((await reads()).at(-1),
+    { method: "automation.screenshot.open", input: { id: "06313785-c0be-4de0-b9ef-f25581c8ab64" } });
 });

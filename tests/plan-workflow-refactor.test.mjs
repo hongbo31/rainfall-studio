@@ -19,6 +19,8 @@ const { outputFiles } = await build({
     export { ProviderTextAdapter } from './src/core/workflow/provider-text';
     export { saveGenerationConfig } from './src/core/generation-config';
     export { planPuleAction } from './src/core/plan-pule';
+    export { planQishuiStudioAction } from './src/core/plan-qishui-studio';
+    export { saveQishuiStudioSettings, listQishuiStyles, saveQishuiStyle } from './src/core/qishui-studio';
     export { createPlanPuleRunner } from './src/main/plan-pule';
     export { preparePlanDownloads, setDownloadDirectory } from './src/core/download-archive';
     export { CenterStore } from './src/core/plan-center/storage';
@@ -40,7 +42,8 @@ const { Repository, PlanCenterService, LyricWritingService, saveAccountLocalArti
   tickPlanCenter, planPuleAction, createPlanPuleRunner, preparePlanDownloads, setDownloadDirectory,
   CenterStore, planFanqieAction, planFanqieJobs, createPlanFanqiePublisher, readWorkflowPublication, recordWorkflowQishuiSubmission,
   syncWorkflowPublications, workflowQishuiScope, resolveFanqieWork, tickPlanLyrics, callPublicationTasks, tickPublicationTasks,
-  coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox } = compiled.exports;
+  coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox, planQishuiStudioAction, saveQishuiStudioSettings,
+  listQishuiStyles, saveQishuiStyle } = compiled.exports;
 
 function fixture(t, { secondSinger, instrumental = false, vocalGender = "female", configure = true, archive = true, root } = {}) {
   const repo = new Repository(":memory:");
@@ -104,6 +107,350 @@ function updateArtist(x) {
   });
 }
 
+function qishuiFixture(x, withLyrics = false, songType = "instrumental", promptOverride, studioFields = {}, configureStyles) {
+  const accountId = randomUUID(), promptTemplateId = randomUUID();
+  x.repo.save("accounts", { id: accountId, name: "汽水账号", provider: "qishui" });
+  x.repo.save("promptTemplates", { id: promptTemplateId, name: "汽水音乐提示词", revision: 1, content: "舒缓合成器与留白" });
+  const settings = saveQishuiStudioSettings(x.repo, {
+    accountId, promptTemplateId, songType, region: "mainland", artistLink: "none", voice: "female",
+  });
+  const style = configureStyles?.(settings);
+  const { routing, ...draft } = x.draft;
+  const node = "music:qishui_studio";
+  const plan = x.rpc("save", { expectedRevision: null, plan: {
+    ...draft, artistId: "", ...(withLyrics && { routing }), music: { route: "manual" },
+    outputs: { lyrics: withLyrics, cover: false, music: true },
+    workflow: { accountId, platform: "qishui", graph: withLyrics
+      ? { nodes: ["lyrics", node], edges: [{ from: "lyrics", to: node }] }
+      : { nodes: [node], edges: [] },
+      qishuiStudio: { creationMode: withLyrics ? "professional" : "inspiration",
+        ...(promptOverride && { promptTemplateId: promptOverride }),
+        ...(style && { styleTemplateId: style.id }),
+        inspiration: withLyrics ? "" : "雨后的街巷", style: withLyrics ? "旧风格" : "", lyrics: withLyrics ? "旧歌词" : "", ...studioFields },
+      mode: "musician", inspiration: "", maxRewrites: 0 },
+  } });
+  const run = x.rpc("run", { ...x.startInput(plan), confirmGeneration: true });
+  const action = (method, raw = {}) => planQishuiStudioAction(x.studio, "qishuiStudio" + method, raw);
+  return { plan, run, settings, action };
+}
+
+test("Qishui plans with old authorization settings can start without edits", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { plan, run, action } = qishuiFixture(x);
+  assert.equal(x.rpc("preview", { id: plan.id }).summary.routeIssue, undefined);
+  assert.ok(action("Jobs").some(job => job.runId === run.id));
+  const legacyPlan = x.rpc("save", { expectedRevision: null, plan: {
+    ...plan, id: randomUUID(), workflow: { ...plan.workflow,
+      qishuiStudio: { ...plan.workflow.qishuiStudio, autoAuthorize: false } },
+  } });
+  assert.equal(x.rpc("preview", { id: legacyPlan.id }).summary.routeIssue, undefined);
+  const legacyRun = x.rpc("run", { ...x.startInput(legacyPlan), confirmGeneration: true });
+  assert.ok(action("Jobs").some(job => job.runId === legacyRun.id));
+});
+
+test("Qishui named styles preserve the account default and freeze selected settings for an active run", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const distinctPrompt = { id: randomUUID(), name: "夜间提示词", revision: 1, content: "合成器低音与安静的夜色" };
+  x.repo.save("promptTemplates", distinctPrompt);
+  let savedStyle;
+  const { plan, settings, action } = qishuiFixture(x, false, "instrumental", undefined, {}, defaults => {
+    assert.equal(listQishuiStyles(x.repo, defaults.accountId)[0].name, "汽水音乐提示词");
+    savedStyle = saveQishuiStyle(x.repo, { ...defaults, name: "夜间风格", region: "china", promptTemplateId: distinctPrompt.id });
+    assert.deepEqual(listQishuiStyles(x.repo, defaults.accountId).map(row => row.name), ["汽水音乐提示词", "夜间风格"]);
+    return savedStyle;
+  });
+  saveQishuiStyle(x.repo, { ...settings, templateId: savedStyle.id, name: "夜间风格", region: "global" });
+  assert.equal(listQishuiStyles(x.repo, settings.accountId)[0].settings.region, "mainland");
+  const [job] = action("Jobs");
+  assert.equal(job.settings.promptTemplateId, distinctPrompt.id);
+  assert.equal(job.settings.region, "china");
+  const accountId = randomUUID();
+  x.repo.save("accounts", { id: accountId, provider: "qishui", name: "另一个汽水账号" });
+  assert.throws(() => saveQishuiStyle(x.repo, { ...settings, accountId, templateId: savedStyle.id, name: "其他模版" }), /QISHUI_STYLE_REQUIRED/);
+  assert.equal(saveQishuiStyle(x.repo, { ...settings, accountId, name: "其他模版" }).isDefault, true);
+  assert.deepEqual(listQishuiStyles(x.repo, accountId).map(row => row.name), ["其他模版"]);
+  const saveForOtherAccount = selection => x.rpc("save", { expectedRevision: null, plan: { ...plan, id: randomUUID(),
+    workflow: { ...plan.workflow, accountId, qishuiStudioSnapshot: undefined,
+      qishuiStudio: { ...plan.workflow.qishuiStudio, styleTemplateId: undefined, ...selection } },
+  } });
+  assert.throws(() => saveForOtherAccount({ styleTemplateId: savedStyle.id }), /QISHUI_STYLE_REQUIRED/);
+  assert.throws(() => saveForOtherAccount({ promptTemplateId: distinctPrompt.id }), /QISHUI_STYLE_REQUIRED/);
+  const legacy = { ...plan, id: randomUUID(), workflow: { ...plan.workflow, accountId, qishuiStudioSnapshot: undefined,
+    qishuiStudio: { ...plan.workflow.qishuiStudio, styleTemplateId: undefined, promptTemplateId: distinctPrompt.id } } };
+  new CenterStore(x.repo).put("plan", legacy);
+  assert.equal(x.rpc("preview", { id: legacy.id }).summary.routeIssue, "QISHUI_STYLE_REQUIRED");
+});
+
+function recordLyricReply(service, request, content) {
+  return service.record({ id: request.jobId, operationId: request.operationId, result: {
+    operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
+    providerRequestId: "fixture-" + request.operationId, providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
+    usage: { promptTokens: 18, completionTokens: 18, cachedTokens: 0 },
+    content: JSON.stringify(content),
+    status: "complete", reason: null,
+  } });
+}
+
+function finishQishuiLyrics(x, lyrics, prompt = "舒缓合成器与留白", optimizedLyrics = lyrics) {
+  tickPlanCenter(x.studio);
+  const { id } = x.lyrics.ready()[0];
+  const request = x.lyrics.claim(id);
+  assert.ok(request.messages[1].content.startsWith(prompt));
+  const drafted = recordLyricReply(x.lyrics, request, { style: "柔和的合成器",
+    ...(lyrics ? { language: "中文", lyrics } : {}) });
+  assert.equal(drafted.phase, lyrics ? "score" : "title");
+  tickPlanCenter(x.studio);
+  const [stage] = x.center.list().stageAttempts.filter(attempt => attempt.stage === "lyric_write" && attempt.externalTaskId === id);
+  assert.equal(stage.reason, lyrics ? "LYRIC_OPTIMIZING_AND_SCORING" : "LYRIC_GENERATING_TITLES");
+  if (lyrics) {
+    const review = x.lyrics.claim(id);
+    assert.ok(review.messages[1].content.includes(lyrics));
+    const reviewed = recordLyricReply(x.lyrics, review, { analysis: "调整断句", lyrics: optimizedLyrics, score: 67 });
+    assert.equal(reviewed.phase, "title");
+  }
+  const naming = x.lyrics.claim(id);
+  if (lyrics) assert.ok(naming.messages[1].content.includes(optimizedLyrics));
+  else assert.doesNotMatch(naming.messages[1].content, /优化后的歌词/u);
+  const result = recordLyricReply(x.lyrics, naming, { title: "晨雾微光", alternateTitle: "远处空庭" });
+  assert.equal(result.state, "complete");
+  tickPlanCenter(x.studio);
+  return result;
+}
+
+test("Qishui Studio plan retries polling with one request and advances only after review receipt", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { run, settings, action } = qishuiFixture(x);
+  saveQishuiStudioSettings(x.repo, { ...settings, region: "global" });
+  const [first] = action("Jobs");
+  assert.equal(first.settings.region, "mainland");
+  assert.equal(first.input.inspiration, "雨后的街巷");
+  assert.deepEqual(action("Jobs"), [first]);
+  const status = { requestId: first.input.requestId, step: "reviewing-authorization", state: "authorization", terms: "fixture terms" };
+  action("Record", { runId: run.id, status });
+  const pending = x.rpc("runDetail", { runId: run.id });
+  assert.equal(pending.stageAttempts[0].reason, "QISHUI_STUDIO_AUTHORIZATION_REQUIRED");
+  assert.equal(JSON.stringify(pending).includes("fixture terms"), false);
+  assert.deepEqual(action("Jobs"), [first]);
+  action("Record", { runId: run.id, status: { ...status, state: "completed", step: "in-review", title: "雨后街巷" } });
+  const [second] = action("Jobs");
+  assert.notEqual(second.input.requestId, first.input.requestId);
+  x.rpc("stop", { runId: run.id });
+  assert.equal(action("Check", { runId: run.id, requestId: second.input.requestId }), false);
+  assert.deepEqual(action("Jobs"), []);
+});
+
+test("Qishui retries an unavailable model from the completed lyrics without starting the next song", t => {
+  const x = fixture(t, { archive: false });
+  const { run, action } = qishuiFixture(x, true, "vocal", undefined, { model: "Sway v5.5" });
+  const lyrics = "晨雾散去，我走过空庭";
+  finishQishuiLyrics(x, lyrics);
+  const [first] = action("Jobs");
+  assert.equal(first.input.lyrics, lyrics);
+  action("Record", { runId: run.id, status: { requestId: first.input.requestId,
+    state: "failed", step: "filling-creation", reason: "QISHUI_STUDIO_MODEL_UNAVAILABLE" } });
+  const before = x.rpc("runDetail", { runId: run.id });
+  assert.equal(before.run.state, "failed");
+  assert.deepEqual(before.items.map(item => item.state), ["failed", "stopped"]);
+  assert.deepEqual(action("Jobs"), []);
+  x.rpc("retry", { attemptId: before.stageAttempts.find(stage => stage.stage === "music_submit").id });
+  const [retried] = action("Jobs");
+  assert.notEqual(retried.input.requestId, first.input.requestId);
+  assert.equal(retried.input.model, first.input.model);
+  assert.equal(retried.input.lyrics, lyrics);
+  assert.deepEqual(x.rpc("runDetail", { runId: run.id }).stageAttempts.filter(stage => stage.stage === "lyric_write"),
+    before.stageAttempts.filter(stage => stage.stage === "lyric_write"));
+});
+
+test("Qishui requests page cleanup only after the last review receipt is recorded", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { run, action } = qishuiFixture(x);
+  const [first] = action("Jobs");
+  const progress = { state: "completed", step: "in-review", title: "审核中作品" };
+  const firstRecord = action("Record", { runId: run.id, status: { ...progress, requestId: first.input.requestId } });
+  assert.equal(firstRecord.planCompleted, false);
+  const [last] = action("Jobs");
+  const lastRecord = action("Record", { runId: run.id, status: { ...progress, requestId: last.input.requestId } });
+  assert.equal(lastRecord.planCompleted, true);
+  assert.equal(x.rpc("runDetail", { runId: run.id }).run.state, "completed");
+});
+
+test("Qishui stops later songs on an authorization error and preserves the unknown result", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  x.draft.count = 3;
+  const { plan, run, action } = qishuiFixture(x);
+  const [first] = action("Jobs");
+  action("Record", { runId: run.id, status: { requestId: first.input.requestId,
+    state: "completed", step: "in-review", title: "已发行的第一首" } });
+  const [second] = action("Jobs");
+  const reason = "QISHUI_AUTHORIZATION_UNVERIFIED";
+  const screenshotId = randomUUID();
+  action("Record", { runId: run.id, status: { requestId: second.input.requestId,
+    state: "unknown", step: "filling-release", title: "待核对的第二首", reason, screenshotId } });
+  tickPlanCenter(x.studio);
+  const detail = x.rpc("runDetail", { runId: run.id });
+  assert.equal(detail.run.state, "failed");
+  assert.equal(detail.run.reason, reason);
+  assert.equal(detail.run.lastFailureReason, reason);
+  assert.deepEqual(detail.items.map(item => item.state), ["completed", "unknown", "stopped"]);
+  assert.equal(detail.stageAttempts.length, 2);
+  const failure = detail.stageAttempts.find(attempt => attempt.externalTaskId === second.input.requestId);
+  assert.equal(failure.state, "unknown");
+  assert.equal(failure.result.screenshotId, screenshotId);
+  assert.equal(action("Check", { runId: run.id, requestId: second.input.requestId }), false);
+  assert.deepEqual(action("Jobs"), []);
+  assert.throws(() => x.rpc("retry", { attemptId: failure.id }), /RECONCILE_REQUIRED/);
+
+  const next = x.rpc("run", { ...x.startInput(plan), confirmGeneration: true });
+  const [job] = action("Jobs");
+  assert.equal(job.runId, next.id);
+  assert.notEqual(job.input.requestId, second.input.requestId);
+});
+
+test("Qishui closes a previously blocked execution on restart without changing its receipt", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { run, action } = qishuiFixture(x);
+  action("Jobs");
+  const store = new CenterStore(x.repo);
+  const [attempt] = store.all("stage", { field: "runId", values: [run.id] });
+  const reason = "QISHUI_AUTHORIZATION_UNVERIFIED";
+  store.put("run", { ...store.get("run", run.id), state: "blocked", reason });
+  const receipt = store.put("stage", { ...attempt, state: "unknown", reason, result: { step: "filling-release" } });
+
+  const restart = new PlanCenterService(x.repo, x.center.options);
+  assert.equal(store.get("run", run.id).state, "failed");
+  assert.deepEqual(store.all("item", { field: "runId", values: [run.id] }).map(item => item.state), ["unknown", "stopped"]);
+  assert.deepEqual(store.get("stage", attempt.id), receipt);
+  assert.equal(restart.next({ runId: run.id }), null);
+});
+
+for (const songType of ["instrumental", "vocal"]) test(`Qishui Studio plan uses upstream outputs for ${songType} despite old overrides`, t => {
+  const x = fixture(t, { archive: false });
+  const chosenPrompt = songType === "vocal" ? {
+    id: randomUUID(), name: "计划专用引擎", revision: 2, content: "笛声与夜风",
+  } : undefined;
+  if (chosenPrompt) x.repo.save("promptTemplates", chosenPrompt);
+  const { plan, run, settings, action } = qishuiFixture(x, true, songType, chosenPrompt?.id, {}, defaults => {
+    if (chosenPrompt) saveQishuiStyle(x.repo, { ...defaults, name: "账号夜间风格", promptTemplateId: chosenPrompt.id });
+  });
+  const expectedPromptId = chosenPrompt?.id ?? settings.promptTemplateId;
+  assert.equal(plan.workflow.qishuiStudioSnapshot.promptTemplateId, expectedPromptId);
+  if (chosenPrompt) {
+    assert.equal(plan.workflow.qishuiStudio.promptTemplateId, undefined);
+    assert.ok(plan.workflow.qishuiStudio.styleTemplateId);
+    assert.equal(plan.workflow.qishuiStudioSnapshot.styleTemplateName, "账号夜间风格");
+    assert.deepEqual(run.snapshot.workflow.qishuiStudioSnapshot.prompt, chosenPrompt);
+    x.repo.save("promptTemplates", { ...chosenPrompt, revision: 3, content: "仅用于下一次执行" });
+    assert.equal(x.repo.get("settings", "qishui-studio:" + settings.accountId).value.promptTemplateId, settings.promptTemplateId);
+  }
+  assert.deepEqual(action("Jobs"), []);
+  tickPlanCenter(x.studio);
+  assert.equal(x.rpc("runDetail", { runId: run.id }).stageAttempts.find(row => row.stage === "lyric_write")?.reason,
+    "LYRIC_CREATING_DRAFT");
+  const lyrics = songType === "vocal" ? "晨雾散去，我走过空庭" : "";
+  finishQishuiLyrics(x, lyrics, chosenPrompt?.content);
+  const [job] = action("Jobs");
+  assert.equal(job.runId, run.id);
+  assert.equal(job.input.style, "柔和的合成器");
+  assert.equal(job.input.lyrics, lyrics);
+  assert.equal(job.settings.promptTemplateId, expectedPromptId);
+  assert.equal(job.promptEngine, chosenPrompt?.name ?? "汽水音乐提示词");
+});
+
+test("Qishui Studio plan saves selected upstream fields and freezes them for an existing execution", t => {
+  const x = fixture(t, { archive: false });
+  const inputs = { lyrics: "alternateTitle", style: "title" };
+  const { plan, run, action } = qishuiFixture(x, true, "vocal", undefined, { inputs });
+  assert.deepEqual(x.rpc("read", { id: plan.id }).workflow.qishuiStudio.inputs, inputs);
+  assert.deepEqual(run.snapshot.workflow.qishuiStudio.inputs, inputs);
+  const revised = { lyrics: "lyrics", style: "style" };
+  const saved = x.rpc("save", { expectedRevision: plan.revision, plan: { ...plan,
+    workflow: { ...plan.workflow, qishuiStudio: { ...plan.workflow.qishuiStudio, inputs: revised } },
+  } });
+  assert.deepEqual(saved.workflow.qishuiStudio.inputs, revised);
+  finishQishuiLyrics(x, "晨雾散去，我走过空庭");
+  const [job] = action("Jobs");
+  assert.equal(job.runId, run.id);
+  assert.equal(job.input.style, "晨雾微光");
+  assert.equal(job.input.lyrics, "远处空庭");
+  assert.equal(Object.hasOwn(job.input, "inputs"), false);
+});
+
+test("Qishui Studio plan preserves the selected original lyrics", t => {
+  const x = fixture(t, { archive: false });
+  const { action } = qishuiFixture(x, true, "vocal", undefined, { inputs: { lyrics: "lyrics", style: "alternateTitle" } });
+  const lyrics = "[Verse 1 | 中阮 | 弱]\n晨雾散去，我走过空庭~\n\n（收声）";
+  const optimized = lyrics.replace("散去，我走过", "散尽，我走进");
+  const result = finishQishuiLyrics(x, lyrics, undefined, optimized);
+  assert.equal(result.draft.review.score, 67);
+  const [job] = action("Jobs");
+  assert.equal(job.input.lyrics, optimized);
+  assert.equal(job.input.style, "远处空庭");
+});
+
+test("Qishui Studio plan uses its selected inspiration in inspiration mode", t => {
+  const x = fixture(t, { archive: false });
+  const { action } = qishuiFixture(x, true, "vocal", undefined, {
+    creationMode: "inspiration", inputs: { inspiration: "alternateTitle" },
+  });
+  const result = finishQishuiLyrics(x, "");
+  assert.equal(result.draft.review, undefined);
+  const [job] = action("Jobs");
+  assert.equal(job.input.inspiration, "远处空庭");
+  assert.equal(job.input.style, "");
+  assert.equal(job.input.lyrics, "");
+});
+
+test("Qishui inspiration can explicitly use a reviewed lyric as its prompt", t => {
+  const x = fixture(t, { archive: false });
+  const { action } = qishuiFixture(x, true, "vocal", undefined, {
+    creationMode: "inspiration", inputs: { inspiration: "lyrics" },
+  });
+  const original = "[主歌 | 弱]\n晨雾散去，你走过空庭~";
+  const optimized = original.replace("走过", "走向");
+  finishQishuiLyrics(x, original, undefined, optimized);
+  const [job] = action("Jobs");
+  assert.equal(job.input.inspiration, optimized);
+  assert.equal(job.input.lyrics, "");
+});
+
+test("Qishui Studio plan uses its selected instrumental style and reserves room for the suffix", t => {
+  const x = fixture(t, { archive: false });
+  const { run, action } = qishuiFixture(x, true, "instrumental", undefined, { inputs: { style: "style" } });
+  finishQishuiLyrics(x, "");
+  const store = new CenterStore(x.repo);
+  const [item] = store.all("item", { field: "runId", values: [run.id] });
+  const longStyle = "长".repeat(1000);
+  store.put("item", { ...item, material: { ...item.material, musicPrompt: longStyle } });
+  const [job] = action("Jobs");
+  assert.equal(job.input.style, longStyle.slice(0, 1000 - "\n纯音乐，无人声、无歌词。".length));
+  assert.equal(job.input.lyrics, "");
+});
+
+test("Qishui Studio plan rejects explicit incomplete mappings and instrumental lyrics at save", t => {
+  const x = fixture(t, { archive: false });
+  assert.throws(() => qishuiFixture(x, true, "vocal", undefined, { inputs: { style: "style" } }),
+    /^Error: QISHUI_STUDIO_PLAN_INPUT_INVALID$/);
+  assert.throws(() => qishuiFixture(x, true, "instrumental", undefined, { inputs: { style: "lyrics" } }),
+    /^Error: QISHUI_STUDIO_PLAN_INPUT_INVALID$/);
+  const store = new CenterStore(x.repo);
+  assert.deepEqual(store.all("plan"), []);
+  assert.deepEqual(store.all("run"), []);
+  assert.deepEqual(x.lyrics.ready(), []);
+});
+
+test("Qishui Studio plan reports a missing selected output without dispatching music", t => {
+  const x = fixture(t, { archive: false });
+  const { run, action } = qishuiFixture(x, true, "instrumental", undefined, { inputs: { style: "alternateTitle" } });
+  finishQishuiLyrics(x, "");
+  const store = new CenterStore(x.repo);
+  const [item] = store.all("item", { field: "runId", values: [run.id] });
+  store.put("item", { ...item, material: { ...item.material, alternateTitle: "" } });
+  assert.deepEqual(action("Jobs"), []);
+  const attempt = x.rpc("runDetail", { runId: run.id }).stageAttempts.find(stage => stage.stage === "music_submit");
+  assert.equal(attempt.reason, "QISHUI_STUDIO_PLAN_INPUT_INVALID");
+  assert.equal(attempt.externalTaskId, undefined);
+});
+
 test("a workflow plan accepts one hundred rounds on creation and update and schedules each round", t => {
   const x = fixture(t);
   const save = (count, expectedRevision) => x.rpc("save", { plan: { ...x.draft, count }, expectedRevision });
@@ -156,7 +503,7 @@ test("artist edits refresh old plan projections and new confirmed runs without r
   assert.equal(x.rpc("preview", { id: plan.id }).summary.routeIssue, "WORKFLOW_ARTIST_CHANGED");
 });
 
-test("artist edits preserve the first task plan's lyric prompt while the queued plan freezes the new profile", t => {
+test("a template-only edit preserves an active task run and updates the next queued plan", t => {
   const temp = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(temp, "rainfall-artist-sync-"));
   t.after(() => {
@@ -183,7 +530,8 @@ test("artist edits preserve the first task plan's lyric prompt while the queued 
   const [oldLink] = history().linked;
   assert.equal(oldLink.planId, first.id);
   assert.equal(history().linked.length, 1);
-  const updated = updateArtist(x);
+  const updated = { ...originalTemplate, revision: 2, content: "新版作词上下文" };
+  x.repo.save("promptTemplates", updated);
 
   tickPlanCenter(x.studio);
   const jobs = x.lyrics.ready();
@@ -191,7 +539,7 @@ test("artist edits preserve the first task plan's lyric prompt while the queued 
   const request = x.lyrics.claim(jobs[0].id);
   const prompt = JSON.stringify(request.messages);
   assert.match(prompt, /原版作词上下文/u);
-  assert.doesNotMatch(prompt, /新版作词上下文|新版词作者|新版歌手甲/u);
+  assert.doesNotMatch(prompt, /新版作词上下文/u);
   const oldRun = x.rpc("runDetail", { runId: oldLink.id }).run;
   assert.equal(oldRun.snapshot.workflowSnapshot.secondSinger.name, "原歌手乙");
   assert.equal(oldRun.snapshot.workflowSnapshot.artist.gender, "female");
@@ -203,9 +551,10 @@ test("artist edits preserve the first task plan's lyric prompt while the queued 
   const [, tailLink] = history().linked;
   assert.equal(tailLink?.planId, tail.id);
   const newRun = x.rpc("runDetail", { runId: tailLink.id }).run;
-  assert.equal(newRun.snapshot.artistSnapshot.revision, updated.revision);
-  assert.equal(newRun.snapshot.workflowSnapshot.artist.gender, "male");
-  assert.equal(newRun.snapshot.workflowSnapshot.template.id, updated.promptTemplateId);
+  assert.equal(newRun.snapshot.artistSnapshot.revision, oldRun.snapshot.artistSnapshot.revision);
+  assert.equal(newRun.snapshot.workflowSnapshot.artist.gender, oldRun.snapshot.workflowSnapshot.artist.gender);
+  assert.equal(newRun.snapshot.workflowSnapshot.template.id, updated.id);
+  assert.equal(newRun.snapshot.workflowSnapshot.template.revision, updated.revision);
   tickPlanCenter(x.studio);
   const [newJob] = x.lyrics.ready();
   assert.match(JSON.stringify(x.lyrics.claim(newJob.id).messages), /新版作词上下文/u);
@@ -221,6 +570,24 @@ test("artist edits refresh an enabled legacy definition when its scheduled run s
   assert.equal(scheduled.source, "scheduled");
   assert.equal(scheduled.snapshot.artistSnapshot.revision, updated.revision);
   assert.equal(scheduled.snapshot.workflowSnapshot.artist.singer, updated.profile.singer);
+});
+
+test("a scheduled plan uses the latest template without resaving the definition", t => {
+  const x = fixture(t);
+  const prompt = { id: randomUUID(), revision: 1, name: "国风技法随机结构", content: "原版模板正文" };
+  x.repo.save("promptTemplates", prompt);
+  x.repo.save("accountLocalArtists", { ...x.artist, promptTemplateId: prompt.id });
+  const plan = x.rpc("save", { plan: x.draft, expectedRevision: null });
+  const store = new CenterStore(x.repo);
+  store.put("plan", { ...plan, enabled: true, schedule: { kind: "daily", localTime: "15:01" } });
+  x.repo.save("promptTemplates", { ...prompt, revision: 2, name: "优化后的国风模板", content: "新版模板正文" });
+  x.advance(60_000);
+  const [scheduled] = x.center.tick().runs;
+  assert.equal(scheduled.source, "scheduled");
+  assert.deepEqual(scheduled.snapshot.workflowSnapshot.template, {
+    id: prompt.id, revision: 2, name: "优化后的国风模板", content: "新版模板正文",
+  });
+  assert.equal(store.get("plan", plan.id).workflowSnapshot.template.revision, 1);
 });
 
 for (const instrumental of [false, true]) test(`artist voice changes adapt saved Suno inputs from ${instrumental ? "instrumental to vocal" : "vocal to instrumental and back"}`, t => {
@@ -405,232 +772,112 @@ test("a direct text node cannot silently execute a different provider and invali
   assert.equal(center.list().runs.length, 0);
 });
 
-for (const legacy of [false, true]) test(legacy
-  ? "an older rejected lyric plan can adopt its best draft without a new text request"
-  : "a lyric plan uses its saved target and passes the highest score downstream after the rewrite limit", t => {
-  const { center, repo, draft, artist, rpc, startInput, studio, lyrics } = fixture(t);
+function planLyricFixture(x, overrides = {}) {
+  const plan = x.rpc("save", { plan: { ...x.draft, count: 1, ...overrides }, expectedRevision: null });
+  const run = x.rpc("run", { ...x.startInput(plan), confirmGeneration: true });
+  const store = new CenterStore(x.repo);
+  const item = store.all("item", { field: "runId", values: [run.id] })[0];
+  const tick = () => {
+    const next = x.center.next({ runId: run.id, itemId: item.id });
+    if (next?.stage === "lyric_write") tickPlanLyrics(x.studio, run, item, next);
+  };
+  const stages = () => store.stagesForRunItem(run.id, item.id);
+  const claim = () => x.lyrics.claim(x.lyrics.ready()[0].id);
+  const reply = (request, output) => recordLyricReply(x.lyrics, request, output);
+  return { plan, run, store, item, tick, stages, claim, reply };
+}
+
+test("a vocal plan advances after one complete review even when its saved target was higher", t => {
+  const x = fixture(t);
   const templateId = randomUUID();
   const template = "60–80 年代普通话苦情歌，简体中文歌词，编曲采用台湾时期的特色。";
-  repo.save("promptTemplates", { id: templateId, revision: 1, name: "国语苦情", content: template });
-  repo.save("accountLocalArtists", { ...artist, promptTemplateId: templateId, defaults: { ...artist.defaults, language: "中文" } });
-  const workflow = { ...draft.workflow, maxRewrites: 2, ...(legacy ? {} : { targetScore: 93 }) };
-  const plan = rpc("save", { plan: { ...draft, workflow }, expectedRevision: null });
-  assert.equal(rpc("read", { id: plan.id }).workflow.targetScore, workflow.targetScore);
-  const run = rpc("run", { ...startInput(plan), confirmGeneration: true });
-  assert.equal(run.snapshot.workflow.targetScore, workflow.targetScore);
-  const tick = () => {
-    const next = center.next({ runId: run.id });
-    if (next?.stage === "lyric_write") tickPlanLyrics(studio, run, center.list().items.find(item => item.id === next.itemId), next);
-  };
-  const claim = () => lyrics.claim(lyrics.ready()[0].id);
-  const record = (request, output) => lyrics.record({ id: request.jobId, operationId: request.operationId, result: {
-    operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
-    providerRequestId: request.operationId, providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
-    usage: { promptTokens: 30, completionTokens: 30, cachedTokens: 0 }, content: JSON.stringify(output), status: "complete", reason: null,
-  } });
-  const review = (score, findings) => {
-    const request = claim();
-    assert.equal(request.phase, "score");
-    const input = JSON.parse(request.messages[1].content);
-    assert.equal(input.creativeBrief.promptTemplate, template);
-    assert.equal(input.creativeBrief.musician.language, "中文");
-    return record(request, { revisionId: request.revisionId, score, languageMatches: true, findings: [findings] });
-  };
+  x.repo.save("promptTemplates", { id: templateId, revision: 1, name: "国语苦情", content: template });
+  x.repo.save("accountLocalArtists", { ...x.artist, promptTemplateId: templateId });
+  const { run, store, item, tick, stages, claim, reply } = planLyricFixture(x, {
+    workflow: { ...x.draft.workflow, mode: "inspiration", inspiration: "站台等人", maxRewrites: 2, targetScore: 93 },
+  });
+  assert.equal(run.snapshot.workflow.targetScore, 93);
   tick();
-  if (legacy) {
-    const { targetScore, useLyricRubric, ...oldJob } = repo.get("lyricJobs", lyrics.ready()[0].id);
-    repo.save("lyricJobs", oldJob);
-  }
-  const original = "我沿着灯影走到站台";
-  const start = record(claim(), { title: "灯影", alternateTitle: "一个人的站台", language: "中文", style: "Taiwanese ballad", lyrics: original });
-  review(78, "把停顿放在短句末尾");
-  const rewrite = claim();
-  assert.equal(rewrite.phase, "rewrite");
-  assert.equal(JSON.parse(rewrite.messages[1].content).creativeBrief.promptTemplate, template);
-  assert.equal(JSON.parse(rewrite.messages[1].content).targetScore, legacy ? 95 : 93);
-  const second = record(rewrite, { lyrics: "我一路走到老车站，停了半天没说话" });
-  review(72, "副歌的断句还不自然");
-  const anchored = claim();
-  const nextInput = JSON.parse(anchored.messages[1].content);
-  const base = legacy ? second.versions[1] : start.versions[0];
-  assert.equal(anchored.revisionId, base.id);
-  assert.equal(nextInput.lyrics, base.lyrics);
-  assert.equal(nextInput.previousScore, legacy ? 72 : 78);
-  assert.deepEqual(nextInput.findings, [legacy ? "副歌的断句还不自然" : "把停顿放在短句末尾"]);
-  record(anchored, { lyrics: "我在站台边把车票捏得发皱" });
-  const result = review(72, "句子仍然有点拗口");
+  const draft = claim();
+  const original = "[Verse 1 | 弱]\n我沿着灯影走到站台~";
+  const optimized = original.replace("走到", "来到");
+  assert.ok(draft.messages[1].content.startsWith(template));
+  assert.match(draft.messages[1].content, /站台等人/u);
+  reply(draft, { style: "台湾民谣", language: "中文", lyrics: original });
   tick();
-  const firstAttempt = center.list().stageAttempts[0];
-  if (legacy) {
-    assert.equal(result.state, "rejected");
-    assert.equal(firstAttempt.reason, "LYRIC_SCORE_BELOW_THRESHOLD");
-    assert.equal(center.next({ runId: run.id }).stage, "lyric_write");
-    assert.deepEqual(lyrics.ready(), []);
-    rpc("retry", { attemptId: firstAttempt.id });
-    tick();
-    tick();
-    assert.deepEqual(lyrics.read(result.id), result);
-    assert.equal(lyrics.read(center.list().stageAttempts.at(-1).externalTaskId).spentMicros, 0);
-  } else {
-    assert.equal(result.state, "complete");
-    assert.equal(firstAttempt.state, "succeeded");
-    assert.equal(center.list().stageAttempts.length, 1);
-  }
-  assert.deepEqual(lyrics.ready(), []);
-  assert.equal(center.next({ runId: run.id }).stage, "music_submit");
-  assert.equal(center.list().items[0].material.lyricVersionId, start.versions[0].id);
-  assert.equal(center.list().items[0].material.lyrics, original);
+  assert.equal(stages()[0].reason, "LYRIC_OPTIMIZING_AND_SCORING");
+  const review = claim();
+  assert.ok(review.messages[1].content.includes(original));
+  reply(review, { analysis: "调整歌词断句", score: 67, lyrics: optimized });
+  tick();
+  assert.equal(stages()[0].reason, "LYRIC_GENERATING_TITLES");
+  const naming = claim();
+  assert.ok(naming.messages[1].content.includes(optimized));
+  const completed = reply(naming, { title: "站台的灯影", alternateTitle: "空座位旁等你" });
+  assert.deepEqual(completed.draft.review, { analysis: "调整歌词断句", score: 67 });
+  tick();
+  assert.deepEqual(stages().map(stage => stage.state), ["succeeded"]);
+  assert.equal(x.center.next({ runId: run.id }).stage, "music_submit");
+  assert.equal(store.get("item", item.id).material.lyrics, optimized);
+  assert.equal(x.lyrics.ready().length, 0);
 });
 
-test("a plan blocked on a legacy invalid review can score its saved draft in the same run", t => {
-  const { center, repo, draft, rpc, startInput, studio, lyrics } = fixture(t);
-  const plan = rpc("save", { plan: draft, expectedRevision: null });
-  const run = rpc("run", { ...startInput(plan), confirmGeneration: true });
-  const tick = () => {
-    const next = center.next({ runId: run.id });
-    if (next?.stage === "lyric_write") tickPlanLyrics(studio, run, center.list().items.find(item => item.id === next.itemId), next);
-  };
-  const claim = () => lyrics.claim(lyrics.ready()[0].id);
-  const record = (request, output) => lyrics.record({ id: request.jobId, operationId: request.operationId, result: {
-    operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
-    providerRequestId: request.operationId, providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
-    usage: { promptTokens: 100, completionTokens: 100, cachedTokens: 0 }, content: JSON.stringify(output), status: "complete", reason: null,
-  } });
+test("a plan resumes from its saved lyric after repeated malformed reviews", t => {
+  const x = fixture(t);
+  const { run, tick, stages, claim, reply } = planLyricFixture(x);
   tick();
-  const original = { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" };
-  const saved = record(claim(), original);
-  const invalid = record(claim(), { score: 90, languageMatches: true, findings: "评分意见未返回数组" });
-  const { reviewRevisionId, reviewIssue, ...legacy } = repo.get("lyricJobs", invalid.id);
-  repo.save("lyricJobs", legacy);
+  const original = { style: "民谣", language: "中文", lyrics: "雨落在窗边" };
+  const drafted = reply(claim(), original);
+  for (let count = 0; count < 2; count++) reply(claim(), { score: 90 });
   tick();
-  const [failed] = center.list().stageAttempts;
-  assert.equal(failed.reason, "LYRIC_REVIEW_INVALID");
-  assert.equal(center.list().runs[0].state, "blocked");
-  assert.deepEqual(lyrics.ready(), []);
-
-  rpc("retry", { attemptId: failed.id });
+  const [failed] = stages();
+  assert.equal(failed.reason, "LYRIC_REVIEW_RESPONSE_INVALID");
+  assert.equal(failed.result.lyricPhase, "score");
+  assert.equal(x.lyrics.ready().length, 0);
+  x.rpc("retry", { attemptId: failed.id });
   tick();
+  const resumed = claim();
+  assert.notEqual(resumed.jobId, drafted.id);
+  assert.ok(resumed.messages[1].content.includes(original.lyrics));
+  assert.ok(resumed.messages[1].content.includes(original.style));
+  reply(resumed, { analysis: "断句自然", score: 91, lyrics: original.lyrics });
+  reply(claim(), { title: "窗边下雨", alternateTitle: "屋檐下听雨" });
   tick();
-  assert.equal(lyrics.ready().length, 1);
-  const request = claim();
-  assert.equal(request.phase, "score");
-  assert.equal(request.revisionId, saved.versions[0].id);
-  assert.equal(JSON.parse(request.messages[1].content).lyrics, original.lyrics);
-  const reviewed = record(request, { score: 91, languageMatches: true, findings: ["断句自然"] });
-  assert.equal(reviewed.state, "complete");
-  assert.equal(reviewed.targetScore, saved.targetScore);
-  tick();
-  assert.equal(center.list().runs.length, 1);
-  const attempts = center.list().stageAttempts;
-  assert.deepEqual(attempts[0], failed);
-  assert.equal(attempts[1].state, "succeeded");
-  assert.equal(lyrics.read(invalid.id).spentMicros, invalid.spentMicros);
-  assert.equal(center.next({ runId: run.id }).stage, "music_submit");
-  assert.deepEqual(center.list().items[0].material, { source: "workflow", title: original.title, alternateTitle: original.alternateTitle,
-    lyrics: original.lyrics, musicPrompt: original.style, lyricJobId: reviewed.id, lyricVersionId: request.revisionId });
+  assert.deepEqual(stages()[0], failed);
+  assert.equal(stages()[1].state, "succeeded");
+  assert.equal(x.center.next({ runId: run.id }).stage, "music_submit");
 });
 
-for (const wrongRevision of [false, true]) test(`a plan ${wrongRevision ? "blocks a mismatched review" : "continues from its scored draft after an unusable review"}`, t => {
-  const { center, draft, rpc, startInput, studio, lyrics } = fixture(t);
-  const plan = rpc("save", { plan: { ...draft, count: 1, workflow: { ...draft.workflow, maxRewrites: 2 } }, expectedRevision: null });
-  const run = rpc("run", { ...startInput(plan), confirmGeneration: true });
-  const tick = () => {
-    const next = center.next({ runId: run.id });
-    assert.equal(next?.stage, "lyric_write");
-    tickPlanLyrics(studio, run, center.list().items[0], next);
-  };
-  tick();
-  const id = lyrics.ready()[0].id;
-  const record = (phase, output) => {
-    const request = lyrics.claim(id);
-    assert.equal(request.phase, phase);
-    return lyrics.record({ id, operationId: request.operationId, result: {
-      operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
-      providerRequestId: request.operationId, providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
-      usage: { promptTokens: 100, completionTokens: 100, cachedTokens: 0 }, content: JSON.stringify(output), status: "complete", reason: null,
-    } });
-  };
-  const original = { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" };
-  const initial = record("generate", original).versions[0];
-  const reviewed = record("score", { score: 85, languageMatches: true, findings: ["保留原来的副歌"] }).versions[0];
-  const firstRewrite = record("rewrite", { lyrics: "收起伞听见了门响" });
-  const malformed = { rubric: { styleFit: 17 }, languageMatches: true, findings: ["已检查风格"] };
-  const next = record("score", { ...malformed, ...(wrongRevision ? { revisionId: initial.id } : {}) });
-  assert.equal(next.reservedMicros, 0);
-  assert.deepEqual(next.versions[0], reviewed);
-  assert.equal(next.versions[1].review, null);
-  if (wrongRevision) {
-    assert.equal(next.state, "blocked");
-    assert.equal(next.reviewIssue, "revision");
-    tick();
-    assert.equal(center.list().stageAttempts[0].state, "failed");
-    return;
-  }
-  assert.equal(next.state, "ready");
-  assert.equal(next.phase, "rewrite");
-  assert.equal(next.rewrites, firstRewrite.rewrites);
-  assert.equal(next.versions[1].reviewIssue, "rubric");
-  tick();
-  assert.equal(center.list().stageAttempts[0].state, "waiting");
-  record("rewrite", { lyrics: "我撑着伞站在家门前" });
-  const final = record("score", malformed);
-  assert.equal(final.state, "complete");
-  assert.equal(final.rewrites, 2);
-  assert.equal(final.resultVersionId, initial.id);
-  assert.deepEqual(final.versions.slice(1).map(v => [v.review, v.reviewIssue]), [[null, "rubric"], [null, "rubric"]]);
-  assert.deepEqual(lyrics.ready(), []);
-  tick();
-  assert.equal(center.list().stageAttempts.length, 1);
-  assert.equal(center.list().stageAttempts[0].reason, "LYRIC_BEST_DRAFT_ADOPTED");
-  assert.equal(center.next({ runId: run.id }).stage, "music_submit");
-  assert.equal(center.list().items[0].material.lyrics, original.lyrics);
-  assert.equal(center.list().items[0].material.lyricVersionId, initial.id);
-});
-
-test("a plan blocked on an old rewrite response can retry from its saved 76-point draft", t => {
-  const { center, repo, draft, rpc, startInput, studio, lyrics } = fixture(t);
-  const plan = rpc("save", { plan: { ...draft, count: 1 }, expectedRevision: null });
-  const run = rpc("run", { ...startInput(plan), confirmGeneration: true });
-  const store = new CenterStore(repo);
+test("a plan resumes naming from its saved review without scanning unrelated executions", t => {
+  const x = fixture(t);
+  const { run, tick, stages, claim, reply } = planLyricFixture(x);
   const fullReads = [];
-  const prefixes = repo.settingsByPrefix.bind(repo);
-  const scopedReadCheck = t.mock.method(repo, "settingsByPrefix", (prefix, filter) => {
+  const prefixes = x.repo.settingsByPrefix.bind(x.repo);
+  const scopedReadCheck = t.mock.method(x.repo, "settingsByPrefix", (prefix, filter) => {
     if (!filter && /^plan-center:(plan|run|item|stage|publish|album|occurrence):$/.test(prefix)) fullReads.push(prefix);
     return prefixes(prefix, filter);
   });
-  const tick = () => {
-    const next = center.next({ runId: run.id });
-    if (next?.stage === "lyric_write") tickPlanLyrics(studio, run, store.get("item", next.itemId), next);
-  };
-  const claim = () => lyrics.claim(lyrics.ready()[0].id);
-  const record = (request, output) => lyrics.record({ id: request.jobId, operationId: request.operationId, result: {
-    operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
-    providerRequestId: request.operationId, providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
-    usage: { promptTokens: 100, completionTokens: 100, cachedTokens: 0 }, content: JSON.stringify(output), status: "complete", reason: null,
-  } });
   tick();
-  const original = { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" };
-  record(claim(), original);
-  const scored = record(claim(), { score: 76, languageMatches: true, findings: ["保留副歌"] });
-  const old = repo.get("lyricJobs", scored.id);
-  repo.save("lyricJobs", { ...old, state: "blocked", reason: "TEXT_RESPONSE_METADATA_INVALID" });
+  const original = { style: "民谣", language: "中文", lyrics: "雨落在窗边" };
+  reply(claim(), original);
+  const scored = reply(claim(), { score: 76, analysis: "调整副歌", lyrics: "雨滴拍着窗沿" });
+  const old = x.repo.get("lyricJobs", scored.id);
+  x.repo.save("lyricJobs", { ...old, state: "blocked", reason: "TEXT_RESPONSE_METADATA_INVALID" });
   tick();
-  const [failed] = store.stagesForRunItem(run.id, center.next({ runId: run.id }).itemId);
-  assert.equal(failed.reason, "TEXT_RESPONSE_METADATA_INVALID");
-  rpc("retry", { attemptId: failed.id });
+  const [failed] = stages();
+  assert.equal(failed.result.lyricPhase, "title");
+  x.rpc("retry", { attemptId: failed.id });
   tick();
   const resumed = claim();
-  assert.equal(resumed.phase, "rewrite");
-  assert.equal(resumed.revisionId, scored.versions[0].id);
-  assert.equal(JSON.parse(resumed.messages[1].content).lyrics, original.lyrics);
-  record(resumed, { lyrics: "我撑着伞站在家门前" });
-  record(claim(), { score: 96, languageMatches: true, findings: ["动作与气口清楚"] });
+  assert.match(resumed.messages[1].content, /\[优化后的歌词\]\n雨滴拍着窗沿/u);
+  const completed = reply(resumed, { title: "雨滴拍窗沿", alternateTitle: "雨还没有停" });
+  assert.deepEqual(completed.draft.review, scored.draft.review);
   tick();
   scopedReadCheck.mock.restore();
-  assert.equal(center.next({ runId: run.id }).stage, "music_submit");
-  assert.deepEqual(center.list().stageAttempts[0], failed);
-  assert.equal(lyrics.read(scored.id).spentMicros, scored.spentMicros);
-  assert.deepEqual(fullReads, [], "lyric wait, retry and completion read only the current plan item");
+  assert.equal(x.center.next({ runId: run.id }).stage, "music_submit");
+  assert.deepEqual(stages()[0], failed);
+  assert.equal(x.lyrics.read(scored.id).spentMicros, scored.spentMicros);
+  assert.deepEqual(fullReads, []);
 });
 
 function publicationFixture(t, { viaTask = false, legacyChoice, fanqieBatch, unbound = false } = {}) {
@@ -1004,7 +1251,8 @@ test("a graph can run through a separately authorized publication task, but a di
 });
 
 function musicFixture(t, { secondSinger, instrumental, vocalGender, count, graph, browser, cover = false,
-  sunoCn = false, taskOwned = false, query, taskWithTail = false, downloadOriginalToFile, observeAssets }) {
+  sunoCn = false, sunoCreationMode = "custom", taskOwned = false, query, taskWithTail = false, downloadOriginalToFile, observeAssets,
+  inspiration = "", sunoLyricSource }) {
   const parent = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(parent, "rainfall-plan-fixture-"));
   t.after(() => {
@@ -1039,12 +1287,14 @@ function musicFixture(t, { secondSinger, instrumental, vocalGender, count, graph
     saveGenerationConfig(x.repo, { role: "music", profileId: null, expectedRevision: cover ? 3 : 2 });
     graph = { nodes: ["lyrics", "music:" + provider], edges: [{ from: "lyrics", to: "music:" + provider }] };
   }
-  const inputs = { title: "alternateTitle", alternateTitle: "title", style: "style", ...(instrumental ? {} : { lyrics: "lyrics" }) };
-  const browserWorkflow = sunoCn ? { browserMusic: { accountId: puleAccountId, provider: "suno_cn", inputs,
+  const writesLyrics = !instrumental && !(sunoCn && sunoCreationMode === "text" && !sunoLyricSource);
+  const inputs = { title: "alternateTitle", alternateTitle: "title", style: "style", ...(writesLyrics ? { lyrics: "lyrics" } : {}) };
+  const sunoInputs = sunoLyricSource ? { ...inputs, style: undefined, [sunoLyricSource]: "lyrics" } : inputs;
+  const browserWorkflow = sunoCn ? { browserMusic: { accountId: puleAccountId, provider: "suno_cn", creationMode: sunoCreationMode, inputs: sunoInputs,
     coverImage: { providerId: "doubao_image", profileId: imageId, modelId: "doubao-seedream-5-0-pro-260628" } } }
     : { pule: { accountId: puleAccountId, inputs } };
   const plan = x.rpc("save", { plan: { ...x.draft, count, outputs: { ...x.draft.outputs, cover },
-    ...(graph ? { workflow: { ...x.draft.workflow, graph, ...(puleAccountId ? { platform: "fanqie", ...browserWorkflow } : {}) } } : {}) }, expectedRevision: null });
+    ...(graph ? { workflow: { ...x.draft.workflow, graph, inspiration, ...(puleAccountId ? { platform: "fanqie", ...browserWorkflow } : {}) } } : {}) }, expectedRevision: null });
   let taskProgress, tail;
   if (taskWithTail) {
     tail = x.rpc("save", { plan: { ...plan, id: randomUUID(), title: "后续计划" }, expectedRevision: null });
@@ -1096,22 +1346,25 @@ function musicFixture(t, { secondSinger, instrumental, vocalGender, count, graph
     const jobs = x.lyrics.ready();
     assert.equal(jobs.length, 1);
     const { id } = jobs[0];
-    const record = (request, output) => x.lyrics.record({ id, operationId: request.operationId, result: {
-      operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
-      providerRequestId: "fixture", providerModel: x.modelId, finishReason: "stop", httpStatus: 200,
-      usage: { promptTokens: 18, completionTokens: 18, cachedTokens: 0 }, content: JSON.stringify(output), status: "complete", reason: null,
-    } });
-    const version = { title: "窗灯 " + n, alternateTitle: "夜归 " + n, style,
-      ...(instrumental ? {} : { language: "中文", lyrics: words }) };
+    const record = (request, output) => recordLyricReply(x.lyrics, request, output);
     const request = x.lyrics.claim(id);
-    const result = record(request, version);
-    if (!instrumental && result.state === "ready") record(x.lyrics.claim(id), { revisionId: result.versions[0].id, score: 98, languageMatches: true, findings: ["气口自然"] });
+    const draft = { style, ...(writesLyrics ? { language: "中文", lyrics: words } : {}) };
+    let result = record(request, draft);
+    for (let retry = 0; retry < 2 && result.state === "ready" && result.phase === "generate"; retry++)
+      result = record(x.lyrics.claim(id), draft);
+    if (result.state === "ready" && result.phase === "score") {
+      result = record(x.lyrics.claim(id), { analysis: "气口自然", lyrics: words, score: 98 });
+    }
+    if (result.state === "ready" && result.phase === "title") {
+      record(x.lyrics.claim(id), { title: "窗灯 " + n, alternateTitle: "夜归 " + n });
+    }
     tick();
     return request;
   };
   let runner = makeRunner();
   return { ...x, plan, run, tail, taskProgress, directory, calls, downloads, fixtureErrors, tick, writeLyrics, puleAccountId,
     pump: () => runner.pump(), restartRunner: () => { runner = makeRunner(); },
+    importOriginalSunoWav: (id, choose) => runner.importOriginalSunoWav(id, choose),
     originals: ready => { originalsReady = ready; }, loseReceipt: () => { lostReceipt = true; } };
 }
 
@@ -1292,7 +1545,7 @@ test("Suno receipt checkpoints preserve verified rows and WAV hashes through the
   const basic = { trackingId: "suno-cn:" + requestId, songIds: [requestId + ":A", requestId + ":B"] };
   const sunoRows = [
     { title: "已改名 A", providerId: "fixture-a", createdAt: "2026-11-20 15:00" },
-    { title: "平台原名 B", providerId: "fixture-b" },
+    { title: "平台原名 B", createdAt: "2026-11-20 15:00:00 · 04:12", coverKey: "a".repeat(64) },
   ];
   const store = receipt => planPuleAction(x.studio, "checkpointSunoReceipt", { ...scope, attemptId, receipt });
   const saved = store({ ...basic, sunoRows, sunoWavs: { requestId, sha256: [checkpointHash("A"), null] } });
@@ -1303,10 +1556,12 @@ test("Suno receipt checkpoints preserve verified rows and WAV hashes through the
     /MUSIC_RECEIPT_INVALID/u);
   assert.throws(() => store({ ...basic, sunoRows: [{ ...sunoRows[0], providerId: "different-a" }, sunoRows[1]] }),
     /MUSIC_RECEIPT_INVALID/u);
+  assert.throws(() => store({ ...basic, sunoRows: [sunoRows[0], { ...sunoRows[1], coverKey: "b".repeat(64) }] }),
+    /MUSIC_RECEIPT_INVALID/u);
   assert.throws(() => store({ ...basic, sunoWavs: { requestId, sha256: ["3".repeat(64), null] } }),
     /MUSIC_RECEIPT_INVALID/u);
 
-  const renamed = { ...sunoRows[1], title: "已改名 B" };
+  const renamed = { ...sunoRows[1], title: "已改名 B", createdAt: "2026-11-20 15:00:00" };
   store({
     ...basic,
     sunoRows: [{ title: sunoRows[0].title, createdAt: sunoRows[0].createdAt }, renamed],
@@ -1429,9 +1684,94 @@ for (const complete of [true, false]) test(
       assert.equal(assets.reason, "SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING");
       assert.equal(work, undefined);
       assert.equal(fs.existsSync(path.join(folder, "A.wav")), true);
+      const userWav = path.join(x.studio.root, "exported-original-B.wav");
+      fs.writeFileSync(userWav, checkpointWave("B"));
+      assert.equal(await x.importOriginalSunoWav(assets.id, async () => null), false);
+      assert.equal(x.center.list().stageAttempts.find(row => row.id === assets.id).state, "failed");
+      await assert.rejects(x.importOriginalSunoWav(assets.id, async () => path.join(folder, "A.wav")),
+        /SUNO_CN_WAV_IMPORT_DUPLICATE/u);
+      assert.equal(fs.existsSync(path.join(folder, "B.wav")), false);
+      assert.equal(await x.importOriginalSunoWav(assets.id, async (version, title) => {
+        assert.deepEqual([version, title], ["B", "窗灯1"]);
+        return userWav;
+      }), true);
+      x.restartRunner();
+      x.advance();
+      await x.pump();
+      assert.equal(opened, 0);
+      const [recovered] = x.repo.all("works");
+      assert.deepEqual(recovered.providerSongIds, receipt.songIds);
+      assert.equal(x.repo.get("assets", recovered.assets.audio_A).sha256, checkpointHash("A"));
+      assert.equal(x.repo.get("assets", recovered.assets.audio_B).sha256, checkpointHash("B"));
+      assert.deepEqual(fs.readFileSync(userWav), checkpointWave("B"));
+      assert.equal(x.center.list().stageAttempts.filter(row => row.stage === "music_submit").length, 1);
     }
   },
 );
+
+test("Suno checkpoints live WAV downloads without a reopening identity and archives without another page visit", async t => {
+  let visits = 0;
+  const x = musicFixture(t, { count: 1, cover: true, sunoCn: true, secondSinger: { name: "歌手乙" },
+    browser: root => ({ stagingDirectory: path.join(root, "staging"),
+      async withTaskPage(_scope, _signal, run) { visits++; return run({}); },
+      async runSuno(_page, input, hooks, { prepareOnly, downloadPinnedRowsIfNeeded, versions }) {
+        assert.equal(prepareOnly && downloadPinnedRowsIfNeeded, true);
+        await hooks.beforeGeneration();
+        await hooks.beforeCharge("generation");
+        const ids = [input.requestId + ":A", input.requestId + ":B"];
+        await hooks.identify(ids);
+        for (const version of versions) {
+          const index = version === "A" ? 0 : 1;
+          await hooks.saveWave(version, ids[index], { async saveAs(file) { fs.writeFileSync(file, checkpointWave(version)); } },
+            index === 0 ? input.title : input.alternateTitle);
+        }
+      },
+    }),
+  });
+  x.tick();
+  x.writeLyrics(1);
+  await x.pump();
+  const submit = x.center.list().stageAttempts.find(row => row.stage === "music_submit");
+  assert.deepEqual(submit.result.sunoWavs.sha256, [checkpointHash("A"), checkpointHash("B")]);
+  assert.equal(submit.result.sunoRows, undefined);
+  x.restartRunner();
+  await x.pump();
+  assert.equal(visits, 1);
+  const [work] = x.repo.all("works");
+  assert.equal(x.repo.get("assets", work.assets.audio_B).sha256, checkpointHash("B"));
+});
+
+test("Suno missing WAV identity lets the next round finish before the task advances", async t => {
+  const submitted = [];
+  const x = musicFixture(t, { count: 2, cover: true, sunoCn: true, taskWithTail: true,
+    browser: root => ({ stagingDirectory: path.join(root, "staging"),
+      async withTaskPage(_scope, _signal, run) { return run({}); },
+      async runSuno(_page, input, hooks, { prepareOnly }) {
+        assert.equal(prepareOnly, true);
+        await hooks.beforeGeneration();
+        await hooks.beforeCharge("generation");
+        submitted.push(input.title);
+        await hooks.identify([input.requestId + ":A", input.requestId + ":B"]);
+      },
+    }),
+  });
+  x.tick();
+  x.writeLyrics(1);
+  await x.pump();
+  await x.pump();
+  assert.equal(x.center.list().items.find(item => item.ordinal === 1).reason, "SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING");
+  tickPublicationTasks(x.studio);
+  assert.equal(x.taskProgress().linked.length, 1);
+  assert.deepEqual(x.taskProgress().planFailures ?? [], []);
+  x.tick();
+  x.writeLyrics(2);
+  await x.pump();
+  await x.pump();
+  assert.deepEqual(submitted, ["夜归1", "夜归2"]);
+  tickPublicationTasks(x.studio);
+  assert.equal(x.taskProgress().linked.at(-1).planId, x.tail.id);
+  assert.deepEqual(x.taskProgress().planFailures, [{ planId: x.plan.id, reason: "SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING" }]);
+});
 
 const structureLyrics = [
   "[Verse 1 | 慢板 | 中阮 | 弱]",
@@ -1481,7 +1821,7 @@ for (const sunoCn of [true, false]) {
   });
 }
 
-test("a plan title repair keeps the original attempt and submits the original lyric with its final A/B titles", t => {
+test("a plan repairs only the duplicate name and submits its reviewed lyric with the fixed A/B titles", t => {
   const x = musicFixture(t, { count: 1, browser: () => ({}) });
   x.tick();
   const [ready] = x.lyrics.ready();
@@ -1489,139 +1829,134 @@ test("a plan title repair keeps the original attempt and submits the original ly
   const [item] = x.center.list().items;
   assert.equal(originalAttempt.externalTaskId, ready.id);
   const stored = x.repo.get("lyricJobs", ready.id);
-  const draft = { title: "风停在月台", alternateTitle: "雨滴和车窗", style: "Acoustic guitar, soft piano",
-    lyrics: structureLyrics.replaceAll("\n", "\r\n"), language: "中文" };
+  const draft = { style: "Acoustic guitar, soft piano", lyrics: structureLyrics.replaceAll("\n", "\r\n"), language: "中文" };
+  const duplicate = "风停在月台", retained = "雨滴和车窗";
   x.repo.save("lyricJobs", { ...stored, id: randomUUID(), createdAt: "2026-11-19T00:00:00Z", state: "complete",
-    versions: [{ id: randomUUID(), title: "站台月光", alternateTitle: draft.title, style: draft.style, review: null }] });
-  const record = (request, output) => x.lyrics.record({ id: request.jobId, operationId: request.operationId, result: {
-    operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
-    providerRequestId: "fixture-" + request.operationId, providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
-    usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0 },
-    content: JSON.stringify(output), status: "complete", reason: null,
-  } });
-
-  const generate = x.lyrics.claim(ready.id);
-  const pending = record(generate, draft);
-  assert.deepEqual(pending.versions, []);
+    versions: [{ id: randomUUID(), title: "站台月光", alternateTitle: duplicate, style: draft.style, review: null }] });
+  const next = output => recordLyricReply(x.lyrics, x.lyrics.claim(ready.id), output);
+  const approved = draft.lyrics.replace("这一针", "那一针");
+  next(draft);
+  next({ analysis: "精简动作描写", score: 86, lyrics: approved });
+  const firstNaming = x.lyrics.claim(ready.id);
+  assert.match(firstNaming.messages[1].content, /风停在月台/u);
+  const invalid = recordLyricReply(x.lyrics, firstNaming, { title: duplicate, alternateTitle: retained });
+  assert.deepEqual(invalid.versions, []);
+  assert.equal(invalid.phase, "title");
   x.tick();
-  const repair = x.lyrics.claim(ready.id);
-  const payload = JSON.parse(repair.messages[1].content);
-  assert.equal(payload.purpose, "title_repair");
-  assert.deepEqual(payload.requestedTitles, ["title"]);
-  assert.equal(payload.draft.lyrics, draft.lyrics);
-  const waiting = x.center.list().stageAttempts;
-  assert.deepEqual(waiting.map(row => row.id), [originalAttempt.id]);
-  assert.equal(waiting[0].reason, "LYRIC_TITLE_REPAIRING");
+  const [waiting] = x.center.list().stageAttempts;
+  assert.equal(waiting.id, originalAttempt.id);
+  assert.equal(waiting.reason, "LYRIC_GENERATING_TITLES");
   assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
-  const restored = record(repair, { title: ["给窗边的一封信"] });
-  assert.equal(restored.versions[0].lyrics, draft.lyrics);
-  assert.equal(restored.versions[0].style, draft.style);
-  x.tick();
-  const [scoringStage] = x.center.list().stageAttempts;
-  assert.equal(scoringStage.id, originalAttempt.id);
-  assert.equal(scoringStage.reason, undefined);
-  const score = x.lyrics.claim(ready.id);
-  assert.equal(score.phase, "score");
-  assert.equal(score.revisionId, restored.versions[0].id);
-  assert.equal(record(score, { revisionId: score.revisionId, score: 98, languageMatches: true, findings: ["沿用原稿"] }).state, "complete");
-  x.tick();
 
-  const succeeded = x.center.list().stageAttempts;
-  assert.deepEqual(succeeded.map(row => row.id), [originalAttempt.id]);
-  assert.equal(succeeded[0].state, "succeeded");
-  assert.equal(succeeded[0].reason, "LYRIC_TITLE_REPAIRED");
+  const secondNaming = x.lyrics.claim(ready.id);
+  assert.ok(secondNaming.messages[1].content.includes(approved));
+  assert.ok(secondNaming.messages[1].content.includes('保留的歌名：{"alternateTitle":"雨滴和车窗"}'));
+  const completed = recordLyricReply(x.lyrics, secondNaming, { title: "给窗边的一封信" });
+  assert.equal(completed.state, "complete");
+  x.tick();
+  const [succeeded] = x.center.list().stageAttempts;
+  assert.equal(succeeded.id, originalAttempt.id);
+  assert.equal(succeeded.state, "succeeded");
+  assert.equal(succeeded.reason, "LYRIC_TITLE_REPAIRED");
   const [task] = planPuleAction(x.studio, "list", {});
   assert.deepEqual(task, { runId: x.run.id, itemId: item.id, stage: "music_submit" });
   const submission = planPuleAction(x.studio, "claim", task);
-  assert.equal(submission.custom.title, draft.alternateTitle);
+  assert.equal(submission.custom.title, retained);
   assert.equal(submission.custom.alternateTitle, "给窗边的一封信");
-  assert.equal(submission.custom.lyrics, draft.lyrics);
-  assert.equal(submission.custom.style, "Acoustic guitar soft piano");
-  const receipt = { trackingId: "pule-browser:title-a", songIds: ["title-a", "title-b"] };
-  planPuleAction(x.studio, "record", { ...task, attemptId: submission.attemptId, status: "succeeded", receipt });
-  assert.ok(planPuleAction(x.studio, "list", {}).every(row => row.stage !== "music_submit"));
+  assert.equal(submission.custom.lyrics, approved);
+  assert.equal(submission.custom.style, draft.style);
 });
 
-test("a plan title repair retry continues its preserved instrumental draft after exhausting automatic attempts", t => {
+test("a task-center Suno instrumental plan takes a title and style reply straight to naming", t => {
+  const x = musicFixture(t, { count: 1, instrumental: true, sunoCn: true, sunoCreationMode: "text",
+    cover: true, taskOwned: true, browser: () => ({}) });
+  x.tick();
+  const job = x.lyrics.ready()[0];
+  const draft = x.lyrics.claim(job.id);
+  assert.match(draft.messages[0].content, /纯音乐/u);
+  const ready = recordLyricReply(x.lyrics, draft, { kind: "inspiration", title: "候选", 风格描述: "云水古琴", language: "" });
+  assert.equal(ready.phase, "title");
+  const names = x.lyrics.claim(job.id);
+  assert.doesNotMatch(names.messages[1].content, /\[优化后的歌词\]/u);
+  recordLyricReply(x.lyrics, names, { title: "云水长夜", alternateTitle: "夜坐听泉" });
+  x.tick();
+  const [item] = x.center.list().items;
+  const stage = x.center.list().stageAttempts.find(attempt => attempt.stage === "lyric_write");
+  assert.equal(stage.state, "succeeded");
+  assert.equal(stage.result.hasLyricReview, undefined);
+  assert.equal(Object.hasOwn(item.material, "lyrics"), false);
+  const task = planPuleAction(x.studio, "claim", { runId: x.run.id, itemId: item.id, stage: "music_submit" });
+  assert.equal(task.custom.creationMode, "text");
+  assert.equal(task.custom.instrumental, true);
+  assert.equal(task.custom.inspiration, "云水古琴");
+  assert.equal(task.custom.lyrics, "");
+});
+
+test("an instrumental plan retries only naming after the automatic attempts end", t => {
   const x = musicFixture(t, { count: 1, instrumental: true, browser: () => ({}) });
   x.tick();
   const [job] = x.lyrics.ready();
   const [originalAttempt] = x.center.list().stageAttempts;
   const stored = x.repo.get("lyricJobs", job.id);
-  const draft = { title: "窗外的薄雾", alternateTitle: "深夜的第一班车", style: "♩=60" };
-  x.repo.save("lyricJobs", { ...stored, id: randomUUID(), state: "complete", createdAt: "2026-11-19T00:00:00Z",
-    versions: [{ ...draft, alternateTitle: "另一侧的薄雾", id: randomUUID(), review: null }] });
-  const record = (request, output) => x.lyrics.record({ id: request.jobId, operationId: request.operationId, result: {
-    operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
-    providerRequestId: "fixture-" + request.operationId, providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
-    usage: { promptTokens: 10, completionTokens: 10, cachedTokens: 0 }, content: JSON.stringify(output), status: "complete", reason: null,
-  } });
-  record(x.lyrics.claim(job.id), draft);
-  for (let n = 0; n < 2; n++) {
-    const repair = x.lyrics.claim(job.id);
-    const payload = JSON.parse(repair.messages[1].content);
-    assert.equal(payload.purpose, "title_repair");
-    if (n === 1) assert.ok(payload.rejectedTitles.includes(draft.title + "2026"));
-    record(repair, { title: [draft.title + "2026"] });
-  }
+  const style = "♩=60", duplicate = "窗外的薄雾", retained = "深夜的第一班车";
+  x.repo.save("lyricJobs", { ...stored, id: randomUUID(), createdAt: "2026-11-19T00:00:00Z", state: "complete",
+    versions: [{ id: randomUUID(), title: duplicate, alternateTitle: "另一侧的薄雾", style, review: null }] });
+  const next = output => recordLyricReply(x.lyrics, x.lyrics.claim(job.id), output);
+  assert.equal(next({ style }).phase, "title");
+  for (let index = 0; index < 3; index++) next({ title: duplicate, alternateTitle: retained });
   const failedJob = x.lyrics.read(job.id);
-  assert.equal(failedJob.reason, "LYRIC_TITLE_REPAIR_REQUIRED");
+  assert.equal(failedJob.reason, "LYRIC_TITLE_DUPLICATE_EXHAUSTED");
   assert.equal(failedJob.titleRepairPending, true);
   x.tick();
-
   const [failed] = x.center.list().stageAttempts;
   assert.equal(failed.id, originalAttempt.id);
-  assert.equal(failed.reason, "LYRIC_TITLE_REPAIR_REQUIRED");
   assert.equal(failed.state, "failed");
-  assert.deepEqual(x.lyrics.ready(), []);
   assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
+
   x.rpc("retry", { attemptId: failed.id });
   x.tick();
-
-  const continued = x.lyrics.claim(x.lyrics.ready()[0].id);
-  const payload = JSON.parse(continued.messages[1].content);
-  assert.equal(payload.purpose, "title_repair");
-  assert.deepEqual(payload.requestedTitles, ["title"]);
-  assert.equal(payload.retainedTitles.alternateTitle, draft.alternateTitle);
-  assert.equal(payload.draft.style, draft.style);
-  const completed = record(continued, { title: ["路边停着一盏灯"] });
+  const [retry] = x.lyrics.ready();
+  assert.notEqual(retry.id, job.id);
+  assert.equal(x.lyrics.read(retry.id).phase, "title");
+  const continued = x.lyrics.claim(retry.id);
+  assert.ok(continued.messages[1].content.includes(style));
+  assert.ok(continued.messages[1].content.includes('保留的歌名：{"alternateTitle":"深夜的第一班车"}'));
+  const completed = recordLyricReply(x.lyrics, continued, { title: "路边停着一盏灯" });
   assert.equal(completed.state, "complete");
-  assert.equal(completed.versions[0].style, draft.style);
+  assert.equal(completed.versions[0].style, style);
   assert.deepEqual(x.lyrics.read(job.id), failedJob);
   x.tick();
-  const [preserved, next] = x.center.list().stageAttempts;
+  const [preserved, newAttempt] = x.center.list().stageAttempts;
   assert.deepEqual(preserved, failed);
-  assert.equal(next.runId, failed.runId);
-  assert.equal(next.itemId, failed.itemId);
-  assert.equal(next.state, "succeeded");
+  assert.equal(newAttempt.state, "succeeded");
   assert.equal(x.center.next({ runId: failed.runId }).stage, "music_submit");
 });
 
 for (const reason of ["LYRIC_TITLE_DUPLICATE_EXHAUSTED", "LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT"]) {
-  test("an old plan title failure without a saved draft still starts fresh after explicit retry (" + reason + ")", t => {
+  test("explicit retry of an old title failure starts the new pipeline and preserves the old job (" + reason + ")", t => {
     const x = musicFixture(t, { count: 1, browser: () => ({}) });
     x.tick();
     const [job] = x.lyrics.ready();
     const [stage] = x.center.list().stageAttempts;
-    const original = { ...x.repo.get("lyricJobs", job.id), state: "blocked", reason, versions: [] };
+    const { pipelineVersion, ...stored } = x.repo.get("lyricJobs", job.id);
+    const original = { ...stored, state: "blocked", reason, versions: [] };
     x.repo.save("lyricJobs", original);
     x.tick();
     assert.equal(x.center.list().runs[0].state, "blocked");
     assert.deepEqual(x.lyrics.ready(), []);
     x.rpc("retry", { attemptId: stage.id });
     x.tick();
-
-    const retry = x.lyrics.claim(x.lyrics.ready()[0].id);
-    assert.equal(retry.phase, "generate");
-    assert.notEqual(retry.jobId, job.id);
-    assert.notEqual(JSON.parse(retry.messages[1].content).purpose, "title_repair");
+    const request = x.lyrics.claim(x.lyrics.ready()[0].id);
+    assert.equal(request.phase, "generate");
+    assert.notEqual(request.jobId, job.id);
+    assert.ok(request.messages[1].content.startsWith("用叙事写一首民谣"));
     assert.deepEqual(x.repo.get("lyricJobs", job.id), original);
     const [oldAttempt, newAttempt] = x.center.list().stageAttempts;
     assert.equal(oldAttempt.id, stage.id);
     assert.equal(oldAttempt.reason, reason);
     assert.equal(newAttempt.runId, stage.runId);
     assert.equal(newAttempt.itemId, stage.itemId);
-    assert.equal(newAttempt.externalTaskId, retry.jobId);
+    assert.equal(newAttempt.externalTaskId, request.jobId);
   });
 }
 
@@ -1633,6 +1968,51 @@ test("structured plan lyrics send the selected AI lyric to the music API verbati
   await x.pump();
   assert.deepEqual(x.fixtureErrors, []);
   assert.deepEqual(x.calls.map(call => call.lyrics), [original]);
+});
+
+test("Suno text mode uses the full style without requiring or scoring lyrics", t => {
+  const x = musicFixture(t, { count: 1, sunoCn: true, sunoCreationMode: "text", cover: true, browser: () => ({}) });
+  x.tick();
+  const style = "国风；[主歌 | 古筝+箫]。";
+  x.writeLyrics(1, "", style);
+  const [item] = x.center.list().items;
+  const [stage] = x.center.list().stageAttempts;
+  assert.equal(stage.state, "succeeded");
+  assert.equal(stage.result.hasLyricReview, undefined);
+  assert.equal(Object.hasOwn(item.material, "lyrics"), false);
+  const task = planPuleAction(x.studio, "claim", { runId: x.run.id, itemId: item.id, stage: "music_submit" });
+  assert.equal(task.custom.creationMode, "text");
+  assert.equal(task.custom.inspiration, style);
+  assert.equal(task.custom.style, style);
+  assert.equal(task.custom.preserveStyle, true);
+  assert.equal(task.custom.lyrics, "");
+});
+
+test("Suno text sends the explicitly mapped final lyrics as inspiration verbatim", t => {
+  const x = musicFixture(t, { count: 1, sunoCn: true, sunoCreationMode: "text", sunoLyricSource: "inspiration",
+    cover: true, browser: () => ({}) });
+  const lyrics = "[Verse | 中阮]\n遥望灯台~\n（收声）";
+  x.tick();
+  x.writeLyrics(1, lyrics);
+  const [item] = x.center.list().items;
+  const task = planPuleAction(x.studio, "claim", { runId: x.run.id, itemId: item.id, stage: "music_submit" });
+  assert.equal(task.custom.inspiration, lyrics);
+  assert.equal(task.custom.style, "吉他民谣");
+  assert.equal(task.custom.lyrics, "");
+});
+
+test("Suno text marks an over-limit mapped lyric failed before any submission", t => {
+  const x = musicFixture(t, { count: 1, sunoCn: true, sunoCreationMode: "text", sunoLyricSource: "style",
+    cover: true, browser: () => ({}) });
+  x.tick();
+  x.writeLyrics(1, "灯" + "~".repeat(1000));
+  const [item] = x.center.list().items;
+  const scope = { runId: x.run.id, itemId: item.id, stage: "music_submit" };
+  assert.equal(planPuleAction(x.studio, "claim", scope), null);
+  const attempt = x.center.list().stageAttempts.find(row => row.stage === "music_submit");
+  assert.equal(attempt.state, "failed");
+  assert.equal(attempt.reason, "WORKFLOW_SUNO_CN_INSPIRATION_INVALID");
+  assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
 });
 
 test("structured plan lyrics use the final original when a failed browser submission is explicitly retried", t => {
@@ -2004,11 +2384,7 @@ test("Suno CN workflow passes inherited artist values and imports the staged pai
       assert.equal(submit().result?.trackingId, "suno-cn:" + input.requestId);
       for (const version of versions) {
         await hooks.saveWave(version, input.requestId + ":" + version, { async saveAs(file) {
-          const bytes = Buffer.alloc(50);
-          bytes.write("RIFF", 0);
-          bytes.write("WAVE", 8);
-          bytes[44] = version === "A" ? 1 : 2;
-          fs.writeFileSync(file, bytes);
+          fs.writeFileSync(file, checkpointWave(version));
         } }, version === "A" ? input.title : input.alternateTitle);
         assert.match(submit().result.sunoWavs.sha256[version === "A" ? 0 : 1], /^[a-f0-9]{64}$/u);
       }
@@ -2018,7 +2394,7 @@ test("Suno CN workflow passes inherited artist values and imports the staged pai
   x.writeLyrics(1);
   await x.pump();
   assert.deepEqual([submission.title, submission.alternateTitle, submission.style, submission.lyrics],
-    ["夜归 1", "窗灯 1", "吉他民谣", "灯下等你 1"]);
+    ["夜归1", "窗灯1", "吉他民谣", "灯下等你 1"]);
   assert.deepEqual([submission.gender, submission.timbre, submission.timbreWeight, submission.styleWeight], ["female", "低音", 14, 54]);
   const receipt = x.center.list().stageAttempts.find(row => row.stage === "music_submit").result;
   const staged = path.join(x.studio.root, "staging", "suno-cn", submission.requestId);
@@ -2034,7 +2410,7 @@ test("Suno CN workflow passes inherited artist values and imports the staged pai
 });
 
 for (const sunoCn of [true, false]) {
-  test((sunoCn ? "Suno CN" : "Pule") + " reconciles the AI style with the selected lead vocal before opening the form", async t => {
+  test((sunoCn ? "Suno CN" : "Pule") + " submits the original AI style and passes the selected lead vocal independently", async t => {
     let sent;
     const capture = async (_page, input, hooks) => {
       sent = input;
@@ -2055,11 +2431,10 @@ for (const sunoCn of [true, false]) {
     });
     x.tick();
     const original = "东北民谣，女声旋律性唱腔, soft female vocals; - no 女声, 木吉他和手风琴";
-    const request = x.writeLyrics(1, "灯下等你", original);
-    assert.match(request.messages[0].content, /男声/u);
+    x.writeLyrics(1, "灯下等你", original);
     await x.pump();
     assert.equal(sent.gender, "male");
-    assert.equal(sent.style, "东北民谣，男声旋律性唱腔, soft vocals; - no 女声, 木吉他和手风琴");
+    assert.equal(sent.style, original);
     assert.equal(sent.lyrics, "灯下等你");
     assert.equal(x.center.list().items[0].material.musicPrompt, original);
     const attempt = x.center.list().stageAttempts.find(row => row.stage === "music_submit");
@@ -2067,6 +2442,68 @@ for (const sunoCn of [true, false]) {
     assert.equal(attempt.reason, sunoCn ? "SUNO_CN_VOCAL_STYLE_CONFLICT" : "PULE_CONTROL_UNAVAILABLE");
   });
 }
+
+test("Suno explicitly rejected content retries once with the original theme and new approved lyrics", async t => {
+  const submitted = [];
+  const theme = "古城出征与归来";
+  const x = musicFixture(t, { count: 1, sunoCn: true, cover: true, inspiration: theme,
+    browser: root => ({
+      stagingDirectory: path.join(root, "staging"),
+      async withTaskPage(_scope, _signal, run) { return run({}); },
+      async runSuno(_page, input, hooks) {
+        await hooks.beforeGeneration();
+        await hooks.beforeCharge("generation");
+        submitted.push({ lyrics: input.lyrics, style: input.style });
+        throw Error("SUNO_CN_CONTENT_REJECTED");
+      },
+    }),
+  });
+  x.tick();
+  x.lyrics.stop(x.lyrics.ready()[0].id);
+  x.tick();
+  const stoppedWrite = x.center.list().stageAttempts.find(row => row.stage === "lyric_write");
+  x.rpc("retry", { attemptId: stoppedWrite.id });
+  x.tick();
+  const first = x.writeLyrics(1, "旧城的钟声", "国风；古筝和箫。");
+  await x.pump();
+  assert.equal(submitted.length, 1);
+  x.tick();
+  const retry = x.writeLyrics(2, "归来仍闻钟声", "国风；古筝+鼓。");
+  assert.notEqual(retry.jobId, first.jobId);
+  assert.equal(x.repo.get("lyricJobs", retry.jobId).inspiration, theme);
+  assert.doesNotMatch(retry.messages[1].content, /旧城的钟声|只写虚构、日常/u);
+  await x.pump();
+  x.tick();
+  await x.pump();
+  assert.deepEqual(submitted, [
+    { lyrics: "旧城的钟声", style: "国风；古筝和箫。" },
+    { lyrics: "归来仍闻钟声", style: "国风；古筝+鼓。" },
+  ]);
+  const attempts = x.center.list().stageAttempts.filter(row => row.stage === "music_submit");
+  assert.deepEqual(attempts.map(row => row.ordinal), [1, 2]);
+  assert.ok(attempts.every(row => row.reason === "SUNO_CN_CONTENT_REJECTED"));
+  assert.notEqual(attempts[0].requestHash, attempts[1].requestHash);
+  const lyricAttempts = x.center.list().stageAttempts.filter(row => row.stage === "lyric_write");
+  assert.deepEqual(lyricAttempts.map(row => row.state), ["failed", "succeeded", "succeeded"]);
+  assert.deepEqual(x.lyrics.ready(), []);
+  assert.match(retry.messages[1].content, /保留当前引擎的曲风、本首主题和选定蓝本的主题方向/u);
+});
+
+test("a Suno submission with an unknown result keeps the original lyric attempt", t => {
+  const x = musicFixture(t, { count: 1, sunoCn: true, cover: true, browser: () => ({}) });
+  x.tick();
+  x.writeLyrics(1);
+  const [item] = x.center.list().items;
+  const scope = { runId: x.run.id, itemId: item.id, stage: "music_submit" };
+  const task = planPuleAction(x.studio, "claim", scope);
+  planPuleAction(x.studio, "record", { ...scope, attemptId: task.attemptId, status: "unknown", reason: "MUSIC_SUBMISSION_TIMEOUT" });
+  x.tick();
+  assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
+  assert.deepEqual(x.lyrics.ready(), []);
+  const attempts = x.center.list().stageAttempts;
+  assert.equal(attempts.filter(row => row.stage === "lyric_write").length, 1);
+  assert.equal(attempts.find(row => row.id === task.attemptId).state, "unknown");
+});
 
 test("Suno CN continues to archive a fully saved pair after a page interruption", async t => {
   let submissions = 0;
@@ -2080,11 +2517,7 @@ test("Suno CN continues to archive a fully saved pair after a page interruption"
       await hooks.identify([input.requestId + ":A", input.requestId + ":B"]);
       for (const version of versions) {
         await hooks.saveWave(version, input.requestId + ":" + version, { async saveAs(file) {
-          const bytes = Buffer.alloc(50);
-          bytes.write("RIFF", 0);
-          bytes.write("WAVE", 8);
-          bytes[44] = version === "A" ? 1 : 2;
-          fs.writeFileSync(file, bytes);
+          fs.writeFileSync(file, checkpointWave(version));
         } }, version === "A" ? input.title : input.alternateTitle);
       }
       throw Error("SUNO_CN_WAV_DIALOG_STILL_OPEN");
@@ -2116,10 +2549,7 @@ test("Suno CN keeps the saved original and the actual transfer error when the se
       charges++;
       await hooks.identify([input.requestId + ":A", input.requestId + ":B"]);
       await hooks.saveWave("A", input.requestId + ":A", { async saveAs(file) {
-        const bytes = Buffer.alloc(50);
-        bytes.write("RIFF", 0);
-        bytes.write("WAVE", 8);
-        fs.writeFileSync(file, bytes);
+        fs.writeFileSync(file, checkpointWave("A"));
       } }, input.title);
       throw Error("SUNO_CN_DOWNLOAD_NOT_STARTED");
     },
@@ -2129,8 +2559,12 @@ test("Suno CN keeps the saved original and the actual transfer error when the se
   await x.pump();
   await x.pump();
   const attempt = x.center.list().stageAttempts.find(row => row.stage === "music_submit");
-  assert.equal(attempt.state, "unknown");
+  assert.equal(attempt.state, "succeeded");
   assert.equal(attempt.reason, "SUNO_CN_DOWNLOAD_NOT_STARTED");
+  const download = x.center.list().stageAttempts.find(row => row.stage === "music_assets");
+  assert.equal(download.state, "failed");
+  assert.equal(download.reason, "SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING");
+  assert.equal(download.result.browserError, "SUNO_CN_DOWNLOAD_NOT_STARTED");
   assert.deepEqual(attempt.result.songIds, [input.requestId + ":A", input.requestId + ":B"]);
   assert.equal(attempt.result.sunoWavs.requestId, input.requestId);
   assert.match(attempt.result.sunoWavs.sha256[0], /^[a-f0-9]{64}$/u);

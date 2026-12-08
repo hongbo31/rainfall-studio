@@ -21,18 +21,18 @@ export function quick(s: Studio, input: QuickPublishInput) {
       });
       return { ...destination, bindingId: binding.id };
     });
-    const previous = new Set(s.all('batches').map(b => b.id));
-    const batch = plan(s,{workIds:input.workIds,destinations,recordings:resolved.recordings});
-    const units = s.all('units').filter(u => u.batchId === batch.id);
+    let created = false;
+    const batch = plan(s,{workIds:input.workIds,destinations,recordings:resolved.recordings}, () => { created = true; });
+    const units = s.repo.rowsForBatch('units', batch.id);
     // A repeat click must never approve, resume or retry a prior/unknown submission.
-    if (s.mode === 'simulation' && !previous.has(batch.id) && units.length && units.every(u => u.state === 'READY')) {
+    if (s.mode === 'simulation' && created && units.length && units.every(u => u.state === 'READY')) {
       approve(s,{id:batch.id,snapshotHash:batch.snapshotHash});
       return {batch:start(s,batch.id),started:true};
     }
     return {batch,started:false};
   });
 }
-export function plan(s: Studio, input: any) {
+export function plan(s: Studio, input: any, onCreated?: () => void) {
   return s.repo.transaction(() => {
     const workIds = [...new Set(input.workIds)].sort() as string[];
     const selections = input.recordings ? [...new Map(input.recordings.map((r:any) => [r.workId+':'+r.slot,r])).values()].sort((a:any,b:any) => (a.workId+a.slot).localeCompare(b.workId+b.slot)) as any[] : workIds.map(workId => ({workId,slot:'audio_A'}));
@@ -62,9 +62,7 @@ export function plan(s: Studio, input: any) {
       works: frozen,
       destinations: input.destinations,
     });
-    const existing = s
-      .all("batches")
-      .find((b) => b.snapshotHash === snapshotHash);
+    const existing = s.repo.batchBySnapshotHash(snapshotHash);
     if (existing) return existing;
     const batch = s.save("batches", {
       id: randomUUID(),
@@ -122,7 +120,7 @@ export function plan(s: Studio, input: any) {
             target.target,
             target.kind,
           ]);
-          if (s.all("claims").some((c) => c.claimKey === key))
+          if (s.repo.claimByKey(key))
             issues.push("已有同录音目标投稿，请核对历史");
         }
         if (s.mode === "production")
@@ -179,6 +177,7 @@ export function plan(s: Studio, input: any) {
     s.repo.audit("publish.plan", batch.id, {
       targets: workIds.length * input.destinations.length,
     });
+    onCreated?.();
     return batch;
   });
 }
@@ -270,6 +269,7 @@ function currentApproval(s: Studio, u: any) {
 export async function tick(s: Studio) {
   if (s.mode !== "simulation") return;
   const activeAccounts = new Set<string>();
+  const touchedBatchIds = new Set<string>();
   let count = 0;
   for (const initial of s.repo.unitsNeedingRecovery()) {
     if (count >= 2) break;
@@ -290,6 +290,7 @@ export async function tick(s: Studio) {
     if (batch.paused) continue;
     if (u.state === "RETRY_WAIT" && new Date(u.nextAttemptAt) > s.now())
       continue;
+    touchedBatchIds.add(batch.id);
     count++;
     activeAccounts.add(u.accountId);
     try {
@@ -332,7 +333,7 @@ export async function tick(s: Studio) {
               d.target,
               d.kind,
             ]);
-            const old = s.all("claims").find((c) => c.claimKey === key);
+            const old = s.repo.claimByKey(key);
             if (old && old.unitId !== u.id) throw Error("DUPLICATE_RECORDING");
             if (!old)
               s.save("claims", {
@@ -399,29 +400,18 @@ export async function tick(s: Studio) {
       s.exception("unit", u.id, e.message, u.remoteOutcome || "not_submitted");
     }
   }
-  for (const b of s.all("batches").filter((b) => !b.paused)) {
-    const us = s.repo.rowsForBatch("units", b.id);
-    if (
-      us.every(
-        (u) =>
-          ![
-            "READY",
-            "PREPARING",
-            "UPLOADING",
-            "UPLOADED",
-            "COMMITTING",
-            "RETRY_WAIT",
-          ].includes(u.state),
-      )
-    ) {
-      b.state = us.some((u) => u.state === "SUBMISSION_UNKNOWN")
-        ? "NEEDS_RECONCILIATION"
-        : us.every((u) => u.state === "SUBMITTED")
-          ? "SUBMITTED"
-          : "NEEDS_ACTION";
-      s.save("batches", b);
-    }
-  }
+  for (const b of s.repo.runningBatches()) touchedBatchIds.add(b.id);
+  for (const id of touchedBatchIds) refreshBatchStatus(s, id);
+}
+function refreshBatchStatus(s: Studio, id: string) {
+  const b = s.get("batches", id);
+  if (b.paused) return;
+  const us = s.repo.rowsForBatch("units", id);
+  if (us.some(u => ["READY", "PREPARING", "UPLOADING", "UPLOADED", "COMMITTING", "RETRY_WAIT"].includes(u.state))) return;
+  const state = us.some(u => u.state === "SUBMISSION_UNKNOWN")
+    ? "NEEDS_RECONCILIATION"
+    : us.every(u => u.state === "SUBMITTED") ? "SUBMITTED" : "NEEDS_ACTION";
+  if (b.state !== state) s.save("batches", { ...b, state });
 }
 export function pause(s: Studio, id: string) {
   const b = s.get("batches", id);
@@ -473,6 +463,7 @@ export function cancel(s: Studio, id: string) {
     s.save("units", u);
     count++;
   }
+  refreshBatchStatus(s, id);
   return { cancelled: count, unknownExcluded: true };
 }
 export function reconcile(s: Studio, id: string) {
@@ -634,6 +625,7 @@ export function recordManual(s: Studio, v: any) {
       publication: v.publication,
       source: "user_report",
     });
+    refreshBatchStatus(s, u.batchId);
     return u;
   });
 }

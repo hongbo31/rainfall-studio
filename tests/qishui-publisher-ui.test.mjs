@@ -16,7 +16,7 @@ test("汽水历史执行保留候选歌名、官网入口和失败截图", async
       createRoot(document.getElementById('root')).render(<Context.Provider value={value}>
         <QishuiStudioAutomation accountId="original-account" requestScope="original-request"
           savedFailure={{ step: 'opening-release', reason: 'QISHUI_CANDIDATE_UNAVAILABLE',
-            title: '历史诊断测试曲', screenshotId: 'original-screenshot' }} onBusy={() => {}} />
+            title: '红妆戏山河', screenshotId: 'original-screenshot' }} onBusy={() => {}} />
       </Context.Provider>);
     ` }, bundle: true, write: false,
   });
@@ -32,7 +32,7 @@ test("汽水历史执行保留候选歌名、官网入口和失败截图", async
   });
   await page.setContent('<div id="root"></div>');
   await page.addScriptTag({ content: outputFiles[0].text });
-  await expect(page.getByRole("status")).toContainText("《历史诊断测试曲》 · 已生成 · 未打开全曲发行");
+  await expect(page.getByRole("status")).toContainText("《红妆戏山河》 · 已生成 · 未打开全曲发行");
   await page.getByRole("button", { name: "查看官网窗口" }).click();
   await page.getByRole("button", { name: "查看失败截图" }).click();
   await expect.poll(() => commands).toEqual([

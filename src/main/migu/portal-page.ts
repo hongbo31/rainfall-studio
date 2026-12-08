@@ -1,9 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Locator, Page } from "playwright-core";
 import { miguOrigin, miguPortalUrl } from "../../shared/migu";
+import { awaitBeforeAbort } from "../../core/workflow/await-before-abort";
 import { navigatePlatformPage } from "../browser-navigation";
 
 export const miguPageLoadingSelector = ".el-loading-mask, .video-header[aria-busy=true]";
+const miguLoginButtonSelector = ".video-header .video-right-btn";
+const miguLoginFrameSelector = "iframe.migu-auth-dialog__iframe";
+const miguAccountButtonSelector = ".video-header .video-right-login-list .video-login-head [role=button]";
 const stepTimeout = 10_000;
 export const miguDialogTimeout = 45_000;
 const audioTabTimeout = 15_000;
@@ -29,28 +33,71 @@ export function exactText(value: string) {
   return new RegExp("^\\s*" + value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&") + "\\s*$", "u");
 }
 
-export async function miguPortalLoginMarker(page: Page) {
+export type MiguPortalLoginState =
+  | { state: "loading" }
+  | { state: "login"; openButton: boolean }
+  | { state: "authenticated"; marker: string };
+
+export async function miguPortalLoginState(page: Page): Promise<MiguPortalLoginState | undefined> {
   if (page.isClosed() || !URL.canParse(page.url()) || new URL(page.url()).origin !== miguOrigin) return;
-  return page.locator(".video-header").evaluateAll((headers, origin) => {
-    if (window !== window.top || window.location.origin !== origin || headers.length !== 1) return;
+  return page.locator(".video-header").evaluateAll((headers, options): MiguPortalLoginState | undefined => {
+    if (window !== window.top || window.location.origin !== options.origin || headers.length !== 1) return;
+    const shown = (element: Element) => element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+    if (document.readyState !== "complete" ||
+      [...document.querySelectorAll(options.loadingSelector)].some(shown) || headers[0].getAttribute("aria-busy") === "true") {
+      return { state: "loading" };
+    }
     const header = headers[0];
-    const account = header.querySelector<HTMLElement>(".video-right-login-list .video-login-head [role=button]");
-    const logout = header.querySelector(".header_user .login_container .info_img_group");
-    if (!account?.getClientRects().length || logout?.textContent?.trim() !== "退出登录") return;
+    const loginButtons = [...header.querySelectorAll<HTMLElement>(options.loginButtonSelector)]
+      .filter(element => shown(element) && /^登录\s*[/／]\s*注册$/u.test(element.textContent?.trim() ?? ""));
+    const loginFrames = [...document.querySelectorAll(options.loginFrameSelector)].filter(shown);
+    const accounts = [...header.querySelectorAll<HTMLElement>(options.accountButtonSelector)].filter(shown);
+    if (loginButtons.length > 1 || loginFrames.length > 1 || accounts.length > 1) return;
+    if (loginButtons.length || loginFrames.length) return { state: "login", openButton: loginButtons.length === 1 && loginFrames.length === 0 };
+    const account = accounts[0];
+    if (!account) return;
     const label = account.textContent?.trim();
     if (!label) return;
+    return { state: "authenticated", marker: "account:" + label };
+  }, { origin: miguOrigin, loadingSelector: miguPageLoadingSelector,
+    loginButtonSelector: miguLoginButtonSelector, loginFrameSelector: miguLoginFrameSelector,
+    accountButtonSelector: miguAccountButtonSelector });
+}
 
-    const officialNumber = (selector: string, pattern: RegExp) => {
-      const fields = Array.from(header.ownerDocument.querySelectorAll<HTMLElement>(selector))
-        .filter(field => field.getClientRects().length > 0);
-      return fields.length === 1 ? pattern.exec(fields[0].textContent?.trim() ?? "")?.[1] : undefined;
-    };
-    const creator = officialNumber(".video-menu .menu-head .head-number2", /^达人\s*ID\s*[：:]\s*(\d+)$/iu);
-    if (creator) return "creator:" + creator;
-    const video = officialNumber(".video-menu .menu-head .head-number1", /^视频号\s*[：:]\s*(\d+)$/u);
-    if (video) return "video:" + video;
-    return "profile:" + label + "\n" + (header.querySelector(".header_user .pop_info_number")?.textContent?.trim() ?? "");
-  }, miguOrigin);
+export async function waitMiguPortalReady(page: Page, signal?: AbortSignal, timeout = 20_000) {
+  const deadline = performance.now() + timeout;
+  try {
+    const waitForLoad = () => page.waitForLoadState("load", { timeout });
+    await (signal ? awaitBeforeAbort(signal, waitForLoad) : waitForLoad());
+  } catch {
+    signal?.throwIfAborted();
+  }
+  const remaining = Math.max(1, deadline - performance.now());
+  const state = await pollMigu(signal, remaining, async () => {
+    const current = await miguPortalLoginState(page);
+    return current && current.state !== "loading" ? current : undefined;
+  });
+  if (!state) throw Error("MIGU_IDENTITY_LOADING_TIMEOUT");
+  return state;
+}
+
+export async function miguPortalLoginMarker(page: Page) {
+  const state = await miguPortalLoginState(page);
+  return state?.state === "authenticated" ? state.marker : undefined;
+}
+
+export async function miguPortalCreatorId(page: Page) {
+  try {
+    const state = await miguPortalLoginState(page);
+    if (state?.state !== "authenticated") return;
+    return await page.locator(".video-menu .menu-head .head-number2").evaluateAll(fields => {
+      const visible = fields.filter(field => field.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
+      if (visible.length !== 1) return;
+      return /^达人\s*ID\s*[：:]\s*([1-9]\d{0,31})$/u.exec(visible[0].textContent?.trim() ?? "")?.[1];
+    });
+  } catch {
+    return;
+  }
 }
 
 export type MiguPortalPage = {
@@ -74,10 +121,11 @@ export function miguPage(
     if (page.isClosed() || new URL(page.url()).origin !== miguOrigin) throw new MiguPortalError("咪咕创作者页面已关闭或离开");
   };
   const verifyAccount = strictLoginCheck ?? (async () => {
-    const loading = page.locator(`:is(${miguPageLoadingSelector}):visible`);
     const identity = await pollMigu(signal, stepTimeout, async () => {
       guard();
-      if (!await loading.count()) return { marker: await miguPortalLoginMarker(page) };
+      const state = await miguPortalLoginState(page);
+      if (state?.state === "loading") return;
+      return { marker: state?.state === "authenticated" ? state.marker : undefined };
     });
     guard();
     if (!identity) throw Error("MIGU_IDENTITY_LOADING_TIMEOUT");
@@ -192,8 +240,8 @@ export async function openMiguDrafts(portal: MiguPortalPage) {
       if (await loading.count()) return;
       const marker = await miguPortalLoginMarker(page);
       if (marker === portal.loginMarker) return true;
-      // The profile and video number may arrive before the creator ID.
-      if (marker?.startsWith("creator:")) await portal.verifyAccount();
+      // The logged-in account label may render after the upload sidebar.
+      if (marker) await portal.verifyAccount();
     });
   }
 

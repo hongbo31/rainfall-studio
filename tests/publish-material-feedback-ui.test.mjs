@@ -190,7 +190,7 @@ before(async () => {
           throw Error("选择保存失败");
         }
         const value =
-          method === "snapshot"
+          method === "snapshot" || method === "snapshot.workspace"
             ? {
                 ...s.snapshot(),
                 ...(flags.modeOverride ? { mode: flags.modeOverride } : {}),

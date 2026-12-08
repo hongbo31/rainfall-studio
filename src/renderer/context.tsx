@@ -54,6 +54,7 @@ export const names: Record<string, string> = {
   suno: "Suno",
   suno_cn: "苏诺之音",
   yourmusic: "谱乐 AI",
+  doubao_web: "豆包网页版",
   tme: "腾讯音乐发行",
 };
 export const statusNames: Record<string, string> = {

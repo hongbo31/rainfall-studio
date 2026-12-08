@@ -3,9 +3,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Locator, Page } from "playwright-core";
 import { qishuiInstrumentalStyleSuffix, qishuiOrigin, qishuiPromptLimit, qishuiRegions,
   type QishuiStudioInput, type QishuiStudioSettings } from "../shared/qishui";
+import { isQishuiLoginPage } from "./qishui-session";
 
 type Guard = () => void;
-type ReleaseProgress = (step: "filling-release" | "waiting-authorization") => void;
+type ReleaseProgress = (step: "opening-release-settings" | "waiting-release-data" | "filling-release" | "waiting-authorization") => void;
+type PointerPoint = { x: number; y: number };
 const readyTimeout = 25_000;
 const releasePageTimeout = 90_000;
 const releaseDataTimeout = 5 * 60_000;
@@ -13,9 +15,10 @@ const authorizationDialogTimeout = 90_000;
 const cards = "[data-library-material-id]";
 const modeControl = (page: Page) => page.getByTestId("create-mode-buttons").filter({ visible: true });
 const authorizationDialog = (page: Page) => page.getByRole("dialog", { name: "歌曲授权确认", exact: true });
+const releaseSettingsPanel = (page: Page) => page.locator('[data-step-panel="authInfo"]');
 const releaseSettingsNav = (page: Page) => page.locator('[data-step-nav] button[data-nav-step="authInfo"]')
-  .filter({ hasText: /^\s*发布设置\s*$/u, visible: true });
-const regionControl = (page: Page) => page.locator(".semi-form-field")
+  .filter({ visible: true });
+const regionControl = (page: Page) => (astraReleaseRoute(page) ? releaseSettingsPanel(page) : page).locator(".semi-form-field")
   .filter({ has: page.locator('label[for="authRegionType"]') }).getByRole("combobox").filter({ visible: true });
 const homeLinks = (page: Page) => page.locator('[data-release-slot="homeLinks"]').filter({ visible: true });
 const noLink = (page: Page) => homeLinks(page).getByRole("radio", { name: "不关联", exact: true });
@@ -24,6 +27,8 @@ const regionLabel = (region: QishuiStudioSettings["region"]) => region === "chin
 const qishuiPage = (page: Page) => !page.isClosed() && new URL(page.url()).origin === qishuiOrigin;
 const studioRoute = (page: Page) => qishuiPage(page) &&
   /^\/studio(?:\/|$)/u.test(new URL(page.url()).pathname);
+const qishuiLoginRoute = (page: Page) => qishuiPage(page) &&
+  /^\/(?:login|signin|sign-in)(?:\/|$)/iu.test(new URL(page.url()).pathname);
 const completePublishRoute = (page: Page) => qishuiPage(page) &&
   /^\/console\/complete-publish(?:-astra)?\/?$/u.test(new URL(page.url()).pathname);
 const astraReleaseRoute = (page: Page) => qishuiPage(page) &&
@@ -164,6 +169,7 @@ async function selectQishuiModel(page: Page, model: NonNullable<QishuiStudioInpu
 export async function prepareQishuiCreation(page: Page, input: QishuiStudioInput, settings: QishuiStudioSettings, check: Guard) {
   const guard = () => {
     check();
+    if (qishuiLoginRoute(page)) throw Error("QISHUI_STUDIO_LOGIN_REQUIRED");
     if (!studioRoute(page)) throw Error("QISHUI_STUDIO_PAGE_CHANGED");
   };
   try {
@@ -180,17 +186,42 @@ export async function prepareQishuiCreation(page: Page, input: QishuiStudioInput
 
 async function configureQishuiCreation(page: Page, input: QishuiStudioInput, settings: QishuiStudioSettings, guard: Guard) {
   const classic = page.getByRole("button", { name: "经典创作模式", exact: true }).filter({ visible: true });
-  const login = page.getByText(/^(登录\/注册|登录后创作)$/u).filter({ visible: true });
   let openedClassic = false;
-  await waitFor(guard, async () => {
-    if (await login.count()) throw Error("QISHUI_STUDIO_LOGIN_REQUIRED");
-    if (await modeControl(page).count() === 1) return true;
-    if (!openedClassic && await classic.count() === 1 && await classic.getAttribute("aria-current") !== "page") {
-      await dismissBookmarkReminder(page, guard);
-      await click(classic, guard, "QISHUI_STUDIO_LOGIN_OR_PAGE_REQUIRED");
-      openedClassic = true;
-    }
-  }, readyTimeout, "QISHUI_STUDIO_LOGIN_OR_PAGE_REQUIRED");
+  const readinessTimeout = "QISHUI_STUDIO_CREATION_READY_TIMEOUT";
+  try {
+    await waitFor(guard, async () => {
+      if (await isQishuiLoginPage(page)) throw Error("QISHUI_STUDIO_LOGIN_REQUIRED");
+      const controls = modeControl(page);
+      const controlCount = await controls.count();
+      if (controlCount > 1) throw Error("QISHUI_STUDIO_CREATION_PANEL_AMBIGUOUS");
+      if (controlCount === 1) return true;
+
+      const entryCount = await classic.count();
+      if (entryCount > 1) throw Error("QISHUI_STUDIO_CREATION_ENTRY_AMBIGUOUS");
+      if (!openedClassic && entryCount === 1 && await classic.getAttribute("aria-current") !== "page") {
+        await dismissBookmarkReminder(page, guard);
+        await click(classic, guard, "QISHUI_STUDIO_CREATION_ENTRY_CLICK_FAILED");
+        openedClassic = true;
+      }
+    }, readyTimeout, readinessTimeout);
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== readinessTimeout) throw error;
+    guard();
+    if (await isQishuiLoginPage(page)) throw Error("QISHUI_STUDIO_LOGIN_REQUIRED");
+    const [controlCount, entryCount, loading] = await Promise.all([
+      modeControl(page).count(),
+      classic.count(),
+      page.evaluate(() => document.readyState !== "complete").catch(() => true)
+        .then(async documentLoading => documentLoading || await page.locator(
+          '[aria-busy="true"], [role="progressbar"], .semi-spin, [data-testid*="loading"]',
+        ).filter({ visible: true }).count() > 0),
+    ]);
+    if (controlCount > 1) throw Error("QISHUI_STUDIO_CREATION_PANEL_AMBIGUOUS");
+    if (entryCount > 1) throw Error("QISHUI_STUDIO_CREATION_ENTRY_AMBIGUOUS");
+    if (loading) throw Error("QISHUI_STUDIO_PAGE_LOADING_TIMEOUT");
+    if (openedClassic || entryCount === 1) throw Error("QISHUI_STUDIO_CREATION_PANEL_TIMEOUT");
+    throw Error("QISHUI_STUDIO_CREATION_ENTRY_MISSING");
+  }
   await dismissBookmarkReminder(page, guard);
   const modeUnavailable = "QISHUI_STUDIO_MODE_UNAVAILABLE";
   const inspiration = page.locator('textarea[placeholder^="输入你的灵感"], textarea[class*="inspiration-textarea-"]')
@@ -303,10 +334,74 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
   const library = page.getByRole("button", { name: "来自PC", exact: true }).filter({ visible: true });
   const emptyLibrary = page.getByText("期待你的作品", { exact: true }).filter({ visible: true });
   await waitFor(guard, async () => {
+    if (await page.getByText(/今日生成次数已达上限\s*[，,]\s*明日0点左右重置/u).filter({ visible: true }).count())
+      throw Error("QISHUI_GENERATION_DAILY_LIMIT");
     if (await library.count() === 1 || await emptyLibrary.count() === 1 && !await page.locator(cards).filter({ visible: true }).count())
       return true;
   }, readyTimeout, "QISHUI_GENERATE_UNAVAILABLE");
-  await waitForPointer(page, submit, guard, "QISHUI_GENERATE_UNAVAILABLE");
+  let lastButtonFailure: "not-ready" | "obscured" | "actionability" = "obscured";
+  let pointIndex = 0;
+  let hoveredPoint: PointerPoint | undefined;
+  let previousBounds: { x: number; y: number; width: number; height: number } | undefined;
+  let stableBoundsSamples = 0;
+  const clickPosition = await waitFor(guard, async () => {
+    if (await page.getByText(/今日生成次数已达上限\s*[，,]\s*明日0点左右重置/u).filter({ visible: true }).count())
+      throw Error("QISHUI_GENERATION_DAILY_LIMIT");
+    await submit.scrollIntoViewIfNeeded({ timeout: readyTimeout });
+    guard();
+    await dismissBlockingRecommendationSurvey(page, submit);
+    const check = await findGenerateButtonPoints(submit);
+    if (check.state === "not-ready") {
+      lastButtonFailure = "not-ready";
+      return;
+    }
+    if (check.points.length === 0) {
+      if (lastButtonFailure !== "actionability") lastButtonFailure = "obscured";
+      hoveredPoint = undefined;
+      previousBounds = check.bounds;
+      stableBoundsSamples = 0;
+      return;
+    }
+    const point = (hoveredPoint && check.points.find(candidate =>
+      Math.abs(candidate.x - hoveredPoint!.x) < 0.75 && Math.abs(candidate.y - hoveredPoint!.y) < 0.75))
+      ?? check.points[pointIndex++ % check.points.length];
+    if (!hoveredPoint || Math.abs(point.x - hoveredPoint.x) >= 0.75 || Math.abs(point.y - hoveredPoint.y) >= 0.75) {
+      await page.mouse.move(point.x, point.y);
+      guard();
+      hoveredPoint = point;
+      previousBounds = check.bounds;
+      stableBoundsSamples = 0;
+      return;
+    }
+    if (!sameGenerateButtonBounds(previousBounds, check.bounds)) {
+      previousBounds = check.bounds;
+      stableBoundsSamples = 0;
+      return;
+    }
+    stableBoundsSamples++;
+    // Hover styles can move or animate the CTA after the initial hit test. Keep
+    // the pointer on a currently hit-tested point and wait for the button box
+    // to settle before asking Playwright to run its actionability trial.
+    if (stableBoundsSamples < 2) return;
+    const position = { x: point.x - check.bounds.x, y: point.y - check.bounds.y };
+    try {
+      await submit.click({ trial: true, position, timeout: 1_500 });
+      return position;
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+      // The DOM hit test and Playwright's actionability check can straddle a render.
+      // Retry on the next poll with fresh geometry and another safe point.
+      lastButtonFailure = "actionability";
+      hoveredPoint = undefined;
+      previousBounds = undefined;
+      stableBoundsSamples = 0;
+    }
+  }, readyTimeout, "QISHUI_GENERATE_BUTTON_OBSCURED").catch(error => {
+    if (!(error instanceof Error) || error.message !== "QISHUI_GENERATE_BUTTON_OBSCURED") throw error;
+    if (lastButtonFailure === "not-ready") throw Error("QISHUI_GENERATE_UNAVAILABLE");
+    if (lastButtonFailure === "actionability") throw Error("QISHUI_GENERATE_BUTTON_NOT_ACTIONABLE");
+    throw error;
+  });
   const existing = await readCards(page);
   if (existing.some(row => row.visible && pendingCard(row)) ||
     await page.getByText(/^\d+\/2首歌曲生成中/u).filter({ visible: true }).count())
@@ -315,7 +410,7 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
   guard();
   await dispatched();
   guard();
-  await submit.click({ timeout: readyTimeout });
+  await submit.click({ timeout: readyTimeout, position: clickPosition });
   let generationBatch: string | undefined;
   let pairIds: string[] | undefined;
   const pair = await waitFor(guard, async () => {
@@ -342,8 +437,6 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
   return pair[randomInt(pair.length)];
 }
 
-type PointerPoint = { x: number; y: number };
-
 function releaseButtonPoint(locator: Locator, hoveredPoint?: PointerPoint) {
   return locator.evaluateAll((nodes, hoveredPoint) => {
     if (nodes.length !== 1) return;
@@ -360,6 +453,38 @@ function releaseButtonPoint(locator: Locator, hoveredPoint?: PointerPoint) {
     const { left, top, width, height } = button.getBoundingClientRect();
     return [.5, .25, .75].map(ratio => ({ x: left + width * ratio, y: top + height / 2 })).find(hitsButton);
   }, hoveredPoint);
+}
+
+function findGenerateButtonPoints(locator: Locator) {
+  return locator.evaluateAll(nodes => {
+    if (nodes.length !== 1) return { state: "not-ready" as const, points: [] as PointerPoint[], bounds: undefined };
+    const button = nodes[0];
+    if (button.closest(':disabled, [aria-disabled="true"], [inert]') || button.getAttribute("data-ready") === "false")
+      return { state: "not-ready" as const, points: [] as PointerPoint[], bounds: undefined };
+    const { left, top, width, height } = button.getBoundingClientRect();
+    const bounds = { x: left, y: top, width, height };
+    if (width <= 0 || height <= 0 || left >= innerWidth || top >= innerHeight || left + width <= 0 || top + height <= 0)
+      return { state: "not-ready" as const, points: [] as PointerPoint[], bounds };
+    const ratios: Array<[number, number]> = [
+      [.5, .5], [.35, .5], [.65, .5], [.15, .5], [.85, .5], [.5, .25], [.5, .75],
+      [.35, .25], [.65, .25], [.15, .25], [.85, .25], [.35, .75], [.65, .75], [.15, .75], [.85, .75],
+    ];
+    const hitsButton = ({ x, y }: PointerPoint) => {
+      if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !button.contains(hit)) return false;
+      const control = hit.closest('button, a, input, [role="button"], [role="link"]');
+      return !control || control === button || !button.contains(control);
+    };
+    const points = ratios.map(([x, y]) => ({ x: left + width * x, y: top + height * y })).filter(hitsButton);
+    return { state: points.length ? "ready" as const : "obscured" as const, points, bounds };
+  });
+}
+
+function sameGenerateButtonBounds(first: { x: number; y: number; width: number; height: number } | undefined,
+  second: { x: number; y: number; width: number; height: number } | undefined) {
+  return !!first && !!second && Math.abs(first.x - second.x) < 0.75 && Math.abs(first.y - second.y) < 0.75 &&
+    Math.abs(first.width - second.width) < 0.75 && Math.abs(first.height - second.height) < 0.75;
 }
 
 async function dismissBlockingRecommendationSurvey(page: Page, button: Locator) {
@@ -400,6 +525,48 @@ function waitForReleaseButton(page: Page, button: Locator, guard: Guard, code: s
     await page.mouse.move(point.x, point.y);
     return releaseButtonPoint(button, point);
   }, readyTimeout, code);
+}
+
+async function openReleaseSettings(page: Page, range: Locator, guard: Guard) {
+  const unavailable = "QISHUI_RELEASE_SETTINGS_UNAVAILABLE";
+  const nav = releaseSettingsNav(page);
+  const panel = releaseSettingsPanel(page);
+  const collapsedToggle = panel.locator('button[data-section-toggle="authInfo"]').filter({ visible: true });
+  const clips = panel.locator("[data-clips-slot]");
+  let clicked = false;
+  try {
+    await waitFor(guard, async () => {
+      await dismissBookmarkReminder(page, guard);
+      await dismissReleaseNotice(page, guard);
+      const count = await range.count();
+      if (count > 1) throw Error("QISHUI_RELEASE_PAGE_AMBIGUOUS");
+      if (count === 1) return true;
+      if (clicked) return;
+      const controls = [nav];
+      // Only toggle the section when the site exposes a collapsed state.
+      if (await collapsedToggle.count() === 1) {
+        const expanded = await collapsedToggle.getAttribute("aria-expanded");
+        if (expanded === "false" || expanded === null && await clips.count() === 1 && !await clips.isVisible())
+          controls.push(collapsedToggle);
+      }
+      for (const control of controls) {
+        if (await control.count() !== 1) continue;
+        await dismissBlockingRecommendationSurvey(page, control);
+        const point = await releaseButtonPoint(control);
+        if (!point) continue;
+        await page.mouse.move(point.x, point.y);
+        guard();
+        if (await range.count() || !await releaseButtonPoint(control, point)) return;
+        await page.mouse.click(point.x, point.y);
+        clicked = true;
+        break;
+      }
+    }, releasePageTimeout, unavailable);
+  } catch (error) {
+    if (clicked && error instanceof Error && error.message === unavailable)
+      throw Error("QISHUI_RELEASE_SETTINGS_PANEL_UNVERIFIED");
+    throw error;
+  }
 }
 
 function findCandidatePoint(row: Locator, title: string, hoveredPoint?: PointerPoint) {
@@ -578,14 +745,13 @@ export async function prepareQishuiAuthorization(page: Page, title: string, sett
   await waitFor(guard, async () => {
     if (await releaseHasTitle(page, title)) return true;
   }, readyTimeout, "QISHUI_RELEASE_SONG_MISMATCH");
-  if (astraReleaseRoute(page)) {
-    const settingsNav = releaseSettingsNav(page);
-    await ready(settingsNav, guard, "QISHUI_RELEASE_SETTINGS_UNAVAILABLE", releasePageTimeout);
-    await waitForPointer(page, settingsNav, guard, "QISHUI_RELEASE_SETTINGS_UNAVAILABLE");
-    await click(settingsNav, guard, "QISHUI_RELEASE_SETTINGS_UNAVAILABLE");
-  }
   const range = regionControl(page);
+  if (astraReleaseRoute(page)) {
+    progress?.("opening-release-settings");
+    await openReleaseSettings(page, range, guard);
+  }
   const publish = page.getByRole("button", { name: "发布歌曲", exact: true }).filter({ visible: true });
+  progress?.("waiting-release-data");
   await waitForReleaseData(page, title, guard);
   await assertTitle(page, title);
   await assertPrefilledSongValid(page);

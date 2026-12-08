@@ -9,7 +9,7 @@ const out = path.resolve("output/dot-delivery-tests/volume-read.cjs");
 await build({
   stdin: {
     contents:
-      "export {read} from './src/core/inbox/dot-delivery-files';export {deliveryFailure} from './src/core/inbox/dot-delivery-package';",
+      "export {read,readAsync} from './src/core/inbox/dot-delivery-files';export {deliveryFailure} from './src/core/inbox/dot-delivery-package';",
     resolveDir: process.cwd(),
   },
   outfile: out,
@@ -76,4 +76,46 @@ test("native volume-query failure remains retryable", () => {
     deliveryFailure(Error("DELIVERY_VOLUME_FACTS_UNAVAILABLE")).retryable,
     true,
   );
+});
+
+test("modern reads pin matching DriveFS volume facts asynchronously", async t => {
+  const { readAsync } = require(out);
+  const folder = path.resolve("output/test-runs/volume-" + randomUUID());
+  fs.mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, "payload.json");
+  fs.writeFileSync(file, '{"fixture":true}');
+  const device = fs.lstatSync(file).dev + 1;
+  let flags = 0x00400000, serial = device, failures = false, queries = 0;
+  const project = stat => Object.assign(stat, { dev: device, nlink: 0 });
+  const originalStat = fs.promises.lstat, originalOpen = fs.promises.open;
+  t.mock.method(fs.promises, "lstat", async (target, ...args) => {
+    const value = await originalStat(target, ...args);
+    return target === file ? project(value) : value;
+  });
+  t.mock.method(fs.promises, "open", async (target, ...args) => {
+    const handle = await originalOpen(target, ...args);
+    if (target === file) {
+      const stat = handle.stat.bind(handle);
+      handle.stat = async (...args) => project(await stat(...args));
+    }
+    return handle;
+  });
+  t.mock.method(cp, "execFile", (command, args, options, callback) => {
+    assert.equal(command, "pwsh.exe");
+    assert.ok(args.includes("-Root"));
+    assert.equal(options.windowsHide, true);
+    queries++;
+    queueMicrotask(() => callback(failures ? Error("fixture failure") : null, JSON.stringify({ serial, flags })));
+  });
+  await assert.rejects(readAsync(file, 1024), /DELIVERY_FILE_REJECTED/);
+  flags = 262;
+  serial++;
+  await assert.rejects(readAsync(file, 1024), /DELIVERY_FILE_REJECTED/);
+  serial = device;
+  failures = true;
+  await assert.rejects(readAsync(file, 1024), /DELIVERY_VOLUME_FACTS_UNAVAILABLE/);
+  failures = false;
+  assert.equal((await readAsync(file, 1024)).toString(), '{"fixture":true}');
+  assert.equal((await readAsync(file, 1024)).toString(), '{"fixture":true}');
+  assert.equal(queries, 4);
 });

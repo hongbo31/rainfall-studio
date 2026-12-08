@@ -63,7 +63,7 @@ export function usePlatformPage(provider: string, account?: PlatformAccount, mis
         : await window.rainfall.openOfficial(provider);
       if (!result.ok) throw Error(result.error.message);
       setFeedback({ scope, text: accountId ? openedSessionText(result.value) : "页面已打开" });
-      if (accountId && result.value.opened && (account?.provider === "yourmusic" || account?.provider === "qishui")) {
+      if (accountId && result.value.opened && account && ["yourmusic", "qishui", "doubao_web"].includes(account.provider)) {
         setWatchAccount(accountId);
       }
     } catch (cause) {

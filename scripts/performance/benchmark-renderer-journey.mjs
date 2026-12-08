@@ -128,7 +128,7 @@ function fakeBridgeScript() {
           window.__rainfallTaskExpansionCalls.push({ method, input });
         let value = {};
         if (method === 'runtime') value = { offlineAcceptance: true };
-        else if (method === 'snapshot') value = snapshot;
+        else if (method === 'snapshot' || method === 'snapshot.workspace') value = snapshot;
         else if (method === 'snapshot.revision') value = snapshot.revisionToken;
         else if (method === 'works.summary') value = { total: 100000, audioA: 0, recent: [] };
         else if (method === 'exceptions.summary') value = { total: 0, recent: [] };

@@ -91,7 +91,7 @@ test("account management scopes the artist roster and edits it in a right panel"
     }
     if (method === "apiProfile.list" || method === "textConfig.list") return { ok: true, value: [] };
     if (method === "generationConfig.get") return { ok: true, value: { roles: {}, revision: 0 } };
-    if (method === "snapshot") return { ok: true, value: {
+    if (method === "snapshot" || method === "snapshot.workspace") return { ok: true, value: {
       mode: "production", accounts: studio.all("accounts"), works: [], series: [], exceptions: [],
       resources: { finished: 0, cost: { available: 0, reserved: 0 }, candidate: { available: 0, reserved: 0, spent: 0 } },
       accountLocalArtists: await call("accountLocalArtist.list"), artists: studio.all("artists"),

@@ -28,10 +28,13 @@ function EvidenceLink({ href, name, copyLabel }: { href: string; name: string; c
   return <span>{name} <button type="button" className="link-button" onClick={() => void copy()}>{copyLabel}</button></span>;
 }
 
-export default function LyricBlueprintResult({ selection }: { selection?: LyricBlueprintSelection }) {
-  if (!selection) return null;
+export default function LyricBlueprintResult({ titles, selection }: { titles?: string[]; selection?: LyricBlueprintSelection }) {
+  if (titles) return titles.length ? <details>
+    <summary>借鉴蓝本 · {titles.length} 首</summary>
+    <ul>{titles.map(title => <li key={title}>{title}</li>)}</ul>
+  </details> : null;
+  if (!selection?.tracks.length) return null;
   const { tracks, requestedCount } = selection;
-  if (!tracks.length) return <p className="muted">本轮暂无可用蓝本，按提示词原创。</p>;
   return <details>
     <summary>参考蓝本 · {tracks.length}{tracks.length < requestedCount ? "/" + requestedCount : ""} 首</summary>
     <ul>

@@ -243,6 +243,41 @@ test('Task Center ignores closed history responses and retries only the failed t
  assert.equal(await history.getByText('run-b-001 日志 001',{exact:true}).count(),1);
  assert.deepEqual(network,[]);
 });
+test('Task Center switches a linked plan and keeps selection when filtering by platform on both surfaces', async t => {
+ const {page,network}=await fixture(t);
+ for(const kind of ['center','center-browser']){
+  await page.evaluate(kind=>{window.ui.updatedTask=undefined;window.ui.calls=[];window.ui.setKind(kind);},kind);
+  const center=page.getByTestId(`publish-${kind}`);
+  const row=center.getByRole('row',{name:/已保存的发布任务/});
+  await row.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const control=center.getByRole('switch',{name:'在本任务中运行 关联测试计划'});
+  await control.waitFor();
+  assert.equal(await control.getAttribute('aria-checked'),'true');
+  await control.press('Space');
+  await center.getByRole('switch',{name:'在本任务中运行 关联测试计划',checked:false}).waitFor();
+  assert.equal(await row.getByRole('button',{name:'立即执行',exact:true}).isDisabled(),true);
+  await control.click();
+  await center.getByRole('switch',{name:'在本任务中运行 关联测试计划',checked:true}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(call=>call.method==='publicationTasks.togglePlan')
+   .map(call=>[call.input.enabled,call.input.expectedRevision])),[[false,1],[true,2]]);
+  await row.getByRole('button',{name:'编辑',exact:true}).click();
+  await page.getByRole('button',{name:'选择关联计划',exact:true}).click();
+  const picker=page.getByRole('dialog',{name:'选择关联计划',exact:true});
+  const platform=picker.getByRole('combobox',{name:'发布平台',exact:true});
+  await platform.selectOption('fanqie');
+  await picker.getByRole('checkbox',{name:/合成选择 119/u}).check();
+  assert.equal(await picker.getByRole('checkbox').count(),1);
+  await platform.selectOption('qqmusic');
+  await picker.getByRole('checkbox',{name:/合成选择 000/u}).waitFor();
+  assert.deepEqual(await picker.locator('.publication-plan-order-row > span').evaluateAll(
+   rows=>rows.map(row=>row.firstChild.textContent)),['关联测试计划','合成选择 119']);
+  assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(call=>call.method==='publicationTasks.plansPage'&&call.input.platform)
+   .map(call=>[call.input.platform,call.input.page])),[['fanqie',1],['qqmusic',1]]);
+  await picker.getByRole('button',{name:'取消',exact:true}).click();
+  await page.getByRole('dialog',{name:'编辑任务',exact:true}).getByRole('button',{name:'取消',exact:true}).click();
+ }
+ assert.deepEqual(network,[]);
+});
 test('Task Center pages plan choices and preserves the confirmed cross-page execution order', async t => {
  const {page,network}=await fixture(t);
  const calls=()=>page.evaluate(()=>window.ui.calls.filter(call=>call.kind==='task-editor'));

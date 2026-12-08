@@ -280,6 +280,25 @@ test("汽水计划复用预开页面，自动提交授权并记录审核回执",
   assert.equal(checks, 2);
 });
 
+test("汽水计划实际开始时按最新配置校正预开窗口模式", async t => {
+  const { page, input, settings, guard } = await setup(t);
+  const runId = randomUUID();
+  const modes = [];
+  const automation = new QishuiStudio("", async () => {});
+  await automation.preparePlan(input.accountId, runId, guard, async () => {
+    modes.push("background");
+    return page;
+  });
+  automation.start(input, settings, guard, async () => page,
+    { runId, check: async () => {} }, "visible", async (_page, mode) => { modes.push(mode); });
+  for (let attempt = 0; attempt < 40 && modes.length < 2; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(modes, ["background", "visible"]);
+  const closed = page.waitForEvent("close", { timeout: 7000 });
+  automation.stopPlan(runId);
+  await automation.closePlanPages(runId);
+  await closed;
+});
+
 test("停止等待作词的汽水计划会关闭本次预先打开的创作页", async t => {
   const { page, input, guard } = await setup(t);
   const runId = randomUUID();
@@ -374,6 +393,22 @@ test("汽水作品列表刷新时继续等待新生成的两首歌", async t => 
   assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
 });
 
+test("汽水生成按钮中心被浮层挡住时改用按钮内可点击位置", async t => {
+  const { page, input, settings, guard } = await setup(t);
+  const creation = await prepareQishuiCreation(page, input, settings, guard);
+  await page.getByTestId("create-song-button").evaluate(button => {
+    Object.assign(button.style, { position: "fixed", left: "40px", top: "80px", width: "400px", height: "60px", zIndex: "1" });
+    const overlay = document.createElement("div");
+    Object.assign(overlay.style, { position: "fixed", left: "200px", top: "80px", width: "80px", height: "60px", zIndex: "2" });
+    document.body.append(overlay);
+  });
+  let submitted = 0;
+  const candidate = await generateQishuiCandidate(page, creation, () => { submitted++; });
+  assert.ok(["新歌甲", "新歌乙"].includes(candidate.title));
+  assert.equal(submitted, 1);
+  assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
+});
+
 test("汽水同时出现两个新的生成批次时停止自动选择", async t => {
   const concurrent = studio.replace(
     "const a = addCard('401_402', '未命名歌曲', 0), b = addCard('401_403', '未命名歌曲', 0);",
@@ -399,6 +434,17 @@ test("汽水达到当日生成次数上限时立即返回官网提示并停止�
   await assert.rejects(generateQishuiCandidate(page, creation, guard), /QISHUI_GENERATION_DAILY_LIMIT/);
   assert.equal(await page.locator('[data-library-material-id]').count(), 1);
   assert.equal(await page.getByText('今日生成次数已达上限， 明日0点左右重置', { exact: true }).count(), 1);
+});
+
+test("汽水开始生成前已显示每日次数上限时不标记请求已提交", async t => {
+  const limited = studio.replace('<section id="assets"></section>',
+    '<section id="assets"></section><div>今日生成次数已达上限， 明日0点左右重置</div>');
+  const { page, input, settings, guard } = await setup(t, limited);
+  const creation = await prepareQishuiCreation(page, input, settings, guard);
+  let submitted = 0;
+  await assert.rejects(generateQishuiCandidate(page, creation, () => { submitted++; }), /QISHUI_GENERATION_DAILY_LIMIT/);
+  assert.equal(submitted, 0);
+  assert.equal(await page.locator("body").getAttribute("data-sent"), null);
 });
 
 test("汽水灵感创作只发行本次候选，授权内容被修改时停止提交", async t => {
@@ -499,7 +545,7 @@ test("汽水推荐问卷未遮挡发行入口时保留问卷", async t => {
 
 test("汽水从候选歌名区域打开详情，点击命中卡片也能避开遮挡和同名旧作品", async t => {
   const { page, guard } = await setup(t);
-  const candidate = { id: "501_502", title: "历史诊断测试曲" };
+  const candidate = { id: "501_502", title: "红妆戏山河" };
   await page.evaluate(({ id, title }) => {
     const historical = addCard('301_303', title, 180000);
     historical.onclick = () => { sessionStorage.setItem('wrongSong', '1'); };
@@ -538,9 +584,9 @@ test("汽水候选卡片换版时等待重复的同 ID 卡片收敛", async t =>
   assert.equal(new URL(target.url()).searchParams.get("title"), candidate.title);
 });
 
-test("汽水歌名中心被遮挡时仍从原卡片打开原卡片测试曲，不触发更多菜单", async t => {
+test("汽水歌名中心被遮挡时仍从原卡片打开静泉养息，不触发更多菜单", async t => {
   const { page, guard } = await setup(t);
-  const candidate = { id: "990001_990002", title: "原卡片测试曲" };
+  const candidate = { id: "723766_731634", title: "静泉养息" };
   await page.evaluate(({ id, title }) => {
     const duplicate = addCard('123_456', title, 280000);
     duplicate.onclick = () => sessionStorage.setItem('wrongSong', '1');
@@ -647,7 +693,7 @@ const astraRelease = (title, clipTitle = title) => release(title)
 
 test("汽水发布按钮中心有遮挡时点同一按钮的可用区域，且只打开一次授权", async t => {
   const { page, settings, guard } = await setup(t, studio, astraRelease);
-  const title = "纯音乐发行测试曲";
+  const title = "水羽沉眠";
   const releaseUrl = new URL("/console/complete-publish-astra", origin);
   releaseUrl.searchParams.set("title", title);
   await page.goto(releaseUrl.href);
@@ -682,6 +728,39 @@ test("汽水从上半页直达发布设置，只操作发布设置入口", async
   assert.equal(await target.locator('[data-field="songs.0.title"] input').inputValue(), candidate.title);
   assert.equal(await target.getByRole("checkbox").isChecked(), false);
 });
+
+for (const settingsOpen of [true, false]) {
+  test(`汽水侧栏导航不可用时${settingsOpen ? "沿用已展开的发布设置" : "使用设置区自己的展开按钮"}`, async t => {
+    const { page, settings } = await setup(t, studio, astraRelease);
+    const title = "深潭沉眠";
+    await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+    await page.evaluate(settingsOpen => {
+      const nav = document.querySelector('[data-nav-step="authInfo"]');
+      nav.hidden = true;
+      const panel = document.querySelector('[data-step-panel="authInfo"]');
+      const toggle = panel.querySelector('[data-section-toggle="authInfo"]');
+      if (!settingsOpen) {
+        for (const element of [...panel.children]) {
+          if (element !== toggle && element.tagName !== "SCRIPT") element.hidden = true;
+        }
+        toggle.setAttribute("aria-expanded", "false");
+        toggle.onclick = () => {
+          for (const element of panel.children) element.hidden = false;
+          toggle.setAttribute("aria-expanded", "true");
+          document.body.dataset.settingsOpened = "1";
+        };
+      }
+    }, settingsOpen);
+    const finishBy = Date.now() + 7500;
+    assert.equal(await prepareQishuiAuthorization(page, title, settings, () => {
+      if (Date.now() > finishBy) throw Error("TEST_RELEASE_SETTINGS_NOT_REACHED");
+    }), "本次授权条款");
+    const body = page.locator("body");
+    assert.equal(await body.getAttribute("data-settings-opened"), settingsOpen ? null : "1");
+    assert.equal(await body.getAttribute("data-upload-opened"), null);
+    assert.equal(await page.getByRole("checkbox").isChecked(), false);
+  });
+}
 
 test("汽水忽略发布后的临时音频标记，等授权弹窗和条款就绪后再继续", async t => {
   const releasePage = title => astraRelease(title).split('<div role="dialog"')[0]
@@ -731,7 +810,7 @@ test("汽水忽略发布后的临时音频标记，等授权弹窗和条款就�
   await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
   const steps = [];
   const terms = await prepareQishuiAuthorization(page, title, settings, guard, step => steps.push(step));
-  assert.deepEqual(steps, ["filling-release", "waiting-authorization"]);
+  assert.deepEqual(steps, ["opening-release-settings", "waiting-release-data", "filling-release", "waiting-authorization"]);
   assert.equal(await page.locator("body").getAttribute("data-publish-clicks"), "1");
   const checkbox = page.getByRole("checkbox", { name: /我已阅读并理解/u });
   assert.equal(terms, "本次歌曲授权条款");
@@ -780,7 +859,7 @@ for (const [noticeTiming, label] of [
     assert.equal(await title.isVisible(), false);
     const terms = await prepareQishuiAuthorization(target, candidate.title, settings, guard);
     assert.equal(terms, "本次授权条款");
-    assert.equal(await target.locator("body").getAttribute("data-settings-opened"), "1");
+    assert.equal(await target.locator("body").getAttribute("data-settings-opened"), null);
     const expectedDismissal = { initial: "close", late: "acknowledge", absent: null };
     assert.equal(await target.locator("body").getAttribute("data-notice-closed"), expectedDismissal[noticeTiming]);
     assert.equal(await target.locator("body").getAttribute("data-upload-opened"), null);
@@ -795,7 +874,7 @@ for (const [noticeTiming, label] of [
 for (const lastAudio of ["完整版音频", "音频片段"]) {
   test(`汽水等待两处音频实际就绪再设置发行范围和主页关联，最后加载${lastAudio}`, async t => {
     const { page, settings, guard } = await setup(t, studio, title => astraRelease(title, "上一首歌"));
-    const title = "候选入口测试曲";
+    const title = "红妆唱山河";
     await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
     await page.evaluate(({ song, lastAudio }) => {
       const events = [];

@@ -120,7 +120,7 @@ export class MiguPublication {
   private readonly loginRuns = new Map<string, { controller: AbortController; confirm?: () => void }>();
   private readonly jobs = new Map<string, ActiveBatch>();
   private readonly activeFiles = new Set<string>();
-  private readonly activeCreators = new Set<string>();
+  private readonly activeAccounts = new Set<string>();
 
   constructor(private readonly options: Options) {}
 
@@ -141,6 +141,18 @@ export class MiguPublication {
     PlatformAccountIdSchema.parse({ accountId });
     const key = identity ?? readState(this.stateFile(accountId, "identity"), hashSchema) ?? accountId;
     return path.resolve(this.options.stateDirectory, key + ".guard.json");
+  }
+
+  private accountGuardFile(accountId: string) {
+    PlatformAccountIdSchema.parse({ accountId });
+    return path.resolve(this.options.stateDirectory, accountId + ".guard.json");
+  }
+
+  private readGuarded(accountId: string) {
+    const files = new Set([this.accountGuardFile(accountId), this.guardFile(accountId)]);
+    const guarded = new Map<string, number>();
+    for (const file of files) for (const [hash, bytes] of readState(file, guardSchema) ?? []) guarded.set(hash, bytes);
+    return guarded;
   }
 
   private identityBinding(accountId: string, marker: string) {
@@ -342,7 +354,7 @@ export class MiguPublication {
     if (!selectedPath) throw Error("MIGU_PATH_REQUIRED");
     const { accountId, template } = scope;
     const batchLimit = MiguBatchLimitSchema.parse(selection.batchLimit ?? template.batchLimit ?? miguBatchLimit);
-    const guarded = new Map(readState(this.guardFile(accountId), guardSchema) ?? []);
+    const guarded = this.readGuarded(accountId);
     const directories = custom && !forPlan ? [] : [template.aName, template.bName]
       .map(name => path.join(selectedPath, publicationDirectoryPart(name)));
     if (custom) {
@@ -461,8 +473,6 @@ export class MiguPublication {
     };
     const portalPasswordLogin: MiguPasswordLogin | undefined = passwordLogin && plan ? async () => {
       await checkPlanActive();
-      if (!readState(this.stateFile(scope.accountId, "identity"), hashSchema))
-        throw Error("MIGU_IDENTITY_CONFIRMATION_REQUIRED");
       const credentials = await passwordLogin();
       await checkPlanActive();
       return { ...credentials, check: async () => {
@@ -471,9 +481,9 @@ export class MiguPublication {
       } };
     } : passwordLogin;
     let guarded = batch.guarded;
-    let identity: string | undefined;
-    let guardFile: string | undefined;
-    const guards = () => writeState(guardFile ?? this.guardFile(selection.accountId), [...guarded]);
+    let activeAccount: string | undefined;
+    const guardFile = this.accountGuardFile(selection.accountId);
+    const guards = () => writeState(guardFile, [...guarded]);
     const batchHashes = new Map<MiguMaterial, string>();
     let committing = false;
     const capture = async (code: string, page?: Page) => {
@@ -514,14 +524,12 @@ export class MiguPublication {
         if (guarded.has(hash)) throw Error("MIGU_BATCH_CHANGED");
         batchHashes.set(song, hash);
       }
-      const claimIdentity = (marker: string) => {
-        if (identity) return;
-        const verified = this.bindLogin(scope.accountId, marker);
-        if (this.activeCreators.has(verified)) throw Error("MIGU_RUN_BUSY");
-        identity = verified;
-        this.activeCreators.add(verified);
-        guardFile = this.guardFile(selection.accountId, verified);
-        guarded = new Map(readState(guardFile, guardSchema) ?? []);
+      const claimAccount = () => {
+        if (activeAccount) return;
+        if (this.activeAccounts.has(scope.accountId)) throw Error("MIGU_RUN_BUSY");
+        activeAccount = scope.accountId;
+        this.activeAccounts.add(scope.accountId);
+        guarded = this.readGuarded(scope.accountId);
         if ([...batchHashes.values()].some(hash => guarded.has(hash))) throw Error("MIGU_ALREADY_SUBMITTED");
       };
       const result = await this.options.openPortal({
@@ -530,18 +538,13 @@ export class MiguPublication {
         songs: songs.map(song => ({ title: song.title, audioPath: song.audio.file, coverPath: song.cover.file,
           lyricsPath: song.lyrics.file })),
         ...(portalPasswordLogin && { passwordLogin: portalPasswordLogin }),
-        verifyLogin: passwordLogin ? async (marker, checkPage, maskedAccount) => {
-          const creatorId = /^creator:([1-9]\d{0,31})$/u.exec(marker)?.[1];
-          if (!creatorId || !checkPage) throw Error("MIGU_IDENTITY_UNVERIFIED");
-          if (!this.hasBoundIdentity(scope.accountId, marker)) {
-            if (plan) throw Error("MIGU_IDENTITY_CONFIRMATION_REQUIRED");
-            await this.awaitIdentityConfirmation(scope.accountId, creatorId, status, persist, maskedAccount);
-          }
+        verifyLogin: passwordLogin ? async (_marker, checkPage) => {
+          if (!checkPage) throw Error("MIGU_LOGIN_UNVERIFIED");
           await assertUnchanged();
           await checkPage();
           await checkPlanActive();
-          claimIdentity(marker);
-        } : claimIdentity,
+          claimAccount();
+        } : claimAccount,
         beforeFileUpload: verifyFiles,
         onAudioHandoff: () => { this.loginRuns.delete(scope.accountId); },
         onFailure: (page, error) => capture(miguPublicationFailure(error).code, page),
@@ -551,7 +554,7 @@ export class MiguPublication {
           status.step = step;
           if (isMiguLoginStep(step)) {
             if (passwordLogin) persist();
-            this.trace(status);
+            this.trace(status, detail === "creator-id-reload" ? { detail } : {});
           } else {
             this.trace(status, detail && /^[a-z0-9_-]{1,80}$/iu.test(detail) ? { detail } : {});
           }
@@ -622,7 +625,7 @@ export class MiguPublication {
       this.trace(status, { code: failure.code, ...(!privateLogin && error instanceof MiguPortalError ? { detail: failure.message } : {}),
         submitting: committing });
     } finally {
-      if (identity) this.activeCreators.delete(identity);
+      if (activeAccount) this.activeAccounts.delete(activeAccount);
       if (status.state === "completed" || status.state === "partial_failed") status.step = "finished";
       status.finishedAt = new Date().toISOString();
       this.trace(status, { published: status.publishedTitles.length, failed: status.failedTitles.length, removed: status.removedFiles });

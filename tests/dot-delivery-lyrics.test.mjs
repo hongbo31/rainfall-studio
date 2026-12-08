@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
 const out = path.resolve("output/dot-delivery-tests/lyrics-" + randomUUID());
 await build({
@@ -27,13 +28,14 @@ await build({
 });
 const require = createRequire(import.meta.url),
   cp = require("node:child_process"),
-  native = cp.execFileSync;
+  native = cp.execFile,
+  nativeSync = cp.execFileSync;
 fs.copyFileSync(
   "src/core/inbox/dot-rename-exclusive.ps1",
   path.join(out, "dot-rename-exclusive.ps1"),
 );
 require(path.resolve("tests/fixtures/offline-only.cjs"));
-cp.execFileSync = (command, args, options) => {
+function assertExclusiveHelper(command, args, options) {
   assert.equal(command, "pwsh.exe");
   assert.equal(options.windowsHide, true);
   assert.equal(args[4], path.join(out, "dot-rename-exclusive.ps1"));
@@ -43,13 +45,20 @@ cp.execFileSync = (command, args, options) => {
         path.resolve("output/test-runs/dot-lyrics-"),
       ),
     );
-  return native(command, args, options);
+}
+cp.execFile = (command, args, options, callback) => {
+  assertExclusiveHelper(command, args, options);
+  return native(command, args, options, callback);
+};
+cp.execFileSync = (command, args, options) => {
+  assertExclusiveHelper(command, args, options);
+  return nativeSync(command, args, options);
 };
 const w = require(path.join(out, "fixture.cjs")),
   { draft } = require("./fixtures/workflow.cjs");
 const stamp = "2026-10-19T00:00:00Z",
   sha = (b) => createHash("sha256").update(b).digest("hex");
-function setup(t, outputs = { lyrics: true, cover: false, music: false }) {
+function setup(t, outputs = { lyrics: true, cover: false, music: false }, createdAt = stamp) {
   const root = path.resolve("output/test-runs/dot-lyrics-" + randomUUID()),
     dataRoot = path.join(root, "private"),
     inbox = path.join(dataRoot, "production", "inbox-v1"),
@@ -88,7 +97,7 @@ function setup(t, outputs = { lyrics: true, cover: false, music: false }) {
     "authorized-local-setup",
   );
   const service = new w.PlanCenterService(repo, {
-    now: () => stamp,
+    now: () => createdAt,
     recoverDispatching: false,
   });
   const plan = service.save({
@@ -118,7 +127,7 @@ function setup(t, outputs = { lyrics: true, cover: false, music: false }) {
     repo,
     root: dataRoot,
     mode: "production",
-    now: () => new Date(stamp),
+    now: () => new Date(createdAt),
     planCenterService: () => service,
   };
   w.syncPlanDot(s);
@@ -590,7 +599,7 @@ test("synchronous channel cancellation interrupts lyrics staging before import",
   );
 });
 test("actual production Core startup scan and RPC complete bridge to receipt to association with zero assets", async (t) => {
-  const x = setup(t);
+  const x = setup(t, undefined, new Date().toISOString());
   delivery(x);
   const argv = process.argv,
     port = Object.getOwnPropertyDescriptor(process, "parentPort"),
@@ -639,10 +648,54 @@ test("actual production Core startup scan and RPC complete bridge to receipt to 
   try {
     require(core);
     globalThis.setInterval = originalInterval;
-    const status = await rpc("inbox.status");
-    assert.equal(status.packageDelivery.states[0].state, "imported");
-    assert.equal(status.bridge.states[0].state, "acknowledged");
-    await rpc("planCenter.exportDotRequests");
+    const deadline = performance.now() + 5_000;
+    let status;
+    do {
+      status = await rpc("inbox.status");
+      if (status.bridge.states[0]?.state === "acknowledged") break;
+      await delay(20);
+    } while (performance.now() < deadline);
+    assert.equal(status.packageDelivery.states[0]?.state, "imported", JSON.stringify(status.packageDelivery));
+    assert.equal(status.bridge.states[0]?.state, "acknowledged", JSON.stringify(status.bridge));
+    const filePromises = require("node:fs/promises");
+    const originalOpen = filePromises.open;
+    const writing = Promise.withResolvers();
+    const releaseWrite = Promise.withResolvers();
+    let held = false;
+    filePromises.open = async (...args) => {
+      const handle = await originalOpen(...args);
+      if (!held && typeof args[0] === "string" &&
+          args[0].includes(path.join("inbox-v1", "requests")) && args[0].endsWith(".partial")) {
+        held = true;
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          writing.resolve();
+          await releaseWrite.promise;
+          return sync();
+        };
+      }
+      return handle;
+    };
+    try {
+      const exported = rpc("planCenter.exportDotRequests");
+      await Promise.race([writing.promise, delay(2_000).then(() => { throw Error("DOT export did not reach asynchronous file sync"); })]);
+      const startedAt = performance.now();
+      const [tasks, planStatus] = await Promise.race([
+        Promise.all([
+          rpc("publicationTasks.page", { query: "", page: 1, pageSize: 1 }),
+          rpc("planCenter.dotStatus"),
+        ]),
+        delay(500).then(() => { throw Error("DOT export blocked task query or plan status"); }),
+      ]);
+      assert.ok(tasks);
+      assert.ok(planStatus);
+      t.diagnostic(`Task query and plan status returned in ${(performance.now() - startedAt).toFixed(1)}ms during held DOT export`);
+      releaseWrite.resolve();
+      await exported;
+    } finally {
+      releaseWrite.resolve();
+      filePromises.open = originalOpen;
+    }
     const dot = await rpc("planCenter.dotStatus");
     assert.equal(dot.associations.length, 1);
     assert.equal(dot.associations[0].status, "attached");

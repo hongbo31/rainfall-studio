@@ -16,6 +16,7 @@ const { outputFiles } = await build({
     export { Studio } from './src/core/studio';
     export { startBrowserStudio } from './src/main/browser-studio';
     export { fanqieUploadHistory } from './src/core/fanqie-publication-history';
+    export { readQishuiStudioRun, recordQishuiStudioCheckpoint } from './src/core/qishui-studio';
   ` },
   bundle: true, write: false, platform: "node", format: "cjs", packages: "external",
 });
@@ -23,7 +24,7 @@ const mod = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
   mod, mod.exports, createRequire(import.meta.url), process.cwd(),
 );
-const { Studio, startBrowserStudio, fanqieUploadHistory } = mod.exports;
+const { Studio, startBrowserStudio, fanqieUploadHistory, readQishuiStudioRun, recordQishuiStudioCheckpoint } = mod.exports;
 
 const now = "2026-11-27T08:00:00.000Z";
 function setup(t, mode = "production") {
@@ -39,6 +40,38 @@ function json(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(data));
 }
+
+test("Qishui Studio keeps dispatch intents out of history and records each confirmed review once", async t => {
+  const { repo, read } = setup(t);
+  const accountId = randomUUID(), otherAccount = randomUUID(), promptTemplateId = randomUUID();
+  repo.save("accounts", { id: accountId, provider: "qishui", name: "汽水账号" });
+  repo.save("accounts", { id: otherAccount, provider: "qishui", name: "另一个汽水账号" });
+  repo.save("promptTemplates", { id: promptTemplateId, name: "原提示词引擎" });
+  const run = { accountId, requestId: randomUUID(), promptTemplateId, at: now };
+  const record = (phase, title, scope = run) => recordQishuiStudioCheckpoint(repo, { ...scope, phase, title });
+
+  assert.equal((await read({ platform: "qishui" })).total, 0);
+  record("generating");
+  assert.throws(() => record("generating"), /QISHUI_STUDIO_CHECKPOINT_CHANGED/u);
+  assert.equal(readQishuiStudioRun(repo, accountId, run.requestId).state, "unknown");
+  assert.equal(readQishuiStudioRun(repo, otherAccount, run.requestId), null);
+  repo.save("promptTemplates", { id: promptTemplateId, name: "改名后的引擎" });
+  record("submitting", "同名新歌");
+  assert.equal((await read({ platform: "qishui" })).total, 0);
+  assert.throws(() => record("reviewing", "别的歌"), /QISHUI_STUDIO_CHECKPOINT_CHANGED/u);
+  record("reviewing", "同名新歌");
+  assert.equal(readQishuiStudioRun(repo, accountId).state, "completed");
+  assert.equal(record("reviewing", "同名新歌"), true);
+  const second = { ...run, requestId: randomUUID() };
+  record("generating", undefined, second);
+  record("submitting", "同名新歌", second);
+  record("reviewing", "同名新歌", second);
+  const history = await read({ platform: "qishui", day: "2026-11-27", status: "reviewing", accountId });
+  assert.deepEqual(history.rows.map(row => [row.title, row.accountName, row.time, row.timeSource]),
+    Array.from({ length: 2 }, () => ["同名新歌", "汽水账号", "16:00:00", "recorded"]));
+  assert.equal((await read({ platform: "qishui", promptEngine: "原提示词", accountId })).total, 1);
+  assert.equal((await read({ platform: "qishui", accountId: otherAccount })).total, 0);
+});
 
 function firstWorksheet(bytes) {
   return new Promise((resolve, reject) => yauzl.fromBuffer(bytes, { lazyEntries: true }, (error, zip) => {

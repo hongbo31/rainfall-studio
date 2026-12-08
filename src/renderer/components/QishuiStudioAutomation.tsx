@@ -7,12 +7,9 @@ import { useCenterQuery } from "../use-center-query";
 
 const errors: Record<string, string> = {
   ...qishuiStudioCreationErrors,
-  QISHUI_STUDIO_LOGIN_REQUIRED: "请先在该账号的专属登录窗口登录汽水音乐。",
-  QISHUI_STUDIO_LOGIN_OR_PAGE_REQUIRED: "未进入经典创作模式，请核对登录和官网页面。",
   QISHUI_STUDIO_SETTINGS_REQUIRED: "请先在账号管理保存汽水创作与发行设置。",
   QISHUI_STUDIO_MODEL_UNAVAILABLE: "未能在汽水官网选中指定模型，请核对官网模型选项。",
   QISHUI_STUDIO_BUSY: "该账号已有汽水创作正在执行。",
-  QISHUI_GENERATE_UNAVAILABLE: "官网生成按钮不可用，请核对模型、输入长度和官网额度。",
   QISHUI_STYLE_TOO_LONG: "风格描述过长，请精简后重试。",
   QISHUI_GENERATION_ALREADY_RUNNING: "官网还有歌曲正在生成，请等完成后再执行。",
   QISHUI_GENERATION_AMBIGUOUS: "生成已提交，无法唯一确认本次候选歌曲，请在官网核对。",
@@ -26,7 +23,8 @@ const errors: Record<string, string> = {
   QISHUI_RELEASE_PREFILLED_AUDIO_INVALID: "官网标记预填的完整版音频校验失败，请查看官网窗口或失败截图。",
   QISHUI_RELEASE_PREFILLED_SONG_INVALID: "官网标记预填歌曲信息校验失败，请查看官网窗口或失败截图。",
   QISHUI_AUTHORIZATION_DIALOG_TIMEOUT: "点击发布歌曲后，90 秒内未收到可核对的歌曲授权确认，请查看官网窗口或失败截图。",
-  QISHUI_RELEASE_SETTINGS_UNAVAILABLE: "未能进入汽水官网的发布设置，请查看官网窗口。",
+  QISHUI_RELEASE_SETTINGS_UNAVAILABLE: "发布设置尚未展开，且找不到可点击的设置入口，请查看官网窗口或截图。",
+  QISHUI_RELEASE_SETTINGS_PANEL_UNVERIFIED: "已点击发布设置，但发行范围控件未显示，请查看官网窗口或截图。",
   QISHUI_RELEASE_DATA_TIMEOUT: "发行页、完整版音频或抖音音频片段在 5 分钟内未就绪，请查看官网窗口。",
   QISHUI_AUTHORIZATION_CHANGED: "官网授权内容已发生变化，请打开官网窗口核对。",
   QISHUI_RELEASE_RECEIPT_UNKNOWN: "尚未确认审核回执，请查看官网作品状态。",

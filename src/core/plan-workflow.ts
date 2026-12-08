@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { CreationTaskDraftSchema } from "../shared/generation-config";
 import { artistProfileSchema, artistSongType, secondSingerSchema } from "../shared/local-artist";
-import { bestLyricVersion, canResumeLyricResponse, lyricResultVersion, meetsLyricTarget, type LyricJob } from "../shared/lyric-writing";
+import { bestLyricVersion, canResumeLyricResponse, lyricCurrentVersion, lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
 import { accountSupportsTarget } from "../shared/platform-accounts";
 import type { MiguCreationSnapshot, MiguTemplate } from "../shared/migu";
 import { publicationWorkflowHandler, workflowNodesCatalog } from "../shared/platform-directory";
-import { isLocalPublicationWorkflow, localPublicationPlatform, workflowProvider, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
-import { withoutWorkflowLyrics, workflowBrowserMusic, workflowPuleInputsComplete } from "../shared/plan-workflow-fields";
+import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPlatform, qishuiStudioUsesLyrics, workflowProvider, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
+import { freezeQishuiStudioPlan, qishuiStudioPlanIssue } from "./plan-qishui-studio";
+import { doubaoPlanIssue, doubaoPlanMaterial, tickDoubaoPlanLyrics } from "./plan-doubao-lyrics";
+import { withoutWorkflowLyrics, workflowBrowserMusic, workflowLyricComposition, workflowPuleInputsComplete } from "../shared/plan-workflow-fields";
 import { puleCustomLyricsLimit } from "../shared/plan-pule";
 import { cleanPuleGeneratedText, puleSongFields } from "../shared/pule-browser";
 import { z } from "zod";
@@ -23,6 +25,7 @@ const workflowArtistDetails = z.object({ profile: artistProfileSchema, secondSin
 
 // Keep format metadata separate from the strict stage and provider receipt schemas.
 export const planMusicLyricsFormatKey = (attemptId: string) => "plan-center:music-lyrics-format:" + attemptId;
+export const sunoSensitiveContentRejected = "SUNO_CN_CONTENT_REJECTED";
 
 export function planMusicUsesLyricInput(run: PlanCenterRun, item: PlanCenterItem) {
   if (run.snapshot.songType === "instrumental") return false;
@@ -94,6 +97,7 @@ function withWorkflowArtist(repo: Repository, plan: PlanCenterPlan, artist: Row,
   { profile, secondSinger }: z.infer<typeof workflowArtistDetails>, downloadTemplate?: MiguTemplate): PlanCenterPlan {
   const defaults = downloadTemplate ? {
     ...artist.defaults, language: downloadTemplate.language,
+    ...(workflowPublicationPlatforms(plan.workflow?.graph).includes("migu") && { coverResolution: downloadTemplate.coverResolution }),
     voice: downloadTemplate.instrumental ? "instrumental"
       : artistSongType(artist.defaults) === "instrumental" ? (profile.gender === "male" ? "male" : "female") : artist.defaults?.voice,
   } : artist.defaults;
@@ -126,6 +130,7 @@ function workflowAccountMatches({ platform, downloadTarget }: NonNullable<PlanCe
 export function freezePlanWorkflow(repo: Repository, plan: PlanCenterPlan): PlanCenterPlan {
   const workflow = plan.workflow;
   if (!workflow) return plan;
+  if (isQishuiStudioWorkflow(workflow.graph)) return freezeQishuiStudioPlan(repo, plan);
   if (workflow.graph?.nodes.includes("publish:migu")) {
     const issue = planWorkflowPublicationIssue(repo, plan);
     if (issue) throw Error(issue);
@@ -159,7 +164,11 @@ export function freezePlanWorkflow(repo: Repository, plan: PlanCenterPlan): Plan
 
 /** Resolve artist data for a definition before showing it or starting an execution. */
 export function refreshPlanArtist(repo: Repository, plan: PlanCenterPlan): PlanCenterPlan {
-  if (!plan.routing || !isPlanCenterDefinition(plan)) return plan;
+  if (isQishuiStudioWorkflow(plan.workflow?.graph)) {
+    try { return freezeQishuiStudioPlan(repo, plan); }
+    catch { return { ...plan, workflow: { ...plan.workflow!, qishuiStudioSnapshot: undefined } }; }
+  }
+  if ((!plan.routing && !plan.workflow) || !isPlanCenterDefinition(plan)) return plan;
   const migu = plan.workflowSnapshot?.miguCreation;
   if (migu) {
     const template = findMiguTemplate(repo, migu.accountId, migu.templateId);
@@ -167,6 +176,7 @@ export function refreshPlanArtist(repo: Repository, plan: PlanCenterPlan): PlanC
     const account = repo.maybe("accounts", migu.accountId);
     if (!template || !account?.name?.trim() || typeof prompt?.content !== "string" || !prompt.content.trim()) return plan;
     if (account.name === plan.workflowSnapshot?.accountName && migu.templateRevision === template.revision &&
+        migu.coverResolution === template.coverResolution &&
         migu.prompt.id === prompt.id && migu.prompt.revision === prompt.revision) return plan;
     return withMiguCreation(plan, account.name, resolveMiguCreation(repo, { accountId: migu.accountId, templateId: migu.templateId }));
   }
@@ -178,14 +188,27 @@ export function refreshPlanArtist(repo: Repository, plan: PlanCenterPlan): PlanC
   const downloadTemplate = download?.platform === "migu" ? findMiguTemplate(repo, download.accountId, download.templateId) : undefined;
   if (download?.platform === "migu" && !downloadTemplate) return plan;
   const savedPrompt = plan.workflowSnapshot?.template;
+  const promptId = downloadTemplate?.promptTemplateId ?? artist.promptTemplateId;
+  const prompt = plan.workflowSnapshot && promptId ? repo.maybe("promptTemplates", promptId) : undefined;
+  const promptUnchanged = savedPrompt?.id === prompt?.id && savedPrompt?.revision === prompt?.revision;
   const downloadUnchanged = !downloadTemplate || (downloadTemplate.revision === plan.workflowSnapshot?.downloadTemplateRevision &&
     savedPrompt?.id === downloadTemplate.promptTemplateId &&
-    repo.maybe("promptTemplates", downloadTemplate.promptTemplateId)?.revision === savedPrompt.revision);
-  if (saved && saved.id === artist.id && saved.revision === artist.revision && downloadUnchanged) return plan;
+    (!workflowPublicationPlatforms(plan.workflow?.graph).includes("migu") || saved?.defaults.coverResolution === downloadTemplate.coverResolution));
+  if (saved && saved.id === artist.id && saved.revision === artist.revision && downloadUnchanged &&
+      (promptUnchanged || savedPrompt?.id === promptId && !prompt)) return plan;
   if (!plan.workflow) return withArtistSnapshot(plan, { ...artist, accountLocalArtist: true });
   if (!plan.workflowSnapshot || artist.accountId && artist.accountId !== plan.workflow.accountId) return plan;
   const details = workflowArtistDetails.safeParse(artist);
   return details.success ? withWorkflowArtist(repo, plan, artist, plan.workflowSnapshot.accountName, details.data, downloadTemplate) : plan;
+}
+
+export function freezeWorkflowPromptForRun(repo: Repository, plan: PlanCenterPlan): PlanCenterPlan {
+  const snapshot = plan.workflowSnapshot;
+  const template = snapshot?.template;
+  if (!template || snapshot.miguCreation) return plan;
+  const prompt = repo.maybe("promptTemplates", template.id);
+  if (prompt?.revision !== template.revision || typeof prompt.content !== "string") return plan;
+  return { ...plan, workflowSnapshot: { ...snapshot, template: { ...template, content: prompt.content } } };
 }
 
 /** Resolve inputs for the run's song type while preserving the saved mappings. */
@@ -223,6 +246,11 @@ export function planWorkflowMusicIssue(repo: Repository, plan: PlanCenterPlan) {
 
 export function authorizeGraphPlanExecution(plan: PlanCenterPlan, publish = false): PlanCenterPlan {
   if (isLocalPublicationWorkflow(plan.workflow?.graph)) return { ...plan, authorization: { ...plan.authorization, publish } };
+  if (isQishuiStudioWorkflow(plan.workflow?.graph)) {
+    const text = qishuiStudioUsesLyrics(plan.workflow?.graph);
+    return { ...plan, authorization: { text, music: true, publish: false },
+      text: { ...plan.text, consent: text }, music: { ...plan.music, consent: true } };
+  }
   return { ...plan, authorization: { text: true, music: true, publish }, text: { ...plan.text, consent: true },
     music: { ...plan.music, consent: true, budgetCredits: plan.music.budgetCredits ?? 1,
       maxCostPerRequestCredits: plan.music.maxCostPerRequestCredits ?? 1,
@@ -232,6 +260,11 @@ export function authorizeGraphPlanExecution(plan: PlanCenterPlan, publish = fals
 
 export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source: "definition" | "run" = "definition") {
   if (!plan.workflow) return;
+  if (plan.workflow.doubaoLyrics) {
+    const issue = doubaoPlanIssue(repo, plan);
+    if (issue) return issue;
+  }
+  if (isQishuiStudioWorkflow(plan.workflow.graph)) return qishuiStudioPlanIssue(repo, plan);
   if (isLocalPublicationWorkflow(plan.workflow.graph)) return planWorkflowPublicationIssue(repo, plan);
   if (source === "definition") {
     const issue = downloadTargetIssue(repo, plan);
@@ -257,7 +290,8 @@ export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source
         (source === "definition" && artist.revision !== snapshot.revision)) return "WORKFLOW_ARTIST_CHANGED";
     const template = plan.workflowSnapshot?.template;
     if (!plan.workflow.graph && plan.workflow.mode === "musician" && !template) return "WORKFLOW_TEMPLATE_REQUIRED";
-    if (template && repo.maybe("promptTemplates", template.id)?.revision !== template.revision) return "WORKFLOW_TEMPLATE_CHANGED";
+    if (template && !(source === "run" && template.content !== undefined) &&
+      repo.maybe("promptTemplates", template.id)?.revision !== template.revision) return "WORKFLOW_TEMPLATE_CHANGED";
   }
   const graph = plan.workflow.graph;
   if (graph?.nodes.some(id => !workflowNodesCatalog.some(node => node.id === id && node.available))) return "WORKFLOW_NODE_UNAVAILABLE";
@@ -295,17 +329,47 @@ export function planWorkflowPublicationIssue(repo: Repository, plan: PlanCenterP
 }
 
 export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: string, plan: PlanCenterPlan) {
-  const job = repo.maybe("lyricJobs", jobId) as (LyricJob & { planAttemptId?: string }) | undefined;
-  const version = job && (job.resultVersionId ? lyricResultVersion(job) : bestLyricVersion(job.versions));
+  if (plan.workflow?.doubaoLyrics) {
+    const material = doubaoPlanMaterial(repo, attemptId, jobId, plan);
+    const music = workflowBrowserMusic(plan.workflow);
+    if (music) mappedMusicDraft(plan, music.inputs, material, music.creationMode !== "text");
+    return material;
+  }
+  const job = repo.maybe("lyricJobs", jobId) as (LyricJob & { planAttemptId?: string; duplicateVersionIds?: string[] }) | undefined;
   const migu = plan.workflowSnapshot?.miguCreation;
-  if (!job || job.planAttemptId !== attemptId || job.state !== "complete" || !version || job.songType !== plan.songType ||
+  const qishui = plan.workflow?.qishuiStudioSnapshot;
+  if (!job || job.planAttemptId !== attemptId || job.state !== "complete" || job.songType !== plan.songType ||
+      (qishui && (job.qishuiCreation?.accountId !== qishui.accountId || job.qishuiCreation.voice !== qishui.voice)) ||
       (migu && (job.miguCreation?.accountId !== migu.accountId || job.miguCreation.templateId !== migu.templateId ||
-        job.miguCreation.templateRevision !== migu.templateRevision)) ||
-      (job.targetScore !== undefined && (!job.resultVersionId || version.review?.revisionId !== version.id || !version.lyrics)))
+        job.miguCreation.templateRevision !== migu.templateRevision)))
     throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
+  const version = job.resultVersionId ? lyricResultVersion(job) : bestLyricVersion(job.versions);
+  if (!version?.title?.trim() || !version.alternateTitle?.trim() || !version.style?.trim())
+    throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
+  const hasLyrics = typeof version.lyrics === "string" && !!version.lyrics.trim();
+  if (job.pipelineVersion === 1) {
+    const needsLyrics = workflowLyricComposition(plan.songType, plan.workflow) === "vocal";
+    const review = job.draft?.review;
+    const scored = review && typeof review.analysis === "string" &&
+      Number.isInteger(review.score) && review.score >= 0 && review.score <= 100;
+    if (!job.resultVersionId || !job.draft || job.draft.style !== version.style ||
+        job.draft.lyrics !== version.lyrics || hasLyrics !== needsLyrics || (needsLyrics && !scored))
+      throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
+  } else {
+    // Validate saved evidence from executions that finished before the pipeline changed.
+    const unresolvedDuplicate = job.similarityIssue
+      ? !job.similarityIssue.resolved && job.similarityIssue.confidence !== "advisory"
+      : job.reason?.startsWith("LYRIC_CROSS_SONG_DUPLICATE");
+    const duplicate = job.duplicateVersionIds?.includes(version.id) ??
+      (unresolvedDuplicate && lyricCurrentVersion(job)?.id === version.id);
+    if (duplicate) throw Error("LYRIC_CROSS_SONG_DUPLICATE");
+    if (job.targetScore !== undefined && (!job.resultVersionId || version.review?.revisionId !== version.id || !hasLyrics))
+      throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
+  }
   const material = { source: "workflow", title: version.title, alternateTitle: version.alternateTitle,
-    musicPrompt: version.style, ...(plan.songType !== "instrumental" ? { lyrics: version.lyrics ?? "" } : {}),
-    lyricJobId: jobId, lyricVersionId: version.id };
+    musicPrompt: version.style, ...(plan.songType !== "instrumental" && hasLyrics ? { lyrics: version.lyrics } : {}),
+    lyricJobId: jobId, lyricVersionId: version.id,
+    ...(job.pipelineVersion === 1 ? { lyricPipelineVersion: 1 as const } : {}) };
   // Validate mapped values while recording the lyric result, before a music attempt can be claimed.
   const music = workflowBrowserMusic(plan.workflow);
   if (music) mappedMusicDraft(plan, music.inputs, material, music.creationMode !== "text");
@@ -313,6 +377,7 @@ export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: s
 }
 
 const puleDraftSchema = z.strictObject(puleSongFields);
+const originalStyleDraft = puleDraftSchema.extend({ style: z.string().max(1000).refine(value => !!value.trim()) });
 const legacyPuleDraftSchema = puleDraftSchema.extend({
   lyrics: z.string().max(puleCustomLyricsLimit).transform(cleanPuleGeneratedText),
 });
@@ -324,10 +389,13 @@ function mappedMusicDraft(plan: PlanCenterPlan, inputs: NonNullable<ReturnType<t
   if (!workflowPuleInputsComplete(effectiveInputs, instrumental, requireLyrics))
     throw Error(plan.workflow?.pule ? "WORKFLOW_PULE_INPUTS_REQUIRED" : "WORKFLOW_MUSIC_INPUTS_REQUIRED");
   const fields = { title: material.title, alternateTitle: material.alternateTitle, style: material.musicPrompt, lyrics: material.lyrics };
-  const draft = (structuredLyrics ? puleDraftSchema : legacyPuleDraftSchema).safeParse({
+  const preserveStyle = !!plan.workflow?.doubaoLyrics || material.lyricPipelineVersion === 1;
+  const schema = preserveStyle ? originalStyleDraft : structuredLyrics ? puleDraftSchema : legacyPuleDraftSchema;
+  const draft = schema.safeParse({
     title: fields[effectiveInputs.title!],
     ...(effectiveInputs.alternateTitle ? { alternateTitle: fields[effectiveInputs.alternateTitle] } : {}),
-    style: fields[effectiveInputs.style!],
+    // Text mode sends the selected inspiration separately from the music style.
+    style: preserveStyle && !requireLyrics ? fields.style : fields[effectiveInputs.style!],
     lyrics: instrumental || !requireLyrics ? "" : fields[effectiveInputs.lyrics!],
   });
   if (!draft.success || requireLyrics && !instrumental && !draft.data.lyrics.trim())
@@ -354,7 +422,9 @@ export function workflowCreationDraft(run: PlanCenterRun, item: PlanCenterItem, 
   const gender = run.snapshot.workflowSnapshot?.artist?.gender ??
     (run.snapshot.workflow?.graph ? run.snapshot.artistSnapshot?.defaults.voice : undefined);
   const music = workflowBrowserMusic(run.snapshot.workflow);
-  const fields = music ? mappedMusicDraft(run.snapshot, music.inputs, material, music.creationMode !== "text", structuredLyrics) : {
+  const preserveStyle = !!run.snapshot.workflow?.doubaoLyrics || material.lyricPipelineVersion === 1;
+  const useOriginalLyrics = structuredLyrics || preserveStyle;
+  const fields = music ? mappedMusicDraft(run.snapshot, music.inputs, material, music.creationMode !== "text", useOriginalLyrics) : {
     title: material.title, lyrics: run.snapshot.songType === "instrumental" ? "" : material.lyrics, style: material.musicPrompt,
     ...(material.alternateTitle ? { alternateTitle: material.alternateTitle } : {}),
   };
@@ -362,17 +432,47 @@ export function workflowCreationDraft(run: PlanCenterRun, item: PlanCenterItem, 
   return CreationTaskDraftSchema.parse({
     ...fields,
     ...(vocalGender ? { vocalGender } : {}),
-    ...(music && vocalGender && typeof fields.style === "string" ? { style: alignBrowserVocalStyle(fields.style, vocalGender) } : {}),
+    ...(music && !preserveStyle && vocalGender && typeof fields.style === "string" ? { style: alignBrowserVocalStyle(fields.style, vocalGender) } : {}),
   });
 }
 
-const lyricTitleRepairing = "LYRIC_TITLE_REPAIRING";
+function lyricProgress(job: LyricJob) {
+  if (job.titleRepairPending) return "LYRIC_TITLE_REPAIRING";
+  if (job.phase === "score") return "LYRIC_OPTIMIZING_AND_SCORING";
+  if (job.phase === "title") return "LYRIC_GENERATING_TITLES";
+  return "LYRIC_CREATING_DRAFT";
+}
+
+function lyricStageResult(job: LyricJob) {
+  return {
+    ...(job.pipelineVersion === 1 ? { lyricPipelineVersion: 1, lyricPhase: job.phase,
+      ...(job.draft?.review ? { hasLyricReview: true } : {}) } : {}),
+    ...(job.referenceTitles?.length || job.blueprint?.tracks.length ? { hasLyricBlueprint: true } : {}),
+  };
+}
+
+const invalidLyricResults = new Set([
+  "LYRIC_CROSS_SONG_DUPLICATE", "WORKFLOW_LYRICS_EVIDENCE_REQUIRED",
+  "WORKFLOW_MUSIC_INPUT_VALUE_INVALID", "WORKFLOW_PULE_INPUT_VALUE_INVALID",
+]);
 
 export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterItem, next: { state: string; attemptId?: string }) {
-  const center = s.planCenterService();
   const store = new CenterStore(s.repo);
   const existing = next.attemptId ? store.get("stage", next.attemptId) : undefined;
   if (existing && (existing.runId !== run.id || existing.itemId !== item.id || existing.stage !== "lyric_write")) return;
+  let compositionGuidance: string | undefined;
+  if (!run.stopRequested && !existing?.externalTaskId && ["ready", "dispatching"].includes(next.state) &&
+      workflowBrowserMusic(run.snapshot.workflow)?.provider === "suno_cn") {
+    const attempts = store.stagesForRunItem(run.id, item.id);
+    const rejectedIndex = attempts.findLastIndex(row => row.stage === "music_submit");
+    const rejected = attempts[rejectedIndex];
+    const lyricIndex = existing ? attempts.findIndex(row => row.id === existing.id) : attempts.length;
+    if (rejected?.state === "failed" && rejected.reason === sunoSensitiveContentRejected &&
+        !rejected.externalTaskId && !rejected.evidenceId && lyricIndex > rejectedIndex)
+      compositionGuidance = "根据苏诺的内容审核结果，保留当前引擎的曲风、本首主题和选定蓝本的主题方向，针对涉及审核的表达做符合平台内容要求的原创改写。";
+  }
+  if (run.snapshot.workflow?.doubaoLyrics) return tickDoubaoPlanLyrics(s, run, item, next, compositionGuidance);
+  const center = s.planCenterService();
   if (run.stopRequested && existing && !existing.externalTaskId) {
     if (existing.state === "unknown") center.reconcile({
       attemptId: existing.id, status: "not_found", evidenceId: existing.id, source: "system", actor: "plan-workflow",
@@ -386,22 +486,37 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
     if (!["dispatching", "waiting", "unknown"].includes(existing.state)) return;
     const lyricService = s.lyricWritingService();
     const job = run.stopRequested ? lyricService.stop(existing.externalTaskId) : lyricService.read(existing.externalTaskId);
-    const record = { attemptId: existing.id, evidenceId: job.id };
+    const resultFields = lyricStageResult(job);
+    const stageEvidence = Object.keys(resultFields).length
+      ? { result: { ...existing.result, ...resultFields } } : {};
+    const evidenceChanged = stageEvidence.result !== undefined &&
+      JSON.stringify(stageEvidence.result) !== JSON.stringify(existing.result);
+    const record = { attemptId: existing.id, evidenceId: job.id, ...stageEvidence };
     if (job.state === "complete" && !run.stopRequested) {
-      const bestDraftAdopted = job.targetScore !== undefined && !meetsLyricTarget(lyricResultVersion(job)?.review, job.targetScore);
-      const reason = bestDraftAdopted ? "LYRIC_BEST_DRAFT_ADOPTED" : job.titleRepaired ? "LYRIC_TITLE_REPAIRED" : undefined;
-      if (existing.state === "unknown") center.reconcile({ ...record, status: "succeeded", reason, source: "provider", actor: "lyric-writing" });
-      else center.record({ ...record, status: "succeeded", reason });
+      const reason = job.titleRepaired ? "LYRIC_TITLE_REPAIRED" : undefined;
+      try {
+        if (existing.state === "unknown") center.reconcile({ ...record, status: "succeeded", reason, source: "provider", actor: "lyric-writing" });
+        else center.record({ ...record, status: "succeeded", reason });
+      } catch (error) {
+        if (!(error instanceof Error) || !invalidLyricResults.has(error.message)) throw error;
+        if (existing.state === "unknown") center.reconcile({ ...record, status: "failed", reason: error.message,
+          source: "provider", actor: "lyric-writing" });
+        else center.record({ ...record, status: "failed", reason: error.message });
+      }
     } else if (job.state === "unknown") {
-      if (existing.state !== "unknown") center.record({ attemptId: existing.id, status: "unknown", reason: job.reason ?? "TEXT_OUTCOME_UNKNOWN" });
+      if (existing.state !== "unknown" || existing.reason !== (job.reason ?? "TEXT_OUTCOME_UNKNOWN") || evidenceChanged) center.record({
+        attemptId: existing.id, status: "unknown", reason: job.reason ?? "TEXT_OUTCOME_UNKNOWN", ...stageEvidence,
+      });
     } else if (["blocked", "rejected", "stopped", "complete"].includes(job.state)) {
-      const reason = job.reason ?? (run.stopRequested || job.state === "stopped" ? "WORKFLOW_LYRICS_STOPPED" : "LYRIC_SCORE_BELOW_THRESHOLD");
+      const reason = job.reason ?? (run.stopRequested || job.state === "stopped" ? "WORKFLOW_LYRICS_STOPPED" : "LYRIC_RESULT_INVALID");
       if (existing.state === "unknown") center.reconcile({ ...record, status: "failed", reason, source: "provider", actor: "lyric-writing" });
       else center.record({ ...record, status: "failed", reason });
-    } else if (existing.state !== "unknown" && (job.state === "ready" || job.state === "dispatching")) {
-      const repairing = job.titleRepairPending && !job.stopRequested && !run.stopRequested;
-      if (repairing ? existing.reason !== lyricTitleRepairing : existing.reason === lyricTitleRepairing) {
-        center.record({ attemptId: existing.id, status: "waiting", reason: repairing ? lyricTitleRepairing : undefined });
+    } else if (existing.state === "unknown") {
+      if (evidenceChanged) center.record({ attemptId: existing.id, status: "unknown", reason: existing.reason, ...stageEvidence });
+    } else if (job.state === "ready" || job.state === "dispatching") {
+      const reason = lyricProgress(job);
+      if (evidenceChanged || existing.reason !== reason || existing.state !== "waiting") {
+        center.record({ attemptId: existing.id, status: "waiting", reason, ...stageEvidence });
       }
     }
     return;
@@ -418,8 +533,9 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
       const issue = planWorkflowIssue(s.repo, run.snapshot, "run");
       if (issue) throw Error(issue);
       const { artistSnapshot, workflowSnapshot, routeSnapshot } = run.snapshot;
+      const qishui = workflow.qishuiStudioSnapshot;
       setupPhase = "route-snapshot-readback";
-      if (!workflowSnapshot || (!workflowSnapshot.miguCreation && !artistSnapshot) ||
+      if ((!qishui && (!workflowSnapshot || (!workflowSnapshot.miguCreation && !artistSnapshot))) ||
           !routeSnapshot?.text.profileId || !routeSnapshot.text.profileRevision)
         throw Error("LYRIC_PLAN_SNAPSHOT_INCOMPLETE");
       const text = routeSnapshot!.text;
@@ -427,31 +543,32 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
         ? store.stagesForRunItem(run.id, item.id).findLast(row =>
           row.stage === "lyric_write" && row.ordinal < ordinal && row.externalTaskId)
         : undefined;
-      const previousReason = previous?.reason;
-      const resumeDraft = previousReason === "LYRIC_TITLE_REPAIR_REQUIRED" ||
-        previousReason === "LYRIC_SCORE_BELOW_THRESHOLD" || previousReason === "LYRIC_REVIEW_INVALID" ||
-        (run.snapshot.songType === "vocal" &&
-          previousReason !== "LYRIC_TITLE_DUPLICATE_EXHAUSTED" && previousReason !== "LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT" &&
-          canResumeLyricResponse(previousReason));
-      const retrySource = previous?.externalTaskId && previous.state === "failed" && resumeDraft
+      const resumePhase = previous?.result?.lyricPhase;
+      const safelyResumable = canResumeLyricResponse(previous?.reason) || previous?.reason === "WORKFLOW_LYRICS_TOO_LONG" ||
+        (resumePhase === "title" && previous?.reason === "TEXT_BUDGET_INSUFFICIENT");
+      const retrySource = previous?.externalTaskId && previous.state === "failed" && safelyResumable
         ? { jobId: previous.externalTaskId, attemptId: previous.id } : undefined;
       s.repo.transaction(() => {
         setupPhase = "lyric-job-initialize";
         const lyricService = s.lyricWritingService();
         const input = {
-          id: randomUUID(), mode: workflow.mode, inspiration: workflow.inspiration,
+          id: randomUUID(), mode: workflow.mode,
+          inspiration: workflow.inspiration || run.snapshot.theme || run.snapshot.storyContext?.storyBeat || "",
+          compositionKind: workflowLyricComposition(run.snapshot.songType, workflow),
           expectedSongType: run.snapshot.songType, profileId: text.profileId, profileRevision: text.profileRevision,
-          maxRewrites: workflow.maxRewrites, targetScore: workflow.targetScore, consent: true,
+          maxRewrites: 0, consent: true,
         };
-        const job = workflowSnapshot.miguCreation
-          ? lyricService.startMiguForPlan({ ...input, artistId: null }, attemptId, workflowSnapshot.miguCreation, retrySource)
+        const job = qishui
+          ? lyricService.startQishuiForPlan({ ...input, artistId: null }, attemptId, qishui, retrySource)
+          : workflowSnapshot?.miguCreation
+          ? lyricService.startMiguForPlan({ ...input, artistId: null }, attemptId, workflowSnapshot.miguCreation, retrySource, compositionGuidance)
           : lyricService.startForPlan({ ...input, artistId: run.snapshot.artistId }, attemptId, retrySource, {
-            ...artistSnapshot!, profile: workflowSnapshot.artist, promptTemplateId: workflowSnapshot.template?.id,
-          });
+            ...artistSnapshot!, profile: workflowSnapshot?.artist, promptTemplateId: workflowSnapshot?.template?.id,
+          }, workflowSnapshot?.template ?? undefined, compositionGuidance);
         setupPhase = "link-lyric-job-to-attempt";
         center.record({
           attemptId, status: "waiting", externalTaskId: job.id,
-          reason: job.titleRepairPending && job.state === "ready" ? lyricTitleRepairing : undefined,
+          reason: lyricProgress(job), result: lyricStageResult(job),
         });
       });
     } catch (error) {

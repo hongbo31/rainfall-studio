@@ -327,8 +327,21 @@ export function createPuleBrowserJobs(port: Ports) {
   const run: typeof runPuleBrowser = port.run ?? (suno ? runSunoCnBrowser : runPuleBrowser);
   const active = new Map<string, Active>();
   const audioChoices = new Map<string, Audio>();
+  const statusWindow = 20;
+  const statusReconcileMs = 30_000;
+  const historyPageSize = 50;
+  const historySnapshotMax = 4;
+  const historySnapshotTtlMs = 5 * 60_000;
+  type RecentEntry = { id: string; modified: number; record: Journal };
+  let recent: { folder: string; stamp: string; checkedAt: number; entries: RecentEntry[] } | undefined;
+  type HistorySnapshot = { folder: string; createdAt: number; ids: string[] };
+  const historySnapshots = new Map<string, HistorySnapshot>();
   const directory = () => scopedDirectory(port.root, "runtime", suno ? "suno-cn-browser-jobs" : "pule-browser-jobs");
   const journalFile = (id: string) => scopedDirectory(directory(), id + ".json");
+  const directoryStamp = (folder: string) => {
+    const stat = fs.statSync(folder, { bigint: true });
+    return [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs].join(":");
+  };
   const read = (id: string): Journal | undefined => {
     const file = journalFile(id);
     if (!fs.existsSync(file)) return;
@@ -338,6 +351,9 @@ export function createPuleBrowserJobs(port: Ports) {
   };
   const persist = (record: Journal) => {
     const folder = directory();
+    let cachedStamp: string | undefined;
+    try { if (recent?.folder === folder && fs.existsSync(folder)) cachedStamp = directoryStamp(folder); }
+    catch { recent = undefined; }
     fs.mkdirSync(folder, { recursive: true });
     const file = journalFile(record.job.id);
     const temporary = path.join(folder, randomUUID() + ".tmp");
@@ -349,6 +365,20 @@ export function createPuleBrowserJobs(port: Ports) {
     } finally {
       fs.rmSync(temporary, { force: true });
     }
+    try {
+      if (recent && cachedStamp === recent.stamp) {
+        const modified = fs.statSync(file).mtimeMs;
+        const previous = recent.entries.filter(entry => entry.id !== record.job.id);
+        // An internal write is normally newer than every journal in the window.
+        // Otherwise an unseen journal could enter the top 20; rebuild on demand.
+        if (previous.length && modified <= previous[0].modified) recent = undefined;
+        else {
+          const entries = [...previous, { id: record.job.id, modified, record }]
+            .sort((a, b) => b.modified - a.modified).slice(0, statusWindow);
+          recent = { folder, stamp: directoryStamp(folder), checkedAt: performance.now(), entries };
+        }
+      } else recent = undefined;
+    } catch { recent = undefined; /* Cache failure cannot undo a durable journal write. */ }
   };
   const update = (task: Active, changes: Partial<PuleJob>) => {
     const next = { ...task.record, job: { ...task.record.job, ...changes, updatedAt: new Date().toISOString() } };
@@ -373,22 +403,71 @@ export function createPuleBrowserJobs(port: Ports) {
     return { ...job, status: job.possibleCharge ? "needs_review" : "stopped",
       quote: undefined, code: "PULE_BROWSER_INTERRUPTED" } satisfies PuleJob;
   };
-  const listJobs = (limit: number) => {
+  const listJobs = (limit: number, force = false) => {
     const folder = directory();
-    if (!fs.existsSync(folder)) return [];
-    const jobs = fs.readdirSync(folder, { withFileTypes: true })
+    if (!fs.existsSync(folder)) { recent = undefined; return []; }
+    const currentStamp = limit === statusWindow ? directoryStamp(folder) : undefined;
+    const now = performance.now();
+    if (!force && limit === statusWindow && recent?.folder === folder && recent.stamp === currentStamp &&
+      now >= recent.checkedAt && now - recent.checkedAt < statusReconcileMs) {
+      const jobs = recent.entries.map(({ id, record }) => active.get(id)?.record.job ?? view(record));
+      const selected = new Set(jobs.map(job => job.id));
+      return [...jobs, ...Array.from(active.values()).map(task => task.record.job).filter(job => !selected.has(job.id))];
+    }
+    const selected = fs.readdirSync(folder, { withFileTypes: true })
       .filter(entry => entry.isFile() && /^[a-f0-9-]{36}\.json$/iu.test(entry.name))
       .map(entry => ({ id: entry.name.slice(0, -5), modified: fs.statSync(path.join(folder, entry.name)).mtimeMs }))
       .sort((a, b) => b.modified - a.modified)
       .slice(0, limit)
-      .flatMap(({ id }) => {
+      .flatMap(({ id, modified }) => {
         const live = active.get(id);
-        if (live) return [live.record.job];
-        const record = read(id);
-        return record ? [view(record)] : [];
+        const record = live?.record ?? read(id);
+        return record ? [{ id, modified, record: live?.record ?? record }] : [];
       });
-    const recent = new Set(jobs.map(job => job.id));
-    return [...jobs, ...Array.from(active.values()).map(task => task.record.job).filter(job => !recent.has(job.id))];
+    if (limit === statusWindow) recent = { folder, stamp: directoryStamp(folder), checkedAt: now, entries: selected };
+    const jobs = selected.map(({ id, record }) => active.get(id)?.record.job ?? view(record));
+    const selectedIds = new Set(jobs.map(job => job.id));
+    return [...jobs, ...Array.from(active.values()).map(task => task.record.job).filter(job => !selectedIds.has(job.id))];
+  };
+  const historyPage = (raw: unknown) => {
+    const { cursor } = (suno ? sunoCnBrowserSchemas["sunoCnBrowser.historyPage"]
+      : puleBrowserSchemas["puleBrowser.historyPage"]).parse(raw);
+    const now = Date.now();
+    for (const [id, snapshot] of historySnapshots)
+      if (now - snapshot.createdAt >= historySnapshotTtlMs) historySnapshots.delete(id);
+    let id: string;
+    let snapshot: HistorySnapshot | undefined;
+    let offset = 0;
+    if (cursor) {
+      const match = /^([a-f0-9-]{36}):(\d+)$/u.exec(cursor);
+      id = match?.[1] ?? "";
+      offset = Number(match?.[2]);
+      snapshot = historySnapshots.get(id);
+      if (!snapshot || !Number.isSafeInteger(offset) || offset <= 0 || offset % historyPageSize !== 0 ||
+        offset >= snapshot.ids.length || snapshot.folder !== directory()) throw Error("PULE_HISTORY_CURSOR_EXPIRED");
+    } else {
+      const folder = directory();
+      const ids = fs.existsSync(folder) ? fs.readdirSync(folder, { withFileTypes: true })
+        .filter(entry => entry.isFile() && /^[a-f0-9-]{36}\.json$/iu.test(entry.name))
+        .map(entry => ({ id: entry.name.slice(0, -5), modified: fs.statSync(path.join(folder, entry.name)).mtimeMs }))
+        // Array.sort is stable: equal mtime keeps the existing readdir order.
+        .sort((a, b) => b.modified - a.modified).map(entry => entry.id) : [];
+      const included = new Set(ids);
+      for (const task of active.values()) if (!included.has(task.record.job.id)) ids.push(task.record.job.id);
+      id = randomUUID();
+      snapshot = { folder, createdAt: now, ids };
+      historySnapshots.set(id, snapshot);
+      while (historySnapshots.size > historySnapshotMax) historySnapshots.delete(historySnapshots.keys().next().value!);
+    }
+    const rows = snapshot.ids.slice(offset, offset + historyPageSize).map(jobId => {
+      const live = active.get(jobId);
+      const record = live?.record ?? read(jobId);
+      if (!record) throw Error("PULE_HISTORY_CURSOR_EXPIRED");
+      return live?.record.job ?? view(record);
+    });
+    const nextOffset = offset + historyPageSize;
+    return { rows, total: snapshot.ids.length,
+      ...(nextOffset < snapshot.ids.length ? { nextCursor: `${id}:${nextOffset}` } : {}) };
   };
 
   const chooseAudio = async (): Promise<PuleAudioChoice | null> => {
@@ -790,7 +869,8 @@ export function createPuleBrowserJobs(port: Ports) {
   const invalidate = (code = "WORKSPACE_CHANGED") => {
     for (const task of active.values()) task.abort.abort(Error(code));
   };
-  return { status: () => listJobs(20), history: () => listJobs(Infinity), chooseAudio, start, retryCovers, confirm, stop, invalidate, async close() {
+  return { status: (force = false) => listJobs(statusWindow, force), history: () => listJobs(Infinity), historyPage,
+    chooseAudio, start, retryCovers, confirm, stop, invalidate, async close() {
     const tasks = [...active.values()];
     invalidate("PULE_STOPPED");
     await Promise.allSettled(tasks.map(task => task.execution));

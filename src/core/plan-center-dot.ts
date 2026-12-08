@@ -7,7 +7,8 @@ import {InboxChannelSchema} from '../shared/inbox';
 import {PlanDotRequestSchema,PlanDotAssociationSchema,planDotRequestPrefix,planDotAssociationPrefix,type PlanDotRequest,type PlanDotAssociation} from '../shared/plan-dot';
 import {inboxHash} from './inbox/service';
 import {assertInboxPath} from './inbox/receiver';
-import {projectPlanDotBridgeRequests,planDotBridgeStatus} from './inbox/plan-dot-bridge';
+import {projectPlanDotBridgeRequests,projectPlanDotBridgeRequestsAsync,planDotBridgeStatus} from './inbox/plan-dot-bridge';
+import {directoryAsync,publishBytesAsync} from './inbox/dot-delivery-files';
 
 type DotStudio=Pick<Studio,'repo'|'now'|'root'|'mode'|'planCenterService'>;
 type Blocker={itemId?:string;candidateId?:string;reason:string};
@@ -40,6 +41,14 @@ function collect(s:DotStudio,blockers:Blocker[]){
  const ownersByIdentity=new Map<string,PlanDotRequest[]>();
  for(const r of allRequests){const key=requestIdentity(r.channelId,r.expectedExternalItemId,r.artistId,r.artistRef),owners=ownersByIdentity.get(key)??[];owners.push(r);ownersByIdentity.set(key,owners);}
  const unresolved=allRequests.filter(r=>{const associated=associationByRequest.get(r.requestId);return !associated||associated.status==='received';});
+ // Settled associations only need another candidate read while awaiting their first cover.
+ // Fetch those candidates together so a long history of missing IDs does not issue one
+ // failed SQLite lookup per request on every cold reconciliation.
+ const coverCandidateIds=[...new Set(allRequests.flatMap(r=>{
+  const associated=associationByRequest.get(r.requestId);
+  return associated&&associated.status!=='received'&&!associated.coverAssetId?[associated.candidateId]:[];
+ }))];
+ const coverCandidatesById=new Map(s.repo.byIds('textCandidates',coverCandidateIds).map(c=>[c.id,c]));
  const externalIdsByChannel=new Map<string,Set<string>>();
  for(const r of unresolved){const ids=externalIdsByChannel.get(r.channelId)??new Set<string>();ids.add(r.expectedExternalItemId);externalIdsByChannel.set(r.channelId,ids);}
  const candidatesByIdentity=new Map<string,Row[]>();
@@ -56,7 +65,7 @@ function collect(s:DotStudio,blockers:Blocker[]){
   if(associated&&associated.status!=='received'){
    // A text-only import may have been acknowledged before its separately verified cover arrived.
    // Preserve the original ownership/status and append only that candidate's first exact cover.
-   const c=s.repo.maybe('textCandidates',associated.candidateId);
+   const c=coverCandidatesById.get(associated.candidateId);
    if(c?.cover&&!associated.coverAssetId&&matches(c,r))saveAssociation(s,{...associated,coverAssetId:c.cover.assetId,coverSha256:c.cover.sha256});
    continue;
   }
@@ -142,4 +151,23 @@ export function exportPlanDotRequests(s:DotStudio){
  const fd=fs.openSync(temp,'wx',0o600);try{fs.writeFileSync(fd,JSON.stringify(body,null,2)+'\n');fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
  fs.renameSync(temp,file);
  return {protocolVersion:2 as const,transport:'local-files' as const,file,requestCount:status.requests.length,requests:status.requests,bridgeProjection:exportPlanDotBridge(s)};
+}
+
+export async function exportPlanDotRequestsAsync(
+ s:DotStudio,checkpoint:<T>(step:()=>T)=>Promise<T>,isCurrent:()=>boolean,
+){
+ const status=await checkpoint(()=>syncPlanDot(s));
+ const folder=path.join(s.root,s.mode,'inbox-v1','requests');
+ const file=path.join(folder,'plan-dot-requests.json');
+ const body={protocolVersion:2,transport:'local-files',exportedAt:now(s),requests:status.requests,associations:status.associations};
+ if(!isCurrent())throw Error('WORKSPACE_CHANGED');
+ await directoryAsync(folder);
+ await publishBytesAsync(folder,path.basename(file),Buffer.from(JSON.stringify(body,null,2)+'\n'),{check:()=>{
+  if(!isCurrent())throw Error('WORKSPACE_CHANGED');
+ }});
+ const bridgeProjection=await projectPlanDotBridgeRequestsAsync(
+  s.repo,path.join(s.root,s.mode,'inbox-v1'),s.now(),checkpoint,isCurrent,
+ );
+ return {protocolVersion:2 as const,transport:'local-files' as const,file,
+  requestCount:status.requests.length,requests:status.requests,bridgeProjection};
 }

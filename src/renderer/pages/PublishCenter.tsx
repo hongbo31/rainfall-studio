@@ -6,7 +6,7 @@ import PublicationTaskEditor, { publicationExecutionLabel } from "../components/
 import PublicationTaskHistory, { publicationTaskTimeLabel } from "../components/PublicationTaskHistory";
 import PublicationTaskProgress from "../components/PublicationTaskProgress";
 import { planExecutionMessage } from "../plan-execution-labels";
-import { publicationRunActive, publicationTaskNeedsPlanConfirmation, type PublicationTask, type PublicationTaskInput,
+import { enabledPublicationTaskPlanIds, publicationRunActive, publicationTaskNeedsPlanConfirmation, type PublicationTask, type PublicationTaskInput,
   type PublicationPlanProgress, type PublicationTaskPage } from "../../shared/publication-tasks";
 import "../publication-tasks.css";
 
@@ -18,6 +18,8 @@ const reasons: Record<string, string> = {
   PUBLICATION_TASK_ACTIVE: "任务正在执行，请先停止。",
   PUBLICATION_TASK_NOT_ACTIVE: "任务当前没有活动计划，请刷新后重试。",
   PUBLICATION_TASK_DISABLED: "请先启用任务。",
+  PUBLICATION_TASK_NO_ENABLED_PLANS: "请至少开启一个关联计划。",
+  PUBLICATION_TASK_PLAN_DISABLED: "本次执行已跳过关闭的计划。",
   PUBLICATION_PLAN_UNAVAILABLE: "有关联计划不可用，请编辑任务。",
   PUBLICATION_PLAN_RUN_MISSING: "找不到关联计划的执行记录。",
   PUBLICATION_PLAN_CHANGED: "计划配置已修改，请在计划中心核对。",
@@ -58,14 +60,16 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
   const production = data.mode === "production";
   const pageSize = 50;
   useEffect(() => {
-    const timer = setTimeout(() => setSearchQuery(query.trim()), 250);
+    const timer = setTimeout(() => setSearchQuery(query.trim()), query.trim() ? 120 : 0);
     return () => clearTimeout(timer);
   }, [query]);
   const readDashboard = useCallback((): Promise<PublicationTaskPage> =>
     call("publicationTasks.page", { query: searchQuery, status, page: listPage, pageSize }),
   [call, listPage, pageSize, searchQuery, status]);
+  const revisionProbe = useCallback((): Promise<string> =>
+    call("snapshot.revision", {scope:"task"}, "automatic"), [call]);
   const dashboardQuery = useCenterQuery(readDashboard,
-    { key: `publicationTasks.page:${data.mode}:${searchQuery}:${status}:${listPage}` });
+    { key: `publicationTasks.page:${data.mode}:${searchQuery}:${status}:${listPage}`, interval: 1000, revisionProbe });
   const dashboard = dashboardQuery.value;
   const expandedRow = dashboard?.tasks.find(row => row.task.id === expandedTaskId);
   const recordRun = dashboard?.tasks.find(row => row.task.id === record?.taskId)?.run;
@@ -73,7 +77,8 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
   const readExpandedProgress = useCallback((): Promise<PublicationPlanProgress[]> =>
     call("publicationTasks.progress", { id: expandedTaskId }), [call, expandedTaskId]);
   const expandedProgressQuery = useCenterQuery(expandedRow ? readExpandedProgress : null,
-    { key: `publicationTasks.progress:${data.mode}:${expandedTaskId}:${expandedRow?.run?.id ?? ""}` });
+    { key: `publicationTasks.progress:${data.mode}:${expandedTaskId}:${expandedRow?.run?.id ?? ""}`,
+      interval: expandedRow?.run && publicationRunActive(expandedRow.run.state) ? 1000 : 4000 });
   useEffect(() => {
     if (dashboard && dashboard.page !== listPage) setListPage(dashboard.page);
   }, [dashboard, listPage]);
@@ -102,7 +107,7 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
     ...row, result: row.run && publicationRunActive(row.run.state) ? row.run.state :
       !row.task.enabled ? "disabled" as const : row.run?.state ?? ("pending" as const),
     planNames: row.task.steps[0].planIds.map(id => linkablePlans.get(id) ?? "不可用计划"),
-    plansUnavailable: row.task.steps[0].planIds.some(id => !linkablePlans.has(id)),
+    plansUnavailable: enabledPublicationTaskPlanIds(row.task).some(id => !linkablePlans.has(id)),
     needsPlanConfirmation: publicationTaskNeedsPlanConfirmation(row.task, availablePlans),
   }));
   const pageCount = Math.max(1, Math.ceil((dashboard?.total ?? 0) / pageSize));
@@ -133,6 +138,15 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
             const taskIsActive = publicationRunActive(run?.state);
             const open = expandedTaskId === task.id;
             const currentPlanProgress = open ? expandedProgressQuery.value ?? planProgress : planProgress;
+            const enabledPlans = new Set(enabledPublicationTaskPlanIds(task));
+            const linkedIds = task.steps[0].planIds;
+            const progressIds = new Set(currentPlanProgress?.map(plan => plan.planId));
+            const displayedPlans: PublicationPlanProgress[] = [
+              ...(currentPlanProgress ?? []),
+              ...linkedIds.filter(id => !progressIds.has(id)).map(planId => ({
+                planId, title: linkablePlans.get(planId) ?? "不可用计划", state: "pending" as const, items: [],
+              })),
+            ];
             const panelId = `task-plans-${task.id}`;
             const locked = !production || busy;
             return <React.Fragment key={task.id}>
@@ -146,11 +160,12 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
                 <td data-label="关联计划"><strong>{planNames.length} 个计划</strong>
                   <small className="publication-task-plan-names" title={planNames.join(" → ")}>{planNames.join(" → ")}</small>
                   {needsPlanConfirmation && !taskIsActive ? <small>{reasons.PUBLICATION_PLAN_CONFIRMATION_REQUIRED}</small> :
+                    !enabledPlans.size ? <small>{reasons.PUBLICATION_TASK_NO_ENABLED_PLANS}</small> :
                     plansUnavailable && <small>可编辑任务并重新关联不可用计划。</small>}
                 </td>
                 <td className="publication-task-row-actions"><div className="publication-task-actions">
                   <button type="button" className="publication-task-command" data-stop={taskIsActive}
-                    disabled={locked || (!taskIsActive && (!task.enabled || needsPlanConfirmation))}
+                    disabled={locked || (!taskIsActive && (!task.enabled || !enabledPlans.size || needsPlanConfirmation))}
                     onClick={() => execute(task, taskIsActive)}>{taskIsActive ? "停止" : "立即执行"}</button>
                   <button type="button" disabled={locked || taskIsActive} onClick={() => { setEditor({ task }); setError(""); }}>编辑</button>
                   <button type="button" disabled={locked || taskIsActive} onClick={() => void act(() =>
@@ -167,14 +182,22 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
                     <h3>{run ? taskIsActive ? "本次执行" : "最近一次执行" : "关联计划"}</h3>
                     {run && <time dateTime={run.startedAt}>{publicationTaskTimeLabel(run.startedAt)}</time>}
                   </div>
-                  {currentPlanProgress ? <PublicationTaskProgress plans={currentPlanProgress} formatIssue={details}
-                    openPlan={browser ? undefined : id => go("plans", id)} /> :
-                    expandedProgressQuery.error ? <p role="alert" className="plan-error">
+                  {!currentPlanProgress && (expandedProgressQuery.error ? <p role="alert" className="plan-error">
                       {errorMessage(expandedProgressQuery.error, "读取计划状态失败")} <button type="button"
                         onClick={() => void expandedProgressQuery.refresh()}>重试</button>
                     </p> : <p role="status" className="publication-task-reading">
                       <LoadingIndicator label="正在读取计划状态…" />
-                    </p>}
+                    </p>)}
+                  <PublicationTaskProgress plans={displayedPlans} formatIssue={details}
+                    openPlan={browser ? undefined : id => go("plans", id)}
+                    planAction={plan => linkedIds.includes(plan.planId) && <button type="button" role="switch"
+                      className="publication-plan-switch" aria-checked={enabledPlans.has(plan.planId)}
+                      aria-label={`在本任务中运行 ${plan.title}`} disabled={locked}
+                      onClick={() => void act(() => call("publicationTasks.togglePlan", {
+                        id: task.id, planId: plan.planId, expectedRevision: task.revision, enabled: !enabledPlans.has(plan.planId),
+                      }))}>
+                      <span aria-hidden="true" />{enabledPlans.has(plan.planId) ? "开启" : "关闭"}
+                    </button>} />
                 </section>
               </td></tr>}
             </React.Fragment>;

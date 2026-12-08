@@ -1,5 +1,23 @@
 # Synthetic performance benchmark
 
+## 增长门禁与工作区首屏（2026-12-08）
+
+Windows 性能工作流分别采集候选 Core 的 1 倍与 10 倍合成库，每档 30 次，再运行 `compare-core-scale-growth.mjs`。该门禁只检查 16 个固定页大小或单一身份的索引读取：10 倍 P95 必须不高于 1 倍的两倍；对亚毫秒读取消除计时抖动时，绝对上限仍为 0.15 毫秒。会有意返回 10 倍行数的全量/过滤查询继续由同规模旧版与候选版比较，不能用固定结果比例判断。输入缺少探针、样本、版本或规模时门禁失败。
+
+```powershell
+node --test tests/performance/core-scale-growth.test.mjs
+node scripts/performance/compare-core-scale-growth.mjs <candidate-1.json> <candidate-10.json>
+node --test tests/performance/overview-series-page.test.mjs tests/performance/snapshot-submission-growth.test.mjs
+```
+
+首页系列专项在隔离库中建立 1,000 个系列、每个系列 100 个作品 ID，验证首屏只读取 50 个系列、展开后才查询该系列作品，旧 `series.list` 保持可用。投稿额度专项建立 10,000 个额度桶及 120,000 条账本，分别检查完整快照的余额兼容性与日常工作区快照的有界读取。两个夹具都不访问正式作品库。浏览器预览和 Windows 客户端共用 Renderer/Core 路由；正式库、可见客户端以及托管 GitHub Actions 仍需另行验收。
+
+## 已验收本地库的只读规模核对
+
+`node scripts/performance/inspect-verified-library-readonly.mjs` 仅从当前 Windows 用户 `%LOCALAPPDATA%/RainfallStudioLauncher/verified-desktop.json` 中已验收的 `dataRoot` 定位 `production/library.sqlite`。指针缺失或未验收时退出，不接受任意目录参数。脚本通过 SQLite 只读连接并启用 `query_only`，输出表行数、数据库/WAL 字节数和三个小范围 SQL 的 P50/P95/P99；不输出路径、作品 ID、标题或配置值。输出可重定向到源码同级构建目录，不能写回正式资料库。运行时若其他连接提交写入，`concurrentWriteObserved` 标记本次结果可能来自不同快照。SQLite 在 WAL 模式下可能维护自己的共享内存旁文件；本脚本不更新业务行。
+
+这些数字只描述 SQLite 文件规模和少量只读 SQL，不代表 Core/IPC/Renderer 或可见客户端交互耗时。正式双端验收仍需在既有客户端上单独测量。
+
 Run from the repository root with Node.js 24:
 
 ```powershell
@@ -72,7 +90,7 @@ The isolated 10x hidden Electron result improved Core tick P95/P99 from 238.3/26
 node --test tests/performance/publication-task-dispatch-latency.test.mjs
 ```
 
-This synthetic journey runs the real Core request queue at its production 1,000 ms tick interval. It requires the first linked plan to be created within 1,000 ms and every subsequent plan within a hard 3,000 ms after the previous plan state is persisted. The fixture now exercises `completed → failed → stopped → blocked → completed` and requires every terminal result to release the following plan. Tick signals arriving during an active tick are coalesced into one follow-up tick; ordinary interactive Core requests retain queue priority. The 2026-12-02 focused terminal-state journey measured 1.4 ms to the first dispatch and 2,026.3 ms maximum handoff; the subsequent full performance suite repeated the journey at 2,022.6 ms maximum. Both are below the 3,000 ms hard limit. The suite had 52 passes, one host-policy symlink skip, and no failures. External AI/browser/site waits are intentionally excluded. See `handoff/2026-12-02-publication-task-dispatch-tick-coalescing.md` for the queue behavior, limitations, and rollback.
+This synthetic journey runs the real Core request queue at its production 1,000 ms tick interval. It requires the first linked plan to be created within 1,000 ms and every subsequent plan within a hard 3,000 ms after the previous plan state is persisted. The 2026-12-08 fixture exercises eight ordered plans with repeated `completed`, `failed`, `stopped`, and `blocked` outcomes; a second case verifies two independent tasks start before either finishes and advance separately. Tick signals arriving during an active tick are coalesced into one follow-up tick; ordinary interactive Core requests retain queue priority. The latest focused run passed 5/5: seven fallback handoffs had a maximum of about 1,013 ms, and seven commit-wake handoffs a maximum of about 2 ms. External AI/browser/site waits are intentionally excluded. See `handoff/2026-12-02-publication-task-dispatch-tick-coalescing.md` and `handoff/2026-12-08-task-eight-plan-concurrency-gate.md` for scope and rollback.
 
 Run all performance regression tests, including the synthetic Plan Center history fixture:
 
@@ -278,7 +296,7 @@ node scripts/performance/benchmark-renderer-journey.mjs --renderer-root=../rainf
 node --test tests/performance/renderer-journey-gate.test.mjs
 ```
 
-In the latest 2026-12-02 current-build run, 1x/10x first Plan/Task entry was 410.9/353.2 ms and 407.1/355.0 ms; separately sampled warm-ready P95 was 101.9/105.3 ms and 104.2/104.0 ms. Search P95 was 6.2/284.0 ms and 5.7/342.9 ms. Task search includes the UI's 250 ms debounce, so it is not a pure render/SQLite cost. Both scales passed absolute budgets. The earlier ~578 ms synthetic task-search result was contaminated by the fixture's nested plan scan; correcting the fixture does not mean production got faster. This Chromium DOM journey does not certify visible frame latency, the installed Electron client's response, or real-library performance. Full evidence and rollback: `handoff/2026-12-02-renderer-search-benchmark-fixture.md` and `handoff/2026-12-02-performance-governance-current-full-regression.md`.
+In the 2026-12-02 run, 1x/10x first Plan/Task entry was 410.9/353.2 ms and 407.1/355.0 ms; separately sampled warm-ready P95 was 101.9/105.3 ms and 104.2/104.0 ms. Search P95 was 6.2/284.0 ms and 5.7/342.9 ms. Task search includes the UI debounce, so it is not a pure render/SQLite cost. On 2026-12-08, the task query debounce changed from 250 ms to 120 ms for nonempty input and immediate for clearing it. A same-source 10x Chromium comparison measured task-search P95 284.1→151.2 ms over 30 distinct titles; seven relative checks passed. The earlier ~578 ms synthetic task-search result was contaminated by the fixture's nested plan scan; correcting the fixture did not itself make production faster. This Chromium DOM journey does not certify visible frame latency, the installed Electron client's response, or real-library performance. Full evidence and rollback: `handoff/2026-12-02-renderer-search-benchmark-fixture.md`, `handoff/2026-12-02-performance-governance-current-full-regression.md`, and `handoff/2026-12-08-task-search-debounce.md`.
 
 ## Electron Core scheduler and hidden Renderer journey (2026-12-02)
 
@@ -295,13 +313,23 @@ node --test tests/performance/electron-journey-gate.test.mjs tests/performance/l
 
 Reports from this run: `../rainfall-studio-build/performance-governance-full-suite-20261202/electron-indexed-schedulers-*.json`. A first repeated-profile comparison had one Plan Center RPC spike and failed; its same-profile rerun passed 21/21. Keep both reports. No real data root, visible desktop acceptance, independent Windows host, or GitHub Actions were used. See `handoff/2026-12-02-core-scheduler-enabled-records.md` for exact changed files, measurements, limits, and rollback.
 
+## Real Core scheduler history
+
+For the real Core scheduler history gate, use `--scheduler-history` on the Browser HTTP or hidden Electron journey against a current isolated build. The fixture writes four separately counted categories of 10,000 records at `--scale=10`: managed disabled production plans, completed production runs, settled DOT requests, and associations. The gate separates the first reconciliation from 30 later ticks. Core-ready to first complete tick and the first tick itself must each finish within 5 seconds; warm P95/P99, maximum tick gap and decoded-row budgets are enforced independently. The flag enables fixed-name, first-tick-only diagnostics in the disposable host; ordinary clients do not enable them. See `handoff/2026-12-08-scheduler-history-cold-gate.md` for the dual-host gate and `handoff/2026-12-08-plan-center-legacy-migration-bulk.md` for the separate first-upgrade migration test.
+
 ## Browser HTTP journey
 
 Run against an isolated Desktop build. The script starts the same local Browser host as the preview entry and uses headless Chromium with read-only offline acceptance. The 10x fixture has 10,000 plans, 10,000 tasks, and 30,000 publication receipts. It verifies authenticated responses for both list pages and task expansion, then reports first-visit ready times, warm P95 over 20 revisits, and task progress ready time. The candidate's absolute budgets are 2,000 ms, 1,000 ms, and 1,500 ms respectively.
 
+Add `--idle-center-poll` to verify the real Browser HTTP path after each list has loaded: during a 5.2-second idle window with a stable database revision, each center must issue at least one `snapshot.revision` RPC and zero full-page list RPCs. If the minute-based revision changes during observation, the probe retries once. CI enables this gate for the 10x candidate; old baselines do not need to support it.
+
+Add `--active-status-poll` with `--task-controls` to change a task through the raw local bridge after its ordinary UI operation has finished. The task list must show the externally started and stopped states within 2 seconds of each confirmed Core response. This tests polling latency separately from the button action's immediate refresh. CI enables it on the 10x candidate.
+
 ```powershell
 node scripts/performance/benchmark-browser-http-journey.mjs --desktop-build=../rainfall-studio-build/<isolated-build> --scale=10 --output=../rainfall-studio-build/<run>/browser-http-10x.json
 ```
+
+The Windows performance workflow also runs a paired 10x cold `publish.history` Browser HTTP probe against the isolated baseline desktop build. `compare-browser-http-history.mjs` requires matching 30,000-receipt fixtures and a passing candidate report, then limits the candidate cold read to baseline × 1.25 + 50ms. The standalone 2,000ms Browser budget still applies. A failed baseline absolute budget may supply a comparison measurement, but a missing or invalid baseline report fails the gate.
 
 This complements the synthetic bridge and native preload IPC journeys. The workflow uploads the Browser HTTP report alongside those reports. See `handoff/2026-12-03-tme-preparation-scoped-browser-http-gate.md` for results.
 
@@ -312,6 +340,10 @@ Add `--task-controls` to the Browser HTTP or Electron command to exercise Start 
 The opt-in fixture manifest authorizes only the IDs seeded in its offline temporary root. The probe rejects an unrelated task ID and never calls provider submission methods. See `handoff/2026-12-03-task-controls-linked-plan-performance.md` for details.
 
 The Electron startup sample starts at the actual Electron process creation time reported by the OS and ends when the Overview heading appears. The report declares `startupMeasurement: "electron-process-creation-to-overview"` and reports fixture launch and connection timing separately. The 10-second absolute gate continues to apply. Relative comparison uses matching startup profiles.
+
+When running `tests/integration/workflow-client.test.cjs` directly against a `build-desktop.mjs` Core bundle, set `RAINFALL_CORE_BUNDLE`, `RAINFALL_TEST_ROOT` outside the source tree, and `NODE_PATH` to the installed dependency directory. Stage `ffprobe.exe` at the bundle's expected sibling `tools/media` path: the code-only build does not include media executables, while the formal portable package does. Otherwise simulated WAV imports fail with `DOWNLOAD_OR_AUDIO_VALIDATION_FAILED`, which is a fixture setup error. See `handoff/2026-12-08-core-media-integration-fixture.md`.
+
+The report also records fixed Main phases (`workspace-lease`, `core-process-spawn`, `core-module-loaded`, `core-ready`, `desktop-window-load`, `desktop-ready`) and Core phases (`repository-open`, `recovery`, `studio-init`, `runtime-setup`). Pass `--require-startup-phases` for a current candidate build to fail if any phase is missing; omit it when measuring an older baseline. The Windows performance workflow applies the flag only to candidates. These durations contain no workspace paths or account data and follow the existing seven-day diagnostics retention. `core-process-spawn` measures from `utilityProcess.fork` to Electron's spawn event; `core-module-loaded` measures from fork to receipt of Core's marker after static imports. Their difference includes module evaluation and IPC delivery, so it is not a pure import benchmark. See `handoff/2026-12-08-startup-phase-observability.md` and `handoff/2026-12-08-core-process-module-startup.md`.
 
 ## Task plan picker
 

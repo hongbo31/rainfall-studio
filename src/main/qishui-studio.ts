@@ -1,4 +1,5 @@
 import type { Page } from "playwright-core";
+import type { AutomationBrowserMode } from "../shared/automation-browser";
 import type { QishuiStudioCheckpoint, QishuiStudioInput, QishuiStudioRun, QishuiStudioSettings } from "../shared/qishui";
 import { captureAutomationFailure } from "./automation-diagnostics";
 import { navigatePlatformPage } from "./browser-navigation";
@@ -18,6 +19,8 @@ type Task = {
   dispatched: boolean;
   authorizing: boolean;
   planRunId?: string;
+  windowMode?: AutomationBrowserMode;
+  applyWindowMode?: (page: Page, mode: AutomationBrowserMode) => Promise<void>;
   promptEngine?: string;
   checkPlan?: () => Promise<void>;
 };
@@ -90,7 +93,8 @@ export class QishuiStudio {
   }
 
   start(input: QishuiStudioInput, settings: QishuiStudioSettings, workspace: () => void,
-    open: OpenStudio, plan?: QishuiPlanExecution) {
+    open: OpenStudio, plan?: QishuiPlanExecution, windowMode?: AutomationBrowserMode,
+    applyWindowMode?: (page: Page, mode: AutomationBrowserMode) => Promise<void>) {
     const previous = this.status(input.accountId);
     if (previous?.requestId === input.requestId) return previous;
     if (previous && ["running", "authorization"].includes(previous.state)) throw Error("QISHUI_STUDIO_BUSY");
@@ -109,7 +113,7 @@ export class QishuiStudio {
         if (task.stopped) throw Error("QISHUI_STUDIO_STOPPED");
       },
       stopped: false, dispatched: false, authorizing: false,
-      planRunId: plan?.runId, checkPlan: plan?.check, promptEngine: plan?.promptEngine,
+      planRunId: plan?.runId, windowMode, applyWindowMode, checkPlan: plan?.check, promptEngine: plan?.promptEngine,
     };
     this.tasks.set(input.accountId, task);
     void this.run(task, input, settings, open);
@@ -145,6 +149,11 @@ export class QishuiStudio {
       page ??= await open(task.guard);
       this.trackPage(task, page);
       task.pages.studio = page;
+      if (task.windowMode && task.applyWindowMode) {
+        await task.applyWindowMode(page, task.windowMode);
+        task.guard();
+        if (task.windowMode === "visible") await page.bringToFront();
+      }
       this.progress(task, "filling-creation");
       const studioGuard = await prepareQishuiCreation(page, input, settings, task.guard);
       this.progress(task, "generating");
@@ -153,7 +162,6 @@ export class QishuiStudio {
       const release = await openQishuiCandidateRelease(page, candidate, studioGuard, task.guard,
         popup => this.trackPage(task, popup));
       this.trackPage(task, release);
-      this.progress(task, "waiting-release-data");
       const terms = await prepareQishuiAuthorization(release, candidate.title, settings, task.guard,
         step => this.progress(task, step));
       task.view = { ...task.view, state: "authorization", step: "reviewing-authorization", terms };

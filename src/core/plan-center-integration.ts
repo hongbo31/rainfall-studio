@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import {z} from 'zod';
 import type {Studio} from './studio';
+import {defaultPlanCenterListPreferences,PlanCenterListPreferencesSchema,PlanCenterListPreferencesPatchSchema} from '../shared/plan-center';
 import {PlanCenterService} from './plan-center';
 import {CenterStore} from './plan-center/storage';
 import {preparePlanCoverWork,assertPlanCoverWork} from './plan-cover-work';
@@ -13,7 +15,7 @@ import {tickPlanMusic} from './plan-center-music-stages';
 import {syncPlanFanqie,planFanqieJobs,retryPlanFanqieBatch} from './plan-fanqie';
 import {planFanqieDirectoryAction} from './plan-fanqie-directory';
 import {coverInboxStatus,preparePlanCoverInbox,versionBCoverRequired} from './cover-inbox';
-import type {CoverVariant} from '../shared/cover-handoff';
+import type {CoverFallback,CoverVariant} from '../shared/cover-handoff';
 import {tickProviderPlanText,stopProviderPlanText,materializeProviderTextFinal} from './provider-plan-text';
 import {materializeCreationTaskWork} from './creation-tasks';
 import {refreshPlanArtist,tickPlanLyrics,workflowKeepsBothRecordings} from './plan-workflow';
@@ -24,10 +26,28 @@ import {archivePlanWorkDownloads,archivePlanWorkDownloadsAsync,preparePlanDownlo
 import {PlanCenterCatalogSchema,PlanCenterSaveSchema,PlanCenterDeleteSchema,PlanCenterIdSchema,PlanCenterRunSchema,PlanCenterStopSchema,PlanCenterRetrySchema,PlanDashboardRequestSchema,PlanCenterHistoryPageRequestSchema} from '../shared/plan-center';
 import type {PlanCenterRun,PlanCenterStageAttempt} from '../shared/plan-center';
 import {planRunHasOutstandingWork} from '../shared/plan-center';
-import {isLocalPublicationWorkflow} from '../shared/plan-workflow-graph';
+import {isDoubaoLyricWorkflow,isLocalPublicationWorkflow,isQishuiStudioWorkflow} from '../shared/plan-workflow-graph';
 import {hash} from './database';
 const isAttempt=(value:unknown):value is PlanCenterStageAttempt=>!!value&&typeof (value as any).id==='string';
 const idleDotCheckedAt=new WeakMap<Studio,number>();
+type IdleDotSnapshot={repo:Studio['repo'];version:string;observedAt:number;nextExpiry:number;bridgeFile?:string;bridgeIdentity?:string};
+const idleDotSnapshots=new WeakMap<Studio,IdleDotSnapshot>();
+function dotBridgeFileIdentity(file:string){
+ try{
+  const stat=fs.lstatSync(file,{bigint:true});
+  return stat.isFile()&&stat.nlink===1n
+   ?[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':'):undefined;
+ }catch{return undefined;}
+}
+function nextDotExpiry(requests:readonly {expiresAt:string}[],now:number){
+ let next=Infinity;
+ for(const request of requests){
+  const expires=Date.parse(request.expiresAt);
+  if(!Number.isFinite(expires))return now;
+  if(expires>now&&expires<next)next=expires;
+ }
+ return next;
+}
 const maxActiveArchives=2;
 const maxPendingArchives=16;
 type PlanArchiveLane = { workIds: Set<string>; running: number; pending: (() => void)[] };
@@ -80,6 +100,15 @@ function queuePlanArchive(s: Studio, checkpoint: PlanArchiveCheckpoint, run: Pla
   };
   if (lane.running < maxActiveArchives) start();
   else lane.pending.push(start);
+}
+
+function coverOrigin(receipt:{generationVerified:boolean;fallback?:CoverFallback}){
+ const {generationVerified,fallback}=receipt;
+ return {source:fallback?'local-fallback':generationVerified?'image-api':'user-import-final-cover',generationVerified,fallback};
+}
+
+function fallbackCoverReason(fallback?:CoverFallback){
+ return fallback?`COVER_LOCAL_FALLBACK_USED · ${fallback.reason}`:undefined;
 }
 
 function localAttempt(s:Studio,runId:string,itemId:string,stage:'cover'|'materials',next:{state:string;attemptId?:string},execute:(attempt:PlanCenterStageAttempt)=>void){
@@ -148,6 +177,12 @@ export function executePlanCenterRunDetail(s:Studio,raw:unknown,checkpoint?:Plan
  return readPlanRunDetailWithVerifiedAssets(s,runId,checkpoint);
 }
 
+const planListPreferencesKey = 'plan-center:list-preferences';
+function readPlanListPreferences(s:Studio) {
+ const saved=s.repo.maybe('settings',planListPreferencesKey)?.value;
+ return PlanCenterListPreferencesSchema.safeParse(saved).data??defaultPlanCenterListPreferences;
+}
+
 export function executePlanCenter(s:Studio,method:string,raw:unknown){
  const service=s.planCenterService();
  switch(method){
@@ -156,11 +191,21 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
    const rows=service.list();
    return {...rows,plans:rows.plans.map(plan=>refreshPlanArtist(s.repo,plan))};
   }
+  case 'planCenter.listPreferences':empty.parse(raw);return readPlanListPreferences(s);
+  case 'planCenter.saveListPreferences':{
+   const patch=PlanCenterListPreferencesPatchSchema.parse(raw);
+   return s.repo.transaction(()=>{
+    const current=readPlanListPreferences(s);
+    const value={platform:patch.platform===undefined?current.platform:patch.platform,pageSize:patch.pageSize??current.pageSize};
+    s.repo.save('settings',{id:planListPreferencesKey,value});
+    return value;
+   });
+  }
   case 'planCenter.dashboard':{
    const input=PlanDashboardRequestSchema.parse(raw);
    const store=new CenterStore(s.repo),recordPhase=(label:string,startedAt:number)=>s.recordCorePerformancePhase?.(`planCenter.dashboard.${label}`,startedAt);
    return 'page' in input
-    ?readPlanDashboardPage(store,input.page,input.query,recordPhase)
+    ?readPlanDashboardPage(store,input.page,input.query,recordPhase,input)
     :readPlanDashboard(store,recordPhase);
   }
   case 'planCenter.history':return readPlanHistory(new CenterStore(s.repo),PlanCenterIdSchema.parse(raw).id);
@@ -199,7 +244,10 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
   case 'planCenter.preview':return service.preview(PlanCenterIdSchema.parse(raw));
   case 'planCenter.run':{
    const input=PlanCenterRunSchema.parse(raw);
-   if(s.mode!=='production'&&isLocalPublicationWorkflow(service.read({id:input.id}).workflow?.graph))throw Error('PRODUCTION_REQUIRED');
+   if(s.mode!=='production'){
+    const graph=service.read({id:input.id}).workflow?.graph;
+    if(isLocalPublicationWorkflow(graph)||isQishuiStudioWorkflow(graph)||isDoubaoLyricWorkflow(graph))throw Error('PRODUCTION_REQUIRED');
+   }
    return service.run(input);
   }
   case 'planCenter.checkMusicReceipt':return requestPlanPuleRecovery(s,PlanCenterRetrySchema.parse(raw).attemptId,'graph');
@@ -252,6 +300,7 @@ export function tickPlanCenter(s:Studio, archiveCheckpoint?: PlanArchiveCheckpoi
  let dotSynced=false;
  if(hasLiveDotRun){
   // Preserve second-by-second request/receipt handling while a dot run is active.
+  idleDotSnapshots.delete(s);
   syncPlanDot(s);exportPlanDotBridge(s);idleDotCheckedAt.set(s,Date.now());dotSynced=true;
  }else{
   const now=Date.now(),last=idleDotCheckedAt.get(s)??0;
@@ -259,8 +308,27 @@ export function tickPlanCenter(s:Studio, archiveCheckpoint?: PlanArchiveCheckpoi
   // settings scan and synchronization while no dot run is active.
   if(now-last>=3000){
    idleDotCheckedAt.set(s,now);
-   const dotStatus=planDotStatus(s),hasDotConfiguration=!!s.repo.maybe('settings','inbox-bridge')||!!s.repo.maybe('settings','inbox-channel');
-   if(dotStatus.requests.length>0||hasDotConfiguration){syncPlanDot(s);exportPlanDotBridge(s);dotSynced=true;}
+   const snapshot=idleDotSnapshots.get(s),businessNow=s.now().getTime();
+   const sameVersion=snapshot?.repo===s.repo&&snapshot.version===s.repo.changeVersion();
+   const bridgeIntact=!snapshot?.bridgeFile||dotBridgeFileIdentity(snapshot.bridgeFile)===snapshot.bridgeIdentity;
+   if(!snapshot||!sameVersion||businessNow<snapshot.observedAt||businessNow>=snapshot.nextExpiry||!bridgeIntact){
+    const bridge=s.repo.maybe('settings','inbox-bridge'),channel=s.repo.maybe('settings','inbox-channel');
+    if(bridge||channel||s.repo.hasPlanDotRequests()){
+     // A second connection may commit between the two synchronous phases.
+     // In that case this pass cannot stand for the new source version.
+     const externalVersionBefore=s.repo.db.pragma('data_version',{simple:true}) as number;
+     const status=syncPlanDot(s),projection=exportPlanDotBridge(s);
+     dotSynced=true;
+     const activeBridge=!!bridge?.enabled&&!!channel?.enabled;
+     const bridgeFile=activeBridge&&['projected','unchanged'].includes(projection.state)&&projection.file||undefined;
+     const bridgeIdentity=bridgeFile?dotBridgeFileIdentity(bridgeFile):undefined;
+     if((!activeBridge||bridgeFile&&bridgeIdentity)&&
+      externalVersionBefore===s.repo.db.pragma('data_version',{simple:true})){
+      idleDotSnapshots.set(s,{repo:s.repo,version:s.repo.changeVersion(),observedAt:businessNow,
+       nextExpiry:nextDotExpiry(status.requests,businessNow),...(bridgeFile?{bridgeFile,bridgeIdentity}:{})});
+     }else idleDotSnapshots.delete(s);
+    }else idleDotSnapshots.delete(s);
+   }
   }
  }
  if(dotSynced){rows=service.schedulerSnapshot();activeRuns=activeRunsFor(rows);}
@@ -364,14 +432,13 @@ export function tickPlanCenter(s:Studio, archiveCheckpoint?: PlanArchiveCheckpoi
       s.locate(asset.id);
       const result={assetId:asset.id,sha256:asset.sha256};
       if(!inbox.some(entry=>entry.planItemId===latestItem.id&&entry.variant===variant&&entry.assetId===asset.id))
-       return {...result,source:'user-import-final-cover',generationVerified:false};
+       return {...result,source:'user-import-final-cover',generationVerified:false,fallback:undefined};
       const {receipt,request}=s.coverHandoff().verifiedSelectedReceipt(boundWork.id,asset.id,variant);
-      return {...result,receiptId:receipt.id,requestId:request.id,contextHash:request.contextHash,
-       source:receipt.generationVerified?'image-api':'user-import-final-cover',generationVerified:receipt.generationVerified};
+      return {...result,receiptId:receipt.id,requestId:request.id,contextHash:request.contextHash,...coverOrigin(receipt)};
      };
      const a=needsPrimary&&boundCover?evidence(boundCover):null,b=evidence(alternate,'B');
      const primary=a??b;
-     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:primary.assetId,
+     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:primary.assetId,reason:fallbackCoverReason(primary.fallback??b.fallback),
       result:{...primary,generationVerified:primary.generationVerified&&b.generationVerified,covers:{...(a?{A:a}:{}),B:b}}});
      return;
     }
@@ -390,21 +457,23 @@ export function tickPlanCenter(s:Studio, archiveCheckpoint?: PlanArchiveCheckpoi
       if(run.snapshot.material.source==='provider'&&!boundWork?.assets?.cover){service.record({attemptId:attempt.id,status:'waiting',reason:'COVER_REQUIRED'});return;}
       throw error;
      }
-     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:proof.receipt.id,result:{assetId:proof.asset.id,sha256:proof.asset.sha256,requestId:proof.request.id,receiptId:proof.receipt.id,contextHash:proof.request.contextHash,finalPairHash:binding.finalPairHash,source:proof.receipt.generationVerified?'image-api':'user-import-final-cover',generationVerified:proof.receipt.generationVerified}});return;
+     const origin=coverOrigin(proof.receipt);
+     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:proof.receipt.id,reason:fallbackCoverReason(origin.fallback),
+      result:{assetId:proof.asset.id,sha256:proof.asset.sha256,requestId:proof.request.id,receiptId:proof.receipt.id,contextHash:proof.request.contextHash,finalPairHash:binding.finalPairHash,...origin}});return;
     }
     if(boundCover){
      s.locate(boundCover.id);
-     let source='user-bound-existing-work',generationVerified=false;
+     let origin:{source:string;generationVerified:boolean;fallback?:CoverFallback}={source:'user-bound-existing-work',generationVerified:false};
      if(customCreation||run.snapshot.material.source==='pule_prompt'||run.snapshot.songType==='instrumental'||run.snapshot.distinctLyrics){
-      source=typeof boundWork?.coverSource==='string'?boundWork.coverSource:'user-import-final-cover';
+      origin.source=typeof boundWork?.coverSource==='string'?boundWork.coverSource:'user-import-final-cover';
       const inbox=coverInboxStatus(s,latestItem.workId).find(entry=>entry.planItemId===latestItem.id&&entry.assetId===boundCover.id);
       if(inbox||run.snapshot.songType==='instrumental'||run.snapshot.distinctLyrics){
        const proof=s.coverHandoff().verifiedSelectedReceipt(latestItem.workId!);
-       generationVerified=proof.receipt.generationVerified;
-       source=generationVerified?'image-api':'user-import-final-cover';
+       origin=coverOrigin(proof.receipt);
       }
      }
-     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:boundCover.id,result:{assetId:boundCover.id,sha256:boundCover.sha256,source,generationVerified}});return;
+     service.record({attemptId:attempt.id,status:'succeeded',evidenceId:boundCover.id,reason:fallbackCoverReason(origin.fallback),
+      result:{assetId:boundCover.id,sha256:boundCover.sha256,...origin}});return;
     }
     const asset=imported?.cover?.assetId?s.repo.maybe('assets',imported.cover.assetId):null;
     if(score?.result?.rewriteCount)service.record({attemptId:attempt.id,status:'failed',reason:'COVER_REFRESH_REQUIRED'});

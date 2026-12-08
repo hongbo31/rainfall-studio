@@ -30,7 +30,17 @@ export function downloadArtifact(s: Studio, kind: ConfiguredDownloadKind, input:
       const { jobId, versionId } = lyricSelection.parse(input);
       const job = s.lyricWritingService().read(jobId);
       const result = lyricResultVersion(job);
-      if (!result || result.id !== versionId || !["complete", "rejected"].includes(job.state)) throw Error("LYRIC_DOWNLOAD_CHANGED");
+      const exportable = job.pipelineVersion === 1
+        ? job.state === "complete" && job.resultVersionId === versionId
+        : job.state === "complete" || job.state === "rejected";
+      const rejectedDuplicate = job.state === "rejected" && (
+        job.reason === "LYRIC_CROSS_SONG_DUPLICATE" ||
+        job.reason === "LYRIC_CROSS_SONG_DUPLICATE_RETRIES_EXHAUSTED" ||
+        job.reason === "LYRIC_CROSS_SONG_DUPLICATE_BUDGET_INSUFFICIENT" ||
+        (job.similarityIssue?.confidence === "high" && job.similarityIssue.resolved !== true)
+      );
+      if (!result || result.id !== versionId || !exportable || rejectedDuplicate)
+        throw Error("LYRIC_DOWNLOAD_CHANGED");
       const filename = safeWorkFilenameStem(result.title) + ".txt";
       return saveConfiguredDownload(s.repo, filename, file => {
         fs.writeFileSync(file, "\uFEFF" + lyricResultText(result), { flag: "wx" });

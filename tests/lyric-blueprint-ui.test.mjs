@@ -1,5 +1,4 @@
 import test from "node:test";
-import { Buffer } from "node:buffer";
 import { build } from "esbuild";
 import { chromium, expect } from "@playwright/test";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
@@ -7,7 +6,6 @@ import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 const url = "http://127.0.0.1/";
 const promptId = "2b88bc38-1484-4839-a4e5-c2594daf34ac";
 const chart = "https://music.163.com/discover/toplist?id=5059642708";
-const otherChart = "https://music.163.com/discover/toplist?id=5059661515";
 const track = {
   title: "夜色里的弦",
   artist: "示例歌手",
@@ -35,7 +33,7 @@ async function mount(t, call, renderer = outputFiles) {
     ? route.fulfill({ contentType: "text/html; charset=utf-8", body: '<!doctype html><html lang="zh-CN"><div id="root"></div></html>' })
     : route.abort());
   await page.exposeFunction("blueprintFixtureCall", async (method, input) => {
-    if (method === "snapshot") return { ok: true, value: snapshot };
+    if (method === "snapshot" || method === "snapshot.workspace") return { ok: true, value: snapshot };
     if (method === "runtime") return { ok: true, value: {} };
     if (method === "apiProfile.list") return { ok: true, value: [] };
     if (method === "generationConfig.read") return { ok: true, value: { roles: { text: null, image: null, music: null } } };
@@ -49,25 +47,16 @@ async function mount(t, call, renderer = outputFiles) {
   return page;
 }
 
-test("prompt settings load, save and sync chart sources and import a local candidate list", async t => {
+test("prompt settings save a reference count and display the recent titles for this engine", async t => {
   const requests = [];
-  let failedOnce = false;
-  let view = { count: null, effectiveCount: 1, sources: [chart], candidates: 12, recent: 3, available: 9, lastSyncedAt: null };
+  let view = { count: null, effectiveCount: 1, recent: 3, recentTitles: ["测试曲目甲", "测试曲目乙", "测试曲目丙"] };
   const page = await mount(t, (method, input) => {
     if (method === "promptLibrary.list") return {
       ok: true, value: [{ id: promptId, name: "国风技法", revision: 2, updatedAt: "2026-12-05T00:00:00.000Z" }],
     };
     if (method.startsWith("promptLibrary.blueprints.")) {
       requests.push([method, input]);
-      if (method.endsWith(".save")) view = { ...view, count: input.count, effectiveCount: input.count, sources: input.sources };
-      if (method.endsWith(".sync")) {
-        if (!failedOnce) {
-          failedOnce = true;
-          return { ok: false, error: { code: "LYRIC_BLUEPRINT_SOURCE_HTTP_FAILED", message: "fixture" } };
-        }
-        view = { ...view, candidates: 50, available: 47, lastSyncedAt: "2026-12-05T00:00:00.000Z", failedSources: 1 };
-      }
-      if (method.endsWith(".import")) view = { ...view, candidates: 51, available: 48 };
+      if (method.endsWith(".save")) view = { ...view, count: input.count, effectiveCount: input.count };
       return { ok: true, value: view };
     }
     return { ok: false, error: { code: "UNEXPECTED_TEST_CALL", message: method } };
@@ -78,43 +67,31 @@ test("prompt settings load, save and sync chart sources and import a local candi
   const entry = page.getByRole("button", { name: /蓝本歌曲.*国风技法/u });
   await entry.click();
   const dialog = page.getByRole("dialog", { name: "蓝本歌曲" });
-  await expect(dialog.getByText(/候选 12 首.*可选 9 首.*3\/500 首/u)).toBeVisible();
-  await expect(dialog.getByLabel("网易云榜单链接")).toHaveValue(chart);
+  await expect(dialog.getByText("近期借鉴 · 3/500 首", { exact: true })).toBeVisible();
+  await dialog.getByText("近期借鉴 · 3/500 首", { exact: true }).click();
+  await expect(dialog.getByRole("listitem")).toHaveText(["测试曲目丙", "测试曲目乙", "测试曲目甲"]);
   expect((await dialog.boundingBox()).width).toBeLessThanOrEqual(560);
-  await dialog.getByLabel("每次选用").selectOption("2");
-  await dialog.getByLabel("网易云榜单链接").fill(otherChart);
-  await dialog.getByRole("button", { name: "保存并同步" }).click();
-  await expect(dialog.getByRole("alert")).toHaveText(/读取网易云榜单失败/u);
-  expect(requests.slice(0, 3)).toEqual([
+  await dialog.getByRole("combobox", { name: /每次借鉴/ }).selectOption("2");
+  await dialog.getByRole("button", { name: "保存设置" }).press("Enter");
+  await expect(dialog.getByText("已保存", { exact: true })).toBeVisible();
+  expect(requests).toEqual([
     ["promptLibrary.blueprints.read", { id: promptId }],
-    ["promptLibrary.blueprints.save", { id: promptId, count: 2, sources: [otherChart] }],
-    ["promptLibrary.blueprints.sync", { id: promptId }],
+    ["promptLibrary.blueprints.save", { id: promptId, count: 2 }],
   ]);
-  await dialog.getByRole("button", { name: "同步榜单" }).click();
-  await expect(dialog.getByText(/候选 50 首.*可选 47 首/u)).toBeVisible();
-  await expect(dialog.getByText(/1 个榜单同步失败/u)).toBeVisible();
-
-  const text = "歌名,歌手,歌曲链接,来源链接,来源名称\n夜色里的弦,示例歌手,https://music.163.com/song?id=1234," + chart + ",国风热歌榜";
-  const importer = dialog.getByLabel("导入曲目");
-  const oversized = Buffer.from('"\n'.repeat(280_000));
-  await importer.setInputFiles({ name: "cannot-fit-request.csv", mimeType: "text/csv", buffer: oversized });
-  await expect(dialog.getByRole("alert")).toHaveText("曲目文件过大，请拆分后重新导入。");
-  expect(requests.some(([method]) => method.endsWith(".import"))).toBe(false);
-  await importer.setInputFiles({ name: "国风.csv", mimeType: "text/csv", buffer: Buffer.from(text) });
-  await expect(dialog.getByText(/候选 51 首.*可选 48 首/u)).toBeVisible();
-  expect(requests.at(-1)).toEqual(["promptLibrary.blueprints.import", { id: promptId, text }]);
+  await expect(dialog.getByLabel(/榜单|导入/)).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(entry).toBeFocused();
 });
 
-test("writing history shows source-linked tracks or an original-work status and accepts legacy records", async t => {
+test("writing history displays actual reference titles, hides empty references and preserves historical links", async t => {
   const completed = { state: "complete", phase: "generate", profileLabel: "离线夹具", modelId: "fixture", songType: "instrumental",
     currency: "CNY", maxRewrites: 0, rewrites: 0, spentMicros: 0, budgetMicros: 3000, createdAt: "2026-12-05T00:00:00.000Z",
     versions: [{ id: "first", title: "新作", alternateTitle: "备选", style: "国风", review: null }] };
   const jobs = [
     { ...completed, id: "selected", title: "已选蓝本记录", blueprint },
-    { ...completed, id: "empty", title: "原创记录", blueprint: { ...blueprint, tracks: [] } },
+    { ...completed, id: "current", title: "新流程记录", phase: "title", pipelineVersion: 1, referenceTitles: ["实际参考甲"] },
+    { ...completed, id: "empty", title: "原创记录", phase: "title", pipelineVersion: 1 },
     { ...completed, id: "legacy", title: "旧作词记录" },
   ];
   const page = await mount(t, (method, input) => {
@@ -137,14 +114,18 @@ test("writing history shows source-linked tracks or an original-work status and 
   await expect(page.locator('time[datetime="2026-12-05"]')).toBeVisible();
 
   await page.getByRole("button", { name: "返回 AI作词" }).click();
+  await open("新流程记录");
+  await page.getByText("借鉴蓝本 · 1 首", { exact: true }).click();
+  await expect(page.getByText("实际参考甲", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "返回 AI作词" }).click();
   await open("原创记录");
-  await expect(page.getByText("本轮暂无可用蓝本，按提示词原创。", { exact: true })).toBeVisible();
+  await expect(page.getByText(/借鉴蓝本|参考蓝本/)).toHaveCount(0);
   await page.getByRole("button", { name: "返回 AI作词" }).click();
   await open("旧作词记录");
   await expect(page.getByText(/参考蓝本|本轮暂无可用蓝本/u)).toHaveCount(0);
 });
 
-test("completed instrumental plan loads its blueprint evidence only when opened", async t => {
+test("completed instrumental plan loads its reference titles only when opened", async t => {
   const result = await build({
     stdin: { sourcefile: "blueprint-plan-fixture.tsx", resolveDir: process.cwd(), loader: "tsx", contents: [
       "import React from 'react'; import {createRoot} from 'react-dom/client';",
@@ -161,7 +142,7 @@ test("completed instrumental plan loads its blueprint evidence only when opened"
   const run = { id: "run", planId: plan.id, snapshot: plan, state: "completed", planRevision: 1, createdAt: blueprint.selectedAt };
   const item = { id: "item", runId: run.id, ordinal: 1, state: "completed", versions: [] };
   const attempt = { id: "attempt", runId: run.id, itemId: item.id, stage: "lyric_write", state: "succeeded", externalTaskId: "job",
-    result: { hasLyricBlueprint: true } };
+    result: { lyricPipelineVersion: 1, hasLyricBlueprint: true } };
   let lyricReads = 0;
   const page = await mount(t, method => {
     if (method === "planCenter.listPreferences") return { ok: true, value: { platform: null, pageSize: 50 } };
@@ -169,18 +150,15 @@ test("completed instrumental plan loads its blueprint evidence only when opened"
     if (method === "planCenter.runDetail") return { ok: true, value: { run, items: [item], stageAttempts: [attempt], publishAttempts: [] } };
     if (method === "lyricWriting.read") {
       lyricReads++;
-      return { ok: true, value: { versions: [], blueprint: { ...blueprint, tracks: [
-        { ...track, sourceUrl: "file:///local-data.csv", sourceName: "本地文件地址" },
-      ] } } };
+      return { ok: true, value: { state: "complete", phase: "title", versions: [], referenceTitles: ["原曲甲"] } };
     }
     return { ok: false, error: { code: "NOT_FOUND", message: method } };
   }, result.outputFiles);
   await expect(page.getByRole("region", { name: "执行结果" })).toBeVisible();
   expect(lyricReads).toBe(0);
-  await page.getByText("查看蓝本歌曲", { exact: true }).click();
-  await page.getByText("参考蓝本 · 1 首", { exact: true }).click();
+  await page.getByText("查看作词记录", { exact: true }).click();
+  await page.getByText("借鉴蓝本 · 1 首", { exact: true }).click();
   expect(lyricReads).toBe(1);
-  await expect(page.getByRole("link", { name: track.title })).toHaveAttribute("href", track.trackUrl);
-  await expect(page.getByText("本地文件地址", { exact: true })).toBeVisible();
-  await expect(page.getByRole("link", { name: "本地文件地址" })).toHaveCount(0);
+  await expect(page.getByText("原曲甲", { exact: true })).toBeVisible();
+  await expect(page.getByText(/歌词评分/)).toHaveCount(0);
 });

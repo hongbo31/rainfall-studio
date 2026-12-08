@@ -508,7 +508,7 @@ export class ProductionFlowService {
   trigger(raw: unknown) {
     const i = FlowTriggerSchema.parse(raw);
     return this.repo.transaction(() => {
-      const prior = this.rows("run").find((r) => r.requestId === i.requestId);
+      const prior = this.repo.productionFlowRunByRequestId(i.requestId)?.value;
       if (prior) {
         if (
           prior.planId !== i.planId ||
@@ -541,11 +541,7 @@ export class ProductionFlowService {
         : null;
       if (imported?.candidate.evaluation?.runId)
         throw Error("INBOX_EVALUATION_ALREADY_STARTED");
-      if (
-        this.rows("run").filter(
-          (r) => r.planId === p.id && r.budgetDate === date,
-        ).length >= p.maxRunsPerDay
-      )
+      if (this.repo.productionFlowRunCountForDay(p.id, date) >= p.maxRunsPerDay)
         throw Error("DAILY_RUN_LIMIT");
       const id = randomUUID();
       const run: Row = {
@@ -603,7 +599,7 @@ export class ProductionFlowService {
     });
   }
   tick() {
-    for (const plan of this.rows("plan").filter(
+    for (const plan of this.repo.productionFlowEnabledPlans().map(row => row.value).filter(
       (p) =>
         p.enabled &&
         p.authorizationRevision === p.revision &&
@@ -698,9 +694,7 @@ export class ProductionFlowService {
         });
       }
     }
-    for (const run of this.rows("run").filter((r) =>
-      ["ready", "waiting"].includes(r.state),
-    ))
+    for (const run of this.repo.productionFlowRunnableRuns().map(row => row.value))
       try {
         this.next({ id: run.id });
       } catch (e) {
@@ -710,7 +704,6 @@ export class ProductionFlowService {
           reasons: [e instanceof Error ? e.message : "LOCAL_STAGE_FAILED"],
         });
       }
-    return this.list();
   }
   private assertPlan(run: Row) {
     const plan = this.get("plan", run.planId);

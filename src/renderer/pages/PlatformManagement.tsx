@@ -3,6 +3,7 @@ import { imageApiModels, textProviderBaseUrls, type ApiProfile } from "../../sha
 import { accountSupportsTarget, type PlatformAccount } from "../../shared/platform-accounts";
 import type { PlatformConfiguration, PlatformTarget } from "../../shared/platform-config";
 import { publicationWorkflowHandler, workflowCategoryLabels, workflowNodesCatalog, type WorkflowNodeDefinition } from "../../shared/platform-directory";
+import { qishuiStudioNode } from "../../shared/plan-workflow-graph";
 import { imageApiProviders, type ImageApiProvider } from "../../shared/platform-image";
 import { names, PageHead, useStudio } from "../context";
 import { usePublicationPlatforms } from "../use-publication-platforms";
@@ -13,6 +14,7 @@ import PlatformCardHeader, { usePlatformPage } from "../components/PlatformCardH
 import PuleBrowserGeneration from "../components/PuleBrowserGeneration";
 import PublicationAutomationDialog from "../components/PublicationAutomationDialog";
 import TextAutomationDialog from "../components/TextAutomationDialog";
+import { DoubaoLyricCard } from "../components/DoubaoLyricAutomation";
 import "../platform-management.css";
 
 const musicAutomationCards = new Map<string, React.ComponentType<{ node: WorkflowNodeDefinition; accounts: PlatformAccount[] }>>([
@@ -40,7 +42,7 @@ function PublicationPlatformCard({ node, platform, accounts, configuration }: {
   const title = node.label;
   const titleId = "platform-management-" + platform;
   const supportedStatus = platform === "migu" ? "支持目录发布" : publicationWorkflowHandler(platform) === "qishui"
-    ? "支持计划工作流发布" : "支持工作流发布";
+    ? "支持创作与发行" : "支持工作流发布";
 
   const saveDefault = async (next: string) => {
     if (saving) return;
@@ -188,13 +190,18 @@ export default function PlatformManagement() {
       <section aria-labelledby="music-platforms-title">
         <h2 id="music-platforms-title">{workflowCategoryLabels.music}</h2>
         <div className="platform-management-grid">
-          {nodes.filter(node => node.kind === "music" && node.id !== sunoChinaNode.id).map(node => {
+          {nodes.filter(node => node.kind === "music" &&
+            ![sunoChinaNode.id, "music:miaoxiang", qishuiStudioNode].includes(node.id)).map(node => {
             const provider = node.id.slice("music:".length);
             const Card = musicAutomationCards.get(provider) ?? ProviderCard;
             return <Card key={node.id} node={node} accounts={accounts.filter(account => account.provider === provider)} />;
           })}
           <PuleBrowserGeneration node={sunoChinaNode} accounts={accounts.filter(account => account.provider === "suno_cn")} provider="suno_cn" />
         </div>
+      </section>
+      <section aria-labelledby="lyric-platforms-title">
+        <h2 id="lyric-platforms-title">作词</h2>
+        <div className="platform-management-grid"><DoubaoLyricCard accounts={accounts.filter(account => account.provider === "doubao_web")} /></div>
       </section>
       <section aria-labelledby="text-platforms-title">
         <div className="section-title platform-management-section-title">

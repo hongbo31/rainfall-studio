@@ -2,8 +2,9 @@ import { apiProviders, textProviderBaseUrls } from "./api-profiles";
 import type { AccountProvider } from "./platform-accounts";
 import { PlatformTargetSchema, publicationPlatforms, type PlatformTarget } from "./platform-config";
 import { browserMusicProviders } from "./plan-workflow-fields";
+import { doubaoLyricsNode, qishuiStudioNode } from "./plan-workflow-graph";
 import { puleCreateUrl, puleLoginUrl } from "./pule-browser";
-import { qishuiOrigin, qishuiPublishUrl } from "./qishui";
+import { qishuiCreateUrl, qishuiOrigin } from "./qishui";
 import { miguPortalUrl } from "./migu";
 
 export const sunoCnOrigin = "https://www.suno.cn";
@@ -13,7 +14,7 @@ export const platformPageUrls = {
   fanqie: "https://www.novelfm.com/creator/music/home",
   migu: miguPortalUrl,
   netease: "https://music.163.com/st/musician",
-  qishui: qishuiPublishUrl,
+  qishui: qishuiCreateUrl,
   qqmusic: "https://y.tencentmusic.com/",
   kugou: "https://y.tencentmusic.com/",
   tme: "https://y.tencentmusic.com/",
@@ -24,6 +25,7 @@ export const platformPageUrls = {
   miaoxiang: qishuiOrigin + "/studio",
   deepseek: "https://platform.deepseek.com/",
   doubao: arkConsole,
+  doubao_web: "https://www.doubao.com/chat?channel=YR6cn",
   doubao_image: arkConsole,
   openai_image: "https://platform.openai.com/api-keys",
   zhipu_image: "https://bigmodel.cn/usercenter/proj-mgmt/apikeys",
@@ -57,7 +59,7 @@ export function publicationWorkflowHandler(target: string): PublicationWorkflowH
 }
 
 const providerNodes = apiProviders.flatMap<WorkflowNodeDefinition>(provider => {
-  if (provider.kind === "image") return [];
+  if (provider.kind === "image" || provider.id === "miaoxiang") return [];
   const available = provider.kind === "text"
     ? Object.hasOwn(textProviderBaseUrls, provider.id)
     : "musicApiChannel" in provider;
@@ -72,6 +74,7 @@ const providerNodes = apiProviders.flatMap<WorkflowNodeDefinition>(provider => {
 
 export const workflowNodesCatalog: readonly WorkflowNodeDefinition[] = [
   { id: "lyrics", label: "AI作词", kind: "lyrics", available: true },
+  { id: doubaoLyricsNode, label: "豆包网页版", kind: "lyrics", available: true },
   { id: "creation", label: "创作中心", kind: "creation", available: true },
   ...providerNodes,
   { id: "music:suno_cn", label: browserMusicProviders.suno_cn.label, kind: "music", available: true },
@@ -82,6 +85,7 @@ export const workflowNodesCatalog: readonly WorkflowNodeDefinition[] = [
     available: !!handler,
     ...(handler ? {} : { reason: "暂不支持工作流发布" }),
   })),
+  { id: qishuiStudioNode, label: "汽水创作与发行", kind: "publish", available: true },
 ];
 
 export function publicationPlatformOptions(nodes: readonly WorkflowNodeDefinition[] = workflowNodesCatalog) {

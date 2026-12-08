@@ -1,266 +1,125 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { compileFunction } from "node:vm";
 import { build } from "esbuild";
 
+const project = path.resolve(import.meta.dirname, "..");
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { Repository } from './src/core/database'; export { LyricWritingService } from './src/core/lyric-writing'; export { LyricBlueprintLibrary } from './src/core/lyric-blueprints';",
-    resolveDir: process.cwd(),
+    resolveDir: project,
+    contents: [
+      "export { Repository } from './src/core/database';",
+      "export { LyricReferenceHistory } from './src/core/lyric-reference-history';",
+      "export { lyricBlueprintSchemas } from './src/shared/lyric-blueprints';",
+      "export { readLyricBlueprintSettings, requestedLyricReferenceCount, saveLyricBlueprintSettings } from './src/core/lyric-blueprints';",
+    ].join("\n"),
   },
   bundle: true, platform: "node", packages: "external", format: "cjs", write: false,
 });
 const compiled = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
-  compiled, compiled.exports, createRequire(import.meta.url), process.cwd(),
+  compiled, compiled.exports, createRequire(import.meta.url), project,
 );
-const { Repository, LyricWritingService, LyricBlueprintLibrary } = compiled.exports;
-const now = () => new Date("2026-12-04T18:00:00Z");
+const { Repository, LyricReferenceHistory, lyricBlueprintSchemas, readLyricBlueprintSettings,
+  requestedLyricReferenceCount, saveLyricBlueprintSettings } = compiled.exports;
 
-function setup(t) {
+function template(repo, content) {
+  const id = randomUUID();
+  repo.save("promptTemplates", { id, name: "测试引擎", content });
+  return id;
+}
+
+test("自动按完整引擎判断参考数量，手动指定可保存 0、1、2 或恢复自动", t => {
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
-  const id = randomUUID();
-  const template = { id, name: "测试国风", content: "随机抽取2首蓝本。格式示例：《固定示范曲》。", revision: 1 };
-  repo.save("promptTemplates", template);
-  const library = new LyricBlueprintLibrary(repo, now);
-  return { repo, id, template, library };
-}
-
-const sourceUrl = "https://music.163.com/discover/toplist?id=5059642708";
-const track = (n, title = "候选原曲" + n, artist = "原唱甲", url = "https://music.163.com/song?id=" + (n + 1)) =>
-  [title, artist, url, sourceUrl, "国风热歌榜", "经核对的风格笔记"].join("\t");
-const list = (count) => Array.from({ length: count }, (_, n) => track(n)).join("\n");
-const selectedTitle = (use) => use.tracks[0]?.title;
-
-test("第501首排除前500首，第502首才释放最早的曲目", t => {
-  const { repo, id, template, library } = setup(t);
-  assert.equal(library.import({ id, text: list(501) }).candidates, 501);
-  const select = () => repo.transaction(() => library.select(id, 1));
-  const first = Array.from({ length: 500 }, () => selectedTitle(select()));
-  assert.equal(new Set(first).size, 500);
-  repo.save("promptTemplates", { ...template, name: "国风测试改名", revision: 2 });
-  const next = selectedTitle(select());
-  assert.ok(next && !first.includes(next));
-  assert.equal(selectedTitle(select()), first[0]);
-  assert.equal(library.read(id).recent, 500);
+  const prompt = "为国风歌选择两首蓝本，保留曲风和编曲特征。";
+  const id = template(repo, prompt);
+  assert.deepEqual(readLyricBlueprintSettings(repo, id), { count: null, effectiveCount: 2, recent: 0, recentTitles: [] });
+  for (const count of [0, 1, 2, null]) {
+    const saved = saveLyricBlueprintSettings(repo, { id, count });
+    assert.equal(saved.count, count);
+    assert.equal(saved.effectiveCount, count ?? 2);
+    assert.equal(requestedLyricReferenceCount(repo, id, prompt), count ?? 2);
+  }
+  const automatic = template(repo, "按本次主题创作。");
+  assert.equal(readLyricBlueprintSettings(repo, automatic).effectiveCount, null);
+  assert.equal(requestedLyricReferenceCount(repo, null, null), 0);
+  assert.equal(requestedLyricReferenceCount(repo, id, "独立生成，无需借鉴歌曲蓝本。"), 0);
+  assert.throws(() => readLyricBlueprintSettings(repo, randomUUID()), /NOT_FOUND/u);
+  assert.deepEqual(Object.keys(lyricBlueprintSchemas).sort(), ["promptLibrary.blueprints.read", "promptLibrary.blueprints.save"]);
 });
 
-test("两首按曲目滚动记入，多个引擎各使用自己的窗口", t => {
-  const { repo, id, template, library } = setup(t);
-  const other = randomUUID();
-  repo.save("promptTemplates", { ...template, id: other });
-  library.import({ id, text: list(501) });
-  const order = Array.from({ length: 250 }, () => repo.transaction(() => library.select(id, 2))).flatMap(entry => entry.tracks);
-  assert.equal(new Set(order.map(x => x.title)).size, 500);
-  const next = repo.transaction(() => library.select(id, 2)).tracks;
-  assert.equal(next.length, 2);
-  assert.ok(!order.some(item => item.title === next[0].title));
-  assert.equal(next[1].title, order[0].title);
-
-  library.import({ id: other, text: track(600, order[1].title) });
-  assert.equal(selectedTitle(repo.transaction(() => library.select(other, 1))), order[1].title);
-  assert.equal(library.read(id).recent, 500);
-  assert.equal(library.read(other).recent, 1);
+test("参考窗口随作品库重开保留，最近 500 个规范化曲名跨作词入口共享", t => {
+  const root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "rainfall-reference-window-"));
+  const filename = path.join(root.path, "test.sqlite");
+  let repo = new Repository(filename);
+  t.after(() => { repo.close(); root.remove(); });
+  const engine = template(repo, "参考歌曲。");
+  const other = template(repo, "不同风格。");
+  const history = new LyricReferenceHistory(repo);
+  assert.equal(history.accept(engine, "independent", []), true);
+  assert.equal(repo.maybe("settings", "lyric-reference-window:template:" + engine), undefined);
+  for (let index = 1; index <= 500; index++) {
+    assert.equal(history.accept(engine, "job-" + index, ["曲名" + index]), true);
+  }
+  assert.equal(history.accept(engine, "duplicate", ["《曲名１》"]), false);
+  assert.equal(history.accept(other, "different-engine", ["曲名1"]), true);
+  assert.equal(history.accept(engine, "same-job", ["第501首"]), true);
+  assert.equal(history.accept(engine, "same-job", ["第501首"]), true);
+  assert.equal(history.recent(engine).at(0), "曲名2");
+  repo.close();
+  repo = new Repository(filename);
+  assert.equal(readLyricBlueprintSettings(repo, engine).recent, 500);
+  const reopened = new LyricReferenceHistory(repo);
+  assert.deepEqual(reopened.recent("template:" + engine).slice(-2), ["曲名500", "第501首"]);
+  assert.equal(reopened.accept(engine, "job-502", ["曲名1"]), true);
+  assert.equal(reopened.recent(engine).at(-1), "曲名1");
+  assert.deepEqual(reopened.recent(other), ["曲名1"]);
 });
 
-test("重复导入合并同一原曲，候选耗尽时保留空位且不会跨引擎取曲", t => {
-  const { repo, id, library } = setup(t);
-  assert.equal(library.import({ id, text: track(0) + "\n" +
-    track(500, "候选原曲０", "原唱 甲", "https://example.com/track/unique") + "\n" +
-    track(700, "更名曲目", "另一歌手", "https://music.163.com/#/song?id=1") }).candidates, 1);
-  const picked = repo.transaction(() => library.select(id, 2));
-  assert.equal(picked.tracks.length, 1);
-  assert.deepEqual(repo.transaction(() => library.select(id, 1)).tracks, []);
-  assert.equal(library.read(id).recent, 1);
-  assert.equal(library.read(id).available, 0);
-  assert.equal(picked.tracks[0].observedOn, "2026-12-05");
+test("同一响应的多个蓝本一起登记，重名或外层任务失败时保留原窗", t => {
+  const repo = new Repository(":memory:");
+  t.after(() => repo.close());
+  const one = new LyricReferenceHistory(repo), two = new LyricReferenceHistory(repo);
+  assert.equal(one.accept("engine", "first", ["榕树"]), true);
+  assert.equal(two.accept("engine", "second", ["清风", "榕 树"]), false);
+  assert.deepEqual(two.recent("engine"), ["榕树"]);
+  assert.equal(two.accept("engine", "third", ["桂花", "〈桂 花〉"]), false);
+  assert.throws(() => repo.transaction(() => {
+    assert.equal(two.accept("engine", "retry", ["桂花", "清风"]), true);
+    throw Error("保存作词任务失败");
+  }), /保存作词任务失败/u);
+  assert.deepEqual(one.recent("engine"), ["榕树"]);
+  assert.equal(two.accept("engine", "retry", ["桂花", "清风"]), true);
+  assert.deepEqual(one.recent("engine"), ["榕树", "桂花", "清风"]);
 });
 
-function startFixture(repo, id) {
-  const profileId = randomUUID(), artistId = randomUUID(), modelId = "mock-model";
-  repo.save("settings", { id: "api-profile:" + profileId, kind: "text", providerId: "deepseek", label: "测试", modelId,
-    revision: 1, executionEnabled: false, textPricing: {
-      currency: "USD", modelId, inputMicrosPerMillionTokens: 10_000, outputMicrosPerMillionTokens: 10_000,
-      source: "fixture", version: "fixture", responseModelIds: [modelId],
-    } });
-  repo.save("accountLocalArtists", { id: artistId, name: "原创艺人", promptTemplateId: id,
-    defaults: { voice: "instrumental", language: "中文" } });
-  return { id: randomUUID(), mode: "musician", artistId, profileId, profileRevision: 1,
-    inspiration: "", maxRewrites: 0, consent: true };
-}
-
-test("AI作词请求先登记蓝本，再发送已选曲并继续独立拦重名", t => {
-  const { repo, id, library } = setup(t);
-  library.import({ id, text: track(0) + "\n" + track(1) });
-  const service = new LyricWritingService(repo, now);
-  const input = startFixture(repo, id);
-  service.start(input);
-  assert.equal(library.read(id).recent, 0);
-  const request = service.claim(input.id);
-  const prompt = JSON.parse(request.messages[1].content);
-  assert.equal(prompt.referenceTracks.length, 2);
-  assert.match(request.messages[0].content, /referenceTracks/u);
-  assert.doesNotMatch(prompt.promptTemplate, /固定示范曲/u);
-  assert.equal(prompt.titleAvoidance, undefined);
-  const selected = service.read(input.id).blueprint;
-  assert.equal(selected.tracks.length, 2);
-  assert.equal(library.read(id).recent, 2);
-  assert.deepEqual(service.start(input).blueprint, selected);
-  assert.throws(() => service.claim(input.id), /LYRIC_STATE_NOT_READY/u);
-  assert.equal(library.read(id).recent, 2);
-});
-
-test("预算失败会回滚蓝本选择，同一引擎下次和另一作词可继续", t => {
-  const { repo, id, library } = setup(t);
-  library.import({ id, text: track(0) });
-  const service = new LyricWritingService(repo, now);
-  const input = { ...startFixture(repo, id), budgetMicros: 1 };
-  service.start(input);
-  assert.throws(() => service.claim(input.id), /TEXT_BUDGET_INSUFFICIENT/u);
-  assert.equal(library.read(id).recent, 0);
-  const next = { ...input, id: randomUUID(), budgetMicros: undefined };
-  service.start(next);
-  assert.equal(JSON.parse(service.claim(next.id).messages[1].content).referenceTracks.length, 1);
-  const exhausted = { ...next, id: randomUUID() };
-  service.start(exhausted);
-  const request = service.claim(exhausted.id);
-  assert.deepEqual(JSON.parse(request.messages[1].content).referenceTracks, []);
-  assert.match(request.messages[0].content, /为空时跳过模板中的选曲、检索、提炼、分析/u);
-  assert.equal(library.read(id).recent, 1);
-});
-
-test("公开榜累计真实候选，部分来源失败后保留已选记录", async t => {
-  const { repo, id, template, library } = setup(t);
-  const extra = "https://music.163.com/discover/toplist?id=71385702";
-  library.save({ id, count: 2, sources: [sourceUrl, extra] });
-  const snapshotTrack = (n, source) => ({
-    title: "榜单曲目" + n, artist: "原唱甲", trackUrl: "https://music.163.com/song?id=" + n,
-    sourceUrl: source, sourceName: "国风榜", observedOn: "2026-12-05", rank: n,
-  });
-  const first = await library.sync(id, async source => {
-    if (source === extra) throw Error("LYRIC_BLUEPRINT_SOURCE_HTTP_FAILED");
-    return [snapshotTrack(12, source), snapshotTrack(34, source)];
-  });
-  assert.equal(first.candidates, 2);
-  assert.equal(first.failedSources, 1);
-  repo.transaction(() => library.select(id, 1));
-
-  const next = await library.sync(id, async source =>
-    source === extra ? [snapshotTrack(34, source), snapshotTrack(56, source)] : [snapshotTrack(56, source)]);
-  assert.equal(next.candidates, 3);
-  assert.equal(next.available, 2);
-  assert.equal(next.recent, 1);
-  assert.equal(next.failedSources, undefined);
-
-  await assert.rejects(library.sync(id, async () => { throw Error("LYRIC_BLUEPRINT_SOURCE_HTTP_FAILED"); }),
-    /LYRIC_BLUEPRINT_SOURCE_HTTP_FAILED/u);
-  assert.equal(library.read(id).candidates, 3);
-  library.save({ id, count: 2, sources: [extra] });
-  assert.equal(library.read(id).candidates, 2);
-  assert.equal(library.read(id).recent, 1);
-  repo.save("promptTemplates", { ...template, name: "新的提示词名称", revision: 2 });
-  assert.equal(library.read(id).candidates, 2);
-});
-
-test("默认榜单同步后，模板改名仍可继续使用积累的榜单曲目", async t => {
-  const { repo, id, template, library } = setup(t);
-  assert.deepEqual(library.read(id).sources, [sourceUrl]);
-  await library.sync(id, async source => [{
-    title: "国风榜单曲目", artist: "原唱甲", trackUrl: "https://music.163.com/song?id=135",
-    sourceUrl: source, sourceName: "国风榜", observedOn: "2026-12-05",
-  }]);
-  repo.save("promptTemplates", { ...template, name: "改名后的引擎", revision: 2 });
-  assert.equal(library.read(id).available, 1);
-});
-
-test("榜单同步期间修改来源，旧请求的响应不会写入曲库", async t => {
-  const { id, library } = setup(t);
-  const response = Promise.withResolvers();
-  const sync = library.sync(id, () => response.promise);
-  library.save({ id, count: 1, sources: [] });
-  response.resolve([{
-    title: "旧来源曲目", artist: "原唱甲", trackUrl: "https://music.163.com/song?id=135",
-    sourceUrl, sourceName: "国风榜", observedOn: "2026-12-05",
-  }]);
-  await assert.rejects(sync, /LYRIC_BLUEPRINT_CONFIG_CHANGED/u);
-  library.save({ id, count: 1, sources: [sourceUrl] });
-  assert.equal(library.read(id).candidates, 0);
-});
-
-test("支持带引号的 CSV 和 UTF-8 BOM，导入错误保持曲库原样", t => {
-  const { id, library } = setup(t);
-  const csv = '\uFEFF歌名,歌手,歌曲链接,来源链接,来源名称,风格笔记\r\n' +
-    '"一个,带逗号的题名",原唱甲,https://music.163.com/song?id=29,' + sourceUrl + ',"榜单,甲","风格""甲"""';
-  assert.equal(library.import({ id, text: csv }).candidates, 1);
-  assert.throws(() => library.import({ id, text: track(8) + "\n无效行" }), /LYRIC_BLUEPRINT_IMPORT_INVALID/u);
-  assert.equal(library.read(id).candidates, 1);
-});
-
-test("同曲跨来源合并后，已见链接和旧歌名作为别名继续参与查重", t => {
-  const { repo, id, library } = setup(t);
-  const alternateUrl = "https://example.com/song/1";
-  library.import({ id, text: track(0) + "\n" + track(1, "候选原曲0", "原唱甲", alternateUrl) });
-  assert.equal(library.read(id).candidates, 1);
-  library.import({ id, text: track(2, "候选原曲现场版", "原唱甲", alternateUrl) + "\n" +
-    track(3, "候选原曲现场版", "原唱甲", "https://example.com/song/2") });
-  assert.equal(library.read(id).candidates, 1);
-  assert.equal(repo.transaction(() => library.select(id, 2)).tracks.length, 1);
-});
-
-test("新增同曲证据可合并已登记的两条来源并保留两次选用顺序", t => {
-  const { repo, id, library } = setup(t);
-  const alternateUrl = "https://example.com/song/1";
-  library.import({ id, text: track(0) + "\n" + track(1, "当时用的别名", "原唱甲", alternateUrl) });
-  const original = repo.transaction(() => library.select(id, 2));
-  assert.equal(original.tracks.length, 2);
-  // This source now reports the same title and artist as the first platform.
-  assert.equal(library.import({ id, text: track(1, "候选原曲0", "原唱甲", alternateUrl) }).candidates, 1);
-  assert.equal(library.read(id).recent, 2);
-  assert.equal(library.read(id).available, 0);
-  assert.deepEqual(repo.transaction(() => library.select(id, 1)).tracks, []);
-});
-
-test("自动模式尊重不参考歌曲的模板，保留非歌曲创作约束", t => {
-  const { repo, id, template, library } = setup(t);
-  repo.save("promptTemplates", { ...template, content: "不得参考歌曲，所有意象只取自《诗经》。" });
-  library.import({ id, text: track(0) });
-  const service = new LyricWritingService(repo, now);
-  const input = startFixture(repo, id);
-  service.start(input);
-  const brief = JSON.parse(service.claim(input.id).messages[1].content);
-  assert.equal(brief.referenceTracks, undefined);
-  assert.match(brief.promptTemplate, /《诗经》/u);
-  assert.equal(library.read(id).recent, 0);
-});
-
-test("识别 Markdown 蓝本数量并移除曲名范例，保留原有意象指令和黑名单", t => {
-  const { repo, id, template, library } = setup(t);
-  repo.save("promptTemplates", { ...template, content: [
-    "随机抽取 **2** 首蓝本。",
-    "### 风格描述示例（以《固定甲》与《固定乙》为蓝本时）",
-    "蓝本：《固定甲》（某人） + 《固定乙》（某人）。",
-    "参考歌曲：《样曲》，固定副歌原样保留《潮水回到桥下》。",
-    "DJ慢摇男性歌手的女声采样必须保留。",
-    "| 蓝本歌曲 | 主题 |",
-    "| 《表格固定曲》 | 温柔 |",
-    "所有意象只取自《诗经》。",
-    "永久黑名单：《固定禁用曲》及其所有版本。",
-  ].join("\n") });
-  library.import({ id, text: [track(0, "固定禁用曲"), track(1, "固定禁用曲DJ版"), track(2), track(3)].join("\n") });
-  assert.equal(library.read(id).effectiveCount, 2);
-  assert.equal(library.read(id).available, 2);
-  const service = new LyricWritingService(repo, now);
-  const input = startFixture(repo, id);
-  service.start(input);
-  const brief = JSON.parse(service.claim(input.id).messages[1].content);
-  assert.equal(brief.referenceTracks.length, 2);
-  assert.ok(brief.referenceTracks.every(track => !track.title.includes("固定禁用曲")));
-  assert.match(brief.promptTemplate, /《诗经》/u);
-  assert.match(brief.promptTemplate, /固定副歌原样保留《潮水回到桥下》/u);
-  assert.match(brief.promptTemplate, /DJ慢摇男性歌手的女声采样必须保留/u);
-  assert.match(brief.promptTemplate, /《固定禁用曲》/u);
-  assert.doesNotMatch(brief.promptTemplate, /固定甲|固定乙|表格固定曲/u);
+test("旧蓝本迁移只读已使用记录，保留最近展示名并排除重复", t => {
+  const repo = new Repository(":memory:");
+  t.after(() => repo.close());
+  const engine = template(repo, "借鉴蓝本。");
+  const other = template(repo, "另一个引擎。");
+  const saved = { id: "doubao-lyrics:blueprints:" + engine, sequence: 2, names: ["历史蓝本", "老桥"] };
+  repo.save("settings", saved);
+  repo.db.exec("CREATE TABLE lyric_blueprint_usage(sequence INTEGER PRIMARY KEY, engineId TEXT, trackId INTEGER);" +
+    "CREATE INDEX history_by_engine ON lyric_blueprint_usage(engineId, sequence DESC);" +
+    "CREATE TABLE lyric_blueprint_evidence(trackId INTEGER, imported INTEGER, data TEXT)");
+  const use = repo.db.prepare("INSERT INTO lyric_blueprint_usage VALUES (?,?,?)");
+  const evidence = repo.db.prepare("INSERT INTO lyric_blueprint_evidence VALUES (?,1,?)");
+  for (const [trackId, title] of [
+    [1, "已记账淘汰记录"], [2, "老桥"], [3, "《老 桥》"], [4, "近期蓝本"], [5, "从未使用的候选"], [6, "独立引擎曲"],
+  ]) evidence.run(trackId, JSON.stringify({ title }));
+  for (const sequence of [1, 2, 3, 4]) use.run(sequence, engine, sequence);
+  use.run(6, other, 6);
+  const history = new LyricReferenceHistory(repo);
+  assert.deepEqual(history.recent(engine), ["历史蓝本", "《老 桥》", "近期蓝本"]);
+  assert.equal(history.accept(engine, "result", ["新蓝本"]), true);
+  assert.deepEqual(readLyricBlueprintSettings(repo, engine).recentTitles, ["历史蓝本", "《老 桥》", "近期蓝本", "新蓝本"]);
+  assert.deepEqual(history.recent(other), ["独立引擎曲"]);
+  assert.deepEqual(repo.get("settings", saved.id), saved);
 });

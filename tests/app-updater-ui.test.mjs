@@ -23,7 +23,7 @@ test("Configuration Center reports a stalled update and continues observing the 
   let status = { ...initial, state: "idle" }, checks = 0, installs = 0;
   await page.exposeFunction("studioCall", method => {
     if (method === "runtime") return ok({});
-    if (method === "snapshot") return ok({ mode: "production", revisionToken: "fixture", accounts: [], artists: [],
+    if (method === "snapshot" || method === "snapshot.workspace") return ok({ mode: "production", revisionToken: "fixture", accounts: [], artists: [],
       accountLocalArtists: [], works: [], assets: [], series: [], exceptions: [], resources: { finished: 0, cost: {}, candidate: {} } });
     if (method === "snapshot.revision") return ok({ revisionToken: "fixture" });
     if (method === "appUpdate.status") return ok(status);

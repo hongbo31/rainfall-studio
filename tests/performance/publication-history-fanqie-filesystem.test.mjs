@@ -130,6 +130,17 @@ test("Fanqie upload history reuses a validated directory snapshot on unchanged r
   assert.equal(uploadFolderReads, 1, "periodic freshness verification must enumerate the upload directory once");
   assert.equal(uploadFileReads, 0, "unchanged files must reuse parsed JSON after metadata verification");
   assert.ok(revalidationMs < 350, `3,000-record periodic revalidation ${revalidationMs.toFixed(2)}ms exceeded 350ms`);
+  const mappingPhases = [];
+  const recordPhaseDuration = studio.recordCorePerformancePhaseDuration.bind(studio);
+  t.mock.method(studio, "recordCorePerformancePhaseDuration", (name, durationMs, count) => {
+    mappingPhases.push({ name, durationMs, count });
+    return recordPhaseDuration(name, durationMs, count);
+  });
+  const history = await readPublicationHistory(studio, { platform: "fanqie" });
+  assert.equal(history.total, 3_000);
+  assert.equal(history.rows.length, 50);
+  assert.ok(mappingPhases.some(phase => phase.name === "publish.history.fanqie-files-map-yield" && phase.count > 0),
+    "large Fanqie mapping must release the Core event loop between slices");
   const workMs = name => metric(name)?.durationMs.toFixed(2) ?? "not sampled";
   t.diagnostic(`3,000 Fanqie files: cold ${coldMs.toFixed(2)}ms (lstat work ${workMs("file-lstat-work")}ms, content read ${workMs("file-content-read-work")}ms, JSON parse ${workMs("file-json-parse-work")}ms, schema ${workMs("file-schema-validation-work")}ms; per-file work is summed across bounded workers), warm P95 ${p95Ms.toFixed(2)}ms (0 file stats/reads), 30s revalidation ${revalidationMs.toFixed(2)}ms (3,000 stats, 0 content reads)`);
 });
@@ -170,7 +181,9 @@ test("legacy Fanqie prompt metadata checks each batch path once per read and pre
     ({ id: ids[index], singer, folder: `Synthetic_${singer}_${engine}` });
   write(first, { tracks: [track(0, "OtherSinger", "Other"), track(0, "First"), track(0, "Duplicate")] });
   write(second, { items: [track(0, "Later"), track(1, "Fallback")] });
-  const candidates = [first, second, third].map(file => file.toLowerCase());
+  const canonicalDirectory = fs.realpathSync.native(directory);
+  const candidates = [first, second, third]
+    .map(file => path.join(canonicalDirectory, path.relative(directory, file)).toLowerCase());
   const checks = [];
   const original = fs.promises.lstat;
   t.mock.method(fs.promises, "lstat", function (file, ...options) {
@@ -201,6 +214,7 @@ test("legacy Fanqie prompt metadata checks each batch path once per read and pre
 test("cold Fanqie history reports cumulative file work that exceeds Core process uptime", async t => {
   const count = 8;
   const { dataRoot, uploads } = legacyReceipts(t, count);
+  const canonicalUploads = fs.realpathSync.native(uploads);
   const traceId = "2d897173-2fd7-443b-8777-476e6a5a017f";
   let clock = 10;
   t.mock.method(performance, "now", () => clock);
@@ -209,7 +223,7 @@ test("cold Fanqie history reports cumulative file work that exceeds Core process
   let finishBatch;
   const batch = new Promise(resolve => { finishBatch = resolve; });
   t.mock.method(fs.promises, "readFile", async function (file, ...options) {
-    if (file.toLowerCase().startsWith(uploads.toLowerCase() + path.sep) && ++pending === count) {
+    if (file.toLowerCase().startsWith(canonicalUploads.toLowerCase() + path.sep) && ++pending === count) {
       clock += 20;
       finishBatch();
     }

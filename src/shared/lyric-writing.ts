@@ -1,13 +1,21 @@
+import type { LyricBlueprintSelection } from "./lyric-blueprints";
 import { z } from "zod";
 import type { TextPricing } from "./api-profiles";
 import { songTypeSchema, type SongType } from "./local-artist";
 import { MiguCreationRevisionSchema, type MiguCreationSnapshot } from "./migu";
 import { PlatformTargetSchema } from "./platform-config";
-import { promptContentLength, promptContentLimit } from "./prompt-library";
+import { QishuiStudioSettingsSchema } from "./qishui";
 
 export const defaultLyricTargetScore = 90;
 export const legacyLyricTargetScore = 95;
 export const lyricRewriteLimit = 10;
+export const lyricNoveltyRetryLimit = 2;
+export const lyricPhaseRequestLimit = { generate: 3, score: 2, title: 3 } as const;
+
+export function lyricWritingRequestLimit(hasLyrics: boolean) {
+  return lyricPhaseRequestLimit.generate + lyricPhaseRequestLimit.title + (hasLyrics ? lyricPhaseRequestLimit.score : 0);
+}
+
 export const lyricTitleLimit = 40;
 export const lyricStyleLimit = 1_000;
 export const lyricInspirationLimit = 4_000;
@@ -25,7 +33,7 @@ export const LyricStartFieldsSchema = id.extend({
   followDefault: z.boolean().optional(),
   budgetMicros: z.number().int().positive().max(1_000_000_000_000).optional(),
   targetScore: LyricScoreSchema.optional(),
-  maxRewrites: z.number().int().min(0).max(lyricRewriteLimit),
+  maxRewrites: z.number().int().min(0).max(lyricRewriteLimit).optional(),
   consent: z.literal(true),
 });
 export const LyricStartSchema = LyricStartFieldsSchema.refine(input => input.mode === "inspiration" ? !!input.inspiration && !input.artistId : !!input.artistId);
@@ -41,12 +49,19 @@ export const LyricMiguStartSchema = LyricStartFieldsSchema.pick({
   id: true, mode: true, profileId: true, profileRevision: true, followDefault: true,
   budgetMicros: true, targetScore: true, maxRewrites: true, consent: true,
 }).extend(MiguCreationRevisionSchema.shape);
-export const LyricSuggestSchema = id.extend({ requestId: z.uuid(), consent: z.literal(true) });
+export const LyricQishuiStartSchema = LyricStartFieldsSchema.pick({
+  id: true, mode: true, profileId: true, profileRevision: true, followDefault: true,
+  budgetMicros: true, targetScore: true, maxRewrites: true, consent: true,
+}).extend({
+  qishuiSettings: QishuiStudioSettingsSchema,
+  promptTemplateRevision: z.number().int().positive(),
+});
 export const LyricRetryTitleSchema = id.extend({ consent: z.literal(true) });
 export const lyricWritingSchemas = {
   "lyricWriting.start": LyricStartSchema,
   "lyricWriting.startInspiration": LyricInspirationStartSchema,
   "lyricWriting.startMigu": LyricMiguStartSchema,
+  "lyricWriting.startQishui": LyricQishuiStartSchema,
   "lyricWriting.list": z.strictObject({
     limit: z.number().int().min(1).max(100).optional(),
     cursor: z.strictObject({ createdAt: z.string().min(1).max(80), table: z.enum(["lyricJobs", "inspirationJobs"]), rowId: z.number().int().positive() }).nullable().optional(),
@@ -54,7 +69,6 @@ export const lyricWritingSchemas = {
   "lyricWriting.read": id,
   "lyricWriting.stop": id,
   "lyricWriting.retryTitle": LyricRetryTitleSchema,
-  "lyricWriting.suggest": LyricSuggestSchema,
 };
 
 export const lyricTitleSchema = z.string().transform(value => {
@@ -64,27 +78,7 @@ export const lyricTitleSchema = z.string().transform(value => {
   const parts = text.match(/\p{L}[\p{Mn}\p{Mc}]*|\p{Nd}/gu) ?? [];
   return parts.join("");
 }).pipe(z.string().min(1).max(lyricTitleLimit));
-const lyrics = z.string().trim().min(1).max(20_000);
 export const comparableLyricTitle = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{Nd}]/gu, "");
-const songDescription = {
-  title: lyricTitleSchema, alternateTitle: lyricTitleSchema, style: z.string().trim().min(1).transform(limitLyricStyle),
-};
-function distinctTitles(draft: { title: string; alternateTitle: string }) {
-  const main = comparableLyricTitle(draft.title), alternate = comparableLyricTitle(draft.alternateTitle);
-  return !!main && !!alternate && main !== alternate;
-}
-export const LyricGeneratedInstrumentalDraftSchema = z.object(songDescription);
-export const LyricGeneratedInspirationDraftSchema = z.strictObject({
-  title: lyricTitleSchema, alternateTitle: lyricTitleSchema, inspiration: z.string().trim().min(1).max(lyricInspirationLimit),
-});
-export const LyricGeneratedDraftSchema = z.strictObject({
-  ...songDescription, language: z.string().trim().min(1).max(200), lyrics,
-  creativeSummary: z.string().trim().min(1).max(1500).optional(),
-});
-export const InstrumentalLyricDraftSchema = LyricGeneratedInstrumentalDraftSchema.refine(distinctTitles);
-export const LyricInspirationDraftSchema = LyricGeneratedInspirationDraftSchema.refine(distinctTitles);
-export const LyricDraftSchema = LyricGeneratedDraftSchema.refine(distinctTitles);
-export const LyricRewriteSchema = z.strictObject({ lyrics, creativeSummary: z.string().trim().min(1).max(1500).optional() });
 export const lyricCriterionMaxScore = 20;
 const criterionScore = z.number().int().min(0).max(lyricCriterionMaxScore);
 const lyricRubric = z.strictObject({
@@ -103,15 +97,21 @@ export const lyricReviewCriteria = {
 } satisfies Record<keyof z.infer<typeof lyricRubric>, string>;
 export const LyricReviewSchema = z.strictObject({
   revisionId: z.uuid(), score: LyricScoreSchema, languageMatches: z.boolean(),
-  findings: z.array(z.string().trim().min(1).max(1_000)).min(1).max(12),
+  findings: z.array(z.string().trim().min(1).max(1_000)).max(12),
   rubric: lyricRubric.optional(),
 });
-export const LyricPromptSchema = z.strictObject({
-  prompt: z.string().trim().min(1).refine(text => promptContentLength(text) <= promptContentLimit),
-});
-
-export type LyricVersion = z.infer<typeof InstrumentalLyricDraftSchema> & Partial<Pick<z.infer<typeof LyricDraftSchema>, "lyrics" | "language" | "creativeSummary">> & {
+export type LyricWritingDraft = {
+  style: string;
+  lyrics?: string;
+  language?: string;
+  referenceTheme?: string;
+  review?: { analysis: string; score: number; styleMatches?: boolean; themeMatches?: boolean };
+};
+export type LyricVersion = Omit<LyricWritingDraft, "review"> & {
   id: string;
+  title: string;
+  alternateTitle: string;
+  creativeSummary?: string;
   rewriteNumber?: number;
   review: z.infer<typeof LyricReviewSchema> | null;
   reviewIssue?: LyricReviewIssue;
@@ -128,20 +128,46 @@ export type LyricTextIssue = {
   operationId?: string;
   transport?: { stage: "preflight" | "connected" | "dispatch_allowed" | "write_finished" | "response_headers" | "response_complete"; elapsedMs: number };
 };
+export type LyricProviderRequestLog = {
+  operationId: string;
+  providerId: "deepseek";
+  phase: LyricJob["phase"];
+  modelId: string;
+  maxOutputTokens: number;
+  requestOptions: { thinking: "disabled"; responseFormat: "json_object"; stream: false };
+  messages: Array<{ role: "system" | "user"; content: string }>;
+  status: "prepared" | "sent" | "not_sent" | "unknown";
+  createdAt: string;
+  updatedAt: string;
+  httpStatus?: number | null;
+  providerRequestId?: string | null;
+  reason?: string | null;
+  transportStage?: "preflight" | "connected" | "dispatch_allowed" | "write_finished" | "response_headers" | "response_complete";
+};
 
 export function canResumeLyricResponse(reason: string | null | undefined) {
   return reason === "TEXT_RESPONSE_METADATA_INVALID" || reason === "TEXT_OUTPUT_TRUNCATED" ||
     reason === "TEXT_OUTPUT_INTERRUPTED" || reason === "TEXT_RESPONSE_RECEIPT_MISSING" ||
     reason === "TEXT_CONTENT_INVALID" || reason === "LYRIC_RESULT_INVALID" ||
     reason === "LYRIC_REVIEW_RETRY_EXHAUSTED" || reason === "LYRIC_REVIEW_RETRY_BUDGET_INSUFFICIENT" ||
-    reason === "LYRIC_TITLE_DUPLICATE_EXHAUSTED" || reason === "LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT";
+    reason === "LYRIC_TITLE_DUPLICATE_EXHAUSTED" || reason === "LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT" ||
+    reason === "LYRIC_BLUEPRINT_DUPLICATE" || reason === "LYRIC_BLUEPRINT_INVALID" || reason === "LYRIC_BLUEPRINT_SAME_RESPONSE" ||
+    reason === "LYRIC_REVIEW_RESPONSE_INVALID" || reason === "LYRIC_STYLE_OR_THEME_MISMATCH" ||
+    reason === "LYRIC_PIPELINE_RESTART_REQUIRED";
 }
 
 export type LyricJob = {
   id: string;
   kind?: "inspiration";
-  inspirationResult?: z.infer<typeof LyricInspirationDraftSchema> & {
+  pipelineVersion?: 1;
+  referenceTitles?: string[];
+  referenceIssue?: { kind: "recent" | "same_response"; titles: string[] };
+  draft?: LyricWritingDraft;
+  inspirationResult?: {
     id: string;
+    title: string;
+    alternateTitle: string;
+    inspiration: string;
     review: z.infer<typeof LyricReviewSchema> | null;
   };
   profileId: string;
@@ -151,14 +177,26 @@ export type LyricJob = {
   currency: TextPricing["currency"];
   musicianName: string | null;
   templateName: string | null;
+  similarityIssue?: {
+    referenceTitle: string;
+    matchedLines: string[];
+    confidence?: "high" | "advisory";
+    matchType?: "single-line" | "adjacent-lines";
+    referenceCreativeSummary?: string;
+    resolved?: boolean;
+  };
+  noveltyAttempts?: number;
+  noveltyRetryPending?: true;
+  blueprint?: LyricBlueprintSelection;
   miguCreation?: Pick<MiguCreationSnapshot, "accountId" | "templateId" | "templateRevision" | "templateName" | "language" | "genres" | "instrumental">;
+  qishuiCreation?: { accountId: string; songType: SongType; voice: "male" | "female" };
   inspiration: string;
   songType?: SongType;
   versions: LyricVersion[];
   currentVersionId?: string;
   targetScore?: number;
   resultVersionId?: string;
-  phase: "generate" | "score" | "rewrite" | "prompt";
+  phase: "generate" | "score" | "title" | "rewrite" | "prompt";
   titleRepairPending?: true;
   titleRepaired?: true;
   planManaged?: true;
@@ -166,6 +204,7 @@ export type LyricJob = {
   reason: string | null;
   reviewIssue?: LyricReviewIssue;
   textIssue?: LyricTextIssue;
+  requestLogs?: LyricProviderRequestLog[];
   operationId: string | null;
   stopRequested: boolean;
   maxRewrites: number;
@@ -209,7 +248,7 @@ export function highestScoredLyricVersion(versions: LyricVersion[]) {
   let best: LyricVersion | undefined;
   for (const version of versions) {
     const review = version.review;
-    if (!review) continue;
+    if (!review || !review.languageMatches || review.revisionId !== version.id || !version.lyrics) continue;
     if (!best?.review || review.score > best.review.score ||
       (review.score === best.review.score && (review.languageMatches || !best.review.languageMatches))) best = version;
   }

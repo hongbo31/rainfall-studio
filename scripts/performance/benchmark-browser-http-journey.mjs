@@ -19,12 +19,16 @@ import { exerciseMaterialsExport, materialsExportCoverage, readMaterialsExportSt
 import { backupExportCoverage, exerciseBackupExport, recordBackupExportTelemetry } from "./backup-export-journey.mjs";
 import { backupRestoreCoverage, exerciseBackupRestore, recordBackupRestoreTelemetry } from "./backup-restore-journey.mjs";
 import { exerciseResourceLedger } from "./resource-ledger-journey.mjs";
+import { exerciseCoverInbox } from "./cover-inbox-journey.mjs";
+import { exerciseInboxReceiptHistory } from "./inbox-receipt-journey.mjs";
+import { captureIndexMigrationWarnings, measureSchedulerHistory } from "./scheduler-history-gate.mjs";
 import {
   cleanupElectronFixture, createOfflineRoot, prepareElectronApp, readTelemetry, seedSyntheticWorkspace, transition,
 } from "./benchmark-electron-journey.mjs";
 
 const urlPrefix = "RAINFALL_BROWSER_URL=";
 const budgetsMs = { firstVisitMs: 2000, warmP95Ms: 1000 };
+const publicationHistoryColdBudgetMs = 2_000;
 const taskProgressBudgetMs = 1500;
 const pageSize = 50;
 const warmSamples = 20;
@@ -148,6 +152,9 @@ async function benchmark() {
   const taskHistory = process.argv.includes("--task-history");
   const taskStatus = process.argv.includes("--task-status-filter");
   const planHistory = process.argv.includes("--plan-history");
+  const idleCenterPoll = process.argv.includes("--idle-center-poll");
+  const activeStatusPoll = process.argv.includes("--active-status-poll");
+  assert.ok(!activeStatusPoll || taskControls, "--active-status-poll requires --task-controls");
   const workAudioExport = process.argv.includes("--work-audio-export");
   const seedAudio = workAudioExport || process.argv.includes("--seed-work-audio-export");
   const materialsExport = process.argv.includes("--materials-export");
@@ -160,6 +167,14 @@ async function benchmark() {
   const seedRestore = backupRestore || process.argv.includes("--seed-backup-restore");
   const measureBackupRestoreBaseline = process.argv.includes("--measure-backup-restore-baseline");
   const resourceLedger = process.argv.includes("--resource-ledger");
+  const coverInbox = process.argv.includes("--cover-inbox");
+  const inboxReceipts = process.argv.includes("--inbox-receipts");
+  const schedulerHistory = process.argv.includes("--scheduler-history");
+  const schedulerDiagnosticTimeoutMs = argument("scheduler-diagnostic-timeout-ms") === undefined ? undefined
+    : Number(argument("scheduler-diagnostic-timeout-ms"));
+  assert.ok(schedulerDiagnosticTimeoutMs === undefined || schedulerHistory && Number.isInteger(schedulerDiagnosticTimeoutMs) &&
+    schedulerDiagnosticTimeoutMs >= 1_000 && schedulerDiagnosticTimeoutMs <= 90_000,
+  "--scheduler-diagnostic-timeout-ms requires --scheduler-history and a 1000-90000ms budget");
   assert.ok(!measureMaterialsExportBaseline || materialsExport, "--measure-materials-export-baseline requires --materials-export");
   assert.ok(!measureBackupExportBaseline || backupExport, "--measure-backup-export-baseline requires --backup-export");
   assert.ok(!seedBackup || !planHistory, "run backup and Plan Center media-range probes in separate fixtures");
@@ -171,15 +186,19 @@ async function benchmark() {
   let phase = "seed";
   try {
     const seedStarted = performance.now();
-    const { controls, history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture, backupRestoreFixture, resourceLedgerFixture } = await seedSyntheticWorkspace(path.join(buildRoot, "core.cjs"), dataRoot, projectRoot, "unique", rows,
+    const { controls, history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture,
+      backupRestoreFixture, resourceLedgerFixture, coverInboxFixture, inboxReceiptsFixture, schedulerHistoryFixture } = await seedSyntheticWorkspace(path.join(buildRoot, "core.cjs"), dataRoot, projectRoot, "unique", rows,
       { taskControls, taskHistory, taskStatus, planHistory, workAudioExport: seedAudio, materialsExport: seedMaterials,
-        backupExport: seedBackup, backupRestore: seedRestore, resourceLedger });
+        backupExport: seedBackup, backupRestore: seedRestore, resourceLedger, coverInbox, inboxReceipts, schedulerHistory });
     const seedDurationMs = Number((performance.now() - seedStarted).toFixed(1));
     artifacts = prepareElectronApp(buildRoot, dataRoot, projectRoot);
+    if (schedulerHistory) artifacts.env.RAINFALL_PERF_TRACE_COLD_TICK = "1";
     phase = "launch local Browser host";
+    const startedAt = new Date().toISOString();
     host = spawn(artifacts.electronExecutable,
       [buildRoot, "--rainfall-browser", "--rainfall-browser-no-open", "--rainfall-browser-fresh", "--rainfall-data-root", dataRoot],
       { cwd: buildRoot, env: artifacts.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const indexMigrationWarnings = schedulerHistory ? captureIndexMigrationWarnings(host.stderr) : [];
     hostClosed = new Promise(resolve => host.once("close", resolve));
     host.on("error", () => host.stdout?.destroy());
     host.stderr.resume();
@@ -198,9 +217,35 @@ async function benchmark() {
     const page = await context.newPage();
     page.setDefaultTimeout(20_000);
     await page.goto(url.href, { waitUntil: "domcontentloaded" });
+    if (schedulerHistory) {
+      phase = "measure Core scheduler history ticks";
+      const gate = await measureSchedulerHistory({ dataRoot, startedAt, readTelemetry, expectedRows: rows,
+        sampleTimeoutMs: schedulerDiagnosticTimeoutMs });
+      const report = { schema: "rainfall.scheduler-history-performance.v1", host: "browser-http",
+        runtime: { headlessChromium: true, authenticatedLocalHttp: true, coreUtilityProcess: true, offlineAcceptance: true },
+        ...gate, fixture: { scale, seedDurationMs, expected: gate.fixture, actual: schedulerHistoryFixture,
+          productionPlanOwnership: "managedByPlanCenter", productionPlansEnabled: false },
+        indexMigrationWarnings };
+      fs.writeFileSync(path.resolve(output), JSON.stringify(report, null, 2) + "\n", { flag: "wx" });
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+      if (!report.passed) process.exitCode = 1;
+      return;
+    }
+    phase = "read cold publication history";
+    const publicationHistoryColdBrowserMs = await page.evaluate(async ({ expectedTotal, expectedPageSize }) => {
+      const started = performance.now();
+      const result = await window.rainfall.call("publish.history", { page: 1, fresh: true });
+      if (!result?.ok || result.value?.total !== expectedTotal || result.value?.rows?.length !== expectedPageSize)
+        throw Error("BROWSER_PERF_PUBLICATION_HISTORY_COLD_FIXTURE_INVALID");
+      return performance.now() - started;
+    }, { expectedTotal: rows * 3, expectedPageSize: pageSize });
     let workAudioExportProbe, materialsExportProbe, backupExportProbe, backupRestoreProbe;
     phase = "read seeded resource balances";
     const resourceLedgerProbe = resourceLedgerFixture && await exerciseResourceLedger(page, resourceLedgerFixture);
+    phase = "read dashboards during cover discovery";
+    const coverInboxProbe = coverInboxFixture && await exerciseCoverInbox(page, coverInboxFixture, (...times) => readTelemetry(dataRoot, ...times));
+    phase = "read dashboards during inbox receipt verification";
+    const inboxReceiptsProbe = inboxReceiptsFixture && await exerciseInboxReceiptHistory(page, inboxReceiptsFixture, (...times) => readTelemetry(dataRoot, ...times));
     if (workAudioExport) {
       phase = "exercise authenticated audio export";
       const networkBefore = blockedRemoteRequests;
@@ -298,6 +343,38 @@ async function benchmark() {
         await name.evaluate(button => button.click());
       }
     }
+    const idleCenterPollProbe = [];
+    if (idleCenterPoll) {
+      for (const probe of probes) {
+        phase = `observe idle ${probe.name} Browser RPCs`;
+        await transition(page, probe.title, probe.selector, pageSize, false);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const before = await page.evaluate(async () => {
+            const result = await window.rainfall.call("snapshot.revision", {});
+            if (!result.ok) throw Error("IDLE_REVISION_READ_FAILED");
+            return result.value;
+          });
+          const methods = [];
+          const observe = request => {
+            if (request.url() !== url.origin + "/rpc") return;
+            const input = request.postDataJSON();
+            if (input?.channel === "rainfall:call") methods.push(input.args?.[0]);
+          };
+          page.on("request", observe);
+          try { await delay(5_200); }
+          finally { page.off("request", observe); }
+          const after = await page.evaluate(async () => {
+            const result = await window.rainfall.call("snapshot.revision", {});
+            if (!result.ok) throw Error("IDLE_REVISION_READ_FAILED");
+            return result.value;
+          });
+          const measured = { center: probe.name, revisionStable: before === after,
+            revisionProbes: methods.filter(method => method === "snapshot.revision").length,
+            fullPageReads: methods.filter(method => method === probe.method).length };
+          if (measured.revisionStable || attempt === 1) { idleCenterPollProbe.push(measured); break; }
+        }
+      }
+    }
     let pickerProbe;
     if (planPicker) {
       phase = "exercise the task editor plan picker";
@@ -370,6 +447,30 @@ async function benchmark() {
       taskStatusProbe.whileRunning = await exerciseStatus();
       phase = "stop concurrent synthetic tasks";
     } : undefined) : null;
+    let activeStatusPollProbe;
+    if (activeStatusPoll) {
+      phase = "observe externally changed task status";
+      await transition(page, "任务中心", probes[1].selector, pageSize, false);
+      const controlled = controls[0];
+      const row = page.locator(".publication-task-row").filter({
+        has: page.getByRole("button", { name: controlled.title, exact: true }),
+      });
+      await row.getByRole("button", { name: "立即执行", exact: true }).waitFor({ state: "visible" });
+      await waitForRpc(page, url.origin, "snapshot.revision");
+      const startResult = await page.evaluate(id => window.rainfall.call("publicationTasks.start", {
+        id, expectedRevision: 1, requestId: crypto.randomUUID(),
+      }), controlled.id);
+      assert.equal(startResult.ok, true, "external task start was rejected");
+      let startedAt = performance.now();
+      await row.getByRole("button", { name: "停止", exact: true }).waitFor({ state: "visible", timeout: 3_000 });
+      const startVisibleMs = Number((performance.now() - startedAt).toFixed(1));
+      const stopResult = await page.evaluate(id => window.rainfall.call("publicationTasks.stop", { id }), controlled.id);
+      assert.equal(stopResult.ok, true, "external task stop was rejected");
+      startedAt = performance.now();
+      await row.getByRole("button", { name: "立即执行", exact: true }).waitFor({ state: "visible", timeout: 3_000 });
+      const stopVisibleMs = Number((performance.now() - startedAt).toFixed(1));
+      activeStatusPollProbe = { startVisibleMs, stopVisibleMs, budgetMs: 2_000 };
+    }
     let planHistoryProbe, mediaRangeProbe;
     if (planHistory) {
       phase = "exercise authenticated media ranges";
@@ -441,10 +542,20 @@ async function benchmark() {
     const failures = Object.entries(timings).flatMap(([name, measured]) =>
       Object.entries(budgetsMs).flatMap(([metric, budget]) =>
         measured[metric] > budget ? [{ name, metric, measured: measured[metric], budget }] : []));
+    if (publicationHistoryColdBrowserMs > publicationHistoryColdBudgetMs)
+      failures.push({ name: "publicationHistory", metric: "coldBrowserMs", measured: publicationHistoryColdBrowserMs,
+        budget: publicationHistoryColdBudgetMs });
     if (taskProgressMs > taskProgressBudgetMs) {
       failures.push({ name: "tasks", metric: "expandProgressMs", measured: taskProgressMs, budget: taskProgressBudgetMs });
     }
     if (controlProbe) failures.push(...controlProbe.failures);
+    if (activeStatusPollProbe) for (const [name, durationMs] of Object.entries(activeStatusPollProbe).filter(([name]) => name.endsWith("VisibleMs")))
+      if (durationMs > activeStatusPollProbe.budgetMs)
+        failures.push({ name: "taskStatus", metric: name, measured: durationMs, budget: activeStatusPollProbe.budgetMs });
+    for (const probe of idleCenterPollProbe) {
+      if (!probe.revisionStable || probe.revisionProbes < 1 || probe.fullPageReads !== 0)
+        failures.push({ name: probe.center, metric: "idleCenterPoll", measured: probe, budget: "stable revision, at least one probe, zero full page reads" });
+    }
     if (pickerProbe) failures.push(...pickerProbe.failures);
     if (taskHistoryProbe) failures.push(...taskHistoryProbe.failures);
     if (mediaRangeProbe) failures.push(...mediaRangeProbe.failures);
@@ -453,6 +564,8 @@ async function benchmark() {
     if (backupExportProbe) failures.push(...backupExportProbe.failures);
     if (backupRestoreProbe) failures.push(...backupRestoreProbe.failures);
     if (resourceLedgerProbe) failures.push(...resourceLedgerProbe.failures);
+    if (coverInboxProbe) failures.push(...coverInboxProbe.failures);
+    if (inboxReceiptsProbe) failures.push(...inboxReceiptsProbe.failures);
     if (planHistoryProbe) failures.push(...planHistoryProbe.failures);
     if (taskStatusProbe) {
       failures.push(...taskStatusProbe.failures);
@@ -465,12 +578,13 @@ async function benchmark() {
         ...planHistoryFixtureCoverage(planHistoryFixture),
         ...(workAudioExportFixture ? { workAudioExportBytes: workAudioExportFixture.bytes, workAudioExportSha256: workAudioExportFixture.sha256 } : {}),
         ...materialsExportCoverage(materialsExportFixture), ...backupExportCoverage(backupExportFixture), ...backupRestoreCoverage(backupRestoreFixture) },
-      verifiedReadMethods: [...probes.map(probe => probe.method), "publicationTasks.progress",
+      verifiedReadMethods: [...probes.map(probe => probe.method), "publicationTasks.progress", "publish.history",
         ...(pickerProbe ? ["publicationTasks.plansByIds", "publicationTasks.plansPage"] : []),
         ...(taskHistoryProbe ? publicationTaskHistoryMethods : []),
         ...(planHistoryProbe ? [planHistoryMethod, planRunDetailMethod, lyricPreviewMethod] : [])],
       sampling: { warmSamples, warmRevisitsMayUseCache: true },
-      timings, taskProgressMs, budgetsMs: { ...budgetsMs, taskProgressMs: taskProgressBudgetMs },
+      timings, taskProgressMs, publicationHistoryColdBrowserMs: Number(publicationHistoryColdBrowserMs.toFixed(1)),
+      budgetsMs: { ...budgetsMs, taskProgressMs: taskProgressBudgetMs, publicationHistoryColdBrowserMs: publicationHistoryColdBudgetMs },
       ...(controlProbe ? { taskControls: controlProbe } : {}),
       ...(pickerProbe ? { planPicker: pickerProbe } : {}),
       ...(taskHistoryProbe ? { taskHistory: taskHistoryProbe } : {}),
@@ -481,7 +595,11 @@ async function benchmark() {
       ...(backupExportProbe ? { backupExport: backupExportProbe } : {}),
       ...(backupRestoreProbe ? { backupRestore: backupRestoreProbe } : {}),
       ...(resourceLedgerProbe ? { resourceLedger: resourceLedgerProbe } : {}),
+      ...(coverInboxProbe ? { coverInbox: coverInboxProbe } : {}),
+      ...(inboxReceiptsProbe ? { inboxReceipts: inboxReceiptsProbe } : {}),
       ...(planHistoryProbe ? { planHistory: planHistoryProbe, verifiedLocalWriteMethods: [planMaterialConfirmationMethod, ...audioSelectionMethods] } : {}),
+      ...(idleCenterPoll ? { idleCenterPoll: idleCenterPollProbe } : {}),
+      ...(activeStatusPollProbe ? { activeStatusPoll: activeStatusPollProbe } : {}),
       failures, passed: failures.length === 0,
     };
     phase = "write performance report";

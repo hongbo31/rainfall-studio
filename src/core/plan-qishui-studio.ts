@@ -49,6 +49,7 @@ export function qishuiStudioPlanIssue(repo: Repository, plan: PlanCenterPlan) {
   if (!workflowQishuiInputsComplete(draft.inputs ?? defaultWorkflowQishuiInputs, draft.creationMode, plan.songType === "instrumental"))
     return "QISHUI_STUDIO_PLAN_INPUT_INVALID";
   if (!frozen.prompt) return "QISHUI_PROMPT_REQUIRED";
+  if (workflow?.doubaoLyrics) return;
   const route = plan.routeSnapshot?.text;
   const provider = plan.workflow?.graph?.nodes.find(node => node.startsWith("text:"))?.slice(5);
   if (!route?.profileId || !route.profileRevision || !["deepseek", "doubao"].includes(route.providerId ?? "") ||
@@ -118,7 +119,7 @@ function listJobs(studio: Studio, store: CenterStore) {
     if (!studioRun(run) || !dispatchable(run) || qishuiStudioPlanIssue(studio.repo, run.snapshot)) return [];
     const next = service.next({ runId: run.id });
     const frozen = run.snapshot.workflow!.qishuiStudioSnapshot;
-    if (next?.stage !== "music_submit" || !frozen || next.state !== "ready" && !tracked(next.state, next.reason)) return [];
+    if (next?.stage !== "music_submit" || !next.itemId || !frozen || next.state !== "ready" && !tracked(next.state, next.reason)) return [];
     const item = store.get("item", next.itemId);
     if (!item) return [];
     return studio.repo.transaction(() => {

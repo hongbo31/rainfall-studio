@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { imageChoiceSchema } from "./platform-image";
+import type { SongType } from "./local-artist";
 import type { QishuiStudioInput } from "./qishui";
 
 export const browserMusicProviders = {
@@ -66,6 +67,25 @@ export type WorkflowBrowserMusic = z.infer<typeof WorkflowBrowserMusicSchema>;
 
 export function workflowBrowserMusic(workflow?: { browserMusic?: WorkflowBrowserMusic; pule?: WorkflowPule }): WorkflowBrowserMusic | undefined {
   return workflow?.browserMusic ?? (workflow?.pule && { ...workflow.pule, provider: "yourmusic", creationMode: "custom" });
+}
+
+export function workflowLyricComposition(songType?: SongType, workflow?: {
+  browserMusic?: WorkflowBrowserMusic;
+  pule?: WorkflowPule;
+  qishuiStudio?: { creationMode: QishuiStudioInput["creationMode"]; inputs?: WorkflowQishuiInputs };
+}): "vocal" | "instrumental" | "inspiration" {
+  if (songType === "instrumental") return "instrumental";
+  const qishui = workflow?.qishuiStudio;
+  if (qishui?.creationMode === "inspiration") {
+    const inputs = qishui.inputs ?? defaultWorkflowQishuiInputs;
+    return inputs.inspiration === "lyrics" ? "vocal" : "inspiration";
+  }
+  const music = workflowBrowserMusic(workflow);
+  if (music?.creationMode === "text") {
+    const { title, alternateTitle, style, inspiration } = music.inputs;
+    if (![title, alternateTitle, style ?? inspiration].includes("lyrics")) return "inspiration";
+  }
+  return "vocal";
 }
 
 export function workflowPuleInputsComplete(inputs: WorkflowPule["inputs"], instrumental: boolean, requireLyrics = true) {

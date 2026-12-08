@@ -10,9 +10,10 @@ import { PlatformAccountIdSchema } from "../shared/platform-accounts";
 import { hash, type Row } from "./database";
 import { workArchivePromptEngine } from "./download-archive";
 import { externalTmeReceipts } from "./external-tme-receipt";
-import { fanqieUploadHistory } from "./fanqie-publication-history";
+import { fanqieHistorySourceVersion, fanqieUploadHistory } from "./fanqie-publication-history";
 import { fanqieFileWorkIdSource, fanqiePlanWorkIdSource, fanqieUserWorkIdSource, readFanqieWorkIdMappings, resolvedFanqieWorkId } from "./fanqie-work-id-backfill";
 import { miguUploadHistory } from "./migu-publication-history";
+import { qishuiStudioUploadHistory } from "./qishui-studio";
 import type { Studio } from "./studio";
 
 const pageSize = 50;
@@ -39,6 +40,7 @@ const historyResultCacheLimit = 8;
 const historyResultCache = new WeakMap<Studio, Map<string, {
   expiresAt: number;
   publicationHistoryRevision: number;
+  fanqieSourceVersion?: string | null;
   page: PublicationHistoryPage;
 }>>();
 const qishuiSourceCacheLimit = 50_000;
@@ -241,6 +243,23 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
   const { repo } = studio;
   const beginPhase = () => performance.now();
   const endPhase = (name: string, startedAt: number) => studio.recordCorePerformancePhase(`publish.history.${name}`, startedAt);
+  const createYieldBudget = () => {
+    let sliceStartedAt = beginPhase();
+    let waitMs = 0;
+    let count = 0;
+    return {
+      maybe: async () => {
+        const startedAt = beginPhase();
+        if (startedAt - sliceStartedAt < 8) return;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const resumedAt = beginPhase();
+        waitMs += resumedAt - startedAt;
+        sliceStartedAt = resumedAt;
+        count++;
+      },
+      report: (name: string) => studio.recordCorePerformancePhaseDuration(`publish.history.${name}.yield`, waitMs, count),
+    };
+  };
   let phaseStarted = beginPhase();
   const accounts = repo.all("accounts");
   const accountNames = new Map(accounts.flatMap(row => label(row.name) ? [[String(row.id), label(row.name)!]] : []));
@@ -280,6 +299,12 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
   const rows = new Map<string, Entry>();
   const fanqieMappings = !query.platform || query.platform === "fanqie"
     ? readFanqieWorkIdMappings(repo, query.accountId) : new Map();
+  const fanqieUploads = !query.platform || query.platform === "fanqie"
+    ? fanqieUploadHistory(repo, studio.root, accountNames, (name, durationMs, count) => {
+      studio.recordCorePerformancePhaseDuration(`publish.history.fanqie.${name}`, durationMs, count);
+    }, PlatformAccountIdSchema.safeParse({ accountId: query.accountId }).data?.accountId)
+      .then(uploads => ({ uploads }), error => ({ error }))
+    : undefined;
   const record = (platform: Entry["platform"], remoteId: string,
     details: Omit<Entry, "id" | "platform" | "observed" | "normalizedTitle" | "normalizedSinger" | "accountName" | "officialWorkId">,
     observedAt?: unknown, officialWorkId?: string) => {
@@ -294,6 +319,7 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
   if (!query.platform || ["tme", "qqmusic", "kugou"].includes(query.platform)) {
     phaseStarted = beginPhase();
     const tencentStartedAt = phaseStarted;
+    const tencentYield = createYieldBudget();
     const tmeAccountsBySubject = new Map<string, Row[]>();
     for (const account of accounts) {
       if (account.provider !== "tme" || typeof account.remoteSubject !== "string") continue;
@@ -312,12 +338,14 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
     phaseStarted = beginPhase();
     const clientSubmissionRows = repo.clientTmeSubmissionRows();
     endPhase("tencent.client-submission-read", phaseStarted);
+    await tencentYield.maybe();
     phaseStarted = beginPhase();
     const submissions = clientSubmissionRows.flatMap(({ value: job }) => {
       const result = TmeAiSubmissionReceiptSchema.safeParse(job.receipt);
       return !result.success || result.data.remoteId === result.data.albumId ? [] : [{ job, receipt: result.data }];
     });
     endPhase("tencent.client-submission-validate", phaseStarted);
+    await tencentYield.maybe();
     phaseStarted = beginPhase();
     const linkedBySubmission = new Map<string, { accountId: unknown; destinations: PlatformTarget[] }>();
     for (const row of repo.unifiedPublicationRowsForSubmissions(submissions.map(({ job }) => ({ submissionJobId: job.id, workId: job.workId })))) {
@@ -328,8 +356,11 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
       else linkedBySubmission.set(key, { accountId: task.accountId, destinations: tencentDestinations(task.targets) });
     }
     endPhase("tencent.client-link-read", phaseStarted);
+    await tencentYield.maybe();
     phaseStarted = beginPhase();
-    for (const { job, receipt } of submissions) {
+    for (let index = 0; index < submissions.length; index++) {
+      if (index > 0 && index % 64 === 0) await tencentYield.maybe();
+      const { job, receipt } = submissions[index];
       const linked = linkedBySubmission.get(`${job.id}\u0000${job.workId}`);
       record("tme", receipt.remoteId, {
         title: receipt.title, singer: receipt.artistName, status: receipt.status, source: "platform",
@@ -340,11 +371,15 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
       }, receipt.observedAt);
     }
     endPhase("tencent.client-receipt-map", phaseStarted);
+    await tencentYield.maybe();
     phaseStarted = beginPhase();
     const externalReceipts = [...externalTmeReceipts(repo)];
     endPhase("tencent.external-receipt-read", phaseStarted);
+    await tencentYield.maybe();
     phaseStarted = beginPhase();
-    for (const receipt of externalReceipts) {
+    for (let index = 0; index < externalReceipts.length; index++) {
+      if (index > 0 && index % 64 === 0) await tencentYield.maybe();
+      const receipt = externalReceipts[index];
       if (receipt.externalSongRecordId === receipt.albumId) continue;
       const channels = normalized(receipt.platformStatusText).replace(/\s+/gu, "");
       record("tme", receipt.externalSongRecordId, {
@@ -358,12 +393,14 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
       }, receipt.observedAt);
     }
     endPhase("tencent.external-receipt-map", phaseStarted);
+    tencentYield.report("tencent");
     endPhase("tencent", tencentStartedAt);
   }
 
   if (!query.platform || query.platform === "qishui") {
     phaseStarted = beginPhase();
     const qishuiStartedAt = phaseStarted;
+    const qishuiYield = createYieldBudget();
     const publicationHistoryRevision = repo.publicationHistoryRevision;
     const cachedQishui = qishuiSourceCache.get(studio);
     const reuseQishui = reuseAutomaticSources && cachedQishui &&
@@ -381,8 +418,11 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
       }
     }
     endPhase("qishui.submitted-job-read", phaseStarted);
+    await qishuiYield.maybe();
     phaseStarted = beginPhase();
-    for (const { runId, job } of qishuiJobs) {
+    for (let index = 0; index < qishuiJobs.length; index++) {
+      if (index > 0 && index % 64 === 0) await qishuiYield.maybe();
+      const { runId, job } = qishuiJobs[index];
       const submittedTitle = label(job.submittedTitle);
       const work = submittedTitle ? undefined : repo.maybe("works", job.workId);
       const title = submittedTitle ?? (work?.title
@@ -395,19 +435,39 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
         uploaded: timestamp(job.submittedAt, "recorded"),
       }, job.submittedAt);
     }
+    for (const receipt of qishuiStudioUploadHistory(repo, query.accountId)) {
+      record("qishui", `studio:${receipt.accountId}:${receipt.requestId}`, {
+        title: receipt.title, accountId: receipt.accountId, status: "reviewing", source: "platform",
+        promptEngine: receipt.promptEngine, uploaded: timestamp(receipt.at, "recorded"),
+      }, receipt.at);
+    }
     endPhase("qishui.receipt-map", phaseStarted);
+    qishuiYield.report("qishui");
     endPhase("qishui", qishuiStartedAt);
   }
 
   if (!query.platform || query.platform === "fanqie") {
     phaseStarted = beginPhase();
-    const scopedAccountId = PlatformAccountIdSchema.safeParse({ accountId: query.accountId }).data?.accountId;
-    const uploads = await fanqieUploadHistory(repo, studio.root, accountNames, (name, durationMs, count) => {
-      studio.recordCorePerformancePhaseDuration(`publish.history.fanqie.${name}`, durationMs, count);
-    }, scopedAccountId);
+    const fanqieResult = await fanqieUploads!;
+    if ("error" in fanqieResult) throw fanqieResult.error;
+    const uploads = fanqieResult.uploads;
     let mappingMs = 0;
-    for (const upload of uploads) {
-      const mappingStartedAt = beginPhase();
+    let mappingYieldMs = 0;
+    let mappingYieldCount = 0;
+    let mappingSliceStartedAt = beginPhase();
+    for (let index = 0; index < uploads.length; index++) {
+      if (index > 0 && index % 64 === 0) {
+        const sliceEnd = beginPhase();
+        if (sliceEnd - mappingSliceStartedAt >= 8) {
+          mappingMs += sliceEnd - mappingSliceStartedAt;
+          await new Promise<void>(resolve => setImmediate(resolve));
+          const resumedAt = beginPhase();
+          mappingYieldMs += resumedAt - sliceEnd;
+          mappingSliceStartedAt = resumedAt;
+          mappingYieldCount++;
+        }
+      }
+      const upload = uploads[index];
       const { accountId, job, promptEngine: directoryPrompt } = upload;
       const source = fanqieFileWorkIdSource(upload);
       if (!source) continue;
@@ -419,12 +479,13 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
         uploaded: timestamp(job.officialRecord?.createdAtText, "official") ??
           timestamp(job.uploadedAt ?? job.archiveObservedAt ?? job.updatedAt, "recorded"),
       }, job.updatedAt, officialWorkId);
-      mappingMs += performance.now() - mappingStartedAt;
     }
-    const sourceReadMs = performance.now() - phaseStarted - mappingMs;
+    mappingMs += beginPhase() - mappingSliceStartedAt;
+    const sourceReadMs = Math.max(0, beginPhase() - phaseStarted - mappingMs - mappingYieldMs);
     endPhase("fanqie-files", phaseStarted);
     studio.recordCorePerformancePhaseDuration("publish.history.fanqie-files-read", sourceReadMs);
     studio.recordCorePerformancePhaseDuration("publish.history.fanqie-files-map", mappingMs);
+    studio.recordCorePerformancePhaseDuration("publish.history.fanqie-files-map-yield", mappingYieldMs, mappingYieldCount);
     phaseStarted = beginPhase();
     for (const row of repo.planFanqieHistoryRows(query.accountId)) {
       // A batch error can coexist with a verified receipt for an individual song.
@@ -557,17 +618,26 @@ export async function readPublicationHistory(studio: Studio, query: PublicationH
   }
   const publicationHistoryRevision = studio.repo.publicationHistoryRevision;
   const cached = cache.get(key);
-  if (!fresh && cached && cached.publicationHistoryRevision === publicationHistoryRevision && cached.expiresAt > performance.now()) {
-    cache.delete(key);
-    cache.set(key, cached);
-    return cached.page;
+  const fanqieOnly = criteria.platform === "fanqie";
+  if (!fresh && cached && cached.publicationHistoryRevision === publicationHistoryRevision) {
+    if (!fanqieOnly && cached.expiresAt > performance.now() || fanqieOnly && cached.fanqieSourceVersion &&
+      cached.fanqieSourceVersion === await fanqieHistorySourceVersion(studio.repo, studio.root, criteria.accountId)) {
+      cache.delete(key);
+      cache.set(key, cached);
+      return cached.page;
+    }
   }
   if (cached) cache.delete(key);
 
+  const beforeSourceVersion = fanqieOnly ? await fanqieHistorySourceVersion(studio.repo, studio.root, criteria.accountId) : undefined;
   const page = await readPublicationHistoryFresh(studio, criteria, !fresh);
   if (studio.repo.publicationHistoryRevision === publicationHistoryRevision) {
-    cache.set(key, { expiresAt: performance.now() + historyResultCacheTtlMs, publicationHistoryRevision, page });
-    while (cache.size > historyResultCacheLimit) cache.delete(cache.keys().next().value!);
+    const afterSourceVersion = fanqieOnly ? await fanqieHistorySourceVersion(studio.repo, studio.root, criteria.accountId) : undefined;
+    if (!fanqieOnly || afterSourceVersion && (!beforeSourceVersion || beforeSourceVersion === afterSourceVersion)) {
+      cache.set(key, { expiresAt: performance.now() + historyResultCacheTtlMs, publicationHistoryRevision,
+        fanqieSourceVersion: afterSourceVersion, page });
+      while (cache.size > historyResultCacheLimit) cache.delete(cache.keys().next().value!);
+    }
   }
   return page;
 }

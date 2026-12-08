@@ -15,11 +15,11 @@ import { CenterStore, canonical, digest, isLegacyOwned } from './storage';
 import { dueTimes } from './schedule';
 import {providerPlanProof} from '../provider-plan-text';
 import {ProviderTextJobSchema} from '../../shared/provider-text';
-import {authorizeGraphPlanExecution,freezePlanWorkflow,planMusicLyricsFormatKey,planMusicUsesLyricInput,planWorkflowIssue,planWorkflowMusicIssue,refreshPlanArtist,verifiedPlanLyrics,withWorkflowMusicInputs} from '../plan-workflow';
-import {isLocalPublicationWorkflow,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
+import {authorizeGraphPlanExecution,freezePlanWorkflow,freezeWorkflowPromptForRun,planMusicLyricsFormatKey,planMusicUsesLyricInput,planWorkflowIssue,planWorkflowMusicIssue,refreshPlanArtist,sunoSensitiveContentRejected,verifiedPlanLyrics,withWorkflowMusicInputs} from '../plan-workflow';
+import {isLocalPublicationWorkflow,isQishuiStudioWorkflow,qishuiStudioUsesLyrics,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
 import {workflowBrowserMusic} from '../../shared/plan-workflow-fields';
 import {readSunoBrowserReceipt} from '../../shared/plan-pule';
-import {structuredLyricsFormat} from '../../shared/pule-browser';
+import {structuredLyricsFormat,sunoWavIdentityMissing} from '../../shared/pule-browser';
 import {readWorkflowPublication} from '../plan-workflow-publication';
 export { isLegacyOwned } from './storage';
 
@@ -336,7 +336,7 @@ export class PlanCenterService {
     const routeIssue=workflowIssue??planRouteIssue(this.repo,plan);if(routeIssue)plan={...plan,needsConfiguration:[routeIssue,...plan.needsConfiguration]};
     let downloadFolders: PlanCenterRun['downloadFolders'];
     try {
-      if(!local&&!workflowIssue){
+      if(!local&&!workflowIssue&&!isQishuiStudioWorkflow(plan.workflow?.graph)){
         downloadFolders = this.options.prepareDownloads?.(plan);
         if(plan.workflow?.graph&&!downloadFolders?.length)throw Error('DOWNLOAD_ROOT_REQUIRED');
       }
@@ -346,7 +346,7 @@ export class PlanCenterService {
       const reason = error instanceof Error && /^DOWNLOAD_[A-Z_]+$/u.test(error.message) ? error.message : 'DOWNLOAD_FOLDER_UNAVAILABLE';
       plan = { ...plan, needsConfiguration: [reason, ...plan.needsConfiguration] };
     }
-    const now=this.now(),run=this.store.put('run',{id:randomUUID(),planId:plan.id,planRevision:plan.revision,snapshot:plan,summaryHash,requestId,source,occurrenceKey,
+    const now=this.now(),run=this.store.put('run',{id:randomUUID(),planId:plan.id,planRevision:plan.revision,snapshot:freezeWorkflowPromptForRun(this.repo,plan),summaryHash,requestId,source,occurrenceKey,
       ...(prepareContract===undefined?{}:{prepareContract}),state:local&&routeIssue?'failed':'running',stopRequested:false,createdAt:now,updatedAt:now,
       ...(local&&routeIssue?{reason:routeIssue}:{}),...(downloadFolders?.length?{downloadFolders}:{})});
     if(local)return run;
@@ -408,6 +408,8 @@ export class PlanCenterService {
     });
   }
   private stages(plan:PlanCenterPlan):PlanCenterStage[] {
+    if(isQishuiStudioWorkflow(plan.workflow?.graph))
+      return qishuiStudioUsesLyrics(plan.workflow?.graph)?['lyric_write','music_submit']:['music_submit'];
     if(plan.workflow)return ['lyric_write','music_submit','music_assets',...(plan.outputs.cover?['cover' as const]:[]),'materials'];
     if(plan.material.source==='creation')return [...(plan.outputs.music?['music_submit' as const,'music_assets' as const]:[]),...(plan.outputs.cover?['cover' as const]:[]),'materials'];
     if(plan.material.source==='pule_prompt')return ['music_submit','music_assets','cover','materials'];
@@ -417,17 +419,30 @@ export class PlanCenterService {
   private stageGate(run:PlanCenterRun,item:PlanCenterItem,stage:PlanCenterStage):{state:string;reason?:string} {
     const profileIssue=frozenRouteIssue(this.repo,run.snapshot);if(profileIssue)return{state:'blocked',reason:profileIssue};
     const configurationIssue=run.snapshot.needsConfiguration[0];
-    if(configurationIssue)return {state:'blocked',reason:run.snapshot.routing||configurationIssue.startsWith('DOWNLOAD_')?configurationIssue:'LEGACY_CONFIGURATION_REQUIRED'};
+    const qishuiStudio=isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
+    if(configurationIssue)return {state:'blocked',reason:qishuiStudio||run.snapshot.routing||configurationIssue.startsWith('DOWNLOAD_')?configurationIssue:'LEGACY_CONFIGURATION_REQUIRED'};
+    if(qishuiStudio){
+      const plan=run.snapshot, issue=planWorkflowIssue(this.repo,plan,'run');
+      if(issue)return {state:'blocked',reason:issue};
+      if(!plan.authorization.music||!plan.music.consent)return {state:'blocked',reason:'MUSIC_GRANT_REQUIRED'};
+      if(stage==='lyric_write'&&(!plan.authorization.text||!plan.text.consent))return {state:'blocked',reason:'TEXT_AUTHORIZATION_REQUIRED'};
+      if(item.ordinal>1&&this.store.all('item',{field:'runId',values:[run.id]}).some(previous=>
+        previous.ordinal<item.ordinal&&previous.state!=='completed'))
+        return {state:'waiting_workflow',reason:'PREVIOUS_WORKFLOW_PENDING'};
+      return {state:'ready'};
+    }
     if(stage==='dot'&&run.snapshot.material.source==='manual')return {state:'waiting_materials',reason:'MANUAL_MATERIAL_REQUIRED'};
-    const cap=names[stage];
+    const cap=stage==='lyric_write'&&run.snapshot.workflow?.doubaoLyrics ? undefined : names[stage];
     if(cap&&!this.capabilities()[cap].available)return {state:stage==='dot'?'waiting_external_dot':'blocked',reason:this.capabilities()[cap].reason};
     if(stage==='dot'&&(!run.snapshot.material.channel||!run.snapshot.material.identity))return {state:'waiting_external_dot',reason:'DOT_IDENTITY_REQUIRED'};
     if(['text_generate','text_score'].includes(stage)&&(!run.snapshot.authorization.text||!run.snapshot.text.consent||!run.snapshot.text.profileId||!run.snapshot.text.profileRevision||!run.snapshot.text.modelId||!run.snapshot.text.budgetMicros))return {state:'blocked',reason:'TEXT_GRANT_REQUIRED'};
     if(stage==='lyric_write'){
       const plan=run.snapshot, issue=planWorkflowIssue(this.repo,plan,'run');
       if(issue)return {state:'blocked',reason:issue};
+      const canContinueAfterMissingWav=workflowBrowserMusic(plan.workflow)?.provider==='suno_cn';
       if(plan.workflow?.graph&&item.ordinal>1&&this.store.all('item',{field:'runId',values:[run.id]}).some(previous=>
-        previous.ordinal<item.ordinal&&!['completed','waiting_publication'].includes(previous.state)))
+        previous.ordinal<item.ordinal&&!['completed','waiting_publication'].includes(previous.state)&&
+        !(canContinueAfterMissingWav&&previous.state==='failed'&&previous.reason===sunoWavIdentityMissing)))
         return {state:'waiting_workflow',reason:'PREVIOUS_WORKFLOW_PENDING'};
       if(!plan.authorization.text||!plan.text.consent)return {state:'blocked',reason:'TEXT_AUTHORIZATION_REQUIRED'};
       if(!(plan.routeSnapshot?.music.channel==='pule'||plan.routeSnapshot?.music.capability==='music_browser')||!plan.authorization.music||!plan.music.consent||plan.music.creditPolicy?.mode!=='uncapped_existing_credits')
@@ -461,12 +476,8 @@ export class PlanCenterService {
       const required=this.stages(run.snapshot);
       for(const item of items) {
         const attempts=stages.filter(a=>a.itemId===item.id);
-        for(const stage of required) {
-          if(attempts.some(a=>a.stage===stage&&a.state==='succeeded'))continue;
-          const last=attempts.filter(a=>a.stage===stage).at(-1);
-          if(last)return {runId:run.id,itemId:item.id,stage,state:last.state,reason:last.reason,attemptId:last.id};
-          return {runId:run.id,itemId:item.id,stage,...this.stageGate(run,item,stage)};
-        }
+        const next=this.itemNext(run,item,attempts,required);
+        if(next)return next;
       }
     }
     return null;
@@ -478,9 +489,20 @@ export class PlanCenterService {
       if(run.stopRequested)throw Error('STOP_REQUESTED');if(terminalRuns.has(run.state))throw Error('RUN_TERMINAL');
       const itemAttempts=this.store.stagesForRunItem(run.id,item.id);
       const attempts=itemAttempts.filter(a=>a.stage===p.stage),success=attempts.find(a=>a.state==='succeeded');
-      if(p.requestHash&&attempts.length&&p.requestHash!==attempts.at(-1)!.requestHash)throw Error('REQUEST_HASH_CONFLICT');
-      if(success)return success;
-      if(attempts.length) {const last=attempts.at(-1)!;if(last.state==='unknown')throw Error('RECONCILE_REQUIRED');return last;}
+      const contentRetry=this.sunoContentRetry(run,itemAttempts);
+      const newContentAttempt=contentRetry?.stage===p.stage&&contentRetry.state==='ready';
+      if(p.requestHash&&attempts.length&&!newContentAttempt&&p.requestHash!==attempts.at(-1)!.requestHash)
+        throw Error('REQUEST_HASH_CONFLICT');
+      if(success&&!newContentAttempt)return success;
+      if(attempts.length) {
+        const last=attempts.at(-1)!;
+        if(newContentAttempt) {
+          const gate=this.stageGate(run,item,p.stage);
+          if(gate.state!=='ready')return gate;
+          return this.newAttempt(run,item,p.stage,last.ordinal+1,p.requestHash);
+        }
+        if(last.state==='unknown')throw Error('RECONCILE_REQUIRED');return last;
+      }
       const required=this.stages(run.snapshot),stageIndex=required.indexOf(p.stage);if(stageIndex<0)throw Error('STAGE_NOT_CONFIGURED');
       for(const prev of required.slice(0,stageIndex))if(!itemAttempts.some(a=>a.stage===prev&&a.state==='succeeded'))throw Error('STAGE_PREREQUISITE');
       const gate=this.stageGate(run,item,p.stage);if(gate.state!=='ready'){this.store.put('item',{...item,...gate,updatedAt:this.now()});this.refresh(run.id);return gate;}
@@ -491,6 +513,34 @@ export class PlanCenterService {
     const now=this.now(),key=`${run.id}:${item.id}:${stage}:${ordinal}`;
     const attempt=this.store.put('stage',{id:key,runId:run.id,itemId:item.id,stage,ordinal,idempotencyKey:key,requestHash:requestHash??digest({snapshot:run.snapshot,itemId:item.id,stage,ordinal}),state:'dispatching',createdAt:now,updatedAt:now});
     this.store.put('item',{...item,state:'running',reason:undefined,updatedAt:now});this.refresh(run.id);return attempt;
+  }
+  private sunoContentRetry(run:PlanCenterRun,attempts:PlanCenterStageAttempt[]) {
+    if(workflowBrowserMusic(run.snapshot.workflow)?.provider!=='suno_cn')return;
+    const submissions=attempts.filter(a=>a.stage==='music_submit');
+    const rejected=submissions.filter(a=>a.state==='failed'&&a.reason===sunoSensitiveContentRejected);
+    if(rejected.length!==1||rejected[0]!.externalTaskId||rejected[0]!.evidenceId)return;
+    const lastSubmission=submissions.at(-1),lastLyrics=attempts.filter(a=>a.stage==='lyric_write').at(-1);
+    if(lastSubmission!==rejected[0]||!lastLyrics)return;
+    // The two stages number attempts independently. Use insertion order to identify the new lyric.
+    if(attempts.indexOf(lastLyrics)>attempts.indexOf(lastSubmission)) {
+      if(lastLyrics.state==='succeeded')return {stage:'music_submit' as const,state:'ready'};
+      return {stage:'lyric_write' as const,state:lastLyrics.state,reason:lastLyrics.reason,attemptId:lastLyrics.id};
+    }
+    if(lastLyrics.state==='succeeded')return {stage:'lyric_write' as const,state:'ready'};
+  }
+  private itemNext(run:PlanCenterRun,item:PlanCenterItem,attempts:PlanCenterStageAttempt[],required:PlanCenterStage[]) {
+    const retry=this.sunoContentRetry(run,attempts);
+    if(retry) {
+      const next={...retry,runId:run.id,itemId:item.id};
+      return retry.state==='ready'?{...next,...this.stageGate(run,item,retry.stage)}:next;
+    }
+    for(const stage of required) {
+      if(attempts.some(a=>a.stage===stage&&a.state==='succeeded'))continue;
+      const last=attempts.filter(a=>a.stage===stage).at(-1);
+      return last?{runId:run.id,itemId:item.id,stage,state:last.state,reason:last.reason,attemptId:last.id}
+        :{runId:run.id,itemId:item.id,stage,...this.stageGate(run,item,stage)};
+    }
+    return null;
   }
   record(input:z.input<typeof PlanCenterRecordSchema>) {
     const p=PlanCenterRecordSchema.parse(input);
@@ -631,7 +681,7 @@ export class PlanCenterService {
       return resumed;
     });
   }
-  retry(input:z.input<typeof PlanCenterRetrySchema>) {
+  retry(input:z.input<typeof PlanCenterRetrySchema>, withSunoWavEvidence=false) {
     const p=PlanCenterRetrySchema.parse(input);
     return this.repo.transaction(()=>{
       const attempt=this.store.get('stage',p.attemptId);if(!attempt)throw Error('NOT_FOUND');
@@ -661,7 +711,15 @@ export class PlanCenterService {
         if(!child?.managedMusic||binding?.childRunId!==child.id||child.managedStopped||child.state==='unknown'||child.paused)throw Error('MANAGED_MUSIC_RESUME_REQUIRED');
         const resumed=this.store.put('stage',{...attempt,state:'dispatching',reason:undefined,updatedAt:this.now()});this.refresh(run.id);return resumed;
       }
-      const limit=attempt.stage==='text_score'?run.snapshot.text.maxScoreRetries+1:3;if(attempt.ordinal>=limit)throw Error('RETRY_LIMIT');
+      const limit=attempt.stage==='text_score'?run.snapshot.text.maxScoreRetries+1:3;
+      if(attempt.ordinal>=limit&&!(withSunoWavEvidence&&attempt.stage==='music_assets'&&attempt.reason===sunoWavIdentityMissing))
+        throw Error('RETRY_LIMIT');
+      if(run.state==='failed'&&isQishuiStudioWorkflow(run.snapshot.workflow?.graph)){
+        if(run.source==='publication_task')throw Error('PLAN_TASK_OWNED_RUN');
+        if(item.state!=='failed')throw Error('RUN_TERMINAL');
+        if(this.hasActiveRun(run.planId))throw Error('ACTIVE_RUN');
+        this.store.put('run',{...run,state:'running',reason:undefined,updatedAt:this.now()});
+      }
       const next=this.newAttempt(run,item,attempt.stage,attempt.ordinal+1);
       if(attempt.stage==='music_submit'&&planMusicUsesLyricInput(run,item))
         this.repo.save('settings',{id:planMusicLyricsFormatKey(next.id),value:structuredLyricsFormat});
@@ -776,10 +834,20 @@ export class PlanCenterService {
     if(isLocalPublicationWorkflow(run.snapshot.workflow?.graph))return;
     const workflowPublishes=run.snapshot.authorization.publish&&workflowPublicationPlatforms(run.snapshot.workflow?.graph).length>0;
     const workflowPublication=workflowPublishes?readWorkflowPublication(this.repo,run.id):undefined;
+    const qishuiStudio=isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
+    if(qishuiStudio)items.sort((left,right)=>left.ordinal-right.ordinal);
     const required=this.stages(run.snapshot);
     let complete=0,blocked=false,waiting=false,blockedReason:string|undefined;
+    let missingSunoWav=false,hasOtherWork=false;
+    let qishuiFailure:PlanCenterStageAttempt|undefined;
     for(const item of items) {
-      const next=required.find(s=>!stages.some(a=>a.itemId===item.id&&a.stage===s&&a.state==='succeeded'));
+      if(qishuiFailure){
+        if(item.state!=='completed'&&item.state!=='stopped')
+          this.store.put('item',{...item,state:'stopped',reason:undefined,updatedAt:now});
+        continue;
+      }
+      const itemAttempts=stages.filter(a=>a.itemId===item.id);
+      const next=this.itemNext(run,item,itemAttempts,required);
       if(!next) {
         if(workflowPublishes&&workflowPublication?.state!=='completed'){
           waiting=true;
@@ -799,21 +867,30 @@ export class PlanCenterService {
         else {waiting=true;this.store.put('item',{...item,state:'waiting_publication',reason:this.capabilities().publication.available?'PUBLICATION_PENDING':'PUBLICATION_PORT_UNAVAILABLE',updatedAt:now});}
         continue;
       }
-      const attempt=stages.filter(a=>a.itemId===item.id&&a.stage===next).at(-1),gate=attempt?{state:attempt.state==='dispatching'?'running':attempt.state,reason:attempt.reason}:this.stageGate(run,item,next);
-      if(['blocked','failed','not_found','unknown'].includes(gate.state)) {blocked=true;blockedReason??=gate.reason;}
+      const attempt=next.attemptId?this.store.get('stage',next.attemptId):undefined;
+      const gate=attempt?{state:attempt.state==='dispatching'?'running':attempt.state,reason:attempt.reason}
+        :{state:next.state,reason:next.reason};
+      // Preserve the failed song's receipt. Restart reconciliation still gets a chance to recover a saved result.
+      if(qishuiStudio&&attempt&&(['failed','not_found'].includes(attempt.state)||
+        attempt.state==='unknown'&&attempt.reason!=='RESTART_RECONCILE_REQUIRED'))qishuiFailure=attempt;
+      else if(next.stage==='music_assets'&&gate.state==='failed'&&gate.reason===sunoWavIdentityMissing) missingSunoWav=true;
+      else if(['blocked','failed','not_found','unknown'].includes(gate.state)) {blocked=true;blockedReason??=gate.reason;}
+      else if(['ready','running','waiting'].includes(gate.state)) hasOtherWork=true;
       waiting ||= gate.state.startsWith('waiting');
       this.store.put('item',{...item,...gate,updatedAt:now});
     }
     const latestFailure=stages.filter(attempt=>['failed','unknown'].includes(attempt.state)&&attempt.reason)
       .sort((left,right)=>Date.parse(left.updatedAt)-Date.parse(right.updatedAt)).at(-1);
     const hasNewFailure=!!latestFailure&&(!run.lastFailureAt||Date.parse(latestFailure.updatedAt)>=Date.parse(run.lastFailureAt));
-    this.store.put('run',{...run,state:complete===items.length?'completed':workflowPublication?.state==='failed'?'failed':blocked?'blocked':waiting?'waiting':'running',
-      ...(blockedReason?{reason:blockedReason}:{}),
+    if(missingSunoWav&&!hasOtherWork){blocked=true;blockedReason??=sunoWavIdentityMissing;}
+    this.store.put('run',{...run,state:qishuiFailure?'failed':complete===items.length?'completed':workflowPublication?.state==='failed'?'failed':blocked?'blocked':waiting?'waiting':'running',
+      ...(qishuiFailure||blockedReason||run.reason===sunoWavIdentityMissing?{reason:qishuiFailure?.reason??blockedReason}:{}),
       ...(hasNewFailure?{lastFailureReason:latestFailure!.reason,lastFailureAt:latestFailure!.updatedAt}:{}),updatedAt:now});
   }
   private recover() {
     this.repo.transaction(()=>{
-      const ids=new Set(this.store.activeRunsInInsertionOrder().filter(run=>run.state==='stopping'&&run.stopRequested).map(run=>run.id));
+      const ids=new Set(this.store.activeRunsInInsertionOrder().filter(run=>run.state==='stopping'&&run.stopRequested||
+        run.state==='blocked'&&!run.stopRequested&&isQishuiStudioWorkflow(run.snapshot.workflow?.graph)).map(run=>run.id));
       const stages=this.store.all('stage',{field:'state',values:['dispatching','unknown']})
         .filter(a=>a.state==='dispatching'?a.stage!=='lyric_write':a.stage==='music_submit');
       const owners=new Map(this.store.getMany('run',stages.map(a=>a.runId)).map(run=>[run.id,run]));
@@ -862,9 +939,45 @@ export class PlanCenterService {
       const old=this.store.all('migration').at(-1);if(old?.state==='applied')return old;
       const migration:PlanCenterMigration={id:randomUUID(),state:'applied',createdAt:this.now(),entries:[]};
       const sources:Array<{kind:'plans'|'dailyPlans'|'production-flow';row:Record<string,any>}>=[...this.repo.all('plans').map(row=>({kind:'plans' as const,row})),...this.repo.all('dailyPlans').map(row=>({kind:'dailyPlans' as const,row})),...this.repo.settingsByPrefix('production-flow:plan:').filter(row=>!row.value?.managedByPlanCenter).map(row=>({kind:'production-flow' as const,row}))];
-      for(const {kind,row} of sources) {
+      const pending=sources.filter(({kind,row})=>{
+        const value=kind==='production-flow'?row.value:row;
+        return !isLegacyOwned(this.repo,kind,String(value.id??row.id));
+      });
+      const newlyOwnedKeys=new Set<string>();
+      const planIds=new Set(pending.filter(source=>source.kind==='plans').map(({row})=>String(row.id)));
+      const dailyIds=new Set(pending.filter(source=>source.kind==='dailyPlans').map(({row})=>String(row.id)));
+      const productionIds=new Set(pending.filter(source=>source.kind==='production-flow').map(({row})=>String(row.value.id??row.id)));
+      const group=<T>(rows:T[],key:(row:T)=>string|undefined)=>{
+        const result=new Map<string,T[]>();
+        for(const row of rows){const id=key(row);if(id===undefined)continue;const values=result.get(id)??[];values.push(row);result.set(id,values);}
+        return result;
+      };
+      const legacyRuns=planIds.size?this.repo.all('runs'):[];
+      const runsByPlan=group(legacyRuns,row=>planIds.has(row.planId)?row.planId:undefined);
+      const runOwners=new Map<string,Set<string>>();
+      for(const [planId,runs] of runsByPlan)for(const run of runs){
+        const owners=runOwners.get(run.id)??new Set<string>();owners.add(planId);runOwners.set(run.id,owners);
+      }
+      const stepsByPlan=new Map<string,Record<string,any>[]>();
+      if(planIds.size)for(const step of this.repo.all('steps')){
+        const owners=new Set<string>(runOwners.get(step.runId)??[]);
+        if(planIds.has(step.planId))owners.add(step.planId);
+        for(const planId of owners){const steps=stepsByPlan.get(planId)??[];steps.push(step);stepsByPlan.set(planId,steps);}
+      }
+      const occurrencesByPlan=dailyIds.size?group(this.repo.all('occurrences'),row=>dailyIds.has(row.planId)?row.planId:undefined):new Map<string,Record<string,any>[]>();
+      const productionRunRows=productionIds.size?this.repo.settingsByPrefix('production-flow:run:',{path:'$.value.planId',values:[...productionIds]}):[];
+      const productionOccurrenceRows=productionIds.size?this.repo.settingsByPrefix('production-flow:occurrence:',{path:'$.value.planId',values:[...productionIds]}):[];
+      const productionRunsByPlan=group(productionRunRows,row=>row.value?.planId);
+      const productionOccurrencesByPlan=group(productionOccurrenceRows,row=>row.value?.planId);
+      // These four settings rows have no Repository.save side effects. Reuse the
+      // same SQLite statement inside the migration transaction instead of
+      // preparing an upsert for every one of thousands of legacy plans.
+      const writeSetting=this.repo.db.prepare('INSERT INTO settings(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
+      const saveSetting=(row:Record<string,any>)=>writeSetting.run(row.id,JSON.stringify(row));
+      for(const {kind,row} of pending) {
         const value=kind==='production-flow'?row.value:row,legacyId=String(value.id??row.id),planId=`legacy:${kind}:${legacyId}`;
-        if(isLegacyOwned(this.repo,kind,legacyId))continue;
+        const ownerKey=`plan-center:owner:${kind}:${legacyId}`;
+        if(newlyOwnedKeys.has(ownerKey))continue;
         let localTime=/^([01]\d|2[0-3]):[0-5]\d$/.test(value.localTime??value.time??'')?(value.localTime??value.time):'09:00';
         const needsConfiguration=['LEGACY_CONFIGURATION_REVIEW_REQUIRED'];
         const zone=value.timezone;
@@ -881,9 +994,13 @@ export class PlanCenterService {
         if(this.store.get('plan',planId))throw Error('MIGRATION_CONFLICT');
         const owned=kind==='production-flow'?{...row,value:{...value,enabled:false,scheduleOwner:'plan-center'}}:{...row,enabled:false,scheduleOwner:'plan-center'};
         const owner={id:`${kind}:${legacyId}`,kind,legacyId,planId,migrationId:migration.id};
-        const legacyRuns=this.repo.all('runs').filter(r=>r.planId===legacyId),runIds=new Set(legacyRuns.map(r=>r.id));
-        const history=kind==='plans'?{runs:legacyRuns,steps:this.repo.all('steps').filter(r=>r.planId===legacyId||runIds.has(r.runId))}:kind==='dailyPlans'?{occurrences:this.repo.all('occurrences').filter(r=>r.planId===legacyId)}:{records:[...this.repo.settingsByPrefix('production-flow:run:',{path:'$.value.planId',values:[legacyId]}),...this.repo.settingsByPrefix('production-flow:occurrence:',{path:'$.value.planId',values:[legacyId]})]};
-        this.repo.save(kind==='production-flow'?'settings':kind,owned);this.store.put('plan',plan);this.store.put('cursor',{id:plan.id,lastAt:this.now()});this.store.put('owner',owner);
+        const history=kind==='plans'?{runs:runsByPlan.get(legacyId)??[],steps:stepsByPlan.get(legacyId)??[]}:kind==='dailyPlans'?{occurrences:occurrencesByPlan.get(legacyId)??[]}:{records:[...(productionRunsByPlan.get(legacyId)??[]),...(productionOccurrencesByPlan.get(legacyId)??[])]};
+        if(kind==='production-flow')saveSetting(owned);
+        else this.repo.save(kind,owned);
+        saveSetting({id:`plan-center:plan:${plan.id}`,value:plan});
+        saveSetting({id:`plan-center:cursor:${plan.id}`,value:{id:plan.id,lastAt:this.now()}});
+        saveSetting({id:`plan-center:owner:${owner.id}`,value:owner});
+        newlyOwnedKeys.add(ownerKey);
         migration.entries.push({kind,sourceId:row.id,planId,original:row,ownedHash:digest(owned),planHash:digest(plan),ownerHash:digest(owner),history});
       }
       return this.store.put('migration',migration);
@@ -892,8 +1009,9 @@ export class PlanCenterService {
   rollbackMigration() {
     return this.repo.transaction(()=>{
       const migration=this.store.all('migration').at(-1);if(!migration||migration.state!=='applied')throw Error('MIGRATION_NOT_APPLIED');
+      const executedPlanIds=new Set(this.store.all('run').map(run=>run.planId));
       for(const e of migration.entries) {
-        if(this.store.all('run').some(r=>r.planId===e.planId))throw Error('MIGRATION_EXECUTED');
+        if(executedPlanIds.has(e.planId))throw Error('MIGRATION_EXECUTED');
         const table=e.kind==='production-flow'?'settings':e.kind,value=e.kind==='production-flow'?e.original.value:e.original,legacyId=String(value.id??e.sourceId);
         if(digest(this.repo.maybe(table,e.sourceId))!==e.ownedHash||digest(this.store.get('plan',e.planId))!==e.planHash||digest(this.store.get('owner',`${e.kind}:${legacyId}`))!==e.ownerHash)throw Error('MIGRATION_CONFLICT');
       }

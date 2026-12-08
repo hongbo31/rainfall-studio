@@ -7,20 +7,24 @@ import type {PlanCenterRun} from '../shared/plan-center';
 import {digest} from './assets';
 import {paidCoverModelId,supportsImageApiModel,supportsManualCover} from '../shared/api-profiles';
 import {frozenRouteModelMatches} from '../shared/generation-config';
+import {mediaFileIdentity} from '../shared/media-file-identity';
 import {CenterStore} from './plan-center/storage';
+import type {Repository} from './database';
+import type {PlanArchiveCheckpoint} from './download-archive';
 import {planWorkMatches} from './migu-creation-work';
-import {GenerateCoverSchema,RetryCoverSchema,COVER_API_IMAGE_MAX_BYTES,coverAssetRole,type CoverVariant} from '../shared/cover-handoff';
+import {GenerateCoverSchema,RetryCoverSchema,COVER_API_IMAGE_MAX_BYTES,coverAssetRole,type CoverFallback,type CoverVariant} from '../shared/cover-handoff';
 const prefix='cover-inbox:';
 const names=['cover.png','cover.jpg','cover.jpeg','cover.webp'];
 const generatedFile='generated.jpg';
 type ImageAttempt=
  | {state:'dispatching'}
- | {state:'downloaded';model:string;sha256:string}
+ | {state:'downloaded';model:string;sha256:string;fallback?:CoverFallback}
  | {state:'failed'|'unknown';reason:string};
 type InboxEntry={
  requestId:string;workId:string;directory:string;
  state:'waiting'|'received'|'superseded';expectedNames:string[];createdAt:string;
- planItemId?:string;variant?:CoverVariant;manualGeneration?:boolean;coverResolution?:number;reason?:string|null;assetId?:string;generation?:ImageAttempt;
+ planItemId?:string;variant?:CoverVariant;manualGeneration?:boolean;coverResolution?:number;reason?:string|null;assetId?:string;
+ receiptId?:string;receivedAt?:string;generation?:ImageAttempt;
 };
 function saveEntry(s:Studio,value:InboxEntry){s.save('settings',{id:prefix+value.requestId,value});}
 
@@ -121,25 +125,29 @@ function activeCover(s:Studio,entry:InboxEntry,work:Record<string,any>){
  const item=store.get('item',entry.planItemId);
  if(!item||item.workId!==entry.workId)return;
  const run=store.get('run',item.runId);
- if(run?.snapshot.workflowSnapshot?.miguCreation&&!planWorkMatches(work,{run,item}))return;
- const needsB=versionBCoverRequired(run?.snapshot,work);
+ if(!run||run.stopRequested)return;
+ if(run.snapshot.workflowSnapshot?.miguCreation&&!planWorkMatches(work,{run,item}))return;
+ const needsB=versionBCoverRequired(run.snapshot,work);
  if(entry.variant?!needsB:needsB&&!work.assets?.audio_A)return;
  const next=center.next({runId:item.runId,itemId:item.id});
- if(next?.stage!=='cover'||!run)return;
+ if(next?.stage!=='cover')return;
  if(next.state==='waiting'&&next.reason==='COVER_REQUIRED')return {run,next};
  if((next.state==='failed'||next.state==='unknown')&&next.attemptId&&store.get('stage',next.attemptId)?.result?.coverRequestId===entry.requestId)
   return {run,next};
 }
 export function recoverCoverImages(s:Studio){
- for(const entry of coverInboxStatus(s)){
-  if(entry.generation?.state==='dispatching')
-   saveEntry(s,{...entry,generation:{state:'unknown',reason:'IMAGE_OUTCOME_UNKNOWN'}});
+ for(const row of s.repo.coverInboxDispatchingRows()){
+  saveEntry(s,{...row.value,generation:{state:'unknown',reason:'IMAGE_OUTCOME_UNKNOWN'}});
  }
 }
 
 const coverScope=z.strictObject({requestId:z.uuid()});
-const coverBytes=coverScope.extend({bytes:z.instanceof(Uint8Array).refine(v=>v.byteLength>0&&v.byteLength<=COVER_API_IMAGE_MAX_BYTES)});
-const coverFailure=coverScope.extend({reason:z.string().regex(/^[A-Z0-9_]+$/).max(200),unknown:z.boolean()});
+const failureDetails=z.strictObject({reason:z.string().regex(/^[A-Z0-9_]+$/).max(200),unknown:z.boolean()});
+const coverBytes=coverScope.extend({
+ bytes:z.instanceof(Uint8Array).refine(v=>v.byteLength>0&&v.byteLength<=COVER_API_IMAGE_MAX_BYTES),
+ fallback:failureDetails.optional(),
+});
+const coverFailure=coverScope.extend(failureDetails.shape);
 const imageRejections=new Set(['IMAGE_HTTP_400','IMAGE_HTTP_401','IMAGE_HTTP_402','IMAGE_HTTP_403','IMAGE_HTTP_404','IMAGE_HTTP_422','IMAGE_HTTP_429']);
 export function planCoverImage(s:Studio,action:string,raw:unknown){
  if(s.mode!=='production')throw Error('PRODUCTION_REQUIRED');
@@ -217,10 +225,16 @@ export function planCoverImage(s:Studio,action:string,raw:unknown){
  }
  const directory=folder(s,entry.workId,entry.requestId);
  if(!entry.manualGeneration&&names.some(name=>fs.existsSync(path.join(directory,name))))throw Error('COVER_IMPORT_PENDING');
- if(action==='receive'&&entry.generation?.state==='dispatching'){
+ if(action==='receive'){
+  const input=coverBytes.parse(raw);
+  const fallback=input.fallback;
+  const dispatching=entry.generation?.state==='dispatching';
+  if(fallback?(entry.manualGeneration||!active||(entry.generation!==undefined&&!dispatching)):!dispatching)
+   throw Error('COVER_SCOPE_MISMATCH');
   const file=path.join(directory,generatedFile);
-  fs.writeFileSync(file,coverBytes.parse(raw).bytes,{flag:'wx'});
-  saveEntry(s,{...entry,generation:{state:'downloaded',model:task.model,sha256:digest(file)}});
+  fs.writeFileSync(file,input.bytes,{flag:'wx'});
+  saveEntry(s,{...entry,generation:{state:'downloaded',model:task.model,sha256:digest(file),
+   ...(fallback?{fallback:{...fallback,unknown:fallback.unknown||(dispatching&&!imageRejections.has(fallback.reason))}}:{})}});
   return;
  }
  coverScope.parse(raw);
@@ -232,50 +246,164 @@ export function planCoverImage(s:Studio,action:string,raw:unknown){
  throw Error('COVER_SCOPE_MISMATCH');
 }
 
-export async function scanCoverInbox(s:Studio){
-  for(const state of waitingCoverEntries(s)){
-    try{
-      const directory=folder(s,state.workId,state.requestId);
-      const files=state.manualGeneration?[]:names.filter(name=>fs.existsSync(path.join(directory,name)));
-      if(files.length>1)throw Error('COVER_INBOX_MULTIPLE_IMAGES');
-      const generation=state.generation;
-      const generated=!files.length&&generation?.state==='downloaded'
-       ? {model:generation.model,sha256:generation.sha256}:undefined;
-      if(!files.length&&!generated)continue;
-      const work=s.get('works',state.workId);
-      const role=coverAssetRole(state.variant);
-      if(state.planItemId&&(!activeCover(s,state,work)||work.assets?.[role])){
-       saveEntry(s,{...state,state:'superseded'});
-       continue;
+const discoveryWidth = 8;
+const inboxPageSize = 128;
+const coverMaxBytes = 50n * 1024n ** 2n;
+const codeOf = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
+
+function directoryStamp(info: fs.BigIntStats | undefined) {
+  if (!info) throw Error('SOURCE_CHANGED');
+  if (!info.isDirectory() || info.isSymbolicLink()) throw Error('COVER_INBOX_LINK_REJECTED');
+  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+}
+
+async function optionalStat(file: string) {
+  try { return await fs.promises.lstat(file, { bigint: true }); }
+  catch (error) {
+    if (codeOf(error) === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+async function discoverCover(root: string, entry: InboxEntry, assertCurrent: () => void) {
+  z.uuid().parse(entry.workId);
+  z.uuid().parse(entry.requestId);
+  const inbox = path.join(root, 'cover-inbox');
+  const work = path.join(inbox, entry.workId);
+  const request = path.join(work, entry.requestId);
+  const directories: { path: string; stamp: string }[] = [];
+  for (const directory of [root, inbox, work, request]) {
+    assertCurrent();
+    let info = await optionalStat(directory);
+    if (!info && directory !== root) {
+      // Recreate a missing request path as before, without creating or following linked parents.
+      for (const parent of directories) {
+        if (directoryStamp(await optionalStat(parent.path)) !== parent.stamp) throw Error('SOURCE_CHANGED');
       }
-      const file=path.join(directory,files[0]??generatedFile),info=fs.lstatSync(file);
-      if(!info.isFile()||info.isSymbolicLink())throw Error('COVER_INBOX_FILE_REJECTED');
-      if(Date.now()-info.mtimeMs<2000)continue;
-      if(info.size>50*1024**2)throw Error('COVER_INBOX_FILE_TOO_LARGE');
-      if(state.planItemId){
-       const sha256=digest(file);
-       if(s.repo.workHasCoverSha256(sha256,state.workId,!!state.variant))
-        throw Error('COVER_INBOX_DUPLICATE_IMAGE');
-      }
-      const assertWaiting=()=>{
-       const current=s.repo.maybe('settings',prefix+state.requestId)?.value as InboxEntry|undefined;
-       const latest=s.get('works',state.workId);
-        const active=current?.planItemId?activeCover(s,current,latest):undefined;
-        if(current?.state!=='waiting'||(current.planItemId&&(!active||latest.assets?.[role])))
-        throw Error('COVER_INBOX_SUPERSEDED');
-        return active;
+      assertCurrent();
+      await fs.promises.mkdir(directory).catch(error => { if (codeOf(error) !== 'EEXIST') throw error; });
+      info = await optionalStat(directory);
+    }
+    directories.push({ path: directory, stamp: directoryStamp(info) });
+  }
+
+  const manualFiles = entry.manualGeneration ? [] : (await Promise.all(names.map(async name => {
+    const file = path.join(request, name);
+    const info = await optionalStat(file);
+    return info && { file, info };
+  }))).filter(item => item !== undefined);
+  if (manualFiles.length > 1) throw Error('COVER_INBOX_MULTIPLE_IMAGES');
+  const generated = !manualFiles.length && entry.generation?.state === 'downloaded' ? entry.generation : undefined;
+  if (!manualFiles.length && !generated) return;
+  const file = manualFiles[0]?.file ?? path.join(request, generatedFile);
+  const info = manualFiles[0]?.info ?? await optionalStat(file);
+  if (!info) return;
+  if (!info.isFile() || info.isSymbolicLink()) throw Error('COVER_INBOX_FILE_REJECTED');
+  if (Date.now() - Number(info.mtimeMs) < 2000) return;
+  if (info.size > coverMaxBytes) throw Error('COVER_INBOX_FILE_TOO_LARGE');
+  return { file, request, directories, generated, stamp: mediaFileIdentity(info) };
+}
+
+type DiscoveredCover = NonNullable<Awaited<ReturnType<typeof discoverCover>>>;
+
+function checkCoverSource(candidate: DiscoveredCover, manualGeneration: boolean) {
+  // Recheck only actual candidates at commit. Empty directories never run synchronous file I/O.
+  for (const directory of candidate.directories) {
+    const info = fs.lstatSync(directory.path, { bigint: true, throwIfNoEntry: false });
+    if (directoryStamp(info) !== directory.stamp) throw Error('SOURCE_CHANGED');
+  }
+  if (!manualGeneration) {
+    const manualFiles = names.map(name => path.join(candidate.request, name))
+      .filter(file => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined);
+    if (manualFiles.length > 1) throw Error('COVER_INBOX_MULTIPLE_IMAGES');
+    if (manualFiles[0] !== (candidate.generated ? undefined : candidate.file)) throw Error('SOURCE_CHANGED');
+  }
+  const current = fs.lstatSync(candidate.file, { bigint: true, throwIfNoEntry: false });
+  if (!current?.isFile() || current.isSymbolicLink() || mediaFileIdentity(current) !== candidate.stamp)
+    throw Error('SOURCE_CHANGED');
+}
+
+function sameInboxRequest(entry: InboxEntry | undefined, snapshot: InboxEntry): entry is InboxEntry {
+  return !!entry && entry.state === 'waiting' && entry.requestId === snapshot.requestId &&
+    entry.workId === snapshot.workId && entry.createdAt === snapshot.createdAt && entry.planItemId === snapshot.planItemId &&
+    entry.variant === snapshot.variant && !!entry.manualGeneration === !!snapshot.manualGeneration;
+}
+
+async function* waitingBatches(repo: Repository, checkpoint: PlanArchiveCheckpoint, current: () => boolean) {
+  // Freeze the ordered IDs for this sweep. New requests are picked up by the next sweep.
+  const ids = await checkpoint(() => current() ? repo.coverInboxWaitingIds() : []);
+  for (let page = 0; page < ids.length && current(); page += inboxPageSize) {
+    const entries = await checkpoint(() => current()
+      ? repo.settingsByIds(ids.slice(page, page + inboxPageSize)).flatMap(row =>
+        row.value?.state === 'waiting' ? [row.value as InboxEntry] : [])
+      : []);
+    for (let batch = 0; batch < entries.length && current(); batch += discoveryWidth) {
+      yield entries.slice(batch, batch + discoveryWidth);
+    }
+  }
+}
+
+export async function scanCoverInbox(
+  s: Studio, checkpoint: PlanArchiveCheckpoint = async step => step(), isCurrent: () => boolean = () => true,
+) {
+  const repo = s.repo, root = s.root;
+  const currentWorkspace = () => !s.closing && s.repo === repo && s.root === root && isCurrent();
+  const assertCurrent = () => { if (!currentWorkspace()) throw Error('WORKSPACE_CHANGED'); };
+  const checked: PlanArchiveCheckpoint = step => checkpoint(() => { assertCurrent(); return step(); });
+  if (!currentWorkspace()) return;
+  for await (const batch of waitingBatches(repo, checkpoint, currentWorkspace)) {
+    const discovered = await Promise.allSettled(batch.map(entry => discoverCover(root, entry, assertCurrent)));
+    for (const [index, result] of discovered.entries()) {
+      if (!currentWorkspace()) return;
+      const entry = batch[index];
+      const currentEntry = () => repo.maybe('settings', prefix + entry.requestId)?.value as InboxEntry | undefined;
+      const assertWaiting = () => {
+        assertCurrent();
+        const waiting = currentEntry();
+        if (!sameInboxRequest(waiting, entry)) throw Error('COVER_INBOX_SCAN_OBSOLETE');
+        const work = s.get('works', entry.workId);
+        const active = activeCover(s, waiting, work);
+        if (waiting.planItemId && (!active || work.assets?.[coverAssetRole(entry.variant)]))
+          throw Error('COVER_INBOX_SUPERSEDED');
+        return { waiting, active };
       };
-      const receipt=await s.coverHandoff().receiveFile(file,state.workId,state.requestId,'image',generated,assertWaiting);
-      const active=assertWaiting();
-      if(active&&active.next.state!=='waiting'&&active.next.attemptId)
-       s.planCenterService().resumeCoverInbox({attemptId:active.next.attemptId,requestId:state.requestId});
-      if(!state.manualGeneration)await s.call('work.selectAsset',{workId:state.workId,role,assetId:receipt.assetId});
-      s.save('settings',{id:prefix+state.requestId,value:{...state,state:'received',assetId:receipt.assetId,receiptId:receipt.id,reason:null,receivedAt:s.now().toISOString()}});
-    }catch(e){
-      const reason=e instanceof Error&&/^[A-Z0-9_]+$/.test(e.message)?e.message:'COVER_INBOX_IMAGE_INVALID';
-      const current=s.repo.maybe('settings',prefix+state.requestId)?.value as InboxEntry|undefined;
-      if(current?.state==='waiting'&&reason==='COVER_INBOX_SUPERSEDED')saveEntry(s,{...current,state:'superseded'});
-      else if(current?.state==='waiting'&&current.reason!==reason)saveEntry(s,{...current,reason});
+      try {
+        if (result.status === 'rejected') throw result.reason;
+        if (!result.value) continue;
+        const candidate = result.value;
+        await checked(assertWaiting);
+        await s.coverHandoff().receiveInboxImage(candidate.file, entry.workId, entry.requestId, candidate.generated, {
+          checkpoint: checked,
+          isCurrent: currentWorkspace,
+          expectedSourceStamp: candidate.stamp,
+          select: !entry.manualGeneration,
+          beforeReceive(sha256) {
+            const { waiting } = assertWaiting();
+            if (candidate.generated && JSON.stringify(waiting.generation) !== JSON.stringify(candidate.generated))
+              throw Error('COVER_INBOX_SCAN_OBSOLETE');
+            checkCoverSource(candidate, !!entry.manualGeneration);
+            if (entry.planItemId && repo.workHasCoverSha256(sha256, entry.workId, !!entry.variant))
+              throw Error('COVER_INBOX_DUPLICATE_IMAGE');
+          },
+          afterReceive(receipt) {
+            const { waiting, active } = assertWaiting();
+            if (active && active.next.state !== 'waiting' && active.next.attemptId)
+              s.planCenterService().resumeCoverInbox({ attemptId: active.next.attemptId, requestId: entry.requestId });
+            saveEntry(s, { ...waiting, state: 'received', assetId: receipt.assetId, receiptId: receipt.id,
+              reason: null, receivedAt: s.now().toISOString() });
+          },
+        });
+      } catch (error) {
+        if (!currentWorkspace()) return;
+        const reason = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message) ? error.message : 'COVER_INBOX_IMAGE_INVALID';
+        if (reason === 'COVER_INBOX_SCAN_OBSOLETE' || reason === 'WORKSPACE_CHANGED') continue;
+        await checked(() => {
+          const waiting = currentEntry();
+          if (!sameInboxRequest(waiting, entry) || JSON.stringify(waiting.generation) !== JSON.stringify(entry.generation)) return;
+          if (reason === 'COVER_INBOX_SUPERSEDED') saveEntry(s, { ...waiting, state: 'superseded' });
+          else if (waiting.reason !== reason) saveEntry(s, { ...waiting, reason });
+        }).catch(error => { if (currentWorkspace()) throw error; });
+      }
     }
   }
 }

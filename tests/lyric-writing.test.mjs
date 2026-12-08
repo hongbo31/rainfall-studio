@@ -9,7 +9,7 @@ const { outputFiles } = await build({
   stdin: { contents: `export { Repository } from './src/core/database';
     export { LyricWritingService } from './src/core/lyric-writing';
     export { Studio } from './src/core/studio';
-    export { lyricResultText, lyricResultVersion } from './src/shared/lyric-writing';
+    export { lyricResultText, lyricResultVersion, highestScoredLyricVersion } from './src/shared/lyric-writing';
     export { prepareCreationTask, startCreationTask, materializeCreationTaskWork } from './src/core/creation-tasks';
     export { PlanCenterService } from './src/core/plan-center';
     export { saveMiguTemplate } from './src/core/migu-templates';
@@ -29,7 +29,20 @@ const compiled = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
   compiled, compiled.exports, createRequire(import.meta.url), process.cwd(),
 );
-const { Repository, LyricWritingService, lyricResultText, lyricResultVersion, ProviderTextAdapter, ApiCredentials, saveGenerationConfig, createProviderTextBroker } = compiled.exports;
+const { Repository, LyricWritingService, lyricResultText, lyricResultVersion, highestScoredLyricVersion, ProviderTextAdapter, ApiCredentials, saveGenerationConfig, createProviderTextBroker } = compiled.exports;
+
+function generationContext(request) {
+  const label = "本次创作资料：";
+  return JSON.parse(request.messages[1].content.split("\n").find(line => line.startsWith(label)).slice(label.length));
+}
+
+test("highest scored lyric fallback only returns a version with a matching, language-compliant review", () => {
+  const invalid = { id: "invalid", lyrics: "错语种歌词", review: { revisionId: "invalid", score: 99, languageMatches: false, findings: ["语种不符"] } };
+  const stale = { id: "stale", lyrics: "未复核歌词", review: { revisionId: "other", score: 100, languageMatches: true, findings: [] } };
+  const valid = { id: "valid", lyrics: "合规歌词", review: { revisionId: "valid", score: 70, languageMatches: true, findings: ["符合语种"] } };
+  assert.equal(highestScoredLyricVersion([invalid, stale]), undefined);
+  assert.equal(highestScoredLyricVersion([invalid, stale, valid]), valid);
+});
 
 test("a submitted creation draft waits for an explicit run or one-time schedule", t => {
   const { prepareCreationTask, startCreationTask, materializeCreationTaskWork, PlanCenterService } = compiled.exports;
@@ -249,21 +262,16 @@ for (const mode of ["musician", "inspiration"]) test(`direct Migu ${mode} starts
   assert.equal(started.miguCreation.templateId, template.id);
   assert.equal(repo.all("accountLocalArtists").length, 0);
   const generate = service.claim(id);
-  const context = JSON.parse(generate.messages[1].content);
+  const context = generationContext(generate);
   assert.deepEqual(context.miguTemplate, { language: "日语", genres: ["古典"], instrumental: true });
-  assert.equal(context.promptTemplate, prompt.content);
+  assert.ok(generate.messages[1].content.startsWith(prompt.content + "\n\n"));
   const titles = { title: "海辺の風", alternateTitle: "遠い潮" };
-  if (mode === "inspiration") {
-    const generated = record(generate, { ...titles, inspiration: "海沿いの道" });
-    assert.equal(generated.phase, "score");
-    const score = service.claim(id);
-    assert.deepEqual(JSON.parse(score.messages[1].content).miguTemplate, context.miguTemplate);
-    assert.equal(record(score, { score: 97, languageMatches: true, findings: ["符合要求"] }).state, "complete");
-  } else {
-    const generated = record(generate, { ...titles, style: "古典与弦乐" });
-    assert.equal(generated.state, "complete");
-    assert.equal(generated.versions[0].lyrics, undefined);
-  }
+  const generated = record(generate, { style: "古典与弦乐" });
+  assert.equal(generated.phase, "title");
+  const done = record(service.claim(id), titles);
+  assert.equal(done.state, "complete");
+  assert.equal(done.versions[0].lyrics, undefined);
+  assert.equal(done.versions[0].language, "日语");
 });
 
 test("a vocal Migu Suno plan retries from its frozen prompt and later schedules an instrumental run", t => {
@@ -339,17 +347,21 @@ test("a vocal Migu Suno plan retries from its frozen prompt and later schedules 
   const first = service.ready()[0].id;
   assert.notEqual(first, stoppedBeforeDispatch);
   const generation = service.claim(first);
-  const context = JSON.parse(generation.messages[1].content);
+  const context = generationContext(generation);
   assert.deepEqual(context.miguTemplate, { language: "日语", genres: ["古典"], instrumental: false });
-  assert.equal(context.promptTemplate, prompt.content);
-  assert.equal(context.inspiration, "海上落日");
+  assert.ok(generation.messages[1].content.startsWith(prompt.content + "\n\n"));
+  assert.equal(context.theme, "海上落日");
   service.record({ id: first, operationId: generation.operationId, result: result(generation, {
     title: "海の夕日", alternateTitle: "潮の光", style: "古典", language: "日语", lyrics: "海に夕陽が落ちる",
   }) });
   const review = service.claim(first);
-  assert.equal(JSON.parse(review.messages[1].content).creativeBrief.promptTemplate, prompt.content);
+  assert.match(review.messages[1].content, /海に夕陽が落ちる/u);
   service.record({ id: first, operationId: review.operationId, result: result(review, {
-    score: 99, languageMatches: true, findings: ["适合演唱"],
+    score: 99, analysis: "适合演唱", lyrics: "海に夕陽が落ちる",
+  }) });
+  const naming = service.claim(first);
+  service.record({ id: first, operationId: naming.operationId, result: result(naming, {
+    title: "海の夕日", alternateTitle: "潮の光",
   }) });
   tick();
   assert.equal(center.list().items[0].material.lyrics, "海に夕陽が落ちる");
@@ -380,401 +392,9 @@ test("a vocal Migu Suno plan retries from its frozen prompt and later schedules 
   assert.equal(center.runForPublication(taskInput, false).id, taskRun.id);
 });
 
-test("inspiration mode uses the selected platform artist and scores only the generated concept", t => {
-  const { repo, service, input, record } = setup(t);
-  const accountId = randomUUID(), otherAccount = randomUUID(), artistId = randomUUID(), templateId = randomUUID();
-  repo.save("accounts", { id: accountId, provider: "fanqie", name: "私用账号备注" });
-  repo.save("accounts", { id: otherAccount, provider: "fanqie", name: "另一账号" });
-  repo.save("promptTemplates", { id: templateId, name: "原始风格", content: "钢琴独奏，傍晚气氛" });
-  repo.save("accountLocalArtists", {
-    id: artistId, accountId, revision: 1, name: "器乐艺人", promptTemplateId: templateId,
-    defaults: { voice: "instrumental", genre: "钢琴", language: "中文", mood: "平静" },
-    profile: { singer: "艺人", contractMode: "exclusive" },
-  });
-  const request = {
-    id: input.id, platform: "fanqie", accountId, artistId, artistRevision: 1,
-    profileId: input.profileId, profileRevision: 1, consent: true,
-  };
-  assert.throws(() => service.startInspiration({ ...request, platform: "qqmusic" }), /ACCOUNT_PROVIDER_MISMATCH/);
-  assert.throws(() => service.startInspiration({ ...request, accountId: otherAccount }), /ARTIST_ACCOUNT_MISMATCH/);
-  assert.throws(() => service.startInspiration({ ...request, artistRevision: 2 }), /LYRIC_ARTIST_CHANGED/);
-  assert.throws(() => service.startInspiration({ ...request, inspiration: "多余的用户输入" }));
-  const started = service.startInspiration(request);
-  assert.equal(started.kind, "inspiration");
-  assert.deepEqual(service.startInspiration(request), started);
-  assert.equal(repo.maybe("lyricJobs", input.id), undefined, "legacy workers cannot dispatch inspiration jobs");
-  assert.equal(service.ready()[0].id, input.id);
-
-  const generation = service.claim(input.id);
-  assert.equal(generation.phase, "generate");
-  assert.match(generation.messages[0].content, /灵感/);
-  const context = JSON.parse(generation.messages[1].content);
-  assert.equal(context.platform, "番茄音乐");
-  assert.equal(context.musician.genre, "钢琴");
-  assert.match(context.promptTemplate, /钢琴独奏/);
-  assert.doesNotMatch(generation.messages[1].content, /私用账号备注|contractMode/);
-
-  const concept = { title: "向晚", alternateTitle: "屋檐下的静音", inspiration: "下班后停在屋檐下数落雨声，气氛逐渐平静。" };
-  const generated = record(generation, { ...concept, title: "《向·晚》", alternateTitle: "【屋檐下／的静音🌧】" });
-  assert.equal(generated.phase, "score");
-  assert.deepEqual(generated.versions, []);
-  const score = service.claim(input.id);
-  assert.equal(score.phase, "score");
-  assert.equal(score.revisionId, generated.inspirationResult.id);
-  assert.equal(JSON.parse(score.messages[1].content).revisionId, undefined);
-  assert.equal(JSON.parse(score.messages[1].content).title, concept.title);
-  assert.equal(JSON.parse(score.messages[1].content).alternateTitle, concept.alternateTitle);
-  assert.match(generation.messages[0].content, /核心场景/);
-  assert.match(score.messages[1].content, /下班后停在屋檐下/);
-  assert.doesNotMatch(score.messages[1].content, /钢琴独奏，傍晚气氛/);
-  const output = { score: 91, languageMatches: true, findings: ["两个标题可进一步拉开意象"] };
-  const review = { ...output, revisionId: generated.inspirationResult.id };
-  const finished = record(score, output);
-  assert.equal(finished.state, "rejected");
-  assert.deepEqual(finished.inspirationResult, { ...concept, id: review.revisionId, review });
-  assert.deepEqual(service.ready(), []);
-  assert.equal(service.list()[0].title, concept.title);
-  assert.deepEqual(new LyricWritingService(repo).read(input.id).inspirationResult, finished.inspirationResult);
-});
-
-for (const mode of ["inspiration", "musician"]) test(`a saved ${mode} workflow passes the musician and verified draft through in order`, t => {
-  const { repo, service, input, result } = setup(t);
-  const { PlanCenterService, executePlanCenter, tickPlanCenter, planPuleAction } = compiled.exports;
-  const artistId = randomUUID(), accountId = randomUUID(), templateId = randomUUID(), musicId = randomUUID();
-  const instrumental = mode === "musician";
-  const artist = { id: artistId, revision: 1, name: "本地歌手", promptTemplateId: templateId,
-    defaults: { voice: instrumental ? "instrumental" : "female", genre: "民谣", duration: 165 },
-    profile: { singer: "本地歌手", gender: "female", lyricist: "词作者", composer: "曲作者", contractMode: "exclusive" } };
-  repo.save("accounts", { id: accountId, provider: "fanqie", name: "我的平台账号" });
-  repo.save("accountLocalArtists", artist);
-  repo.save("artists", artist);
-  repo.save("promptTemplates", { id: templateId, revision: 1, name: "叙事模板", content: "写回家路上的故事" });
-  repo.save("settings", { id: "api-profile:" + musicId, kind: "music", providerId: "yourmusic", revision: 1,
-    label: "谱乐", modelId: "chirp-v6", executionEnabled: false });
-  const center = new PlanCenterService(repo, { capabilities: { text: { available: true }, music: { available: true } } });
-  const studio = { repo, root: "fixture-library", now: () => new Date(), mode: "production",
-    lyricWritingService: () => service, planCenterService: () => center };
-  const plan = center.save({ expectedRevision: null, plan: { id: randomUUID(), title: "计划", artistId,
-    schedule: { kind: "daily", localTime: "09:00" },
-    material: { source: "workflow" }, outputs: { lyrics: true, cover: false, music: true },
-    workflow: { accountId, platform: "fanqie", mode, inspiration: instrumental ? "" : "雨夜回家", maxRewrites: 3 },
-    routing: { text: { source: "override", profileId: input.profileId }, image: { source: "default" },
-      music: { source: "override", profileId: musicId } },
-    text: { consent: true }, music: { route: "pule", profileId: musicId, profileRevision: 1, modelId: "chirp-v6",
-      consent: true, budgetCredits: 1, maxCostPerRequestCredits: 1, versionPolicy: "first",
-      creditPolicy: { mode: "uncapped_existing_credits", noRecharge: true, actualCostUnknown: true, consent: true } },
-    authorization: { text: true, music: true, publish: false },
-  } });
-  assert.equal(plan.workflowSnapshot.accountName, "我的平台账号");
-  assert.equal(plan.songType, instrumental ? "instrumental" : "vocal");
-  const preview = center.preview({ id: plan.id });
-  const run = center.run({ id: plan.id, expectedRevision: plan.revision, summaryHash: preview.summaryHash, requestId: randomUUID(), source: "debug" });
-  const item = center.list().items[0];
-  assert.throws(() => center.claim({ runId: run.id, itemId: item.id, stage: "music_submit" }), /STAGE_PREREQUISITE/);
-  const tick = () => tickPlanCenter(studio);
-  tick();
-  tick();
-  assert.equal(service.ready().length, 1);
-  const id = service.ready()[0].id;
-  const stage = center.list().stageAttempts[0];
-  assert.throws(() => center.record({ attemptId: stage.id, status: "succeeded", evidenceId: id }),
-    /WORKFLOW_LYRICS_EVIDENCE_REQUIRED/);
-  const first = service.claim(id);
-  const context = JSON.parse(first.messages[1].content);
-  assert.equal(context.musician.lyricist, "词作者");
-  assert.equal(context.musician.name, "本地歌手");
-  assert.equal(context.inspiration, instrumental ? "" : "雨夜回家");
-  assert.equal(context.promptTemplate, instrumental ? "写回家路上的故事" : null);
-  const generated = { title: "灯还亮着", alternateTitle: "夜行", style: "民谣与钢琴",
-    ...(instrumental ? {} : { lyrics: "[主歌]\n灯还亮着", language: "中文" }) };
-  service.record({ id, operationId: first.operationId, result: result(first, {
-    ...generated, title: "〈灯还亮着〉", alternateTitle: "夜·行✨",
-  }) });
-  if (!instrumental) {
-    const score = service.claim(id);
-    service.record({ id, operationId: score.operationId, result: result(score, {
-      score: 98, languageMatches: true, findings: ["适合演唱"],
-    }) });
-  }
-  tick();
-  const draft = center.list().items[0].material;
-  assert.equal(draft.title, generated.title);
-  assert.equal(draft.alternateTitle, generated.alternateTitle);
-  if (instrumental) assert.equal(Object.hasOwn(draft, "lyrics"), false);
-  else assert.equal(draft.lyrics, generated.lyrics);
-  assert.equal(center.next({ runId: run.id }).stage, "music_submit");
-  const [task] = planPuleAction(studio, "list", {});
-  const music = planPuleAction(studio, "claim", task);
-  assert.equal(music.custom.title, generated.title);
-  assert.equal(music.custom.style, generated.style);
-  assert.equal(music.custom.lyrics, generated.lyrics ?? "");
-  assert.equal(music.custom.vocalGender, instrumental ? undefined : "female");
-
-  executePlanCenter(studio, "planCenter.stop", { runId: run.id });
-  planPuleAction(studio, "record", { ...task, attemptId: music.attemptId, status: "failed", reason: "fixture-stopped" });
-  const nextRun = center.run({ id: plan.id, expectedRevision: plan.revision, summaryHash: preview.summaryHash,
-    requestId: randomUUID(), source: "debug" });
-  tick();
-  assert.equal(service.ready().length, 1);
-  assert.equal(executePlanCenter(studio, "planCenter.stop", { runId: nextRun.id }).state, "stopped");
-  assert.equal(service.ready().length, 0);
-  assert.deepEqual(planPuleAction(studio, "list", {}), []);
-  repo.save("promptTemplates", { ...repo.get("promptTemplates", templateId), revision: 2 });
-  assert.equal(center.preview({ id: plan.id }).summary.routeIssue, "WORKFLOW_TEMPLATE_CHANGED");
-});
-
-test("both lyric modes use automatic limits and a musician's linked template", t => {
-  const { repo, service, input } = setup(t);
-  delete input.budgetMicros;
-  const other = randomUUID(), linked = randomUUID(), artistId = randomUUID();
-  repo.save("promptTemplates", { id: linked, name: "关联模板", content: "关联内容" });
-  repo.save("promptTemplates", { id: other, name: "其他模板", content: "其他内容" });
-  repo.save("accountLocalArtists", { id: artistId, name: "歌手", promptTemplateId: linked });
-  const inspiration = service.start({ ...input, templateId: other });
-  assert.equal(inspiration.templateName, null);
-  assert.ok(inspiration.budgetMicros > 0);
-  const musician = service.start({ ...input, id: randomUUID(), mode: "musician", artistId, templateId: other });
-  assert.equal(musician.templateName, "关联模板");
-  const request = service.claim(musician.id);
-  assert.deepEqual(JSON.parse(request.messages[1].content).inspiration, "");
-  assert.match(request.messages[1].content, /关联内容/);
-});
-
-test("an instrumental musician receives titles and style in one text call", t => {
-  const { repo, service, input, record } = setup(t);
-  const artistId = randomUUID(), templateId = randomUUID();
-  repo.save("accountLocalArtists", { id: artistId, name: "器乐艺人", defaults: { voice: "instrumental", language: "泰语" }, promptTemplateId: templateId });
-  repo.save("promptTemplates", { id: templateId, name: "钢琴模板", content: "深夜独奏，温暖钢琴" });
-  assert.throws(() => service.start({ ...input, mode: "musician", artistId, expectedSongType: "vocal" }), /LYRIC_MUSICIAN_SONG_TYPE_CHANGED/);
-  const started = service.start({ ...input, mode: "musician", artistId });
-  assert.equal(started.songType, "instrumental");
-  assert.equal(started.maxRewrites, 0);
-  const request = service.claim(input.id);
-  assert.match(request.messages[0].content, /纯音乐/);
-  assert.match(request.messages[1].content, /深夜独奏/);
-
-  const finished = record(request, {
-    title: "《คืนฝัน\uFE0F🎵》", alternateTitle: "「  Echo\t　7 ℹ️ 1️⃣ ✨! 」", style: "温暖钢琴", lyrics: "多余的歌词",
-  });
-  assert.equal(finished.state, "complete");
-  assert.equal(finished.versions[0].lyrics, undefined);
-  assert.equal(finished.versions[0].review, null);
-  assert.equal(lyricResultText(finished.versions[0]), "คืนฝัน、Echo 7\r\n温暖钢琴");
-  assert.match(request.messages[0].content, /声音.*画面/);
-  assert.equal(JSON.parse(request.messages[1].content).musician.language, "泰语");
-  assert.deepEqual(service.ready(), []);
-  assert.equal(service.list()[0].songType, "instrumental");
-});
-
 test("the lyrics TXT starts with both titles, then the style and lyrics", () => {
   assert.equal(lyricResultText({ title: "等灯", alternateTitle: "夜归", style: "民谣", lyrics: "窗灯等我\n已经秋天" }),
     "等灯、夜归\r\n民谣\r\n窗灯等我\r\n已经秋天");
-});
-
-test("generated titles still reject empty or overlong values after cleanup", t => {
-  const { service, input, result } = setup(t);
-  for (const [title, alternateTitle] of [
-    ["《🎵！？》", "窗灯"],
-    ["夜".repeat(41), "听雨"],
-  ]) {
-    const id = randomUUID();
-    service.start({ ...input, id });
-    const request = service.claim(id);
-    const job = service.record({ id, operationId: request.operationId, result: result(request, {
-      title, alternateTitle, style: "民谣", language: "中文", lyrics: "窗灯等我",
-    }) });
-    assert.equal(job.state, "blocked");
-    assert.equal(job.reason, "LYRIC_RESULT_INVALID");
-    assert.deepEqual(job.versions, []);
-  }
-});
-
-test("new and historical lyric results expose at most 1000 style characters", t => {
-  const { repo, service, input, record } = setup(t);
-  const atLimit = "风".repeat(999) + "🎵";
-  const overflow = atLimit + "超出的风格描述";
-  service.start(input);
-  const request = service.claim(input.id);
-  const result = record(request, { title: "等灯", alternateTitle: "夜归", style: overflow, language: "中文", lyrics: "窗灯等我" });
-  assert.equal(result.phase, "score");
-  assert.equal(result.versions[0].style, atLimit);
-  const stored = repo.get("lyricJobs", input.id);
-  assert.equal(stored.versions[0].style, atLimit);
-  repo.save("lyricJobs", { ...stored, versions: [{ ...stored.versions[0], title: "《旧歌名》", style: overflow }] });
-  const historical = service.read(input.id).versions[0];
-  assert.equal(historical.title, "《旧歌名》");
-  assert.equal(historical.style, atLimit);
-  assert.equal(lyricResultText(historical).split("\r\n")[1], atLimit);
-  assert.equal(repo.get("lyricJobs", input.id).versions[0].style, overflow);
-});
-
-test("generate, independently score, rewrite the same song, and suggest a separate prompt", t => {
-  const { repo, service, input, record } = setup(t);
-  const templateId = randomUUID();
-  const artistId = randomUUID();
-  repo.save("promptTemplates", { id: templateId, name: "原模板", revision: 1, content: "保留副歌气口的模板" });
-  repo.save("accountLocalArtists", { id: artistId, name: "本地歌手", profile: { singer: "本地歌手", voicePersona: "细腻", contractMode: "exclusive" }, defaults: { genre: "民谣", language: "中文" }, promptTemplateId: templateId });
-  service.start({ ...input, mode: "musician", artistId, inspiration: "" });
-  const first = service.claim(input.id);
-  assert.match(first.messages[1].content, /本地歌手/);
-  assert.match(first.messages[1].content, /保留副歌气口的模板/);
-  assert.doesNotMatch(first.messages[1].content, /contractMode/);
-  const firstResult = record(first, {
-    title: "《等·灯✨》", alternateTitle: "【夜归？！】", style: "民谣、木吉他", language: "中文",
-    lyrics: "[主歌]\n窗灯等我回家，雨落下来。", creativeSummary: "用窗灯串起雨夜归家的段落。",
-  });
-  const [firstVersion] = firstResult.versions;
-  assert.equal(firstVersion.title, "等灯");
-  assert.equal(firstVersion.alternateTitle, "夜归");
-  assert.equal(firstVersion.style, "民谣、木吉他");
-  assert.equal(firstVersion.lyrics, "[主歌]\n窗灯等我回家，雨落下来。");
-  assert.equal(firstVersion.creativeSummary, "用窗灯串起雨夜归家的段落。");
-  assert.match(first.messages[0].content, /副歌.*短句/);
-  assert.match(first.messages[0].content, /文字、数字和词间空格/);
-  assert.match(first.messages[0].content, /lyrics, title, alternateTitle/);
-  const score = service.claim(input.id);
-  assert.match(score.messages[1].content, /窗灯等我回家/);
-  assert.match(score.messages[1].content, /保留副歌气口的模板/);
-  record(score, { revisionId: firstResult.versions[0].id, score: 88, languageMatches: true, findings: ["补足动作细节"] });
-  const rewrite = service.claim(input.id);
-  assert.match(rewrite.messages[1].content, /补足动作细节/);
-  const revised = record(rewrite, { lyrics: "[主歌]\n收起雨伞听见门响" });
-  const done = record(service.claim(input.id), { revisionId: revised.versions[1].id, score: 96, languageMatches: true, findings: ["画面清晰"] });
-  assert.equal(done.state, "complete");
-  assert.equal(done.rewrites, 1);
-  assert.deepEqual(done.versions.map(({ title, alternateTitle }) => [title, alternateTitle]), [["等灯", "夜归"], ["等灯", "夜归"]]);
-  service.suggest({ id: input.id, requestId: randomUUID(), consent: true });
-  const prompt = record(service.claim(input.id), { prompt: "优先用具体动作刻画人物关系" });
-  assert.equal(prompt.suggestedPrompt, "优先用具体动作刻画人物关系");
-  assert.equal(repo.get("promptTemplates", templateId).content, "保留副歌气口的模板");
-});
-
-test("vocal lyrics default to a target of 90 and stop when they meet it", t => {
-  const { service, input, record } = setup(t);
-  for (const targetScore of [-1, 90.5, 101]) {
-    assert.throws(() => service.start({ ...input, targetScore }));
-  }
-  const started = service.start(input);
-  assert.equal(started.targetScore, 90);
-  record(service.claim(input.id), { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" });
-  const score = service.claim(input.id);
-  const finished = record(score, { score: 90, languageMatches: true, findings: ["语句适合演唱"] });
-  assert.equal(finished.state, "complete");
-  assert.equal(finished.resultVersionId, finished.versions[0].id);
-  assert.equal(finished.versions[0].review.revisionId, score.revisionId);
-  assert.equal(finished.rewrites, 0);
-  assert.deepEqual(service.ready(), []);
-});
-
-test("a complete rubric accepts integer strings and ignores extra commentary and redundant totals", t => {
-  const { service, input, record } = setup(t);
-  service.start(input);
-  record(service.claim(input.id), { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" });
-  const request = service.claim(input.id);
-  const rubric = { styleFit: 18, narrative: 19, naturalness: 20, singability: 19, hook: 18 };
-  const findings = ["副歌气口自然"];
-  const outcome = record(request, {
-    rubric: { ...rubric, naturalness: " 20 ", comment: "未经请求的分项说明" }, score: "94 分", languageMatches: true,
-    findings, summary: "未经请求的总评",
-  });
-  assert.equal(outcome.state, "complete");
-  assert.deepEqual(outcome.versions[0].review, { rubric, score: 94, revisionId: request.revisionId, languageMatches: true, findings });
-});
-
-for (const [issue, contents] of [
-  ["json", () => "{broken"],
-  ["score", valid => JSON.stringify({ ...valid, score: "96" })],
-  ["languageMatches", valid => JSON.stringify({ ...valid, languageMatches: "true" })],
-  ["findings", valid => JSON.stringify({ ...valid, findings: "词句流畅" })],
-  ["rubric", valid => JSON.stringify({ ...valid, rubric: { styleFit: 19, narrative: 19, naturalness: 19, singability: 19, hook: "21" } })],
-  ["revision", valid => JSON.stringify({ ...valid, revisionId: randomUUID() })],
-]) test(`malformed reviews preserve the draft and diagnose ${issue}`, t => {
-  const { service, input, record, result } = setup(t);
-  service.start(input);
-  const saved = record(service.claim(input.id), { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" });
-  const request = service.claim(input.id);
-  const valid = { score: 96, languageMatches: true, findings: ["词句流畅"] };
-  const outcome = service.record({ id: input.id, operationId: request.operationId, result: { ...result(request, valid), content: contents(valid) } });
-  assert.equal(outcome.state, "blocked");
-  assert.equal(outcome.reason, "LYRIC_REVIEW_INVALID");
-  assert.equal(outcome.reviewIssue, issue);
-  assert.deepEqual(outcome.versions, saved.versions);
-  assert.ok(outcome.spentMicros > saved.spentMicros);
-  assert.equal(outcome.reservedMicros, 0);
-  assert.deepEqual(service.ready(), []);
-});
-
-test("a review cannot attach to a revision other than the one claimed", t => {
-  const { repo, service, input, record } = setup(t);
-  service.start(input);
-  const saved = record(service.claim(input.id), { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" });
-  const request = service.claim(input.id);
-  const dispatching = repo.get("lyricJobs", input.id);
-  const replacement = { ...saved.versions[0], id: randomUUID(), lyrics: "另一份歌词" };
-  repo.save("lyricJobs", { ...dispatching, versions: [...dispatching.versions, replacement] });
-  const outcome = record(request, { score: 96, languageMatches: true, findings: ["词句流畅"] });
-  assert.equal(outcome.state, "blocked");
-  assert.equal(outcome.reviewIssue, "revision");
-  assert.deepEqual(outcome.versions.at(-1), replacement);
-});
-
-test("an interrupted plan rewrite uses the remaining attempts and keeps the best verified draft", t => {
-  const { repo, service, input, record, result } = setup(t);
-  const artistId = randomUUID();
-  repo.save("accountLocalArtists", { id: artistId, name: "歌手", defaults: { language: "中文" } });
-  service.startForPlan({ ...input, artistId, maxRewrites: 2 }, randomUUID());
-  const original = { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" };
-  record(service.claim(input.id), original);
-  const scored = record(service.claim(input.id), { score: 76, languageMatches: true, findings: ["保留副歌"] });
-  const endRewrite = (request, finishReason, tokens) => service.record({ id: input.id, operationId: request.operationId, result: {
-    ...result(request, null), status: "invalid", content: null, finishReason, reason: "TEXT_RESPONSE_METADATA_INVALID",
-    usage: { promptTokens: 100, completionTokens: tokens, cachedTokens: 0 },
-  } });
-  const request = service.claim(input.id);
-  const interrupted = endRewrite(request, "length", request.maxOutputTokens);
-  assert.equal(interrupted.state, "ready");
-  assert.equal(interrupted.phase, "rewrite");
-  assert.equal(interrupted.rewrites, 1);
-  assert.equal(interrupted.reservedMicros, 0);
-  assert.deepEqual(interrupted.versions, scored.versions);
-  assert.deepEqual(interrupted.textIssue, { phase: "rewrite", reason: "TEXT_OUTPUT_TRUNCATED", httpStatus: 200,
-    finishReason: "length", hasReceipt: true, completionTokens: request.maxOutputTokens, maxOutputTokens: request.maxOutputTokens });
-
-  const retry = service.claim(input.id);
-  assert.equal(retry.phase, "rewrite");
-  assert.equal(retry.revisionId, request.revisionId);
-  assert.ok(retry.maxOutputTokens > request.maxOutputTokens);
-  assert.notEqual(retry.operationId, request.operationId);
-  assert.equal(JSON.parse(retry.messages[1].content).lyrics, original.lyrics);
-  const final = endRewrite(retry, "insufficient_system_resource", 10);
-  assert.equal(final.state, "complete");
-  assert.equal(final.rewrites, 2);
-  assert.equal(final.resultVersionId, request.revisionId);
-  assert.equal(final.textIssue.reason, "TEXT_OUTPUT_INTERRUPTED");
-  assert.ok(final.spentMicros > interrupted.spentMicros);
-  assert.deepEqual(final.versions, scored.versions);
-});
-
-test("an unusable reply before the first verified draft has a single budgeted retry and keeps the same scoring target", t => {
-  const { repo, service, input, record, result } = setup(t);
-  const artistId = randomUUID();
-  repo.save("accountLocalArtists", { id: artistId, name: "歌手" });
-  service.startForPlan({ ...input, artistId }, randomUUID());
-  const saved = record(service.claim(input.id), { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" });
-  const blank = () => {
-    const request = service.claim(input.id);
-    assert.equal(request.phase, "score");
-    assert.equal(request.revisionId, saved.versions[0].id);
-    return service.record({ id: input.id, operationId: request.operationId, result: { ...result(request, null), content: " \n " } });
-  };
-  const retried = blank();
-  assert.equal(retried.state, "ready");
-  assert.equal(retried.textIssue.reason, "TEXT_CONTENT_INVALID");
-  const blocked = blank();
-  assert.equal(blocked.state, "blocked");
-  assert.equal(blocked.reason, "TEXT_CONTENT_INVALID");
-  assert.deepEqual(blocked.versions, saved.versions);
-  assert.deepEqual(service.ready(), []);
 });
 
 test("the automatic response retry stops when the settled call leaves insufficient budget", t => {
@@ -803,8 +423,8 @@ for (const reason of ["content_filter", null]) test(`a plan does not recover aut
   const artistId = randomUUID();
   repo.save("accountLocalArtists", { id: artistId, name: "歌手" });
   service.startForPlan({ ...input, artistId }, randomUUID());
-  record(service.claim(input.id), { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: "雨落在窗边" });
-  const scored = record(service.claim(input.id), { score: 76, languageMatches: true, findings: ["保留副歌"] });
+  record(service.claim(input.id), { style: "民谣", language: "中文", lyrics: "雨落在窗边" });
+  const scored = record(service.claim(input.id), { score: 76, analysis: "保留副歌", lyrics: "雨停在窗边" });
   const request = service.claim(input.id);
   const response = result(request, null);
   const outcome = service.record({ id: input.id, operationId: request.operationId, result: reason
@@ -814,152 +434,6 @@ for (const reason of ["content_filter", null]) test(`a plan does not recover aut
   assert.equal(outcome.reason, reason ? "TEXT_CONTENT_FILTERED" : "TEXT_OUTCOME_UNKNOWN");
   assert.deepEqual(outcome.versions, scored.versions);
   assert.deepEqual(service.ready(), []);
-});
-
-for (const plan of [false, true]) test(`${plan ? "plan" : "standalone"} lyric reviews use the original brief and revise the best eligible draft`, async t => {
-  const { repo, service, input } = setup(t);
-  const artistId = randomUUID();
-  const promptTemplateId = randomUUID();
-  const template = "6080 国语苦情歌，保留短句副歌和自然气口";
-  repo.save("promptTemplates", { id: promptTemplateId, name: "苦情歌", content: template });
-  repo.save("accountLocalArtists", { id: artistId, name: "本地歌手", promptTemplateId, defaults: { language: "中文" } });
-  const settings = { ...input, mode: "musician", artistId, inspiration: "", targetScore: 93, maxRewrites: 4 };
-  if (plan) service.startForPlan(settings, randomUUID());
-  else service.start(settings);
-
-  const first = "我沿着灯影走到站台";
-  const second = "我一路走到老车站，停了半天没说话";
-  const third = "末班车进站时，我把车票攥皱";
-  const initialStyle = "国语苦情民谣，慢板，副歌留出长尾音";
-  const rubric = { styleFit: 18, narrative: 17, naturalness: 18, singability: 17, hook: 18 };
-  const responses = [
-    { title: "灯影", alternateTitle: "末班车进站", style: initialStyle, language: "中文", lyrics: first },
-    { rubric, languageMatches: true, findings: ["加一个具体动作", "保留‘灯影’的开场画面"] },
-    { lyrics: second, creativeSummary: "把‘灯影’换成长句" },
-    { score: 99, rubric: { ...rubric, styleFit: 12, singability: 7 }, languageMatches: true, findings: ["长句的气口不自然"] },
-    { lyrics: third },
-    { score: 93, languageMatches: true, findings: ["语句自然，动作清楚"] },
-  ];
-  const messages = [];
-  const adapter = new ProviderTextAdapter({ credential: async () => "offline-test-token", request: async outbound => {
-    await outbound.assertDispatch();
-    const message = JSON.parse(outbound.body.messages[1].content);
-    const content = responses[messages.push(message) - 1];
-    return { status: 200, body: { id: `fixture-${messages.length}`, model: "mock-model",
-      choices: [{ finish_reason: "stop", message: { content: JSON.stringify(content) } }],
-      usage: { prompt_tokens: 50, completion_tokens: 40, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 50 } } };
-  } });
-  const revisions = [];
-  for (let index = 0; index < responses.length; index++) {
-    assert.equal(service.ready()[0]?.id, input.id);
-    const request = service.claim(input.id);
-    revisions.push(request.revisionId);
-    if (request.phase === "score") assert.match(request.messages[0].content, /资深作词人.*首稿/);
-    const received = await adapter.invoke(request);
-    assert.notEqual(received.content, null);
-    service.record({ id: request.jobId, operationId: request.operationId, result: received });
-    if (index === 2) {
-      // A saved rewrite may carry a different style. Review against the first draft anyway.
-      const saved = repo.get("lyricJobs", input.id);
-      repo.save("lyricJobs", { ...saved, versions: [saved.versions[0], { ...saved.versions[1], style: "快板流行舞曲" }] });
-    }
-  }
-
-  const finished = service.read(input.id);
-  const [initial, revised, final] = finished.versions;
-  assert.deepEqual(revisions, [null, initial.id, initial.id, revised.id, initial.id, final.id]);
-  assert.deepEqual(messages.slice(1).map(({ lyrics, revisionId, previousScore, targetScore, findings }) =>
-    ({ lyrics, revisionId, previousScore, targetScore, findings })), [
-    { lyrics: first, revisionId: undefined, previousScore: undefined, targetScore: undefined, findings: undefined },
-    { lyrics: first, revisionId: undefined, previousScore: 88, targetScore: 93, findings: responses[1].findings },
-    { lyrics: second, revisionId: undefined, previousScore: undefined, targetScore: undefined, findings: undefined },
-    { lyrics: first, revisionId: undefined, previousScore: 88, targetScore: 93, findings: responses[1].findings },
-    { lyrics: third, revisionId: undefined, previousScore: undefined, targetScore: undefined, findings: undefined },
-  ]);
-  for (const message of messages.slice(1)) {
-    assert.equal(message.style, initialStyle);
-    assert.equal(message.creativeBrief.promptTemplate, template);
-    assert.equal(message.creativeBrief.musician.language, "中文");
-  }
-  assert.deepEqual(initial.review.rubric, rubric);
-  assert.equal(initial.review.score, 88);
-  assert.equal(revised.review.score, 72);
-  assert.deepEqual(messages[4].discardedRevision, { score: 72, languageMatches: true,
-    findings: responses[3].findings, creativeSummary: responses[2].creativeSummary });
-  assert.equal(messages[2].languageMatches, true);
-  assert.equal(messages[4].languageMatches, true);
-  assert.equal(finished.state, "complete");
-  assert.equal(finished.rewrites, 2);
-  assert.equal(finished.resultVersionId, final.id);
-  assert.deepEqual(service.ready(), []);
-  assert.throws(() => service.claim(input.id), /LYRIC_STATE_NOT_READY/);
-});
-
-test("an earlier identical lyric becomes the current draft with its original review after reload", t => {
-  const { repo, service, input, record } = setup(t);
-  const first = "雨落在窗边";
-  const second = "雨里有人叩响窗";
-  const third = "我收好雨伞，听见你敲了两下窗";
-  service.start({ ...input, targetScore: 93, maxRewrites: 3 });
-  record(service.claim(input.id), { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: first });
-  const score = (value, finding) => {
-    const request = service.claim(input.id);
-    return record(request, { revisionId: request.revisionId, score: value, languageMatches: true, findings: [finding] });
-  };
-  const initial = score(91, "明确等待的人物").versions[0];
-  record(service.claim(input.id), { lyrics: second });
-  const revised = score(84, "调整叙事顺序").versions[1];
-  assert.equal(lyricResultVersion(service.read(input.id)).id, revised.id);
-  const repeated = record(service.claim(input.id), { lyrics: first });
-  assert.equal(repeated.phase, "rewrite");
-  assert.equal(repeated.rewrites, 2);
-  assert.deepEqual(repeated.versions.map(version => version.id), [initial.id, revised.id]);
-
-  const reopened = new LyricWritingService(repo);
-  assert.equal(lyricResultVersion(reopened.read(input.id)).id, initial.id);
-  const restartsFrom = reopened.claim(input.id);
-  assert.equal(restartsFrom.revisionId, initial.id);
-  const request = JSON.parse(restartsFrom.messages[1].content);
-  assert.equal(request.lyrics, first);
-  assert.equal(request.previousScore, initial.review.score);
-  assert.deepEqual(request.findings, initial.review.findings);
-  const changed = record(restartsFrom, { lyrics: third });
-  assert.equal(lyricResultVersion(changed).lyrics, third);
-  assert.equal(changed.versions.at(-1).rewriteNumber, 3);
-  const finished = score(90, "最后一句还能润色");
-  assert.equal(finished.state, "complete");
-  assert.equal(finished.rewrites, 3);
-  assert.equal(finished.resultVersionId, initial.id);
-  assert.deepEqual(service.ready(), []);
-});
-
-test("custom lyric targets keep the highest score when valid rewrites run out", t => {
-  const { service, input, record } = setup(t);
-  const original = "雨落在窗边";
-  service.start({ ...input, targetScore: 93, maxRewrites: 2 });
-  record(service.claim(input.id), { title: "等灯", alternateTitle: "夜归", style: "民谣", language: "中文", lyrics: original });
-  const score = value => {
-    const request = service.claim(input.id);
-    return record(request, { revisionId: request.revisionId, score: value, languageMatches: true, findings: ["继续调整断句"] });
-  };
-  assert.equal(score(91).phase, "rewrite");
-  const rewrite = service.claim(input.id);
-  assert.equal(JSON.parse(rewrite.messages[1].content).targetScore, 93);
-  const repeated = record(rewrite, { lyrics: original });
-  assert.equal(repeated.phase, "rewrite");
-  assert.equal(repeated.rewrites, 1);
-  assert.equal(repeated.versions.length, 1);
-  record(service.claim(input.id), { lyrics: "雨里有人叩响窗" });
-  const finished = score(84);
-  assert.equal(finished.state, "complete");
-  assert.equal(finished.rewrites, 2);
-  assert.equal(finished.resultVersionId, finished.versions[0].id);
-  assert.equal(service.read(input.id).targetScore, 93);
-  assert.deepEqual(service.ready(), []);
-  service.suggest({ id: input.id, requestId: randomUUID(), consent: true });
-  const suggested = record(service.claim(input.id), { prompt: "把动作放在句尾" });
-  assert.equal(suggested.state, "complete");
-  assert.equal(suggested.resultVersionId, finished.resultVersionId);
 });
 
 test("budget, model revision and interrupted dispatch prevent unapproved retries", t => {
@@ -1015,15 +489,15 @@ test("lyric queue tracks each phase readiness and wakes a worker after saving", 
   const request = service.claim(input.id);
   assert.equal(notices.length, 1, "claiming must not request another wake");
   clock = new Date("2026-11-19T08:00:35Z");
-  record(request, { title: "窗灯", alternateTitle: "伞边", style: "民谣", language: "中文", lyrics: "雨落在窗边" });
-  assert.equal(service.read(input.id).phase, "score");
+  record(request, { style: "民谣", language: "中文" });
+  assert.equal(service.read(input.id).phase, "title");
   assert.deepEqual(notices, [[input.id, "lyricJobs", "ready"], [input.id, "lyricJobs", "ready"]]);
   assert.equal(service.ready()[0].readyAt, clock.toISOString());
   const old = { ...repo.get("lyricJobs", input.id) };
   delete old.readyAt;
   repo.save("lyricJobs", old);
   assert.equal(Object.hasOwn(service.ready()[0], "readyAt"), false);
-  assert.equal(service.claim(input.id).phase, "score", "old ready jobs still claim");
+  assert.equal(service.claim(input.id).phase, "title", "ready jobs without timestamps still claim");
 });
 
 test("lyric workers fill a second slot for the same profile without replaying stopped requests", async t => {
@@ -1035,7 +509,7 @@ test("lyric workers fill a second slot for the same profile without replaying st
   const [slow, second, beforeSend, queuedStop] = jobs;
   const transportReady = Promise.withResolvers(), continueDispatch = Promise.withResolvers();
   const adapter = new ProviderTextAdapter({ credential: async () => "offline-test-token", request: async request => {
-    const inspiration = JSON.parse(request.body.messages[1].content).inspiration;
+    const inspiration = JSON.parse(request.body.messages[1].content.split("\n").find(line => line.startsWith("本次创作资料：")).slice("本次创作资料：".length)).theme;
     const job = jobs.find(job => job.input.inspiration === inspiration);
     assert.ok(job);
     if (job === beforeSend) {
@@ -1049,7 +523,7 @@ test("lyric workers fill a second slot for the same profile without replaying st
     await job.response.promise;
     return { status: 200, body: { id: `receipt-${job.input.id}`, model: "mock-model",
       choices: [{ finish_reason: "stop", message: { content: JSON.stringify({
-        title: inspiration, alternateTitle: `${inspiration}的灯`, style: "民谣", language: "中文", lyrics: "屋檐下有雨" }) } }],
+        style: "民谣", language: "中文" }) } }],
       usage: { prompt_tokens: 100, completion_tokens: 100, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 100 } } };
   } });
   const broker = createProviderTextBroker({ queue: "lyricWriting", available: () => true, generation: () => 1,
@@ -1267,8 +741,8 @@ test("lyric wake received before a record reply fills the slot as soon as it is 
     if (sent === 2) bothSent.resolve();
     if (sent === 3) nextSent.resolve();
     await outcomes[index].promise;
-    const content = index === 2 ? { score: 97, languageMatches: true, findings: [] } :
-      { title: `窗灯${index}`, alternateTitle: `伞边${index}`, style: "民谣", language: "中文", lyrics: "雨落在窗边" };
+    const content = index === 2 ? { title: "雨夜窗灯", alternateTitle: "夜里撑伞" } :
+      { style: "民谣", language: "中文" };
     return { status: 200, body: { id: `receipt-${index}`, model: "mock-model",
       choices: [{ finish_reason: "stop", message: { content: JSON.stringify(content) } }],
       usage: { prompt_tokens: 100, completion_tokens: 100, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 100 } } };
@@ -1288,7 +762,7 @@ test("lyric wake received before a record reply fills the slot as soon as it is 
         case "record": {
           const next = service.record(value);
           if (value.operationId === claims[0].operationId) {
-            assert.equal(next.phase, "score");
+            assert.equal(next.phase, "title");
             broker.wake?.();
             broker.wake?.();
           }
@@ -1313,68 +787,16 @@ test("lyric wake received before a record reply fills the slot as soon as it is 
     outcomes[0].resolve();
     await waitFor(nextSent.promise, "a wake while both slots were full was lost before the next poll");
     t.diagnostic(`time from simulated response release to the next phase dispatch with both slots occupied: ${(performance.now() - releasedAt).toFixed(1)} ms`);
-    assert.deepEqual(claims.map(request => request.phase), ["generate", "generate", "score"]);
+    assert.deepEqual(claims.map(request => request.phase), ["generate", "generate", "title"]);
     assert.equal(claims[2].jobId, claims[0].jobId);
     assert.equal(lists, 2, "two coalesced wake signals start one read");
     outcomes[2].resolve();
-    await waitFor(nextRecorded.promise, "continued score was not recorded");
+    await waitFor(nextRecorded.promise, "continued title was not recorded");
   } finally {
     broker.stop();
     for (const outcome of outcomes) outcome.resolve();
     await Promise.allSettled([first]);
   }
-});
-
-test("the existing text adapter runs the inspiration flow and stops after ten rewrites", async t => {
-  const { service, input } = setup(t, () => new Date());
-  assert.throws(() => service.start({ ...input, consent: false }));
-  assert.equal(service.list().length, 0);
-  service.start(input);
-  assert.equal(service.start(input).id, input.id);
-  const calls = [], timings = [];
-  const adapter = new ProviderTextAdapter({ credential: async () => "offline-test-token", request: async outbound => {
-    await outbound.assertDispatch();
-    outbound.onDispatch();
-    assert.equal(outbound.url, "https://api.deepseek.com/chat/completions");
-    const user = JSON.parse(outbound.body.messages[1].content);
-    const index = calls.push(user);
-    let output;
-    if (index === 1) {
-      assert.equal(user.inspiration, "雨夜回家");
-      assert.equal(user.musician, null);
-      output = { title: "窗灯", alternateTitle: "伞边", style: "民谣", language: "中文", lyrics: "雨落在窗边" };
-    } else if (Object.hasOwn(user, "previousScore")) {
-      output = { lyrics: `第${index}版雨夜歌词` };
-    } else {
-      output = { score: 97, languageMatches: false, findings: ["请按目标语言修改"] };
-    }
-    return { status: 200, body: { id: `fixture-${index}`, model: "mock-model", choices: [{ finish_reason: "stop", message: { content: JSON.stringify(output) } }],
-      usage: { prompt_tokens: 50, completion_tokens: 40, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 50 } } };
-  } });
-  const broker = createProviderTextBroker({ queue: "lyricWriting", available: () => true,
-    recordTiming: timing => timings.push(timing),
-    credentials: { apiCredentialStatus: async () => ({ configured: true }), withProviderTextAdapter: async (_scope, run) => run(adapter) },
-    rpc: async (method, value) => {
-      assert.match(method, /^internal\.lyricWriting\./);
-      try {
-        const handlers = { list: () => service.ready(), claim: () => ({ request: service.claim(value.id) }),
-          context: () => service.context(value.id), record: () => service.record(value), note: () => service.note(value.id, value.reason) };
-        return { ok: true, value: handlers[method.split(".").at(-1)]() };
-      } catch (error) { return { ok: false, error: { code: error.message } }; }
-    },
-  });
-  for (let index = 0; index < 23; index++) await broker.pump();
-  const job = service.read(input.id);
-  assert.equal(calls.length, 22);
-  assert.equal(job.rewrites, 10);
-  assert.equal(job.state, "complete");
-  assert.equal(job.versions.length, 11);
-  assert.ok(job.versions.every(version => version.review.score === 97 && !version.review.languageMatches));
-  assert.equal(job.resultVersionId, job.versions[10].id);
-  assert.equal(timings.filter(timing => timing.name === "generate.response").length, 1);
-  assert.equal(timings.filter(timing => timing.name === "score.response").length, 11);
-  assert.equal(timings.filter(timing => timing.name === "rewrite.response").length, 10);
-  assert.equal(Map.groupBy(timings, timing => timing.traceId).size, 22);
 });
 
 test("lyrics follow the configured text API using its model, price and saved credential", async t => {
@@ -1404,7 +826,7 @@ test("lyrics follow the configured text API using its model, price and saved cre
     textRequest: async request => {
       calls.push(request);
       return { status: 200, body: { id: "fixture-reply", model: modelId, choices: [{ finish_reason: "stop", message: { content:
-        JSON.stringify({ title: "归人", alternateTitle: "听雨", style: "民谣", language: "中文", lyrics: "把雨伞放在门边" }) } }],
+        JSON.stringify({ style: "民谣", language: "中文" }) } }],
         usage: { prompt_tokens: 100, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 0 } } } };
     },
   });

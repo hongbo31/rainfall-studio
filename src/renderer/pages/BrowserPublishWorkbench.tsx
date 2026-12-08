@@ -36,7 +36,7 @@ export default function BrowserPublishWorkbench(){
   }));
   const refresh=useCallback(async()=>{
     if(!bridge)throw Error('请从 Rainfall Studio 打开浏览器发布台。');
-    const result=await bridge.call('snapshot');
+    const result=await bridge.call('snapshot.workspace');
     if(!result.ok)throw Error(result.error.message);
     setData(result.value);
     if(!initialized.current){initialized.current=true;setSelection(result.value.publishSelection);}

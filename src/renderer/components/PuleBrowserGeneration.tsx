@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { imageApiModels, manualCoverPrices, paidCoverModelId, supportsImageApiModel, type ApiProfile } from "../../shared/api-profiles";
 import { artistSongType } from "../../shared/local-artist";
 import { accountSupportsTarget, type PlatformAccount } from "../../shared/platform-accounts";
@@ -6,7 +6,7 @@ import { PlatformTargetSchema, type PlatformTarget } from "../../shared/platform
 import { usePublicationPlatforms } from "../use-publication-platforms";
 import type { WorkflowNodeDefinition } from "../../shared/platform-directory";
 import { imageApiProviders, type ImageApiProviderId, type ImageSelection } from "../../shared/platform-image";
-import { canRetrySunoCovers, type PuleAudioChoice, type PuleJob } from "../../shared/pule-browser";
+import { canRetrySunoCovers, pulePageErrors, type PuleAudioChoice, type PuleJob } from "../../shared/pule-browser";
 import { date, localMusicians, useStudio } from "../context";
 import { useImageCredential } from "../image-credential";
 import ArtistProfileFields, { ArtistPromptSelect, formatCoverResolution, profileDraft } from "./ArtistProfileFields";
@@ -44,6 +44,7 @@ const errors: Record<string, string> = {
   SUNO_CN_INSUFFICIENT_CREDITS: "官网在提交前拦截，请核对苏诺之音账号积分。",
   SUNO_CN_RENAME_MENU_UNAVAILABLE: "官网未出现「修改歌曲名称」菜单，请核对生成歌曲。",
   SUNO_CN_RENAME_UNCONFIRMED: "未能确认歌曲名称已保存，请到官网核对。",
+  SUNO_CN_FREQUENT_OPERATION: "苏诺之音提示操作频繁，请稍后在官网继续处理原歌曲。",
   SUNO_CN_WAV_MENU_UNAVAILABLE: "官网未出现 WAV 下载菜单，请在专属窗口核对已生成歌曲。",
   SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING: "未能唯一确认原作品，请在官网核对后下载原 WAV。",
   SUNO_CN_WAV_PREPARE_FAILED: "官网未完成 WAV 转换，请在「我的创作」核对原歌曲。",
@@ -77,15 +78,20 @@ const errors: Record<string, string> = {
   PULE_AUDIO_CHANGED: "音频文件已变化，请重新选择。",
   PULE_TIMBRE_UNAVAILABLE: "找不到艺人配置的音色，或音色未能应用。请检查艺人信息。",
   PULE_CONTROL_UNAVAILABLE: "谱乐 AI 页面控件未出现，请检查官网当前状态。",
-  PULE_CREATE_PAGE_UNAVAILABLE: "谱乐 AI 创作页没有完整显示，自动恢复后仍不可用；本次没有提交生成请求。",
+  ...pulePageErrors,
   PULE_CREATE_TAB_UNAVAILABLE: "谱乐 AI 创作页未加载完整，已尝试恢复页面后仍未找到自定义模式。",
   PULE_CREATE_TAB_AMBIGUOUS: "谱乐 AI 创作页出现多个自定义模式入口，请在专属窗口核对页面。",
   PULE_FORM_CONTROL_UNAVAILABLE: "谱乐 AI 创作表单未完整加载，请核对表单后重试。",
   PULE_FORM_CONTROL_AMBIGUOUS: "谱乐 AI 创作表单出现重复控件，请在专属窗口核对。",
   PULE_INSTRUMENTAL_CONTROL_UNAVAILABLE: "谱乐 AI 没有显示纯音乐开关，请核对创作表单。",
+  PULE_INSTRUMENTAL_VALUE_CHANGED: "谱乐 AI 没有保留本次纯音乐设置；请核对创作表单后重试。",
   PULE_TITLE_CONTROL_UNAVAILABLE: "谱乐 AI 没有显示歌名输入框，请核对创作表单。",
+  PULE_TITLE_VALUE_CHANGED: "谱乐 AI 没有保留本次歌名；本次未提交生成，请核对输入框后重试。",
   PULE_LYRICS_CONTROL_UNAVAILABLE: "谱乐 AI 没有显示歌词输入框，请核对创作表单。",
+  PULE_LYRICS_VALUE_CHANGED: "谱乐 AI 没有保留本次歌词；本次未提交生成，请核对输入框后重试。",
   PULE_STYLE_CONTROL_UNAVAILABLE: "谱乐 AI 没有显示风格输入框，请核对创作表单。",
+  PULE_STYLE_VALUE_CHANGED: "谱乐 AI 没有保留本次风格描述；本次未提交生成，请核对输入框后重试。",
+  PULE_VOICE_VALUE_CHANGED: "谱乐 AI 没有保留本次人声设置；本次未提交生成，请核对创作表单后重试。",
   PULE_GENERATION_CONTROL_UNAVAILABLE: "谱乐 AI 生成按钮未出现，本次没有提交生成请求。",
   PULE_FORM_VALUE_CHANGED: "谱乐 AI 未保留填写的内容，请查看官网表单。",
   PULE_PROVIDER_FAILED: "谱乐 AI 返回处理失败。",
@@ -153,6 +159,8 @@ const steps: Record<PuleJob["step"], string> = {
   rename: "正在修改第二首歌名", download: "正在等待谱乐发送 WAV", receive: "正在接收 WAV", cover: "正在生成封面",
 };
 const isActive = (job: PuleJob) => job.status === "running" || job.status === "awaiting_confirmation";
+const activeStatusPollMs = 1_200;
+const idleStatusPollMs = 5_000;
 const explanation = (code?: string, platform = "谱乐 AI") => {
   const status = /^PULE_COVER_HTTP_(4\d\d)$/u.exec(code ?? "")?.[1];
   const text = sunoWavFailureMessage(code) ?? errors[code ?? ""] ?? miguErrors[code ?? ""] ?? musicBrowserConnectionMessage(code) ?? sunoControlFailureMessage(code) ??
@@ -193,6 +201,7 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
   const [imageModelChoice, setImageModel] = useState("");
   const [authorized, setAuthorized] = useState(false);
   const [jobs, setJobs] = useState<PuleJob[]>([]);
+  const wasPanelOpen = useRef(false);
   const [action, setAction] = useState("");
   const [error, setError] = useState<{ view: "form" | "history"; text: string }>();
 
@@ -246,23 +255,59 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
 
   useEffect(() => {
     if (data.mode !== "production") return;
+    const openingPanel = panelOpen && !wasPanelOpen.current;
+    wasPanelOpen.current = panelOpen;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
-    async function refreshJobs() {
+    let refreshing = false;
+    let refreshOnCompletion = false;
+    let forceOnCompletion = false;
+    function requestRefresh(force = false) {
+      if (disposed || document.visibilityState === "hidden") return;
+      clearTimeout(timer);
+      if (refreshing) {
+        refreshOnCompletion = true;
+        forceOnCompletion ||= force;
+        return;
+      }
+      refreshing = true;
+      void refreshJobs(force);
+    }
+    async function refreshJobs(force: boolean) {
       try {
         const method = `${api}.status`;
-        const result = await scheduleRendererQuery(rendererQueryRpcKey(data.mode, method, {}),
-          () => window.rainfall.call(method, {}), true).promise;
+        const input = force ? { force: true } : {};
+        const result = await scheduleRendererQuery(rendererQueryRpcKey(data.mode, method, input),
+          () => window.rainfall.call(method, input), true).promise;
         if (!disposed && result.ok) setJobs(result.value);
       } catch {
         // The next poll can recover after the app connection is restored.
       } finally {
-        if (!disposed) timer = setTimeout(refreshJobs, 1_200);
+        refreshing = false;
+        if (!disposed && document.visibilityState !== "hidden") {
+          if (refreshOnCompletion) {
+            refreshOnCompletion = false;
+            const force = forceOnCompletion;
+            forceOnCompletion = false;
+            requestRefresh(force);
+          } else {
+            timer = setTimeout(requestRefresh, panelOpen || activeJobs.length > 0 ? activeStatusPollMs : idleStatusPollMs);
+          }
+        }
       }
     }
-    void refreshJobs();
-    return () => { disposed = true; clearTimeout(timer); };
-  }, [api, data.mode]);
+    function onVisibilityChange() {
+      if (document.visibilityState === "hidden") clearTimeout(timer);
+      else requestRefresh(true);
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    requestRefresh(openingPanel);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [api, data.mode, panelOpen, activeJobs.length]);
 
   async function perform(view: "form" | "history", run: () => Promise<void>) {
     if (action) return;
@@ -381,7 +426,7 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
               <ArtistPromptSelect value={miguTemplate?.promptTemplateId ?? artist.promptTemplateId ?? ""} />
               <label>创作类型<input readOnly value={songType === "instrumental" ? "纯音乐" : "带歌词"} /></label>
               <label>风格<input readOnly value={artist.defaults?.genre ?? ""} /></label>
-              <label>封面分辨率<input readOnly value={formatCoverResolution(artist.defaults?.coverResolution)} /></label>
+              <label>封面分辨率<input readOnly value={formatCoverResolution(miguTemplate?.coverResolution ?? artist.defaults?.coverResolution)} /></label>
               <ArtistProfileFields value={profileDraft(artist.profile, artist.secondSinger)} />
             </div>
           </fieldset>}
@@ -484,31 +529,75 @@ function PuleExecutionHistory({ jobs, platform, api, busy, actionError, onClose,
   onStop: (id: string) => void;
 }) {
   const [archive, setArchive] = useState<PuleJob[] | "failed">();
+  const [nextCursor, setNextCursor] = useState<string>();
+  const [total, setTotal] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [pageError, setPageError] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const historyEpoch = useRef(0);
+  const loadingMoreRef = useRef(false);
 
   useEffect(() => {
     let current = true;
+    historyEpoch.current += 1;
+    loadingMoreRef.current = false;
+    setArchive(undefined);
+    setNextCursor(undefined);
+    setTotal(0);
+    setPageError(false);
     async function readHistory() {
       try {
-        const result = await window.rainfall.call(`${api}.history`, {});
-        if (current) setArchive(result.ok ? result.value : "failed");
+        const result = await window.rainfall.call(`${api}.historyPage`, {});
+        if (current) {
+          setArchive(result.ok ? result.value.rows : "failed");
+          if (result.ok) { setNextCursor(result.value.nextCursor); setTotal(result.value.total); }
+        }
       } catch {
         if (current) setArchive("failed");
       }
     }
     void readHistory();
-    return () => { current = false; };
+    return () => { current = false; historyEpoch.current += 1; };
   }, [api, attempt]);
 
-  useEffect(() => {
-    setArchive(previous => {
-      if (!Array.isArray(previous)) return previous;
-      const recentIds = new Set(jobs.map(job => job.id));
-      return [...jobs, ...previous.filter(job => !recentIds.has(job.id))];
-    });
-  }, [jobs]);
+  async function loadMore() {
+    if (!nextCursor || loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    const epoch = historyEpoch.current;
+    setLoadingMore(true);
+    setPageError(false);
+    try {
+      const result = await window.rainfall.call(`${api}.historyPage`, { cursor: nextCursor });
+      if (historyEpoch.current !== epoch) return;
+      if (!result.ok) {
+        if (result.error.code === "PULE_HISTORY_CURSOR_EXPIRED") setAttempt(value => value + 1);
+        else setPageError(true);
+        return;
+      }
+      setArchive(previous => {
+        if (!Array.isArray(previous)) return previous;
+        const seen = new Set(previous.map(job => job.id));
+        const added = result.value.rows.filter((job: PuleJob) => {
+          if (seen.has(job.id)) return false;
+          seen.add(job.id);
+          return true;
+        });
+        return [...previous, ...added];
+      });
+      setNextCursor(result.value.nextCursor);
+      setTotal(result.value.total);
+    } catch {
+      if (historyEpoch.current === epoch) setPageError(true);
+    } finally {
+      if (historyEpoch.current === epoch) { loadingMoreRef.current = false; setLoadingMore(false); }
+    }
+  }
 
-  const records = Array.isArray(archive) ? archive : jobs;
+  const liveJobs = new Map(jobs.map(job => [job.id, job]));
+  const archivedIds = new Set(Array.isArray(archive) ? archive.map(job => job.id) : []);
+  const records = Array.isArray(archive)
+    ? [...jobs.filter(job => isActive(job) && !archivedIds.has(job.id)),
+      ...archive.map(job => liveJobs.get(job.id) ?? job)] : jobs;
   const reviewMessage = (job: PuleJob) => {
     if (job.code === "PULE_COVER_HTTP_400" && job.coverErrorCode) {
       return zhipuCoverRejections[job.coverErrorCode] ?? `封面请求被智谱拒绝（错误码 ${job.coverErrorCode}）。`;
@@ -529,6 +618,10 @@ function PuleExecutionHistory({ jobs, platform, api, busy, actionError, onClose,
       <button type="button" onClick={() => { setArchive(undefined); setAttempt(value => value + 1); }}>重新读取</button>
     </div>}
     {records.length === 0 && Array.isArray(archive) && <p className="muted">暂无执行记录</p>}
+    {Array.isArray(archive) && total > 0 && <div className="row actions">
+      <small>已加载 {archive.length} / {total}</small>
+      <button type="button" onClick={() => setAttempt(value => value + 1)}>刷新记录</button>
+    </div>}
     {records.length > 0 && <ul className="pule-browser-jobs" aria-label={platform + " 制作任务"}>
       {records.map(job => {
         const retryCovers = onRetryCovers && canRetrySunoCovers(job) ? onRetryCovers : undefined;
@@ -573,5 +666,9 @@ function PuleExecutionHistory({ jobs, platform, api, busy, actionError, onClose,
         </li>;
       })}
     </ul>}
+    {pageError && <p role="alert">暂时无法读取更多执行记录。</p>}
+    {nextCursor && Array.isArray(archive) && <button type="button" disabled={loadingMore} onClick={() => void loadMore()}>
+      {loadingMore ? "正在读取…" : "加载更多"}
+    </button>}
   </PlatformAutomationPanel>;
 }

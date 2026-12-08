@@ -15,6 +15,10 @@ export const puleAudioExtensions = ["mp3", "wav", "aac", "ogg", "m4a"];
 export const puleAudioMaxBytes = 80 * 1024 * 1024;
 export const puleDownloadTimeoutMs = generatedAudioTransferTimeoutMs;
 export const puleDownloadRetryLimit = 3;
+export const pulePageErrors = {
+  PULE_PAGE_STYLES_UNAVAILABLE: "谱乐 AI 的样式加载失败，已自动重试。请检查网络或代理后重新打开。",
+  PULE_CREATE_PAGE_UNAVAILABLE: "谱乐 AI 页面加载不完整，已自动重试。请重新打开官网页面。",
+} as const;
 
 /** Normalize titles and prompt text. Composition lyrics carry their own notation. */
 export function cleanPuleGeneratedText(value: string) {
@@ -70,8 +74,9 @@ export const puleStartSchema = puleScopeSchema.extend({
 
 const jobId = z.strictObject({ id: z.uuid() });
 export const puleBrowserSchemas = {
-  "puleBrowser.status": z.strictObject({}),
+  "puleBrowser.status": z.strictObject({ force: z.boolean().optional() }),
   "puleBrowser.history": z.strictObject({}),
+  "puleBrowser.historyPage": z.strictObject({ cursor: z.string().min(1).max(90).optional() }),
   "puleBrowser.chooseAudio": z.strictObject({}),
   "puleBrowser.start": puleStartSchema,
   "puleBrowser.confirm": jobId.extend({ quoteId: z.uuid() }),
@@ -81,6 +86,7 @@ export const puleBrowserSchemas = {
 export const sunoCnBrowserSchemas = {
   "sunoCnBrowser.status": puleBrowserSchemas["puleBrowser.status"],
   "sunoCnBrowser.history": puleBrowserSchemas["puleBrowser.history"],
+  "sunoCnBrowser.historyPage": puleBrowserSchemas["puleBrowser.historyPage"],
   "sunoCnBrowser.start": puleStartSchema,
   "sunoCnBrowser.stop": puleBrowserSchemas["puleBrowser.stop"],
   "sunoCnBrowser.retryCovers": jobId,
