@@ -10,11 +10,13 @@
 - E 盘开发分支提交：`7a315531d75086ac9e8c54cd607aea81d54698d2`。
 - 在隔离分支中合并两条历史，并以 E 盘当前工作区为本轮功能内容来源；435 个工作区路径逐一做 SHA-256 核对，后续补记候选提交。
 - 修改原因：preview.22 之后的歌词流程、性能治理、平台自动化及更新体验仍位于开发工作区，需要与已发布更新器保持连续。
+- 合并后的类型检查定位到 5 个仅由自身测试引用的旧歌词蓝本/相似度文件，且它们引用的共享 schema 已被开发分支替换；删除这些无生产调用的旧模块和对应测试，避免候选构建保留过期实现。
 
 ## 涉及文件
 
 - E 盘工作区本轮变更文件及新 handoff：见本交接所对应发布提交。
 - `package.json`、`package-lock.json`：版本号更新为 `0.12.0-preview.23`。
+- `src/core/lyric-blueprint-chart.ts`、`src/core/lyric-blueprint-import.ts`、`src/core/lyric-similarity.ts` 及其两份直接模块测试：移除已无生产调用且与当前共享 schema 不兼容的旧实现。
 - `handoff/PROJECT-HANDOFF.md`、`docs/project/board.md`：记录本轮发布及验证状态。
 - 三份 12 月 6 日至 8 日 handoff 中的开发机绝对路径替换为通用本机路径描述，避免把本机目录写入公开仓库。
 
