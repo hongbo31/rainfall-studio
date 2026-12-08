@@ -22,8 +22,8 @@ import { capturePuleTaskLogin, openIsolatedPuleTaskWindow, reportMusicWindowFail
 import { defaultAutomationBrowserMode, type AutomationBrowserMode } from "../shared/automation-browser";
 import { repairPuleEntryDisplay } from "./pule-page-recovery";
 import { navigatePlatformPage } from "./browser-navigation";
-import { setQishuiWindowMode } from "./qishui-browser-window";
 import { browserMaximizeArgs, browserViewport, observeVisibleBrowserWindows, showBrowserPage } from "./browser-window";
+import { automationBrowserLaunchOptions, launchAutomationBrowser, type AutomationStorageState } from "./automation-browser-launch";
 import { miguOrigin } from "../shared/migu";
 import { inspectMiguPortalLogin } from "./migu/portal";
 import { miguPortalLoginMarker } from "./migu/portal-page";
@@ -61,17 +61,13 @@ export async function launchAccountBrowser(profile: string, provider?: PlatformA
   fs.mkdirSync(profile, { recursive: true });
   const pule = provider === "yourmusic";
   const context = await chromium.launchPersistentContext(profile, {
-    ...installedBrowser(),
-    headless,
-    chromiumSandbox: true,
+    ...automationBrowserLaunchOptions(headless ? "background" : "visible"),
     acceptDownloads: pule || provider === "suno_cn",
     viewport: browserViewport(headless),
-    ...(!headless && { args: browserMaximizeArgs }),
     ...(pule ? { locale: "zh-CN" } : {}),
     timeout: 30_000,
   });
-  // Qishui can use a minimized native window to preserve its live signing form.
-  if (!headless && provider !== "qishui") await observeVisibleBrowserWindows(context);
+  if (!headless) await observeVisibleBrowserWindows(context);
   return context;
 }
 
@@ -79,17 +75,13 @@ type LaunchAccountTaskWindow = (provider: Parameters<LaunchTaskMusicWindow>[0] |
   headless?: boolean) => ReturnType<LaunchTaskMusicWindow>;
 
 const launchTaskMusicWindow: LaunchAccountTaskWindow = async (provider, storageState, headless = false) => {
-  const browser = await chromium.launch({ ...installedBrowser(), headless, chromiumSandbox: true, timeout: 30_000,
-    ...(!headless && { args: browserMaximizeArgs }) });
-  try {
-    const context = await browser.newContext({ storageState, acceptDownloads: true, viewport: browserViewport(headless),
-      ...(provider === "yourmusic" ? { locale: "zh-CN" } : {}) });
-    if (!headless) await observeVisibleBrowserWindows(context);
-    return { context, close: () => browser.close() };
-  } catch (error) {
-    await browser.close().catch(() => undefined);
-    throw error;
-  }
+  return launchAutomationBrowser(provider, storageState, headless ? "background" : "visible");
+};
+
+type QishuiAutomationSession = {
+  context: BrowserContext;
+  close: () => Promise<void>;
+  sessionStorage: [string, string][];
 };
 
 async function openSunoProfileWindow(context: BrowserContext) {
@@ -127,12 +119,14 @@ export class PlatformBrowserSessions {
   private readonly puleLoginPages = new WeakSet<Page>();
   private readonly sunoTaskPages = new WeakSet<Page>();
   private readonly qishuiStudioPages = new WeakSet<Page>();
+  private readonly qishuiAutomationContexts = new Map<string, Map<AutomationBrowserMode, Promise<QishuiAutomationSession>>>();
   private readonly taskWindows: TaskMusicWindows;
   private readonly loginReads = new Map<string, ReturnType<typeof capturePuleTaskLogin>>();
 
   constructor(private readonly root: string, private readonly launch = launchAccountBrowser,
     private readonly launchTask: LaunchAccountTaskWindow = launchTaskMusicWindow,
-    private readonly automationMode: () => AutomationBrowserMode | undefined = () => undefined) {
+    private readonly automationMode: () => AutomationBrowserMode | undefined = () => undefined,
+    private readonly launchAutomation = launchAutomationBrowser) {
     this.taskWindows = new TaskMusicWindows(async (scope, signal) => {
       const mode = this.automationMode();
       return scope.provider === "suno_cn"
@@ -235,7 +229,9 @@ export class PlatformBrowserSessions {
 
   closeTaskWindow(runId: string) { return this.taskWindows.closeWindow(runId); }
 
-  closeTaskWindows() { return this.taskWindows.close(); }
+  async closeTaskWindows() {
+    await Promise.all([this.taskWindows.close(), ...[...this.qishuiAutomationContexts.keys()].map(id => this.closeQishuiAutomationSessions(id))]);
+  }
 
   workWindow(account:PlatformAccount,artistId?:string,save=false){
     const file=path.join(scopedDirectory(this.root,'runtime','work-windows'),account.id+'.json');
@@ -396,34 +392,84 @@ export class PlatformBrowserSessions {
   }
 
   async qishuiPage(accountId:string):Promise<Page>{
-    const context=await this.contexts.get(accountId);
-    const pages=context?.pages().filter(p=>!p.isClosed()&&!this.qishuiStudioPages.has(p)&&p.url().startsWith(qishuiOrigin+'/console/'))??[];
+    const automated = await Promise.all([...(this.qishuiAutomationContexts.get(accountId)?.values() ?? [])]
+      .map(async pending => (await pending).context));
+    const automatedPages=automated.flatMap(context=>context.pages())
+      .filter(p=>!p.isClosed()&&!this.qishuiStudioPages.has(p)&&p.url().startsWith(qishuiOrigin+'/console/'));
+    const contexts = automatedPages.length ? [] : [await this.contexts.get(accountId)];
+    const pages=[...automatedPages,...contexts.flatMap(context=>context?.pages()??[])
+      .filter(p=>!p.isClosed()&&!this.qishuiStudioPages.has(p)&&p.url().startsWith(qishuiOrigin+'/console/'))];
     if(pages.length!==1)throw Error(pages.length?'QISHUI_MULTIPLE_TABS':'QISHUI_WINDOW_REQUIRED');
     return pages[0];
   }
 
-  async openQishuiStudio(account: PlatformAccount, guard: () => void, requestedMode?: AutomationBrowserMode) {
+  private async qishuiAutomationSession(accountId: string, mode: AutomationBrowserMode) {
+    let byMode = this.qishuiAutomationContexts.get(accountId);
+    if (!byMode) this.qishuiAutomationContexts.set(accountId, byMode = new Map());
+    const existing = byMode.get(mode);
+    if (existing) return existing;
+    const pending = (async () => {
+      const canonical = await this.contexts.get(accountId);
+      const profile = accountBrowserDirectory(this.root, accountId);
+      const source = canonical ?? (fs.existsSync(profile) ? await this.launch(profile, "qishui", true) : undefined);
+      let storageState: AutomationStorageState | undefined;
+      let savedSessionStorage: [string, string][] = [];
+      if (source) {
+        try {
+          if (!canonical) {
+            const warmup = source.pages()[0] ?? await source.newPage();
+            await warmup.goto(qishuiOrigin, { waitUntil: "domcontentloaded", timeout: 8_000 }).catch(() => undefined);
+          }
+          const state = await source.storageState({ indexedDB: true });
+          const host = new URL(qishuiOrigin).hostname;
+          storageState = {
+            cookies: state.cookies.filter(cookie => {
+              const domain = cookie.domain.replace(/^\./u, "");
+              return domain === host || cookie.domain.startsWith(".") && host.endsWith("." + domain);
+            }),
+            origins: state.origins.filter(entry => entry.origin === qishuiOrigin),
+          };
+          const page = source.pages().find(tab => !tab.isClosed() && tab.url().startsWith(qishuiOrigin + "/"));
+          savedSessionStorage = page ? await page.evaluate(origin => location.origin === origin
+            ? Object.entries(window.sessionStorage) : [], qishuiOrigin).catch(() => []) : [];
+        } finally {
+          if (!canonical) await source.close().catch(() => undefined);
+        }
+      }
+      const opened = await this.launchAutomation("qishui", storageState, mode);
+      return { ...opened, sessionStorage: savedSessionStorage };
+    })();
+    byMode.set(mode, pending);
+    try { return await pending; }
+    catch (error) {
+      if (byMode.get(mode) === pending) byMode.delete(mode);
+      if (!byMode.size) this.qishuiAutomationContexts.delete(accountId);
+      throw error;
+    }
+  }
+
+  private async openQishuiAutomationPage(accountId: string, url: string, guard: () => void,
+    mode: AutomationBrowserMode, studio = false) {
+    const session = await this.qishuiAutomationSession(accountId, mode);
     guard();
-    if (account.provider !== "qishui") throw Error("QISHUI_ACCOUNT_REQUIRED");
-    const mode = requestedMode ?? this.automationMode() ?? defaultAutomationBrowserMode;
-    const openingAccount = !this.contexts.has(account.id);
-    const context = await this.openContext(account.id, account.provider);
-    guard();
-    // Only claim the blank tab Chrome created for this launch.
-    const tabs = openingAccount ? context.pages() : [];
-    const initial = tabs.length === 1 && !tabs[0].isClosed() && tabs[0].url() === "about:blank" &&
-      !this.qishuiStudioPages.has(tabs[0]) ? tabs[0] : undefined;
-    const page = initial ?? await context.newPage();
-    this.qishuiStudioPages.add(page);
-    page.on("popup", popup => {
-      this.qishuiStudioPages.add(popup);
-      void setQishuiWindowMode(popup, mode).catch(() => undefined);
-    });
+    const existing = studio ? undefined : session.context.pages().find(tab => !tab.isClosed() &&
+      tab.url().startsWith(qishuiOrigin + "/console/"));
+    const page = existing ?? await session.context.newPage();
+    if (session.sessionStorage.length) await page.addInitScript(({ origin, values }) => {
+      if (window !== window.top || location.origin !== origin) return;
+      const restored = "__rainfall_qishui_session_restored__";
+      if (sessionStorage.getItem(restored)) return;
+      for (const [key, value] of values) if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, value);
+      sessionStorage.setItem(restored, "1");
+    }, { origin: qishuiOrigin, values: session.sessionStorage });
+    if (studio) {
+      this.qishuiStudioPages.add(page);
+      page.on("popup", popup => this.qishuiStudioPages.add(popup));
+    }
     try {
-      await setQishuiWindowMode(page, mode);
-      guard();
-      await navigatePlatformPage(page, qishuiCreateUrl, 20_000, { platform: "ACCOUNT", origin: qishuiOrigin, guard });
-      if (mode === "visible") await page.bringToFront();
+      if (!existing || page.url() !== url)
+        await navigatePlatformPage(page, url, 20_000, { platform: "ACCOUNT", origin: qishuiOrigin, guard });
+      if (mode === "visible") await showBrowserPage(page);
       return page;
     } catch (error) {
       await page.close().catch(() => undefined);
@@ -431,7 +477,15 @@ export class PlatformBrowserSessions {
     }
   }
 
+  async openQishuiStudio(account: PlatformAccount, guard: () => void, requestedMode?: AutomationBrowserMode) {
+    guard();
+    if (account.provider !== "qishui") throw Error("QISHUI_ACCOUNT_REQUIRED");
+    const mode = requestedMode ?? this.automationMode() ?? defaultAutomationBrowserMode;
+    return this.openQishuiAutomationPage(account.id, qishuiCreateUrl, guard, mode, true);
+  }
+
   async closeAccount(accountId:string){
+    await this.closeQishuiAutomationSessions(accountId);
     const pending=this.contexts.get(accountId);
     if(pending){
       await(await pending).close();
@@ -442,12 +496,18 @@ export class PlatformBrowserSessions {
     }
   }
 
+  private async closeQishuiAutomationSessions(accountId: string) {
+    const sessions = this.qishuiAutomationContexts.get(accountId);
+    this.qishuiAutomationContexts.delete(accountId);
+    if (sessions) await Promise.allSettled([...sessions.values()].map(async pending => (await pending).close()));
+  }
+
   private openContext(accountId: string, provider: PlatformAccount["provider"], headless = false) {
     const existing = this.contexts.get(accountId);
     if (existing) return existing;
     const profile = accountBrowserDirectory(this.root, accountId);
     const loginRead = this.loginReads.get(accountId);
-    const launch = () => headless ? this.launch(profile, provider, true) : this.launch(profile, provider);
+    const launch = () => this.launch(profile, provider, headless);
     const started = (loginRead ? loginRead.catch(() => undefined).then(launch) : launch())
       .then(context => {
         if (provider === "suno" && fs.existsSync(this.manualLoginMarker(accountId)))
@@ -482,7 +542,7 @@ export class PlatformBrowserSessions {
     return this.openContext(accountId, provider, headless);
   }
 
-  async open(account: PlatformAccount, url: string, guard: () => void, artistId?: string, qishuiMode: AutomationBrowserMode = "visible") {
+  async open(account: PlatformAccount, url: string, guard: () => void, artistId?: string, qishuiMode?: AutomationBrowserMode) {
     guard();
     const closing = this.closingSunoProfiles.get(account.id);
     if (closing) await closing;
@@ -490,6 +550,14 @@ export class PlatformBrowserSessions {
     if (this.miguTasks.has(account.id)) throw Error("MIGU_RUN_BUSY");
     if (this.doubaoTasks.get(account.id)?.ownsProfile) throw Error("DOUBAO_ACCOUNT_BUSY");
     if (this.regularMusicTasks.has(account.id)) throw Error("PULE_ACCOUNT_BUSY");
+    if (account.provider === "qishui" && qishuiMode) {
+      const page = await this.openQishuiAutomationPage(account.id, url, guard, qishuiMode);
+      return {
+        ...this.status(account.id),
+        workWindow: this.workWindow(account, artistId, true),
+        qishuiState: await inspectQishuiSession(page),
+      };
+    }
     if (this.contextHeadless.get(account.id)) {
       if (account.provider === "suno_cn") throw Error("SUNO_CN_BROWSER_MODE_CONFLICT");
       if (account.provider === "yourmusic") throw Error("PULE_BROWSER_MODE_CONFLICT");
@@ -514,10 +582,6 @@ export class PlatformBrowserSessions {
       (sunoTask ? undefined : pages.find(tab => tab.url() === "about:blank"));
     const page = existing ?? (sunoTask ? await openSunoProfileWindow(context) : await context.newPage());
     guard();
-    if (account.provider === "qishui") {
-      await setQishuiWindowMode(page, qishuiMode);
-      guard();
-    }
     if (!existing || page.url() === "about:blank")
       await navigatePlatformPage(page, url, 20_000, {
         platform: "ACCOUNT", origin: url === platformAccountLoginUrl(account.provider) ? new URL(url).origin : undefined,
@@ -527,8 +591,7 @@ export class PlatformBrowserSessions {
     if (puleLogin) this.puleLoginPages.add(page);
     if (account.provider === "yourmusic") await repairPuleEntryDisplay(page, guard);
     guard();
-    if (account.provider !== "qishui") await showBrowserPage(page);
-    else if (qishuiMode === "visible") await page.bringToFront();
+    await showBrowserPage(page);
     return {
       ...this.status(account.id),
       workWindow: this.workWindow(account,artistId,true),
@@ -712,7 +775,7 @@ export class PlatformBrowserSessions {
 
   async close() {
     await Promise.allSettled(
-      [this.taskWindows.close(), ...[...this.contexts.values()].map(async (pending) => {
+      [this.closeTaskWindows(), ...[...this.contexts.values()].map(async (pending) => {
         await (await pending).close();
       })],
     );

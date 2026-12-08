@@ -339,24 +339,28 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
     if (await library.count() === 1 || await emptyLibrary.count() === 1 && !await page.locator(cards).filter({ visible: true }).count())
       return true;
   }, readyTimeout, "QISHUI_GENERATE_UNAVAILABLE");
-  let lastButtonFailure: "not-ready" | "obscured" | "actionability" = "obscured";
-  let pointIndex = 0;
+  const existing = await readCards(page);
+  if (existing.some(row => row.visible && pendingCard(row)) ||
+    await page.getByText(/^\d+\/2首歌曲生成中/u).filter({ visible: true }).count())
+    throw Error("QISHUI_GENERATION_ALREADY_RUNNING");
+  const baseline = new Set(existing.map(row => batchId(row.id)));
+  let lastButtonFailure: "not-ready" | "obscured" = "obscured";
   let hoveredPoint: PointerPoint | undefined;
   let previousBounds: { x: number; y: number; width: number; height: number } | undefined;
   let stableBoundsSamples = 0;
-  const clickPosition = await waitFor(guard, async () => {
+  await waitFor(guard, async () => {
     if (await page.getByText(/今日生成次数已达上限\s*[，,]\s*明日0点左右重置/u).filter({ visible: true }).count())
       throw Error("QISHUI_GENERATION_DAILY_LIMIT");
     await submit.scrollIntoViewIfNeeded({ timeout: readyTimeout });
     guard();
     await dismissBlockingRecommendationSurvey(page, submit);
-    const check = await findGenerateButtonPoints(submit);
+    const check = await findGenerateButtonPoints(submit, hoveredPoint);
     if (check.state === "not-ready") {
       lastButtonFailure = "not-ready";
       return;
     }
     if (check.points.length === 0) {
-      if (lastButtonFailure !== "actionability") lastButtonFailure = "obscured";
+      lastButtonFailure = "obscured";
       hoveredPoint = undefined;
       previousBounds = check.bounds;
       stableBoundsSamples = 0;
@@ -364,7 +368,7 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
     }
     const point = (hoveredPoint && check.points.find(candidate =>
       Math.abs(candidate.x - hoveredPoint!.x) < 0.75 && Math.abs(candidate.y - hoveredPoint!.y) < 0.75))
-      ?? check.points[pointIndex++ % check.points.length];
+      ?? check.points[0];
     if (!hoveredPoint || Math.abs(point.x - hoveredPoint.x) >= 0.75 || Math.abs(point.y - hoveredPoint.y) >= 0.75) {
       await page.mouse.move(point.x, point.y);
       guard();
@@ -379,38 +383,38 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
       return;
     }
     stableBoundsSamples++;
-    // Hover styles can move or animate the CTA after the initial hit test. Keep
-    // the pointer on a currently hit-tested point and wait for the button box
-    // to settle before asking Playwright to run its actionability trial.
+    // Keep one hit-tested point under the pointer while hover styles settle.
     if (stableBoundsSamples < 2) return;
-    const position = { x: point.x - check.bounds.x, y: point.y - check.bounds.y };
-    try {
-      await submit.click({ trial: true, position, timeout: 1_500 });
-      return position;
-    } catch (error) {
-      if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
-      // The DOM hit test and Playwright's actionability check can straddle a render.
-      // Retry on the next poll with fresh geometry and another safe point.
-      lastButtonFailure = "actionability";
+    // Recheck the exact screen point after the hover has settled. Clicking that
+    // same point avoids Playwright's second actionability trial, which used to
+    // move/re-evaluate the pointer after the page's hover animation began.
+    const finalCheck = await findGenerateButtonPoints(submit, point);
+    if (finalCheck.points.length === 0 || !sameGenerateButtonBounds(check.bounds, finalCheck.bounds)) {
+      lastButtonFailure = finalCheck.state === "not-ready" ? "not-ready" : "obscured";
       hoveredPoint = undefined;
-      previousBounds = undefined;
+      previousBounds = finalCheck.bounds;
       stableBoundsSamples = 0;
+      return;
     }
+    guard();
+    await dispatched();
+    guard();
+    const dispatchCheck = await findGenerateButtonPoints(submit, point);
+    if (dispatchCheck.points.length === 0 || !sameGenerateButtonBounds(finalCheck.bounds, dispatchCheck.bounds)) {
+      lastButtonFailure = dispatchCheck.state === "not-ready" ? "not-ready" : "obscured";
+      hoveredPoint = undefined;
+      previousBounds = dispatchCheck.bounds;
+      stableBoundsSamples = 0;
+      return;
+    }
+    guard();
+    await page.mouse.click(point.x, point.y);
+    return true;
   }, readyTimeout, "QISHUI_GENERATE_BUTTON_OBSCURED").catch(error => {
     if (!(error instanceof Error) || error.message !== "QISHUI_GENERATE_BUTTON_OBSCURED") throw error;
     if (lastButtonFailure === "not-ready") throw Error("QISHUI_GENERATE_UNAVAILABLE");
-    if (lastButtonFailure === "actionability") throw Error("QISHUI_GENERATE_BUTTON_NOT_ACTIONABLE");
     throw error;
   });
-  const existing = await readCards(page);
-  if (existing.some(row => row.visible && pendingCard(row)) ||
-    await page.getByText(/^\d+\/2首歌曲生成中/u).filter({ visible: true }).count())
-    throw Error("QISHUI_GENERATION_ALREADY_RUNNING");
-  const baseline = new Set(existing.map(row => batchId(row.id)));
-  guard();
-  await dispatched();
-  guard();
-  await submit.click({ timeout: readyTimeout, position: clickPosition });
   let generationBatch: string | undefined;
   let pairIds: string[] | undefined;
   const pair = await waitFor(guard, async () => {
@@ -455,8 +459,8 @@ function releaseButtonPoint(locator: Locator, hoveredPoint?: PointerPoint) {
   }, hoveredPoint);
 }
 
-function findGenerateButtonPoints(locator: Locator) {
-  return locator.evaluateAll(nodes => {
+function findGenerateButtonPoints(locator: Locator, preferredPoint?: PointerPoint) {
+  return locator.evaluateAll((nodes, preferredPoint) => {
     if (nodes.length !== 1) return { state: "not-ready" as const, points: [] as PointerPoint[], bounds: undefined };
     const button = nodes[0];
     if (button.closest(':disabled, [aria-disabled="true"], [inert]') || button.getAttribute("data-ready") === "false")
@@ -476,9 +480,10 @@ function findGenerateButtonPoints(locator: Locator) {
       const control = hit.closest('button, a, input, [role="button"], [role="link"]');
       return !control || control === button || !button.contains(control);
     };
-    const points = ratios.map(([x, y]) => ({ x: left + width * x, y: top + height * y })).filter(hitsButton);
+    const points = preferredPoint && hitsButton(preferredPoint) ? [preferredPoint] :
+      ratios.map(([x, y]) => ({ x: left + width * x, y: top + height * y })).filter(hitsButton);
     return { state: points.length ? "ready" as const : "obscured" as const, points, bounds };
-  });
+  }, preferredPoint);
 }
 
 function sameGenerateButtonBounds(first: { x: number; y: number; width: number; height: number } | undefined,

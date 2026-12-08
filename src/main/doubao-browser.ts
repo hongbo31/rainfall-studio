@@ -48,9 +48,7 @@ async function selectMode(page: Page, mode: Mode, signal: AbortSignal, timeout: 
   const name = new RegExp("^" + label + "(?:模式)?$");
   const tool = page.getByTestId("chat_input_action_mode");
   const model = page.getByTestId("chat_input_action_model");
-  const composerMode = page.locator('[data-testid="chat_input"] button,[data-testid="chat_input"] [role="button"]')
-    .filter({ hasText: /^(快速|专家)(模式)?$/u });
-  const current = model.or(composerMode).filter({ visible: true }).first();
+  const current = model.filter({ visible: true }).first();
   let nested = false;
   try {
     official(page);
@@ -59,10 +57,16 @@ async function selectMode(page: Page, mode: Mode, signal: AbortSignal, timeout: 
     await current.waitFor({ timeout });
     if (!name.test((await current.innerText()).trim())) {
       await current.click({ timeout });
-      // The official menu item includes an explanatory subtitle and only the title identifies the mode.
       const option = page.locator('[role="menu"] [role="menuitem"], [role="listbox"] [role="option"]').filter({ visible: true });
       const titled = option.filter({ has: page.locator('[title="' + label + '"]') });
-      await titled.or(option.filter({ hasText: name })).first().click({ timeout });
+      const accessible = titled.or(option.filter({ hasText: name })).first();
+      if (await accessible.count()) await accessible.click({ timeout });
+      else {
+        // Doubao's model popover is not consistently exposed with menu/listbox roles.
+        // The current value differs here, so the last visible exact label is its menu option.
+        const visibleLabels = page.getByText(label, { exact: true }).filter({ visible: true });
+        await visibleLabels.last().click({ timeout });
+      }
       if (!await current.isVisible() && await tool.isVisible()) { await tool.click({ timeout }); nested = true; }
       await current.filter({ hasText: name }).waitFor({ timeout });
     }
@@ -143,13 +147,12 @@ function inspectTurn({ prompt, s, before }: { prompt: string; s: typeof selector
     interrupted: false, text: textParts.filter(Boolean).join("\n") };
 }
 
-async function sendTurn(page: Page, mode: Mode, prompt: string, signal: AbortSignal, timing: Timings, firstTurn: boolean) {
+async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing: Timings, firstTurn: boolean) {
   official(page);
   signal.throwIfAborted();
   if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
   const auth = await doubaoLoginState(page);
   if (auth !== "valid") throw Error(auth === "expired" ? "DOUBAO_LOGIN_REQUIRED" : "DOUBAO_SESSION_UNKNOWN");
-  await selectMode(page, mode, signal, timing.controlMs);
   if (await page.locator(stop).filter({ visible: true }).count()) throw Error("DOUBAO_REPLY_INTERRUPTED");
   if (firstTurn && (!await page.locator(guidance).isVisible() || await page.locator(history).count()))
     throw Error("DOUBAO_REPLY_INTERRUPTED");
@@ -209,20 +212,21 @@ export async function prepareDoubaoChat(page: Page, mode: Mode, signal: AbortSig
     if (Date.now() >= deadline) throw Error("DOUBAO_SESSION_UNKNOWN");
     await delay(timing.pollMs, undefined, { signal });
   }
-  const guide = page.locator(guidance), rows = page.locator(history);
-  if (!await guide.isVisible() || await rows.count()) {
-    try {
-      await page.getByTestId("create_conversation_button").click({ timeout: timing.controlMs });
-      await guide.waitFor({ timeout: timing.controlMs });
-      await rows.first().waitFor({ state: "detached", timeout: timing.controlMs });
-    } catch {
-      signal.throwIfAborted();
-      throw Error("DOUBAO_REPLY_INTERRUPTED");
-    }
+  const guide = page.locator(guidance);
+  try {
+    // Always start from a dedicated, empty conversation, even if the landing page
+    // happened to show an already-empty chat.
+    await page.getByTestId("create_conversation_button").click({ timeout: timing.controlMs });
+    await guide.waitFor({ state: "visible", timeout: timing.controlMs });
+    await page.waitForFunction(selector => !document.querySelector(selector), history, { timeout: timing.controlMs });
+  } catch {
+    signal.throwIfAborted();
+    throw Error("DOUBAO_REPLY_INTERRUPTED");
   }
+  await selectMode(page, mode, signal, timing.controlMs);
   let firstTurn = true;
   return { send: async prompt => {
-    const reply = await sendTurn(page, mode, prompt, signal, timing, firstTurn);
+    const reply = await sendTurn(page, prompt, signal, timing, firstTurn);
     firstTurn = false;
     return reply;
   } };

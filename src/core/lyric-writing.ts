@@ -532,24 +532,12 @@ export class LyricWritingService {
       return this.retryResponse(job, "generate", "LYRIC_BLUEPRINT_INVALID", "请按本引擎要求返回实际借鉴曲目数。");
     if (this.exceedsLyricLimit(job, generated.draft.lyrics)) return this.retryResponse(job, "generate", "WORKFLOW_LYRICS_TOO_LONG",
       "歌词超出音乐平台字数限制，请在限制内返回完整歌词并保留结构标记。");
-    const conflict = this.references.conflict(job.promptEngineId!, job.id, generated.referenceTitles);
-    if (conflict) {
-      const rejectedReferenceTitles = [...new Map(
-        [...(job.rejectedReferenceTitles ?? []), ...generated.referenceTitles]
-          .map(title => [comparableLyricTitle(title), title] as const),
-      ).values()].slice(-20);
-      const referenceIssue = { kind: conflict === "same_response" ? "same_response" as const : "recent" as const, titles: generated.referenceTitles };
-      const nextJob = { ...job, rejectedReferenceTitles, referenceIssue };
-      const feedback = conflict === "same_response"
-        ? "本轮选出的蓝本曲名彼此重复，请更换其中重复的曲名，并排除清单中的历史及已拒绝曲名。"
-        : "本轮蓝本曲名命中近期记录，请更换命中的曲名，并排除清单中的历史及已拒绝曲名。";
-      return {
-        ...this.retryResponse(nextJob, "generate", conflict === "same_response" ? "LYRIC_BLUEPRINT_SAME_RESPONSE" : "LYRIC_BLUEPRINT_DUPLICATE", feedback),
-        rejectedReferenceTitles, referenceIssue,
-      };
-    }
+    const conflict = this.references.record(job.promptEngineId!, job.id, generated.referenceTitles);
+    if (conflict === "invalid") return this.retryResponse(job, "generate", "LYRIC_BLUEPRINT_INVALID",
+      "借鉴曲名格式无效，请返回清楚、非空的实际歌曲名称。");
     return {
-      state: "ready", reason: null, feedback: undefined, textIssue: undefined, rejectedReferenceTitles: undefined, referenceIssue: undefined,
+      state: "ready", reason: null, feedback: undefined, textIssue: undefined, rejectedReferenceTitles: undefined,
+      referenceIssue: conflict ? { kind: conflict, titles: generated.referenceTitles } : undefined,
       phase: generated.draft.lyrics === undefined ? "title" : "score", draftId: randomUUID(),
       draft: { ...generated.draft, language: job.miguCreation?.language ?? generated.draft.language },
       ...(generated.referenceTitles.length ? { referenceTitles: generated.referenceTitles } : {}),

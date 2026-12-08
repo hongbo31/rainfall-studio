@@ -109,7 +109,6 @@ import { QishuiStudio, type QishuiPlanExecution } from "./qishui-studio";
 import { qishuiStudioSchemas, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 import type { PlanCenterRun } from "../shared/plan-center";
 import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
-import {setQishuiWindowMode} from './qishui-browser-window';
 const offlineAcceptance=offlineAcceptanceEnabled();
 const performanceHeadless=offlineAcceptance&&process.argv.includes('--rainfall-perf-headless');
 const browserOnly = process.argv.includes("--rainfall-browser");
@@ -466,7 +465,7 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
   if (account.provider !== "qishui" || settings.accountId !== accountId) throw Error("QISHUI_ACCOUNT_REQUIRED");
   const browserMode = automationBrowsers.get();
   return qishuiStudio.start(input, settings, guard,
-    check => accountBrowsers.openQishuiStudio(account, check, browserMode), plan, browserMode, setQishuiWindowMode);
+    check => accountBrowsers.openQishuiStudio(account, check, browserMode), plan, browserMode);
 }
 
 async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResult> {
@@ -497,8 +496,7 @@ async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResu
         const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
         guard();
         if (!previous.ok || !previous.value) throw error;
-        const page = await accountBrowsers.openQishuiStudio(account, guard);
-        await setQishuiWindowMode(page, "visible");
+        const page = await accountBrowsers.openQishuiStudio(account, guard, "visible");
         await page.bringToFront();
       }
       return { ok: true, value: null };
@@ -611,7 +609,6 @@ async function qishuiAction(method:string,raw:unknown){
  }
  page=await accountBrowsers.qishuiPage(accountId);
  await guard();
- await setQishuiWindowMode(page,browserMode);
  if(browserMode==='visible')await page.bringToFront();
  await guard();
  if(method==='publish.qishui.authorization'){

@@ -7,7 +7,6 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { compileFunction } from "node:vm";
-import { expect } from "@playwright/test";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { headlessChromiumOptions } from "../scripts/lib/headless-chromium.mjs";
@@ -44,7 +43,7 @@ test("Qishui keeps the same form window minimized until the user opens it", asyn
   assert.equal(detached, 3);
 });
 
-test("Qishui uses the global window mode on launches and preserves the account's other tabs", async t => {
+test("Qishui automation uses an isolated global-mode context and preserves the account window", async t => {
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL("../src/main/browser-accounts.ts", import.meta.url))],
     bundle: true, write: false, platform: "node", format: "cjs", packages: "external",
@@ -55,49 +54,46 @@ test("Qishui uses the global window mode on launches and preserves the account's
   );
   const parent = await fs.realpath(os.tmpdir());
   const root = await fs.mkdtemp(path.join(parent, "rainfall-qishui-tabs-"));
-  let context, startup;
+  let accountContext, startup;
   let mode = "background";
-  const windowStates = new Map();
+  const automationLaunches = [];
+  const automationContexts = [];
   t.after(async () => {
-    await context?.close();
+    await sessions.close();
     assert.equal(path.dirname(await fs.realpath(root)), parent);
     await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
   });
   const sessions = new compiled.exports.PlatformBrowserSessions(root, async profile => {
-    context = await chromium.launchPersistentContext(profile, headlessChromiumOptions(chromium));
-    context.newCDPSession = async page => ({
-      async send(method, input) {
-        if (method === "Browser.getWindowForTarget") {
-          return { windowId: 1, bounds: { windowState: windowStates.get(page) ?? "normal" } };
-        }
-        assert.equal(method, "Browser.setWindowBounds");
-        windowStates.set(page, input.bounds.windowState);
-      },
-      async detach() {},
-    });
-    await context.route("**/*", route => route.fulfill({ contentType: "text/html", body: "<h1>创作页</h1>" }));
-    const tabs = context.pages();
+    accountContext = await chromium.launchPersistentContext(profile, headlessChromiumOptions(chromium));
+    await accountContext.route("**/*", route => route.fulfill({ contentType: "text/html", body: "<h1>账号页</h1>" }));
+    const tabs = accountContext.pages();
     assert.deepEqual(tabs.map(tab => tab.url()), ["about:blank"]);
     startup = tabs[0];
-    return context;
-  }, undefined, () => mode);
+    return accountContext;
+  }, undefined, () => mode, async (_provider, _storageState, requestedMode) => {
+    automationLaunches.push(requestedMode);
+    const browser = await chromium.launch(headlessChromiumOptions(chromium));
+    const context = await browser.newContext();
+    await context.route("**/*", route => route.fulfill({ contentType: "text/html", body: "<h1>自动化创作页</h1>" }));
+    automationContexts.push(context);
+    return { context, close: () => browser.close() };
+  });
   const account = { id: randomUUID(), name: "隔离汽水账号", provider: "qishui" };
-  mode = "visible";
-  const first = await sessions.openQishuiStudio(account, () => {}, "background");
-  assert.ok(first === startup, "the creation page must reuse the startup tab");
-  assert.equal(windowStates.get(first), "minimized");
-  assert.deepEqual(context.pages().map(tab => tab.url()), ["https://music.douyin.com/studio/create"]);
+  await sessions.open(account, "https://music.douyin.com/console/home", () => {});
+  const userTab = await accountContext.newPage();
+  await userTab.goto("https://music.douyin.com/console/profile");
+  mode = "background";
+  const first = await sessions.openQishuiStudio(account, () => {});
+  assert.notEqual(first, startup, "automation must not reuse the account window tab");
+  assert.notEqual(first.context(), accountContext, "automation must use an isolated context");
+  assert.equal(first.url(), "https://music.douyin.com/studio/create");
+  assert.equal(startup.isClosed(), false);
+  assert.equal(userTab.url(), "https://music.douyin.com/console/profile");
+  assert.deepEqual(accountContext.pages().map(tab => new URL(tab.url()).pathname).sort(), ["/console/home", "/console/profile"]);
 
-  mode = "visible";
-  const openingRelease = first.waitForEvent("popup");
-  await first.evaluate(() => { window.open("/console/release", "_blank", "popup"); });
-  const release = await openingRelease;
-  await expect.poll(() => windowStates.get(release)).toBe("minimized");
-
-  const userTab = await context.newPage();
   const second = await sessions.openQishuiStudio(account, () => {});
-  assert.ok(second !== first, "a later run must not overwrite the existing tab");
-  assert.equal(windowStates.get(second), "maximized");
-  assert.equal(first.isClosed(), false);
-  assert.equal(userTab.url(), "about:blank");
+  assert.notEqual(second, first, "a later run uses a separate task page");
+  assert.equal(second.context(), first.context(), "same-account runs reuse their isolated mode context");
+  assert.deepEqual(automationLaunches, ["background"]);
+  assert.equal(automationContexts.length, 1);
 });

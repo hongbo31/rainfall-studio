@@ -24,6 +24,32 @@ export class LyricReferenceHistory {
     return this.conflict(engineId, jobId, references) === null;
   }
 
+  /** Persist usage while returning overlap as a soft diagnostic instead of rejecting it. */
+  record(engineId: string, jobId: string, references: readonly string[]): LyricReferenceConflict | null {
+    if (references.length === 0) return null;
+    const titles = references.map(title => title.trim());
+    const keys = titles.map(comparableLyricTitle);
+    if (titles.length > 20 || titles.some(title => title.length > 180) || keys.some(key => !key)) return "invalid";
+    const repeatedInResponse = new Set(keys).size !== keys.length;
+    const engine = engineKey(engineId);
+    const digest = hash(keys);
+    return this.repo.transaction(() => {
+      const { entries, classicSequence } = this.window(engine);
+      const prior = entries.find(entry => entry.receipt?.jobId === jobId)?.receipt;
+      if (prior) return prior.digest === digest ? null : "recent";
+
+      const used = new Set(entries.map(({ title }) => comparableLyricTitle(title)));
+      const overlapsRecent = keys.some(key => used.has(key));
+      const accepted: Reference[] = titles.map(title => ({ title }));
+      accepted[accepted.length - 1]!.receipt = { jobId, digest };
+      this.repo.save("settings", {
+        id: windowId(engine), classicSequence,
+        entries: [...entries, ...accepted].slice(-lyricBlueprintWindow),
+      });
+      return repeatedInResponse ? "same_response" : overlapsRecent ? "recent" : null;
+    });
+  }
+
   conflict(engineId: string, jobId: string, references: readonly string[]): LyricReferenceConflict | null {
     if (references.length === 0) return null;
     const titles = references.map(title => title.trim());
