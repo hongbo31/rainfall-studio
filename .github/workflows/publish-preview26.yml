@@ -1,6 +1,10 @@
 name: Publish Windows preview.26
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-preview26.yml
   workflow_dispatch:
 
 permissions:
