@@ -1,5 +1,9 @@
 # Rainfall Studio 项目交接
 
+## preview.26 发布准备（2026-12-10）
+
+以已推送的 preview.25 源码为基线，纳入 2026-12-10 谱乐下载阶段弹窗指针拦截修复，升级 Windows 客户端版本为 `0.12.0-preview.26`。本轮构建、GitHub Release 与客户端更新源核验见[preview.26 发布记录](2026-12-10-preview26-release.md)；弹窗改动详见[弹窗指针拦截修复](2026-12-10-pule-popup-pointer-blocked.md)。保留既有正式数据及桌面入口。
+
 2026-12-08，preview.24 已发布并设为 GitHub Latest：`main` 与 tag `v0.12.0-preview.24` 的构建提交为 `8a631764c4753b8e4d54b14e5068670c758cd373`。Setup 内 3,566 项载荷和随包组件通过隔离校验；preview.23→.24 差分 2,133,584 字节；定向回归 134/134、TypeScript 通过。8 个 Release 资产远端 digest/大小匹配；API Latest、公开 Latest 302 跳转和安装包/更新包 HTTP 206 首尾字节均指向 .24。原工作检出、正式数据和桌面入口保持不变；未做可见客户端安装验收。[资产哈希、改动范围和回退](2026-12-08-preview24-release.md)
 
 ## 谱乐 WAV 地址超时修复（2026-12-10）

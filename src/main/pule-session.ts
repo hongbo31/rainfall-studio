@@ -148,6 +148,26 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
       if (saved.oldValue) element.style.setProperty("pointer-events", saved.oldValue, saved.oldPriority);
       else element.style.removeProperty("pointer-events");
     }, previous).catch(() => undefined);
+  const dispatchPopupCloseByDom = async (button: Locator, allowAriaHidden = false) => button.evaluate((element, allowAriaHidden) => {
+    const label = (element.getAttribute("aria-label") ?? element.getAttribute("title") ?? element.textContent ?? "").trim();
+    if (!(element instanceof HTMLButtonElement) || !element.isConnected || element.disabled ||
+      element.getAttribute("aria-disabled") === "true" ||
+      !/^(?:close|dismiss|关闭|知道了|×|✕|x|稍后|暂不|以后再说|下次再说|not now|later)$/iu.test(label)) return false;
+    let current: Element | null = element;
+    while (current) {
+      const style = getComputedStyle(current);
+      if ((!allowAriaHidden && current.matches('[aria-hidden="true"]')) || current.matches("[inert]") ||
+        style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+      current = current.parentElement;
+    }
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 ||
+      rect.left >= innerWidth || rect.top >= innerHeight) return false;
+    // Click only the already-validated close/defer button. This bypasses an
+    // unrelated hit-test overlay without changing the backdrop or page-wide lock.
+    element.click();
+    return true;
+  }, allowAriaHidden).catch(() => false);
   const protectedContent = /(?:用户协议|隐私政策|服务条款|授权|同意|确认支付|立即支付|购买|续费|开通会员|生成歌曲|提交生成|发布歌曲|删除作品|永久删除|退出登录|sign\s*in|log\s*in|terms|privacy|payment|purchase|subscribe|publish|delete)/iu;
   const knownPopup = (dialog: Locator) => dialog.filter({
     has: page.getByText(/(?:HappyWan 上线|谱乐\s*AI\s*上线\s*Nano Banana 3|你真的要离开吗|登录领取积分|新用户登录即送积分|氛围 MV 大升级)/u),
@@ -371,7 +391,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
     }
     let clicked = false;
     let dismissedPopup = false;
-    let interaction: "pointer" = "pointer";
+    let interaction: "pointer" | "dom_click" = "pointer";
     for (let clickAttempt = 0; clickAttempt < 3; clickAttempt++) {
       await guard();
       let alreadyHidden: boolean;
@@ -413,11 +433,17 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
       await guard();
       const pointerTarget = await preparePointerClose(currentClose, selected.knownPopup);
       if (!pointerTarget) {
-        await trace?.({ event: "popup_closed", outcome: "failed", matchCount: 1,
-          interaction, code: "PULE_POPUP_POINTER_TARGET_BLOCKED", popupAttempt: clickAttempt + 1, ...popupDetails });
-        throw Error("PULE_POPUP_POINTER_TARGET_BLOCKED");
-      }
-      try {
+        interaction = "dom_click";
+        clicked = await dispatchPopupCloseByDom(currentClose, selected.knownPopup);
+        if (!clicked) {
+          await trace?.({ event: "popup_closed", outcome: "failed", matchCount: 1,
+            interaction, code: "PULE_POPUP_POINTER_TARGET_BLOCKED", popupAttempt: clickAttempt + 1, ...popupDetails });
+          throw Error("PULE_POPUP_POINTER_TARGET_BLOCKED");
+        }
+        await trace?.({ event: "popup_closed", outcome: "started", matchCount: 1,
+          interaction, code: "PULE_POPUP_DOM_CLICK_DISPATCHED", popupAttempt: clickAttempt + 1, ...popupDetails });
+      } else try {
+        interaction = "pointer";
         await page.mouse.move(pointerTarget.x, pointerTarget.y);
         await page.mouse.click(pointerTarget.x, pointerTarget.y);
         clicked = true;
@@ -444,13 +470,13 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
       }
       try {
         await closeHandle.waitForElementState("hidden", { timeout: Math.min(timeout, 2_500) });
-        await restorePointerClose(closeHandle, pointerTarget);
+        if (pointerTarget) await restorePointerClose(closeHandle, pointerTarget);
         dismissedPopup = true;
         await trace?.({ event: "popup_closed", outcome: "passed", matchCount: 1, interaction,
           code: "PULE_POPUP_DISMISSED", popupAttempt: clickAttempt + 1, ...popupDetails });
         break;
       } catch {
-        await restorePointerClose(closeHandle, pointerTarget);
+        if (pointerTarget) await restorePointerClose(closeHandle, pointerTarget);
         await trace?.({ event: "popup_closed", outcome: "retry", matchCount: 1, interaction,
           code: "PULE_POPUP_STILL_VISIBLE", popupAttempt: clickAttempt + 1, ...popupDetails });
         if (clickAttempt < 2) await page.waitForTimeout(250);
