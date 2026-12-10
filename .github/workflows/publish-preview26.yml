@@ -21,6 +21,11 @@ jobs:
         with:
           ref: v0.12.0-preview.26
 
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: release-support
+
       - name: Build and verify Windows installer and update feed
         shell: pwsh
         run: |
@@ -30,6 +35,18 @@ jobs:
           git switch -c release-preview26
           if ($LASTEXITCODE -ne 0) { throw 'Unable to prepare a local source branch.' }
           $buildRoot = Join-Path $env:RUNNER_TEMP 'rainfall-studio-build'
+          $apkSource = Join-Path $env:GITHUB_WORKSPACE 'release-support/.github/release-assets'
+          $apkDirectory = Join-Path $buildRoot 'android-sms'
+          New-Item -ItemType Directory -Path $apkDirectory -Force | Out-Null
+          foreach ($name in @('Rainfall-SMS.apk', 'Rainfall-SMS.apk.sha256')) {
+            Copy-Item -LiteralPath (Join-Path $apkSource $name) -Destination (Join-Path $apkDirectory $name)
+          }
+          $apk = Join-Path $apkDirectory 'Rainfall-SMS.apk'
+          $expectedApkHash = ((Get-Content -LiteralPath "$apk.sha256" -Raw).Trim() -split '\s+')[0]
+          if ($expectedApkHash -cne '3010cb8d7a140d0beef7e60ef25a7142935979850de4787887d97e2c5cc609a2' -or
+              (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash -ine $expectedApkHash) {
+            throw 'Release-support APK checksum mismatch.'
+          }
           $output = Join-Path $buildRoot 'release-preview26'
           & .\Build-Latest.ps1 -Local -Installer -DeferCleanup -BuildRoot $buildRoot -OutputDirectory $output
           if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Build-Latest.ps1 failed: $LASTEXITCODE" }

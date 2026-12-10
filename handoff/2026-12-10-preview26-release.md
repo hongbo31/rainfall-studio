@@ -21,6 +21,8 @@ GitHub Release 和更新源：待执行。必须确认 Release 资产及 `RELEAS
 
 上传路径调整：本机 GitHub 网页的系统文件选择框无法被自动输入，且本机没有 GitHub CLI 授权。增加 `.github/workflows/publish-preview26.yml`，使用 GitHub 官方 Windows runner、仓库内的 `Build-Latest.ps1` 和 Actions 自带的 `GITHUB_TOKEN` 从已固定的 preview.26 标签重新构建。工作流随其文件推送到 main 自动触发，也可手动重跑。工作流先验证成品及更新索引，上传到草稿 Release，核对六个文件均存在后才设置为 Latest。该远程构建不会包含本机已生成的差分包，客户端可使用完整更新包。需要待远程运行成功后记录资产哈希和可达性。
 
+首轮 Actions 构建 `48524919565` 失败于安装包隔离校验：云端 runner 没有本机 `android-sms/Rainfall-SMS.apk` 输入，未进入上传。已从本地已验证构建输入复制 49,495 字节 APK 与 SHA-256 伴随文件到 `.github/release-assets/`，其 SHA-256 为 `3010cb8d7a140d0beef7e60ef25a7142935979850de4787887d97e2c5cc609a2`。工作流从 main 的独立检出复制该文件到 runner 构建根目录，并在执行 `Build-Latest.ps1` 前核对哈希。此文件已随前序 Windows 安装包发布，用于保留现有安卓远程辅助入口；未包含用户数据。
+
 未验证：可见 Windows 客户端安装与真实谱乐页面下载流程。不会自动启动客户端或重提歌曲。
 
 回退：保留 preview.24 已发布 Release、preview.25 标签及原有构建产物；若 preview.26 构建或发布失败，不切换 Latest，不清理或覆盖已验证版本。
