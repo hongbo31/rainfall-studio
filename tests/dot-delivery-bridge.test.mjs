@@ -24,10 +24,11 @@ fs.copyFileSync(
   path.join(path.dirname(out), "dot-rename-exclusive.ps1"),
 );
 const childProcess = require("node:child_process"),
-  nativeExec = childProcess.execFileSync;
+  nativeExec = childProcess.execFileSync,
+  nativeExecAsync = childProcess.execFile;
 require(path.resolve("tests/fixtures/offline-only.cjs"));
 // The only allowed child is the shipped hidden File.Move primitive, restricted to these fixtures.
-childProcess.execFileSync = (command, args, options) => {
+function assertExclusiveHelper(command, args, options) {
   assert.equal(command, "pwsh.exe");
   assert.equal(
     args[4],
@@ -40,7 +41,14 @@ childProcess.execFileSync = (command, args, options) => {
         path.resolve("output/test-runs/dot-bridge-"),
       ),
     );
+}
+childProcess.execFileSync = (command, args, options) => {
+  assertExclusiveHelper(command, args, options);
   return nativeExec(command, args, options);
+};
+childProcess.execFile = (command, args, options, callback) => {
+  assertExclusiveHelper(command, args, options);
+  return nativeExecAsync(command, args, options, callback);
 };
 const {
   Repository,
@@ -339,9 +347,9 @@ test("bridge source reconfiguration stops a pending decode and pause persists wi
 test("media staging disk full is retryable and receipt conflict remains visible after replay", async (t) => {
   const x = setup(t),
     p = payload(x),
-    original = fs.openSync;
+    original = fs.promises.open;
   let failed = false;
-  fs.openSync = function (file, ...args) {
+  fs.promises.open = async function (file, ...args) {
     if (
       !failed &&
       String(file).includes("bridge-staging") &&
@@ -355,7 +363,7 @@ test("media staging disk full is retryable and receipt conflict remains visible 
   try {
     await x.bridge.scanOnce();
   } finally {
-    fs.openSync = original;
+    fs.promises.open = original;
   }
   assert.equal(x.bridge.status().states[0].state, "waiting");
   assert.equal(fs.existsSync(path.join(p.privateFolder, "READY.json")), false);
@@ -438,20 +446,20 @@ test("foreign receipt arriving at atomic publication is preserved and does not s
     );
   fs.unlinkSync(first);
   fs.unlinkSync(second);
-  const original = childProcess.execFileSync;
+  const original = childProcess.execFile;
   let injected = false;
-  childProcess.execFileSync = function (command, args, options) {
+  childProcess.execFile = function (command, args, options, callback) {
     const dest = args[args.indexOf("-Destination") + 1];
     if (dest === first && !injected) {
       injected = true;
       fs.writeFileSync(first, '{"foreign":true}');
     }
-    return original(command, args, options);
+    return original(command, args, options, callback);
   };
   try {
     await x.bridge.flushReceipts();
   } finally {
-    childProcess.execFileSync = original;
+    childProcess.execFile = original;
   }
   assert.equal(injected, true);
   assert.equal(fs.readFileSync(first, "utf8"), '{"foreign":true}');

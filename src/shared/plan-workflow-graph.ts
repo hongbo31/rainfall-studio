@@ -1,12 +1,16 @@
 import { z } from "zod";
 
-const nodeId = z.string().regex(/^(lyrics|creation|(text|music|publish):[a-z][a-z0-9_-]{0,79})$/);
+export const doubaoLyricsNode = "doubao_lyrics";
+export function isDoubaoLyricWorkflow(graph?: { nodes: readonly string[] }) {
+  return !!graph?.nodes.includes(doubaoLyricsNode);
+}
+const nodeId = z.string().regex(/^(lyrics|doubao_lyrics|creation|(text|music|publish):[a-z][a-z0-9_-]{0,79})$/);
 const edge = z.strictObject({ from: nodeId, to: nodeId });
 const coordinate = z.number().int().min(0).max(2000);
 type Edge = z.infer<typeof edge>;
 
 function nodeKind(id: string) {
-  return id === "lyrics" ? "text" : id.split(":", 1)[0];
+  return id === "lyrics" || id === doubaoLyricsNode ? "text" : id.split(":", 1)[0];
 }
 
 function isWorkflowEdgeCompatible(edges: readonly Edge[], from: string, to: string) {
@@ -34,6 +38,15 @@ export function isLocalPublicationWorkflow(graph?: Parameters<typeof localPublic
   return !!localPublicationPlatform(graph);
 }
 
+export const qishuiStudioNode = "music:qishui_studio";
+export function isQishuiStudioWorkflow(graph?: Parameters<typeof localPublicationPlatform>[0]) {
+  return !!graph?.nodes.includes(qishuiStudioNode);
+}
+
+export function qishuiStudioUsesLyrics(graph?: Parameters<typeof localPublicationPlatform>[0]) {
+  return !!graph?.edges.some(edge => edge.to === qishuiStudioNode);
+}
+
 export const PlanWorkflowGraphSchema = z.strictObject({
   nodes: z.array(nodeId).min(1).max(24),
   edges: z.array(edge).max(23),
@@ -42,6 +55,17 @@ export const PlanWorkflowGraphSchema = z.strictObject({
   const nodes = new Set(graph.nodes);
   if (Object.keys(graph.positions ?? {}).some(id => !nodes.has(id))) return false;
   if (isLocalPublicationWorkflow(graph)) return true;
+  if (isQishuiStudioWorkflow(graph)) {
+    if (nodes.size !== graph.nodes.length) return false;
+    const textNodes = graph.nodes.filter(id => nodeKind(id) === "text");
+    const publicationNodes = graph.nodes.filter(id => nodeKind(id) === "publish");
+    if (textNodes.length > 1 || publicationNodes.length > 1 || graph.nodes.length > 3) return false;
+    const expected: Edge[] = [];
+    if (textNodes[0]) expected.push({ from: textNodes[0], to: qishuiStudioNode });
+    if (publicationNodes[0]) expected.push({ from: qishuiStudioNode, to: publicationNodes[0] });
+    return graph.nodes.length === expected.length + 1 && graph.edges.length === expected.length &&
+      expected.every(link => graph.edges.some(edge => edge.from === link.from && edge.to === link.to));
+  }
   const kinds = graph.nodes.map(nodeKind);
   if (nodes.size !== graph.nodes.length || graph.edges.length !== nodes.size - 1 ||
     kinds.filter(kind => kind === "text").length !== 1 || kinds.filter(kind => kind === "music").length > 1 ||

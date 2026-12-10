@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -650,6 +650,104 @@ test('quick publishing validates only the selected work IDs, not the complete wo
   await assert.rejects(studio.call('publish.quick', {
     workIds: [randomUUID()], targets: ['netease'], recordings: [], accountOverrides: {},
   }), /所选音乐已不存在/u);
+});
+
+test('quick publishing scopes historical batches, units and claims and never restarts a repeated batch', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rainfall-quick-scope-'));
+  const studio = new Studio(root, 'simulation');
+  t.after(() => { studio.repo.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const artist = await studio.call('artist.save', { name: '发布查询测试', defaults: { genre: '流行', language: '中文', voice: 'female', lyricTone: '叙事', mood: '温柔', bpmMin: 70, bpmMax: 90, duration: 180, coverStyle: '雨夜' } });
+  const work = await studio.call('work.save', { title: '索引测试歌曲', artistId: artist.id, story: '测试', lyrics: '示例歌词', prompt: '本地', parameters: {}, rights: '隔离原创测试素材', ai: 'none' });
+  const wav = Buffer.alloc(44 + 16000);
+  wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(16000, 40);
+  const installAsset = (buffer, kind, ext, mime) => {
+    const sha256 = createHash('sha256').update(buffer).digest('hex');
+    const id = randomUUID();
+    const file = path.join(root, 'media', 'sha256', sha256.slice(0, 2), `${sha256}.${ext}`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, buffer);
+    studio.save('assets', { id, sha256, kind, ext, mime, bytes: buffer.length, metadata: {}, createdAt: new Date().toISOString(), source: 'import' });
+    return id;
+  };
+  const audioId = installAsset(wav, 'audio', 'wav', 'audio/wav');
+  const sharp = createRequire(import.meta.url)('sharp');
+  const coverBuffer = await sharp({ create: { width: 32, height: 32, channels: 4, background: '#805a9e' } }).png().toBuffer();
+  const coverId = installAsset(coverBuffer, 'image', 'png', 'image/png');
+  studio.save('works', { ...studio.get('works', work.id), assets: { audio_A: audioId, cover: coverId } });
+  const account = await studio.call('account.save', { provider: 'netease', name: '唯一账号', dailyLimit: 10 });
+  await studio.call('binding.save', { artistId: artist.id, accountId: account.id, targets: ['netease'] });
+  const input = { workIds: [work.id], targets: ['netease'], recordings: [{ workId: work.id, slot: 'audio_A' }], accountOverrides: {} };
+  studio.repo.db.exec('BEGIN');
+  try {
+    const insert = studio.repo.db.prepare('INSERT INTO batches(id,data) VALUES (?,?)');
+    for (let index = 0; index < 10000; index++) insert.run(`old-${index}`, JSON.stringify({ id: `old-${index}`, snapshotHash: `old-hash-${index}` }));
+    studio.repo.db.exec('COMMIT');
+  } catch (error) { studio.repo.db.exec('ROLLBACK'); throw error; }
+  const all = studio.repo.all.bind(studio.repo);
+  t.mock.method(studio.repo, 'all', table => {
+    assert.ok(!['batches', 'units', 'claims'].includes(table), `${table} should use a scoped query`);
+    return all(table);
+  });
+  const first = await studio.call('publish.quick', input);
+  assert.equal(first.started, true);
+  assert.equal((await studio.call('publish.quick', input)).started, false);
+  for (let index = 0; index < 7; index++) await studio.tick();
+  assert.equal(studio.repo.db.prepare('SELECT count(*) AS total FROM claims').get().total, 1);
+  assert.equal(studio.get('batches', first.batch.id).state, 'SUBMITTED');
+  assert.equal(studio.repo.runningBatches().length, 0, 'completed batches must leave the per-tick active scope');
+  assert.equal(studio.repo.batchBySnapshotHash(first.batch.snapshotHash)?.id, first.batch.id);
+  const fullMs = [], scopedMs = [], runningMs = [];
+  for (let sample = 0; sample < 30; sample++) {
+    let startedAt = performance.now();
+    all('batches');
+    fullMs.push(performance.now() - startedAt);
+    startedAt = performance.now();
+    studio.repo.batchBySnapshotHash(first.batch.snapshotHash);
+    scopedMs.push(performance.now() - startedAt);
+    startedAt = performance.now();
+    studio.repo.runningBatches();
+    runningMs.push(performance.now() - startedAt);
+  }
+  const p95 = samples => samples.sort((a, b) => a - b)[Math.ceil(samples.length * 0.95) - 1];
+  const fullP95 = p95(fullMs), scopedP95 = p95(scopedMs), runningP95 = p95(runningMs);
+  t.diagnostic(`10k batch lookup P95: full ${fullP95.toFixed(2)}ms, snapshot ${scopedP95.toFixed(2)}ms, running ${runningP95.toFixed(2)}ms`);
+  assert.ok(scopedP95 * 5 < fullP95, 'snapshot lookup must remain bounded as publication history grows');
+  assert.ok(runningP95 * 5 < fullP95, 'tick must not parse completed batch history');
+  const queryPlan = studio.repo.db.prepare(`EXPLAIN QUERY PLAN SELECT data FROM batches INDEXED BY batches_snapshot_hash_idx
+    WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.snapshotHash') END=? ORDER BY rowid LIMIT 1`).all(first.batch.snapshotHash);
+  assert.match(queryPlan.map(row => row.detail).join(' '), /batches_snapshot_hash_idx/);
+  const runningPlan = studio.repo.db.prepare(`EXPLAIN QUERY PLAN SELECT data FROM batches INDEXED BY batches_running_idx
+    WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='RUNNING'
+      AND CASE WHEN json_valid(data) THEN json_extract(data, '$.paused') END IS NOT 1 ORDER BY rowid`).all();
+  assert.match(runningPlan.map(row => row.detail).join(' '), /batches_running_idx/);
+});
+
+test('batch snapshot lookup remains correct while a large legacy batch index is deferred', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rainfall-batch-index-migration-'));
+  const filename = path.join(root, 'library.sqlite');
+  const initial = new Repository(filename);
+  initial.close();
+  const legacy = new Database(filename);
+  legacy.exec('DROP INDEX batches_snapshot_hash_idx; DROP INDEX batches_running_idx');
+  const insert = legacy.prepare('INSERT INTO batches(id,data) VALUES (?,?)');
+  legacy.transaction(() => {
+    for (let index = 0; index < 2500; index++) insert.run(`batch-${index}`, JSON.stringify({
+      id: `batch-${index}`, snapshotHash: `hash-${index}`,
+      ...(index === 2499 ? { state: 'RUNNING', paused: false } : {}),
+    }));
+  })();
+  legacy.close();
+  const repo = new Repository(filename);
+  t.after(async () => { await repo.waitForDeferredIndexMigration(); repo.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  assert.equal(repo.batchBySnapshotHash('hash-2499')?.id, 'batch-2499');
+  assert.equal(repo.batchBySnapshotHash('missing'), undefined);
+  assert.deepEqual(repo.runningBatches().map(batch => batch.id), ['batch-2499']);
+  await repo.waitForDeferredIndexMigration();
+  assert.equal(repo.batchBySnapshotHash('hash-0')?.id, 'batch-0');
+  assert.deepEqual(repo.runningBatches().map(batch => batch.id), ['batch-2499']);
 });
 
 test('work catalog reads are bounded, cursor stable, filterable and summarized without full table reads', async t => {

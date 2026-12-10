@@ -2,6 +2,7 @@ import { isPlanCenterDefinition, planRunBlocksDeletion,
   planDashboardPageSize, planHistoryPageSize, type PlanCenterHistory, type PlanCenterHistoryPage, type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun, type PlanCenterRunDetail,
   type PlanDashboardPage, type PlanDashboardRow, type PlanRunSummary } from '../shared/plan-center';
 import { isLocalPublicationWorkflow } from '../shared/plan-workflow-graph';
+import type { PlatformTarget } from '../shared/platform-config';
 import { planMaterialPreview } from './plan-center-assets';
 import { planCatalog } from './plan-center-catalog';
 import { planDotStatus } from './plan-center-dot';
@@ -71,14 +72,16 @@ export function readPlanDashboard(store: CenterStore, recordPhase?: (label: stri
 }
 
 export function readPlanDashboardPage(store: CenterStore, page: number, query: string,
-  recordPhase?: (label: string, startedAt: number) => void): PlanDashboardPage {
+  recordPhase?: (label: string, startedAt: number) => void,
+  { platform, pageSize = planDashboardPageSize }: { platform?: PlatformTarget; pageSize?: number } = {},
+): PlanDashboardPage {
   const phaseStartedAt = performance.now();
-  const result = store.dashboardPlanPage(query, page, planDashboardPageSize);
+  const result = store.dashboardPlanPage(query, page, pageSize, platform);
   recordPhase?.('definitions', phaseStartedAt);
   return {
     rows: readPlanDashboardRows(store, result.plans, recordPhase),
     page: result.page,
-    pageSize: planDashboardPageSize,
+    pageSize,
     total: result.total,
   };
 }

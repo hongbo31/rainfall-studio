@@ -23,6 +23,7 @@ import { exportPublicationHistory } from "./publication-history-export";
 import {requestPlanPuleRecovery} from './plan-pule';
 import { readDownloadArchive, setDownloadAccount, setDownloadDirectory } from './download-archive';
 import { deleteMiguTemplate, listMiguTemplates, saveMiguTemplate } from './migu-templates';
+import { listQishuiStyles, listQishuiStudioGeneratedCandidates, qishuiStudioSettings, saveQishuiStudioSettings, saveQishuiStyle } from "./qishui-studio";
 import { Repository, hash, type RepositoryQuerySample, type Row, type Table } from "./database";
 import type {PlanAlbumService} from './plan-albums';
 import {createPlanAlbumService,executePlanAlbums} from './plan-albums-integration';
@@ -37,6 +38,7 @@ import { prepareImageCredentialProfile, setDefaultImageProfile } from "./platfor
 import { workflowNodesCatalog } from "../shared/platform-directory";
 import { deletePrompt, getPrompt, listPrompts, savePrompt } from "./prompt-library";
 import { LyricWritingService } from "./lyric-writing";
+import { readLyricBlueprintSettings, saveLyricBlueprintSettings } from "./lyric-blueprints";
 import { deleteLocalArtist } from "./local-artists";
 import { assignAccountLocalArtist, copyAccountLocalArtist, deleteAccountLocalArtist, listAccountLocalArtists, saveAccountLocalArtist } from "./account-local-artists";
 import { CreationService } from "./workflow/creation";
@@ -48,10 +50,11 @@ import {
 } from "./workflow/simulation";
 import { MusicService } from "./workflow/music";
 import { YourMusicAdapter } from "./workflow/yourmusic";
+import { DoubaoLyrics } from "./doubao-lyrics";
 import { DailyScheduler } from "./workflow/daily";
 import { selectCandidate } from "./workflow/selection";
 import { hashValue } from "./quality/scoring";
-import { InboxController } from "./inbox/controller";
+import { InboxController, type InboxScanCheckpoint } from "./inbox/controller";
 import { selectInboxMusicInput, selectedInboxMusicInput } from "./inbox/music-input";
 import { parseTextProviderProfile } from "../shared/text-providers";
 import { TmeDraftService } from './tme-drafts';
@@ -89,6 +92,9 @@ function hasLegacyCompletionDetails(work: Row) {
 }
 
 export class Studio {
+  private readonly traceColdTick = process.env.RAINFALL_PERF_TRACE_COLD_TICK === '1';
+  private coldTickTraced = false;
+  private tracingColdTick = false;
   private corePerformanceSamples: Array<{ at:string;kind:string;label:string;queueWaitMs:number;durationMs:number;queueDepth?:number;count?:number;rows?:number;bytes?:number;sqlMs?:number;jsonMs?:number;traceId?:string }> = [];
   private emitCorePerformance?: (sample:{kind:string;name:string;queueWaitMs:number;durationMs:number;sqlMs?:number;jsonMs?:number;rows?:number;bytes?:number;at:string;count?:number;traceId?:string})=>void;
   private readonly performanceTrace = new AsyncLocalStorage<{traceId?:string;name:string;count:number;rows:number;sqlMs:number;jsonMs:number;finalized:boolean}>();
@@ -134,7 +140,13 @@ export class Studio {
     if(!Number.isFinite(durationMs)||durationMs<5)return;
     this.recordCorePerformance({kind:'query-phase',label,durationMs,count,traceId:this.performanceTrace.getStore()?.traceId});
   }
-  openRepository(filename:string) { return new Repository(filename,sample=>this.recordRepositoryQuery(sample)); }
+  openRepository(filename: string) {
+    const repo = new Repository(filename, sample => this.recordRepositoryQuery(sample));
+    if (this.mode === "production" && this.options.onPlanOutcomePending) {
+      repo.watchPublicationTaskPlanOutcomes(() => this.options.onPlanOutcomePending?.(repo));
+    }
+    return repo;
+  }
   async withPerformanceTrace<T>(traceId:string|undefined,name:'request'|'tick',work:()=>T|Promise<T>):Promise<T> {
     const safeTraceId=typeof traceId==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(traceId)?traceId:undefined;
     const trace={traceId:safeTraceId,name,count:0,rows:0,sqlMs:0,jsonMs:0,finalized:false};
@@ -163,6 +175,14 @@ export class Studio {
   private directory?: DirectoryTaskController;
   private providerText?: ProviderTextService;
   private lyricWriting?: LyricWritingService;
+  private doubaoLyrics?: DoubaoLyrics;
+  doubaoLyricsService() {
+    if (this.doubaoLyrics?.repo !== this.repo) {
+      this.doubaoLyrics = new DoubaoLyrics(this.repo, this.options.onDoubaoWorkChanged);
+      if (this.mode === "production") this.doubaoLyrics.recover();
+    }
+    return this.doubaoLyrics;
+  }
   lyricWritingService() {
     if (this.lyricWriting?.repo !== this.repo) {
       const repo = this.repo;
@@ -243,12 +263,19 @@ export class Studio {
   }
   private inboxTickAt = 0;
   inboxController() {
-    if (!this.inbox || this.inbox.repo !== this.repo)
+    if (!this.inbox || this.inbox.repo !== this.repo) {
+      const repo = this.repo;
       this.inbox = new InboxController(
-        this.repo,
+        repo,
         path.join(this.root, this.mode, "inbox-v1"),
+        this.options.inboxCheckpoint,
+        () => !this.closing && this.repo === repo,
       );
+    }
     return this.inbox;
+  }
+  interruptInboxScan() {
+    this.inbox?.interruptScan();
   }
   async scanInbox() {
     if (!this.closing) await this.inboxController().scanOnce();
@@ -405,14 +432,24 @@ export class Studio {
   constructor(
     public root: string,
     public mode: Mode,
-    private options: { now?: () => Date;musicAdapter?:MusicAdapter;accountIdentityAdapter?:AccountIdentityAdapter;albumServiceFactory?:(studio:Studio)=>PlanAlbumService;onLyricWorkReady?:()=>void;onCorePerformance?:Studio["emitCorePerformance"] } = {},
+    private options: { now?: () => Date;musicAdapter?:MusicAdapter;accountIdentityAdapter?:AccountIdentityAdapter;albumServiceFactory?:(studio:Studio)=>PlanAlbumService;onLyricWorkReady?:()=>void;onDoubaoWorkChanged?:()=>void;onPlanOutcomePending?:(repo:Repository)=>void;onCorePerformance?:Studio["emitCorePerformance"];inboxCheckpoint?:InboxScanCheckpoint } = {},
   ) {
+    const startupStartedAt = performance.now();
+    const recordStartup = (name: 'repository-open' | 'recovery' | 'studio-init', startedAt: number) => {
+      try { options.onCorePerformance?.({kind:'core-startup',name,queueWaitMs:0,
+        durationMs:performance.now()-startedAt,at:this.now().toISOString()}); }
+      catch { /* Startup diagnostics must not interrupt library recovery. */ }
+    };
     this.now = options.now || (() => new Date());
     this.emitCorePerformance=options.onCorePerformance;
     this.lastTick = this.now();
     fs.mkdirSync(root, { recursive: true });
+    const repositoryStartedAt = performance.now();
     this.repo = this.openRepository(path.join(root, mode, "library.sqlite"));
+    recordStartup('repository-open', repositoryStartedAt);
+    const recoveryStartedAt = performance.now();
     this.recover();
+    recordStartup('recovery', recoveryStartedAt);
     if (!this.repo.hasAny("artists")) {
       const a = this.save("artists", {
         id: randomUUID(),
@@ -448,6 +485,7 @@ export class Studio {
       });
     }
     this.providerTextService();
+    recordStartup('studio-init', startupStartedAt);
   }
   get db() {
     return this.repo.db;
@@ -565,20 +603,27 @@ export class Studio {
       case 'migu.templates.list': return listMiguTemplates(this.repo, v);
       case 'migu.templates.save': return saveMiguTemplate(this.repo, v);
       case 'migu.templates.delete': return deleteMiguTemplate(this.repo, v);
+      case "qishui.studio.settings": return qishuiStudioSettings(this.repo, v.accountId);
+      case "qishui.studio.save": return saveQishuiStudioSettings(this.repo, v);
+      case "qishui.studio.styles.list": return listQishuiStyles(this.repo, v.accountId);
+      case "qishui.studio.styles.save": return saveQishuiStyle(this.repo, v);
+      case "qishui.studio.generated.list": return listQishuiStudioGeneratedCandidates(this.repo, v.accountId);
       case 'generationConfig.save': return saveGenerationConfig(this.repo,v);
       case "promptLibrary.list": return listPrompts(this.repo, v.query);
       case "promptLibrary.get": return getPrompt(this.repo, v.id);
       case "promptLibrary.save": return savePrompt(this.repo, v, this.now());
       case "promptLibrary.delete": return deletePrompt(this.repo, v);
+      case "promptLibrary.blueprints.read": return readLyricBlueprintSettings(this.repo, v.id);
+      case "promptLibrary.blueprints.save": return saveLyricBlueprintSettings(this.repo, v);
       case "lyricWriting.start": return this.lyricWritingService().start(v);
       case "lyricWriting.startInspiration": return this.lyricWritingService().startInspiration(v);
       case "lyricWriting.startMigu": return this.lyricWritingService().startMigu(v);
+      case "lyricWriting.startQishui": return this.lyricWritingService().startQishui(v);
       case "lyricWriting.list": return this.lyricWritingService().list(
         v.limit !== undefined || v.cursor !== undefined ? v : undefined);
       case "lyricWriting.read": return this.lyricWritingService().read(v.id);
       case "lyricWriting.stop": return this.lyricWritingService().stop(v.id);
       case "lyricWriting.retryTitle": return this.lyricWritingService().retryTitle(v);
-      case "lyricWriting.suggest": return this.lyricWritingService().suggest(v);
       case "accountLocalArtist.list": return listAccountLocalArtists(this.repo, v.accountId);
       case "accountLocalArtist.read": return this.repo.maybe("accountLocalArtists", v.id) ?? null;
       case "accountLocalArtist.save": return saveAccountLocalArtist(this.repo, v);
@@ -642,13 +687,8 @@ export class Studio {
       case "inbox.selectMusicInput":
         return selectInboxMusicInput(this.repo, v.candidateId);
       case "inbox.getReceipt": {
-        const channel = this.inboxController().status().channel;
-        return (
-          this.all("inboxReceipts").find(
-            (r) =>
-              r.channelId === channel?.id && r.receipt.batchId === v.batchId,
-          )?.receipt ?? null
-        );
+        const channelId = this.repo.maybe("settings", "inbox-channel")?.channel?.id;
+        return channelId ? this.repo.inboxReceiptByBatch(channelId, v.batchId) : null;
       }
       case "dailyPlan.list": {
         const scheduler = this.dailyScheduler();
@@ -786,8 +826,10 @@ export class Studio {
         return setDefaultImageProfile(this.repo, v);
       case "snapshot":
         return this.snapshot();
+      case "snapshot.workspace":
+        return this.snapshotWorkspace();
       case "snapshot.revision":
-        return this.snapshotRevision();
+        return this.snapshotRevision(v.scope);
       case "work.read":
         return this.get("works", v.id);
       case "works.readMany":
@@ -808,6 +850,8 @@ export class Studio {
         return this.repo.revisionsForWork(v.workId);
       case "series.list":
         return this.all("series");
+      case "series.page":
+        return this.repo.seriesPage(v.limit, v.cursor);
       case "exceptions.summary":
         return this.repo.unresolvedExceptionSummary();
       case "publicationDiagnostics.read": {
@@ -873,7 +917,13 @@ export class Studio {
         });
       }
       case "account.delete":
-        return deletePlatformAccount(this.repo, v.accountId);
+        if (this.repo.maybe("accounts", v.accountId)?.provider !== "doubao_web")
+          return deletePlatformAccount(this.repo, v.accountId);
+        return this.repo.transaction(() => {
+          const jobs = this.doubaoLyricsService();
+          for (const ticket of jobs.ready()) if (ticket.accountId === v.accountId) jobs.stop(ticket);
+          return deletePlatformAccount(this.repo, v.accountId);
+        });
       case "binding.save": {
         this.get("artists", v.artistId);
         const account = this.get("accounts", v.accountId);
@@ -1032,7 +1082,15 @@ export class Studio {
         throw Error("METHOD_NOT_ALLOWED");
     }
   }
+  /** Keeps the full snapshot contract for callers that inspect submission balances. */
   snapshot() {
+    return this.buildSnapshot(true);
+  }
+  /** Workspace views read submission quotas on demand, not on every refresh. */
+  snapshotWorkspace() {
+    return this.buildSnapshot(false);
+  }
+  private buildSnapshot(includeSubmissions: boolean) {
     const today = this.now().toISOString().slice(0, 10);
     const budget = this.get("settings", "budget");
     const cost = this.ensureBucket(
@@ -1048,7 +1106,7 @@ export class Studio {
         budget.candidateLimit,
       );
     const [costBalance, candidateBalance, ...submissionBalances] = resources.balances(this, [
-      cost, candidate, ...this.repo.submissionBuckets(),
+      cost, candidate, ...(includeSubmissions ? this.repo.submissionBuckets() : []),
     ]);
     return {
       mode: this.mode,
@@ -1087,8 +1145,9 @@ export class Studio {
         : { duration: asset.metadata?.format?.duration },
     };
   }
-  snapshotRevision() {
-    return `${this.repo.changeVersion()}:${Math.floor(this.now().getTime() / 60_000)}`;
+  snapshotRevision(scope?: 'plan' | 'task') {
+    const version = scope ? this.repo.centerChangeVersion(scope) : this.repo.changeVersion();
+    return `${version}:${Math.floor(this.now().getTime() / 60_000)}`;
   }
   saveWork(v: any, lyricOrigin?:LyricOrigin, planScope?: PlanWorkScope) {
     const old = v.id ? this.get("works", v.id) : null;
@@ -1100,6 +1159,7 @@ export class Studio {
     if (origin && (v.artistId || (!existingMigu && (old || planScope?.item.workId)))) throw Error("PLAN_WORK_SCOPE");
     const miguParameters = migu ? {
       ...v.parameters, genre: migu.genres.join("、"), language: migu.language,
+      ...(migu.coverResolution !== undefined && { coverResolution: migu.coverResolution }),
       voice: migu.instrumental ? "instrumental" : v.parameters?.voice ?? baseDefaults.voice,
     } : undefined;
     const artist = migu ? undefined : this.get("artists", v.artistId);
@@ -1397,20 +1457,27 @@ export class Studio {
   }
   private async measureTickPhase<T>(phase: string, work: () => T | Promise<T>): Promise<T> {
     const startedAt = performance.now();
+    if (this.tracingColdTick) this.recordCorePerformance({kind:'tick-phase',label:`${phase}.start`,durationMs:0});
     try { return await work(); }
     finally {
       const durationMs = performance.now() - startedAt;
+      if (this.tracingColdTick) this.recordCorePerformance({kind:'tick-phase',label:`${phase}.end`,durationMs});
       if (durationMs >= 100) this.recordCorePerformance({kind:'tick-phase',label:phase,durationMs});
     }
   }
-  async tick(archiveCheckpoint?: Parameters<typeof tickPlanCenter>[1]) {
+  async tick(archiveCheckpoint?: Parameters<typeof tickPlanCenter>[1], startCoverInboxScan?: () => void, startInboxScan?: () => void) {
+    this.tracingColdTick = this.traceColdTick && !this.coldTickTraced;
+    this.coldTickTraced = true;
+    try {
     await this.measureTickPhase('planCenter', () => tickPlanCenter(this, archiveCheckpoint));
     await this.measureTickPhase('publicationTasks', () => tickPublicationTasks(this));
     if(this.mode==='production')await this.measureTickPhase('productionFlow', () => this.productionFlowService().tick());
     if (Date.now() - this.inboxTickAt >= 5000) {
       this.inboxTickAt = Date.now();
-      await this.measureTickPhase('coverInbox.scan', () => scanCoverInbox(this));
-      await this.measureTickPhase('inbox.scan', () => this.scanInbox());
+      if (startCoverInboxScan) startCoverInboxScan();
+      else await this.measureTickPhase('coverInbox.scan', () => scanCoverInbox(this));
+      if (startInboxScan) startInboxScan();
+      else await this.measureTickPhase('inbox.scan', () => this.scanInbox());
     }
     await this.measureTickPhase('dailyScheduler', () => this.dailyScheduler().tick());
     const music=this.music;
@@ -1438,6 +1505,7 @@ export class Studio {
       }
     });
     await this.measureTickPhase('publishing', () => publishing.tick(this));
+    } finally { this.tracingColdTick = false; }
   }
   exception(
     kind: string,

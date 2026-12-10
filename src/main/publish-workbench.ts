@@ -12,7 +12,7 @@ const requestSchema=z.strictObject({
 });
 export type WorkbenchRequest=z.infer<typeof requestSchema>;
 const routes={
-  call:new Set(['snapshot','works.page','assets.readMany','publicationPipeline.byWorks','materials.list',
+  call:new Set(['snapshot','snapshot.workspace','works.page','assets.readMany','publicationPipeline.byWorks','materials.list',
     'publish.simple.requests.list','publish.simple.pendingTerms.list',
     'publish.selection.save','publish.simple','work.selectAudioVersion','publish.reconcile','accountSession.open','publish.qishui.prepare',
     ...Object.keys(publicationTaskSchemas)]),

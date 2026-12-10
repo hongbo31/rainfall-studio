@@ -50,7 +50,7 @@ export const miguLoginErrors = {
   MIGU_LOGIN_TERMS_REQUIRED: "咪咕需要确认登录条款，请打开该账号的专属窗口处理。",
   MIGU_LOGIN_OUTCOME_UNKNOWN: "登录结果待核对，请打开该账号的专属窗口查看。",
   MIGU_IDENTITY_LOADING_TIMEOUT: "咪咕官网页面加载超时，请等页面加载完成后重试。",
-  MIGU_IDENTITY_UNVERIFIED: "无法核对咪咕发布账号，请打开该账号的专属窗口核对达人 ID。",
-  MIGU_IDENTITY_CONFIRMATION_REQUIRED: "请在账号管理打开咪咕专属登录窗口，并通过「核对发布后台」确认达人 ID 后再运行计划。",
+  MIGU_IDENTITY_UNVERIFIED: "无法核对咪咕登录状态，请打开该账号的专属窗口检查当前页面。",
+  MIGU_IDENTITY_CONFIRMATION_REQUIRED: "咪咕账号登录状态尚未核对，请打开该账号的专属窗口检查当前页面。",
   MIGU_IDENTITY_CONFIRMATION_EXPIRED: "咪咕发布账号核对已失效，请重新扫描并确认发布。",
 };

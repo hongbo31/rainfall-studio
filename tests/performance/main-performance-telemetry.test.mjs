@@ -169,6 +169,31 @@ test("writes bounded allowlisted samples with correlatable IDs", async () => {
   assert.equal(telemetry.stats().failures, 0);
 });
 
+test("records fixed startup phases without accepting paths or user data", async () => {
+  const dataRoot = path.join(temporaryRoot, "startup-data");
+  await fs.mkdir(dataRoot);
+  const now = Date.parse("2026-11-30T12:00:00.000Z");
+  const telemetry = new PerformanceTelemetry(dataRoot, () => now);
+  try {
+    assert.equal(telemetry.record("main", { kind: "main-startup", name: "core-ready", durationMs: 327.456,
+      dataRoot: "must-not-persist", account: "must-not-persist" }), true);
+    assert.equal(telemetry.record("main", { kind: "main-startup", name: "core-process-spawn", durationMs: 40.2 }), true);
+    assert.equal(telemetry.record("main", { kind: "main-startup", name: "core-module-loaded", durationMs: 232.2 }), true);
+    assert.equal(telemetry.record("main", { kind: "main-startup", name: "core-ready.user-path", durationMs: 1 }), false);
+    assert.equal(telemetry.record("renderer", { kind: "main-startup", name: "core-ready", durationMs: 1 }), false);
+    assert.equal(telemetry.record("core", { kind: "core-startup", name: "repository-open", durationMs: 41.2,
+      filename: "must-not-persist" }), true);
+    assert.equal(telemetry.record("core", { kind: "core-startup", name: "repository-open.user-path", durationMs: 1 }), false);
+  } finally { await telemetry.close(); }
+  const lines = (await fs.readFile(path.join(dataRoot, "diagnostics", "performance-2026-11-30.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(lines, [
+    { at: new Date(now).toISOString(), source: "main", kind: "main-startup", name: "core-ready", durationMs: 327.46 },
+    { at: new Date(now).toISOString(), source: "main", kind: "main-startup", name: "core-process-spawn", durationMs: 40.2 },
+    { at: new Date(now).toISOString(), source: "main", kind: "main-startup", name: "core-module-loaded", durationMs: 232.2 },
+    { at: new Date(now).toISOString(), source: "core", kind: "core-startup", name: "repository-open", durationMs: 41.2 },
+  ]);
+});
+
 test("records allowlisted Main event-loop and memory samples without truncating byte counts", async () => {
   const dataRoot = path.join(temporaryRoot, "main-health-data");
   await fs.mkdir(dataRoot);
@@ -309,4 +334,30 @@ test("prunes Fanqie trace rows and expires only owned screenshots", async () => 
   assert.equal(report.deleted, 1);
   assert.deepEqual(rows.map(row => row.sequence), [2]);
   await assert.rejects(fs.access(screenshotFile));
+});
+
+test("diagnostic sweeps expire browser failure pairs at the Beijing date boundary", async () => {
+  const dataRoot = path.join(temporaryRoot, "automation-retention-data");
+  const diagnostics = path.join(dataRoot, "diagnostics", "automation");
+  const now = Date.parse("2026-12-05T06:00:00.000Z");
+  await fs.mkdir(diagnostics, { recursive: true });
+
+  async function writeFailure(id, at, modificationTime) {
+    const files = [path.join(diagnostics, id + ".json"), path.join(diagnostics, id + ".png")];
+    await fs.writeFile(files[0], JSON.stringify({ id, platform: "suno_cn", at, step: "rename", hasScreenshot: true }));
+    await fs.writeFile(files[1], "synthetic screenshot");
+    for (const file of files) await fs.utimes(file, modificationTime, modificationTime);
+    return files;
+  }
+
+  const old = await writeFailure("62b4d9b5-6ad2-439f-9143-2e1fdc4c527a",
+    "2026-11-28T15:59:59.999Z", new Date(now));
+  const retained = await writeFailure("2f04e250-8194-425e-906d-568b82411cb8",
+    "2026-11-28T16:00:00.000Z", new Date("2026-11-26T00:00:00.000Z"));
+
+  const later = await cleanupExpiredDiagnostics(dataRoot, now);
+  assert.equal(later.deleted, 2);
+  assert.equal(later.failures, 0);
+  for (const file of old) await assert.rejects(fs.access(file), { code: "ENOENT" });
+  for (const file of retained) await fs.access(file);
 });

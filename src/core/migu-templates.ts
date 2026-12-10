@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { coverResolutionSchema } from "../shared/cover-handoff";
 import {
-  MiguBatchLimitSchema, miguBatchLimit, MiguCreationSnapshotSchema, MiguPublishSelectionSchema, MiguTemplateDeleteSchema, MiguTemplateInputSchema,
+  MiguBatchLimitSchema, miguBatchLimit, miguCoverResolution, MiguCreationSnapshotSchema, MiguPublishSelectionSchema, MiguTemplateDeleteSchema, MiguTemplateInputSchema,
   MiguTemplateSchema, type MiguCreationSnapshot, type MiguTemplate,
 } from "../shared/migu";
 import type { Repository } from "./database";
@@ -10,7 +11,11 @@ import { publicationDirectoryPart } from "./download-filenames";
 
 const key = (accountId: string) => "migu-templates:" + accountId;
 const batchLimitsKey = (accountId: string) => "migu-template-batch-limits:" + accountId;
+const coverResolutionsKey = (accountId: string) => "migu-template-cover-resolutions:" + accountId;
+const gendersKey = (accountId: string) => "migu-template-genders:" + accountId;
 const batchLimitsSchema = z.record(z.uuid(), MiguBatchLimitSchema);
+const coverResolutionsSchema = z.record(z.uuid(), coverResolutionSchema);
+const gendersSchema = z.record(z.uuid(), z.enum(["male", "female"]));
 const folderKey = (value: string) => publicationDirectoryPart(value).toLocaleLowerCase("en-US");
 
 export function requireMiguAccount(repo: Repository, accountId: string) {
@@ -22,16 +27,24 @@ export function requireMiguAccount(repo: Repository, accountId: string) {
 function templates(repo: Repository, accountId: string) {
   const stored = z.array(MiguTemplateSchema).parse(repo.maybe("settings", key(accountId))?.value ?? []);
   const batchLimits = batchLimitsSchema.parse(repo.maybe("settings", batchLimitsKey(accountId))?.value ?? {});
-  return stored.map(template => ({ ...template, batchLimit: batchLimits[template.id] ?? template.batchLimit }));
+  const coverResolutions = coverResolutionsSchema.parse(repo.maybe("settings", coverResolutionsKey(accountId))?.value ?? {});
+  const genders = gendersSchema.parse(repo.maybe("settings", gendersKey(accountId))?.value ?? {});
+  return stored.map(template => ({ ...template, batchLimit: batchLimits[template.id] ?? template.batchLimit,
+    coverResolution: coverResolutions[template.id] ?? template.coverResolution, gender: genders[template.id] ?? template.gender }));
 }
 
 function writeTemplates(repo: Repository, accountId: string, templates: MiguTemplate[]) {
   // Keep the template records readable by older clients that reject extra fields.
-  const value = templates.map(({ copyrightProofMode, batchLimit, ...template }) => template);
+  const value = templates.map(({ copyrightProofMode, batchLimit, coverResolution, gender, ...template }) => template);
   repo.save("settings", { id: key(accountId), value });
   const overrides = templates.filter(template => template.batchLimit !== miguBatchLimit);
   repo.save("settings", { id: batchLimitsKey(accountId),
     value: Object.fromEntries(overrides.map(({ id, batchLimit }) => [id, batchLimit])) });
+  const resolutions = templates.filter(template => template.coverResolution !== miguCoverResolution);
+  repo.save("settings", { id: coverResolutionsKey(accountId),
+    value: Object.fromEntries(resolutions.map(({ id, coverResolution }) => [id, coverResolution])) });
+  repo.save("settings", { id: gendersKey(accountId),
+    value: Object.fromEntries(templates.filter(({ gender }) => gender !== "female").map(({ id, gender }) => [id, gender])) });
 }
 
 export function findMiguTemplate(repo: Repository, accountId: string, templateId: string) {
@@ -58,9 +71,9 @@ export function resolveMiguCreation(repo: Repository, selection: {
   if (!prompt || typeof prompt.content !== "string" || !prompt.content.trim()) throw Error("MIGU_PROMPT_REQUIRED");
   if (selection.promptTemplateRevision !== undefined && selection.promptTemplateRevision !== prompt.revision)
     throw Error("MIGU_PROMPT_CHANGED");
-  const { language, genres, instrumental, aName, bName, name, revision } = template;
+  const { language, genres, instrumental, gender, aName, bName, name, revision, coverResolution } = template;
   return MiguCreationSnapshotSchema.parse({ accountId, templateId, templateName: name, templateRevision: revision,
-    language, genres, instrumental, aName, bName,
+    language, genres, instrumental, gender, aName, bName, coverResolution,
     prompt: { id: prompt.id, name: prompt.name, revision: prompt.revision, content: prompt.content } });
 }
 
@@ -70,7 +83,7 @@ export function listMiguTemplates(repo: Repository, { accountId }: { accountId: 
 }
 
 export function saveMiguTemplate(repo: Repository, raw: unknown) {
-  const { templateId, expectedRevision, batchLimit, ...values } = MiguTemplateInputSchema.parse(raw);
+  const { templateId, expectedRevision, batchLimit, coverResolution, ...values } = MiguTemplateInputSchema.parse(raw);
   const { accountId, name, aName, bName, copyrightProofPath } = values;
   if (folderKey(aName) === folderKey(bName)) throw Error("MIGU_VARIANT_NAMES_DUPLICATE");
   return repo.transaction(() => {
@@ -84,6 +97,7 @@ export function saveMiguTemplate(repo: Repository, raw: unknown) {
     const current: MiguTemplate = { ...values, genres: [...new Set(values.genres)], id: templateId ?? randomUUID(),
       copyrightProofPath: copyrightProofPath === undefined ? existing?.copyrightProofPath ?? null : copyrightProofPath,
       batchLimit: batchLimit ?? existing?.batchLimit ?? miguBatchLimit,
+      coverResolution: coverResolution ?? existing?.coverResolution ?? miguCoverResolution,
       revision: existing ? existing.revision + 1 : 1 };
     writeTemplates(repo, accountId, existing
       ? all.map(template => template.id === current.id ? current : template) : [...all, current]);

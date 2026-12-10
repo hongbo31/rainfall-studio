@@ -692,7 +692,8 @@ test("publish center remount safely excludes specialized Tencent batches and uni
       },
     ],
   });
-  assert(html.includes("腾讯音乐人逐首资料与连接验证"));
+  assert(html.includes("发布材料"));
+  assert(!html.includes("腾讯音乐人逐首资料与连接验证"));
   assert(!html.includes("tme-spec"));
 });
 test("generic publishing mutations reject specialized Tencent batch and unit IDs unchanged", async () => {

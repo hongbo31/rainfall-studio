@@ -8,7 +8,7 @@ import {PlanDotRequestSchema,PlanDotAssociationSchema,planDotRequestPrefix,planD
 import {inboxHash} from './service';
 import {validateBridgeProject} from './dot-delivery-bridge';
 import {assertInboxPath} from './receiver';
-import {directory,read,json,writeJson} from './dot-delivery-files';
+import {directory,read,json,writeJson,readAsync,writeJsonAsync,directoryAsync,statDeliveryPath,assertDeliveryPath} from './dot-delivery-files';
 
 const statusKey='plan-dot:bridge-projection';
 const hash=z.string().regex(/^[a-f0-9]{64}$/);
@@ -49,9 +49,18 @@ function reserve(repo:Repository,inboxRoot:string,at:Date):Reservation|DotBridge
   const owners=new Map(requests.map(r=>[r.requestId,r]));
   const associations=repo.settingsByPrefix(planDotAssociationPrefix).map(r=>PlanDotAssociationSchema.parse(r.association))
    .filter(a=>owners.get(a.requestId)?.requestHash===a.requestHash);
+  const associatedRequestIds=new Set(associations.map(a=>a.requestId));
+  const runIds=[...new Set(requests.map(r=>'plan-center:run:'+r.runId))];
+  const runsById=new Map<string,ReturnType<Repository['maybe']>>();
+  try{
+   for(const [id,row] of repo.planDotRunSettingsByIds(runIds))runsById.set(id,row);
+  }catch{
+   // Preserve maybe()'s tolerant read behavior if the batch SQL itself fails.
+   for(const id of runIds)runsById.set(id,repo.maybe('settings',id));
+  }
   const requestStates=requests.map(r=>{
-   const run=repo.maybe('settings','plan-center:run:'+r.runId)?.value;
-   const state=run?.stopRequested||run?.state==='stopped'?'stopped':at.getTime()>=Date.parse(r.expiresAt)?'expired':!run||['completed','failed'].includes(run.state)?'terminal':associations.some(a=>a.requestId===r.requestId)?'consumed':'pending';
+   const run=runsById.get('plan-center:run:'+r.runId)?.value;
+   const state=run?.stopRequested||run?.state==='stopped'?'stopped':at.getTime()>=Date.parse(r.expiresAt)?'expired':!run||['completed','failed'].includes(run.state)?'terminal':associatedRequestIds.has(r.requestId)?'consumed':'pending';
    return {requestId:r.requestId,state};
   });
   const ownerKey='plan-dot:bridge-owner:'+inboxHash([projectRoot.toLowerCase(),channel.id,channel.workspaceId]);
@@ -115,6 +124,63 @@ export function projectPlanDotBridgeRequests(repo:Repository,inboxRoot:string,at
  try{
   const previous=repo.maybe('settings',statusKey)?.projection;
   if(inboxHash(previous??null)!==inboxHash(result))repo.save('settings',{id:statusKey,projection:result});
+ }catch(error){return blocked(reason(error));}
+ return result;
+}
+
+export async function projectPlanDotBridgeRequestsAsync(
+ repo:Repository,inboxRoot:string,at:Date,
+ checkpoint:<T>(step:()=>T)=>Promise<T>,isCurrent:()=>boolean,
+):Promise<DotBridgeProjection>{
+ let result:DotBridgeProjection;
+ try{
+  const reservation=await checkpoint(()=>reserve(repo,inboxRoot,at));
+  if('state' in reservation)result=reservation;
+  else{
+   const {file,body,projectRoot}=reservation,folder=path.dirname(file);
+   const valid=()=>{if(!isCurrent())throw Error('WORKSPACE_CHANGED');};
+   valid();
+   await assertDeliveryPath(folder);
+   const relative=path.relative(projectRoot,file);
+   if(relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative))throw Error('BRIDGE_REQUEST_PATH_ESCAPE');
+   const existing=await statDeliveryPath(file);
+   if(existing){
+    if(!existing.isFile()||existing.nlink!==1)throw Error('BRIDGE_REQUEST_OWNERSHIP_CONFLICT');
+    const current=ProjectionSchema.parse(json(await readAsync(file,8*1024*1024)));
+    const {contentHash,...content}=current;
+    if(inboxHash(content)!==contentHash||inboxHash(current)!==inboxHash(body))throw Error('BRIDGE_REQUEST_OWNERSHIP_CONFLICT');
+    result={state:'unchanged',file,contentHash:body.contentHash};
+   }else{
+    await directoryAsync(folder);
+    valid();
+    try{
+     await writeJsonAsync(folder,filename(body),body,{exclusive:true,check:valid});
+     result={state:'projected',file,contentHash:body.contentHash};
+    }catch(error){
+     const current=await statDeliveryPath(file);
+     if(!current)throw error;
+     const saved=ProjectionSchema.parse(json(await readAsync(file,8*1024*1024)));
+     const {contentHash,...content}=saved;
+     if(inboxHash(content)!==contentHash||inboxHash(saved)!==inboxHash(body))throw Error('BRIDGE_REQUEST_OWNERSHIP_CONFLICT');
+     result={state:'unchanged',file,contentHash:body.contentHash};
+    }
+   }
+   await checkpoint(()=>{
+    const bridge=repo.maybe('settings','inbox-bridge'),channel=repo.maybe('settings','inbox-channel');
+    if(!bridge?.enabled||!channel?.enabled||bridge.revision!==reservation.bridgeRevision||
+      channel.revision!==reservation.channelRevision||path.resolve(bridge.projectRoot)!==projectRoot)
+      throw Error('BRIDGE_CONFIGURATION_CHANGED');
+   });
+  }
+ }catch(error){
+  if(!isCurrent())throw Error('WORKSPACE_CHANGED');
+  result=blocked(reason(error));
+ }
+ try{
+  await checkpoint(()=>{
+   const previous=repo.maybe('settings',statusKey)?.projection;
+   if(inboxHash(previous??null)!==inboxHash(result))repo.save('settings',{id:statusKey,projection:result});
+  });
  }catch(error){return blocked(reason(error));}
  return result;
 }

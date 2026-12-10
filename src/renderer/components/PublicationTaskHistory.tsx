@@ -62,10 +62,12 @@ function TaskTimeline({ run, active, formatDetail, formatError, openPlan }: {
   const read = useCallback((): Promise<PublicationTaskTimelinePage> =>
     call("publicationTasks.timelinePage", { id: run.taskId, runId: run.id, page, pageSize: timelinePageSize }),
   [call, run.taskId, run.id, page]);
+  const revisionProbe = useCallback((): Promise<string> =>
+    call("snapshot.revision", {}, "automatic"), [call]);
   const query = useCenterQuery(read, {
     key: rendererQueryRpcKey(data.mode, "publicationTasks.timelinePage",
       { id: run.taskId, runId: run.id, page, pageSize: timelinePageSize }),
-    interval: active && mode !== "page" ? activeRefreshMs : 0,
+    interval: active && mode !== "page" ? activeRefreshMs : 0, revisionProbe,
   });
   const result = query.value;
   const latestPage = result ? Math.max(1, Math.ceil(result.total / result.pageSize)) : undefined;
@@ -122,9 +124,11 @@ export default function PublicationTaskHistory({ taskId, initialRunId, activeRun
   }), [taskId, page, anchorRunId]);
   const read = useCallback((): Promise<PublicationTaskHistoryPage> =>
     call("publicationTasks.historyPage", request), [call, request]);
+  const revisionProbe = useCallback((): Promise<string> =>
+    call("snapshot.revision", {}, "automatic"), [call]);
   const query = useCenterQuery(read, {
     key: rendererQueryRpcKey(data.mode, "publicationTasks.historyPage", request),
-    interval: activeRun && request.page === 1 ? activeRefreshMs : 0,
+    interval: activeRun && request.page === 1 ? activeRefreshMs : 0, revisionProbe,
   });
   const result = query.value;
   const expanded = expandedId === null ? undefined :

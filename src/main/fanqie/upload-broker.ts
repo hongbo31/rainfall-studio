@@ -56,6 +56,7 @@ type ScheduledBatch=z.infer<typeof scheduledBatchInput>;
 type Options = {root:string;stateDirectory?:string;session:FanqieCatalogSession;available:()=>boolean;generation:()=>number;pickBundle:()=>Promise<string|null>;
   work?:(selection:FanqieWorkSelection)=>Promise<FanqieWorkSource>;
   downloads?:(scope?:FanqieDownloadScope)=>Promise<FanqieDownloadArchive>;
+  generateMissingCover?:import('./directory-sidecars').GenerateFanqieDirectoryCover;
   materials?:typeof prepareFanqieWorkMaterials;verify?:typeof verifyFanqieMaterials;execute?:typeof executeFanqieNativeUpload;
   authorize?:typeof authorizeFanqieRecords;executeDirectoryForm?:typeof executeFanqieDirectoryForm;
   trashDownload?:(file:string)=>Promise<void>;openDiagnostics?:(folder:string)=>Promise<void>};
@@ -117,6 +118,9 @@ export class FanqieUploadBroker {
   private readonly directory:FanqieDirectoryRun;
   private readonly planDirectories=new Map<string,{generation:number;runner:FanqieDirectoryRun}>();
   private result: unknown = null;
+  isBusy() {
+    return this.localBusy||this.batchBusy||this.pipelineBusy||this.directoryBusy>0;
+  }
   async withArtistCreation<T>(action: (scope: FanqieArtistPage) => Promise<T>) {
     if(this.batchBusy||this.localBusy||this.pipelineBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
     this.batchBusy=true;
@@ -405,10 +409,10 @@ export class FanqieUploadBroker {
     const current=await this.options.work(selection);
     if(current.fingerprint!==fingerprint||current.artistId!==artistId)throw Error('FANQIE_WORK_CHANGED');
   }
-  private defaults() {
+  private defaults(jobs:Job[]=this.jobs()) {
     const archive=path.join(this.folder(),'opening-history');
     const history=fs.existsSync(archive)?fs.readdirSync(archive).filter(file=>/^[a-f0-9-]+\.json$/.test(file)).map(file=>JSON.parse(fs.readFileSync(path.join(archive,file),'utf8')) as Job):[];
-    const latest=[...this.jobs(),...history].filter(job=>job.input?.rightsConfirmed&&job.input?.lyricsMatchConfirmed).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))[0];
+    const latest=[...jobs,...history].filter(job=>job.input?.rightsConfirmed&&job.input?.lyricsMatchConfirmed).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))[0];
     const parsed=FanqieBundleSchema.shape.authors.safeParse(latest?.input.authors);return parsed.success?parsed.data:null;
   }
   private configuration() {
@@ -418,9 +422,10 @@ export class FanqieUploadBroker {
   }
   status() {
     const batch=this.batch.read(),batchError=batch?.authorizationError??batch?.items.find(item=>item.error)?.error;
-    return {defaults:this.defaults(),bundle:publicBundle(this.bundle),ready:!!this.prepared && this.prepared.expires>Date.now(),token:this.prepared?.token??null,
-      result:this.result,jobs:this.jobs().map(publicJob),batch,batchError:batchError?fanqieCatalogError(Error(batchError)).message:null,
-      busy:this.localBusy||this.batchBusy||this.pipelineBusy||this.directoryBusy>0};
+    const jobs=this.jobs();
+    return {defaults:this.defaults(jobs),bundle:publicBundle(this.bundle),ready:!!this.prepared && this.prepared.expires>Date.now(),token:this.prepared?.token??null,
+      result:this.result,jobs:jobs.map(publicJob),batch,batchError:batchError?fanqieCatalogError(Error(batchError)).message:null,
+      busy:this.isBusy()};
   }
   private async runBatch(queue:FanqieBatch,items:BatchItem[],resume?:boolean,
     scheduled?:ScheduledBatch&{check:(workId?:string)=>Promise<void>}){

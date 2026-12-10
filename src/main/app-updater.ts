@@ -3,9 +3,10 @@ import type { AppUpdateFailure, AppUpdateState, AppUpdateStatus } from "../share
 
 const phaseSettings = {
   checking: { deadline: 60_000, failure: "check-failed", timeout: "check-timeout" },
-  downloading: { deadline: 10 * 60_000, failure: "download-failed", timeout: "download-timeout" },
+  downloading: { deadline: 60 * 60_000, failure: "download-failed", timeout: "download-timeout" },
 } as const;
 type UpdatePhase = keyof typeof phaseSettings;
+type PreparedUpdateFeed = { url: string; dispose: () => Promise<void> };
 
 function validatedFeedUrl(value: string): string | undefined {
   if (!value.trim()) return undefined;
@@ -27,6 +28,7 @@ export function createAppUpdater(options: {
   feedUrl: string;
   squirrelInstalled: boolean;
   squirrelFirstRun: boolean;
+  prepareDeltaFeed?: (feedUrl: string) => Promise<PreparedUpdateFeed | undefined>;
 }): {
   status(): AppUpdateStatus;
   check(): AppUpdateStatus;
@@ -42,6 +44,8 @@ export function createAppUpdater(options: {
   let releaseName: string | undefined;
   let phase: UpdatePhase | undefined;
   let failure: AppUpdateFailure | undefined;
+  let deltaFeed: PreparedUpdateFeed | undefined;
+  let nativeRunning = false;
   let observationTimeout: ReturnType<typeof setTimeout> | undefined;
   const checkAvailableAt = options.squirrelFirstRun ? Date.now() + 10_000 : 0;
 
@@ -65,28 +69,59 @@ export function createAppUpdater(options: {
     observationTimeout.unref?.();
   };
 
-  const finish = (next: AppUpdateState, reason?: AppUpdateFailure) => {
+  function disposeDeltaFeed() {
+    const prepared = deltaFeed;
+    deltaFeed = undefined;
+    if (prepared) void Promise.resolve().then(() => prepared.dispose()).catch(() => undefined);
+  }
+
+  function finish(next: AppUpdateState, reason?: AppUpdateFailure) {
     clearObservationTimeout();
+    nativeRunning = false;
+    disposeDeltaFeed();
     phase = undefined;
     state = next;
     failure = reason;
-  };
+  }
+
+  function startNative(url: string) {
+    observe("checking");
+    nativeRunning = true;
+    try {
+      options.updater.setFeedURL({ url });
+      options.updater.checkForUpdates();
+    } catch {
+      onNativeError();
+    }
+  }
+
+  function retryFullFeed(): boolean {
+    if (!deltaFeed || !feedUrl) return false;
+    nativeRunning = false;
+    disposeDeltaFeed();
+    observe("checking");
+    queueMicrotask(() => startNative(feedUrl));
+    return true;
+  }
+
+  function onNativeError() {
+    if (!nativeRunning || !phase) return;
+    if (!retryFullFeed()) finish("error", failure ?? phaseSettings[phase].failure);
+  }
 
   if (supported && feedUrl) {
     options.updater.on("update-available", () => {
-      if (phase === "checking") observe("downloading");
+      if (nativeRunning && phase === "checking") observe("downloading");
     });
     options.updater.on("update-not-available", () => {
-      if (phase === "checking") finish("up-to-date");
+      if (nativeRunning && phase === "checking" && !retryFullFeed()) finish("up-to-date");
     });
     options.updater.on("update-downloaded", (_event, _notes, name) => {
-      if (phase !== "downloading") return;
+      if (!nativeRunning || phase !== "downloading") return;
       releaseName = typeof name === "string" && name.trim() ? name.trim() : undefined;
       finish("downloaded");
     });
-    options.updater.on("error", () => {
-      if (phase) finish("error", failure ?? phaseSettings[phase].failure);
-    });
+    options.updater.on("error", onNativeError);
   }
 
   const snapshot = (): AppUpdateStatus => {
@@ -109,13 +144,14 @@ export function createAppUpdater(options: {
         state = "initializing";
         return snapshot();
       }
-      observe("checking");
-      try {
-        options.updater.setFeedURL({ url: feedUrl });
-        options.updater.checkForUpdates();
-      } catch {
-        finish("error", phaseSettings.checking.failure);
-      }
+      const prepareDeltaFeed = options.prepareDeltaFeed;
+      if (prepareDeltaFeed) {
+        observe("checking");
+        void Promise.resolve().then(() => prepareDeltaFeed(feedUrl)).then(prepared => {
+          deltaFeed = prepared;
+          startNative(prepared?.url ?? feedUrl);
+        }, () => startNative(feedUrl));
+      } else startNative(feedUrl);
       return snapshot();
     },
     install() {

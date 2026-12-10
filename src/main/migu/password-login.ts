@@ -1,8 +1,9 @@
 import type { ElementHandle, Frame, Page } from "playwright-core";
 import { awaitBeforeAbort } from "../../core/workflow/await-before-abort";
 import { miguLoginErrors, miguLoginTerms, type MiguPasswordLogin } from "../../shared/migu-login";
-import { miguOrigin } from "../../shared/migu";
-import { miguPageLoadingSelector, miguPortalLoginMarker, pollMigu } from "./portal-page";
+import { miguOrigin, miguPortalUrl } from "../../shared/migu";
+import { navigatePlatformPage } from "../browser-navigation";
+import { miguPortalLoginState, pollMigu, waitMiguPortalReady, type MiguPortalLoginState } from "./portal-page";
 
 const passportOrigin = new URL(miguLoginTerms.service).origin;
 const sourceId = new URL(miguLoginTerms.service).searchParams.get("sourceid");
@@ -14,7 +15,7 @@ const outcomeTimeout = 12_000;
 const stableFor = 350;
 
 type LoginCode = keyof typeof miguLoginErrors;
-type Stage = (step: string) => Promise<void>;
+type Stage = (step: string, detail?: string) => Promise<void>;
 type Action = "inspect" | "password-tab" | "account" | "password" | "terms" | "submit" | "outcome";
 type FormState = "waiting" | "tab" | "ready" | LoginCode;
 type PassportInput = {
@@ -29,7 +30,7 @@ type PassportInput = {
 };
 
 const failure = (code: LoginCode) => Error(code);
-export const isMiguCreatorMarker = (marker: string | undefined): marker is string => /^creator:[1-9]\d*$/u.test(marker ?? "");
+const isMiguAuthenticatedMarker = (marker: string | undefined): marker is string => /^account:.{1,120}$/u.test(marker ?? "");
 
 function stableState() {
   let previous: string | undefined;
@@ -53,23 +54,9 @@ function officialCreator(page: Page) {
   return !page.isClosed() && URL.canParse(page.url()) && new URL(page.url()).origin === miguOrigin;
 }
 
-async function creatorState(page: Page) {
+async function creatorState(page: Page): Promise<MiguPortalLoginState | undefined> {
   if (!officialCreator(page)) return;
-  const view = await safeRead(() => page.evaluate(({ origin, iframeSelector, loginButton, loadingSelector }) => {
-    if (window !== window.top || window.location.origin !== origin) return;
-    const shown = (element: Element) => element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
-    const iframes = [...document.querySelectorAll(iframeSelector)].filter(shown).length;
-    const buttons = [...document.querySelectorAll(loginButton)].filter(element =>
-      shown(element) && /^登录\s*[/／]\s*注册$/u.test(element.textContent?.trim() ?? "")).length;
-    const loading = [...document.querySelectorAll(loadingSelector)].some(shown);
-    return { iframes, buttons, loading };
-  }, { origin: miguOrigin, iframeSelector, loginButton, loadingSelector: miguPageLoadingSelector }));
-  if (!view) return;
-  if (view.loading) return { state: "loading" as const };
-  const marker = await safeRead(() => miguPortalLoginMarker(page));
-  if (marker) return { state: "identity" as const, marker: view.iframes === 0 && view.buttons === 0 ? marker : undefined };
-  if (view.iframes === 1) return { state: "iframe" as const };
-  if (view.iframes === 0 && view.buttons === 1) return { state: "button" as const };
+  return safeRead(() => miguPortalLoginState(page));
 }
 
 async function openPassport(page: Page) {
@@ -246,13 +233,11 @@ async function credentialStep<T>(signal: AbortSignal | undefined, start: () => P
 }
 
 async function verifyOutcome(page: Page, signal: AbortSignal | undefined) {
-  let sawIdentity = false;
   const stable = stableState();
   const marker = await pollMigu(signal, outcomeTimeout, async () => {
     const state = await creatorState(page);
-    const creator = state?.state === "identity" ? state.marker : undefined;
-    sawIdentity ||= state?.state === "identity";
-    if (stable(creator) && isMiguCreatorMarker(creator)) return creator;
+    const account = state?.state === "authenticated" ? state.marker : undefined;
+    if (stable(account) && isMiguAuthenticatedMarker(account)) return account;
 
     const reply = await safeRead(() => withPassportFrame(page, frame => frame.locator("html").evaluate(passportPage, {
       action: "outcome", creatorOrigin: miguOrigin, passportOrigin, sourceId, ...miguLoginTerms,
@@ -261,27 +246,33 @@ async function verifyOutcome(page: Page, signal: AbortSignal | undefined) {
       throw failure(reply);
     }
   });
-  if (!marker) throw failure(sawIdentity ? "MIGU_IDENTITY_UNVERIFIED" : "MIGU_LOGIN_OUTCOME_UNKNOWN");
+  if (!marker) throw failure("MIGU_LOGIN_OUTCOME_UNKNOWN");
   return marker;
+}
+
+async function waitForInitialCreatorState(page: Page, signal: AbortSignal | undefined) {
+  await waitMiguPortalReady(page, signal);
+  const stable = stableState();
+  const candidate = await pollMigu(signal, readyTimeout, async () => {
+    const state = await creatorState(page);
+    const key = state?.state === "authenticated" ? state.marker
+      : state?.state === "login" ? state.openButton ? "login-button" : "login-dialog" : undefined;
+    if (stable(key) && state && state.state !== "loading") return state;
+  });
+  return candidate;
 }
 
 export async function resolveMiguPasswordLogin(
   page: Page, passwordLogin: MiguPasswordLogin, signal: AbortSignal | undefined, stage: Stage,
 ): Promise<{ marker: string; check?: () => Promise<void> }> {
-  let sawIdentity = false;
-  const stable = stableState();
-  const initial = await pollMigu(signal, readyTimeout, async () => {
-    const state = await creatorState(page);
-    sawIdentity ||= state?.state === "identity";
-    const candidate = state?.state === "identity" ? state.marker : sawIdentity ? undefined : state?.state;
-    if (stable(candidate) && (isMiguCreatorMarker(candidate) || candidate === "button" || candidate === "iframe")) return candidate;
-  });
-  if (initial === undefined) throw failure(sawIdentity ? "MIGU_IDENTITY_UNVERIFIED" : "MIGU_LOGIN_UNVERIFIED");
-  if (isMiguCreatorMarker(initial)) return { marker: initial };
+  const initial = await waitForInitialCreatorState(page, signal);
+  if (!initial) throw failure("MIGU_LOGIN_UNVERIFIED");
+  await stage("checking-login", initial.state === "authenticated" ? "already-authenticated" : "login-required");
+  if (initial.state === "authenticated") return { marker: initial.marker, check: () => verifyMiguAuthenticated(page, initial.marker, signal) };
 
   await stage("logging-in");
   signal?.throwIfAborted();
-  if (initial === "button") await openPassport(page);
+  if (initial.openButton) await openPassport(page);
   const passport = await pollMigu(signal, readyTimeout, () => locatePassport(page).catch(error => {
     signal?.throwIfAborted();
     if (error instanceof Error && Object.hasOwn(miguLoginErrors, error.message)) throw error;
@@ -332,18 +323,18 @@ export async function resolveMiguPasswordLogin(
   return { marker, check };
 }
 
-export async function verifyMiguCreator(page: Page, marker: string, signal: AbortSignal | undefined) {
+export async function verifyMiguAuthenticated(page: Page, marker: string, signal: AbortSignal | undefined) {
   signal?.throwIfAborted();
-  if (!isMiguCreatorMarker(marker)) throw failure("MIGU_IDENTITY_UNVERIFIED");
+  if (!isMiguAuthenticatedMarker(marker)) throw failure("MIGU_LOGIN_UNVERIFIED");
   const result = await pollMigu(signal, readyTimeout, async () => {
+    if (!officialCreator(page)) throw failure("MIGU_LOGIN_UNVERIFIED");
     const state = await creatorState(page);
-    if (state?.state !== "loading") return { state };
+    if (state?.state === "login") throw failure("MIGU_LOGIN_UNVERIFIED");
+    return state?.state === "authenticated" ? state.marker : undefined;
   });
   signal?.throwIfAborted();
   if (!result) throw failure("MIGU_IDENTITY_LOADING_TIMEOUT");
-  if (result.state?.state !== "identity" || result.state.marker !== marker) {
-    throw failure("MIGU_IDENTITY_UNVERIFIED");
-  }
+  if (result !== marker) throw failure("MIGU_LOGIN_UNVERIFIED");
 }
 
 export function readMiguMaskedAccount(page: Page) {

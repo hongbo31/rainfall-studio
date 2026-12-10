@@ -54,15 +54,17 @@ const rendererEvents = new Map([
   ['query', new Set(['snapshot', 'snapshot-revision', 'center-query', 'bridge-call', 'scheduler-state'])],
 ]);
 const coreKinds = new Set(['core-request', 'core-tick', 'core-tick-phase', 'core-tick-error', 'core-query-phase', 'core-database', 'core-database-query']);
+const coreStartupNames = new Set(['repository-open', 'recovery', 'studio-init', 'runtime-setup']);
 const coreHealthNames = new Set(['event-loop-delay-max', 'memory-rss', 'memory-heap-used', 'database-file-bytes', 'database-wal-bytes']);
 const mainKinds = new Set(['main-rpc', 'main-rpc-timeout', 'main-rpc-error', 'credential-lock']);
+const startupNames = new Set(['workspace-lease', 'core-process-spawn', 'core-module-loaded', 'core-ready', 'desktop-window-load', 'desktop-ready', 'browser-ready']);
 const credentialLockNames = new Set([
   'shared-operation', 'exclusive-operation', 'api-credential-status', 'api-credential-write',
   'api-credential-clear', 'api-connection-check', 'music-model-evidence', 'music-provider-operation',
   'text-provider-operation', 'image-provider-operation', 'deepseek-provider-operation',
 ]);
 const mainHealthNames = new Set(['event-loop-delay-max', 'memory-rss', 'memory-heap-used']);
-const lyricProviderPhaseName = /^(?:generate|score|rewrite)\.(?:queue|claim|connected|dispatch_allowed|dispatch|write_finished|response_headers|response_complete|response|unconfirmed|unsent)$/u;
+const lyricProviderPhaseName = /^(?:generate|score|title|rewrite)\.(?:queue|claim|connected|dispatch_allowed|dispatch|write_finished|response_headers|response_complete|response|unconfirmed|unsent)$/u;
 const safeName = /^[A-Za-z][A-Za-z0-9_.:-]{0,119}$/u;
 const safeTraceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const maxMetric = 3_600_000;
@@ -126,9 +128,11 @@ export class PerformanceTelemetry {
       ? rendererEvents.get(event.kind)?.has(event.name) === true
       : source === 'core'
         ? (coreKinds.has(event.kind) && safeName.test(event.name)) ||
+          (event.kind === 'core-startup' && coreStartupNames.has(event.name)) ||
           (event.kind === 'core-health' && coreHealthNames.has(event.name))
         : (mainKinds.has(event.kind) && safeName.test(event.name) &&
           (event.kind !== 'credential-lock' || credentialLockNames.has(event.name))) ||
+          (event.kind === 'main-startup' && startupNames.has(event.name)) ||
           (event.kind === 'main-health' && mainHealthNames.has(event.name)) ||
           (event.kind === 'lyric-provider-phase' && lyricProviderPhaseName.test(event.name));
     if (!allowed) {

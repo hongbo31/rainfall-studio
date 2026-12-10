@@ -35,7 +35,7 @@ test('browser task center expands the linked run and stops the current task thro
   media:async()=>new Response(null,{status:404}),
   dispatch:async(channel,[method,input])=>{
    assert.equal(channel,'rainfall:call');
-   if(method==='snapshot')return ok(data);
+   if(method==='snapshot'||method==='snapshot.workspace')return ok(data);
    if(method==='runtime')return ok({});
    if(method==='publicationTasks.list'){
     await initialDashboard.promise;

@@ -32,9 +32,11 @@ test("plan details explain a cover address failure and retry only the original r
         const unknown = { ...failed, generation: { state: 'unknown', reason: 'IMAGE_DOWNLOAD_FAILED' } };
         let current = failed;
         window.coverCalls = [];
+        window.coverStatusTimes = [];
         const context = { go: () => {}, call: async (method, input) => {
           window.coverCalls.push({ method, input });
           if (method === 'cover.inboxStatus') {
+            window.coverStatusTimes.push(Date.now());
             if (window.coverFixture === 'legacy') return [legacy, unrelated];
             if (window.coverFixture === 'unrelated') return [unrelated];
             if (window.coverFixture === 'unknown') return [unknown, unrelated];
@@ -106,4 +108,28 @@ test("plan details explain a cover address failure and retry only the original r
   await expect(directory).toHaveCount(0);
   await expect(retry).toHaveCount(0);
   await expect.poll(async () => (await retries()).length).toBe(1);
+
+  const statusCalls = () => page.evaluate(() => window.coverCalls.filter(({ method }) => method === "cover.inboxStatus").length);
+  await summary.click();
+  await page.clock.runFor(100);
+  await page.clock.runFor(29_000);
+  expect(await page.evaluate(() => Date.now() - window.coverStatusTimes.at(-1))).toBeGreaterThan(20_000);
+  const collapsed = await statusCalls();
+  await page.clock.runFor(10_000);
+  await expect.poll(statusCalls).toBe(collapsed + 1);
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const hidden = await statusCalls();
+  await page.clock.runFor(60_000);
+  expect(await statusCalls()).toBe(hidden);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(statusCalls).toBe(hidden + 1);
+  await summary.click();
+  await expect.poll(statusCalls).toBe(hidden + 2);
 });

@@ -51,6 +51,7 @@ for (const [name, entry] of Object.entries({
     format: "cjs",
     packages: "external",
     sourcemap: true,
+    ...(name === "core" ? { minifyWhitespace: true, minifySyntax: true } : {}),
     ...(name === "main" ? {
       define: { "process.env.RAINFALL_UPDATE_FEED_URL": JSON.stringify(updateFeedUrl) },
     } : {}),

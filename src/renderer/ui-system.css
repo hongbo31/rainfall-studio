@@ -3,6 +3,7 @@
 @import "./desktop.css" layer(desktop);
 @import "./simple-publishing.css" layer(workflows);
 @import "./migu.css";
+@import "./qishui-studio.css";
 
 /* Action controls share one size; navigation and icon help retain their own roles. */
 :is(.button-row, .actions, .toolbar) > button,
@@ -561,8 +562,7 @@
   .simple-request-heading b {
     font-size: 14px;
   }
-  .simple-request summary,
-  .publication-diagnostics > summary {
+  .simple-request summary {
     font-size: 14px;
   }
   .target-account select {

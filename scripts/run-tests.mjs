@@ -81,9 +81,17 @@ const files = fs
 files.push(
   "tests/ark-cover-dns.test.mjs",
   "tests/network-egress-boundaries.test.mjs",
+  "tests/doubao-lyrics.test.mjs",
+  "tests/doubao-review-settings.test.mjs",
+  "tests/doubao-plan.test.mjs",
+  "tests/doubao-browser.test.mjs",
+  "tests/doubao-lyric-ui.test.mjs",
   "tests/lyric-title-preflight.test.mjs",
   "tests/lyric-title-repair.test.mjs",
   "tests/app-updater.test.mjs",
+  "tests/app-update-delta.test.mjs",
+  "tests/windows-update-delta-build.test.mjs",
+  "tests/squirrel-update-payload.test.mjs",
 );
 const executable =
   process.env.RAINFALL_TEST_RUNTIME === "node"

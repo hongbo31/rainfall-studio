@@ -180,12 +180,16 @@ test("manual publication receipts update only the selected claim, unit targets, 
   assert.ok(p95Ms <= 100, `manual receipt Core P95 ${p95Ms}ms exceeds 100ms with 60,000 unrelated claim/target/exception rows`);
   console.info(`ℹ 60k unrelated publishing rows: manual receipt Core P95 ${p95Ms}ms`);
   assert.deepEqual(globalReads, []);
-  assert.equal(claimLookup.mock.callCount(), 1);
-  assert.equal(typeof claimLookup.mock.calls[0].arguments[0], "string");
-  assert.deepEqual(targetLookup.mock.calls.map(call => call.arguments[0]), [unitId]);
-  assert.deepEqual(exceptionLookup.mock.calls.map(call => call.arguments[0]), [unitId]);
+  assert.equal(claimLookup.mock.callCount(), durations.length);
+  const claimKey = claimLookup.mock.calls[0].arguments[0];
+  assert.match(claimKey, /^[\da-f]{64}$/);
+  assert.ok(claimLookup.mock.calls.every(call => call.arguments[0] === claimKey));
+  assert.deepEqual(targetLookup.mock.calls.map(call => call.arguments[0]), durations.map(() => unitId));
+  assert.deepEqual(exceptionLookup.mock.calls.map(call => call.arguments[0]), durations.map(() => unitId));
   assert.equal(studio.get("targets", "selected-target").receipt.remoteId, input.remoteId);
   assert.equal(studio.get("exceptions", "selected-exception").state, "resolved");
+  assert.equal(studio.get("targets", "unrelated-target-0").receipt, undefined);
+  assert.equal(studio.repo.claimByKey(claimKey).unitId, unitId);
 });
 
 test("legacy quota rows remain readable while the two ledger indexes build", async t => {

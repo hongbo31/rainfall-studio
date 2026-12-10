@@ -35,7 +35,8 @@ export default function PlanAlbumOperations({
     [preview, setPreview] = useState<any>(null),
     [acknowledged, setAcknowledged] = useState(false),
     [error, setError] = useState("");
-  const epoch = useRef(0);
+  const statusEpoch = useRef(0);
+  const targetsEpoch = useRef(0);
   const targetKey = JSON.stringify(
     run.snapshot.publishTargets.map((t) => [
       t.platform,
@@ -44,45 +45,55 @@ export default function PlanAlbumOperations({
       t.album,
     ]),
   );
-  const refresh = async (automatic = false) => {
-    const ticket = ++epoch.current;
+  const refreshStatus = async (automatic = false) => {
+    const ticket = ++statusEpoch.current;
     const priority = automatic ? "automatic" : "interactive";
-    const [s, t] = await Promise.all([
-      call("planAlbums.status", { runId: run.id }, priority),
-      Promise.all(
-        run.snapshot.publishTargets
-          .filter((t) => t.enabled && t.accountId && hasPlanAlbumAdapter(t.platform))
-          .map(async (target) => {
-            const identity = {
-              platform: target.platform,
-              accountId: target.accountId,
-            };
-            const [c, capabilities] = await Promise.all([
-              call("planAlbums.catalog", identity, priority),
-              call("planAlbums.capabilities", identity, priority),
-            ]);
-            return [
-              JSON.stringify([target.platform, target.accountId]),
-              { catalogs: albumCatalogs(c), capabilities },
-            ] as const;
-          }),
-      ),
-    ]);
-    if (ticket === epoch.current) {
-      setStatus(s);
-      setTargets(Object.fromEntries(t));
-    }
+    const result = await call("planAlbums.status", { runId: run.id }, priority);
+    if (ticket === statusEpoch.current) setStatus(result);
   };
+  const refreshTargets = async (automatic = false) => {
+    const ticket = ++targetsEpoch.current;
+    const priority = automatic ? "automatic" : "interactive";
+    const targets = await Promise.all(
+      run.snapshot.publishTargets
+        .filter((target) => target.enabled && target.accountId && hasPlanAlbumAdapter(target.platform))
+        .map(async (target) => {
+          const identity = { platform: target.platform, accountId: target.accountId };
+          const [catalog, capabilities] = await Promise.all([
+            call("planAlbums.catalog", identity, priority),
+            call("planAlbums.capabilities", identity, priority),
+          ]);
+          return [JSON.stringify([target.platform, target.accountId]),
+            { catalogs: albumCatalogs(catalog), capabilities }] as const;
+        }),
+    );
+    if (ticket === targetsEpoch.current) setTargets(Object.fromEntries(targets));
+  };
+  const refresh = async () => Promise.all([refreshStatus(), refreshTargets()]);
   useEffect(() => {
+    statusEpoch.current++;
+    targetsEpoch.current++;
     setStatus(null);
     setTargets({});
     setPreview(null);
     setAcknowledged(false);
-    void refresh().catch((e) => setError(e.message));
-    const timer = setInterval(() => void refresh(true).catch(() => {}), 4000);
+    if (document.visibilityState !== "hidden") void refresh().catch((e) => setError(e.message));
+    const statusTimer = setInterval(() => {
+      if (document.visibilityState !== "hidden") void refreshStatus(true).catch(() => {});
+    }, 4000);
+    const targetsTimer = setInterval(() => {
+      if (document.visibilityState !== "hidden") void refreshTargets(true).catch(() => {});
+    }, 30000);
+    const onVisibility = () => {
+      if (document.visibilityState !== "hidden") void refresh().catch((e) => setError(e.message));
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      epoch.current++;
-      clearInterval(timer);
+      statusEpoch.current++;
+      targetsEpoch.current++;
+      clearInterval(statusTimer);
+      clearInterval(targetsTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [run.id, targetKey]);
   const perform = (fn: () => Promise<any>) =>
@@ -108,6 +119,7 @@ export default function PlanAlbumOperations({
   return (
     <section className="plan-album-operations" aria-label="本次专辑操作">
       <h3>本次专辑操作</h3>
+      <button type="button" disabled={busy} onClick={() => void refresh().catch((e) => setError(e.message))}>刷新专辑状态</button>
       {error && <p role="alert">{error}</p>}
       {run.snapshot.publishTargets
         .filter((t) => t.enabled)

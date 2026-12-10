@@ -23,7 +23,7 @@ export type HttpRequest = {
   binary?: boolean;
   audioDestination?: string;
   purpose?: "doubao_image" | "image_credential_check" | "provider_text";
-  textPhase?: "generate" | "score" | "rewrite";
+  textPhase?: "generate" | "score" | "rewrite" | "title";
   onNetworkPhase?: (phase: "connected" | "dispatch_allowed" | "write_finished" | "response_headers" | "response_complete", elapsedMs: number) => void;
   signal?: AbortSignal;
   assertActive?:()=>void;

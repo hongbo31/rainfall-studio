@@ -48,12 +48,14 @@ export const names: Record<string, string> = {
   migu: "咪咕音乐",
   netease: "网易云音乐",
   qishui: "汽水音乐",
+  miaoxiang: "妙响",
   qqmusic: "QQ 音乐",
   kugou: "酷狗音乐",
   douyin: "抖音视频",
   suno: "Suno",
   suno_cn: "苏诺之音",
   yourmusic: "谱乐 AI",
+  doubao_web: "豆包网页版",
   tme: "腾讯音乐发行",
 };
 export const statusNames: Record<string, string> = {

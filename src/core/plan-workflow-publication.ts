@@ -6,7 +6,7 @@ import { workVersionTitle } from "../shared/work-versions";
 import { PlanWorkflowFanqieAccountSchema, PlanWorkflowQishuiScopeSchema, PlanWorkflowQishuiSubmittedSchema, type PlanWorkflowPublicationStatus,
   type PlanWorkflowQishuiJob } from "../shared/plan-workflow-publication";
 import type { PlanCenterItem, PlanCenterList, PlanCenterRun } from "../shared/plan-center";
-import { isLocalPublicationWorkflow } from "../shared/plan-workflow-graph";
+import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
 import { hash, type Repository, type Row } from "./database";
 import { archivePublicationDownloads, type PlanArchiveCheckpoint } from "./download-archive";
 import { CenterStore } from "./plan-center/storage";
@@ -225,6 +225,15 @@ export function syncWorkflowPublications(s: Studio, snapshot?: Pick<PlanCenterLi
     itemsByRun.set(item.runId, items);
   }
   for (const run of rows.runs) {
+    if (run.snapshot.workflow?.graph && isQishuiStudioWorkflow(run.snapshot.workflow.graph) &&
+      workflowPublicationPlatforms(run.snapshot.workflow.graph).includes("qishui")) {
+      // Reconcile older runs that were already left in the generic publication
+      // wait state before the embedded-release completion rule was applied.
+      if ((itemsByRun.get(run.id) ?? []).some(item =>
+        item.state === "waiting_publication" && item.reason === "WORKFLOW_PUBLICATION_PENDING"))
+        center.refreshPublication(run.id);
+      continue;
+    }
     if (!run.snapshot.workflow?.graph || isLocalPublicationWorkflow(run.snapshot.workflow.graph) ||
       !run.snapshot.authorization.publish || run.stopRequested ||
       terminalRuns.has(run.state)) continue;

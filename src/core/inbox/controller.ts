@@ -12,12 +12,14 @@ import {
   DotDeliveryBridge,
   validateBridgeProject,
 } from "./dot-delivery-bridge";
+export type InboxScanCheckpoint = <T>(step: () => T) => Promise<T>;
 // One configured channel per mode/workspace. Paths/identities never come from incoming JSON.
 export class InboxController {
   private receiver?: InboxReceiver;
   private deliveryReceiver?: DotDeliveryReceiver;
   private bridge?: DotDeliveryBridge;
   private stopped = false;
+  private scanning = false;
   private scanEpoch = 0;
   private cancelScans() {
     this.scanEpoch++;
@@ -27,6 +29,9 @@ export class InboxController {
     this.receiver = undefined;
     this.deliveryReceiver = undefined;
     this.bridge = undefined;
+  }
+  interruptScan() {
+    this.cancelScans();
   }
   /** Cancellation is synchronous before Core's serialized execution queue. No setting is mutated here. */
   interruptRequest(method: string, raw: unknown) {
@@ -64,13 +69,25 @@ export class InboxController {
   constructor(
     readonly repo: Repository,
     readonly root: string,
+    private readonly checkpoint: InboxScanCheckpoint = async step => step(),
+    private readonly isWorkspaceCurrent = () => true,
   ) {}
+  private scanScope() {
+    const epoch = this.scanEpoch;
+    const isCurrent = () => !this.stopped && epoch === this.scanEpoch && this.isWorkspaceCurrent();
+    const checkpoint: InboxScanCheckpoint = step => this.checkpoint(() => {
+      if (!isCurrent()) throw Error("INBOX_SCAN_CANCELLED");
+      return step();
+    });
+    return { isCurrent, checkpoint };
+  }
   private makeDeliveryReceiver(channel: InboxChannel) {
     return new DotDeliveryReceiver({
       store: new DotDeliveryStore(this.repo, channel),
       deliveriesRoot: path.join(this.root, "deliveries"),
       receiptsRoot: path.join(this.root, "delivery-receipts"),
       mediaRoot: path.join(path.dirname(path.dirname(this.root)), "media"),
+      ...this.scanScope(),
     });
   }
   private makeBridge(channel: InboxChannel, projectRoot: string) {
@@ -78,6 +95,7 @@ export class InboxController {
       store: new DotDeliveryStore(this.repo, channel),
       projectRoot,
       inboxRoot: this.root,
+      ...this.scanScope(),
     });
   }
   configureBridge(
@@ -156,7 +174,7 @@ export class InboxController {
       packageDelivery:
         this.deliveryReceiver?.status(includeHistory) ??
         (saved
-          ? this.makeDeliveryReceiver(saved.channel).status()
+          ? this.makeDeliveryReceiver(saved.channel).status(includeHistory)
           : {
               root: path.join(this.root, "deliveries"),
               receiptsRoot: path.join(this.root, "delivery-receipts"),
@@ -211,12 +229,6 @@ export class InboxController {
   }
   disable() {
     this.cancelScans();
-    this.receiver?.stop();
-    this.receiver = undefined;
-    this.deliveryReceiver?.stop();
-    this.deliveryReceiver = undefined;
-    this.bridge?.stop();
-    this.bridge = undefined;
     const saved = this.repo.maybe("settings", "inbox-channel");
     if (saved)
       this.repo.save("settings", {
@@ -227,49 +239,36 @@ export class InboxController {
     return this.status();
   }
   async scanOnce() {
-    if (this.stopped) return;
-    const epoch = this.scanEpoch;
-    const saved = this.repo.maybe("settings", "inbox-channel");
-    if (!saved?.enabled) return;
-    const bridgeConfig = this.repo.maybe("settings", "inbox-bridge");
-    if (bridgeConfig?.enabled) {
-      if (!this.bridge)
-        this.bridge = this.makeBridge(saved.channel, bridgeConfig.projectRoot);
-      await this.bridge.scanOnce();
+    const scope = this.scanScope();
+    if (this.scanning || !scope.isCurrent()) return;
+    this.scanning = true;
+    try {
+      const { saved, bridgeConfig } = await scope.checkpoint(() => ({
+        saved: this.repo.maybe("settings", "inbox-channel"),
+        bridgeConfig: this.repo.maybe("settings", "inbox-bridge"),
+      }));
+      if (!saved?.enabled || !scope.isCurrent()) return;
+      if (bridgeConfig?.enabled) {
+        this.bridge ??= this.makeBridge(saved.channel, bridgeConfig.projectRoot);
+        await this.bridge.scanOnce();
+      }
+      const stillEnabled = () => scope.checkpoint(() => !!this.repo.maybe("settings", "inbox-channel")?.enabled);
+      if (!await stillEnabled() || !scope.isCurrent()) return;
+      this.receiver ??= new InboxReceiver(new InboxService(this.repo, saved.channel), this.root, scope.checkpoint);
+      await this.receiver.scanOnce();
+      if (!await stillEnabled() || !scope.isCurrent()) return;
+      this.deliveryReceiver ??= this.makeDeliveryReceiver(saved.channel);
+      await this.deliveryReceiver.scanOnce();
+      if (this.bridge && await scope.checkpoint(() => this.repo.maybe("settings", "inbox-channel")?.enabled &&
+        this.repo.maybe("settings", "inbox-bridge")?.enabled) && scope.isCurrent()) await this.bridge.flushReceipts();
+    } catch (error) {
+      if (scope.isCurrent()) throw error;
+    } finally {
+      this.scanning = false;
     }
-    if (
-      this.stopped ||
-      epoch !== this.scanEpoch ||
-      !this.repo.maybe("settings", "inbox-channel")?.enabled
-    )
-      return;
-    if (!this.receiver)
-      this.receiver = new InboxReceiver(
-        new InboxService(this.repo, saved.channel),
-        this.root,
-      );
-    await this.receiver.scanOnce();
-    if (
-      this.stopped ||
-      epoch !== this.scanEpoch ||
-      !this.repo.maybe("settings", "inbox-channel")?.enabled
-    )
-      return;
-    if (!this.deliveryReceiver)
-      this.deliveryReceiver = this.makeDeliveryReceiver(saved.channel);
-    await this.deliveryReceiver.scanOnce();
-    if (
-      !this.stopped &&
-      epoch === this.scanEpoch &&
-      this.repo.maybe("settings", "inbox-channel")?.enabled &&
-      this.repo.maybe("settings", "inbox-bridge")?.enabled
-    )
-      await this.bridge?.flushReceipts();
   }
   stop() {
     this.stopped = true;
-    this.receiver?.stop();
-    this.deliveryReceiver?.stop();
-    this.bridge?.stop();
+    this.cancelScans();
   }
 }

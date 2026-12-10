@@ -8,11 +8,13 @@ const root = fileURLToPath(new URL("../src/", import.meta.url));
 const primitives = /(?:\bfrom\s+|\b(?:import|require)\s*\(\s*|^\s*import\s+)["']((?:node:)?(?:https?|dns(?:\/promises)?|tls|net|undici|axios|got|node-fetch))["']|\b(fetch|XMLHttpRequest|WebSocket|downloadURL)\s*\(/gmu;
 
 // App-owned model requests must go through nodeHttpsTransport. The other primitives here are
-// fixed DNS resolvers, loopback/remote-assist services, local files, or Chromium-owned page fetches.
+// fixed DNS resolvers, loopback/remote-assist services, local files, Chromium-owned page fetches,
+// or verified Windows update assets whose redirects and content are checked by app-update-delta.
 const approved = {
   "core/workflow/public-dns.ts": ["node:dns", "node:https", "node:net"],
   "core/workflow/public-https.ts": ["node:tls"],
   "core/workflow/yourmusic.ts": ["node:https", "node:tls"],
+  "main/app-update-delta.ts": ["fetch"],
   "main/bootstrap.ts": ["fetch", "fetch"],
   "main/browser-studio.ts": ["node:http"],
   "main/fanqie/catalog-lookup.ts": ["fetch"],

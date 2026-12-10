@@ -432,21 +432,11 @@ td small {
   width: min(780px, 100%);
   box-shadow: 0 30px 120px color-mix(in srgb, var(--shadow-color) 53%, transparent);
 }
-.exception-card,
 .account-card {
   border: 1px solid var(--line);
   padding: 18px;
   border-radius: 9px;
   margin: 16px 0;
-}
-.exception-card {
-  display: flex;
-  justify-content: space-between;
-  gap: 20px;
-}
-.exception-card .button-row {
-  align-content: center;
-  max-width: 270px;
 }
 .account-card .section-title {
   margin-top: 0;
@@ -498,9 +488,6 @@ label:has(textarea) {
   }
   header {
     padding: 0 24px;
-  }
-  .exception-card {
-    display: block;
   }
 }
 @media (max-height: 850px) {

@@ -21,10 +21,11 @@ test("Plan Center offers the correct retry for saved title drafts and older titl
       const items = ['draft', 'old', 'active'].map((id, index) => ({
         id, ordinal: index + 1, state: index === 2 ? 'waiting' : 'failed', versions: [],
       }));
-      const reasons = ['LYRIC_TITLE_REPAIR_REQUIRED', 'LYRIC_TITLE_DUPLICATE_EXHAUSTED', 'LYRIC_TITLE_REPAIRING'];
+      const reasons = ['LYRIC_TITLE_DUPLICATE_EXHAUSTED', 'LYRIC_TITLE_REPAIR_REQUIRED', 'LYRIC_GENERATING_TITLES'];
       const stageAttempts = items.map((item, index) => ({
         id: 'attempt-' + item.id, stage: 'lyric_write', runId: run.id, itemId: item.id, ordinal: 1,
         externalTaskId: 'job-' + item.id, createdAt, updatedAt: createdAt, state: item.state, reason: reasons[index],
+        ...(index !== 1 ? { result: { lyricPipelineVersion: 1, lyricPhase: 'title' } } : {}),
       }));
       window.titlePlanRetries = [];
       async function call(method, input) {
@@ -55,17 +56,17 @@ test("Plan Center offers the correct retry for saved title drafts and older titl
 
   const run = page.getByRole("region", { name: "执行结果", exact: true });
   await expect(run).toBeVisible();
-  const retryDraft = run.getByRole("button", { name: "继续补歌名", exact: true });
+  const retryDraft = run.getByRole("button", { name: "继续生成歌名", exact: true });
   const retryOld = run.getByRole("button", { name: "重试作词阶段", exact: true });
   await expect(retryDraft).toBeVisible({ timeout: 2000 });
   await expect(retryOld).toBeVisible();
-  await expect(run.locator(".plan-stage-row").filter({ hasText: "正在重新取名" })).toBeVisible();
+  await expect(run.locator(".plan-stage-row").filter({ hasText: "正在生成两个歌名" })).toBeVisible();
 
   const confirmation = page.getByRole("dialog", { name: "继续本次执行？", exact: true });
   await retryDraft.click();
   await expect(confirmation.getByText("继续执行可能产生服务费用。", { exact: true })).toBeVisible();
   assert.deepEqual(await page.evaluate(() => window.titlePlanRetries), []);
-  await confirmation.getByRole("button", { name: "继续补歌名", exact: true }).click();
+  await confirmation.getByRole("button", { name: "继续生成歌名", exact: true }).click();
   await expect(confirmation).toHaveCount(0);
 
   await retryOld.click();

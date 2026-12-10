@@ -216,14 +216,14 @@ try {
     measurements: header,
   });
   await page.getByRole("button", { name: "配置中心", exact: true }).click();
-  const configurationTabs = ["模型 API", "提示词管理", "下载目录", "诊断与历史", "外观"];
+  const configurationTabs = ["模型 API", "提示词管理", "下载目录", "浏览器自动化", "外观", "客户端更新"];
   await expect(page.getByRole("tablist", { name: "配置分类" }).getByRole("tab")).toHaveText(configurationTabs);
   for (const tab of configurationTabs) {
     await page.getByRole("tab", { name: tab, exact: true }).click();
     await layout("配置中心/" + tab);
   }
   checks.push({
-    name: "The five remaining configuration categories open without changing saved settings",
+    name: "The six configuration categories open without changing saved settings",
   });
   await page.getByRole("button", { name: "创作中心", exact: true }).click();
   const search = page.getByRole("searchbox", { name: "搜索作品", exact: true });

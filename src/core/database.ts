@@ -7,6 +7,8 @@ import { defaultFanqieAccountId } from "../shared/platform-accounts";
 import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import type { LyricJobHistoryCursor } from "../shared/lyric-writing";
+import type { InboxReceipt } from "../shared/inbox";
+import type { PlatformTarget } from "../shared/platform-config";
 import type { PublicationTaskHistoryEntry, PublicationTaskRunLog } from "../shared/publication-tasks";
 import { artistProfileSchema, secondSingerSchema } from "../shared/local-artist";
 export type Row = Record<string, any>;
@@ -34,6 +36,25 @@ const lyricVersionWorkId = "CASE WHEN json_valid(data) THEN json_extract(data, '
 const lyricVersionPredicate = `id GLOB 'lyrics-version:*'
   AND CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END='lyrics-version'`;
 const activePublicationTaskStates = "('running','waiting','action_required')";
+const productionFlowRunnableRunPredicate = `id GLOB 'production-flow:run:*'
+  AND ${settingValueField("data", "state")} IN ('ready','waiting')`;
+// This is only a prefilter for ProductionFlowService's existing JS checks. SQLite
+// must retain every JSON value that JavaScript considers truthy, including old
+// nonboolean enabled values, before strict revision/ownership checks run in JS.
+const productionFlowEnabledPlanPredicate = `id GLOB 'production-flow:plan:*'
+  AND CASE WHEN json_valid(data) THEN (
+    json_type(data, '$.value.enabled') IN ('true','array','object')
+    OR (json_type(data, '$.value.enabled') IN ('integer','real')
+      AND json_extract(data, '$.value.enabled')<>0)
+    OR (json_type(data, '$.value.enabled')='text'
+      AND json_extract(data, '$.value.enabled')<>'')
+  ) END`;
+// Trigger input IDs and local dates are strings. The JSON type guard keeps an
+// old numeric field from matching a string input through SQL coercion, matching
+// the service's original strict (===) comparisons.
+const productionFlowRunTextField = (field: "requestId" | "planId" | "budgetDate") =>
+  `CASE WHEN json_valid(data) AND json_type(data, '$.value.${field}')='text'
+    THEN json_extract(data, '$.value.${field}') END`;
 const activePublicationTaskRowsSql = `FROM settings INDEXED BY settings_active_publication_task_run_task_idx
   WHERE id GLOB 'publication-task:run:*' AND ${settingValueField("data", "state")} IN ${activePublicationTaskStates}`;
 const liveTaskPlanRowsSql = `SELECT id FROM settings INDEXED BY settings_active_plan_run_plan_idx
@@ -283,6 +304,7 @@ export function hash(value: any) {
 }
 export class Repository {
   db: Database.Database;
+  private readonly centerRevisionEpoch = randomUUID();
   publicationHistoryRevision = 0;
   private deferredIndexes = new Set<string>();
   private deferredIndexStatements: DeferredIndexStatement[] = [];
@@ -375,6 +397,15 @@ export class Repository {
       "CREATE UNIQUE INDEX IF NOT EXISTS selection_candidate_unique ON selectionEvents(candidateId);CREATE UNIQUE INDEX IF NOT EXISTS selection_checkpoint_unique ON selectionEvents(checkpointKey)",
     );
     this.applyIndexDdl(`CREATE INDEX IF NOT EXISTS bindings_artist_idx ON bindings(artistId, accountId);
+      CREATE INDEX IF NOT EXISTS inbox_receipts_channel_idx ON inboxReceipts(
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.channelId') END);
+      CREATE INDEX IF NOT EXISTS inbox_receipts_channel_batch_idx ON inboxReceipts(
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.channelId') END,
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.receipt.batchId') END);
+      CREATE INDEX IF NOT EXISTS settings_dot_delivery_receipt_scope_idx ON settings(
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.channelId') END,
+        CASE WHEN json_valid(data) THEN json_extract(data, '$.workspaceId') END)
+      WHERE id GLOB 'dot-delivery-receipt:*';
       CREATE INDEX IF NOT EXISTS bindings_account_idx ON bindings(accountId, artistId);
       CREATE INDEX IF NOT EXISTS revisions_work_idx ON revisions(workId);
       CREATE INDEX IF NOT EXISTS units_submitted_user_report_idx ON units(id)
@@ -490,6 +521,10 @@ export class Repository {
         ON operations(CASE WHEN json_valid(data) THEN json_extract(data, '$.workId') END,
           CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END,
           CASE WHEN json_valid(data) THEN json_extract(data, '$.phase') END);
+      CREATE INDEX IF NOT EXISTS batches_snapshot_hash_idx ON batches(CASE WHEN json_valid(data) THEN json_extract(data, '$.snapshotHash') END);
+      CREATE INDEX IF NOT EXISTS batches_running_idx ON batches(id)
+        WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='RUNNING'
+          AND CASE WHEN json_valid(data) THEN json_extract(data, '$.paused') END IS NOT 1;
       CREATE INDEX IF NOT EXISTS units_batch_json_idx ON units(CASE WHEN json_valid(data) THEN json_extract(data, '$.batchId') END);
       CREATE INDEX IF NOT EXISTS units_recovery_state_idx
         ON units(CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END)
@@ -667,6 +702,16 @@ export class Repository {
       ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.planId') END,
         CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdAt') END DESC)
       WHERE id GLOB 'plan-center:run:*';
+      CREATE INDEX IF NOT EXISTS settings_production_flow_runnable_run_idx ON settings(id)
+      WHERE ${productionFlowRunnableRunPredicate};
+      CREATE INDEX IF NOT EXISTS settings_production_flow_enabled_plan_idx ON settings(id)
+      WHERE ${productionFlowEnabledPlanPredicate};
+      CREATE INDEX IF NOT EXISTS settings_production_flow_run_request_idx
+      ON settings(${productionFlowRunTextField("requestId")})
+      WHERE id GLOB 'production-flow:run:*';
+      CREATE INDEX IF NOT EXISTS settings_production_flow_run_day_idx
+      ON settings(${productionFlowRunTextField("planId")}, ${productionFlowRunTextField("budgetDate")})
+      WHERE id GLOB 'production-flow:run:*';
       CREATE INDEX IF NOT EXISTS settings_plan_center_run_request_idx
       ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.requestId') END)
       WHERE id GLOB 'plan-center:run:*'
@@ -691,6 +736,9 @@ export class Repository {
       CREATE INDEX IF NOT EXISTS settings_cover_inbox_waiting_idx ON settings(id)
       WHERE id GLOB 'cover-inbox:*'
         AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END='waiting';
+      CREATE INDEX IF NOT EXISTS settings_cover_inbox_dispatching_idx ON settings(id)
+      WHERE id GLOB 'cover-inbox:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.generation.state') END='dispatching';
       CREATE INDEX IF NOT EXISTS settings_cover_inbox_work_idx
       ON settings(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.workId') END)
       WHERE id GLOB 'cover-inbox:*';
@@ -806,7 +854,49 @@ export class Repository {
     this.initializeWorkSearchIndex();
     this.initializeWorkTitleIndex();
     this.initializePlanTimelineTracking();
+    this.initializeCenterRevisions();
     this.startDeferredIndexMigration();
+  }
+  private initializeCenterRevisions() {
+    // TEMP counters follow this connection's transactions, including rollback.
+    // External writers are covered conservatively by PRAGMA data_version.
+    this.db.exec(`CREATE TEMP TABLE center_revisions (
+      domain TEXT PRIMARY KEY, value INTEGER NOT NULL
+    ) WITHOUT ROWID;
+      INSERT INTO center_revisions(domain,value) VALUES ('plan',0),('task',0)`);
+    const plan = (alias: string) => `(${alias}.id GLOB 'plan-center:*'
+      OR ${alias}.id GLOB 'qishui-studio:*'
+      OR ${alias}.id GLOB 'qishui-studio-styles:*'
+      OR ${alias}.id GLOB 'migu-templates:*'
+      OR ${alias}.id GLOB 'migu-template-batch-limits:*'
+      OR ${alias}.id GLOB 'migu-template-cover-resolutions:*')`;
+    const task = (alias: string) => `(${plan(alias)} OR ${alias}.id GLOB 'publication-task:*')`;
+    for (const [event, condition, planChanged, taskChanged] of [
+      ['INSERT', `${task('NEW')}`, `${plan('NEW')}`, `${task('NEW')}`],
+      ['UPDATE', `(OLD.id IS NOT NEW.id OR OLD.data IS NOT NEW.data) AND (${task('OLD')} OR ${task('NEW')})`,
+        `(${plan('OLD')} OR ${plan('NEW')})`, `(${task('OLD')} OR ${task('NEW')})`],
+      ['DELETE', `${task('OLD')}`, `${plan('OLD')}`, `${task('OLD')}`],
+    ]) {
+      this.db.exec(`CREATE TEMP TRIGGER center_revisions_settings_${event.toLowerCase()} AFTER ${event} ON main.settings
+        WHEN ${condition}
+        BEGIN
+          UPDATE center_revisions SET value=value+1 WHERE domain='plan' AND ${planChanged};
+          UPDATE center_revisions SET value=value+1 WHERE domain='task' AND ${taskChanged};
+        END`);
+    }
+    // These rows can change artist names, workflow snapshots or plan options.
+    for (const table of ['accountLocalArtists','artists','accounts','promptTemplates']) {
+      for (const event of ['INSERT','UPDATE','DELETE']) {
+        const changed = event === 'UPDATE' ? 'WHEN OLD.id IS NOT NEW.id OR OLD.data IS NOT NEW.data' : '';
+        this.db.exec(`CREATE TEMP TRIGGER center_revisions_${table}_${event.toLowerCase()} AFTER ${event} ON main.${table}
+          ${changed} BEGIN UPDATE center_revisions SET value=value+1; END`);
+      }
+    }
+  }
+  centerChangeVersion(domain: 'plan' | 'task') {
+    const local = this.prepare('SELECT value FROM temp.center_revisions WHERE domain=?').get(domain) as { value: number };
+    const external = this.db.pragma('data_version', { simple: true }) as number;
+    return `${this.centerRevisionEpoch}:${external}:${local.value}`;
   }
   private initializePlanTimelineTracking() {
     // These rows are transactional acknowledgments for the current Core only.
@@ -833,6 +923,56 @@ export class Repository {
           DELETE FROM plan_timeline_observed WHERE planRunId IN (${ids});
         END`);
     }
+  }
+  watchPublicationTaskPlanOutcomes(notify: () => void) {
+    this.db.function("notify_publication_task_plan_outcome", () => {
+      // The callback only schedules a later Core turn. It never reads or writes SQLite here.
+      try { notify(); } catch { /* The regular tick also observes committed outcomes. */ }
+      return null;
+    });
+    this.db.exec(`CREATE TEMP TABLE publication_task_plan_outcomes (
+      runId TEXT PRIMARY KEY, planId TEXT NOT NULL
+    ) WITHOUT ROWID`);
+    const planId = settingValueField("NEW.data", "planId");
+    const state = settingValueField("NEW.data", "state");
+    const stopRequested = settingValueField("NEW.data", "stopRequested");
+    for (const event of ["INSERT", "UPDATE"] as const) {
+      const changed = event === "UPDATE" ? "AND OLD.data IS NOT NEW.data" : "";
+      this.db.exec(`CREATE TEMP TRIGGER publication_task_plan_outcome_${event.toLowerCase()} AFTER ${event} ON main.settings
+        WHEN NEW.id GLOB 'plan-center:run:*' AND ${planId} IS NOT NULL
+          AND (${state} IN ('completed', 'failed', 'stopped', 'blocked') OR ${stopRequested}=1) ${changed}
+        BEGIN
+          INSERT OR REPLACE INTO publication_task_plan_outcomes (runId, planId)
+            VALUES (substr(NEW.id, length('plan-center:run:') + 1), ${planId});
+          SELECT notify_publication_task_plan_outcome();
+        END`);
+    }
+  }
+  takePublicationTaskPlanOutcomeParents(): Row[] {
+    if (this.db.inTransaction) throw Error("PUBLICATION_TASK_OUTCOME_NOT_COMMITTED");
+    return this.db.transaction(() => {
+      if (!this.prepare("SELECT 1 FROM temp.publication_task_plan_outcomes LIMIT 1").get()) return [];
+      const startedAt = performance.now();
+      const rawRows = this.prepare(`SELECT parent.data
+        FROM settings AS parent INDEXED BY settings_active_publication_task_run_task_idx
+        WHERE parent.id GLOB 'publication-task:run:*'
+          AND ${settingValueField("parent.data", "state")} IN ${activePublicationTaskStates}
+          AND (EXISTS (
+            SELECT 1 FROM json_each(${settingValueField("parent.data", "linked")}) AS child
+            WHERE CASE WHEN child.type='object' THEN json_extract(child.value, '$.id') END
+              IN (SELECT runId FROM temp.publication_task_plan_outcomes)
+              AND NOT EXISTS (
+                SELECT 1 FROM json_each(${settingValueField("parent.data", "planFailures")}) AS failure
+                WHERE CASE WHEN failure.type='object' THEN json_extract(failure.value, '$.planId') END
+                  = CASE WHEN child.type='object' THEN json_extract(child.value, '$.planId') END
+              )
+          ) OR EXISTS (
+            SELECT 1 FROM json_each(${settingValueField("parent.data", "deferredPlanIds")}) AS deferred
+            WHERE deferred.value IN (SELECT planId FROM temp.publication_task_plan_outcomes)
+          ))`).all() as { data: string }[];
+      this.prepare("DELETE FROM temp.publication_task_plan_outcomes").run();
+      return this.decodeOperationRows("publication-task.plan-outcome-parents", rawRows, startedAt, performance.now() - startedAt);
+    })();
   }
   private prepare(sql: string) {
     const availableSql = this.deferredIndexes.size
@@ -952,6 +1092,19 @@ export class Repository {
     const jsonMs = performance.now() - jsonStartedAt;
     this.reportQuery({ name: `all.${table}`, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rawRows.length });
     return table === "accounts" ? rows.filter(row => !row.deleted) : rows;
+  }
+  seriesPage(limit: number, cursor?: number): { items: Row[]; nextCursor: number | null } {
+    const startedAt = performance.now();
+    const rawRows = (cursor === undefined
+      ? this.prepare("SELECT rowid AS cursor, data FROM series ORDER BY rowid ASC LIMIT ?").all(limit + 1)
+      : this.prepare("SELECT rowid AS cursor, data FROM series WHERE rowid > ? ORDER BY rowid ASC LIMIT ?").all(cursor, limit + 1)) as { cursor: number; data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const selected = rawRows.slice(0, limit);
+    const jsonStartedAt = performance.now();
+    const items = selected.map(row => JSON.parse(row.data) as Row);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "series.page", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rawRows.length });
+    return { items, nextCursor: rawRows.length > limit ? selected.at(-1)?.cursor ?? null : null };
   }
   unitsNeedingRecovery(): Row[] {
     const startedAt = performance.now();
@@ -1690,6 +1843,29 @@ export class Repository {
     this.reportQuery({ name: `latest.${table}`, operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
     return table === "accounts" ? rows.filter(row => !row.deleted) : rows;
   }
+  batchBySnapshotHash(snapshotHash: string): Row | undefined {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM batches INDEXED BY batches_snapshot_hash_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.snapshotHash') END=? ORDER BY rowid LIMIT 1`).get(snapshotHash) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw && JSON.parse(raw.data);
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "batches.by-snapshot-hash", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: Number(!!row) });
+    return row;
+  }
+  runningBatches(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM batches INDEXED BY batches_running_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.state') END='RUNNING'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.paused') END IS NOT 1 ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data));
+    const jsonMs = performance.now() - jsonStartedAt;
+    this.reportQuery({ name: "batches.running", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
   rowsForBatch(table: "units" | "targets", batchId: string) {
     const index = table === "units" ? "units_batch_json_idx" : "targets_batch_json_idx";
     const startedAt = performance.now();
@@ -2209,6 +2385,58 @@ export class Repository {
     this.reportQuery({ name: "prefix.settings", operation: "read", durationMs: performance.now() - startedAt, sqlMs, jsonMs, rows: parsed.length });
     return parsed;
   }
+  hasPlanDotRequests(): boolean {
+    const startedAt = performance.now();
+    // The settings primary-key index can answer this prefix existence check
+    // without decoding historical requests or their associations.
+    const found = !!this.prepare("SELECT 1 FROM settings WHERE id GLOB 'plan-dot:request:*' LIMIT 1").get();
+    this.reportQuery({ name: "plan-dot.request-exists", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs: performance.now() - startedAt, jsonMs: 0, rows: found ? 1 : 0 });
+    return found;
+  }
+  productionFlowRunnableRuns(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_production_flow_runnable_run_idx
+      WHERE ${productionFlowRunnableRunPredicate} ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    this.reportQuery({ name: "production-flow.runnable-runs", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: rows.length });
+    return rows;
+  }
+  productionFlowEnabledPlans(): Row[] {
+    const startedAt = performance.now();
+    const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_production_flow_enabled_plan_idx
+      WHERE ${productionFlowEnabledPlanPredicate} ORDER BY rowid`).all() as { data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = rawRows.map(row => JSON.parse(row.data) as Row);
+    this.reportQuery({ name: "production-flow.enabled-plans", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: rows.length });
+    return rows;
+  }
+  productionFlowRunByRequestId(requestId: string): Row | undefined {
+    const startedAt = performance.now();
+    const raw = this.prepare(`SELECT data FROM settings INDEXED BY settings_production_flow_run_request_idx
+      WHERE id GLOB 'production-flow:run:*' AND ${productionFlowRunTextField("requestId")}=?
+      ORDER BY rowid LIMIT 1`).get(requestId) as { data: string } | undefined;
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const row = raw ? JSON.parse(raw.data) as Row : undefined;
+    this.reportQuery({ name: "production-flow.run-by-request", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: row ? 1 : 0 });
+    return row;
+  }
+  productionFlowRunCountForDay(planId: string, budgetDate: string): number {
+    const startedAt = performance.now();
+    const row = this.prepare(`SELECT count(*) AS total FROM settings INDEXED BY settings_production_flow_run_day_idx
+      WHERE id GLOB 'production-flow:run:*' AND ${productionFlowRunTextField("planId")}=?
+        AND ${productionFlowRunTextField("budgetDate")}=?`).get(planId, budgetDate) as { total: number };
+    this.reportQuery({ name: "production-flow.run-count-for-day", operation: "read", durationMs: performance.now() - startedAt,
+      sqlMs: performance.now() - startedAt, jsonMs: 0, rows: 1 });
+    return row.total;
+  }
   lyricVersionsByWork(workId: string): Row[] {
     const startedAt = performance.now();
     const rawRows = this.prepare(`SELECT data FROM settings INDEXED BY settings_lyric_version_work_idx
@@ -2269,6 +2497,64 @@ export class Repository {
     this.reportQuery({ name: "cover-inbox.waiting-by-plan-items", operation: "read", durationMs: performance.now() - startedAt,
       sqlMs, jsonMs: performance.now() - jsonStartedAt, rows: rows.length });
     return rows;
+  }
+  inboxReceiptScanEndRowId(): number {
+    const row = this.prepare('SELECT COALESCE(max(rowid),0) AS rowId FROM inboxReceipts').get() as { rowId: number };
+    return row.rowId;
+  }
+  inboxReceiptRowsForChannel(channelId: string, afterRowId: number, throughRowId: number, limit: number): { rowId: number; receipt: InboxReceipt }[] {
+    const startedAt = performance.now();
+    const rows = this.prepare(`SELECT rowid AS rowId, data FROM inboxReceipts INDEXED BY inbox_receipts_channel_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.channelId') END=?
+        AND rowid>? AND rowid<=? ORDER BY rowid LIMIT ?`).all(channelId, afterRowId, throughRowId, limit) as { rowId: number; data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const decoded = rows.map(row => ({ rowId: row.rowId, receipt: JSON.parse(row.data).receipt as InboxReceipt }));
+    const durationMs = performance.now() - startedAt;
+    this.reportQuery({ name: 'inbox-receipts.channel-page', operation: 'read', durationMs, sqlMs, jsonMs: durationMs - sqlMs, rows: rows.length });
+    return decoded;
+  }
+  inboxReceiptByBatch(channelId: string, batchId: string): InboxReceipt | null {
+    const startedAt = performance.now();
+    const rows = this.prepare(`SELECT data FROM inboxReceipts INDEXED BY inbox_receipts_channel_batch_idx
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.channelId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.receipt.batchId') END=?
+      ORDER BY rowid LIMIT 1`).all(channelId, batchId) as { data: string }[];
+    return this.decodeOperationRows('inbox-receipts.by-batch', rows, startedAt, performance.now() - startedAt)[0]?.receipt ?? null;
+  }
+  dotDeliveryReceiptScanEndRowId(): number {
+    const row = this.prepare('SELECT COALESCE(max(rowid),0) AS rowId FROM settings').get() as { rowId: number };
+    return row.rowId;
+  }
+  dotDeliveryReceiptRows(channelId: string, workspaceId: string, afterRowId: number, throughRowId: number, limit: number): { rowId: number; row: Row }[] {
+    const startedAt = performance.now();
+    const rows = this.prepare(`SELECT rowid AS rowId, data FROM settings INDEXED BY settings_dot_delivery_receipt_scope_idx
+      WHERE id GLOB 'dot-delivery-receipt:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.channelId') END=?
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.workspaceId') END=?
+        AND rowid>? AND rowid<=? ORDER BY rowid LIMIT ?`).all(channelId, workspaceId, afterRowId, throughRowId, limit) as { rowId: number; data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const decoded = rows.map(row => ({ rowId: row.rowId, row: JSON.parse(row.data) as Row }));
+    const durationMs = performance.now() - startedAt;
+    this.reportQuery({ name: 'dot-delivery-receipts.scope-page', operation: 'read', durationMs, sqlMs, jsonMs: durationMs - sqlMs, rows: rows.length });
+    return decoded;
+  }
+  coverInboxWaitingIds(): string[] {
+    const startedAt = performance.now();
+    const rows = this.prepare(`SELECT id FROM settings INDEXED BY settings_cover_inbox_waiting_idx
+      WHERE id GLOB 'cover-inbox:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END='waiting'
+      ORDER BY rowid`).all() as { id: string }[];
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: 'cover-inbox.waiting-ids', operation: 'read', durationMs: sqlMs, sqlMs, jsonMs: 0, rows: rows.length });
+    return rows.map(row => row.id);
+  }
+  coverInboxDispatchingRows(): Row[] {
+    const startedAt = performance.now();
+    const rows = this.prepare(`SELECT data FROM settings INDEXED BY settings_cover_inbox_dispatching_idx
+      WHERE id GLOB 'cover-inbox:*'
+        AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.generation.state') END='dispatching'
+      ORDER BY rowid`).all() as { data: string }[];
+    return this.decodeOperationRows('cover-inbox.dispatching', rows, startedAt, performance.now() - startedAt);
   }
   coverInboxRows(scope: { state: 'waiting' } | { workId: string }): Row[] {
     const startedAt = performance.now();
@@ -2484,6 +2770,27 @@ export class Repository {
     const jsonMs = performance.now() - jsonStartedAt;
     this.reportQuery({ name: "settings.by-ids", operation: "read", durationMs: performance.now() - startedAt,
       sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  planDotRunSettingsByIds(ids: readonly string[]): Map<string, Row> {
+    if (!ids.length) return new Map();
+    const startedAt = performance.now();
+    // The SQL key, rather than the JSON id, owns a historical run. Decode each
+    // row independently so one damaged run retains maybe()'s missing-row behavior.
+    const rawRows = this.prepare(`SELECT id,data FROM settings
+      WHERE id GLOB 'plan-center:run:*'
+        AND id IN (SELECT value FROM json_each(?)) ORDER BY rowid`)
+      .all(JSON.stringify([...new Set(ids)])) as { id: string; data: string }[];
+    const sqlMs = performance.now() - startedAt;
+    const jsonStartedAt = performance.now();
+    const rows = new Map<string, Row>();
+    for (const row of rawRows) {
+      try { rows.set(row.id, JSON.parse(row.data) as Row); }
+      catch { /* A malformed historical run is treated as missing by maybe(). */ }
+    }
+    this.reportQuery({ name: "plan-dot.run-settings-by-ids", operation: "read",
+      durationMs: performance.now() - startedAt, sqlMs,
+      jsonMs: performance.now() - jsonStartedAt, rows: rawRows.length });
     return rows;
   }
   publicationTaskDefinitionPage(query: string, offset: number, limit: number): { rows: Row[]; total: number } {
@@ -3017,7 +3324,7 @@ export class Repository {
     this.reportQuery({ name: "plan-center.definition-count", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: 1 });
     return result.total;
   }
-  publicationPlanPickerPage(query: string, page: number, pageSize: number): { rows: Row[]; page: number; total: number } {
+  publicationPlanPickerPage(query: string, page: number, pageSize: number, platform?: PlatformTarget): { rows: Row[]; page: number; total: number } {
     const startedAt = performance.now();
     const term = query.trim().toLocaleLowerCase();
     const field = (key: string) => `json_extract(plan.data, '$.value.${key}')`;
@@ -3043,8 +3350,26 @@ export class Repository {
       COALESCE(${field("title")}, '') || ' ' || ${artistName} || ' ' || COALESCE(${field("id")}, '')
     ), ?) > 0 END` : "";
     const args = term ? [term] : [];
+    const platformPredicate = platform ? `AND CASE WHEN json_valid(plan.data) THEN (
+      ${field("workflow.platform")} = ?
+      OR EXISTS (
+        SELECT 1 FROM json_each(${field("workflow.graph.nodes")}) WHERE value = ?
+      )
+      OR EXISTS (
+        SELECT 1 FROM json_each(${field("workflow.publications")}) AS target
+        WHERE CASE WHEN target.type = 'object' THEN json_extract(target.value, '$.platform') END = ?
+      )
+      OR EXISTS (
+        SELECT 1 FROM json_each(${field("publishTargets")}) AS target
+        WHERE CASE WHEN target.type = 'object' THEN (
+          json_extract(target.value, '$.platform') = ? AND COALESCE(json_extract(target.value, '$.enabled'), 1) = 1
+        ) END
+      )
+      OR (? = 'fanqie' AND ${field("fanqie")} IS NOT NULL)
+    ) END` : "";
+    if (platform) args.push(platform, "publish:" + platform, platform, platform, platform);
     const from = `FROM settings AS plan INDEXED BY settings_publication_picker_v2_created_idx ${term ? searchFrom : ""}
-      WHERE plan.id GLOB 'plan-center:plan:*' AND ${publicationPickerEligible("plan.data")} ${predicate}`;
+      WHERE plan.id GLOB 'plan-center:plan:*' AND ${publicationPickerEligible("plan.data")} ${predicate} ${platformPredicate}`;
     const count = this.prepare(`SELECT count(*) AS total ${from}`).get(...args) as { total: number };
     const actualPage = Math.min(page, Math.max(1, Math.ceil(count.total / pageSize)));
     const rawRows = this.prepare(`SELECT plan.data ${from}
@@ -3066,26 +3391,34 @@ export class Repository {
       GROUP BY ${title} HAVING count(*)>1`).all(JSON.stringify([...new Set(titles)])) as { title: string }[];
     return new Set(rows.map(row => row.title));
   }
-  planCenterDefinitionPage(query: string, page: number, limit: number): { rows: Row[]; page: number; total: number } {
+  planCenterDefinitionPage(query: string, page: number, limit: number, platform?: PlatformTarget): { rows: Row[]; page: number; total: number } {
     const normalizedQuery = query.trim();
     const safePage = Math.max(1, Math.min(1_000_000, Math.floor(page)));
-    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
-    const predicate = normalizedQuery
-      ? "AND instr(lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.title') END), lower(?))>0"
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const nameFilter = normalizedQuery
+      ? "AND instr(lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.title') END), lower(@query))>0"
       : "";
+    const platformFilter = platform ? `AND CASE WHEN json_valid(data) THEN (
+      json_extract(data, '$.value.workflow.platform') = @platform
+      OR EXISTS (SELECT 1 FROM json_each(data, '$.value.workflow.graph.nodes') AS node
+        WHERE node.value = 'publish:' || @platform)
+      OR EXISTS (SELECT 1 FROM json_each(data, '$.value.publishTargets') AS target
+        WHERE CASE WHEN target.type = 'object' THEN json_extract(target.value, '$.platform') END = @platform)
+      OR (@platform = 'fanqie' AND json_type(data, '$.value.fanqie') = 'object')
+    ) END` : "";
+    const predicate = `WHERE id GLOB 'plan-center:plan:*' ${nameFilter} ${platformFilter}`;
+    const params = { ...(normalizedQuery && { query: normalizedQuery }), ...(platform && { platform }) };
     const startedAt = performance.now();
     const count = this.prepare(`SELECT count(*) AS total FROM settings INDEXED BY settings_plan_center_definition_created_idx
-      WHERE id GLOB 'plan-center:plan:*' ${predicate}`)
-      .get(...(normalizedQuery ? [normalizedQuery] : [])) as { total: number };
+      ${predicate}`).get(params) as { total: number };
     const sqlMs = performance.now() - startedAt;
     const total = Number(count.total);
     const actualPage = Math.min(safePage, Math.max(1, Math.ceil(total / safeLimit)));
     const safeOffset = (actualPage - 1) * safeLimit;
     const pageStartedAt = performance.now();
-    const rawRows = this.prepare(`SELECT data FROM settings
-      WHERE id GLOB 'plan-center:plan:*' ${predicate}
+    const rawRows = this.prepare(`SELECT data FROM settings ${predicate}
       ORDER BY CASE WHEN json_valid(data) THEN json_extract(data, '$.value.createdAt') END DESC, rowid ASC
-      LIMIT ? OFFSET ?`).all(...(normalizedQuery ? [normalizedQuery, safeLimit, safeOffset] : [safeLimit, safeOffset])) as { data: string }[];
+      LIMIT @limit OFFSET @offset`).all({ ...params, limit: safeLimit, offset: safeOffset }) as { data: string }[];
     const pageSqlMs = performance.now() - pageStartedAt;
     const jsonStartedAt = performance.now();
     const rows = rawRows.map(row => JSON.parse(row.data));

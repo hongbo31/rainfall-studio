@@ -32,6 +32,7 @@ type NavigationPage = Pick<Page, "goto" | "url">;
 type NavigationScope = {
   platform: "ACCOUNT" | "PULE" | "SUNO_CN" | "FANQIE";
   origin?: string;
+  waitUntil?: "commit" | "domcontentloaded";
   guard: () => void | Promise<void>;
 };
 
@@ -41,7 +42,7 @@ export async function navigatePlatformPage(page: NavigationPage, url: string, ti
   const official = target.protocol === "https:" && target.origin === scope.origin && !target.username && !target.password;
   const entryPage = page.url();
   const deadline = performance.now() + timeout;
-  const navigate = (budget: number) => page.goto(url, { waitUntil: "domcontentloaded", timeout: budget });
+  const navigate = (budget: number) => page.goto(url, { waitUntil: scope.waitUntil ?? "domcontentloaded", timeout: budget });
   const hasSamePage = () => {
     const current = page.url();
     return current === entryPage || /^chrome-error:\/\/chromewebdata\/?$/u.test(current);

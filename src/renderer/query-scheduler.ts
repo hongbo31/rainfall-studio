@@ -45,10 +45,10 @@ export function rendererQueryRpcKey(mode: string, method: string, input?: unknow
 }
 
 const rendererReadMethods = new Set([
-  "runtime", "snapshot", "snapshot.revision", "accountIdentity.list", "accountSession.status",
+  "runtime", "snapshot", "snapshot.workspace", "snapshot.revision", "accountIdentity.list", "accountSession.status",
   "accountLocalArtist.list", "accountLocalArtist.read",
   "apiProfile.list", "generationConfig.read", "promptLibrary.list", "promptLibrary.get",
-  "dailyPlan.list", "downloadArchive.read", "planCenter.list", "planCenter.dashboard",
+  "dailyPlan.list", "downloadArchive.read", "planCenter.list", "planCenter.dashboard", "planCenter.listPreferences",
   "planCenter.history", "planCenter.historyPage", "planCenter.legacyHistory", "planCenter.runDetail", "textConfig.list", "configuration.setupStatus", "lyricWriting.list",
   "lyricWriting.read", "creationTasks.taskStatus", "music.list", "planAlbums.capabilities",
   "planAlbums.catalog", "planAlbums.status", "cover.list", "cover.inboxStatus", "materials.list",
@@ -56,9 +56,9 @@ const rendererReadMethods = new Set([
   "fanqie.workIds.status",
   "publicationTasks.list", "publicationTasks.page", "publicationTasks.plans", "publicationTasks.plansByIds", "publicationTasks.plansPage",
   "publicationTasks.history", "publicationTasks.historyPage", "publicationTasks.timelinePage",
-  "appUpdate.status", "lyrics.preview", "run.forWork",
+  "appUpdate.status", "automation.screenshot.history", "lyrics.preview", "run.forWork",
   "publish.preview", "planAlbums.preview", "tme.preview", "work.read", "works.readMany", "works.page", "works.summary",
-  "assets.readMany", "assets.page", "bindings.forArtist", "revisions.forWork", "series.list",
+  "assets.readMany", "assets.page", "bindings.forArtist", "revisions.forWork", "series.list", "series.page",
   "exceptions.summary", "publicationDiagnostics.read",
   "publicationPipeline.byWorks", "publicationPipeline.byIds",
 ]);

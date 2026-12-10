@@ -11,6 +11,11 @@ type ManagedImportRole = "audio_A" | "audio_B" | "cover" | "cover_B" | "rights";
 type Checkpoint = <T>(step: () => T) => Promise<T>;
 type AssetKind = "audio" | "image" | "document";
 type AssetFormat = { ext: string; mime: string; metadata: any };
+type ManagedCoverImport<T> = {
+  expectedSourceStamp?: string;
+  inspect: (file: string, format: AssetFormat) => Promise<void>;
+  commit: (asset: Row, format: AssetFormat) => T;
+};
 type Candidate = { sha256: string; kind: AssetKind; bytes: number; format?: AssetFormat };
 type Target = { asset: Row | undefined; file: string; stamp: string | undefined };
 type Staging = { parent: string; parentIdentity: string; directory: string; identity: string; file: string };
@@ -169,11 +174,25 @@ function legacyCompletionScope(s: Studio, work: Row | null, role: ManagedImportR
 }
 
 /** Stages the selected bytes off the writer and links them only with a current work and repository. */
-export async function importManagedFile(
+export function importManagedFile(
   s: Studio, source: string, role: ManagedImportRole, workId?: string, checkpoint: Checkpoint = async step => step(),
   signal?: AbortSignal,
 ) {
+  return importManaged(s, source, role, workId, checkpoint, signal, asset => asset);
+}
+
+/** For the cover inbox, commit its receipt together with the staged asset. */
+export function importManagedCover<T>(s: Studio, source: string, checkpoint: Checkpoint, options: ManagedCoverImport<T>) {
+  return importManaged(s, source, "cover", undefined, checkpoint, undefined, options.commit, options);
+}
+
+async function importManaged<T>(
+  s: Studio, source: string, role: ManagedImportRole, workId: string | undefined, checkpoint: Checkpoint,
+  signal: AbortSignal | undefined, commit: (asset: Row, format: AssetFormat) => T,
+  cover?: Pick<ManagedCoverImport<T>, "inspect" | "expectedSourceStamp">,
+) {
   const repo = s.repo;
+  const root = s.root;
   const checked: Checkpoint = step => checkpoint(() => {
     if (s.closing || s.repo !== repo || signal?.aborted) throw Error("WORKSPACE_CHANGED");
     return step();
@@ -195,19 +214,23 @@ export async function importManagedFile(
   let owned: Staging | undefined;
   try {
     const selected = await sourceSelection(source, (kind === "audio" ? 2048 : 50) * megabyte);
+    if (cover?.expectedSourceStamp !== undefined && fileIdentity(selected.initial) !== cover.expectedSourceStamp)
+      throw Error("SOURCE_CHANGED");
     signal?.throwIfAborted();
-    const disk = await fs.promises.statfs(s.root);
+    const disk = await fs.promises.statfs(root);
     let staged: { file: string; stat: fs.BigIntStats; sha256: string; format: AssetFormat } | undefined;
     if (Number(disk.bavail) * Number(disk.bsize) >= selected.bytes + 50 * megabyte) {
       try {
-        owned = await makeStage(s.root);
+        owned = await makeStage(root);
         if (!ownsStage(owned)) throw Error("ASSET_IMPORT_STAGE_CHANGED");
         const { file } = owned;
         const { sha256, stat } = await captureSource(selected, file, signal);
         if (!stat) throw Error("ASSET_IMPORT_STAGE_CHANGED");
         assertStage(file, stat);
         if (await digestAsync(file, signal) !== sha256) throw Error("ASSET_IMPORT_STAGE_CHANGED");
-        staged = { file, stat, sha256, format: await inspectSnapshot(file, kind, selected.real, signal) };
+        const format = await inspectSnapshot(file, kind, selected.real, signal);
+        await cover?.inspect(file, format);
+        staged = { file, stat, sha256, format };
       } catch (error) {
         if (!["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         await removeStage(owned);
@@ -230,7 +253,8 @@ export async function importManagedFile(
         companions: legacyCompletionScope(s, currentWork(), role), existing: existingTarget(s, candidate),
       }));
       if (existing.stamp && await digestAsync(existing.file, signal) !== sha256) throw Error("ASSET_MISSING_OR_CORRUPT");
-      if (!staged) await inspectSnapshot(existing.file, kind, selected.real, signal);
+      const format = staged?.format ?? await inspectSnapshot(existing.file, kind, selected.real, signal);
+      if (!staged) await cover?.inspect(existing.file, format);
       const verifiedCompanions = new Set<string>();
       await Promise.all(companions.map(async ({ id }) => {
         if (id === existing.asset?.id) return;
@@ -252,6 +276,10 @@ export async function importManagedFile(
             if (staged) {
               if (!owned || !ownsStage(owned)) throw Error("ASSET_IMPORT_STAGE_CHANGED");
               assertStage(staged.file, staged.stat);
+            }
+            if (cover) {
+              const sourceNow = fs.lstatSync(selected.source, { bigint: true, throwIfNoEntry: false });
+              if (!sourceNow?.isFile() || fileIdentity(sourceNow) !== fileIdentity(selected.initial)) throw Error("SOURCE_CHANGED");
             }
 
             let asset = current.asset;
@@ -284,7 +312,7 @@ export async function importManagedFile(
                 if (id !== asset.id && !verifiedCompanions.has(id)) throw Error("ASSET_MISSING_OR_CORRUPT");
               });
             }
-            return asset;
+            return { value: commit(asset, format) };
           });
         } catch (error) {
           if (created && staged && assetPath(s, { sha256, ext: staged.format.ext }) === created) {
@@ -294,7 +322,7 @@ export async function importManagedFile(
           throw error;
         }
       });
-      if (imported) return imported;
+      if (imported) return imported.value;
     }
     throw Error("ASSET_IMPORT_TARGET_CHANGED");
   } catch (error) {

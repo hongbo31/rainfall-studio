@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import type {BrowserContext, Frame, Page} from 'playwright-core';
 import {fanqieOrigin} from '../../shared/fanqie';
 import {fanqieCatalogPath} from '../../shared/fanqie-catalog';
+import {sizeOpenedBrowserPage} from '../browser-window';
 
 export const fanqieHomeUrl = fanqieOrigin + '/creator/music/home';
 export const fanqiePublishWorksUrl = fanqieOrigin + '/creator/music/publishWorks';
@@ -40,7 +41,11 @@ export async function fanqieDirectoryStartTab(context: BrowserContext) {
 /** Open an independent native browser window while retaining this account's session. */
 export async function openFanqieDirectoryWindow(context: BrowserContext): Promise<Page> {
   const anchor = context.pages().find(tab => !tab.isClosed());
-  if (!anchor) return context.newPage();
+  if (!anchor) {
+    const page = await context.newPage();
+    await sizeOpenedBrowserPage(context,page);
+    return page;
+  }
   const marker = 'about:blank#rainfall-fanqie-' + randomUUID();
   const session = await context.newCDPSession(anchor);
   try {
@@ -48,6 +53,7 @@ export async function openFanqieDirectoryWindow(context: BrowserContext): Promis
       context.waitForEvent('page', {predicate: opened => opened.url() === marker, timeout: 5_000}),
       session.send('Target.createTarget', {url: marker, newWindow: true}),
     ]);
+    await sizeOpenedBrowserPage(context,page);
     return page;
   } finally {
     await session.detach().catch(() => undefined);

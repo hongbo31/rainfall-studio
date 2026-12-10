@@ -103,5 +103,7 @@ test("an old large library reads lyric versions during deferred indexing and kee
     while (opened.deferredIndexes.has(indexName) && Date.now() < deadline) await delay(20);
     assert.equal(opened.deferredIndexes.has(indexName), false);
     assert.deepEqual(read(), [...before.map(version => version.id), appended.id]);
+    // The ready message precedes the worker's SQLite handle closing on Windows.
+    await opened.waitForDeferredIndexMigration();
   } finally { opened.close(); }
 });

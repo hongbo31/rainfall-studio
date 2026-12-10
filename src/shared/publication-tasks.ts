@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { PlanCenterPublishAttempt, PlanCenterRun, PlanCenterStageAttempt, PlanWorkflowPublicationTarget } from "./plan-center";
+import { PlatformTargetSchema } from "./platform-config";
 
 const id = z.uuid();
 const revision = z.number().int().positive();
@@ -24,6 +25,7 @@ const taskSave = task.extend({ prepareContract: z.boolean().optional() })
 export const PublicationTaskSaveSchema = z.strictObject({ task: taskSave, expectedRevision: revision.nullable() });
 export const PublicationTaskStartSchema = z.strictObject({ id, requestId: id, expectedRevision: revision });
 export const PublicationTaskToggleSchema = z.strictObject({ id, expectedRevision: revision, enabled: z.boolean() });
+export const PublicationTaskPlanToggleSchema = PublicationTaskToggleSchema.extend({ planId: id });
 export const PublicationTaskDeleteSchema = z.strictObject({ id, expectedRevision: revision });
 export const PublicationTaskIdSchema = z.strictObject({ id });
 export const PublicationTaskListSchema = z.strictObject({ expandedTaskId: id.optional() });
@@ -40,6 +42,7 @@ export const PublicationTaskTimelinePageRequestSchema = PublicationTaskHistoryPa
 });
 export const PublicationPlanPageRequestSchema = PublicationTaskPageRequestSchema.omit({ status: true }).extend({
   query: z.string().max(500).default(""),
+  platform: PlatformTargetSchema.optional(),
 });
 export const PublicationPlansByIdsSchema = z.strictObject({ ids: z.array(id).max(publicationTaskPlanLimit) });
 export const PublicationTaskProgressSchema = PublicationTaskIdSchema;
@@ -49,6 +52,7 @@ export const publicationTaskSchemas: Record<string, z.ZodType> = {
   "publicationTasks.plansPage": PublicationPlanPageRequestSchema, "publicationTasks.plansByIds": PublicationPlansByIdsSchema,
   "publicationTasks.progress": PublicationTaskProgressSchema,
   "publicationTasks.start": PublicationTaskStartSchema, "publicationTasks.toggle": PublicationTaskToggleSchema,
+  "publicationTasks.togglePlan": PublicationTaskPlanToggleSchema,
   "publicationTasks.delete": PublicationTaskDeleteSchema, "publicationTasks.stop": PublicationTaskIdSchema,
   "publicationTasks.history": PublicationTaskIdSchema,
   "publicationTasks.historyPage": PublicationTaskHistoryPageRequestSchema,
@@ -63,11 +67,16 @@ export type PublicationTask = Omit<z.output<typeof task>, "steps"> & {
   steps: [z.output<typeof planStep>, LegacyPublishStep?];
   /** Stored definitions and execution snapshots from before plans owned signing preferences. */
   prepareContract?: boolean;
+  disabledPlanIds?: string[];
   revision: number; enabled: boolean; deleted?: boolean; cursor: string;
 };
 
+export function enabledPublicationTaskPlanIds(task: PublicationTask) {
+  return task.steps[0].planIds.filter(id => !task.disabledPlanIds?.includes(id));
+}
+
 export function publicationTaskNeedsPlanConfirmation(task: PublicationTask, plans: PublicationPlan[]) {
-  return !!task.steps[1] && plans.some(plan => plan.publishes && task.steps[0].planIds.includes(plan.id));
+  return !!task.steps[1] && enabledPublicationTaskPlanIds(task).some(id => plans.some(plan => plan.id === id && plan.publishes));
 }
 export type PublicationDispatch = { tmeIds: string[]; fanqieIds: string[] };
 export type PublicationRunState = "running" | "waiting" | "action_required" | "completed" | "partial" | "failed" | "stopped";
@@ -84,6 +93,7 @@ export type PublicationTaskRun = {
   snapshot: PublicationTask; plans: PublicationPlan[]; linked: { id: string; planId: string; owned: boolean }[];
   planFailures?: { planId: string; reason: string }[];
   skippedPlanIds?: string[];
+  disabledPlanIds?: string[];
   deferredPlanIds?: string[];
   dispatch?: PublicationDispatch; state: PublicationRunState; detail: string; startedAt: string; updatedAt: string;
   logs: PublicationTaskRunLog[];

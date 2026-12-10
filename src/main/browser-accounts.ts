@@ -4,9 +4,9 @@ import {randomUUID} from "node:crypto";
 import { spawn } from "node:child_process";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
 import { inspectQishuiSession } from "./qishui-session";
-import { inspectPuleSession } from "./pule-session";
+import { dismissPuleStartupPopups, inspectPuleSession, refreshPulePageForExitPrompt, waitForPulePageLoad } from "./pule-session";
 import { puleLoginUrl, puleOrigin, type PuleSessionState } from "../shared/pule-browser";
-import {qishuiOrigin} from '../shared/qishui';
+import {qishuiCreateUrl,qishuiOrigin,qishuiPublishUrl} from '../shared/qishui';
 import { platformAccountLoginUrl, sunoCnOrigin } from "../shared/platform-directory";
 import {
   PlatformAccountIdSchema,
@@ -19,13 +19,16 @@ import { fanqieChromeLaunchOptions } from "./fanqie/chrome-executable";
 import { windowsChromiumExecutable } from "../shared/host-executable-paths";
 import { capturePuleTaskLogin, openIsolatedPuleTaskWindow, reportMusicWindowFailure, TaskMusicWindows,
   type BrowserLoginState, type LaunchTaskMusicWindow, type MusicWindowProvider, type TaskMusicWindowOptions, type TaskMusicWindowScope } from "./task-music-windows";
-import type { AutomationBrowserMode } from "../shared/automation-browser";
-import { repairPuleCreateDisplay } from "./pule-page-recovery";
+import { defaultAutomationBrowserMode, type AutomationBrowserMode } from "../shared/automation-browser";
+import { repairPuleEntryDisplay } from "./pule-page-recovery";
 import { navigatePlatformPage } from "./browser-navigation";
-import { setQishuiWindowMode } from "./qishui-browser-window";
+import { browserMaximizeArgs, browserViewport, observeVisibleBrowserWindows, showBrowserPage } from "./browser-window";
+import { automationBrowserLaunchOptions, launchAutomationBrowser, type AutomationStorageState } from "./automation-browser-launch";
 import { miguOrigin } from "../shared/migu";
 import { inspectMiguPortalLogin } from "./migu/portal";
 import { miguPortalLoginMarker } from "./migu/portal-page";
+import { doubaoLoginState, doubaoOrigin, prepareDoubaoChat, type DoubaoChat } from "./doubao-browser";
+import type { DoubaoLyricOptions } from "../shared/doubao-lyrics";
 
 export function scopedDirectory(root: string, ...parts: string[]) {
   let directory = root;
@@ -54,33 +57,31 @@ function installedBrowser() {
   return executablePath ? { executablePath } : fanqieChromeLaunchOptions();
 }
 
-export function launchAccountBrowser(profile: string, provider?: PlatformAccount["provider"], headless = false) {
+export async function launchAccountBrowser(profile: string, provider?: PlatformAccount["provider"], headless = false) {
   fs.mkdirSync(profile, { recursive: true });
   const pule = provider === "yourmusic";
-  return chromium.launchPersistentContext(profile, {
-    ...installedBrowser(),
-    headless,
-    chromiumSandbox: true,
+  const context = await chromium.launchPersistentContext(profile, {
+    ...automationBrowserLaunchOptions(headless ? "background" : "visible"),
     acceptDownloads: pule || provider === "suno_cn",
-    viewport: null,
+    viewport: browserViewport(headless),
     ...(pule ? { locale: "zh-CN" } : {}),
     timeout: 30_000,
   });
+  if (!headless) await observeVisibleBrowserWindows(context);
+  return context;
 }
 
-type LaunchAccountTaskWindow = (provider: Parameters<LaunchTaskMusicWindow>[0] | "migu", state?: BrowserLoginState,
+type LaunchAccountTaskWindow = (provider: Parameters<LaunchTaskMusicWindow>[0] | "migu" | "doubao_web", state?: BrowserLoginState,
   headless?: boolean) => ReturnType<LaunchTaskMusicWindow>;
 
 const launchTaskMusicWindow: LaunchAccountTaskWindow = async (provider, storageState, headless = false) => {
-  const browser = await chromium.launch({ ...installedBrowser(), headless, chromiumSandbox: true, timeout: 30_000 });
-  try {
-    const context = await browser.newContext({ storageState, acceptDownloads: true, viewport: null,
-      ...(provider === "yourmusic" ? { locale: "zh-CN" } : {}) });
-    return { context, close: () => browser.close() };
-  } catch (error) {
-    await browser.close().catch(() => undefined);
-    throw error;
-  }
+  return launchAutomationBrowser(provider, storageState, headless ? "background" : "visible");
+};
+
+type QishuiAutomationSession = {
+  context: BrowserContext;
+  close: () => Promise<void>;
+  sessionStorage: [string, string][];
 };
 
 async function openSunoProfileWindow(context: BrowserContext) {
@@ -113,8 +114,12 @@ export class PlatformBrowserSessions {
   private readonly regularMusicTasks = new Set<string>();
   private readonly miguTasks = new Set<string>();
   private readonly miguTaskPages = new WeakSet<Page>();
+  private readonly doubaoTasks = new Map<string, { ownsProfile: boolean }>();
+  private readonly doubaoTaskPages = new WeakSet<Page>();
   private readonly puleLoginPages = new WeakSet<Page>();
   private readonly sunoTaskPages = new WeakSet<Page>();
+  private readonly qishuiStudioPages = new WeakSet<Page>();
+  private readonly qishuiAutomationContexts = new Map<string, Map<AutomationBrowserMode, Promise<QishuiAutomationSession>>>();
   private readonly taskWindows: TaskMusicWindows;
   private readonly loginReads = new Map<string, ReturnType<typeof capturePuleTaskLogin>>();
 
@@ -123,11 +128,48 @@ export class PlatformBrowserSessions {
     private readonly automationMode: () => AutomationBrowserMode | undefined = () => undefined) {
     this.taskWindows = new TaskMusicWindows(async (scope, signal) => {
       const mode = this.automationMode();
-      return scope.provider === "suno_cn"
-        ? this.openSunoTaskWindow(scope.accountId, signal, mode)
-        : openIsolatedPuleTaskWindow(this.launchTask, signal, await this.puleTaskLogin(scope.accountId),
-          mode === undefined ? undefined : mode === "background");
+      if (scope.provider === "suno_cn") return this.openSunoTaskWindow(scope.accountId, signal, mode);
+      let login: Awaited<ReturnType<typeof capturePuleTaskLogin>> | undefined;
+      try { login = await this.puleTaskLogin(scope.accountId); }
+      catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        if (mode === "background" || !["PULE_LOGIN_REQUIRED", "PULE_LOGIN_SNAPSHOT_PAGE_UNAVAILABLE"].includes(code)) throw error;
+        return this.openVisiblePuleProfileTaskWindow(scope.accountId, signal);
+      }
+      if (!login && mode !== "background") return this.openVisiblePuleProfileTaskWindow(scope.accountId, signal);
+      return openIsolatedPuleTaskWindow(this.launchTask, signal, login,
+        mode === undefined ? undefined : mode === "background");
     });
+  }
+
+  private async openVisiblePuleProfileTaskWindow(accountId: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const context = await this.openMusicContext(accountId, "yourmusic", "visible");
+    signal.throwIfAborted();
+    const pages = context.pages().filter(page => !page.isClosed());
+    const page = pages.find(tab => tab.url().startsWith(puleOrigin + "/")) ??
+      pages.find(tab => tab.url() === "about:blank") ?? await context.newPage();
+    try {
+      if (!page.url().startsWith(puleOrigin + "/"))
+        await page.goto(puleOrigin + "/create", { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await waitForPulePageLoad(page);
+      await refreshPulePageForExitPrompt(page, () => undefined);
+      await dismissPuleStartupPopups(page, () => undefined, 8_000, true);
+      await page.bringToFront();
+      signal.throwIfAborted();
+      let preserveForLogin = false;
+      return {
+        page,
+        background: false,
+        close: async () => { if (!preserveForLogin) await page.close().catch(() => undefined); },
+        onRetainedError: (error: unknown) => {
+          if (error instanceof Error && error.message === "PULE_LOGIN_REQUIRED") preserveForLogin = true;
+        },
+      };
+    } catch (error) {
+      await page.close().catch(() => undefined);
+      throw error;
+    }
   }
 
   private async openSunoTaskWindow(accountId: string, signal: AbortSignal, mode?: AutomationBrowserMode) {
@@ -151,7 +193,7 @@ export class PlatformBrowserSessions {
       // Suno's login refresh must be saved in the account's browser profile across executions.
       page = initial ?? await (background ? context.newPage() : openSunoProfileWindow(context));
       this.sunoTaskPages.add(page);
-      if (mode === "visible") await page.bringToFront();
+      if (mode === "visible") await showBrowserPage(page);
       return { page, close, background };
     } catch (error) {
       await close().catch(() => undefined);
@@ -223,7 +265,9 @@ export class PlatformBrowserSessions {
 
   closeTaskWindow(runId: string) { return this.taskWindows.closeWindow(runId); }
 
-  closeTaskWindows() { return this.taskWindows.close(); }
+  async closeTaskWindows() {
+    await Promise.all([this.taskWindows.close(), ...[...this.qishuiAutomationContexts.keys()].map(id => this.closeQishuiAutomationSessions(id))]);
+  }
 
   workWindow(account:PlatformAccount,artistId?:string,save=false){
     const file=path.join(scopedDirectory(this.root,'runtime','work-windows'),account.id+'.json');
@@ -283,7 +327,7 @@ export class PlatformBrowserSessions {
     guard();
     const profile = accountBrowserDirectory(this.root, account.id);
     fs.mkdirSync(profile, { recursive: true });
-    const child = spawn(executablePath, [`--user-data-dir=${profile}`, "--new-window", url], {
+    const child = spawn(executablePath, [`--user-data-dir=${profile}`, ...browserMaximizeArgs, "--new-window", url], {
       detached: true,
       stdio: "ignore",
       windowsHide: false,
@@ -309,12 +353,58 @@ export class PlatformBrowserSessions {
     return { ...this.status(accountId), loginState };
   }
 
-  async miguStatus(accountId: string, verifyLogin?: (marker: string) => void) {
+  async doubaoStatus(accountId: string) {
+    const context = await this.contexts.get(accountId);
+    const page = context?.pages().find(tab => !tab.isClosed() && tab.url().startsWith(doubaoOrigin + "/"));
+    return { ...this.status(accountId), loginState: page ? await doubaoLoginState(page) : "unknown" as const };
+  }
+
+  async withDoubaoChat<T>(accountId: string, mode: DoubaoLyricOptions["mode"], signal: AbortSignal,
+    run: (chat: DoubaoChat) => Promise<T>) {
+    signal.throwIfAborted();
+    const headless = (this.automationMode() ?? defaultAutomationBrowserMode) === "background";
+    const existing = this.contexts.get(accountId);
+    if (this.doubaoTasks.has(accountId)) throw Error("DOUBAO_ACCOUNT_BUSY");
+    this.doubaoTasks.set(accountId, { ownsProfile: !existing });
+    let isolated: Awaited<ReturnType<LaunchAccountTaskWindow>> | undefined;
+    let context: BrowserContext | undefined, page: Page | undefined;
+    const close = async () => {
+      if (isolated) await isolated.close();
+      else if (!existing && context) await context.close();
+      else if (page && !page.isClosed()) await page.close();
+    };
+    const abort = () => { void close().catch(() => undefined); };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      context = await this.openContext(accountId, "doubao_web", headless);
+      signal.throwIfAborted();
+      if (existing && this.contextHeadless.get(accountId) !== headless) {
+        const state = await context.storageState({ indexedDB: true });
+        const host = new URL(doubaoOrigin).hostname;
+        isolated = await this.launchTask("doubao_web", {
+          cookies: state.cookies.filter(c => c.domain === host || c.domain.startsWith(".") && host.endsWith(c.domain)),
+          origins: state.origins.filter(entry => entry.origin === doubaoOrigin),
+        }, headless);
+      }
+      signal.throwIfAborted();
+      page = (!existing && context.pages().find(tab => tab.url() === "about:blank")) || await (isolated?.context ?? context).newPage();
+      this.doubaoTaskPages.add(page);
+      if (!headless) await showBrowserPage(page);
+      signal.throwIfAborted();
+      return await run(await prepareDoubaoChat(page, mode, signal));
+    } finally {
+      signal.removeEventListener("abort", abort);
+      await close().catch(() => undefined);
+      this.doubaoTasks.delete(accountId);
+    }
+  }
+
+  async miguStatus(accountId: string, verifyLogin?: (marker: string, page: Page) => void | Promise<void>) {
     const context = await this.contexts.get(accountId);
     const page = context?.pages().find(tab => !tab.isClosed() && !this.miguTaskPages.has(tab) &&
       tab.url().startsWith(miguOrigin + "/"));
     const marker = page && await miguPortalLoginMarker(page).catch(() => undefined);
-    if (marker) verifyLogin?.(marker);
+    if (marker && page) await verifyLogin?.(marker, page);
     const loginState: AccountLoginState = marker ? "valid" : "unknown";
     return { ...this.status(accountId), loginState };
   }
@@ -338,13 +428,100 @@ export class PlatformBrowserSessions {
   }
 
   async qishuiPage(accountId:string):Promise<Page>{
-    const context=await this.contexts.get(accountId);
-    const pages=context?.pages().filter(p=>!p.isClosed()&&p.url().startsWith(qishuiOrigin+'/'))??[];
+    const automated = await Promise.all([...(this.qishuiAutomationContexts.get(accountId)?.values() ?? [])]
+      .map(async pending => (await pending).context));
+    const automatedPages=automated.flatMap(context=>context.pages())
+      .filter(p=>!p.isClosed()&&!this.qishuiStudioPages.has(p)&&p.url().startsWith(qishuiOrigin+'/console/'));
+    const contexts = automatedPages.length ? [] : [await this.contexts.get(accountId)];
+    const pages=[...automatedPages,...contexts.flatMap(context=>context?.pages()??[])
+      .filter(p=>!p.isClosed()&&!this.qishuiStudioPages.has(p)&&p.url().startsWith(qishuiOrigin+'/console/'))];
     if(pages.length!==1)throw Error(pages.length?'QISHUI_MULTIPLE_TABS':'QISHUI_WINDOW_REQUIRED');
     return pages[0];
   }
 
+  private async qishuiAutomationSession(accountId: string, mode: AutomationBrowserMode) {
+    let byMode = this.qishuiAutomationContexts.get(accountId);
+    if (!byMode) this.qishuiAutomationContexts.set(accountId, byMode = new Map());
+    const existing = byMode.get(mode);
+    if (existing) return existing;
+    const pending = (async () => {
+      const canonical = await this.contexts.get(accountId);
+      const profile = accountBrowserDirectory(this.root, accountId);
+      const source = canonical ?? (fs.existsSync(profile) ? await this.launch(profile, "qishui", true) : undefined);
+      let storageState: AutomationStorageState | undefined;
+      let savedSessionStorage: [string, string][] = [];
+      if (source) {
+        try {
+          if (!canonical) {
+            const warmup = source.pages()[0] ?? await source.newPage();
+            await warmup.goto(qishuiOrigin, { waitUntil: "domcontentloaded", timeout: 8_000 }).catch(() => undefined);
+          }
+          const state = await source.storageState({ indexedDB: true });
+          const host = new URL(qishuiOrigin).hostname;
+          storageState = {
+            cookies: state.cookies.filter(cookie => {
+              const domain = cookie.domain.replace(/^\./u, "");
+              return domain === host || cookie.domain.startsWith(".") && host.endsWith("." + domain);
+            }),
+            origins: state.origins.filter(entry => entry.origin === qishuiOrigin),
+          };
+          const page = source.pages().find(tab => !tab.isClosed() && tab.url().startsWith(qishuiOrigin + "/"));
+          savedSessionStorage = page ? await page.evaluate(origin => location.origin === origin
+            ? Object.entries(window.sessionStorage) : [], qishuiOrigin).catch(() => []) : [];
+        } finally {
+          if (!canonical) await source.close().catch(() => undefined);
+        }
+      }
+      const opened = await launchAutomationBrowser("qishui", storageState, mode);
+      return { ...opened, sessionStorage: savedSessionStorage };
+    })();
+    byMode.set(mode, pending);
+    try { return await pending; }
+    catch (error) {
+      if (byMode.get(mode) === pending) byMode.delete(mode);
+      if (!byMode.size) this.qishuiAutomationContexts.delete(accountId);
+      throw error;
+    }
+  }
+
+  private async openQishuiAutomationPage(accountId: string, url: string, guard: () => void,
+    mode: AutomationBrowserMode, studio = false) {
+    const session = await this.qishuiAutomationSession(accountId, mode);
+    guard();
+    const existing = studio ? undefined : session.context.pages().find(tab => !tab.isClosed() &&
+      tab.url().startsWith(qishuiOrigin + "/console/"));
+    const page = existing ?? await session.context.newPage();
+    if (session.sessionStorage.length) await page.addInitScript(({ origin, values }) => {
+      if (window !== window.top || location.origin !== origin) return;
+      const restored = "__rainfall_qishui_session_restored__";
+      if (sessionStorage.getItem(restored)) return;
+      for (const [key, value] of values) if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, value);
+      sessionStorage.setItem(restored, "1");
+    }, { origin: qishuiOrigin, values: session.sessionStorage });
+    if (studio) {
+      this.qishuiStudioPages.add(page);
+      page.on("popup", popup => this.qishuiStudioPages.add(popup));
+    }
+    try {
+      if (!existing || page.url() !== url)
+        await navigatePlatformPage(page, url, 20_000, { platform: "ACCOUNT", origin: qishuiOrigin, guard });
+      if (mode === "visible") await showBrowserPage(page);
+      return page;
+    } catch (error) {
+      await page.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async openQishuiStudio(account: PlatformAccount, guard: () => void, requestedMode?: AutomationBrowserMode) {
+    guard();
+    if (account.provider !== "qishui" && account.provider !== "miaoxiang") throw Error("QISHUI_ACCOUNT_REQUIRED");
+    const mode = requestedMode ?? this.automationMode() ?? defaultAutomationBrowserMode;
+    return this.openQishuiAutomationPage(account.id, qishuiCreateUrl, guard, mode, true);
+  }
+
   async closeAccount(accountId:string){
+    await this.closeQishuiAutomationSessions(accountId);
     const pending=this.contexts.get(accountId);
     if(pending){
       await(await pending).close();
@@ -355,12 +532,18 @@ export class PlatformBrowserSessions {
     }
   }
 
+  private async closeQishuiAutomationSessions(accountId: string) {
+    const sessions = this.qishuiAutomationContexts.get(accountId);
+    this.qishuiAutomationContexts.delete(accountId);
+    if (sessions) await Promise.allSettled([...sessions.values()].map(async pending => (await pending).close()));
+  }
+
   private openContext(accountId: string, provider: PlatformAccount["provider"], headless = false) {
     const existing = this.contexts.get(accountId);
     if (existing) return existing;
     const profile = accountBrowserDirectory(this.root, accountId);
     const loginRead = this.loginReads.get(accountId);
-    const launch = () => headless ? this.launch(profile, provider, true) : this.launch(profile, provider);
+    const launch = () => this.launch(profile, provider, headless);
     const started = (loginRead ? loginRead.catch(() => undefined).then(launch) : launch())
       .then(context => {
         if (provider === "suno" && fs.existsSync(this.manualLoginMarker(accountId)))
@@ -395,13 +578,22 @@ export class PlatformBrowserSessions {
     return this.openContext(accountId, provider, headless);
   }
 
-  async open(account: PlatformAccount, url: string, guard: () => void, artistId?: string, qishuiMode: AutomationBrowserMode = "visible") {
+  async open(account: PlatformAccount, url: string, guard: () => void, artistId?: string, qishuiMode?: AutomationBrowserMode) {
     guard();
     const closing = this.closingSunoProfiles.get(account.id);
     if (closing) await closing;
     guard();
     if (this.miguTasks.has(account.id)) throw Error("MIGU_RUN_BUSY");
+    if (this.doubaoTasks.get(account.id)?.ownsProfile) throw Error("DOUBAO_ACCOUNT_BUSY");
     if (this.regularMusicTasks.has(account.id)) throw Error("PULE_ACCOUNT_BUSY");
+    if (account.provider === "qishui" && qishuiMode) {
+      const page = await this.openQishuiAutomationPage(account.id, url, guard, qishuiMode);
+      return {
+        ...this.status(account.id),
+        workWindow: this.workWindow(account, artistId, true),
+        qishuiState: await inspectQishuiSession(page),
+      };
+    }
     if (this.contextHeadless.get(account.id)) {
       if (account.provider === "suno_cn") throw Error("SUNO_CN_BROWSER_MODE_CONFLICT");
       if (account.provider === "yourmusic") throw Error("PULE_BROWSER_MODE_CONFLICT");
@@ -415,34 +607,34 @@ export class PlatformBrowserSessions {
     const origin = new URL(url).origin + "/";
     const puleLogin = account.provider === "yourmusic" && url === puleLoginUrl;
     const sunoTask = account.provider === "suno_cn" && this.taskWindows.usesAccount(account.id);
-    const pages = context.pages().filter(tab => !tab.isClosed() && !this.sunoTaskPages.has(tab));
+    const pages = context.pages().filter(tab => !tab.isClosed() && !this.sunoTaskPages.has(tab) && !this.doubaoTaskPages.has(tab) &&
+      !this.qishuiStudioPages.has(tab));
+    const matchesQishuiRoute = (tab: Page) => account.provider !== "qishui" ||
+      tab.url().startsWith(qishuiOrigin + (url === qishuiPublishUrl ? "/console/" : "/studio/"));
     const existing =
-      pages.find((tab) => (tab.url().startsWith(origin) ||
+      pages.find((tab) => matchesQishuiRoute(tab) && (tab.url().startsWith(origin) ||
         account.provider === "suno_cn" && tab.url().startsWith(sunoCnOrigin + "/")) &&
         (!puleLogin || tab.url() === url || this.puleLoginPages.has(tab))) ??
       (sunoTask ? undefined : pages.find(tab => tab.url() === "about:blank"));
     const page = existing ?? (sunoTask ? await openSunoProfileWindow(context) : await context.newPage());
     guard();
-    if (account.provider === "qishui") {
-      await setQishuiWindowMode(page, qishuiMode);
-      guard();
-    }
     if (!existing || page.url() === "about:blank")
       await navigatePlatformPage(page, url, 20_000, {
-        platform: "ACCOUNT", origin: url === platformAccountLoginUrl(account.provider) ? new URL(url).origin : undefined, guard,
+        platform: "ACCOUNT", origin: url === platformAccountLoginUrl(account.provider) ? new URL(url).origin : undefined,
+        waitUntil: account.provider === "yourmusic" ? "commit" : undefined, guard,
       });
     guard();
-    if (account.provider === "yourmusic" && new URL(page.url()).pathname === "/create")
-      await repairPuleCreateDisplay(page, guard);
-    guard();
     if (puleLogin) this.puleLoginPages.add(page);
-    if (account.provider !== "qishui" || qishuiMode === "visible") await page.bringToFront();
+    if (account.provider === "yourmusic") await repairPuleEntryDisplay(page, guard);
+    guard();
+    await showBrowserPage(page);
     return {
       ...this.status(account.id),
       workWindow: this.workWindow(account,artistId,true),
       ...(account.provider === "qishui" ? { qishuiState: await inspectQishuiSession(page) } : {}),
       ...(account.provider === "yourmusic" ? { puleState: await inspectPuleSession(page) } : {}),
       ...(account.provider === "migu" ? await this.miguStatus(account.id) : {}),
+      ...(account.provider === "doubao_web" ? await this.doubaoStatus(account.id) : {}),
     };
   }
 
@@ -506,7 +698,7 @@ export class PlatformBrowserSessions {
       page ??= (!canonical ? context.pages().find(tab => tab.url() === "about:blank") : undefined) ?? await context.newPage();
       this.miguTaskPages.add(page);
       signal.throwIfAborted();
-      if (visible) await page.bringToFront();
+      if (visible) await showBrowserPage(page);
       return await run(page);
     } finally {
       signal.removeEventListener("abort", abort);
@@ -562,7 +754,7 @@ export class PlatformBrowserSessions {
       const blank = ownsWindow ? context.pages().find(tab => !tab.isClosed() && tab.url() === "about:blank") : undefined;
       page ??= blank ?? await context.newPage();
       signal.throwIfAborted();
-      if (mode !== "background") await page.bringToFront();
+      if (mode !== "background") await showBrowserPage(page);
       signal.throwIfAborted();
       return await run(page);
     } catch (error) {
@@ -595,7 +787,7 @@ export class PlatformBrowserSessions {
       context = await this.openMusicContext(accountId, "suno_cn", mode).catch(() => { throw Error("SUNO_CN_BROWSER_UNAVAILABLE"); });
       signal.throwIfAborted();
       page = (ownsWindow ? context.pages().find(tab => tab.url() === "about:blank") : undefined) ?? await context.newPage();
-      if (mode === "visible") await page.bringToFront();
+      if (mode === "visible") await showBrowserPage(page);
       signal.throwIfAborted();
       const result = await run(page);
       completed = true;
@@ -619,7 +811,7 @@ export class PlatformBrowserSessions {
 
   async close() {
     await Promise.allSettled(
-      [this.taskWindows.close(), ...[...this.contexts.values()].map(async (pending) => {
+      [this.closeTaskWindows(), ...[...this.contexts.values()].map(async (pending) => {
         await (await pending).close();
       })],
     );

@@ -4,14 +4,17 @@ import { credentialFailureText } from "../shared/credential-errors";
 import { imageCredentialProfiles, type ImageApiProviderId } from "../shared/platform-image";
 import { useStudio } from "./context";
 
-export function useImageCredential(providerId: ImageApiProviderId | undefined, includeMaskedKey = false) {
+export function useImageCredential(providerId: ImageApiProviderId | undefined, includeMaskedKey = false, preferredProfileId?: string) {
   const { data, runtime } = useStudio();
   const disabled = data.mode !== "production" || runtime.mode === "simulation" || !!runtime.offlineAcceptance;
   const defaultProfileId: string | null = data.platformWorkflow?.defaults?.image ?? null;
   const profiles: ApiProfile[] = data.platformWorkflow?.profiles ?? [];
-  const candidates = providerId ? imageCredentialProfiles(profiles, providerId, defaultProfileId) : [];
+  const providerProfiles = providerId ? imageCredentialProfiles(profiles, providerId, defaultProfileId) : [];
+  const candidates = preferredProfileId
+    ? providerProfiles.filter(profile => profile.id === preferredProfileId)
+    : providerProfiles;
   const [attempt, setAttempt] = useState(0);
-  const key = JSON.stringify([providerId, disabled, includeMaskedKey, attempt, candidates.map(({ id, revision }) => [id, revision])]);
+  const key = JSON.stringify([providerId, preferredProfileId ?? null, disabled, includeMaskedKey, attempt, candidates.map(({ id, revision }) => [id, revision])]);
   const [result, setResult] = useState<{ key: string; status?: CredentialStatus; error?: string }>();
 
   useEffect(() => {

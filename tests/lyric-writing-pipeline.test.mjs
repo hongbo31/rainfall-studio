@@ -1,0 +1,321 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import test from "node:test";
+import { compileFunction } from "node:vm";
+import { build } from "esbuild";
+
+const { outputFiles } = await build({
+  stdin: { contents: [
+    "export { Repository } from './src/core/database';",
+    "export { LyricWritingService } from './src/core/lyric-writing';",
+    "export { readLyricGeneration } from './src/core/lyric-pipeline';",
+    "export { LyricReferenceHistory } from './src/core/lyric-reference-history';",
+  ].join("\n"), resolveDir: process.cwd() },
+  bundle: true, platform: "node", packages: "external", format: "cjs", write: false,
+});
+const compiled = { exports: {} };
+compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
+  compiled, compiled.exports, createRequire(import.meta.url), process.cwd(),
+);
+const { Repository, LyricWritingService, LyricReferenceHistory, readLyricGeneration } = compiled.exports;
+const style = "中阮、骨笛 | 慢板叙事";
+const referenceHeading = "借鉴蓝本需要排除的歌名：";
+const titleHeading = "需要排除的歌名：";
+const initial = "  [Verse 1 | 慢板 · 中阮]\n\n箱底压着一件红~\n> 你走那年‿\n（收声）\n";
+const optimized = " [Pre-Chorus | 中阮]\r\n箱底还压着那件红~\r\n\r\n[Interlude · 骨笛独奏]\r\n> 旧针脚仍在‿\r\n（收声）\r\n";
+
+function setup(t, template = "真实完整引擎\n请参考一首真实歌曲。\n保留 [Verse | 编曲] 的结构。") {
+  const repo = new Repository(":memory:");
+  t.after(() => repo.close());
+  const profileId = randomUUID(), artistId = randomUUID(), templateId = randomUUID();
+  repo.save("settings", {
+    id: "api-profile:" + profileId, kind: "text", providerId: "deepseek", label: "隔离文本 API",
+    modelId: "mock-model", revision: 1, executionEnabled: false,
+    textPricing: { currency: "USD", modelId: "mock-model", inputMicrosPerMillionTokens: 1_000_000,
+      outputMicrosPerMillionTokens: 1_000_000, source: "fixture", version: "1", responseModelIds: ["mock-model"] },
+  });
+  repo.save("promptTemplates", { id: templateId, name: "隔离模板", revision: 1, content: template });
+  repo.save("accountLocalArtists", { id: artistId, name: "隔离艺人", revision: 1, promptTemplateId: templateId,
+    defaults: { language: "中文", genre: "民谣" } });
+  const clock = () => new Date("2026-12-08T00:00:00Z");
+  const service = new LyricWritingService(repo, clock);
+  const history = new LyricReferenceHistory(repo);
+  const input = (overrides = {}) => ({ id: randomUUID(), profileId, profileRevision: 1, artistId,
+    mode: "musician", inspiration: "重逢", consent: true, ...overrides });
+  function record(request, output, overrides = {}, target = service) {
+    return target.record({ id: request.jobId, operationId: request.operationId, result: {
+      operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
+      providerRequestId: "mock-receipt", providerModel: request.modelId, finishReason: "stop", httpStatus: 200,
+      usage: { promptTokens: 20, completionTokens: 30, cachedTokens: 0 }, content: JSON.stringify(output),
+      status: "complete", reason: null, ...overrides,
+    } });
+  }
+  return { repo, template, artistId, engine: "template:" + templateId, history, input, service, record, clock };
+}
+
+function exclusions(request, heading) {
+  const line = request.messages[1].content.split("\n").find(value => value.startsWith(heading));
+  assert.ok(line, "请求必须有排除列表");
+  return JSON.parse(line.slice(heading.length));
+}
+
+test("人声统一经过初稿、优化评分、命名，分数低也只评审一次，符号和空行原样保留", t => {
+  const f = setup(t);
+  f.history.accept(f.engine, randomUUID(), ["先前蓝本"]);
+  const input = f.input({ targetScore: 99, maxRewrites: 10 });
+  f.service.start(input);
+  const generate = f.service.claim(input.id);
+  assert.equal(generate.phase, "generate");
+  assert.ok(generate.messages[1].content.startsWith(f.template + "\n\n"));
+  assert.deepEqual(exclusions(generate, referenceHeading), ["先前蓝本"]);
+  const draft = f.record(generate, { style, lyrics: initial, language: "中文", referenceTitles: ["原曲甲"], title: "旧一次取名应忽略" });
+  assert.deepEqual(draft.referenceTitles, ["原曲甲"]);
+  assert.equal(draft.draft.lyrics, initial);
+  assert.equal(draft.versions.length, 0);
+  const review = f.service.claim(input.id);
+  assert.equal(review.phase, "score");
+  assert.ok(review.messages[1].content.includes("[歌词]\n" + initial));
+  const reviewed = f.record(review, { analysis: "保留段落，精简第一句。", lyrics: optimized, score: 67 });
+  assert.equal(reviewed.phase, "title");
+  assert.equal(reviewed.draft.review.score, 67);
+  const naming = f.service.claim(input.id);
+  assert.equal(naming.phase, "title");
+  assert.ok(naming.messages[1].content.includes("[优化后的歌词]\n" + optimized));
+  assert.ok(exclusions(naming, titleHeading).includes("原曲甲"));
+  const done = f.record(naming, { title: "〈旧衣 柔光〉", alternateTitle: "针脚~仍亮" });
+  assert.equal(done.state, "complete");
+  assert.deepEqual(done.versions.map(({ title, alternateTitle, style, lyrics }) =>
+    ({ title, alternateTitle, style, lyrics })), [{ title: "旧衣柔光", alternateTitle: "针脚仍亮", style, lyrics: optimized }]);
+  assert.equal(done.draft.review.analysis, "保留段落，精简第一句。");
+  assert.equal(done.requestLogs.length, 3);
+  assert.deepEqual(f.history.recent(f.engine), ["先前蓝本", "原曲甲"]);
+});
+
+test("不同引擎共用文本配置时，各自使用选定的模板和蓝本历史，评分只接收本首初稿", t => {
+  const f = setup(t, "苦情叙事。请选取一首真实歌曲作为蓝本。");
+  const nextTemplateId = randomUUID();
+  const nextEngine = "template:" + nextTemplateId;
+  const nextTemplate = "请随机选取两首真实歌曲作为蓝本。\n格式示例：《风过旧巷》《檐下灯影》。\n用国风技法写春日庙会。";
+  const nextLyric = "[Verse 1 | 唢呐渐入]\n\n广场上的纸鸢追过鼓点~\n";
+  f.repo.save("promptTemplates", { id: nextTemplateId, name: "国风模板", revision: 1, content: nextTemplate });
+  f.history.accept(f.engine, randomUUID(), ["苦情旧蓝本"]);
+  f.history.accept(nextEngine, randomUUID(), ["国风旧蓝本"]);
+
+  const previous = f.input({ inspiration: "苦情故事设定" });
+  f.service.start(previous);
+  f.record(f.service.claim(previous.id), { style, lyrics: initial, referenceTitles: ["苦情新蓝本"] });
+  f.record(f.service.claim(previous.id), { analysis: "", lyrics: optimized, score: 90 });
+  f.record(f.service.claim(previous.id), { title: "苦情旧歌名", alternateTitle: "另一首旧歌名" });
+
+  const current = f.input({ templateId: nextTemplateId, inspiration: "孩子追纸鸢" });
+  f.service.start(current);
+  const generate = f.service.claim(current.id);
+  const prompt = generate.messages[1].content;
+  assert.ok(prompt.startsWith(nextTemplate + "\n\n"));
+  assert.match(prompt, /孩子追纸鸢/u);
+  assert.match(prompt, /随机选蓝本时跳过仅用于演示的曲名/u);
+  assert.match(prompt, /当前引擎的创作要求为准/u);
+  assert.deepEqual(exclusions(generate, referenceHeading), ["国风旧蓝本"]);
+  assert.doesNotMatch(generate.messages.map(message => message.content).join("\n"), /苦情|旧针脚|箱底压着/u);
+
+  f.record(generate, { style: "锣鼓和唢呐的明快国风", lyrics: nextLyric, referenceTitles: ["国风新曲甲", "国风新曲乙"] });
+  const review = f.service.claim(current.id);
+  assert.match(review.messages[0].content, /只修订本稿/u);
+  assert.ok(review.messages[1].content.includes("[歌词]\n" + nextLyric));
+  assert.ok(review.messages[1].content.includes(nextTemplate));
+  assert.doesNotMatch(review.messages[1].content, /苦情|旧针脚|箱底压着/u);
+});
+
+test("评分核对冻结引擎、风格与本首蓝本题材，明确不符的高分稿也不能进入命名", t => {
+  const f = setup(t, "创作欢快的国风节庆歌曲，选取一首真实歌曲作为蓝本。");
+  const templateId = f.engine.slice(9);
+  const artist = f.repo.get("accountLocalArtists", f.artistId);
+  f.repo.save("accountLocalArtists", { ...artist, defaults: { ...artist.defaults, mood: "艺人默认悲凉" } });
+  f.history.accept(f.engine, randomUUID(), ["历史排除曲"]);
+  const input = f.input({ inspiration: "少年逛庙会" });
+  f.service.start(input);
+  const generation = f.service.claim(input.id);
+  assert.match(generation.messages[1].content, /艺人默认悲凉/u);
+  assert.match(generation.messages[1].content, /只补充引擎未指定的内容/u);
+  const original = "[Verse 1 | 锣鼓]\n灯彩照着赶庙会的人~\n";
+  const theme = "乡亲相聚庆祝新年";
+  f.record(generation, { style: "欢快国风锣鼓", lyrics: original, language: "中文", referenceTitles: ["本轮参考曲"], referenceTheme: theme });
+  f.repo.save("promptTemplates", { id: templateId, revision: 2, name: "测试修改", content: "另一版本的苦情提示" });
+
+  const review = f.service.claim(input.id);
+  for (const text of [f.template, "少年逛庙会", "本轮参考曲", theme, "欢快国风锣鼓", "[歌词]\n" + original, "[本次语种]\n中文"]) {
+    assert.ok(review.messages[1].content.includes(text), text);
+  }
+  assert.doesNotMatch(review.messages[1].content, /历史排除曲|另一版本|艺人默认悲凉/u);
+  const rejected = "[Verse 1]\n苦等归期，只见孤灯\n";
+  const staged = f.record(review, { analysis: "曲风不符", lyrics: rejected, score: 99, styleMatches: false, themeMatches: true });
+  assert.equal(staged.phase, "score");
+  assert.equal(staged.draft.lyrics, original);
+  const retry = f.service.claim(input.id);
+  assert.match(retry.messages[1].content, /本轮更正[\s\S]*styleMatches 和 themeMatches/u);
+  assert.ok(retry.messages[1].content.includes(original));
+  assert.ok(!retry.messages[1].content.includes(rejected));
+  const failed = f.record(retry, { analysis: "主题不符", lyrics: rejected, score: 100, styleMatches: true, themeMatches: false });
+  assert.equal(failed.state, "blocked");
+  assert.equal(failed.reason, "LYRIC_STYLE_OR_THEME_MISMATCH");
+  assert.equal(failed.versions.length, 0);
+});
+
+for (const kind of ["instrumental", "inspiration"]) test(kind + " 直达命名，最终含必填风格，缺省歌词和蓝本", t => {
+  const f = setup(t, "无需使用任何蓝本。请独立生成风格。");
+  const start = kind === "instrumental" ? f.input() : f.input({ mode: "inspiration", artistId: null, templateId: f.engine.slice(9) });
+  if (kind === "instrumental") f.repo.save("accountLocalArtists", {
+    ...f.repo.get("accountLocalArtists", f.artistId), defaults: { voice: "instrumental" },
+  });
+  f.service.start(start);
+  const output = kind === "instrumental"
+    ? { kind: "inspiration", 风格描述: style, language: "", title: "初稿歌名" }
+    : { title: "初稿歌名", alternateTitle: "初稿备选名", styleDescription: style };
+  const first = f.record(f.service.claim(start.id), output);
+  assert.equal(first.phase, "title");
+  assert.equal(Object.hasOwn(first, "referenceTitles"), false);
+  const naming = f.service.claim(start.id);
+  assert.doesNotMatch(naming.messages[1].content, /\[优化后的歌词\]/u);
+  const done = f.record(naming, { title: "风归林", alternateTitle: "骨笛过山" });
+  assert.equal(done.state, "complete");
+  assert.equal(done.versions[0].style, style);
+  assert.equal(Object.hasOwn(done.versions[0], "lyrics"), false);
+  assert.equal(done.requestLogs.length, 2);
+  assert.deepEqual(f.history.recent(f.engine), []);
+});
+
+test("无词回复兼容缺省类型和占位，带词回复仍必须提供有效歌词", () => {
+  for (const lyrics of [undefined, null, "", "  ", "无歌词", "不适用", "N/A"]) {
+    const content = JSON.stringify({ style, lyrics });
+    const noLyrics = readLyricGeneration(content);
+    assert.equal(noLyrics.kind, "inspiration");
+    assert.deepEqual(noLyrics.draft, { style });
+    assert.equal(readLyricGeneration(content, "vocal"), null);
+  }
+  assert.equal(readLyricGeneration(JSON.stringify({ title: "只有标题" }), "instrumental"), null);
+  assert.equal(readLyricGeneration(JSON.stringify({ style, lyrics: initial }), "instrumental"), null);
+  assert.equal(readLyricGeneration(JSON.stringify({ style, lyrics: initial })).draft.lyrics, initial);
+});
+
+test("并行生成时事务复核蓝本，重复回复重做初稿并发送最新窗口", t => {
+  const f = setup(t);
+  const a = f.input(), b = f.input();
+  f.service.start(a);
+  f.service.start(b);
+  const first = f.service.claim(a.id), second = f.service.claim(b.id);
+  assert.deepEqual(exclusions(second, referenceHeading), []);
+  f.record(first, { lyrics: initial, style, referenceTitles: ["Ａ曲"] });
+  const duplicate = f.record(second, { lyrics: optimized, style, referenceTitles: ["A 曲"] });
+  assert.equal(duplicate.phase, "generate");
+  assert.equal(duplicate.draft, undefined);
+  const replacement = f.service.claim(b.id);
+  assert.deepEqual(exclusions(replacement, referenceHeading), ["Ａ曲"]);
+  f.record(replacement, { lyrics: optimized, style, referenceTitles: ["其他蓝本"] });
+  assert.deepEqual(f.history.recent(f.engine), ["Ａ曲", "其他蓝本"]);
+});
+
+test("第501次创作收到前500首蓝本，入账后第一个才释放", t => {
+  const f = setup(t);
+  for (let index = 1; index <= 500; index++)
+    assert.equal(f.history.accept(f.engine, "fixture-" + index, ["曲" + index]), true);
+  const input = f.input();
+  f.service.start(input);
+  const request = f.service.claim(input.id);
+  const previous = exclusions(request, referenceHeading);
+  assert.equal(previous.length, 500);
+  assert.equal(previous[0], "曲1");
+  f.record(request, { lyrics: initial, style, referenceTitles: ["曲501"] });
+  assert.deepEqual(f.history.recent(f.engine), [...previous.slice(1), "曲501"]);
+  assert.equal(f.history.accept(f.engine, "next-fixture", ["曲1"]), true);
+});
+
+test("命名前发送历史歌名，只补撞名字段并保留最终歌词", t => {
+  const f = setup(t, "直接原创。");
+  const first = f.input(), second = f.input();
+  for (const input of [first, second]) {
+    f.service.start(input);
+    f.record(f.service.claim(input.id), { style, lyrics: initial });
+    f.record(f.service.claim(input.id), { analysis: "", lyrics: optimized, score: 88 });
+  }
+  f.record(f.service.claim(first.id), { title: "雪夜回家", alternateTitle: "寒窗等候" });
+  const naming = f.service.claim(second.id);
+  assert.deepEqual(exclusions(naming, titleHeading).sort(), ["寒窗等候", "雪夜回家"].sort());
+  const partial = f.record(naming, { title: "雪 夜回家", alternateTitle: "钟声绕城" });
+  assert.equal(partial.phase, "title");
+  assert.equal(partial.draft.lyrics, optimized);
+  const repair = f.service.claim(second.id);
+  assert.match(repair.messages[1].content, /保留的歌名：.*钟声绕城/u);
+  const done = f.record(repair, { title: "长街等信", alternateTitle: "模型误改已保留名称" });
+  assert.equal(done.versions[0].title, "长街等信");
+  assert.equal(done.versions[0].alternateTitle, "钟声绕城");
+  assert.equal(done.versions[0].lyrics, optimized);
+  assert.equal(done.titleRepaired, true);
+});
+
+test("命名排除最近500首的两个歌名，且不会覆盖并行任务刚确认的名称", t => {
+  const f = setup(t, "直接原创。");
+  f.repo.transaction(() => {
+    for (let index = 1; index <= 501; index++) {
+      const id = randomUUID(), time = new Date(index * 1000).toISOString();
+      f.repo.save("lyricJobs", { id, promptEngineId: f.engine, createdAt: time, titleRecordedAt: time, state: "complete",
+        versions: [{ id, title: "历史歌甲" + index, alternateTitle: "历史歌乙" + index, style, review: null }] });
+    }
+  });
+  const first = f.input(), second = f.input();
+  for (const input of [first, second]) {
+    f.service.start(input);
+    f.record(f.service.claim(input.id), { style, lyrics: initial });
+    f.record(f.service.claim(input.id), { analysis: "", lyrics: optimized, score: 99 });
+  }
+  const a = f.service.claim(first.id), b = f.service.claim(second.id);
+  const names = exclusions(a, titleHeading);
+  assert.equal(names.length, 1000);
+  assert.ok(names.includes("历史歌乙501"));
+  assert.ok(names.includes("历史歌甲2"));
+  assert.ok(!names.includes("历史歌甲1"));
+  f.record(a, { title: "独立新标题", alternateTitle: "原稿亮灯时" });
+  const conflict = f.record(b, { title: "独立新标题", alternateTitle: "画梦成笺" });
+  assert.equal(conflict.state, "ready");
+  const retry = f.service.claim(second.id);
+  assert.ok(exclusions(retry, titleHeading).includes("独立新标题"));
+  const done = f.record(retry, { title: "曾写那一夜" });
+  assert.equal(done.versions[0].alternateTitle, "画梦成笺");
+});
+
+test("可用歌名保留，非法 Windows 文件名或超长歌名只重取命名阶段", t => {
+  const f = setup(t, "直接原创。");
+  const start = f.input({ mode: "inspiration", artistId: null });
+  f.service.start(start);
+  f.record(f.service.claim(start.id), { style });
+  for (const title of ["COM1", "夜".repeat(41), "《🎵！？》"]) {
+    const result = f.record(f.service.claim(start.id), { title, alternateTitle: "灯火长夜" });
+    assert.equal(result.phase, "title");
+    assert.equal(result.versions.length, 0);
+  }
+  assert.equal(f.service.read(start.id).reason, "LYRIC_TITLE_DUPLICATE_EXHAUSTED");
+  const resumed = f.service.retryTitle({ id: start.id, consent: true });
+  assert.equal(resumed.state, "ready");
+  const done = f.record(f.service.claim(start.id), { title: "后巷来信" });
+  assert.equal(done.versions[0].alternateTitle, "灯火长夜");
+});
+
+test("历史成稿仍可读，旧待发稿和新在途请求重启后不重发", t => {
+  const f = setup(t, "直接原创。");
+  const current = f.input();
+  const pending = f.service.start(current);
+  f.repo.save("lyricJobs", { ...pending, id: randomUUID(), pipelineVersion: undefined, phase: "rewrite" });
+  const oldReady = f.repo.all("lyricJobs").find(job => job.pipelineVersion === undefined);
+  const oldComplete = f.repo.save("inspirationJobs", { ...pending, kind: "inspiration", id: randomUUID(), pipelineVersion: undefined,
+    state: "complete", inspirationResult: { id: randomUUID(), title: "旧歌名", alternateTitle: "旧曲名", inspiration: "旧灵感", review: null } });
+  const sent = f.service.claim(current.id);
+  const recovered = new LyricWritingService(f.repo, f.clock);
+  assert.deepEqual(recovered.ready(), []);
+  assert.equal(recovered.read(oldReady.id).reason, "LYRIC_PIPELINE_RESTART_REQUIRED");
+  assert.equal(recovered.read(oldComplete.id).inspirationResult.inspiration, "旧灵感");
+  const unknown = recovered.read(current.id);
+  assert.equal(unknown.state, "unknown");
+  assert.equal(unknown.operationId, sent.operationId);
+  assert.equal(unknown.requestLogs[0].status, "unknown");
+  assert.throws(() => f.record(sent, { style, lyrics: initial }, {}, recovered), /LYRIC_OPERATION_SCOPE/u);
+});

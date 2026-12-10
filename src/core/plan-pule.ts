@@ -12,11 +12,11 @@ import {planPuleAttempt,planPuleAssetProgress,planPuleAudioLimit,planPuleAudioPa
   withinPuleSubmissionWindow,type PlanPuleCustomDraft,type PlanPuleReceipt,type PlanPuleRetention,type PlanPuleTask} from '../shared/plan-pule';
 import {parseDraft} from '../shared/creation';
 import {cleanPuleGeneratedText,isStructuredLyricsFormat,normalizedLyricsFormat,puleLyricsSchema,structuredLyricsFormat,textareaValue} from '../shared/pule-browser';
-import type {PuleStep} from '../shared/pule-browser';
-import {PuleStepSchema} from '../shared/pule-browser';
+import type {PuleStep,PuleVersion} from '../shared/pule-browser';
+import {PuleStepSchema,sunoWavIdentityMissing} from '../shared/pule-browser';
 import {workVersionTitle} from '../shared/work-versions';
 import {creationWorkFields} from './creation-tasks';
-import {planMusicLyricsFormatKey,planMusicUsesLyricInput,workflowCreationDraft,workflowKeepsBothRecordings} from './plan-workflow';
+import {planMusicLyricsFormatKey,planMusicUsesLyricInput,sunoSensitiveContentRejected,workflowCreationDraft,workflowKeepsBothRecordings} from './plan-workflow';
 import {browserMusicProviders,workflowBrowserMusic} from '../shared/plan-workflow-fields';
 
 const scenes=[
@@ -52,11 +52,13 @@ function makeBrief(run:PlanCenterRun,item:PlanCenterItem) {
 const usesPuleRunner=(run:PlanCenterRun)=>['pule_prompt','creation','workflow'].includes(run.snapshot.material.source)||run.snapshot.songType==='instrumental';
 
 const recoveryScope=planPuleAttempt.extend({stage:z.literal('music_submit')});
+type BrowserRecovery={scope:z.infer<typeof recoveryScope>;check:number;browser:{accountId:string;match:{title:string;beforeSongIds:string[]}|null}};
 const recoveryBackoff=[5000,30000,120000,300000];
 const browserRecoveryBackoff=[5000,25000,60000,120000];
 const finishedBrowserRuns=new Set(['completed','stopped','failed']);
 const musicAssetScope=planPuleScope.extend({stage:z.literal('music_assets')});
 const musicAssetAttempt=planPuleAttempt.extend({stage:z.literal('music_assets')});
+const sunoWavImportScope=z.strictObject({attemptId:z.string().min(1).max(500)});
 const assetWaitLimit=20*60_000;
 const assetQueryErrorLimit=5;
 const assetClaimFailures=new Set(['PROFILE_REVISION_CHANGED','MUSIC_RECEIPT_INVALID','MUSIC_GRANT_REQUIRED',
@@ -80,9 +82,18 @@ function readSubmissionLyricsFormat(repo:Studio['repo'],attemptId:string) {
   return isStructuredLyricsFormat(format)?format:undefined;
 }
 
+function readyForSunoContentRetry(next:{stage:string;state:string}|null,previous?:PlanCenterStageAttempt) {
+  return next?.stage==='music_submit'&&next.state==='ready'&&previous?.stage==='music_submit'&&
+    previous.state==='failed'&&previous.reason===sunoSensitiveContentRejected;
+}
+
 function submissionDraft(run:PlanCenterRun,item:PlanCenterItem,lyricsFormat:ReturnType<typeof readSubmissionLyricsFormat>) {
   const plan=run.snapshot,configured=workflowBrowserMusic(plan.workflow);
-  const inputDraft=workflowCreationDraft(run,item,!!lyricsFormat);
+  const fromDoubao=!!plan.workflow?.doubaoLyrics;
+  const fromLyricPipeline=item.material?.lyricPipelineVersion===1;
+  const preserveStyle=fromDoubao||fromLyricPipeline;
+  lyricsFormat ??= fromLyricPipeline ? structuredLyricsFormat : undefined;
+  const inputDraft=workflowCreationDraft(run,item,!!lyricsFormat || fromDoubao);
   if(!inputDraft)return;
   const sunoTextMode=configured?.provider==='suno_cn'&&configured.creationMode==='text';
   const inspirationSource=configured?.inputs.style??configured?.inputs.inspiration;
@@ -92,9 +103,9 @@ function submissionDraft(run:PlanCenterRun,item:PlanCenterItem,lyricsFormat:Retu
     style:item.material?.musicPrompt,
     lyrics:item.material?.lyrics,
   }[inspirationSource]:undefined;
-  const rawLyricInspiration=lyricsFormat===structuredLyricsFormat&&inspirationSource==='lyrics';
-  const inspiration=typeof inspirationValue!=='string'?'':
-    rawLyricInspiration?inspirationValue:cleanPuleGeneratedText(inspirationValue);
+  const rawLyricInspiration=inspirationSource==='lyrics'&&(fromLyricPipeline||lyricsFormat===structuredLyricsFormat);
+  const rawInspiration=rawLyricInspiration||fromDoubao||(fromLyricPipeline&&inspirationSource==='style');
+  const inspiration=typeof inspirationValue!=='string'?'':rawInspiration?inspirationValue:cleanPuleGeneratedText(inspirationValue);
   if(sunoTextMode&&(!inspiration.trim()||Array.from(inspiration).length>1000||
       rawLyricInspiration&&!puleLyricsSchema.safeParse(inspiration).success))
     throw Error('WORKFLOW_SUNO_CN_INSPIRATION_INVALID',{cause:rawLyricInspiration?invalidLyricInspiration:undefined});
@@ -102,9 +113,10 @@ function submissionDraft(run:PlanCenterRun,item:PlanCenterItem,lyricsFormat:Retu
     ...inputDraft,
     title:cleanPuleGeneratedText(inputDraft.title),
     ...(inputDraft.alternateTitle?{alternateTitle:cleanPuleGeneratedText(inputDraft.alternateTitle)}:{}),
-    lyrics:lyricsFormat===normalizedLyricsFormat?textareaValue(inputDraft.lyrics):
+    lyrics:fromDoubao ? inputDraft.lyrics : lyricsFormat===normalizedLyricsFormat?textareaValue(inputDraft.lyrics):
       lyricsFormat?(configured?puleLyricsSchema.parse(inputDraft.lyrics):inputDraft.lyrics):cleanPuleGeneratedText(inputDraft.lyrics),
-    style:cleanPuleGeneratedText(inputDraft.style),
+    style:preserveStyle ? inputDraft.style : cleanPuleGeneratedText(inputDraft.style),
+    ...(preserveStyle && {preserveStyle:true}),
     ...(configured?.provider==='suno_cn'?{creationMode:configured.creationMode,
       ...(sunoTextMode?{inspiration}:{})}:{}),
     instrumental:plan.songType==='instrumental',duration:Math.min(360,Number(plan.artistSnapshot?.defaults?.duration??180)),
@@ -169,16 +181,18 @@ function takeRecovery(s:Studio,browserOnly:boolean) {
 
 function recordBrowserRecovery(s:Studio,raw:unknown){
   const input=recoveryScope.extend({
-    check:z.number().int().min(0).max(browserRecoveryBackoff.length-1),
+    check:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),allowStopped:z.boolean().default(false),
     outcome:z.enum(['found','missing_baseline',...puleBrowserLookupStates]),
     songIds:puleBrowserSongPair.optional(),
   }).parse(raw);
   return s.repo.transaction(()=>{
     const service=s.planCenterService(),store=new CenterStore(s.repo);
     const run=store.get('run',input.runId), attempt=store.get('stage',input.attemptId);
-    if(!run||run.stopRequested||finishedBrowserRuns.has(run.state)||workflowBrowserMusic(run.snapshot.workflow)?.provider!=='yourmusic'||
+    const stoppedReview=input.allowStopped&&run?.state==='stopped'&&run.stopRequested;
+    if(!run||run.stopRequested&&!stoppedReview||finishedBrowserRuns.has(run.state)&&!stoppedReview||
+        workflowBrowserMusic(run.snapshot.workflow)?.provider!=='yourmusic'||
         attempt?.runId!==input.runId||attempt.itemId!==input.itemId||attempt.stage!==input.stage||
-        attempt.state!=='unknown'||attempt.result?.browserRecoveryExhausted||recoveryChecks(attempt.result)!==input.check)
+        attempt.state!=='unknown'||attempt.result?.browserRecoveryExhausted&&!stoppedReview||recoveryChecks(attempt.result)!==input.check)
       throw Error('RECONCILE_NOT_REQUIRED');
     const before=puleBrowserBeforeSongIds.safeParse(attempt.result?.beforeSongIds);
     const note=(outcome:keyof typeof browserRecoveryReasons)=>{
@@ -199,6 +213,22 @@ function recordBrowserRecovery(s:Studio,raw:unknown){
       reason:attempt.result?.browserError,evidenceId:trackingId});
     return recovered;
   });
+}
+
+function prepareStoppedBrowserRecovery(s:Studio,raw:unknown):BrowserRecovery{
+  if(s.mode!=='production')throw Error('PRODUCTION_REQUIRED');
+  const {attemptId}=z.strictObject({attemptId:z.string().min(1).max(500)}).parse(raw);
+  const rows=s.planCenterService().list();
+  const attempt=rows.stageAttempts.find(row=>row.id===attemptId&&row.stage==='music_submit'&&row.state==='unknown');
+  const run=rows.runs.find(row=>row.id===attempt?.runId),item=rows.items.find(row=>row.id===attempt?.itemId&&row.runId===run?.id);
+  const browser=workflowBrowserMusic(run?.snapshot.workflow);
+  if(!attempt||!run||!item||run.state!=='stopped'||!run.stopRequested||browser?.provider!=='yourmusic'||
+      !browser.accountId)
+    throw Error('RECONCILE_NOT_REQUIRED');
+  const before=puleBrowserBeforeSongIds.safeParse(attempt.result?.beforeSongIds);
+  const draft=before.success?recoveryDraft(s.repo,run,item,attempt.id):undefined;
+  return {scope:stageRecoveryScope(attempt),check:recoveryChecks(attempt.result),browser:{accountId:browser.accountId,
+    match:before.success&&draft?{title:draft.title,beforeSongIds:before.data}:null}};
 }
 
 function recordRecovery(s:Studio,raw:unknown){
@@ -262,7 +292,8 @@ function planTask(s:Studio,scope:PlanPuleTask) {
   }
   const next=service.next({runId:run.id,itemId:item.id});
   const stages=store.stagesForRunItem(run.id,item.id);
-  const attempt=stages.filter(row=>row.stage===scope.stage).at(-1);
+  const latest=stages.findLast(row=>row.stage===scope.stage);
+  const attempt=readyForSunoContentRetry(next,latest)?undefined:latest;
   const original=stages.find(row=>row.stage==='music_submit'&&row.state==='succeeded');
   const instrumental=plan.songType==='instrumental';
   const defaults=plan.artistSnapshot?.defaults;
@@ -298,7 +329,7 @@ function planTask(s:Studio,scope:PlanPuleTask) {
     ? workflowKeepsBothRecordings(plan) ? {kind:'pair'}
       : {kind:'single',preferredIndex:parseInt(digest(item.id).slice(0,2),16)%2===0?0:1}
     : undefined;
-  return {service,store,run,item,next,attempt,brief,receipt,draft,custom,retention,browser,lyricsFormat,
+  return {service,store,run,item,next,attempt,original,brief,receipt,draft,custom,retention,browser,lyricsFormat,
     profileId:music.profileId,profileRevision:music.profileRevision,modelId:music.modelId};
 }
 
@@ -350,6 +381,22 @@ function currentAssetAttempt(s:Studio,scope:z.infer<typeof musicAssetScope>,atte
   const attempt=new CenterStore(s.repo).get('stage',next.attemptId);
   if(attempt?.runId===scope.runId&&attempt.itemId===scope.itemId&&attempt.stage===scope.stage&&
       ['dispatching','waiting'].includes(attempt.state))return attempt;
+}
+
+function manualSunoWavTask(s:Studio,attemptId:string) {
+  const failed=new CenterStore(s.repo).get('stage',attemptId);
+  if(failed?.stage!=='music_assets'||failed.state!=='failed'||failed.reason!==sunoWavIdentityMissing)
+    throw Error('SUNO_CN_WAV_IMPORT_SCOPE');
+  const scope={runId:failed.runId,itemId:failed.itemId,stage:'music_assets' as const};
+  const task=planTask(s,scope),receipt=readSunoBrowserReceipt(task.receipt),draft=task.custom;
+  if(task.run.stopRequested||task.next?.attemptId!==attemptId||task.attempt?.id!==attemptId||
+      task.browser?.provider!=='suno_cn'||!draft||!receipt||receipt.sunoRows)
+    throw Error('SUNO_CN_WAV_IMPORT_SCOPE');
+  const versions:readonly PuleVersion[]=task.retention?.kind==='single'
+    ?[task.retention.preferredIndex===0?'A':'B']:['A','B'];
+  const missing=versions.filter(version=>!receipt.sunoWavs?.sha256[version==='A'?0:1]);
+  if(!missing.length)throw Error('SUNO_CN_WAV_IMPORT_SCOPE');
+  return {scope,receipt,missing,titles:missing.map(version=>workVersionTitle(draft,version==='A'?'audio_A':'audio_B'))};
 }
 
 async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.infer<typeof planSongs>}) {
@@ -435,6 +482,8 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
   if(action==='takeRecovery')return takeRecovery(s,z.strictObject({browserOnly:z.boolean().default(false)}).parse(raw).browserOnly);
   if(action==='recordRecovery')return recordRecovery(s,raw);
   if(action==='recordBrowserRecovery')return recordBrowserRecovery(s,raw);
+  if(action==='prepareStoppedBrowserRecovery')return prepareStoppedBrowserRecovery(s,raw);
+  if(action==='recordStoppedBrowserRecovery')return recordBrowserRecovery(s,{...(raw as object),allowStopped:true});
   const service=s.planCenterService();
   if(action==='list'){
     z.strictObject({}).parse(raw);
@@ -457,12 +506,13 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
     }
     for(const run of runs){
       const submits=submitsByRun.get(run.id);
-      const unresolved=submits&&[...submits.values()].some(row=>['unknown','failed'].includes(row.state));
+      const unresolved=submits?[...submits.values()].filter(row=>['unknown','failed'].includes(row.state)).length:0;
       for(const item of itemsByRun.get(run.id)??[]){
         const next=service.next({runId:run.id,itemId:item.id});
         if(!next)continue;
         const submit=submits?.get(item.id);
-        if(next.stage==='music_submit'&&(next.state==='ready'&&!unresolved||
+        const canSubmit=next.state==='ready'&&(!unresolved||unresolved===1&&readyForSunoContentRetry(next,submit));
+        if(next.stage==='music_submit'&&(canSubmit||
           next.state==='dispatching'&&submit?.state==='dispatching'&&submit.ordinal>1))
           tasks.push({runId:run.id,itemId:item.id,stage:'music_submit'});
         if(next.stage==='music_assets'&&['ready','waiting','dispatching'].includes(next.state)){
@@ -620,6 +670,25 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
         evidenceId:receipt.trackingId,result:receipt});
     });
   }
+  if(action==='prepareManualSunoWav')return manualSunoWavTask(s,sunoWavImportScope.parse(raw).attemptId);
+  if(action==='resumeManualSunoWav'){
+    const input=sunoWavImportScope.extend({receipt:planPuleReceipt}).parse(raw);
+    return s.repo.transaction(()=>{
+      const {scope,receipt,missing}=manualSunoWavTask(s,input.attemptId);
+      const incoming=readSunoBrowserReceipt(input.receipt);
+      const hashes=incoming?.sunoWavs?.sha256;
+      const verified=receipt.sunoWavs?.sha256??[null,null];
+      if(!incoming||incoming.sunoRows||!hashes||hashes[0]&&hashes[0]===hashes[1]||
+          hashes.some((hash,index)=>missing.includes(index===0?'A':'B')?!hash:hash!==verified[index]))
+        throw Error('SUNO_CN_WAV_IMPORT_SCOPE');
+      const saved=mergeSunoBrowserReceipt(receipt,incoming);
+      const attempt=service.retry({attemptId:input.attemptId},true);
+      const resumed=service.record({attemptId:attempt.id,status:'waiting',reason:'MUSIC_ASSETS_CHECKING',
+        externalTaskId:saved.trackingId,evidenceId:saved.trackingId,result:saved});
+      s.repo.audit('planCenter.sunoOriginalWav.imported',attempt.id,{runId:scope.runId,versions:missing});
+      return resumed;
+    });
+  }
   if(action==='assets'){
     const input=planPuleAttempt.extend({songs:planSongs}).parse(raw);
     return saveSong(s,input);
@@ -643,8 +712,10 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
         if(!suno&&receipt.sunoWavs)throw Error('MUSIC_RECEIPT_INVALID');
         if(task.browser)assertNewBrowserReceipt(task,receipt);
       }
+      const browserError=input.browserError??(suno&&input.stage==='music_assets'&&input.reason===sunoWavIdentityMissing&&
+        task.original?.reason!==sunoWavIdentityMissing?task.original?.reason:undefined);
       return service.record({attemptId:input.attemptId,status:input.status,reason:input.reason,
-        ...(input.browserError&&!receipt?{result:{...task.attempt.result,browserError:input.browserError}}:{}),
+        ...(browserError&&!receipt?{result:{...task.attempt.result,browserError}}:{}),
         ...(receipt?{externalTaskId:receipt.trackingId,evidenceId:receipt.trackingId,result:receipt}:{})});
     });
   }

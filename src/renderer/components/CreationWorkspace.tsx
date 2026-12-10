@@ -153,7 +153,7 @@ export default function CreationWorkspace({ draft, update, selection, onOpenWork
     setOpeningPublish(true);
     try {
       await setPublishSelection?.({ workIds: selectedIds, targets: [], accountOverrides: publishSelection?.accountOverrides ?? {} });
-      go("accounts", "diagnostics");
+      go("publish-preparation");
     } catch (error) {
       notify(error instanceof Error ? error.message : "无法保存所选作品");
     } finally {
@@ -186,9 +186,19 @@ export default function CreationWorkspace({ draft, update, selection, onOpenWork
         if (mounted && taskListVersion.current === version && !isRendererQueryCancelled(error)) setTaskLoadFailed(true);
       } finally { reading = false; }
     };
-    void syncTasks();
-    const timer = setInterval(() => void syncTasks(), 4000);
-    return () => { mounted = false; clearInterval(timer); };
+    if (document.visibilityState !== "hidden") void syncTasks();
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "hidden") void syncTasks();
+    }, 4000);
+    const onVisibility = () => {
+      if (document.visibilityState !== "hidden") void syncTasks();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [data.mode]);
 
   const submit = async (event: React.FormEvent) => {

@@ -5,27 +5,43 @@ import { accountSupportsTarget, type PlatformAccount } from "../../shared/platfo
 import { platformTargets } from "../../shared/platform-config";
 import { useCenterQuery } from "../use-center-query";
 import { useWorksByIds } from "../use-works";
-import { useSeries } from "../use-series";
+import { useSeriesPage, type SeriesItem } from "../use-series";
+
+function SeriesWorkTitles({ workIds }: { workIds: string[] }) {
+  const query = useWorksByIds(workIds ?? []);
+  const names = new Map<string, string>((query.value ?? []).map((work: { id: string; title: string }) => [work.id, work.title]));
+  return <p>{query.loading ? "正在读取作品…" : query.error
+    ? <><span role="alert">读取作品失败</span> <button type="button" onClick={() => void query.refresh()}>重试</button></>
+    : workIds.map(id => names.get(id)).filter(Boolean).join(" → ")}</p>;
+}
+
+function SeriesRow({ item }: { item: SeriesItem }) {
+  const [open, setOpen] = useState(false);
+  return <details className="row" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary><b>{item.title}</b> <Badge>{item.workIds.length} 首</Badge></summary>
+    {open && <div>{item.story && <small>{item.story}</small>}<SeriesWorkTitles workIds={item.workIds} /></div>}
+  </details>;
+}
 export default function Overview() {
   const { data, go, call, selected } = useStudio();
   const [seriesTitle, setSeriesTitle] = useState("");
   const [seriesStory, setSeriesStory] = useState("");
   const [savingSeries, setSavingSeries] = useState(false);
   const [seriesError, setSeriesError] = useState("");
+  const [managingSeries, setManagingSeries] = useState(false);
   const loadWorkSummary = useCallback(() => call("works.summary", {}, { refreshSnapshot: false }), [call]);
   const summaryQuery = useCenterQuery(loadWorkSummary, {
     key: `works.summary:${data.mode}:${data.revisionToken ?? ""}`, interval: 0,
   });
-  const seriesQuery = useSeries();
-  const series = seriesQuery.value ?? [];
+  const seriesQuery = useSeriesPage();
+  const series = seriesQuery.items;
   const loadExceptionSummary = useCallback(() => call("exceptions.summary", {}, { refreshSnapshot: false }), [call]);
   const exceptionsQuery = useCenterQuery(loadExceptionSummary, {
     key: `exceptions.summary:${data.mode}:${data.revisionToken ?? ""}`, interval: 0,
   });
   const exceptions = exceptionsQuery.value ?? { total: 0, recent: [] };
   const summary = summaryQuery.value ?? { total: 0, audioA: 0, recent: [] };
-  const seriesWorkIds = series.flatMap((item: { workIds: string[] }) => item.workIds ?? []);
-  const selectedWorksQuery = useWorksByIds([...(selected ?? []), ...seriesWorkIds]);
+  const selectedWorksQuery = useWorksByIds(selected ?? []);
   const workTitles = new Map<string, string>((selectedWorksQuery.value ?? [])
     .map((work: { id: string; title: string }) => [work.id, work.title]));
   const recentWorks = [...summary.recent].reverse();
@@ -114,15 +130,16 @@ export default function Overview() {
         </div>
         <div className="series-art">雨</div>
       </section>
-      <details className="panel">
+      <details className="panel" onToggle={event => setManagingSeries(event.currentTarget.open)}>
         <summary>管理系列</summary>
-        {series.map((item: { id: string; title: string; story?: string; workIds: string[] }) => (
-          <div className="row" key={item.id}>
-            <div><b>{item.title}</b>{item.story && <small>{item.story}</small>}
-              <p>{item.workIds.map(id => workTitles.get(id)).filter(Boolean).join(" → ")}</p></div>
-            <Badge>{item.workIds.length} 首</Badge>
-          </div>
-        ))}
+        {managingSeries && <>
+          {series.map(item => <SeriesRow item={item} key={item.id} />)}
+          {seriesQuery.loading && <p>正在读取系列…</p>}
+          {seriesQuery.error && <p role="alert">读取系列失败 <button type="button" onClick={() => void seriesQuery.refresh()}>重试</button></p>}
+          {seriesQuery.loadMoreError && <p role="alert">加载更多系列失败 <button type="button" onClick={() => void seriesQuery.loadMore()}>重试</button></p>}
+          {seriesQuery.hasMore && <button type="button" disabled={seriesQuery.loadingMore}
+            onClick={() => void seriesQuery.loadMore()}>{seriesQuery.loadingMore ? "正在加载…" : "加载更多系列"}</button>}
+        </>}
         <form onSubmit={event => void saveSeries(event)}>
           <div className="form-grid">
             <label>新系列 / 专辑名<input value={seriesTitle} required onChange={event => setSeriesTitle(event.target.value)} /></label>

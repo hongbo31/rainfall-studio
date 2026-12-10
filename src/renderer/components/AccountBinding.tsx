@@ -64,6 +64,7 @@ export default function AccountBinding({
         if (epoch === scopeEpoch.current) setError("身份状态读取失败");
       });
     const status = async (automatic = false) => {
+      if (document.visibilityState === "hidden") return;
       try {
         const r = await scheduleRendererQuery("tmeAiPrepare.browserStatus", () => window.rainfall.tmeAiPrepare("browserStatus", {}), automatic).promise;
         if (epoch === scopeEpoch.current)
@@ -77,9 +78,14 @@ export default function AccountBinding({
     const timer = supported
       ? setInterval(() => void status(true), 5000)
       : undefined;
+    const onVisible = () => {
+      if (supported && document.visibilityState !== "hidden") void status(true);
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       scopeEpoch.current++;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [artistId, accountId]);
   const act = async (action: string, input: any) => {

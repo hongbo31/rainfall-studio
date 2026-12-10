@@ -2,14 +2,22 @@ import React,{useEffect,useState} from 'react';
 import {manualCoverPrices,paidCoverModelId,supportsManualCover} from '../../shared/api-profiles';
 import {useStudioRequest} from '../context';
 export default function CoverInbox({workId,itemId,requestId,disabled}:{workId:string;itemId:string;requestId?:string;disabled:boolean}){
- const call=useStudioRequest();const [state,setState]=useState<any>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
- useEffect(()=>{let active=true;setState(null);setError('');const read=(automatic=false)=>void call('cover.inboxStatus',{workId},automatic?'automatic':'interactive').then(rows=>{
+ const call=useStudioRequest();const [state,setState]=useState<any>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[open,setOpen]=useState(false);
+ const firstRead=React.useRef(false);
+ useEffect(()=>{firstRead.current=false;setState(null);setError('');setOpen(false);},[workId,itemId,requestId,call]);
+ useEffect(()=>{let active=true;const read=(automatic=false)=>void call('cover.inboxStatus',{workId},automatic?'automatic':'interactive').then(rows=>{
   if(!active)return;
   const entries=rows.filter((row:any)=>!row.manualGeneration&&!row.variant&&row.state!=='superseded');
   const scoped=requestId?entries.find((row:any)=>row.planItemId===itemId&&row.requestId===requestId):
    entries.findLast((row:any)=>row.planItemId===itemId)??entries.findLast((row:any)=>!row.planItemId);
   setState(scoped??null);
- }).catch(()=>{});read();const timer=setInterval(()=>read(true),5000);return()=>{active=false;clearInterval(timer)};},[workId,itemId,requestId,call]);
+ }).catch(()=>{});
+  if(document.visibilityState!=="hidden"&&(!firstRead.current||open)){firstRead.current=true;read();}
+  const timer=setInterval(()=>{if(document.visibilityState!=="hidden")read(true);},open?5000:30000);
+  const onVisible=()=>{if(document.visibilityState!=="hidden"){firstRead.current=true;read(true);}};
+  document.addEventListener("visibilitychange",onVisible);
+  return()=>{active=false;clearInterval(timer);document.removeEventListener("visibilitychange",onVisible)};
+ },[workId,itemId,requestId,call,open]);
  const paidRetry = paidCoverModelId(state?.modelId);
  const retryProvider = state?.provider==='doubao_image'?'豆包':'智谱';
  const generationError: Record<string,string> = {
@@ -52,7 +60,7 @@ export default function CoverInbox({workId,itemId,requestId,disabled}:{workId:st
  const status=state?.state==='received'?'封面已匹配':state?.state==='superseded'?'已换用新目录':
   generation==='dispatching'||generation==='downloaded'?'正在生成或导入封面':
   generation==='unknown'?'生成结果待核对，可导入封面':generation==='failed'?'出图失败，可导入封面':'等待图片';
- return <details>
+ return <details onToggle={event=>setOpen(event.currentTarget.open)}>
  <summary>导入专属封面{addressRejected?' · 封面网络地址校验失败':generation==='unknown'?' · 生成结果待核对':generation==='failed'?' · 出图失败':''}</summary>
  <div className="cover-inbox">
  {canRetry&&<button type="button" disabled={disabled||busy} onClick={()=>void retry()}>

@@ -104,14 +104,20 @@ export class DotDeliveryStore {
   receipts(): DotDeliveryReceipt[] {
     return this.repo
       .settingsByPrefix(receiptPrefix)
-      .filter(
-        (row) =>
-          row.channelId === this.channel.id &&
-          row.workspaceId === this.channel.workspaceId &&
-          row.receipt &&
-          row.id === this.receiptKey(row.receipt.deliveryId),
-      )
+      .filter(row => this.isChannelReceipt(row))
       .map((row) => row.receipt);
+  }
+  private isChannelReceipt(row: Row) {
+    return row.channelId === this.channel.id && row.workspaceId === this.channel.workspaceId &&
+      row.receipt && InboxId.safeParse(row.receipt.deliveryId).success && row.id === this.receiptKey(row.receipt.deliveryId);
+  }
+  receiptScanEndRowId() {
+    return this.repo.dotDeliveryReceiptScanEndRowId();
+  }
+  receiptPage(afterRowId: number, throughRowId: number, limit: number) {
+    const rows = this.repo.dotDeliveryReceiptRows(this.channel.id, this.channel.workspaceId, afterRowId, throughRowId, limit);
+    return { receipts: rows.flatMap(({ row }) => this.isChannelReceipt(row) ? [row.receipt as DotDeliveryReceipt] : []),
+      nextRowId: rows.length === limit ? rows.at(-1)!.rowId : throughRowId };
   }
   /** Call before installing media, and again inside commit. Incoming claims never grant output scope. */
   validatePackage(manifest: DeliveryManifest, raw: unknown) {

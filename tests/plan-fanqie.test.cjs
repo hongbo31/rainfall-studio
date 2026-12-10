@@ -55,6 +55,13 @@ test('manual publisher lock prevents scheduled claims for the same account',asyn
  const h=harness();h.upload.status=()=>({busy:true});await createPlanFanqiePublisher({rpc:h.rpc,upload:h.upload,available:()=>true,generation:()=>h.epoch}).pump();
  assert(!h.calls.includes('claim'));assert.equal(h.writes,0);
 });
+test('scheduled publisher checks the in-memory busy state without reading upload history',async()=>{
+ const h=harness();h.upload.status=()=>assert.fail('status would synchronously scan upload job files');h.upload.isBusy=()=>false;
+ const publisher=createPlanFanqiePublisher({rpc:h.rpc,upload:h.upload,available:()=>true,generation:()=>h.epoch});
+ await publisher.pump();await publisher.pump();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(h.writes,2,JSON.stringify({jobs:h.jobs,calls:h.calls}));
+});
 test('concurrent timer ticks share a single publisher and do not double claim',async()=>{
  const h=harness(),p=createPlanFanqiePublisher({rpc:h.rpc,upload:h.upload,available:()=>true,generation:()=>h.epoch});
  await Promise.all([p.pump(),p.pump()]);assert.equal(h.writes,2);

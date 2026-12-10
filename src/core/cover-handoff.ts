@@ -6,6 +6,7 @@ import sharp from "sharp";
 import type { Studio } from "./studio";
 import { hash } from "./database";
 import { assertVersionCover, digest } from "./assets";
+import { importManagedCover } from "./managed-asset-import";
 import { inboxHash } from "./inbox/service";
 import {assertPlanCoverWork} from './plan-cover-work';
 import {CenterStore} from './plan-center/storage';
@@ -19,8 +20,25 @@ import {
   coverResolutionSchema,
   coverAssetRole,
   songCoverPrompt, recordingCoverPrompt,
-  type CoverVariant,
+  type CoverFallback, type CoverVariant,
 } from "../shared/cover-handoff";
+
+type GeneratedCover = { model: string; sha256: string; fallback?: CoverFallback };
+type CoverImageInfo = { width?: number; height?: number; format?: string; pages?: number };
+type CoverInboxImageOptions = {
+  checkpoint?: <T>(step: () => T) => Promise<T>;
+  isCurrent?: () => boolean;
+  expectedSourceStamp?: string;
+  beforeReceive?: (sha256: string) => void;
+  select?: boolean;
+  afterReceive?: (receipt: { id: string; assetId: string }) => void;
+};
+
+function validateCoverImage(meta: CoverImageInfo) {
+  if (!COVER_IMAGE_POLICY.formats.includes(meta.format!)) throw Error("IMAGE_FORMAT");
+  if (!meta.width || !meta.height || meta.width !== meta.height || meta.width < 512 ||
+      meta.width > 10000 || (meta.pages ?? 1) > 1) throw Error("IMAGE_DIMENSIONS");
+}
 
 function localFile(source: string) {
   if (!path.isAbsolute(source) || source.startsWith("\\\\"))
@@ -225,12 +243,62 @@ export class CoverHandoff {
       },
     };
   }
+  async receiveInboxImage(source: string, workId: string, requestId: string, generated?: GeneratedCover,
+    options: CoverInboxImageOptions = {}) {
+    const repo = this.s.repo;
+    const checkpoint = options.checkpoint ?? (async step => step());
+    const checked = <T>(step: () => T) => checkpoint(() => {
+      if (this.s.closing || this.s.repo !== repo || options.isCurrent?.() === false) throw Error("WORKSPACE_CHANGED");
+      return step();
+    });
+    const scope = () => {
+      const binding = assertPlanCoverWork(this.s, workId);
+      const request = this.get(requestId);
+      if (request.workId !== workId) throw Error("COVER_SCOPE_MISMATCH");
+      this.assertContext(request);
+      const role: "cover" | "cover_B" = coverAssetRole(request.variant);
+      if (options.select && binding && role === "cover_B") throw Error("COVER_SCOPE_MISMATCH");
+      const work = this.s.get("works", workId);
+      const stamp = hash([{ ...request, state: undefined }, binding, work.assets?.audio_A, work.assets?.audio_B, work.assets?.[role]]);
+      return { binding, request, role, stamp };
+    };
+    const expected = await checked(scope);
+    return importManagedCover(this.s, source, checked, {
+      expectedSourceStamp: options.expectedSourceStamp,
+      inspect: async (file, { metadata }) => {
+        validateCoverImage(metadata);
+        await sharp(path.toNamespacedPath(file), { limitInputPixels: COVER_IMAGE_POLICY.maxPixels }).stats();
+      },
+      commit: (asset, { metadata, mime }) => {
+        const { binding, request, role, stamp } = scope();
+        if (expected.stamp !== stamp) throw Error("COVER_CONTEXT_CHANGED");
+        const { sha256, bytes } = asset;
+        if (generated && sha256 !== generated.sha256) throw Error("SOURCE_CHANGED");
+        if (options.select && binding?.sourceCoverSha256 === sha256) throw Error("COVER_REFRESH_REQUIRED");
+        options.beforeReceive?.(sha256);
+        assertVersionCover(this.s, this.s.get("works", workId), role, sha256);
+        const resultId = "image-" + sha256;
+        const key = "cover-receipt:" + hash([requestId, resultId]);
+        const receipt = this.recordReceived({ key, request, workId, requestId, assetId: asset.id, kind: "image",
+          receiptHash: sha256, resultId, image: { sha256, mime, width: metadata.width, height: metadata.height, bytes }, generated });
+        if (receipt.assetId !== asset.id) throw Error("IDEMPOTENCY_CONFLICT");
+        options.afterReceive?.(receipt);
+        if (options.select) {
+          const work = this.s.get("works", workId);
+          if (!work.assetHistory?.includes(receipt.assetId)) throw Error("ASSET_OWNERSHIP");
+          this.s.save("works", { ...work, assets: { ...work.assets, [role]: receipt.assetId } });
+        }
+        return receipt;
+      },
+    });
+  }
+
   async receiveFile(
     source: string,
     workId: string,
     requestId: string,
     kind: "manifest" | "image",
-    generated?: { model: string; sha256: string },
+    generated?: GeneratedCover,
     beforeReceive?:()=>void,
   ) {
     assertPlanCoverWork(this.s,workId);
@@ -279,17 +347,7 @@ export class CoverHandoff {
     const meta = await sharp(imagePath, {
       limitInputPixels: COVER_IMAGE_POLICY.maxPixels,
     }).metadata();
-    if (!COVER_IMAGE_POLICY.formats.includes(meta.format!))
-      throw Error("IMAGE_FORMAT");
-    if (
-      !meta.width ||
-      !meta.height ||
-      meta.width !== meta.height ||
-      meta.width < 512 ||
-      meta.width > 10000 ||
-      (meta.pages ?? 1) > 1
-    )
-      throw Error("IMAGE_DIMENSIONS");
+    validateCoverImage(meta);
     await sharp(imagePath, {
       limitInputPixels: COVER_IMAGE_POLICY.maxPixels,
     }).stats();
@@ -324,54 +382,59 @@ export class CoverHandoff {
     return this.s.repo.transaction(() => {
       assertCurrent();
       this.s.locate(asset.id);
-      const concurrent = this.s.repo.maybe("settings", key);
-      if (concurrent) {
-        if (concurrent.receipt.receiptHash !== receiptHash)
-          throw Error("IDEMPOTENCY_CONFLICT");
-        return concurrent.receipt;
-      }
-      const receipt = {
-        id: randomUUID(),
-        requestId,
-        workId,
-        ...(request.variant ? { variant: request.variant } : {}),
-        assetId: asset.id,
-        receiptHash,
-        resultId,
-        state: "received",
-        source: generated ? "image-api" : kind === "manifest" ? "external-manifest" : "user-import",
-        provenance: generated ? { producer: request.provider, model: generated.model, generatedAt: null } : manifest?.provenance ?? {
-          producer: "user-import",
-          model: null,
-          generatedAt: null,
-        },
-        generationVerified: !!generated,
-        image: {
-          sha256,
-          mime,
-          width: meta.width,
-          height: meta.height,
-          bytes: size,
-        },
-        receivedAt: this.s.now().toISOString(),
-      };
-      const w = this.s.get("works", workId);
-      this.s.save("works", {
-        ...w,
-        assetHistory: [...new Set([...w.assetHistory, asset.id])],
-      });
-      this.s.save("settings", { id: key, kind: "cover-receipt", receipt });
-      this.s.save("settings", {
-        id: "cover-request:" + requestId,
-        kind: "cover-request",
-        request: { ...request, state: "received" },
-      });
-      this.s.repo.audit("cover.receive", workId, {
-        requestId,
-        receiptId: receipt.id,
-        assetId: asset.id,
-      });
-      return receipt;
+      return this.recordReceived({ key, request, workId, requestId, assetId: asset.id, kind, receiptHash, resultId,
+        image: { sha256, mime, width: meta.width, height: meta.height, bytes: size }, generated, provenance: manifest?.provenance });
     });
+  }
+
+  private recordReceived({ key, request, workId, requestId, assetId, kind, receiptHash, resultId, image, generated, provenance }: {
+    key: string;
+    request: ReturnType<CoverHandoff["get"]>;
+    workId: string;
+    requestId: string;
+    assetId: string;
+    kind: "manifest" | "image";
+    receiptHash: string;
+    resultId: string;
+    image: { sha256: string; mime: string; width?: number; height?: number; bytes: number };
+    generated?: GeneratedCover;
+    provenance?: unknown;
+  }) {
+    const concurrent = this.s.repo.maybe("settings", key);
+    if (concurrent) {
+      if (concurrent.receipt.receiptHash !== receiptHash) throw Error("IDEMPOTENCY_CONFLICT");
+      return concurrent.receipt;
+    }
+    const fallback = generated?.fallback;
+    const receipt = {
+      id: randomUUID(),
+      requestId,
+      workId,
+      ...(request.variant ? { variant: request.variant } : {}),
+      assetId,
+      receiptHash,
+      resultId,
+      state: "received",
+      source: fallback ? "local-fallback" : generated ? "image-api" : kind === "manifest" ? "external-manifest" : "user-import",
+      provenance: generated && !fallback ? { producer: request.provider, model: generated.model, generatedAt: null } : provenance ?? {
+        producer: fallback ? "rainfall-studio" : "user-import",
+        model: null,
+        generatedAt: null,
+      },
+      generationVerified: !!generated && !fallback,
+      ...(fallback ? { fallback } : {}),
+      image,
+      receivedAt: this.s.now().toISOString(),
+    };
+    const work = this.s.get("works", workId);
+    this.s.save("works", { ...work, assetHistory: [...new Set([...work.assetHistory, assetId])] });
+    this.s.save("settings", { id: key, kind: "cover-receipt", receipt });
+    this.s.save("settings", {
+      id: "cover-request:" + requestId,
+      kind: "cover-request",
+      request: { ...request, state: "received" },
+    });
+    this.s.repo.audit("cover.receive", workId, { requestId, receiptId: receipt.id, assetId });
+    return receipt;
   }
 }

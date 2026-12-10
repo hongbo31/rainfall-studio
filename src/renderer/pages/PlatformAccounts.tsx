@@ -17,6 +17,7 @@ import LocalArtistCreator, { type LocalArtist } from "../components/LocalArtistC
 import MiguLoginCredentials from "../components/MiguLoginCredentials";
 import { miguErrorText } from "../components/MiguTemplateSelection";
 import MiguTemplates from "../components/MiguTemplates";
+import QishuiStudioSettings from "../components/QishuiStudioSettings";
 import { accountLoginLabels, accountLoginState, accountLoginText, type AccountSessionStatus } from "../account-session";
 
 function AccountDetails({ account, artists, status, onStatus }: {
@@ -385,7 +386,9 @@ export default function PlatformAccounts({
           {selected && <React.Fragment key={data.mode + ":" + selected.id}>
             <AccountDetails account={selected} artists={accountArtists} status={production ? sessions[selected.id] : undefined}
               onStatus={status => setSession(selected.id, status)} />
-            {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> : selected.provider !== "yourmusic" && (
+            {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> :
+              selected.provider === "qishui" || selected.provider === "miaoxiang"
+                ? <QishuiStudioSettings accountId={selected.id} /> : !["yourmusic", "doubao_web"].includes(selected.provider) && (
               <LocalArtistCreator account={selected} artists={accountArtists} unassigned={unassignedArtists} />
             )}
           </React.Fragment>}
@@ -396,7 +399,7 @@ export default function PlatformAccounts({
           if (event.key === "Escape" && !saving) setDeleting(undefined);
         }}>
           <h2>删除平台账号</h2>
-          <p>删除「{deleting.name}」？{deleting.provider !== "migu" && "关联艺人将转为未关联。"}</p>
+          <p>删除「{deleting.name}」？{!["migu", "yourmusic", "miaoxiang", "doubao_web"].includes(deleting.provider) && "关联艺人将转为未关联。"}</p>
           {error && <p role="alert">{error}</p>}
           <div className="plan-editor-footer">
             <button type="button" autoFocus disabled={saving} onClick={() => { setDeleting(undefined); setError(""); }}>取消</button>

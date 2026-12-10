@@ -1,15 +1,32 @@
 import type { Page } from "playwright-core";
 import { qishuiOrigin, type QishuiSessionState } from "../shared/qishui";
 
+export async function isQishuiLoginPage(page: Page): Promise<boolean> {
+  try {
+    if (page.isClosed() || new URL(page.url()).origin !== qishuiOrigin) return false;
+    const indicators = [
+      page.getByText(/^\s*登录\s*[/／]\s*注册\s*$/u).filter({ visible: true }),
+      page.getByText(/^\s*登录后创作\s*$/u).filter({ visible: true }),
+      page.getByPlaceholder(/请输入.*(?:手机号|手机号码)/u).filter({ visible: true }),
+    ];
+    for (const indicator of indicators) if (await indicator.count()) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export async function inspectQishuiSession(page: Page): Promise<QishuiSessionState> {
   try {
   if (page.isClosed()) return "closed";
   const url = new URL(page.url());
   if (url.origin !== qishuiOrigin) return "unverified";
 
-  const login = page.getByPlaceholder("请输入手机号", { exact: true });
-  const loginButton = page.getByRole("button", { name: "登录/注册", exact: true });
-  if (await login.isVisible() || await loginButton.isVisible()) return "login_required";
+  if (await isQishuiLoginPage(page)) return "login_required";
+  if (url.pathname.replace(/\/$/, "") === "/studio/create") {
+    const create = page.getByTestId("create-mode-buttons");
+    if (await create.count() === 1 && await create.isVisible()) return "studio_ready";
+  }
   if (url.pathname.replace(/\/$/, "") === "/console/complete-publish") {
     const heading = page.getByRole("heading", { name: "发布全曲", exact: true });
     const title = page.getByRole("textbox", { name: "歌曲标题*", exact: true });

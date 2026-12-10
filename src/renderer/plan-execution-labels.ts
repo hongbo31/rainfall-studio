@@ -1,5 +1,8 @@
 import {fanqieDownloadIssues} from '../shared/fanqie-downloads';
+import {doubaoReasonLabels} from '../shared/doubao-lyrics';
 import {miguErrors} from '../shared/migu';
+import {qishuiStudioCreationErrors} from '../shared/qishui';
+import {pulePageErrors} from '../shared/pule-browser';
 
 const states:Record<string,string>={running:'执行中',waiting:'等待素材或外部结果',blocked:'已阻塞',stopping:'正在停止后续步骤',stopped:'已停止本次',completed:'本次已完成',failed:'失败',dispatching:'已发送请求',submitted:'已提交',reviewing:'审核中',published:'已上架',rejected:'已驳回',unknown:'结果未知，待对账',succeeded:'阶段完成',waiting_external_dot:'等待 dot 素材',model_pending:'等待模型评估',model_blocked:'评估已阻塞',model_passed:'模型评估达标',model_failed:'未达质量阈值',not_found:'未找到结果'};
 const reasons:Record<string,string>={COVER_REQUIRED:'等待专属封面',TEXT_BATCH_DUPLICATE:'本首与同批歌曲重复，改写次数已用完',INSTRUMENTAL_MUSIC_REQUIRED:'纯音乐需要开启谱乐生成',THEME_REQUIRED:'请先填写创作主题',FANQIE_UPLOAD_PENDING:'等待上传番茄',FANQIE_MATERIALS_CHANGED:'作品材料已变化，请核对',RESTART_RECONCILE_REQUIRED:'上传结果待核对',ACTIVE_RUN:'该计划已有未结束的执行',SUMMARY_CONFLICT:'确认摘要已变化，请重新确认',TEXT_GRANT_REQUIRED:'请先配置文本模型价格并授权本次额度',LEGACY_CONFIGURATION_REQUIRED:'旧计划需要在统一中心补全配置',LEGACY_CONFIGURATION_REVIEW_REQUIRED:'请核对并补全迁移计划',COVER_REFRESH_REQUIRED:'歌词已改写，等待与新版本匹配的封面',MANUAL_MUSIC_IMPORT_INTEGRATION_UNAVAILABLE:'计划中的手动音频关联待接入',DOT_EXTERNAL_TRIGGER_UNAVAILABLE:'dot 暂无客户端触发接口，等待已配置渠道交付',MODEL_EVALUATION_CONFIGURATION_REQUIRED:'请配置文本模型和授权额度',TEXT_AUTHORIZATION_REQUIRED:'文本模型额度尚未授权',ALBUM_CATALOG_INTEGRATION_UNAVAILABLE:'真实专辑目录待接入',ALBUM_CREATE_INTEGRATION_UNAVAILABLE:'新建专辑待接入',ALBUM_APPEND_INTEGRATION_UNVERIFIED:'追加专辑能力未验证',LIVE_MODEL_CATALOG_REQUIRED:'供应商实时可用模型尚未核实',SUNO_OFFICIAL_API_UNVERIFIED:'Suno 官方生成接口未核实',PULE_URL_REQUIRED:'等待谱乐 AI 的准确网址',PUBLICATION_EXECUTOR_UNAVAILABLE:'平台提交能力待接入',VIDEO_PUBLISH_INTEGRATION_UNAVAILABLE:'抖音视频发布待接入',PLAN_RUN_ACTIVE:'该计划已有未结束的执行',REVISION_CONFLICT:'计划已修改，请刷新后重新确认',PLAN_CONFIRMATION_STALE:'配置已变化，请重新确认',MATERIALS_REQUIRED:'等待完整发布材料'};
@@ -20,17 +23,33 @@ Object.assign(reasons,{
  LYRIC_REVIEW_RETRY_EXHAUSTED:'评分结果格式不符合要求，系统已自动重评 2 次；未采用无效评分，可重新评分',
  LYRIC_REVIEW_RETRY_BUDGET_INSUFFICIENT:'剩余预算不足以完成自动重评；请在新执行中重新核对并授权额度',
  LYRIC_REVIEW_SCOPE_MISMATCH:'评分对应的歌词版本不匹配，已停止操作；请核对执行日志',
- LYRIC_TITLE_DUPLICATE_EXHAUSTED:'同一提示词引擎内歌名重复，可重试作词生成首稿',
- LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT:'原作词任务剩余预算不足，可重试作词生成首稿',
+ LYRIC_TITLE_DUPLICATE_EXHAUSTED:'未取得同一提示词引擎下的两个不同歌名，已保留创作结果',
+ LYRIC_TITLE_RETRY_BUDGET_INSUFFICIENT:'剩余额度不足以继续取名，已保留创作结果',
  LYRIC_TITLE_REPAIR_REQUIRED:'待补歌名，草稿已保存',
  LYRIC_TITLE_REPAIRING:'正在重新取名',
  LYRIC_TITLE_REPAIRED:'歌名已补齐',
+ LYRIC_CREATING_DRAFT:'正在生成风格和创作内容',
+ LYRIC_OPTIMIZING_AND_SCORING:'正在优化歌词并评分',
+ LYRIC_GENERATING_TITLES:'正在生成两个歌名',
+ LYRIC_BLUEPRINT_DUPLICATE:'借鉴曲目与近期记录重复',
+ LYRIC_BLUEPRINT_SAME_RESPONSE:'本轮选择的借鉴曲目彼此重复',
+ LYRIC_BLUEPRINT_INVALID:'模型返回的风格、歌词或借鉴曲目信息不完整',
+ LYRIC_REVIEW_RESPONSE_INVALID:'模型返回的歌词分析、优化稿或评分不完整',
+ LYRIC_STYLE_OR_THEME_MISMATCH:'优化稿与本次风格或主题不符，请核对引擎与蓝本',
+ LYRIC_DRAFT_REQUIRED:'本次作词缺少可用的创作结果',
+ LYRIC_PIPELINE_RESTART_REQUIRED:'此作词步骤需要重新执行',
 });
 Object.assign(reasons,{
+ SUNO_CN_CONTENT_REJECTED:'苏诺提示内容涉及敏感主题，正在重新生成歌词与曲风并重试一次',
  SUNO_CN_CONTROL_UNAVAILABLE:'苏诺创作表单控件未能完成操作，请查看对应执行日志',
  SUNO_CN_EXISTING_GENERATION:'该苏诺之音账号还有歌曲在生成。本次未提交，请等已有歌曲完成后重试',
  SUNO_CN_FORM_VALUE_CHANGED:'苏诺创作表单没有保留填写内容，请核对执行日志',
- SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING:'原执行未保存可安全恢复的作品标识，WAV 未下载；请核对原作品列表和执行记录，勿重新生成歌曲',
+ SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING:'原执行缺少作品标识。可从苏诺作品列表下载原 WAV，回到本轮补录。',
+ SUNO_CN_WAV_IMPORT_SCOPE:'本轮已无法补录，请刷新执行详情核对状态。',
+ SUNO_CN_WAV_IMPORT_BUSY:'本计划正在处理其他轮次，稍后可补录原 WAV。',
+ SUNO_CN_WAV_IMPORT_FORMAT:'请选择从苏诺下载的原 WAV 文件。',
+ SUNO_CN_WAV_IMPORT_DUPLICATE:'A、B 两版选择了相同的音频，请分别选择。',
+ SUNO_CN_WAV_IMPORT_FAILED:'补录原 WAV 失败，请核对所选文件后重试。',
  SUNO_CN_WAV_RECOVERY_PAIR_CONFLICT:'苏诺之音 A、B 版匹配到同一首官网作品，请核对两版原曲后再下载',
  SUNO_CN_WAV_RECOVERY_ASSET_MISSING:'已确认原作品，但 WAV 尚未归档；请重试下载阶段',
  SUNO_CN_WAV_RECOVERY_ROW_NOT_VISIBLE_A:'已匹配 A 版原作品，但页面未能显示该作品行；请刷新作品列表后重试下载',
@@ -63,6 +82,15 @@ const sunoControlStages:Record<string,string>={
 const sunoControlClasses:Record<string,string>={TIMEOUT:'等待超时',TYPE_ERROR:'控件操作异常',ABORT:'操作中止',ERROR:'页面操作异常',OTHER:'未知错误'};
 export function sunoControlFailureMessage(code?:string) {
  if(!code)return;
+ const instrumentalFailures:Record<string,string>={
+  SUNO_CN_INSTRUMENTAL_SWITCH_NOT_FOUND:'页面加载后仍未找到纯音乐开关',
+  SUNO_CN_INSTRUMENTAL_SWITCH_AMBIGUOUS:'页面出现多个可能的纯音乐开关，已停止避免误点',
+  SUNO_CN_INSTRUMENTAL_SWITCH_NOT_INTERACTIVE:'找到纯音乐开关，但当前不可点击',
+  SUNO_CN_INSTRUMENTAL_SWITCH_CLICK_TIMEOUT:'点击纯音乐开关等待超时',
+  SUNO_CN_INSTRUMENTAL_SWITCH_STATE_TIMEOUT:'点击后页面未确认纯音乐状态已更新',
+  SUNO_CN_INSTRUMENTAL_SWITCH_STATE_UNAVAILABLE:'页面未提供可核对的纯音乐开关状态',
+ };
+ if(instrumentalFailures[code])return `苏诺之音${instrumentalFailures[code]}，此次尚未提交生成请求`;
  const mismatch=/^SUNO_CN_CONTROL_(INSPIRATION|INSTRUMENTAL|CUSTOM_PARAMETERS)_READBACK_MISMATCH$/u.exec(code);
  if(mismatch){
   const labels:Record<string,string>={INSPIRATION:'文生灵感',INSTRUMENTAL:'纯音乐选项',CUSTOM_PARAMETERS:'自定义创作参数'};
@@ -148,6 +176,9 @@ export function needsOutcomeCheck(state: string, reason?: string) {
  return state === 'unknown' || state === 'not_found' || !!reason && uncertainOutcome.has(reason);
 }
 export function planStageStatus(state: string, reason?: string, stage?: string) {
+ if (reason === 'QISHUI_CANDIDATE_UNAVAILABLE') return '歌曲已生成 · 未打开全曲发行';
+ if (reason === 'QISHUI_RELEASE_PAGE_UNVERIFIED' || reason === 'QISHUI_RELEASE_ENTRY_UNAVAILABLE' ||
+     reason === 'QISHUI_RELEASE_PUBLISH_UNAVAILABLE') return '歌曲已生成 · 发行待核对';
  if (reason === textProviderCreditsRequired) return '文本 API 余额或可用额度不足';
  if (reason && unsentTextReasons[reason]) return unsentTextReasons[reason];
  if (confirmedUnsent(state, reason)) return '已确认请求未发送';
@@ -170,6 +201,7 @@ export const showsStageDiagnostics = (state: string, reason?: string) =>
  needsOutcomeCheck(state, reason) || ['waiting', 'failed', 'submitted', 'reviewing'].includes(state);
 Object.assign(states,{ready:'待执行',waiting_workflow:'待上一轮完成'});
 Object.assign(reasons, {
+ COVER_LOCAL_FALLBACK_USED:'已使用本地备用封面',
  DOWNLOAD_ACCOUNT_REQUIRED:'请在计划中选择发布账号，或在账号管理设置唯一的默认发布账号',
  DOWNLOAD_ARTIST_REQUIRED:'请重新选择艺人',
  DOWNLOAD_ROOT_REQUIRED:'请先在「下载目录」设置下载位置',
@@ -186,6 +218,7 @@ Object.assign(reasons, {
  WORKFLOW_TEMPLATE_REQUIRED:'请在账号管理中为该音乐人关联提示词模板',
  WORKFLOW_CONFIRMATION_REQUIRED:'请确认本次生成费用',
  WORKFLOW_NODE_UNAVAILABLE:'流程中有不可执行的节点，请编辑计划',
+ ...doubaoReasonLabels,
  WORKFLOW_TEXT_PROVIDER_REQUIRED:'请选择该文本节点对应的模型 API',
  WORKFLOW_MUSIC_PROVIDER_REQUIRED:'请选择该歌曲生成节点对应的模型 API',
  WORKFLOW_PUBLICATION_ACCOUNT_REQUIRED:'请在计划的节点配置中选择发布账号',
@@ -211,6 +244,7 @@ Object.assign(reasons, {
  SUNO_CN_WAV_RECOVERY_REQUIRED:'苏诺之音歌曲已生成，但暂时无法唯一确认原作品，WAV 下载未完成，请核对作品列表',
  SUNO_CN_RENAME_MENU_UNAVAILABLE:'苏诺之音歌曲已生成，无法打开改名菜单',
  SUNO_CN_RENAME_UNCONFIRMED:'苏诺之音歌曲已生成，改名未确认',
+ SUNO_CN_FREQUENT_OPERATION:'苏诺之音提示操作频繁，请稍后在原执行继续',
  SUNO_RETRY_CONFIRMATION_REQUIRED:'重新生成苏诺之音歌曲需要明确确认',
  SUNO_RETRY_SCOPE:'该执行不符合苏诺之音重新生成条件，请核对原账号记录',
  SUNO_CN_WAV_MENU_UNAVAILABLE:'苏诺之音歌曲已生成，无法打开原 WAV 下载菜单',
@@ -239,6 +273,13 @@ Object.assign(reasons, {
  PULE_BROWSER_HISTORY_UNAVAILABLE:'暂时无法读取谱乐歌曲记录，请在对应账号核对',
  PULE_BROWSER_HISTORY_LOGIN_REQUIRED:'请登录对应谱乐账号并核对歌曲记录',
  PULE_BROWSER_HISTORY_BASELINE_MISSING:'这次执行缺少提交前的歌曲记录，请在对应谱乐账号核对',
+ PULE_FORM_VALUE_CHANGED:'谱乐创作表单未保留填写内容；本次未提交生成，请核对官网表单后重试',
+ PULE_INSTRUMENTAL_VALUE_CHANGED:'谱乐 AI 没有保留本次纯音乐设置；本次未提交生成',
+ PULE_TITLE_VALUE_CHANGED:'谱乐 AI 没有保留本次歌名；本次未提交生成',
+ PULE_LYRICS_VALUE_CHANGED:'谱乐 AI 没有保留本次歌词；本次未提交生成',
+ PULE_STYLE_VALUE_CHANGED:'谱乐 AI 没有保留本次风格描述；本次未提交生成',
+ PULE_VOICE_VALUE_CHANGED:'谱乐 AI 没有保留本次人声设置；本次未提交生成',
+ ...pulePageErrors,
  PULE_BROWSER_CONTROL_TIMEOUT:'等待谱乐网页响应超时',
  PULE_BROWSER_INTERRUPTED:'谱乐网页操作中断',
  PULE_RESULT_UNCLEAR:'谱乐网页未能确认本次生成的两首歌曲',
@@ -285,6 +326,32 @@ Object.assign(reasons, {
  WORKFLOW_PUBLICATION_SUBMITTED:'平台已接收本次投稿',
  WORKFLOW_QISHUI_USER_REQUIRED:'汽水音乐待处理。请打开下方对应作品的发布步骤',
  WORKFLOW_QISHUI_USER_RECORDED:'汽水音乐提交已由用户记录',
+ ...qishuiStudioCreationErrors,
+ QISHUI_STUDIO_AUTHORIZATION_REQUIRED:'汽水音乐等待核对本首授权协议',
+ QISHUI_PLAN_AUTO_AUTHORIZATION_REQUIRED:'此执行曾被旧版自动授权设置拦截',
+ QISHUI_RELEASE_DATA_TIMEOUT:'汽水发行页、完整版音频或抖音音频片段加载超时（10 分钟）',
+ QISHUI_RELEASE_SETTINGS_UNAVAILABLE:'发布设置未展开，且设置入口不可点击',
+ QISHUI_RELEASE_SETTINGS_PANEL_UNVERIFIED:'点击发布设置后，发行范围控件未显示',
+ QISHUI_RELEASE_ENTRY_UNAVAILABLE:'本次歌曲的「发行全曲」按钮暂不可操作',
+ QISHUI_RELEASE_PAGE_UNVERIFIED:'未能确认本次歌曲的官方发行页',
+ QISHUI_RELEASE_PUBLISH_UNAVAILABLE:'发行页的「发布歌曲」按钮暂不可操作',
+ QISHUI_RELEASE_PREFILLED_AUDIO_INVALID:'汽水官网标记预填的完整版音频校验失败',
+ QISHUI_RELEASE_PREFILLED_SONG_INVALID:'汽水官网标记预填歌曲信息校验失败',
+ QISHUI_AUTHORIZATION_DIALOG_TIMEOUT:'等待汽水歌曲授权确认超时（90 秒）',
+ QISHUI_GENERATION_AMBIGUOUS:'汽水已收到生成操作，但页面候选无法确认本次生成的两首歌曲。请在官网核对结果，不要重复提交',
+ QISHUI_GENERATION_START_UNCONFIRMED:'汽水生成操作后，页面未确认出现生成中状态或失败提示。请在官网核对原任务，不要重复提交',
+ QISHUI_GENERATION_CANDIDATES_UNCONFIRMED:'汽水生成状态已出现，但进度结束后仍未能读取本次两首歌曲。请在官网核对原任务，不要重复提交',
+ QISHUI_GENERATION_TIMEOUT:'汽水已收到生成操作，但 15 分钟内没有确认本次候选歌曲。请在官网核对原任务，不要重复提交',
+ QISHUI_GENERATION_DAILY_LIMIT:'今日生成次数已达上限， 明日0点左右重置',
+ QISHUI_CANDIDATE_UNAVAILABLE:'汽水作品卡片暂不可操作，请在官网打开本次候选歌曲。',
+ QISHUI_STUDIO_MODEL_UNAVAILABLE:'未能在汽水官网选中计划指定的模型，请核对官网模型选项',
+ QISHUI_LYRICS_IN_PROGRESS:'正在准备歌词和风格，完成后自动生成歌曲',
+ QISHUI_STUDIO_PLAN_INPUT_INVALID:'汽水创作输入不完整或超长，请核对计划配置与本次作词结果',
+ QISHUI_STUDIO_SETTINGS_REQUIRED:'请在账号管理保存汽水风格模版',
+ QISHUI_STUDIO_SETTINGS_CHANGED:'汽水账号创作设置已变化，请重新读取',
+ QISHUI_PROMPT_REQUIRED:'请选择含有效提示词的汽水风格模版',
+ QISHUI_STYLE_REQUIRED:'所选汽水风格模版不可用，请重新选择',
+ QISHUI_ACCOUNT_REQUIRED:'请重新选择可用的汽水账号',
  TEXT_PROVIDER_CREDITS_REQUIRED:'文本 API 账户余额或可用额度不足，本次 AI 作词已停止。请充值或提高额度，再到配置中心核对 API Key 与计费设置后重新运行。',
  TEXT_PROFILE_OR_PRICE_REQUIRED:'请检查文本模型和计费配置',
  PREVIOUS_WORKFLOW_PENDING:'等待上一轮生成完成',
@@ -336,6 +403,13 @@ Object.assign(reasons, {
  PLAN_DELETED:'该计划已删除',
  LYRIC_REVIEW_INVALID:'旧作词记录的评分格式未通过校验；请重新评分并核对结果',
  LYRIC_SCORE_BELOW_THRESHOLD:'改写次数已用完，评审未达标',
+  LYRIC_CROSS_SONG_DUPLICATE:'歌词与同一提示词引擎近期采用稿存在重复片段；该稿未采用。',
+  LYRIC_CROSS_SONG_DUPLICATE_RETRYING:'发现与同一提示词引擎近期采用稿重复的歌词片段，正在独立重写整稿。',
+  LYRIC_CROSS_SONG_DUPLICATE_RETRIES_EXHAUSTED:'独立重写后仍与同一提示词引擎近期采用稿重复；本稿未采用。',
+  LYRIC_CROSS_SONG_DUPLICATE_BUDGET_INSUFFICIENT:'检测到重复歌词，但本次预算不足以继续独立重写；重复稿未采用。',
+  LYRIC_CROSS_SONG_DUPLICATE_REWRITE_FAILED:'避重重写未能完成；原重复稿未采用。请根据下方模型诊断重新执行。',
+  LYRIC_CROSS_SONG_DUPLICATE_PROMPT_TOO_LARGE:'避重重写提示超过模型输入限制；原重复稿未采用。请检查提示词引擎长度。',
+  LYRIC_NO_COMPLIANT_VERSION:'改写后仍没有语种核验通过的稿件，未采用不合规稿。',
  LYRIC_BEST_DRAFT_ADOPTED:'已采用最高分稿',
  LYRIC_RETRY_DRAFT_UNAVAILABLE:'本次作词底稿不可用，请核对计划配置',
  LYRIC_REWRITE_UNCHANGED:'改写返回了已有歌词，请重试当前阶段',

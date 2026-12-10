@@ -10,7 +10,7 @@ const outfile = path.resolve("output/dot-delivery-tests/receiver.cjs");
 await build({
   stdin: {
     contents:
-      "export {InboxController} from './src/core/inbox/controller';export {Repository} from './src/core/database';export {InboxService} from './src/core/inbox/service';export * from './src/core/inbox/dot-delivery-store';export * from './src/core/inbox/dot-delivery-receiver';",
+      "export {InboxController} from './src/core/inbox/controller';export {Repository} from './src/core/database';export {InboxService,inboxHash} from './src/core/inbox/service';export * from './src/core/inbox/dot-delivery-store';export * from './src/core/inbox/dot-delivery-receiver';",
     resolveDir: process.cwd(),
   },
   outfile,
@@ -24,6 +24,7 @@ require(path.resolve("tests/fixtures/offline-only.cjs"));
 const {
   Repository,
   InboxService,
+  inboxHash,
   InboxController,
   DotDeliveryStore,
   DotDeliveryReceiver,
@@ -311,6 +312,106 @@ test("stop during image decoding leaves no imported metadata", async (t) => {
   assert.equal(x.store.receipts().length, 0);
 });
 
+test("DOT staging releases the write queue while flushing media and obsoleted work cannot commit", async (t) => {
+  let queue = Promise.resolve();
+  let writing = false;
+  const checkpoint = step => {
+    const result = queue.then(() => {
+      writing = true;
+      try { return step(); } finally { writing = false; }
+    });
+    queue = result.catch(() => {});
+    return result;
+  };
+  let current = true;
+  const x = setup(t, { checkpoint, isCurrent: () => current });
+  const p = await delivery(x);
+  const save = x.repo.save.bind(x.repo);
+  t.mock.method(x.repo, "save", (...args) => {
+    assert.equal(writing, true);
+    return save(...args);
+  });
+  const flush = Promise.withResolvers(), resume = Promise.withResolvers();
+  const open = fs.promises.open;
+  let delayed = false;
+  t.mock.method(fs.promises, "open", async (...args) => {
+    const handle = await open(...args);
+    if (!delayed && String(args[0]).startsWith(x.args.mediaRoot) && String(args[0]).endsWith(".partial")) {
+      delayed = true;
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        flush.resolve();
+        await resume.promise;
+        return sync();
+      };
+    }
+    return handle;
+  });
+  const pending = x.receiver.scanOnce();
+  try {
+    assert.equal(await Promise.race([flush.promise.then(() => true), pending.then(() => false)]), true);
+    await checkpoint(() => x.repo.save("settings", { id: "unrelated-work" }));
+    assert.ok(x.repo.maybe("settings", "unrelated-work"));
+    assert.equal(x.repo.all("textCandidates").length, 0);
+    current = false;
+  } finally {
+    resume.resolve();
+    await pending;
+  }
+  assert.equal(x.store.lookup(p.manifest.deliveryId), null);
+  assert.equal(x.repo.all("assets").length, 0);
+  assert.deepEqual(x.receiver.status().states, []);
+  current = true;
+  await x.restart().scanOnce();
+  assert.ok(x.store.lookup(p.manifest.deliveryId));
+  assert.equal(x.repo.all("textCandidates").length, 1);
+});
+
+test("retained DOT receipt pages keep new receipts ahead of repair and avoid rewriting matching files", async (t) => {
+  const x = setup(t);
+  const { receiptsRoot } = x.args;
+  fs.mkdirSync(receiptsRoot);
+  const seed = (index, onDisk) => {
+    const deliveryId = `history-${index}`;
+    const receipt = { receiptVersion: 2, deliveryId, batchId: deliveryId, manifestSha256: "a".repeat(64),
+      importedAt: "2026-10-18T18:00:00.000Z", workspaceId: x.channel.workspaceId, status: "imported", items: [] };
+    const suffix = inboxHash([x.channel.id, deliveryId]);
+    const scope = { channelId: x.channel.id, workspaceId: x.channel.workspaceId };
+    x.repo.save("settings", { id: "dot-delivery-receipt:" + suffix, receipt, ...scope });
+    x.repo.save("settings", { id: "dot-delivery-state:" + suffix, deliveryId, state: "imported", ...scope });
+    const file = path.join(receiptsRoot, deliveryId + ".json");
+    const bytes = JSON.stringify(receipt, null, 2);
+    if (onDisk) fs.writeFileSync(file, bytes);
+    return { file, bytes };
+  };
+  x.repo.transaction(() => {
+    for (let index = 0; index < 260; index++) seed(index, true);
+  });
+  let rewrites = 0;
+  const open = fs.promises.open;
+  t.mock.method(fs.promises, "open", (...args) => {
+    if (String(args[0]).endsWith(".partial")) rewrites++;
+    return open(...args);
+  });
+  const originalPage = x.repo.dotDeliveryReceiptRows.bind(x.repo);
+  const pages = [];
+  t.mock.method(x.repo, "dotDeliveryReceiptRows", (...args) => {
+    const rows = originalPage(...args);
+    pages.push(rows.length);
+    return rows;
+  });
+  await x.receiver.scanOnce();
+  assert.deepEqual(pages.filter(Boolean), [128]);
+  const fresh = seed(261, false);
+  await x.receiver.scanOnce();
+  assert.deepEqual(pages.filter(Boolean), [128, 1, 128]);
+  assert.equal(fs.readFileSync(fresh.file, "utf8"), fresh.bytes);
+  await x.receiver.scanOnce();
+  assert.deepEqual(pages.filter(Boolean), [128, 1, 128, 4]);
+  assert.equal(rewrites, 1);
+  assert.equal(x.receiver.lastError, null);
+});
+
 test("partial or stale READY remains retryable until synchronized marker is valid", async (t) => {
   for (const marker of [
     "{",
@@ -340,9 +441,9 @@ test("disk full during media or receipt write retries and reconciles committed s
   for (const phase of ["media", "receipt"]) {
     const x = setup(t),
       p = await delivery(x),
-      original = fs.openSync;
+      original = fs.promises.open;
     let injected = false;
-    fs.openSync = function (file, ...args) {
+    fs.promises.open = async function (file, ...args) {
       if (
         !injected &&
         String(file).startsWith(
@@ -358,7 +459,7 @@ test("disk full during media or receipt write retries and reconciles committed s
     try {
       await x.receiver.scanOnce();
     } finally {
-      fs.openSync = original;
+      fs.promises.open = original;
     }
     assert.equal(injected, true);
     assert.equal(x.receiver.status().states[0].state, "waiting");

@@ -6,6 +6,7 @@ import {
   type SavedPrompt,
 } from "../../shared/prompt-library";
 import { date, useStudio } from "../context";
+import LyricBlueprintLibrary from "./LyricBlueprintLibrary";
 
 type Draft = Pick<SavedPrompt, "id" | "name" | "content"> & { revision: number | null };
 
@@ -17,6 +18,7 @@ export default function PromptLibrary() {
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [blueprintPrompt, setBlueprintPrompt] = useState<PromptSummary | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -109,6 +111,7 @@ export default function PromptLibrary() {
         }}>＋ 新增提示词</button>
       </div>
       {error && <p role="alert">{error}</p>}
+      {blueprintPrompt && <LyricBlueprintLibrary key={blueprintPrompt.id} prompt={blueprintPrompt} onClose={() => setBlueprintPrompt(null)} />}
       {draft && (
         <form className="prompt-editor" aria-label={draft.revision === null ? "新增提示词" : "编辑提示词"} onSubmit={save}>
           <label>
@@ -156,6 +159,8 @@ export default function PromptLibrary() {
               ) : (
                 <div className="button-row">
                   <button type="button" disabled={busy || !!draft} onClick={() => open(prompt.id)}>查看 / 编辑</button>
+                  <button type="button" aria-label={"蓝本歌曲 · " + prompt.name} disabled={busy || !!draft}
+                    onClick={() => setBlueprintPrompt(prompt)}>蓝本歌曲</button>
                   <button type="button" disabled={busy || !!draft} onClick={() => setDeleteId(prompt.id)}>删除</button>
                 </div>
               )}

@@ -8,9 +8,12 @@ import { fanqieDirectoryPreferencesSchema } from './fanqie-downloads';
 import { artistProfileSchema, storedSecondSingerSchema } from './local-artist';
 import { miguBatchLimit, MiguBatchLimitSchema, MiguCreationSnapshotSchema, MiguFailureScreenshotSchema, MiguUploadDirectorySchema, PublicationDownloadTargetSchema } from './migu';
 import { lyricRewriteLimit, LyricScoreSchema } from './lyric-writing';
-import { platformTargets } from './platform-config';
-import { isLocalPublicationWorkflow, localPublicationPlatform, PlanWorkflowGraphSchema, workflowPublicationPlatforms } from './plan-workflow-graph';
-import { WorkflowBrowserMusicSchema, WorkflowPuleSchema } from './plan-workflow-fields';
+import { DoubaoLyricOptionsSchema } from './doubao-lyrics';
+import { isDoubaoLyricWorkflow } from './plan-workflow-graph';
+import { PlatformTargetSchema, platformTargets } from './platform-config';
+import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPlatform, PlanWorkflowGraphSchema, qishuiStudioUsesLyrics, workflowPublicationPlatforms } from './plan-workflow-graph';
+import { WorkflowBrowserMusicSchema, WorkflowPuleSchema, WorkflowQishuiInputsSchema } from './plan-workflow-fields';
+import { qishuiStudioSchemas, QishuiStudioSettingsSchema } from './qishui';
 export { PlanWorkflowGraphSchema, connectedPlanWorkflowGraph, type PlanWorkflowGraph } from './plan-workflow-graph';
 
 const id = z.string().trim().min(1).max(500);
@@ -47,12 +50,27 @@ const workflowPublicationSchema = z.strictObject({
     : !target.accountKey && !target.configurationHash && !target.fanqieBatch;
 });
 export type PlanWorkflowPublicationTarget = z.infer<typeof workflowPublicationSchema>;
+export const QishuiStudioPlanFieldsSchema = qishuiStudioSchemas['qishui.studio.start']
+  .omit({ accountId: true, requestId: true })
+  .extend({ promptTemplateId: z.uuid().optional(), styleTemplateId: z.uuid().optional(),
+    inputs: WorkflowQishuiInputsSchema.optional(),
+    autoAuthorize: z.boolean().optional(), // Legacy plans may still contain the retired switch.
+  })
+  .refine(input => !(input.styleTemplateId && input.promptTemplateId), "QISHUI_STUDIO_PLAN_INPUT_INVALID");
+export const QishuiStudioPlanSnapshotSchema = QishuiStudioSettingsSchema.extend({
+  styleTemplateName: z.string().optional(),
+  prompt: z.strictObject({ id: z.uuid(), revision, name: z.string(), content: z.string() }).nullable(),
+});
+export type QishuiStudioPlanSnapshot = z.infer<typeof QishuiStudioPlanSnapshotSchema>;
 const PlanWorkflowSchema = z.strictObject({
   accountId: id,
   platform: z.enum(platformTargets).optional(),
   graph: PlanWorkflowGraphSchema.optional(),
+  doubaoLyrics: DoubaoLyricOptionsSchema.optional(),
   pule: WorkflowPuleSchema.optional(),
   browserMusic: WorkflowBrowserMusicSchema.optional(),
+  qishuiStudio: QishuiStudioPlanFieldsSchema.optional(),
+  qishuiStudioSnapshot: QishuiStudioPlanSnapshotSchema.optional(),
   publications: z.array(workflowPublicationSchema).max(20).optional(),
   downloadTarget: PublicationDownloadTargetSchema.optional(),
   miguTemplateRevision: revision.optional(),
@@ -61,17 +79,24 @@ const PlanWorkflowSchema = z.strictObject({
   inspiration: z.string().trim().max(16_000),
   maxRewrites: z.number().int().min(0).max(lyricRewriteLimit),
   targetScore: LyricScoreSchema.optional(),
-}).refine(v => v.mode === 'inspiration' ? !!v.inspiration : !v.inspiration, 'WORKFLOW_INSPIRATION_REQUIRED')
+}).refine(v => v.mode === 'inspiration' ? !!v.inspiration : true, 'WORKFLOW_INSPIRATION_REQUIRED')
   .refine(v => !!v.graph || !!v.platform, 'WORKFLOW_PLATFORM_REQUIRED')
+  .refine(v => !!v.doubaoLyrics === isDoubaoLyricWorkflow(v.graph), 'DOUBAO_LYRIC_CONFIG_REQUIRED')
   .refine(v => !v.pule || v.graph?.nodes.includes('music:yourmusic'), 'WORKFLOW_PULE_NODE_REQUIRED')
   .refine(v => !v.browserMusic || !v.pule && v.graph?.nodes.includes('music:' + v.browserMusic.provider), 'WORKFLOW_MUSIC_NODE_REQUIRED')
+  .refine(v => isQishuiStudioWorkflow(v.graph)
+    ? !!v.qishuiStudio && v.platform === 'qishui' && !v.pule && !v.browserMusic && !v.downloadTarget &&
+      (!v.qishuiStudioSnapshot || v.qishuiStudioSnapshot.accountId === v.accountId)
+    : !v.qishuiStudio && !v.qishuiStudioSnapshot, 'QISHUI_STUDIO_PLAN_INVALID')
   .refine(v => {
     const platforms = workflowPublicationPlatforms(v.graph), targets = v.publications ?? [];
     return new Set(targets.map(target => target.platform)).size === targets.length && targets.every(target => platforms.includes(target.platform));
   }, 'WORKFLOW_PUBLICATION_SCOPE');
+const WorkflowPromptSnapshotSchema = z.strictObject({ id: z.uuid(), name: z.string(), revision, content: z.string().optional() });
+export type WorkflowPromptSnapshot = z.infer<typeof WorkflowPromptSnapshotSchema>;
 const workflowSnapshotFields = z.strictObject({
   accountName: z.string().min(1),
-  template: z.strictObject({ id: z.uuid(), name: z.string(), revision }).nullable(),
+  template: WorkflowPromptSnapshotSchema.nullable(),
   downloadTemplateName: z.string().optional(),
   downloadTemplateRevision: revision.optional(),
 });
@@ -105,6 +130,7 @@ export const PlanCenterPlanSchema = z.strictObject({
   needsConfiguration: z.array(z.string()).default([]), createdAt: stamp.optional(), updatedAt: stamp.optional(),
 }).superRefine((p,ctx)=>{
   const localPublication=localPublicationPlatform(p.workflow?.graph);
+  const qishuiStudio=isQishuiStudioWorkflow(p.workflow?.graph);
   const generates=p.outputs.lyrics||p.outputs.cover||p.outputs.music;
   if(localPublication){
     if(p.material.source!=='workflow'||generates||p.artistId||p.routing||p.routeSnapshot||p.workflowSnapshot||
@@ -112,6 +138,10 @@ export const PlanCenterPlanSchema = z.strictObject({
       (localPublication==='migu'&&!p.workflow.publications?.[0]?.miguTemplateId)||
       p.authorization.text||p.authorization.music||p.text.consent||p.music.consent)
       ctx.addIssue({code:'custom',message:'PLAN_WORKFLOW_INVALID',path:['workflow']});
+  } else if(qishuiStudio){
+    if(p.artistId||p.artistSnapshot||p.workflowSnapshot||!p.outputs.music||p.outputs.cover||
+       p.outputs.lyrics!==qishuiStudioUsesLyrics(p.workflow?.graph)||p.music.route!=='manual')
+      ctx.addIssue({code:'custom',message:'QISHUI_STUDIO_PLAN_INVALID',path:['workflow']});
   } else {
     const miguDownload=p.workflow?.downloadTarget?.platform==='migu'&&p.workflow.downloadTarget;
     const miguPrimary=p.workflow?.platform==='migu'&&miguDownload;
@@ -136,7 +166,7 @@ export const PlanCenterPlanSchema = z.strictObject({
     (p.songType==='instrumental'&&!p.outputs.music) : !!draft)
     ctx.addIssue({code:'custom',message:'CREATION_DRAFT_INVALID',path:['creationDraft']});
   if(p.material.source==='workflow'
-    ? !p.workflow||!localPublication&&(!p.routing||(!p.workflow.graph&&p.count!==1)||!p.outputs.music)||
+    ? !p.workflow||!localPublication&&!qishuiStudio&&(!p.routing||(!p.workflow.graph&&p.count!==1)||!p.outputs.music)||
       (p.authorization.publish&&!workflowPublicationPlatforms(p.workflow.graph).length)||p.publishTargets.length>0||!!p.fanqie
     : !!p.workflow||!!p.workflowSnapshot)
     ctx.addIssue({code:'custom',message:'PLAN_WORKFLOW_INVALID',path:['workflow']});
@@ -207,10 +237,24 @@ export type PlanDashboardRow = {
   stopsOnDelete: boolean;
 };
 export const planDashboardPageSize = 50;
+export const planDashboardPageSizes = [10, planDashboardPageSize, 100, 500] as const;
+const planDashboardPageSizeSchema = z.literal(planDashboardPageSizes);
+export const PlanCenterListPreferencesSchema = z.strictObject({
+  platform: PlatformTargetSchema.nullable(),
+  pageSize: planDashboardPageSizeSchema,
+});
+export type PlanCenterListPreferences = z.infer<typeof PlanCenterListPreferencesSchema>;
+export const defaultPlanCenterListPreferences: PlanCenterListPreferences = { platform: null, pageSize: planDashboardPageSize };
+export const PlanCenterListPreferencesPatchSchema = PlanCenterListPreferencesSchema.partial().refine(
+  patch => patch.platform !== undefined || patch.pageSize !== undefined,
+);
 export const PlanDashboardPageRequestSchema = z.strictObject({
   page: z.number().int().min(1).max(1_000_000),
   query: z.string().max(200),
+  platform: PlatformTargetSchema.optional(),
+  pageSize: planDashboardPageSizeSchema.optional(),
 });
+export type PlanDashboardPageRequest = z.infer<typeof PlanDashboardPageRequestSchema>;
 export const PlanDashboardRequestSchema = z.union([z.strictObject({}), PlanDashboardPageRequestSchema]);
 export type PlanDashboardPage = {
   rows: PlanDashboardRow[];

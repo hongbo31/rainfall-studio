@@ -22,6 +22,10 @@ import { exerciseMaterialsExport, materialsExportCoverage, readMaterialsExportSt
 import { backupExportCoverage, exerciseBackupExport, recordBackupExportTelemetry, seedBackupExport } from "./backup-export-journey.mjs";
 import { backupRestoreCoverage, exerciseBackupRestore, recordBackupRestoreTelemetry, seedBackupRestore } from "./backup-restore-journey.mjs";
 import { exerciseResourceLedger, seedResourceLedger } from "./resource-ledger-journey.mjs";
+import { exerciseCoverInbox, seedCoverInbox } from "./cover-inbox-journey.mjs";
+import { exerciseInboxReceiptHistory, seedInboxReceiptHistory } from "./inbox-receipt-journey.mjs";
+import { assertSchedulerHistoryCounts, captureIndexMigrationWarnings, measureSchedulerHistory,
+  schedulerHistoryCounts, seedSchedulerHistoryRows } from "./scheduler-history-gate.mjs";
 
 const schema = "rainfall.electron-ipc-journey-performance.v1";
 const baseSyntheticRows = 1_000;
@@ -117,7 +121,8 @@ function fixtureRoot(dataRoot) {
 
 async function writeSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timestampProfile, syntheticRows,
   { taskControls = false, taskHistory = false, taskStatus = false, planHistory = false, workAudioExport = false, materialsExport = false,
-    backupExport = false, backupRestore = false, resourceLedger = false } = {}) {
+    backupExport = false, backupRestore = false, resourceLedger = false, coverInbox = false, inboxReceipts = false,
+    schedulerHistory = false } = {}) {
   fixtureRoot(dataRoot);
   assert.ok(!backupExport || !planHistory, "backup requires a different fixture from the corrupt media-range probe");
   process.env.NODE_PATH = path.join(projectRoot, "node_modules");
@@ -128,7 +133,7 @@ async function writeSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timest
   const studio = new Studio(dataRoot, "production");
   const controls = [];
   let history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture, backupRestoreFixture;
-  let resourceLedgerFixture;
+  let resourceLedgerFixture, coverInboxFixture, inboxReceiptsFixture, schedulerHistoryFixture;
   try {
     const artistId = studio.all("artists")[0]?.id;
     if (!artistId) throw Error("ELECTRON_PERF_PRODUCTION_ARTIST_MISSING");
@@ -279,15 +284,22 @@ async function writeSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timest
       if (planHistory && index === planHistoryFixtureIndex) planHistoryFixture = seedPlanHistory(insertSettings, plan, syntheticRows, studio);
       if (hasStatusFixture) seedPublicationTaskStatus(insertSettings, index, task, plan, timestampFor(index));
     }
+    if (schedulerHistory) seedSchedulerHistoryRows(rows, syntheticRows);
     // Each fixture setting has a new ID. Reuse the statement across the batch.
     const insertSetting = studio.repo.db.prepare("INSERT INTO settings(id,data) VALUES(?,?)");
     studio.repo.transaction(() => {
       for (const row of rows) insertSetting.run(row.id, JSON.stringify(row));
       for (const row of insertSettings) insertSetting.run(row.id, JSON.stringify(row));
     });
+    if (schedulerHistory) {
+      schedulerHistoryFixture = schedulerHistoryCounts(studio.repo);
+      assertSchedulerHistoryCounts(schedulerHistoryFixture, syntheticRows);
+    }
     if (backupExport) backupExportFixture = seedBackupExport(studio, artistId, outputRoot);
     if (backupRestore) backupRestoreFixture = await seedBackupRestore(studio, Studio, artistId, accountId, outputRoot);
     if (resourceLedger) resourceLedgerFixture = seedResourceLedger(studio, syntheticRows * 10);
+    if (coverInbox) coverInboxFixture = seedCoverInbox(studio, syntheticRows / 10);
+    if (inboxReceipts) inboxReceiptsFixture = seedInboxReceiptHistory(studio, syntheticRows / 10);
   } finally {
     studio.close();
   }
@@ -302,7 +314,8 @@ async function writeSyntheticWorkspace(coreBundle, dataRoot, projectRoot, timest
       ["performance-work-asset-selection.json", planHistoryFixture.workAssetSelection],
     ]) fs.writeFileSync(path.join(dataRoot, name), JSON.stringify(value), { flag: "wx" });
   }
-  return { controls, history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture, backupRestoreFixture, resourceLedgerFixture };
+  return { controls, history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture,
+    backupRestoreFixture, resourceLedgerFixture, coverInboxFixture, inboxReceiptsFixture, schedulerHistoryFixture };
 }
 
 export function prepareElectronApp(desktopBuild, dataRoot, projectRoot) {
@@ -535,7 +548,8 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
   workAudioExport = false, seedWorkAudioExportOnly = false,
   materialsExport = false, seedMaterialsExportOnly = false, measureMaterialsExportBaseline = false,
   backupExport = false, seedBackupExportOnly = false, measureBackupExportBaseline = false,
-  backupRestore = false, seedBackupRestoreOnly = false, measureBackupRestoreBaseline = false, resourceLedger = false }) {
+  backupRestore = false, seedBackupRestoreOnly = false, measureBackupRestoreBaseline = false, resourceLedger = false,
+  coverInbox = false, inboxReceipts = false, requireStartupPhases = false, schedulerHistory = false }) {
   if (timestampProfile !== "repeated" && timestampProfile !== "unique") throw Error("ELECTRON_PERF_TIMESTAMP_PROFILE_INVALID");
   if (!supportedScales.has(scale)) throw Error("ELECTRON_PERF_SCALE_UNSUPPORTED");
   const syntheticRows = baseSyntheticRows * scale;
@@ -559,12 +573,15 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
   let artifacts;
   try {
     const seedStarted = performance.now();
-    const { controls, history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture, backupRestoreFixture, resourceLedgerFixture } = await seedSyntheticWorkspace(path.join(buildRoot, "core.cjs"), dataRoot, projectRoot, timestampProfile,
+    const { controls, history, planHistoryFixture, workAudioExportFixture, materialsExportFixture, backupExportFixture,
+      backupRestoreFixture, resourceLedgerFixture, coverInboxFixture, inboxReceiptsFixture, schedulerHistoryFixture } = await seedSyntheticWorkspace(path.join(buildRoot, "core.cjs"), dataRoot, projectRoot, timestampProfile,
       syntheticRows, { taskControls, taskHistory: taskHistory || seedTaskHistory, taskStatus: taskStatus || seedTaskStatus,
         planHistory: planHistory || seedPlanHistoryOnly, workAudioExport: seedAudio, materialsExport: seedMaterials, backupExport: seedBackup,
-        backupRestore: seedRestore, resourceLedger });
+        backupRestore: seedRestore, resourceLedger, coverInbox, inboxReceipts, schedulerHistory });
     const seedDurationMs = Number((performance.now() - seedStarted).toFixed(1));
     artifacts = prepareElectronApp(buildRoot, dataRoot, projectRoot);
+    if (schedulerHistory) artifacts.env.RAINFALL_PERF_TRACE_COLD_TICK = "1";
+    const startedAt = new Date().toISOString();
     const launchStarted = performance.now();
     electronApp = await _electron.launch({
       executablePath: artifacts.electronExecutable,
@@ -573,6 +590,7 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
       env: artifacts.env,
       timeout: 90_000,
     });
+    const indexMigrationWarnings = schedulerHistory ? captureIndexMigrationWarnings(electronApp.process()?.stderr) : [];
     const electronConnectedAt = performance.now();
     const page = await electronApp.firstWindow();
     const firstWindowAt = performance.now();
@@ -603,10 +621,25 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
     const visibleNativeWindows = await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().filter((window) => window.isVisible()).length);
     assert.equal(visibleNativeWindows, 0, "headless performance fixture opened a visible window");
 
+    if (schedulerHistory) {
+      const gate = await measureSchedulerHistory({ dataRoot, startedAt, readTelemetry, expectedRows: syntheticRows });
+      const report = { schema: "rainfall.scheduler-history-performance.v1", host: "electron-ipc",
+        runtime: { hiddenNativeWindows: true, coreUtilityProcess: true, offlineAcceptance: true },
+        ...gate, fixture: { scale, seedDurationMs, expected: gate.fixture, actual: schedulerHistoryFixture,
+          productionPlanOwnership: "managedByPlanCenter", productionPlansEnabled: false },
+        indexMigrationWarnings,
+        failures: [...gate.failures, ...(pageErrors.length ? [{ name: "schedulerHistory.rendererErrors", errors: pageErrors }] : [])],
+        passed: gate.passed && pageErrors.length === 0 };
+      if (output) fs.writeFileSync(path.resolve(output), JSON.stringify(report, null, 2) + "\n", { flag: "wx" });
+      return report;
+    }
+
     let workAudioExportProbe, audioStartedAt, audioEndedAt, materialsExportProbe, materialsStartedAt, materialsEndedAt;
     let backupExportProbe, backupStartedAt, backupEndedAt;
     let backupRestoreProbe, restoreStartedAt, restoreEndedAt;
     const resourceLedgerProbe = resourceLedgerFixture && await exerciseResourceLedger(page, resourceLedgerFixture);
+    const coverInboxProbe = coverInboxFixture && await exerciseCoverInbox(page, coverInboxFixture, (...times) => readTelemetry(dataRoot, ...times));
+    const inboxReceiptsProbe = inboxReceiptsFixture && await exerciseInboxReceiptHistory(page, inboxReceiptsFixture, (...times) => readTelemetry(dataRoot, ...times));
     const invokeExport = (kind, input) => page.evaluate(({ kind, input }) => window.rainfall.exportFile(kind, input), { kind, input });
     if (workAudioExport) {
       const before = await page.evaluate(() => window.rainfall.call("runtime", {}));
@@ -789,6 +822,14 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
     const events = readTelemetry(dataRoot, ...[comparisonEndedAt, mediaRangeStartedAt, mediaRangeEndedAt, audioStartedAt, audioEndedAt,
       materialsStartedAt, materialsEndedAt, backupStartedAt, backupEndedAt, restoreStartedAt, restoreEndedAt,
       new Date().toISOString()].filter(Boolean));
+    const mainStartupPhasesMs = Object.fromEntries(events.filter(row => row.source === "main" && row.kind === "main-startup")
+      .map(row => [row.name, row.durationMs]));
+    if (requireStartupPhases) for (const name of ["workspace-lease", "core-process-spawn", "core-module-loaded", "core-ready", "desktop-window-load", "desktop-ready"])
+      assert.ok(Number.isFinite(mainStartupPhasesMs[name]), `Missing Main startup phase: ${name}`);
+    const coreStartupPhasesMs = Object.fromEntries(events.filter(row => row.source === "core" && row.kind === "core-startup")
+      .map(row => [row.name, row.durationMs]));
+    if (requireStartupPhases) for (const name of ["repository-open", "recovery", "studio-init", "runtime-setup"])
+      assert.ok(Number.isFinite(coreStartupPhasesMs[name]), `Missing Core startup phase: ${name}`);
     const telemetry = summarizeElectronTelemetry(events);
     const comparisonTelemetry = summarizeElectronTelemetry(events.filter(row => row.at <= comparisonEndedAt));
     const workloadWindows = {
@@ -916,6 +957,8 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
       failures.push(...backupRestoreProbe.failures);
     }
     if (resourceLedgerProbe) failures.push(...resourceLedgerProbe.failures);
+    if (coverInboxProbe) failures.push(...coverInboxProbe.failures);
+    if (inboxReceiptsProbe) failures.push(...inboxReceiptsProbe.failures);
     const report = {
       schema,
       runtime: { electron: true, nativeRendererWindow: true, preloadIpc: true, coreUtilityProcess: true, offlineAcceptance: true,
@@ -948,6 +991,8 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
       },
       hiddenWindowJourney,
       startupPhasesMs,
+      mainStartupPhasesMs,
+      coreStartupPhasesMs,
       ...(controlProbe ? { taskControls: controlProbe } : {}),
       ...(pickerProbe ? { planPicker: pickerProbe } : {}),
       ...(taskHistoryProbe ? { taskHistory: taskHistoryProbe } : {}),
@@ -958,6 +1003,8 @@ export async function benchmarkElectronJourney({ desktopBuild, output, sourceRoo
       ...(backupExportProbe ? { backupExport: backupExportProbe } : {}),
       ...(backupRestoreProbe ? { backupRestore: backupRestoreProbe } : {}),
       ...(resourceLedgerProbe ? { resourceLedger: resourceLedgerProbe } : {}),
+      ...(coverInboxProbe ? { coverInbox: coverInboxProbe } : {}),
+      ...(inboxReceiptsProbe ? { inboxReceipts: inboxReceiptsProbe } : {}),
       ...(planHistoryProbe ? { planHistory: planHistoryProbe, verifiedLocalWriteMethods: [planMaterialConfirmationMethod, ...audioSelectionMethods] } : {}),
       verifiedReadMethods: ["snapshot", "planCenter.dashboard", "planAlbums.status", "publicationTasks.page", "publicationTasks.progress", "publish.history",
         ...(pickerProbe ? ["publicationTasks.plansByIds", "publicationTasks.plansPage"] : []),
@@ -1007,7 +1054,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
         measureBackupExportBaseline: process.argv.includes("--measure-backup-export-baseline"),
         backupRestore: process.argv.includes("--backup-restore"), seedBackupRestoreOnly: process.argv.includes("--seed-backup-restore"),
         measureBackupRestoreBaseline: process.argv.includes("--measure-backup-restore-baseline"),
-        resourceLedger: process.argv.includes("--resource-ledger") });
+        resourceLedger: process.argv.includes("--resource-ledger"), coverInbox: process.argv.includes("--cover-inbox"),
+        inboxReceipts: process.argv.includes("--inbox-receipts"),
+        requireStartupPhases: process.argv.includes("--require-startup-phases"),
+        schedulerHistory: process.argv.includes("--scheduler-history") });
       process.stdout.write(JSON.stringify(report, null, 2) + "\n");
       if (!report.passed) process.exitCode = 1;
     }

@@ -179,6 +179,7 @@
       setTimeout(() => { uploading.hidden = true; cover.hidden = false; }, 120);
   }
   function addSong(id, name, before = null) {
+    let wavMenuAttempts = 0;
     const row = document.createElement("li");
     if (id.endsWith("a")) row.dataset.songId = id;
     const details = document.createElement("div");
@@ -208,9 +209,10 @@
       entry.append(wav);
       entry.onclick = event => {
         event.preventDefault();
+        wavMenuAttempts++;
         eventLog("wav-menu:" + id);
         menu.remove();
-        if (config.missingDownloadDialog === id) {
+        if (config.missingDownloadDialog === id || config.missingDownloadDialogOnce === id && wavMenuAttempts === 1) {
           const unrelated = document.createElement("button");
           unrelated.textContent = "下载文件";
           unrelated.onclick = () => eventLog("unrelated-download-click");

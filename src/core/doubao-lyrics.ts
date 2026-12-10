@@ -1,0 +1,254 @@
+import { randomUUID } from "node:crypto";
+import { doubaoLyricSchemas, type DoubaoKind, type DoubaoLyricStart, type DoubaoLyricRun } from "../shared/doubao-lyrics";
+import type { LyricBlueprintCount } from "../shared/lyric-blueprints";
+import { recordDoubaoTitles, recentEngineTitles } from "./doubao-lyrics-history";
+import {
+  lyricGenerationMessages, lyricNamingMessages, lyricReviewMessages, lyricReviewScopeCorrection,
+  readLyricGeneration, readLyricNames, readLyricReview, type LyricNamePair, type LyricPipelineDraft,
+} from "./lyric-pipeline";
+import { requestedLyricReferenceCount } from "./lyric-blueprints";
+import { LyricReferenceHistory } from "./lyric-reference-history";
+import { retainUniqueLyricTitles } from "./lyric-title-repair";
+import type { Repository } from "./database";
+
+type Owner = NonNullable<DoubaoLyricRun["owner"]> & { templateContent?: string; kind?: DoubaoKind; theme?: string; guidance?: string };
+type Job = DoubaoLyricRun & {
+  workflow?: "compose-review-name";
+  template: string;
+  kind?: DoubaoKind;
+  theme?: string;
+  guidance?: string;
+  requiredCount?: LyricBlueprintCount;
+  draft?: LyricPipelineDraft & { blueprints?: string[] };
+  referenceTitles?: string[];
+  turnId?: string;
+  corrections: number;
+  correction?: string;
+  retained?: Partial<LyricNamePair>;
+};
+const activePrefix = "doubao-lyrics:active:";
+const jobKey = (id: string) => "doubao-lyrics:job:" + id;
+const latestKey = (id: string) => "doubao-lyrics:latest:" + id;
+const live = (job: DoubaoLyricRun) => job.state === "queued" || job.state === "running";
+
+function reviewOutcome(settings: DoubaoLyricRun["reviewSettings"], round: number, score: number): Pick<DoubaoLyricRun, "phase" | "targetMet"> {
+  if (!settings) return { phase: "title" };
+  const targetMet = score >= settings.targetScore;
+  if (targetMet || round >= settings.maxRounds) return { phase: "title", targetMet };
+  return { phase: "review", targetMet: undefined };
+}
+
+function publicRun(job: Job): DoubaoLyricRun {
+  const { workflow, template, draft, referenceTitles, turnId, corrections, correction, kind, theme, guidance, requiredCount, retained, ...run } = job;
+  return run;
+}
+
+export class DoubaoLyrics {
+  private readonly references: LyricReferenceHistory;
+
+  constructor(readonly repo: Repository, private readonly onChange?: () => void) {
+    this.references = new LyricReferenceHistory(repo);
+  }
+  private get(id: string): Job {
+    const job = this.repo.maybe("settings", jobKey(id))?.job as Job | undefined;
+    if (!job) throw Error("DOUBAO_RUN_MISSING");
+    return job;
+  }
+  private save(job: Job) {
+    this.repo.save("settings", { id: jobKey(job.requestId), job });
+    if (!live(job)) this.repo.db.prepare("DELETE FROM settings WHERE id = ?").run(activePrefix + job.requestId);
+    return publicRun(job);
+  }
+
+  private recentTitles(job: Job) {
+    const recent = recentEngineTitles(this.repo, "template:" + job.promptTemplateId, job.promptTemplateId, job.template);
+    return [...new Set([...recent, ...(job.referenceTitles ?? [])])];
+  }
+
+  start(raw: DoubaoLyricStart, owner?: Owner) {
+    const { reviewPolicy: _savedPolicy, reviewSettings: _savedSettings, ...input } = doubaoLyricSchemas["doubaoLyrics.start"].parse(raw);
+    return this.create(input, owner);
+  }
+
+  startReviewed(raw: DoubaoLyricStart, owner?: Owner) {
+    const input = doubaoLyricSchemas["doubaoLyrics.startReviewed"].parse(raw);
+    return this.create({ ...input, ...input.reviewSettings }, owner);
+  }
+
+  private create(input: DoubaoLyricStart, owner?: Owner) {
+    return this.repo.transaction(() => {
+      const existing = this.repo.maybe("settings", jobKey(input.requestId))?.job as Job | undefined;
+      if (existing) {
+        if (existing.accountId !== input.accountId || existing.promptTemplateId !== input.promptTemplateId ||
+            existing.mode !== input.mode || existing.maxRounds !== input.maxRounds || existing.targetScore !== input.targetScore ||
+            !!existing.reviewSettings !== !!input.reviewSettings ||
+            existing.owner?.attemptId !== owner?.attemptId || existing.owner?.runId !== owner?.runId || existing.owner?.itemId !== owner?.itemId)
+          throw Error("DOUBAO_REQUEST_CONFLICT");
+        return publicRun(existing);
+      }
+      const account = this.repo.maybe("accounts", input.accountId);
+      if (!account || account.provider !== "doubao_web" || account.deleted) throw Error("DOUBAO_ACCOUNT_REQUIRED");
+      const template = owner?.templateContent ?? this.repo.maybe("promptTemplates", input.promptTemplateId)?.content;
+      if (typeof template !== "string" || !template.trim()) throw Error("DOUBAO_ENGINE_REQUIRED");
+      const job: Job = { ...input, workflow: "compose-review-name", template, kind: owner?.kind, theme: owner?.theme,
+        guidance: owner?.guidance,
+        requiredCount: requestedLyricReferenceCount(this.repo, input.promptTemplateId, template), reviews: [],
+        ...(owner && { owner: { runId: owner.runId, itemId: owner.itemId, attemptId: owner.attemptId } }),
+        state: "queued", phase: "generate", round: 0, corrections: 0 };
+      this.repo.save("settings", { id: activePrefix + job.requestId, accountId: job.accountId, requestId: job.requestId, mode: job.mode });
+      if (!owner) this.repo.save("settings", { id: latestKey(job.accountId), requestId: job.requestId });
+      if (this.onChange) setImmediate(this.onChange);
+      return this.save(job);
+    });
+  }
+  status(input: { accountId: string; requestId?: string }) {
+    const id = input.requestId ?? this.repo.maybe("settings", latestKey(input.accountId))?.requestId;
+    if (!id) return null;
+    const job = this.repo.maybe("settings", jobKey(id))?.job as Job | undefined;
+    if (!job) return null;
+    if (job.accountId !== input.accountId) throw Error("DOUBAO_RUN_MISSING");
+    return publicRun(job);
+  }
+  ready() {
+    return this.repo.settingsByPrefix(activePrefix).map(row => ({ accountId: String(row.accountId), requestId: String(row.requestId),
+      mode: row.mode as DoubaoLyricStart["mode"] }));
+  }
+  recover() {
+    for (const row of this.ready()) {
+      const job = this.get(row.requestId);
+      if (job.turnId) this.fail(job.requestId, "DOUBAO_REPLY_INTERRUPTED", job.turnId);
+      else if (job.workflow !== "compose-review-name") {
+        const upgraded = this.upgrade(job);
+        if (upgraded) this.save(upgraded);
+        else this.fail(job.requestId, "DOUBAO_WORKFLOW_REPLACED");
+      }
+    }
+  }
+
+  private upgrade(job: Job): Job | undefined {
+    if (job.workflow === "compose-review-name") return job;
+    if (job.turnId || typeof job.template !== "string" || !job.template.trim()) return;
+    const next: Job = { ...job, workflow: "compose-review-name", corrections: 0, correction: undefined };
+    if (job.phase === "generate") {
+      return { ...next, requiredCount: requestedLyricReferenceCount(this.repo, job.promptTemplateId, job.template) };
+    }
+
+    const previousDraft = job.draft;
+    if (!previousDraft || !job.kind) return;
+    const generated = readLyricGeneration(JSON.stringify({
+      kind: job.kind, style: previousDraft.style, lyrics: previousDraft.lyrics, language: previousDraft.language,
+      referenceTitles: job.referenceTitles ?? previousDraft.blueprints ?? [], referenceTheme: previousDraft.referenceTheme,
+    }), job.kind);
+    if (!generated) return;
+    const previousReview = job.reviews?.at(-1);
+    const savedReview = previousReview && previousReview.lyrics === generated.draft.lyrics
+      ? readLyricReview(JSON.stringify(previousReview)) : null;
+    const review = savedReview?.matchesScope ? savedReview.review : null;
+    return {
+      ...next, referenceTitles: generated.referenceTitles,
+      draft: review ? { ...generated.draft, review } : generated.draft,
+      ...(generated.kind === "vocal" && review
+        ? reviewOutcome(job.reviewSettings, job.round, review.score)
+        : { phase: generated.kind === "vocal" ? "review" : "title", targetMet: undefined }),
+    };
+  }
+
+  private messages(job: Job) {
+    const feedback = job.correction;
+    if (job.phase === "generate") return lyricGenerationMessages({
+      template: job.template, kind: job.kind, referenceCount: job.requiredCount,
+      excludedReferences: job.requiredCount === 0 ? [] : this.references.recent(job.promptTemplateId),
+      context: job.theme ? { theme: job.theme } : undefined, guidance: job.guidance, feedback,
+    });
+    if (job.phase === "review") return lyricReviewMessages(job.draft!, {
+      template: job.template, theme: job.theme, referenceTitles: job.referenceTitles, guidance: job.guidance, feedback,
+    });
+    const excludedTitles = this.recentTitles(job);
+    const { retained } = retainUniqueLyricTitles(job.retained ?? {}, excludedTitles);
+    return lyricNamingMessages(job.draft!, { excludedTitles, retained, language: job.draft?.language, feedback });
+  }
+
+  next(id: string) {
+    return this.repo.transaction(() => {
+      const saved = this.get(id);
+      if (!live(saved) || saved.turnId) return null;
+      const job = this.upgrade(saved);
+      if (!job) {
+        this.save({ ...saved, state: "failed", reason: "DOUBAO_WORKFLOW_REPLACED" });
+        return null;
+      }
+      const messages = this.messages(job);
+      const prompt = (job.phase === "generate" ? [...messages].reverse() : messages)
+        .map(message => message.content).join("\n\n");
+      const turnId = randomUUID();
+      this.save({ ...job, state: "running", turnId });
+      return { prompt, turnId, phase: job.phase, accountId: job.accountId, mode: job.mode };
+    });
+  }
+  answer(id: string, raw: string, turnId: string) {
+    return this.repo.transaction(() => {
+      const job = this.get(id);
+      if (!live(job) || !job.turnId || job.turnId !== turnId) return publicRun(job);
+      if (job.workflow !== "compose-review-name") return this.fail(id, "DOUBAO_REPLY_INTERRUPTED", turnId);
+      let correction = "回复格式或字段不符合要求，请按指定 JSON 完整返回。";
+      let reason = "DOUBAO_REPLY_INVALID";
+      if (job.phase === "generate") {
+        const reply = readLyricGeneration(raw, job.kind, job.requiredCount);
+        if (reply && this.references.accept(job.promptTemplateId, job.requestId, reply.referenceTitles)) {
+          return this.save({ ...job, kind: reply.kind, draft: reply.draft, referenceTitles: reply.referenceTitles,
+            turnId: undefined, phase: reply.kind === "vocal" ? "review" : "title", corrections: 0, correction: undefined });
+        }
+        if (reply) correction = "请从排除清单以外重新选择借鉴歌曲，确保名称不重复。";
+      } else if (job.phase === "review") {
+        const result = readLyricReview(raw);
+        if (result?.matchesScope) {
+          const { lyrics, review } = result;
+          const { score } = review;
+          const draft = { ...job.draft!, lyrics, review };
+          const round = job.round + 1;
+          return this.save({ ...job, draft, ...reviewOutcome(job.reviewSettings, round, score), round, score,
+            reviews: [...(job.reviews ?? []), { round, ...review, lyrics }],
+            turnId: undefined, corrections: 0, correction: undefined });
+        }
+        if (result) {
+          correction = lyricReviewScopeCorrection;
+          reason = "LYRIC_STYLE_OR_THEME_MISMATCH";
+        }
+      } else {
+        const excludedTitles = this.recentTitles(job);
+        const accepted = retainUniqueLyricTitles(job.retained ?? {}, excludedTitles).retained;
+        const proposed = readLyricNames(raw);
+        const { retained } = retainUniqueLyricTitles({ ...proposed, ...accepted }, excludedTitles);
+        if (retained.title && retained.alternateTitle) {
+          const pair = { title: retained.title, alternateTitle: retained.alternateTitle };
+          recordDoubaoTitles(this.repo, job.promptTemplateId, pair);
+          return this.save({ ...job, state: "completed", turnId: undefined, result: {
+            ...pair, style: job.draft!.style,
+            ...(job.draft!.lyrics === undefined ? {} : { lyrics: job.draft!.lyrics }),
+            ...(job.referenceTitles?.length ? { blueprints: job.referenceTitles } : {}),
+          } });
+        }
+        job.retained = retained;
+        correction = "请换一个符合文件名规则、区别于另一个名称和近期排除清单的新歌名，只调整缺少的名称。";
+      }
+      if (job.corrections >= 2) return this.fail(id, reason, turnId);
+      return this.save({ ...job, turnId: undefined, corrections: job.corrections + 1, correction });
+    });
+  }
+  fail(id: string, reason: string, turnId?: string) {
+    return this.repo.transaction(() => {
+      const job = this.get(id);
+      if (!live(job) || (turnId && job.turnId !== turnId)) return publicRun(job);
+      return this.save({ ...job, state: "failed", turnId: undefined, reason });
+    });
+  }
+  stop(input: { accountId: string; requestId: string }) {
+    return this.repo.transaction(() => {
+      const job = this.get(input.requestId);
+      if (job.accountId !== input.accountId) throw Error("DOUBAO_RUN_MISSING");
+      if (!live(job)) return publicRun(job);
+      if (this.onChange) setImmediate(this.onChange);
+      return this.save({ ...job, state: "stopped", turnId: undefined });
+    });
+  }
+}

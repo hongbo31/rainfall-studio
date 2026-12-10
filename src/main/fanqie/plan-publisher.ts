@@ -1,7 +1,7 @@
 import {pendingFanqieContractId,type FanqieCatalogQuery,type FanqieCatalogReport} from '../../shared/fanqie-catalog';
 import {defaultFanqieAccountId} from '../../shared/platform-accounts';
 
-type Upload={status:()=>{busy:boolean};publishScheduled:(input:unknown,check?:()=>Promise<void>)=>Promise<any>;
+type Upload={status:()=>{busy:boolean};isBusy?:()=>boolean;publishScheduled:(input:unknown,check?:()=>Promise<void>)=>Promise<any>;
  publishScheduledBatch?:(input:unknown,check:(workId?:string)=>Promise<void>)=>Promise<any>};
 type PendingFanqieReceipt={accountId?:string;accountKey:string;continueAfterContract?:true;record:{id:string;title:string}};
 type Options={rpc:(method:string,input?:unknown)=>Promise<any>;available:()=>boolean;generation:()=>number;upload:Upload;
@@ -50,7 +50,7 @@ export function createPlanFanqiePublisher(o:Options){
    for(const [runId,group] of groups){
     if(!current())return;
     if(group.length!==group[0].batchSize||!group.every(job=>job.state==='ready'))continue;
-    if(!upload.publishScheduledBatch||upload.status().busy)continue;
+    if(!upload.publishScheduledBatch||(upload.isBusy?.()??upload.status().busy))continue;
     const claimed=await rpc('claimBatch',{runId});
     try{
      const batch=await upload.publishScheduledBatch({
@@ -77,7 +77,7 @@ export function createPlanFanqiePublisher(o:Options){
    for(const next of jobs.filter((job:any)=>job.state==='ready'&&!job.batchSize)){
     if(jobs.some((job:any)=>job.runId===next.runId&&['unknown','blocked','dispatching'].includes(job.state)))continue;
     if(!current())return;
-    if(upload.status().busy)continue;
+    if(upload.isBusy?.()??upload.status().busy)continue;
     const job=await rpc('claim',{id:next.id});
     try{
      if(job.accountId!==next.accountId)throw Error('FANQIE_BATCH_SCOPE_CHANGED');

@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { imageChoiceSchema } from "./platform-image";
+import type { SongType } from "./local-artist";
+import type { QishuiStudioInput } from "./qishui";
 
 export const browserMusicProviders = {
   yourmusic: { label: "谱乐 AI", route: "pule_browser" },
@@ -29,6 +31,26 @@ export const WorkflowPuleSchema = z.strictObject({
 });
 export type WorkflowPule = z.infer<typeof WorkflowPuleSchema>;
 
+export const WorkflowQishuiInputsSchema = WorkflowPuleSchema.shape.inputs.pick({ title: true, alternateTitle: true, style: true, lyrics: true })
+  .extend({ inspiration: lyricField.optional() });
+export type WorkflowQishuiInputs = z.infer<typeof WorkflowQishuiInputsSchema>;
+export const defaultWorkflowQishuiInputs = { title: "title", alternateTitle: "alternateTitle", inspiration: "style", style: "style", lyrics: "lyrics" } as const satisfies WorkflowQishuiInputs;
+
+export function workflowQishuiInputFields(creationMode: QishuiStudioInput["creationMode"],
+  instrumental: boolean): readonly (keyof WorkflowQishuiInputs)[] {
+  const titles = ["title", "alternateTitle"] as const;
+  if (creationMode === "inspiration") return [...titles, "inspiration"];
+  return instrumental ? [...titles, "style"] : [...titles, "lyrics", "style"];
+}
+
+export function workflowQishuiInputsComplete(inputs: WorkflowQishuiInputs | undefined,
+  creationMode: QishuiStudioInput["creationMode"], instrumental: boolean) {
+  return workflowQishuiInputFields(creationMode, instrumental).every(field => {
+    const source = inputs?.[field];
+    return !!source && (!instrumental || source !== "lyrics");
+  });
+}
+
 export const WorkflowBrowserMusicSchema = WorkflowPuleSchema.extend({
   provider: z.enum(Object.keys(browserMusicProviders) as BrowserMusicProvider[]),
   creationMode: z.enum(["custom", "text"]).default("custom"),
@@ -46,6 +68,25 @@ export type WorkflowBrowserMusic = z.infer<typeof WorkflowBrowserMusicSchema>;
 
 export function workflowBrowserMusic(workflow?: { browserMusic?: WorkflowBrowserMusic; pule?: WorkflowPule }): WorkflowBrowserMusic | undefined {
   return workflow?.browserMusic ?? (workflow?.pule && { ...workflow.pule, provider: "yourmusic", creationMode: "custom" });
+}
+
+export function workflowLyricComposition(songType?: SongType, workflow?: {
+  browserMusic?: WorkflowBrowserMusic;
+  pule?: WorkflowPule;
+  qishuiStudio?: { creationMode: QishuiStudioInput["creationMode"]; inputs?: WorkflowQishuiInputs };
+}): "vocal" | "instrumental" | "inspiration" {
+  if (songType === "instrumental") return "instrumental";
+  const qishui = workflow?.qishuiStudio;
+  if (qishui?.creationMode === "inspiration") {
+    const inputs = qishui.inputs ?? defaultWorkflowQishuiInputs;
+    return inputs.inspiration === "lyrics" ? "vocal" : "inspiration";
+  }
+  const music = workflowBrowserMusic(workflow);
+  if (music?.creationMode === "text") {
+    const { title, alternateTitle, style, inspiration } = music.inputs;
+    if (![title, alternateTitle, style ?? inspiration].includes("lyrics")) return "inspiration";
+  }
+  return "vocal";
 }
 
 export function workflowPuleInputsComplete(inputs: WorkflowPule["inputs"], instrumental: boolean, requireLyrics = true) {

@@ -34,6 +34,9 @@ export function createCoreRequestQueue(onTiming?: (timing: CoreQueueTiming) => v
   let running = false;
   let runningReads = 0;
   let requestsSinceTick = 0;
+  const traceColdTick = process.env.RAINFALL_PERF_TRACE_COLD_TICK === '1';
+  let tracedTickEnqueue = false;
+  let tracedTickStart = false;
 
   function schedule<T>(kind: CoreQueueTiming['kind'], label: string, task: () => T | Promise<T>, interactive = false, traceId?: string) {
     let resolve!: (value: T) => void;
@@ -73,6 +76,11 @@ export function createCoreRequestQueue(onTiming?: (timing: CoreQueueTiming) => v
         } else requestsSinceTick++;
         job.queueDepth = requests.length + (pendingTick ? 1 : 0);
         const startedAt = performance.now();
+        if (takeTick && traceColdTick && !tracedTickStart && job.label === 'studio.tick') {
+          tracedTickStart = true;
+          try { onTiming?.({kind:'tick',label:'studio.tick.started',queueWaitMs:Math.max(0,startedAt-job.enqueuedAt),durationMs:0,queueDepth:job.queueDepth}); }
+          catch { /* Diagnostics must never interrupt queued work. */ }
+        }
         try {
           const value = await job.task();
           job.resolve(value);
@@ -114,6 +122,11 @@ export function createCoreRequestQueue(onTiming?: (timing: CoreQueueTiming) => v
       kind: 'tick', label: label.slice(0, 120), enqueuedAt: performance.now(), task,
       resolve: () => resolve(), reject, promise,
     };
+    if (traceColdTick && !tracedTickEnqueue && pendingTick.label === 'studio.tick') {
+      tracedTickEnqueue = true;
+      try { onTiming?.({kind:'tick',label:'studio.tick.enqueued',queueWaitMs:0,durationMs:0,queueDepth:requests.length+1}); }
+      catch { /* Diagnostics must never interrupt queued work. */ }
+    }
     void drain();
     return promise;
   }

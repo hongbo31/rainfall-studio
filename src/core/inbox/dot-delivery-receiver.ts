@@ -1,13 +1,15 @@
-import fs from "node:fs";
+import * as files from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import { InboxId } from "../../shared/inbox";
 import { DeliveryReadySchema } from "../../shared/dot-delivery";
-import { readDeliveryPackage } from "./dot-delivery-package";
-import { directory, read, json, writeJson, sha } from "./dot-delivery-files";
-import { DotDeliveryStore } from "./dot-delivery-store";
-import { assertInboxPath } from "./receiver";
+import { deliveryFailure, readDeliveryPackage } from "./dot-delivery-package";
+import { assertDeliveryPath, directoryAsync, readAsync, json, writeJsonAsync, sha,
+  statDeliveryPath, writeFileDurably, removeOwnedFile } from "./dot-delivery-files";
+import { DotDeliveryStore, type DotDeliveryReceipt } from "./dot-delivery-store";
+import { DotDeliveryReceiptSweep } from "./dot-delivery-receipts";
+import type { PlanArchiveCheckpoint } from "../download-archive";
 import { inboxHash } from "./service";
 
 const statePrefix = "dot-delivery-state:";
@@ -18,32 +20,33 @@ type Options = {
   mediaRoot: string;
   now?: () => Date;
   afterCommit?: () => void;
+  checkpoint?: PlanArchiveCheckpoint;
+  isCurrent?: () => boolean;
 };
-function materialize(root: string, bytes: Buffer, hash: string, ext: string) {
+async function materialize(root: string, bytes: Buffer, hash: string, ext: string, check: () => void) {
+  check();
   const parent = path.join(root, "sha256", hash.slice(0, 2));
-  directory(parent);
+  await directoryAsync(parent);
   const dest = path.join(parent, hash + "." + ext);
-  if (fs.existsSync(dest)) {
-    if (sha(read(dest, 20 * 1024 * 1024)) !== hash)
+  if (await statDeliveryPath(dest)) {
+    if (sha(await readAsync(dest, 20 * 1024 * 1024)) !== hash)
       throw Error("DELIVERY_MEDIA_CONFLICT");
     return;
   }
-  const temporary = path.join(parent, randomUUID() + ".partial"),
-    fd = fs.openSync(temporary, "wx");
+  const temporary = path.join(parent, randomUUID() + ".partial");
+  const staged = await writeFileDurably(temporary, bytes, check);
   try {
-    fs.writeFileSync(fd, bytes);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
-    assertInboxPath(dest);
-    if (fs.existsSync(dest)) {
-      if (sha(read(dest, 20 * 1024 * 1024)) !== hash)
+    await assertDeliveryPath(dest);
+    await assertDeliveryPath(temporary);
+    if (await statDeliveryPath(dest)) {
+      if (sha(await readAsync(dest, 20 * 1024 * 1024)) !== hash)
         throw Error("DELIVERY_MEDIA_CONFLICT");
-    } else fs.renameSync(temporary, dest);
+    } else {
+      check();
+      await files.rename(temporary, dest);
+    }
   } finally {
-    if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    await removeOwnedFile(temporary, staged);
   }
 }
 
@@ -53,7 +56,16 @@ export class DotDeliveryReceiver {
   private running = false;
   lastScanAt: string | null = null;
   lastError: string | null = null;
-  constructor(readonly options: Options) {}
+  private receiptSweep: DotDeliveryReceiptSweep;
+  constructor(readonly options: Options) {
+    this.receiptSweep = new DotDeliveryReceiptSweep(options.store);
+  }
+  private active() { return !this.stopped && this.options.isCurrent?.() !== false; }
+  private check = () => { if (!this.active()) throw Error("DELIVERY_SCAN_CANCELLED"); };
+  private checkpoint: PlanArchiveCheckpoint = step => {
+    const execute = () => { this.check(); return step(); };
+    return this.options.checkpoint ? this.options.checkpoint(execute) : Promise.resolve().then(execute);
+  };
   private now() {
     return this.options.now?.() ?? new Date();
   }
@@ -112,6 +124,18 @@ export class DotDeliveryReceiver {
   stop() {
     this.stopped = true;
   }
+  private async ensureReceipt(receipt: DotDeliveryReceipt) {
+    this.check();
+    const name = InboxId.parse(receipt.deliveryId) + ".json";
+    const file = path.join(this.options.receiptsRoot, name);
+    try {
+      if ((await readAsync(file, 1024 * 1024)).equals(Buffer.from(JSON.stringify(receipt, null, 2)))) return;
+    } catch (error) {
+      const reason = (error as NodeJS.ErrnoException)?.code ?? (error as Error)?.message;
+      if (reason !== "ENOENT" && reason !== "DELIVERY_FILE_LIMIT") throw error;
+    }
+    await writeJsonAsync(this.options.receiptsRoot, name, receipt, { check: this.check });
+  }
   private async receive(id: string, folder: string) {
     const {
       ready,
@@ -122,7 +146,9 @@ export class DotDeliveryReceiver {
       folder,
       id,
       this.options.store.channel.workspaceRef,
+      this.check,
     );
+    this.check();
     this.options.store.validatePackage(manifest, textPackage);
     const images = verifiedImages.map(({ descriptor, verified, bytes }) => {
       const { width, height, ...facts } = verified;
@@ -141,61 +167,63 @@ export class DotDeliveryReceiver {
         bytes,
       };
     });
-    if (this.stopped) return;
     // Immutable media may exist without a DB row after a crash; that is safe to reuse on the next scan.
     for (const image of images)
-      materialize(
+      await materialize(
         this.options.mediaRoot,
         image.bytes,
         image.asset.sha256,
         image.asset.ext,
+        this.check,
       );
-    const receipt = this.options.store.commit({
+    const receipt = await this.checkpoint(() => this.options.store.commit({
       manifest,
       manifestSha256: ready.manifestSha256,
       textPackage,
       images: images.map(({ bytes, ...image }) => image),
-    });
+    }));
     this.options.afterCommit?.();
-    writeJson(
-      this.options.receiptsRoot,
-      InboxId.parse(receipt.deliveryId) + ".json",
-      receipt,
-    );
-    this.saveState(id, {
+    await this.ensureReceipt(receipt);
+    await this.checkpoint(() => this.saveState(id, {
       state: "imported",
       attempts: 0,
       reason: null,
       nextAttemptAt: null,
-    });
+    }));
   }
   async scanOnce() {
-    if (this.stopped || this.running) return;
+    if (!this.active() || this.running) return;
     this.running = true;
+    this.lastError = null;
     try {
-      directory(this.options.deliveriesRoot);
-      directory(this.options.receiptsRoot);
+      await directoryAsync(this.options.deliveriesRoot);
+      this.check();
+      await directoryAsync(this.options.receiptsRoot);
       // Commit precedes receipt: recover acknowledgements even if READY or the original package disappeared.
-      for (const receipt of this.options.store.receipts()) {
-        writeJson(
-          this.options.receiptsRoot,
-          InboxId.parse(receipt.deliveryId) + ".json",
-          receipt,
-        );
-        const saved = this.state(receipt.deliveryId);
-        if (!saved || saved.state === "waiting")
-          this.saveState(receipt.deliveryId, {
-            state: "imported",
-            attempts: 0,
-            reason: null,
-            nextAttemptAt: null,
-          });
+      for (const receipt of await this.receiptSweep.next(this.checkpoint)) {
+        try {
+          await this.ensureReceipt(receipt);
+          this.check();
+          const current = this.state(receipt.deliveryId);
+          if (!current || current.state === "waiting")
+            await this.checkpoint(() => {
+              const saved = this.state(receipt.deliveryId);
+              if (!saved || saved.state === "waiting") this.saveState(receipt.deliveryId, {
+                state: "imported", attempts: 0, reason: null, nextAttemptAt: null,
+              });
+            });
+        } catch (error) {
+          if (!this.active()) return;
+          this.lastError ??= deliveryFailure(error).reason;
+        }
       }
-      const scan = fs.opendirSync(this.options.deliveriesRoot);
+      this.check();
+      const scan = await files.opendir(this.options.deliveriesRoot);
       let count = 0;
       try {
         let entry;
-        while (!this.stopped && (entry = scan.readSync()) && count < 100) {
+        while (this.active() && count < 100 && (entry = await scan.read())) {
+          this.check();
           if (!entry.isDirectory() || !InboxId.safeParse(entry.name).success)
             continue;
           const id = entry.name,
@@ -207,12 +235,13 @@ export class DotDeliveryReceiver {
             Date.parse(old.nextAttemptAt) > this.now().getTime()
           )
             continue;
-          if (!fs.existsSync(path.join(folder, "READY.json"))) continue;
+          if (!await statDeliveryPath(path.join(folder, "READY.json"))) continue;
+          this.check();
           const known = this.options.store.lookup(id);
           if (old?.state === "imported" && known) {
             try {
               const head = DeliveryReadySchema.parse(
-                json(read(path.join(folder, "READY.json"), 4096)),
+                json(await readAsync(path.join(folder, "READY.json"), 4096)),
               );
               if (
                 head.deliveryId === id &&
@@ -226,16 +255,9 @@ export class DotDeliveryReceiver {
           count++;
           try {
             await this.receive(id, folder);
-            this.lastError = null;
-          } catch (e: any) {
-            const reason =
-              e?.name === "ZodError"
-                ? "DELIVERY_SCHEMA_REJECTED"
-                : /^[A-Z][A-Z0-9_]+$/.test(e?.message ?? "")
-                  ? e.message
-                  : /^[A-Z][A-Z0-9_]+$/.test(e?.code ?? "")
-                    ? e.code
-                    : "DELIVERY_IO_FAILED";
+          } catch (error) {
+            if (!this.active()) return;
+            const { reason } = deliveryFailure(error);
             const attempts = (old?.attempts ?? 0) + 1;
             const transient =
               [
@@ -262,7 +284,7 @@ export class DotDeliveryReceiver {
               reason.startsWith("SQLITE_IOERR_") ||
               reason.startsWith("SQLITE_BUSY_");
             const waiting = transient;
-            this.saveState(id, {
+            await this.checkpoint(() => this.saveState(id, {
               state: waiting ? "waiting" : "rejected",
               reason,
               attempts,
@@ -272,25 +294,23 @@ export class DotDeliveryReceiver {
                       [30000, 60000, 300000, 900000][Math.min(attempts - 1, 3)],
                   ).toISOString()
                 : null,
-            });
-            this.lastError = reason;
+            }));
+            this.lastError ??= reason;
             if (!waiting)
-              writeJson(this.options.receiptsRoot, id + ".error.json", {
+              await writeJsonAsync(this.options.receiptsRoot, id + ".error.json", {
                 status: "rejected",
                 deliveryId: id,
                 reason,
                 attempts,
-              });
+              }, { check: this.check });
           }
         }
       } finally {
-        scan.closeSync();
+        await scan.close();
       }
-      this.lastScanAt = this.now().toISOString();
-    } catch (e: any) {
-      this.lastError = /^[A-Z][A-Z0-9_]+$/.test(e?.message ?? "")
-        ? e.message
-        : "DELIVERY_IO_FAILED";
+      if (this.active()) this.lastScanAt = this.now().toISOString();
+    } catch (error) {
+      if (this.active()) this.lastError ??= deliveryFailure(error).reason;
     } finally {
       this.running = false;
     }

@@ -11,22 +11,22 @@ const bundle = await build({
   platform: "node",
   format: "cjs",
   packages: "external",
+  loader: { ".css": "empty" },
 });
 const fixture = { exports: {} };
 compileFunction(bundle.outputFiles[0].text, ["module", "exports", "require"])(
   fixture, fixture.exports, createRequire(import.meta.url),
 );
-const { renderConfiguration, renderAccountManagement, configurationCategoryCycle } = fixture.exports;
+const { renderConfiguration, renderAccountManagement } = fixture.exports;
 
-test("configuration center only exposes the five remaining categories", () => {
+test("configuration center exposes settings and removes publication diagnostics", () => {
   const html = renderConfiguration();
   assert.match(html, /配置中心/);
   assert.deepEqual([...html.matchAll(/role="tab"[^>]*id="category-[^"]+"[^>]*>([^<]+)<\/button>/g)].map(match => match[1]),
-    ["模型 API", "提示词管理", "下载目录", "诊断与历史", "外观"]);
+    ["模型 API", "提示词管理", "下载目录", "浏览器自动化", "外观", "客户端更新"]);
   assert.match(html, /id="category-models"[^>]*aria-selected="true"/);
   assert.match(renderConfiguration("inbox"), /id="category-inbox"[^>]*aria-selected="true"/);
-  assert.doesNotMatch(html, /发布平台配置|番茄发布规则|艺人资料与创作默认值|category-(?:artists|platforms)/);
-  assert.deepEqual(configurationCategoryCycle(), { initial: false, opened: true, left: false, returned: false });
+  assert.doesNotMatch(html, /诊断与历史|发布平台配置|番茄发布规则|艺人资料与创作默认值|category-(?:artists|platforms|diagnostics)/);
 });
 
 test("account management retains artist editing, default accounts and scoped Fanqie upload authorization", () => {

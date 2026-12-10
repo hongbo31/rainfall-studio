@@ -58,6 +58,9 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_DOWNLOAD_SINGER_AMBIGUOUS: "目录可能对应多位同名歌手，请核对账号的艺人信息。",
   FANQIE_DOWNLOAD_SAME_TITLE: "旧版扫描曾因歌名重复跳过；重新扫描时会按音频区分歌曲。",
   FANQIE_DOWNLOAD_COVER_REQUIRED: "缺少对应的 JPG 或 PNG 封面。",
+  FANQIE_DOWNLOAD_COVER_API_REQUIRED: "缺少封面，且配置中心尚未设置可用的默认图像 API。",
+  FANQIE_DOWNLOAD_COVER_GENERATION_FAILED: "自动生成封面失败，请查看执行日志中的歌曲和图像服务错误。",
+  FANQIE_DOWNLOAD_SIDECAR_WRITE_FAILED: "无法在音频所在目录写入封面或 TXT，请检查目录权限。",
   FANQIE_DOWNLOAD_LYRICS_REQUIRED: "没有对应 TXT 歌词时会跳过歌词上传。",
   FANQIE_DOWNLOAD_PROOF_REQUIRED: "缺少该歌曲的版权证明。请放入同目录，使用「歌曲名_版权证明」命名。",
   FANQIE_DOWNLOAD_PROOF_INVALID: "版权证明支持 ZIP、JPG、JPEG、PNG、BMP、PDF，且须为不超过 200 MB 的非空文件。",
@@ -179,6 +182,7 @@ export type FanqieDownloadSong = {
   singer: string;
   release?: FanqieDirectoryRelease;
   issue?: string;
+  needsCover?: true;
 };
 
 export type FanqieDownloadBatchItem = FanqieDownloadSong & {

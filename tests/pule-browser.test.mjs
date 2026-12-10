@@ -1089,7 +1089,7 @@ test("谱乐 AI Playwright control and task recovery", async t => {
     assert.equal(review.code, "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE", f.events.join(", "));
     assert.deepEqual(review.files.map(file => file.version), ["A"]);
     assert.deepEqual(f.requests, ["/fixture-new-a.wav"]);
-    assert.ok(f.events.includes("wav-menu:new-b"));
+    assert.equal(f.events.filter(event => event === "wav-menu:new-b").length, 2);
     assert.ok(!f.events.includes("unrelated-download-click"));
     assert.equal(f.closed, 1);
   });
@@ -1149,6 +1149,20 @@ test("谱乐 AI Playwright control and task recovery", async t => {
     assert.throws(() => f.confirm(quote), /PULE_QUOTE_EXPIRED/);
     assert.deepEqual(f.requests, []);
   });
+});
+
+test("谱乐第二版 WAV 确认框首次缺失时仅重试同一首歌一次", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const f = await fixture(t, browser, { missingDownloadDialogOnce: "new-b" });
+  await f.jobs.start(f.input);
+  const completed = await f.wait("completed").catch(error => {
+    assert.fail(error.message + ": " + JSON.stringify({ job: f.jobs.status()[0], events: f.events }));
+  });
+  assert.deepEqual(completed.files.map(file => file.version), ["A", "B"]);
+  assert.deepEqual(f.requests, ["/fixture-new-a.wav", "/fixture-new-b.wav"]);
+  assert.equal(f.events.filter(event => event === "wav-menu:new-b").length, 2);
+  assert.equal(f.events.filter(event => event === "download-file:new-b").length, 1);
 });
 
 test("谱乐 uses the explicitly selected cover model for both archived recordings", async t => {
@@ -1270,12 +1284,13 @@ test("谱乐 uses the selected publishing account and artist independently of it
   const prompt = await call("promptLibrary.save", { id: randomUUID(), name: "咪咕纯音乐", content: "隔离提示词", expectedRevision: null });
   const template = await call("migu.templates.save", { accountId: migu.id, name: "器乐", promptTemplateId: prompt.id,
     language: "中文", instrumental: true, genres: ["流行"], copyrightScope: "全球", copyrightProofPath: null,
-    creatorDeclaration: "AI工具原创生成", aName: "一版", bName: "二版" });
+    creatorDeclaration: "AI工具原创生成", aName: "一版", bName: "二版", coverResolution: 1800 });
   const miguPublication = { platform: "migu", accountId: migu.id, templateId: template.id };
   for (const [method, accountId] of [
     ["internal.puleBrowser.scope", accounts[0].id], ["internal.sunoCnBrowser.scope", sunoAccount.id],
   ]) {
     const scope = await call(method, { accountId, artistId: artist.id, publication: miguPublication });
+    assert.equal(scope.coverResolution, 1800);
     assert.equal(scope.songType, "instrumental");
     assert.deepEqual(scope.singers, { A: "陈白狐", B: "陈天狐" });
     assert.deepEqual(scope.archiveFolderParts, {

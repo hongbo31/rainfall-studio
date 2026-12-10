@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { BrowserContext, Frame, Page } from "playwright-core";
 import {
-  assertFanqieDownloadTrack,
+  assertFanqieDownloadFile, assertFanqieDownloadTrack,
   type FanqieDownloadArchive, type FanqieDownloadScanDiagnostics, type FanqieDownloadScope, type FanqieDownloadTrack,
 } from "../../core/fanqie-downloads";
 import { digest } from "../../core/assets";
@@ -11,7 +11,7 @@ import { FanqieDownloadCleanupQueue, hasPendingFanqieCleanup } from "../../core/
 import { isDownloadFolderPart, songDownloadCollisionStem } from "../../core/download-filenames";
 import { verifyFanqieMaterials } from "../../core/fanqie";
 import { fanqieOrigin, type FanqieAuthorizationPreference, type FanqieInput } from "../../shared/fanqie";
-import { checkFanqieNewUpload, fanqieTitleKey, type FanqieCatalog, type FanqieCatalogQuery, type FanqieCatalogRow } from "../../shared/fanqie-catalog";
+import { checkFanqieNewUpload, fanqieCatalogPath, fanqieTitleKey, type FanqieCatalog, type FanqieCatalogQuery, type FanqieCatalogRow } from "../../shared/fanqie-catalog";
 import {
   defaultFanqieDirectoryPreferences, defaultFanqieDirectoryRelease, fanqieRecycledRejectionIssue,
   isFanqieDownloadActive, isFanqieDownloadItemSettled, isFanqieRecycledRejection,
@@ -23,12 +23,13 @@ import { navigatePlatformPage } from "../browser-navigation";
 import { fanqieRosterNameKey } from "./artist-creation";
 import { authorizeFanqieRecords } from "./authorize-records";
 import { FanqieCatalogSession, fanqieCatalogError } from "./catalog-session";
-import { fanqieHomeUrl, fanqieUploadFormUrl as formUrl, openFanqieDirectoryWindow } from "./directory-page";
+import { fanqieHomeUrl, fanqiePublishWorksUrl, fanqieUploadFormUrl as formUrl, openFanqieDirectoryWindow } from "./directory-page";
 import { executeFanqieDirectoryForm, type FanqieDirectorySong } from "./directory-form";
 import { fanqieContractUrl, isFanqieAuthorizationPage, readFanqieSigningPage, type FanqieExistingSigningPage } from "./directory-signature";
 import { FanqieDirectoryTrace, type FanqieDirectoryTracePort } from "./directory-trace";
 import { prepareFanqieWorkMaterials } from "./materials";
 import { recycleFanqieFile } from "./recycle-file";
+import { fanqieDirectoryAudio, repairFanqieDirectorySidecars, type GenerateFanqieDirectoryCover } from "./directory-sidecars";
 
 export type FanqieDownloadBinding = { batchId:string; id:string; sourceIdentity:string; audioSha256:string; originalTitle?:string; promptEngine?:string };
 export type FanqieUploadJob = {
@@ -56,6 +57,7 @@ type CatalogAccount = Awaited<ReturnType<FanqieCatalogSession["inspect"]>>;
 type DirectorySingers = Awaited<ReturnType<FanqieCatalogSession["resolveDirectorySingers"]>>;
 type SignatureScope = {id:string;round:number};
 type WorkPage = {id:string;url:string;signing?:true};
+const completedUploadLandingPages = new Set([fanqieHomeUrl,fanqiePublishWorksUrl,fanqieOrigin+fanqieCatalogPath]);
 type SignatureWatch = SignatureScope & {
   stage:FanqieSignatureStage;issue?:string;canContinue:()=>boolean;stop:()=>void;
   closeCompletedPopup:()=>Promise<void>;
@@ -69,6 +71,7 @@ type Options = {
   root:string; stateDirectory:string; session:FanqieCatalogSession;
   generation:()=>number; guard:(generation:number)=>void; configuration:()=>Configuration|null;
   downloads?:(scope?:FanqieDownloadScope)=>Promise<FanqieDownloadArchive>;
+  generateMissingCover?:GenerateFanqieDirectoryCover;
   jobs:()=>FanqieUploadJob[]; save:(job:FanqieUploadJob)=>void; archive:(job:FanqieUploadJob)=>void;
   claimUploadJob?:(job:FanqieUploadJob,reservation?:DirectoryAudioReservation)=>void;
   reserveUploadAudio?:(accountKey:string,audioSha256:string,batchId:string,itemId:string)=>DirectoryAudioReservation|undefined;
@@ -165,7 +168,7 @@ function canRetryDownload(job:FanqieUploadJob,track:FanqieDownloadTrack) {
     // not an interrupted draft transfer. Preserve the original job for reconciliation.
     (!!job.officialRecord||!!job.pending&&job.pending!==finalIntent)&&
     job.title===track.title&&job.download?.id===track.id&&job.download.originalTitle===track.originalTitle&&
-    job.download.sourceIdentity===track.source?.audio.identity;
+    job.download.sourceIdentity===fanqieDirectoryAudio(track)?.identity;
 }
 
 export function canRetryBeforeFinalConfirmation(job:FanqieUploadJob) {
@@ -290,7 +293,12 @@ export class FanqieDirectoryRun {
     const existing=new Map(this.options.jobs().filter(job=>job.download).map(job=>[job.download!.id,job]));
     const items=archive.items.map(track=>{
       const song=publicSong(track),job=existing.get(track.id);
-      if(!song.issue&&track.source&&job?.download?.sourceIdentity===track.source.audio.identity&&!canRetryDownload(job,track))
+      const audio=fanqieDirectoryAudio(track);
+      if(this.options.generateMissingCover&&track.coverRepair){
+        song.issue=undefined;
+        song.needsCover=true;
+      }
+      if(!song.issue&&audio&&job?.download?.sourceIdentity===audio.identity&&!canRetryDownload(job,track))
         song.issue=job.officialRecord?"FANQIE_AUDIO_ALREADY_RECORDED":"FANQIE_AUDIO_JOB_PENDING";
       return song;
     });
@@ -444,8 +452,9 @@ export class FanqieDirectoryRun {
       const track=tracksById.get(song.id);
       // File paths and scan IDs can change when a folder is moved or rebuilt.
       // The audio hash is the durable identity for detecting a prior submission.
-      if(!song.issue&&track?.source&&pendingAudioJobs.length){
-        const audioSha256=digest(track.source.audio.file);
+      const audio=track&&fanqieDirectoryAudio(track);
+      if(!song.issue&&audio&&pendingAudioJobs.length){
+        const audioSha256=digest(audio.file);
         const matching=pendingAudioJobs.find(candidate=>candidate.recordingSha256===audioSha256||
           candidate.download?.audioSha256===audioSha256);
         if(matching){
@@ -770,6 +779,7 @@ export class FanqieDirectoryRun {
               failureStage="material-preparation";
               const {input,audioSha256,previousRecord,releasedPreFinalJobCount,reservation}=await this.prepare(track,config,account,journal,existing,sessionId,guard,context);
               uploadReservation=reservation;
+              delete item.needsCover;
               input.singerArtistId=singer.artistId;
               const id=hash({account:journal.accountKey,audio:input.assets.audio.sha256});
               const job:FanqieUploadJob={
@@ -988,8 +998,10 @@ export class FanqieDirectoryRun {
     return new Map(archive.items.map(track=>[track.id,track]));
   }
   private verifyTrack(track:FanqieDownloadTrack,selected?:FanqieDownloadTrack) {
-    assertFanqieDownloadTrack(track);
     if(!selected||hash(selected)!==hash(track))throw Error("FANQIE_DOWNLOADS_CHANGED");
+    if(track.coverRepair&&this.options.generateMissingCover){
+      for(const file of Object.values(track.coverRepair.source))if(file)assertFanqieDownloadFile(file);
+    }else assertFanqieDownloadTrack(track);
   }
   private async recycleRejectedSong(journal:Journal,id:string,songIndex:number,trace:FanqieDirectoryTracePort,generation:number) {
     const active=journal.active;
@@ -1053,7 +1065,9 @@ export class FanqieDirectoryRun {
   private async prepare(track:FanqieDownloadTrack,config:Configuration,account:CatalogAccount,journal:Journal,
     existing:FanqieUploadJob[],sessionId:string,guard:()=>void,context:BrowserContext) {
     guard();
-    const audioSha256=digest(track.source!.audio.file);
+    const audio=fanqieDirectoryAudio(track);
+    if(!audio)throw Error("FANQIE_DOWNLOAD_FILE_INVALID");
+    const audioSha256=digest(audio.file);
     const reservation=this.options.reserveUploadAudio?.(account.report.accountKey,audioSha256,journal.id,track.id);
     try {
       const prepared=await this.prepareReserved(track,config,account,journal,existing,sessionId,guard,context,audioSha256);
@@ -1066,10 +1080,8 @@ export class FanqieDirectoryRun {
   private async prepareReserved(track:FanqieDownloadTrack,config:Configuration,account:CatalogAccount,journal:Journal,
     existing:FanqieUploadJob[],sessionId:string,guard:()=>void,context:BrowserContext,audioSha256:string) {
     guard();
-    const {audio,cover,lyrics,proof}=track.source!;
     const release=track.release??defaultFanqieDirectoryRelease;
     const formTitle=track.formTitle??track.title;
-    if(release.proofRequired&&!proof)throw Error("FANQIE_DOWNLOAD_PROOF_REQUIRED");
     const known=(sha256:string,except?:FanqieUploadJob)=>existing.filter(job=>job!==except&&job.accountKey===account.report.accountKey&&
       (job.download?.audioSha256===sha256||job.recordingSha256===sha256));
     const priorMatches=known(audioSha256);
@@ -1094,6 +1106,23 @@ export class FanqieDirectoryRun {
     if(prior&&!canRetryDownload(prior,track))
       throw prior.officialRecord?Error("FANQIE_AUDIO_ALREADY_RECORDED"):reconciliationError('existing-audio-job',prior.id,priorMatches.length);
     if(prior&&hasOpenUploadEditor(context,this.workPages))throw reconciliationError('upload-editor-open',prior.id);
+    if(this.options.generateMissingCover&&(track.coverRepair||!track.source?.lyrics)){
+      const check=async()=>{
+        guard();
+        await this.options.plan?.check();
+        guard();
+        if(hash(this.options.configuration())!==journal.configurationHash)throw Error("FANQIE_CONFIGURATION_CHANGED");
+      };
+      const refreshed=await repairFanqieDirectorySidecars(track,async()=>
+        (await this.snapshot(journal,{id:track.id,folder:track.folder})).get(track.id),check,this.options.generateMissingCover);
+      Object.assign(track,refreshed);
+      delete track.coverRepair;
+      delete track.issue;
+      this.save(journal);
+    }
+    if(!track.source)throw Error("FANQIE_DOWNLOAD_COVER_REQUIRED");
+    const {audio,cover,lyrics,proof}=track.source;
+    if(release.proofRequired&&!proof)throw Error("FANQIE_DOWNLOAD_PROOF_REQUIRED");
     const saved=track.artistId?config.artistAuthors?.[track.artistId]:undefined;
     const authors={
       lyricist:saved?.lyricist||track.credits?.lyricist||config.authors.lyricist,
@@ -1222,6 +1251,7 @@ export class FanqieDirectoryRun {
       if(!active)return;
       this.directoryEditor={id:journal.id,round:active.number,page,contractId:signing?.contractId};
       this.watchSignature(journal,active,page,trace,generation,signing,generationRequestedAt);
+      this.workPages.set(page,{id:journal.id,url:page.url()});
     };
     const verified=await (this.options.authorize??authorizeFanqieRecords)(this.options.root,this.options.session,journal.accountKey,
       ids,{...preference,mode:active?.mode??preference.mode},
@@ -1524,13 +1554,13 @@ export class FanqieDirectoryRun {
     }
 
     const known=new Set(journal.items.map(item=>item.id));
-    const ready=new Set(scanned.preview.items.filter(item=>!item.issue).map(item=>item.id));
+    const ready=new Map(scanned.preview.items.filter(item=>!item.issue).map(item=>[item.id,item]));
     const added=scanned.archive.items.filter(track=>!known.has(track.id)&&ready.has(track.id));
     const knownTracks=new Set(journal.tracks.map(track=>track.id));
     for(const track of added){
       if(knownTracks.has(track.id))continue;
       journal.tracks.push(track);
-      journal.items.push({...publicSong(track),state:"queued"});
+      journal.items.push({...ready.get(track.id)!,state:"queued"});
       knownTracks.add(track.id);
     }
     journal.promptEngines={...journal.promptEngines,...scanned.archive.promptEngines};
@@ -1564,7 +1594,9 @@ export class FanqieDirectoryRun {
       const owner=owned.get(page);
       if(!owner||page.isClosed())return false;
       const url=page.url();
-      return url===owner.url||!!owner.signing&&URL.canParse(url)&&new URL(url).origin===new URL(owner.url).origin;
+      if(url===owner.url)return true;
+      // An upload or authorization page can return to the creator menu after its last receipt.
+      return owner.signing?URL.canParse(url)&&new URL(url).origin===new URL(owner.url).origin:completedUploadLandingPages.has(url);
     };
     let page:Page|undefined;
     try{

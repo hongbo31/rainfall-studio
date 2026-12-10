@@ -46,6 +46,7 @@ export const FrozenRouteSchema = z.strictObject({
   credentialRef: z.string().nullable(),
   capability: z.enum([
     "text_api",
+    "text_browser",
     "music_api",
     "music_browser",
     "image_api",

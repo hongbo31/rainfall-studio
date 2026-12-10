@@ -30,7 +30,7 @@ test("Platform Management explains image network failures and waits for a manual
   page.on("pageerror", error => pageErrors.push(error.message));
   await page.exposeFunction("studioCall", (method, input) => {
     if (method === "runtime") return ok({});
-    if (method === "snapshot") return ok(snapshot);
+    if (method === "snapshot" || method === "snapshot.workspace") return ok(snapshot);
     if (method === "snapshot.revision") return ok({ revisionToken: snapshot.revisionToken });
     if (method === "platformImage.generate") {
       generationCalls.push(input);

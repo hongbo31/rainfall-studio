@@ -94,6 +94,7 @@ class ReceiptFiles {
   private batches = new Map<string, ParsedFile<z.infer<typeof batchSchema>>>();
   private uploadFolders = new Map<string, UploadFolderSnapshot>();
   private uploadFolderLoads = new Map<string, { version: string; promise: Promise<UploadFolderSnapshot> }>();
+  private batchPathsByScope = new Map<string, Set<string>>();
 
   async readUpload(root: string, previous: FanqieHistoryUpload) {
     const directory = previous.accountId === defaultFanqieAccountId ? path.join(root, "production", "fanqie")
@@ -195,7 +196,8 @@ class ReceiptFiles {
   }
 
   private async batchInfo(directory: string, accountName: string | undefined, job: UploadJob,
-    used: Set<string>, promptBatches: Map<string, PromptBatch | undefined>, profile?: FanqieProfile) {
+    used: Set<string>, promptBatches: Map<string, PromptBatch | undefined>, profile?: FanqieProfile,
+    watched?: Set<string>) {
     const download = job.download;
     if (!download || download.promptEngine && fanqieOriginalWorkIdSchema.safeParse(job.officialRecord?.id).success)
       return { promptEngine: download?.promptEngine };
@@ -206,6 +208,7 @@ class ReceiptFiles {
     ];
     const track = trackIdentity(download.id, job.input.authors.singer);
     for (const file of paths) {
+      watched?.add(file);
       if (!promptBatches.has(file)) {
         const batch = await this.read(file, batchSchema, this.batches, used, false, profile);
         if (batch) {
@@ -235,6 +238,7 @@ class ReceiptFiles {
   async readUploads(root: string, accountNames: ReadonlyMap<string, string>, profile?: FanqieProfile, selectedAccountId?: string) {
     const used = new Set<string>();
     const promptBatches = new Map<string, PromptBatch | undefined>();
+    const watchedBatches = new Set<string>();
     const now = Date.now();
     const fanqie = path.join(root, "production", "fanqie");
     const accounts = path.join(fanqie, "accounts");
@@ -259,7 +263,7 @@ class ReceiptFiles {
           let batch = promptKey ? resolvedBatches.get(promptKey) : undefined;
           if (!batch) {
             stageStartedAt = performance.now();
-            batch = await this.batchInfo(directory, accountNames.get(owner), job, used, promptBatches, profile);
+            batch = await this.batchInfo(directory, accountNames.get(owner), job, used, promptBatches, profile, watchedBatches);
             addMetric(profile, "prompt-metadata-wall", stageStartedAt);
             if (promptKey) resolvedBatches.set(promptKey, batch);
           }
@@ -281,11 +285,57 @@ class ReceiptFiles {
       }
     }
     addMetric(profile, "cache-prune-wall", stageStartedAt);
+    this.batchPathsByScope.set(selectedAccountId ?? "", watchedBatches);
     return result;
+  }
+
+  /** Cheap source probe: directory identities first, then only tracked metadata and periodic in-place receipt checks. */
+  async sourceVersion(root: string, selectedAccountId?: string) {
+    const fanqie = path.join(root, "production", "fanqie");
+    const accounts = path.join(fanqie, "accounts");
+    const accountEntries = selectedAccountId ? [] : await ownedEntries(accounts);
+    const accountIds = selectedAccountId ? [selectedAccountId] : [defaultFanqieAccountId, ...accountEntries
+      .filter(entry => entry.isDirectory() && entry.name !== defaultFanqieAccountId && z.uuid().safeParse(entry.name).success)
+      .map(entry => entry.name)];
+    const folders = accountIds.flatMap(accountId => {
+      const uploads = path.join(accountId === defaultFanqieAccountId ? fanqie : path.join(accounts, accountId), "uploads");
+      return [uploads, path.join(uploads, "opening-history")];
+    });
+    const versions = await mapConcurrent(folders, 32, folder => this.folderVersion(folder));
+    const now = Date.now();
+    for (let index = 0; index < folders.length; index++) {
+      const snapshot = this.uploadFolders.get(folders[index]);
+      if (!snapshot && !versions[index]) continue;
+      if (!snapshot || snapshot.version !== versions[index]) return null;
+      if (now - snapshot.verifiedAt < uploadDirectoryRevalidateMs) continue;
+      const changed = (await mapConcurrent(snapshot.entries, uploadReceiptReadConcurrency, async name => {
+        const file = path.join(folders[index], name);
+        try {
+          const stats = await fs.promises.lstat(file, { bigint: true });
+          const version = [stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(":");
+          return !stats.isFile() || this.jobs.get(file)?.version !== version;
+        } catch { return true; }
+      })).some(Boolean);
+      if (changed || await this.folderVersion(folders[index]) !== snapshot.version) return null;
+      snapshot.verifiedAt = now;
+    }
+    const batches = [...(this.batchPathsByScope.get(selectedAccountId ?? "") ?? [])].sort();
+    const batchVersions = await mapConcurrent(batches, uploadReceiptReadConcurrency, async file => {
+      try {
+        const stats = await fs.promises.lstat(file, { bigint: true });
+        return stats.isFile() ? [stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(":") : "invalid";
+      } catch { return "missing"; }
+    });
+    return JSON.stringify([accountIds, versions, batches.map((file, index) => [file, batchVersions[index]])]);
   }
 }
 
 const files = new WeakMap<Repository, ReceiptFiles>();
+export async function fanqieHistorySourceVersion(repo: Repository, root: string, accountId?: string) {
+  const reader = files.get(repo) ?? new ReceiptFiles();
+  files.set(repo, reader);
+  return reader.sourceVersion(await fs.promises.realpath(root), accountId);
+}
 export async function rereadFanqieHistoryUpload(repo: Repository, root: string, previous: FanqieHistoryUpload) {
   const reader = files.get(repo);
   if (reader) return reader.readUpload(await fs.promises.realpath(root), previous);
