@@ -387,7 +387,8 @@ export default function PlatformAccounts({
             <AccountDetails account={selected} artists={accountArtists} status={production ? sessions[selected.id] : undefined}
               onStatus={status => setSession(selected.id, status)} />
             {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> :
-              selected.provider === "qishui" ? <QishuiStudioSettings accountId={selected.id} /> : !["yourmusic", "doubao_web"].includes(selected.provider) && (
+              selected.provider === "qishui" || selected.provider === "miaoxiang"
+                ? <QishuiStudioSettings accountId={selected.id} /> : !["yourmusic", "doubao_web"].includes(selected.provider) && (
               <LocalArtistCreator account={selected} artists={accountArtists} unassigned={unassignedArtists} />
             )}
           </React.Fragment>}
@@ -398,7 +399,7 @@ export default function PlatformAccounts({
           if (event.key === "Escape" && !saving) setDeleting(undefined);
         }}>
           <h2>删除平台账号</h2>
-          <p>删除「{deleting.name}」？{!["migu", "yourmusic", "doubao_web"].includes(deleting.provider) && "关联艺人将转为未关联。"}</p>
+          <p>删除「{deleting.name}」？{!["migu", "yourmusic", "miaoxiang", "doubao_web"].includes(deleting.provider) && "关联艺人将转为未关联。"}</p>
           {error && <p role="alert">{error}</p>}
           <div className="plan-editor-footer">
             <button type="button" autoFocus disabled={saving} onClick={() => { setDeleting(undefined); setError(""); }}>取消</button>

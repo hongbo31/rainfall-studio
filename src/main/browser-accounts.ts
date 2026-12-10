@@ -4,7 +4,7 @@ import {randomUUID} from "node:crypto";
 import { spawn } from "node:child_process";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
 import { inspectQishuiSession } from "./qishui-session";
-import { inspectPuleSession } from "./pule-session";
+import { dismissPuleStartupPopups, inspectPuleSession, refreshPulePageForExitPrompt, waitForPulePageLoad } from "./pule-session";
 import { puleLoginUrl, puleOrigin, type PuleSessionState } from "../shared/pule-browser";
 import {qishuiCreateUrl,qishuiOrigin,qishuiPublishUrl} from '../shared/qishui';
 import { platformAccountLoginUrl, sunoCnOrigin } from "../shared/platform-directory";
@@ -129,11 +129,48 @@ export class PlatformBrowserSessions {
     private readonly launchAutomation = launchAutomationBrowser) {
     this.taskWindows = new TaskMusicWindows(async (scope, signal) => {
       const mode = this.automationMode();
-      return scope.provider === "suno_cn"
-        ? this.openSunoTaskWindow(scope.accountId, signal, mode)
-        : openIsolatedPuleTaskWindow(this.launchTask, signal, await this.puleTaskLogin(scope.accountId),
-          mode === undefined ? undefined : mode === "background");
+      if (scope.provider === "suno_cn") return this.openSunoTaskWindow(scope.accountId, signal, mode);
+      let login: Awaited<ReturnType<typeof capturePuleTaskLogin>> | undefined;
+      try { login = await this.puleTaskLogin(scope.accountId); }
+      catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        if (mode === "background" || !["PULE_LOGIN_REQUIRED", "PULE_LOGIN_SNAPSHOT_PAGE_UNAVAILABLE"].includes(code)) throw error;
+        return this.openVisiblePuleProfileTaskWindow(scope.accountId, signal);
+      }
+      if (!login && mode !== "background") return this.openVisiblePuleProfileTaskWindow(scope.accountId, signal);
+      return openIsolatedPuleTaskWindow(this.launchTask, signal, login,
+        mode === undefined ? undefined : mode === "background");
     });
+  }
+
+  private async openVisiblePuleProfileTaskWindow(accountId: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const context = await this.openMusicContext(accountId, "yourmusic", "visible");
+    signal.throwIfAborted();
+    const pages = context.pages().filter(page => !page.isClosed());
+    const page = pages.find(tab => tab.url().startsWith(puleOrigin + "/")) ??
+      pages.find(tab => tab.url() === "about:blank") ?? await context.newPage();
+    try {
+      if (!page.url().startsWith(puleOrigin + "/"))
+        await page.goto(puleOrigin + "/create", { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await waitForPulePageLoad(page);
+      await refreshPulePageForExitPrompt(page, () => undefined);
+      await dismissPuleStartupPopups(page, () => undefined, 8_000, true);
+      await page.bringToFront();
+      signal.throwIfAborted();
+      let preserveForLogin = false;
+      return {
+        page,
+        background: false,
+        close: async () => { if (!preserveForLogin) await page.close().catch(() => undefined); },
+        onRetainedError: (error: unknown) => {
+          if (error instanceof Error && error.message === "PULE_LOGIN_REQUIRED") preserveForLogin = true;
+        },
+      };
+    } catch (error) {
+      await page.close().catch(() => undefined);
+      throw error;
+    }
   }
 
   private async openSunoTaskWindow(accountId: string, signal: AbortSignal, mode?: AutomationBrowserMode) {
@@ -479,7 +516,7 @@ export class PlatformBrowserSessions {
 
   async openQishuiStudio(account: PlatformAccount, guard: () => void, requestedMode?: AutomationBrowserMode) {
     guard();
-    if (account.provider !== "qishui") throw Error("QISHUI_ACCOUNT_REQUIRED");
+    if (account.provider !== "qishui" && account.provider !== "miaoxiang") throw Error("QISHUI_ACCOUNT_REQUIRED");
     const mode = requestedMode ?? this.automationMode() ?? defaultAutomationBrowserMode;
     return this.openQishuiAutomationPage(account.id, qishuiCreateUrl, guard, mode, true);
   }

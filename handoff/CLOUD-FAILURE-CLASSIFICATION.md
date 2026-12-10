@@ -15,7 +15,7 @@
 
 ### A. 应用 Windows ffprobe 路径：21 项直接失败
 
-共同源码路径：`Studio.importFile`（`src/core/studio.ts:1158-1159`）→ `assets.importFile`（`src/core/assets.ts:102-103`）→ `probe`（`:35-36`）。`src/core/assets.ts:7-10` 固定为 `C:\ffmpeg\ffmpeg-8.1-essentials_build\bin\ffprobe.exe`；`:36` 在调用子进程前执行 `existsSync` 并抛出 `FFPROBE_MISSING`。旧日志对应构建栈是 `build/core.cjs:381 → :424 → :10286`。独立只读检查确认该 Windows 字面路径不存在、`/usr/bin/ffprobe` 存在。
+共同源码路径：`Studio.importFile`（`src/core/studio.ts:1158-1159`）→ `assets.importFile`（`src/core/assets.ts:102-103`）→ `probe`（`:35-36`）。`src/core/assets.ts:7-10` 固定为 `[本机路径]`；`:36` 在调用子进程前执行 `existsSync` 并抛出 `FFPROBE_MISSING`。旧日志对应构建栈是 `build/core.cjs:381 → :424 → :10286`。独立只读检查确认该 Windows 字面路径不存在、`/usr/bin/ffprobe` 存在。
 
 两种保护脚本对此都没有机会起作用，因为路径存在性检查先失败；第二次允许本地 ffprobe 不会解决这一处硬编码。下列测试目标断言均尚未运行到。
 
@@ -87,7 +87,7 @@
 
 22. **Core chat -> quality -> two managed original diagnostic assets uses no external requests**
    - 位置：`tests/integration/workflow-client.test.cjs:3:1`；失败断言在 `workflow-client.test.cjs:9`：全部候选应为 `ready`。
-   - 已读两次运行的隔离产物：`output/test-runs/workflow-client-1fb8ff0f-15f2-4337-9e9e-1c0d53949456/simulation/library.sqlite` 和 `output/test-runs/workflow-client-39efe828-d016-4086-9b4f-ccd33b68cac2/simulation/library.sqlite`，均以 SQLite `mode=ro` 打开。
+   - 已读两次运行的隔离产物：`output/test-runs/workflow-client-[脱敏标识]/simulation/library.sqlite` 和 `output/test-runs/workflow-client-[脱敏标识]/simulation/library.sqlite`，均以 SQLite `mode=ro` 打开。
    - 两库一致：creative turn=`ready_for_review`；三个 L/M/C 评价均 `complete`；music operation=`polling`，reason=`OUTPUTS_PENDING_OR_DOWNLOAD_FAILED`，queryErrors=0；恰有两个候选，均 `download_failed`、downloadAttempts=1、assetId=null；assets 表为空。
    - 源码链：`studio.ts:416-422` 异步 submit→reconcile；`workflow/simulation.ts:123-171` 使用注入的内存 request，二进制分支返回 `fixtureTone()` 与 `audio/wav`，没有实际远程下载。URL 与 `yourmusic.ts:20-31` 白名单一致；`:282-315` 接受该 WAV MIME/Buffer。`music.ts:408-410` download→ingest；`studio.ts:178-198` 写隔离 staging 后调用 `importFile`，该路径必经 A 组的 Windows ffprobe 检查。`music.ts:420-425` catch 不保留原错误，只写 `DOWNLOAD_OR_AUDIO_VALIDATION_FAILED`。
    - 判定：高置信为同一硬编码路径阻断，而不是候选没创建、质量未通过、网络请求被防护拦截或歌词去敏导致。直接底层异常在旧产物中已经丢失，仍需可移植媒体路径下的重跑才能最终验证全链路。

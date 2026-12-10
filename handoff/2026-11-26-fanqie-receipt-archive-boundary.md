@@ -15,7 +15,7 @@
 - `src/shared/fanqie-downloads.ts`：批次歌曲项增加归档观察标记。
 - `handoff/PROJECT-HANDOFF.md`：同步项目交接摘要。
 
-仅做静态代码复核及 `git diff --check`；未运行测试、构建或真实客户端，也未读取生产任务记录、核对 `%LOCALAPPDATA%/RainfallStudioLauncher/verified-desktop.json` 或访问 `G:\AI音乐`。因此不能确认当前下载根目录、回执记录及候选包运行效果；现有安装版未更新。
+仅做静态代码复核及 `git diff --check`；未运行测试、构建或真实客户端，也未读取生产任务记录、核对 `%LOCALAPPDATA%/RainfallStudioLauncher/verified-desktop.json` 或访问 `[本机路径]`。因此不能确认当前下载根目录、回执记录及候选包运行效果；现有安装版未更新。
 
 ## 回退
 

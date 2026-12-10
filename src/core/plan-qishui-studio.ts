@@ -2,19 +2,58 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Repository } from "./database";
 import { listQishuiStyles } from "./qishui-studio";
+import { requireMiguTemplate } from "./migu-templates";
+import { accountSupportsTarget } from "../shared/platform-accounts";
+import { artistSongType } from "../shared/local-artist";
 import { CenterStore } from "./plan-center/storage";
 import type { Studio } from "./studio";
 import { QishuiStudioPlanSnapshotSchema, type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun, type PlanCenterStageAttempt } from "../shared/plan-center";
 import { defaultWorkflowQishuiInputs, workflowQishuiInputsComplete, type WorkflowQishuiInputs } from "../shared/plan-workflow-fields";
 import { isQishuiStudioWorkflow, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
-import { qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioSchemas, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun } from "../shared/qishui";
+import { qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioSchemas, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 
 export function freezeQishuiStudioPlan(repo: Repository, plan: PlanCenterPlan): PlanCenterPlan {
   const workflow = plan.workflow!;
   const draft = workflow.qishuiStudio!;
-  const style = resolveQishuiPlanStyle(listQishuiStyles(repo, workflow.accountId), draft);
-  if (!style) throw Error(draft.styleTemplateId || draft.promptTemplateId ? "QISHUI_STYLE_REQUIRED" : "QISHUI_STUDIO_SETTINGS_REQUIRED");
-  const settings = style.settings;
+  const generator = repo.maybe("accounts", workflow.accountId);
+  if (!generator || generator.deleted || !["miaoxiang", "qishui"].includes(generator.provider)) throw Error("QISHUI_ACCOUNT_REQUIRED");
+  const target = draft.publication;
+  let settings: QishuiStudioSettings;
+  let styleName = "";
+  if (target.platform === "migu") {
+    const account = repo.maybe("accounts", target.accountId);
+    if (!account || account.deleted || !accountSupportsTarget(account.provider, "migu")) throw Error("QISHUI_PUBLICATION_ACCOUNT_REQUIRED");
+    const template = requireMiguTemplate(repo, target.accountId, target.templateId);
+    const prompt = repo.maybe("promptTemplates", template.promptTemplateId);
+    settings = { accountId: generator.id, promptTemplateId: template.promptTemplateId,
+      songType: template.instrumental ? "instrumental" : "vocal", region: "global", artistLink: "none", voice: template.gender };
+    styleName = template.name;
+    if (!prompt) throw Error("QISHUI_PROMPT_REQUIRED");
+  } else if (target.platform === "fanqie") {
+    const account = repo.maybe("accounts", target.accountId);
+    const artist = repo.maybe("accountLocalArtists", target.artistId);
+    if (!account || account.deleted || !accountSupportsTarget(account.provider, "fanqie") ||
+      !artist || artist.accountId !== account.id) throw Error("QISHUI_PUBLICATION_ARTIST_REQUIRED");
+    if (!artist.promptTemplateId || !repo.maybe("promptTemplates", artist.promptTemplateId)) throw Error("QISHUI_PROMPT_REQUIRED");
+    const songType = artistSongType(artist.defaults) === "instrumental" ? "instrumental" : "vocal";
+    const voice = artist.defaults?.voice === "male" || artist.defaults?.voice === "female"
+      ? artist.defaults.voice : artist.profile?.gender === "male" || artist.profile?.gender === "female" ? artist.profile.gender : undefined;
+    if (songType !== "instrumental" && !voice) throw Error("QISHUI_PUBLICATION_VOICE_REQUIRED");
+    settings = { accountId: generator.id, promptTemplateId: artist.promptTemplateId,
+      songType, region: "global", artistLink: "none", voice: voice ?? "female" };
+    styleName = artist.name;
+  } else {
+    const targetAccountId = target.accountId ?? workflow.accountId;
+    const account = repo.maybe("accounts", targetAccountId);
+    if (!account || account.deleted || !accountSupportsTarget(account.provider, "qishui")) throw Error("QISHUI_PUBLICATION_ACCOUNT_REQUIRED");
+    const style = resolveQishuiPlanStyle(listQishuiStyles(repo, targetAccountId), {
+      styleTemplateId: target.styleTemplateId ?? (targetAccountId === workflow.accountId ? draft.styleTemplateId : undefined),
+      promptTemplateId: targetAccountId === workflow.accountId ? draft.promptTemplateId : undefined,
+    });
+    if (!style) throw Error(target.styleTemplateId || draft.styleTemplateId || draft.promptTemplateId ? "QISHUI_STYLE_REQUIRED" : "QISHUI_STUDIO_SETTINGS_REQUIRED");
+    settings = { ...style.settings, accountId: generator.id };
+    styleName = style.name;
+  }
   const usesLyrics = qishuiStudioUsesLyrics(workflow.graph);
   if (usesLyrics && !workflowQishuiInputsComplete(draft.inputs ?? defaultWorkflowQishuiInputs,
     draft.creationMode, settings.songType === "instrumental")) throw Error("QISHUI_STUDIO_PLAN_INPUT_INVALID");
@@ -25,8 +64,8 @@ export function freezeQishuiStudioPlan(repo: Repository, plan: PlanCenterPlan): 
   if (usesLyrics && !prompt) throw Error("QISHUI_PROMPT_REQUIRED");
   const frozen = { ...plan, songType: settings.songType, workflow: {
     ...workflow,
-    qishuiStudio: { ...draft, styleTemplateId: style.isDefault ? undefined : style.id, promptTemplateId: undefined },
-    qishuiStudioSnapshot: QishuiStudioPlanSnapshotSchema.parse({ ...settings, prompt, styleTemplateName: style.name }),
+    qishuiStudio: { ...draft, promptTemplateId: undefined },
+    qishuiStudioSnapshot: QishuiStudioPlanSnapshotSchema.parse({ ...settings, prompt, styleTemplateName: styleName }),
   } };
   if (!usesLyrics) planInput(frozen, randomUUID());
   return frozen;
@@ -37,11 +76,14 @@ export function qishuiStudioPlanIssue(repo: Repository, plan: PlanCenterPlan) {
   const frozen = workflow?.qishuiStudioSnapshot;
   const accountId = frozen?.accountId ?? workflow?.accountId;
   const account = accountId && repo.maybe("accounts", accountId);
-  if (!account || account.deleted || account.provider !== "qishui") return "QISHUI_ACCOUNT_REQUIRED";
+  if (!account || account.deleted || !["qishui", "miaoxiang"].includes(account.provider)) return "QISHUI_ACCOUNT_REQUIRED";
   if (!frozen) {
     const selection = workflow?.qishuiStudio;
-    if ((selection?.styleTemplateId || selection?.promptTemplateId) &&
-        !resolveQishuiPlanStyle(listQishuiStyles(repo, account.id), selection)) return "QISHUI_STYLE_REQUIRED";
+    if (selection?.publication?.platform === "qishui" &&
+      !resolveQishuiPlanStyle(listQishuiStyles(repo, selection.publication.accountId ?? account.id), {
+        styleTemplateId: selection.publication.styleTemplateId ?? selection.styleTemplateId,
+        promptTemplateId: selection.promptTemplateId,
+      })) return "QISHUI_STYLE_REQUIRED";
     return "QISHUI_STUDIO_SETTINGS_REQUIRED";
   }
   if (!qishuiStudioUsesLyrics(plan.workflow?.graph)) return;
@@ -75,6 +117,13 @@ function planInput(plan: PlanCenterPlan, requestId: string, item?: PlanCenterIte
   const parsed = qishuiStudioSchemas["qishui.studio.start"].safeParse({
     accountId: workflow.accountId, requestId, creationMode: draft.creationMode,
     ...(draft.model ? { model: draft.model } : {}),
+    titleA: linked ? fromText("title") : draft.titleA,
+    titleB: linked ? fromText("alternateTitle") : draft.titleB,
+    exportMode: draft.exportMode, masteringStyle: draft.masteringStyle,
+    publication: draft.publication,
+    ...(draft.coverImage ? { coverImage: draft.coverImage } : {}),
+    songType: plan.workflow?.qishuiStudioSnapshot?.songType ?? plan.songType,
+    voice: plan.workflow?.qishuiStudioSnapshot?.voice,
     inspiration: advanced ? "" : linked ? fromText("inspiration").slice(0, qishuiPromptLimit) : draft.inspiration,
     style: !advanced ? "" : linked ? fromText("style").slice(0, styleLimit) : draft.style,
     lyrics: !advanced || pure ? "" : linked ? fromText("lyrics") : draft.lyrics,
@@ -88,9 +137,10 @@ function planInput(plan: PlanCenterPlan, requestId: string, item?: PlanCenterIte
 
 const scope = z.strictObject({ runId: z.uuid(), requestId: z.uuid() });
 const report = z.strictObject({ runId: z.uuid(), status: z.object({
-  requestId: z.uuid(), state: z.enum(["running", "authorization", "completed", "failed", "stopped", "unknown"]),
+  requestId: z.uuid(), state: z.enum(["running", "candidate_ready", "authorization", "completed", "failed", "stopped", "unknown"]),
   step: z.string().regex(/^[a-z0-9-]{1,80}$/), title: z.string().trim().max(500).optional(),
-  reason: z.string().regex(/^[A-Z0-9_]{1,120}$/).optional(), screenshotId: z.string().max(500).optional(),
+  reason: z.string().max(500).optional(), screenshotId: z.string().max(500).optional(),
+  warnings: z.array(z.string().max(120)).max(10).optional(),
 }) });
 const live = new Set(["running", "waiting"]);
 
@@ -173,8 +223,9 @@ export function planQishuiStudioAction(studio: Studio, action: string, raw: unkn
 function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, attempt: PlanCenterStageAttempt, status: QishuiStudioRun) {
   const state = status.state === "completed" ? "succeeded" : status.state === "unknown" ? "unknown"
     : status.state === "failed" || status.state === "stopped" ? "failed" : "waiting";
+  const warning = status.warnings?.length ? qishuiStudioWarningMessage(status.warnings) : undefined;
   const reason = status.state === "authorization" ? "QISHUI_STUDIO_AUTHORIZATION_REQUIRED"
-    : status.state === "stopped" ? "QISHUI_STUDIO_STOPPED" : status.reason;
+    : status.state === "stopped" ? "QISHUI_STUDIO_STOPPED" : warning ?? status.reason;
   if (attempt.state === state && attempt.reason === reason && attempt.result?.step === status.step &&
       attempt.result?.title === status.title && attempt.result?.screenshotId === status.screenshotId) return null;
   if (state === "succeeded" && status.title) {

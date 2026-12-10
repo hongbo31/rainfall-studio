@@ -12,7 +12,7 @@
 - npm run typecheck：通过。
 - npm run desktop:build：通过，既有 bundle-size 警告。
 - git diff --check：通过。
-- npm run test:publish-materials：材料核心 28 / 28 通过；后续浏览器交互 10 项均在 before hook 阻断（测试硬编码 C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe，Linux 上不存在），业务交互断言未执行。整体命令退出 1，不称全量通过。
+- npm run test:publish-materials：材料核心 28 / 28 通过；后续浏览器交互 10 项均在 before hook 阻断（测试硬编码 [本机路径] Files\\Google\\Chrome\\Application\\chrome.exe，Linux 上不存在），业务交互断言未执行。整体命令退出 1，不称全量通过。
 
 原始日志：cloud-validation/acceptance-targeted.log、acceptance-typecheck.log、acceptance-build.log、acceptance-materials.log。
 

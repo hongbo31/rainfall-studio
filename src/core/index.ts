@@ -38,7 +38,7 @@ import {resolveFanqieWorkAsync} from './fanqie-work';
 import {createFanqieDownloadScanner,startFanqieDownloadWorker} from './fanqie-download-worker';
 import {resolveFanqieArtistCreation} from './fanqie-artist';
 import { resolveMusicBrowserCoverProfile, resolvePlatformImage } from './platform-image';
-import { archiveFanqieDownloads, archiveImportedCertificate, findRecordingArchiveArtist, recordFanqieArchiveAudio, resolveDownloadArchiveRoot, resolvePuleDownloadArchive, setDownloadDirectory } from './download-archive';
+import { archiveFanqieDownloads, archiveImportedCertificate, archiveQishuiStudioExport, findRecordingArchiveArtist, recordFanqieArchiveAudio, resolveDownloadArchiveRoot, resolvePuleDownloadArchive, resolveQishuiStudioCoverScope, saveQishuiStudioCover, setDownloadDirectory } from './download-archive';
 import { requireMiguTemplate, resolveMiguPublishScope } from './migu-templates';
 import { recordMiguUploadHistory } from './migu-publication-history';
 import { listFanqieWorkIdCandidates, saveFanqieWorkId } from './fanqie-work-id-backfill';
@@ -541,6 +541,18 @@ if (!startFanqieDownloadWorker() && port) {
     if (method === 'internal.platformImage.scope') {
       if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
       return resolvePlatformImage(studio.repo,input);
+    }
+    if (method === "internal.qishui.studio.coverScope") {
+      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+      return resolveQishuiStudioCoverScope(studio.repo, input);
+    }
+    if (method === "internal.qishui.studio.saveCover") {
+      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+      return saveQishuiStudioCover(studio.repo, input);
+    }
+    if (method === "internal.qishui.studio.archiveExport") {
+      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+      return archiveQishuiStudioExport(studio.repo, input);
     }
     if (method === 'internal.qishui.work') return resolveQishuiWork(studio,input);
     if (method === "internal.qishui.studio.readRun" || method === "internal.qishui.studio.checkpoint") {

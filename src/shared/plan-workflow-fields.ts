@@ -31,15 +31,16 @@ export const WorkflowPuleSchema = z.strictObject({
 });
 export type WorkflowPule = z.infer<typeof WorkflowPuleSchema>;
 
-export const WorkflowQishuiInputsSchema = WorkflowPuleSchema.shape.inputs.pick({ style: true, lyrics: true })
+export const WorkflowQishuiInputsSchema = WorkflowPuleSchema.shape.inputs.pick({ title: true, alternateTitle: true, style: true, lyrics: true })
   .extend({ inspiration: lyricField.optional() });
 export type WorkflowQishuiInputs = z.infer<typeof WorkflowQishuiInputsSchema>;
-export const defaultWorkflowQishuiInputs = { inspiration: "style", style: "style", lyrics: "lyrics" } as const satisfies WorkflowQishuiInputs;
+export const defaultWorkflowQishuiInputs = { title: "title", alternateTitle: "alternateTitle", inspiration: "style", style: "style", lyrics: "lyrics" } as const satisfies WorkflowQishuiInputs;
 
 export function workflowQishuiInputFields(creationMode: QishuiStudioInput["creationMode"],
   instrumental: boolean): readonly (keyof WorkflowQishuiInputs)[] {
-  if (creationMode === "inspiration") return ["inspiration"];
-  return instrumental ? ["style"] : ["lyrics", "style"];
+  const titles = ["title", "alternateTitle"] as const;
+  if (creationMode === "inspiration") return [...titles, "inspiration"];
+  return instrumental ? [...titles, "style"] : [...titles, "lyrics", "style"];
 }
 
 export function workflowQishuiInputsComplete(inputs: WorkflowQishuiInputs | undefined,

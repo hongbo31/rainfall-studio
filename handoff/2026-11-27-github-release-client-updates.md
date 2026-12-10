@@ -29,7 +29,7 @@
 
 - 当时源码包版本从 `0.12.0-preview.15` 提升为 `0.12.0-preview.16`，暂设独立更新仓库地址。之后用户将现有 `rainfall-studio` 仓库改为公开，本轮改回此仓库作为匿名更新源。
 - 源码与当时工作区改动已提交并推送至私有源码仓库，提交 `5813b8e5b7d7e1eb7bf4429493ff00996f2e2695`（`feat: add GitHub client self-updates`）。提交包括 111 个文件；检查未发现凭据/个人数据，`git diff --check`、更新器相关静态检查及版本一致性检查通过。没有运行测试套件。
-- preview.16 已用 PowerShell 7 和 `Build-Latest.ps1 -Local -Installer -DeferCleanup -BuildRoot ../rainfall-studio-build` 构建。Setup 位于 `E:\WYX\wyx\rainfall-studio-build\out\RainfallStudio-0.12.0-preview.16-5813b8e5b7d7-win-x64-Setup.exe`，大小 563,182,592 字节，SHA-256 `4f65cb6dca835853337421991c0182cdf358968adde87b4412483cc9af4071e3`。完整更新包位于 `E:\WYX\wyx\rainfall-studio-build\out\update-feed\0.12.0-preview.16-471de136\RainfallStudioClient-0.12.0-preview16-full.nupkg`，大小 564,427,275 字节，SHA-256 `82184ca7412ab333a79ffa0a674f5c7eced6b71ab2c868a474f1b086fcfdcb68`；`RELEASES` 与 3,563 文件载荷及随包运行组件验证通过。构建记录为 `E:\WYX\wyx\rainfall-studio-build\records\rsb-471de136.json`。
+- preview.16 已用 PowerShell 7 和 `Build-Latest.ps1 -Local -Installer -DeferCleanup -BuildRoot ../rainfall-studio-build` 构建。Setup 位于 `[本机路径]`，大小 563,182,592 字节，SHA-256 `4f65cb6dca835853337421991c0182cdf358968adde87b4412483cc9af4071e3`。完整更新包位于 `[本机路径]`，大小 564,427,275 字节，SHA-256 `82184ca7412ab333a79ffa0a674f5c7eced6b71ab2c868a474f1b086fcfdcb68`；`RELEASES` 与 3,563 文件载荷及随包运行组件验证通过。构建记录为 `[本机路径]`。
 - 初次构建的 preview.16 使用了尚不存在的独立 feed，未发布，不能用作客户端引导包。
 - 已安装的旧版本没有更新源，需要先手动安装一次带公开 feed 的引导包；之后发布更高版本到可匿名访问的更新源，才可从客户端点击检查更新并更新。
 

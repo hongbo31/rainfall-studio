@@ -452,36 +452,92 @@ function qishuiStudioWorkspaceGuard() {
 
 async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudioSettings, guard: () => void,
   plan?: QishuiPlanExecution): Promise<QishuiStudioRun> {
+  input = qishuiStudioSchemas["qishui.studio.start"].parse(input);
   const { accountId, requestId } = input;
   guard();
+  const account = await browserAccount(accountId);
+  guard();
+  if (!["qishui", "miaoxiang"].includes(account.provider) || settings.accountId !== accountId) throw Error("QISHUI_ACCOUNT_REQUIRED");
+  const browserMode = automationBrowsers.get();
   const current = qishuiStudio.status(accountId);
-  if (current?.requestId === requestId) return current;
+  if (current?.requestId === requestId) {
+    if (plan && current.state === "candidate_ready" && current.title && current.candidateId)
+      return qishuiStudio.releaseCandidate(accountId, requestId, { id: current.candidateId, title: current.title },
+        settings, guard, check => accountBrowsers.openQishuiStudio(account, check, browserMode), browserMode, undefined, plan);
+    return current;
+  }
   const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
   guard();
   if (!previous.ok) throw Error(previous.error.code);
-  if (previous.value) return previous.value;
-  const account = await browserAccount(accountId);
-  guard();
-  if (account.provider !== "qishui" || settings.accountId !== accountId) throw Error("QISHUI_ACCOUNT_REQUIRED");
-  const browserMode = automationBrowsers.get();
+  if (previous.value) {
+    if (plan && previous.value.state === "candidate_ready" && previous.value.title && previous.value.candidateId)
+      return qishuiStudio.releaseCandidate(accountId, requestId,
+        { id: previous.value.candidateId, title: previous.value.title }, settings, guard,
+        check => accountBrowsers.openQishuiStudio(account, check, browserMode), browserMode, undefined, plan);
+    return previous.value;
+  }
   return qishuiStudio.start(input, settings, guard,
-    check => accountBrowsers.openQishuiStudio(account, check, browserMode), plan, browserMode);
+    check => accountBrowsers.openQishuiStudio(account, check, browserMode), plan, browserMode, undefined,
+    async (file, variant, title, lyrics) => {
+      guard();
+      if (input.publication.platform === "qishui") throw Error("QISHUI_EXPORT_ARCHIVE_UNAVAILABLE");
+      const archived = await rpc("internal.qishui.studio.archiveExport", { accountId, target: input.publication,
+        variant, title, sourceFile: file, lyrics });
+      guard();
+      if (!archived.ok) throw Error(archived.error.code);
+      if (input.coverImage) {
+        try {
+          const coverInput = qishuiStudioSchemas["qishui.studio.cover.generate"].parse({ accountId,
+            requestId: input.requestId, target: input.publication, title, variant, image: input.coverImage,
+            prompt: `生成适合${input.publication.platform === "migu" ? "咪咕音乐" : "番茄音乐"}发布的正方形封面。歌曲名：${title}。风格：${(input.style || input.inspiration).trim()}。画面不要文字、标志或水印。` });
+          const readScope = async () => {
+            guard();
+            const result = await rpc("internal.qishui.studio.coverScope", coverInput);
+            guard();
+            if (!result.ok) throw Error(result.error?.code ?? "IMAGE_OPERATION_FAILED");
+            return result.value as { title: string; resolution: number };
+          };
+          const scope = await readScope();
+          const selection = coverInput.image;
+          const bytes = await apiCredentials.generatePlanCover({ profileId: selection.profileId,
+            expectedRevision: selection.expectedRevision, modelId: selection.modelId }, coverInput.prompt,
+            async () => { await readScope(); }, guard, scope.resolution);
+          guard();
+          const cover = await resizeCover(bytes, scope.resolution, "jpeg");
+          guard();
+          const saved = await rpc("internal.qishui.studio.saveCover", { ...coverInput, base64: cover.toString("base64") });
+          guard();
+          if (!saved.ok) throw Error(saved.error?.code ?? "DOWNLOAD_WRITE_FAILED");
+        } catch (error) {
+          // Audio and lyrics are already archived. Keep the music generation successful
+          // when its optional cover fails, but still surface the cover issue to the user.
+          guard();
+          const code = error instanceof Error ? error.message.trim() : "";
+          const coverWarning = error instanceof z.ZodError ? "QISHUI_COVER_CONFIGURATION_INVALID"
+            : /^[A-Z][A-Z0-9_]{1,100}$/u.test(code) ? code : "QISHUI_COVER_STEP_FAILED";
+          return { archive: archived.value, coverWarning };
+        }
+      }
+      return archived.value;
+    });
 }
 
 async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResult> {
   if (method === "qishui.studio.settings" || method === "qishui.studio.save" ||
-    method === "qishui.studio.styles.list" || method === "qishui.studio.styles.save") return rpc(method, raw);
+    method === "qishui.studio.styles.list" || method === "qishui.studio.styles.save" ||
+    method === "qishui.studio.generated.list") return rpc(method, raw);
   const guard = qishuiStudioWorkspaceGuard();
   guard();
   const { accountId } = qishuiStudioSchemas["qishui.studio.status"].parse({ accountId: (raw as { accountId: string }).accountId });
   const account = await browserAccount(accountId);
   guard();
-  if (account.provider !== "qishui") throw Error("QISHUI_ACCOUNT_REQUIRED");
+  if (account.provider !== "qishui" && account.provider !== "miaoxiang") throw Error("QISHUI_ACCOUNT_REQUIRED");
   switch (method) {
     case "qishui.studio.status": {
+      const { requestId } = qishuiStudioSchemas[method].parse(raw);
       const current = qishuiStudio.status(accountId);
-      if (current) return { ok: true, value: current };
-      const result = await rpc("internal.qishui.studio.readRun", { accountId });
+      if (current && (!requestId || current.requestId === requestId)) return { ok: true, value: current };
+      const result = await rpc("internal.qishui.studio.readRun", { accountId, ...(requestId ? { requestId } : {}) });
       guard();
       return result;
     }
@@ -503,13 +559,66 @@ async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResu
     }
     case "qishui.studio.authorize":
       return { ok: true, value: qishuiStudio.authorize(accountId, qishuiStudioSchemas[method].parse(raw).requestId) };
+    case "qishui.studio.cover.generate": {
+      const input = qishuiStudioSchemas[method].parse(raw);
+      const current = qishuiStudio.status(accountId);
+      if (!current || current.requestId !== input.requestId || !["candidate_ready", "completed"].includes(current.state))
+        throw Error("QISHUI_STUDIO_RUN_CHANGED");
+      const readScope = async () => {
+        guard();
+        const result = await rpc("internal.qishui.studio.coverScope", input);
+        guard();
+        if (!result.ok) throw Error(result.error?.code ?? "IMAGE_OPERATION_FAILED");
+        return result.value as { title: string; resolution: number };
+      };
+      const scope = await readScope();
+      const selection = input.image;
+      const bytes = await apiCredentials.generatePlanCover({ profileId: selection.profileId,
+        expectedRevision: selection.expectedRevision, modelId: selection.modelId }, input.prompt,
+        async () => { await readScope(); }, guard, scope.resolution);
+      guard();
+      const cover = await resizeCover(bytes, scope.resolution, "jpeg");
+      guard();
+      const saved = await rpc("internal.qishui.studio.saveCover", { ...input, base64: cover.toString("base64") });
+      guard();
+      if (!saved.ok) throw Error(saved.error?.code ?? "DOWNLOAD_WRITE_FAILED");
+      return { ok: true, value: saved.value };
+    }
+    case "qishui.studio.releaseCandidate": {
+      const { requestId } = qishuiStudioSchemas[method].parse(raw);
+      const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
+      guard();
+      if (!previous.ok || !previous.value || previous.value.state !== "candidate_ready" ||
+        !previous.value.title || !previous.value.candidateId) throw Error("QISHUI_CANDIDATE_UNAVAILABLE");
+      const result = await rpc("qishui.studio.settings", { accountId });
+      guard();
+      if (!result.ok) return result;
+      if (!result.value) throw Error("QISHUI_STUDIO_SETTINGS_REQUIRED");
+      const browserMode = automationBrowsers.get();
+      return { ok: true, value: await qishuiStudio.releaseCandidate(accountId, requestId,
+        { id: previous.value.candidateId, title: previous.value.title }, result.value as QishuiStudioSettings,
+        guard, check => accountBrowsers.openQishuiStudio(account, check, browserMode), browserMode) };
+    }
     case "qishui.studio.start": {
       const input = qishuiStudioSchemas[method].parse(raw);
       const result = await rpc("qishui.studio.settings", { accountId });
       guard();
       if (!result.ok) return result;
-      if (!result.value) throw Error("QISHUI_STUDIO_SETTINGS_REQUIRED");
-      return { ok: true, value: await startQishuiStudio(input, result.value as QishuiStudioSettings, guard) };
+      const needsStoredSettings = input.publication.platform === "qishui";
+      if (!result.value && needsStoredSettings) throw Error("QISHUI_STUDIO_SETTINGS_REQUIRED");
+      const generationSettings: QishuiStudioSettings = {
+        ...(result.value ? result.value as QishuiStudioSettings : {
+          accountId,
+          promptTemplateId: null,
+          songType: input.songType ?? "vocal",
+          region: "global",
+          artistLink: "none",
+          voice: input.voice ?? "female",
+        }),
+        ...(input.songType ? { songType: input.songType } : {}),
+        ...(input.voice ? { voice: input.voice } : {}),
+      };
+      return { ok: true, value: await startQishuiStudio(input, generationSettings, guard) };
     }
     default: throw Error("METHOD_NOT_ALLOWED");
   }

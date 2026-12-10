@@ -43,6 +43,8 @@ export type WorkflowNodeDefinition = {
   kind: "lyrics" | "creation" | "text" | "music" | "publish";
   available: boolean;
   reason?: string;
+  /** Named plan form adapter; the adapter persists the same contract as the platform module. */
+  planSettings?: "qishuiStudio" | "browserMusic" | "publication";
 };
 
 export const workflowCategoryLabels = {
@@ -85,7 +87,7 @@ export const workflowNodesCatalog: readonly WorkflowNodeDefinition[] = [
     available: !!handler,
     ...(handler ? {} : { reason: "暂不支持工作流发布" }),
   })),
-  { id: qishuiStudioNode, label: "汽水创作与发行", kind: "publish", available: true },
+  { id: qishuiStudioNode, label: "妙响 · 生成歌曲", kind: "music", available: true, planSettings: "qishuiStudio" },
 ];
 
 export function publicationPlatformOptions(nodes: readonly WorkflowNodeDefinition[] = workflowNodesCatalog) {

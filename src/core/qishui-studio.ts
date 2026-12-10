@@ -9,7 +9,7 @@ type StoredStyles = { defaultName?: string; templates: QishuiStyleTemplate[] };
 
 function requireAccount(repo: Repository, accountId: string) {
   const account = repo.maybe("accounts", accountId);
-  if (!account || account.deleted || account.provider !== "qishui") throw Error("QISHUI_ACCOUNT_REQUIRED");
+  if (!account || account.deleted || !["qishui", "miaoxiang"].includes(account.provider)) throw Error("QISHUI_ACCOUNT_REQUIRED");
 }
 
 export function qishuiStudioSettings(repo: Repository, accountId: string) {
@@ -77,14 +77,21 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
   const row = repo.maybe("settings", runKey(accountId, id))?.value;
   if (!row) return null;
   const { phase, title } = QishuiStudioCheckpointSchema.parse(row);
-  if (phase === "reviewing") return { requestId: id, title, state: "completed", step: "in-review" };
-  return { requestId: id, title, state: "unknown", step: phase === "generating" ? "generating" : "waiting-review",
+  if (phase === "reviewing" || phase === "exported") return { requestId: id, title, state: "completed",
+    step: phase === "reviewing" ? "in-review" : "export-complete" };
+  if (phase === "exporting") return { requestId: id, title, candidateId: row.candidateId, state: "unknown",
+    step: "exporting-first", reason: "QISHUI_EXPORT_RECEIPT_UNKNOWN" };
+  if (phase === "generated") return { requestId: id, title, candidateId: row.candidateId,
+    state: "candidate_ready", step: "candidate-ready" };
+  const dispatched = phase === "releasing" || phase === "submitting";
+  return { requestId: id, title, candidateId: row.candidateId, state: "unknown",
+    step: phase === "generating" ? "generating" : dispatched ? "opening-release" : "waiting-review",
     reason: phase === "generating" ? "QISHUI_GENERATION_RECEIPT_UNKNOWN" : "QISHUI_RELEASE_RECEIPT_UNKNOWN" };
 }
 
 export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
   const next = QishuiStudioCheckpointSchema.parse(raw);
-  if (next.phase !== "generating" && !next.title) throw Error("QISHUI_RELEASE_SONG_MISMATCH");
+  if (next.phase !== "generating" && (!next.title || !next.candidateId)) throw Error("QISHUI_RELEASE_SONG_MISMATCH");
   return repo.transaction(() => {
     requireAccount(repo, next.accountId);
     const id = runKey(next.accountId, next.requestId);
@@ -93,10 +100,16 @@ export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
     if (previous?.phase === "reviewing" && next.phase === "reviewing" &&
       previous.title === next.title && previous.promptTemplateId === next.promptTemplateId) return true;
     const allowed = previous
-      ? previous.phase === "generating" && next.phase === "submitting" ||
+      ? previous.phase === "generating" && (next.phase === "generated" || next.phase === "exporting") ||
+        previous.phase === "exporting" && next.phase === "exported" ||
+        previous.phase === "generated" && next.phase === "releasing" ||
+        (previous.phase === "releasing" || previous.phase === "submitting") && next.phase === "submitting" ||
         previous.phase === "submitting" && next.phase === "reviewing" && previous.title === next.title
       : next.phase === "generating";
-    if (!allowed || previous && previous.promptTemplateId !== next.promptTemplateId)
+    const sameCandidate = !previous || !["generated", "exporting", "exported", "releasing", "submitting", "reviewing"].includes(previous.phase) ||
+      previous.title === next.title && previous.candidateId === next.candidateId && previous.publication.platform === next.publication.platform;
+    if (!allowed || !sameCandidate || previous && (previous.promptTemplateId !== next.promptTemplateId ||
+      previous.publication.platform !== next.publication.platform))
       throw Error("QISHUI_STUDIO_CHECKPOINT_CHANGED");
     const promptEngine = previous ? previous.promptEngine : next.promptEngine ?? (next.promptTemplateId
       ? repo.maybe("promptTemplates", next.promptTemplateId)?.name : undefined);
@@ -107,6 +120,18 @@ export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
     if (next.phase === "reviewing") repo.invalidatePublicationHistory();
     return true;
   });
+}
+
+export function listQishuiStudioGeneratedCandidates(repo: Repository, accountId: string) {
+  requireAccount(repo, accountId);
+  return repo.settingsByPrefix(accountRunPrefix(accountId), { path: "$.value.phase", values: ["generated"] })
+    .flatMap(({ value }) => {
+      const parsed = QishuiStudioCheckpointSchema.safeParse(value);
+      if (!parsed.success || parsed.data.phase !== "generated" || parsed.data.publication.platform !== "qishui" ||
+        !parsed.data.title || !parsed.data.candidateId) return [];
+      return [{ requestId: parsed.data.requestId, accountId, title: parsed.data.title,
+        candidateId: parsed.data.candidateId, at: parsed.data.at }];
+    }).sort((left, right) => right.at.localeCompare(left.at));
 }
 
 export function qishuiStudioUploadHistory(repo: Repository, accountId?: string) {

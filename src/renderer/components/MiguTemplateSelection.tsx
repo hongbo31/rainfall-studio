@@ -27,6 +27,7 @@ export function miguCreationFields(template: MiguTemplate, promptName?: string) 
     语种: template.language,
     曲风: template.genres.join("、"),
     创作类型: template.instrumental ? "纯音乐" : "带歌词",
+    演唱性别: template.instrumental ? undefined : template.gender === "male" ? "男声" : "女声",
   };
 }
 

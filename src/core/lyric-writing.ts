@@ -260,10 +260,11 @@ export class LyricWritingService {
     return this.startJob(input, { attemptId, retrySource, migu, compositionGuidance });
   }
 
-  startQishuiForPlan(raw: unknown, attemptId: string, qishui: QishuiStudioPlanSnapshot, retrySource?: RetrySource) {
+  startQishuiForPlan(raw: unknown, attemptId: string, qishui: QishuiStudioPlanSnapshot, retrySource?: RetrySource,
+    compositionGuidance?: string) {
     const input = PlanStart.parse(raw);
     if (input.artistId !== null || !qishui.prompt) throw Error("QISHUI_PROMPT_REQUIRED");
-    return this.startJob(input, { attemptId, retrySource, qishui });
+    return this.startJob(input, { attemptId, retrySource, qishui, compositionGuidance });
   }
 
   private startJob(input: StartInput, plan?: PlanSource): LyricJob {

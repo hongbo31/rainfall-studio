@@ -2,7 +2,7 @@
 
 ## 原因定位
 
-运行 9d2f7db8-fcbc-493d-b362-ba406306a813 在 2026-11-24 21:07 与 21:11 两次于 `catalog:account` 读取番茄账号时失败，日志只保留通用码 `FANQIE_BROWSER_OPERATION_FAILED`。较新的运行 1f0d0935-9edb-47da-8e02-2a4d1f579942 已完成一次账号读取与目录查重，在重复读取账号时失败，随后停止在 `directory:round`。目前这些旧日志没有原始异常消息，无法从中还原具体 Playwright 操作或官网错误。
+运行 [脱敏标识] 在 2026-11-24 21:07 与 21:11 两次于 `catalog:account` 读取番茄账号时失败，日志只保留通用码 `FANQIE_BROWSER_OPERATION_FAILED`。较新的运行 [脱敏标识] 已完成一次账号读取与目录查重，在重复读取账号时失败，随后停止在 `directory:round`。目前这些旧日志没有原始异常消息，无法从中还原具体 Playwright 操作或官网错误。
 
 ## 改动
 

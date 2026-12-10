@@ -56,10 +56,15 @@ export const PlanWorkflowGraphSchema = z.strictObject({
   if (Object.keys(graph.positions ?? {}).some(id => !nodes.has(id))) return false;
   if (isLocalPublicationWorkflow(graph)) return true;
   if (isQishuiStudioWorkflow(graph)) {
-    if (graph.nodes.length === 1) return graph.edges.length === 0;
-    const [link] = graph.edges;
-    return graph.nodes.length === 2 && nodes.size === 2 && graph.edges.length === 1 &&
-      nodes.has(link!.from) && nodeKind(link!.from) === "text" && link!.to === qishuiStudioNode;
+    if (nodes.size !== graph.nodes.length) return false;
+    const textNodes = graph.nodes.filter(id => nodeKind(id) === "text");
+    const publicationNodes = graph.nodes.filter(id => nodeKind(id) === "publish");
+    if (textNodes.length > 1 || publicationNodes.length > 1 || graph.nodes.length > 3) return false;
+    const expected: Edge[] = [];
+    if (textNodes[0]) expected.push({ from: textNodes[0], to: qishuiStudioNode });
+    if (publicationNodes[0]) expected.push({ from: qishuiStudioNode, to: publicationNodes[0] });
+    return graph.nodes.length === expected.length + 1 && graph.edges.length === expected.length &&
+      expected.every(link => graph.edges.some(edge => edge.from === link.from && edge.to === link.to));
   }
   const kinds = graph.nodes.map(nodeKind);
   if (nodes.size !== graph.nodes.length || graph.edges.length !== nodes.size - 1 ||

@@ -13,16 +13,19 @@ import PlatformAutomationPanel from "../components/PlatformAutomationPanel";
 import PlatformCardHeader, { usePlatformPage } from "../components/PlatformCardHeader";
 import PuleBrowserGeneration from "../components/PuleBrowserGeneration";
 import PublicationAutomationDialog from "../components/PublicationAutomationDialog";
+import QishuiStudioAutomation from "../components/QishuiStudioAutomation";
 import TextAutomationDialog from "../components/TextAutomationDialog";
 import { DoubaoLyricCard } from "../components/DoubaoLyricAutomation";
 import "../platform-management.css";
 
 const musicAutomationCards = new Map<string, React.ComponentType<{ node: WorkflowNodeDefinition; accounts: PlatformAccount[] }>>([
   ["yourmusic", PuleBrowserGeneration],
+  ["miaoxiang", MiaoxiangGenerationCard],
 ]);
 const sunoChinaNode: WorkflowNodeDefinition = {
   id: "music:suno_cn", label: names.suno_cn, kind: "music", available: true,
 };
+const miaoxiangNode = workflowNodesCatalog.find(node => node.id === qishuiStudioNode)!;
 
 function PublicationPlatformCard({ node, platform, accounts, configuration }: {
   node: WorkflowNodeDefinition;
@@ -42,7 +45,7 @@ function PublicationPlatformCard({ node, platform, accounts, configuration }: {
   const title = node.label;
   const titleId = "platform-management-" + platform;
   const supportedStatus = platform === "migu" ? "支持目录发布" : publicationWorkflowHandler(platform) === "qishui"
-    ? "支持创作与发行" : "支持工作流发布";
+    ? "支持歌曲发行" : "支持工作流发布";
 
   const saveDefault = async (next: string) => {
     if (saving) return;
@@ -94,6 +97,32 @@ function PublicationPlatformCard({ node, platform, accounts, configuration }: {
         defaultAccountId={configuration?.accountId} onClose={() => setDebugging(false)} />}
     </article>
   );
+}
+
+function MiaoxiangGenerationCard({ node, accounts }: { node: WorkflowNodeDefinition; accounts: PlatformAccount[] }) {
+  const { go } = useStudio();
+  const [accountId, setAccountId] = useState("");
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const account = accounts.find(row => row.id === accountId) ?? (accounts.length === 1 ? accounts[0] : undefined);
+  const page = usePlatformPage("miaoxiang", account, accounts.length > 1 && !account ? "请选择妙响账号。" : undefined);
+  const titleId = "platform-management-miaoxiang";
+  return <article className="panel platform-management-card" aria-labelledby={titleId}>
+    <PlatformCardHeader id={titleId} title={node.label} page={page} status="支持歌曲生成">
+      <button type="button" className="primary" aria-haspopup="dialog" disabled={!account || page.opening || busy}
+        onClick={() => setPanelOpen(true)}>执行</button>
+    </PlatformCardHeader>
+    <label>妙响账号<select aria-label="妙响账号" value={account?.id ?? ""} disabled={!accounts.length || busy}
+      onChange={event => setAccountId(event.target.value)}>
+      <option value="">{accounts.length ? "选择账号" : "暂无账号"}</option>
+      {accounts.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+    </select></label>
+    <div className="row actions"><button type="button" onClick={() => go("platform-accounts", "miaoxiang")}>管理账号</button></div>
+    {panelOpen && account && <PlatformAutomationPanel title="妙响 · 生成歌曲" closeDisabled={busy}
+      onClose={() => setPanelOpen(false)}>
+      <QishuiStudioAutomation key={account.id} accountId={account.id} mode="generate" onBusy={setBusy} />
+    </PlatformAutomationPanel>}
+  </article>;
 }
 
 function ProviderCard({ node, accounts = [], profiles = [], defaultProfileId }: {
@@ -191,11 +220,12 @@ export default function PlatformManagement() {
         <h2 id="music-platforms-title">{workflowCategoryLabels.music}</h2>
         <div className="platform-management-grid">
           {nodes.filter(node => node.kind === "music" &&
-            ![sunoChinaNode.id, "music:miaoxiang", qishuiStudioNode].includes(node.id)).map(node => {
+            ![sunoChinaNode.id, qishuiStudioNode].includes(node.id)).map(node => {
             const provider = node.id.slice("music:".length);
             const Card = musicAutomationCards.get(provider) ?? ProviderCard;
             return <Card key={node.id} node={node} accounts={accounts.filter(account => account.provider === provider)} />;
           })}
+          <MiaoxiangGenerationCard node={miaoxiangNode} accounts={accounts.filter(account => account.provider === "miaoxiang")} />
           <PuleBrowserGeneration node={sunoChinaNode} accounts={accounts.filter(account => account.provider === "suno_cn")} provider="suno_cn" />
         </div>
       </section>

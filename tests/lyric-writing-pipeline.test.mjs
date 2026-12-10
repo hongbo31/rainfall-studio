@@ -198,7 +198,7 @@ test("无词回复兼容缺省类型和占位，带词回复仍必须提供有�
   assert.equal(readLyricGeneration(JSON.stringify({ style, lyrics: initial })).draft.lyrics, initial);
 });
 
-test("并行生成时记录重复蓝本诊断并继续评分阶段", t => {
+test("并行生成时事务复核蓝本，重复回复重做初稿并发送最新窗口", t => {
   const f = setup(t);
   const a = f.input(), b = f.input();
   f.service.start(a);
@@ -207,10 +207,12 @@ test("并行生成时记录重复蓝本诊断并继续评分阶段", t => {
   assert.deepEqual(exclusions(second, referenceHeading), []);
   f.record(first, { lyrics: initial, style, referenceTitles: ["Ａ曲"] });
   const duplicate = f.record(second, { lyrics: optimized, style, referenceTitles: ["A 曲"] });
-  assert.equal(duplicate.phase, "score");
-  assert.equal(duplicate.draft.lyrics, optimized);
-  assert.deepEqual(duplicate.referenceIssue, { kind: "recent", titles: ["A 曲"] });
-  assert.deepEqual(f.history.recent(f.engine), ["A 曲"]);
+  assert.equal(duplicate.phase, "generate");
+  assert.equal(duplicate.draft, undefined);
+  const replacement = f.service.claim(b.id);
+  assert.deepEqual(exclusions(replacement, referenceHeading), ["Ａ曲"]);
+  f.record(replacement, { lyrics: optimized, style, referenceTitles: ["其他蓝本"] });
+  assert.deepEqual(f.history.recent(f.engine), ["Ａ曲", "其他蓝本"]);
 });
 
 test("第501次创作收到前500首蓝本，入账后第一个才释放", t => {

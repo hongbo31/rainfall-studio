@@ -22,7 +22,7 @@ type TemplateDraft = Omit<TemplateFields, "language" | "copyrightScope" | "creat
 };
 
 const emptyTemplate: TemplateDraft = {
-  name: "", promptTemplateId: "", language: "", instrumental: false, genres: [],
+  name: "", promptTemplateId: "", language: "", instrumental: false, gender: "female", genres: [],
   copyrightScope: "", creatorDeclaration: "", aName: "", bName: "", batchLimit: miguBatchLimit,
   coverResolution: formatCoverResolution(miguCoverResolution),
 };
@@ -127,6 +127,10 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
         </select></label>
         <label className="check migu-instrumental"><input type="checkbox" checked={draft.instrumental}
           onChange={event => patch("instrumental", event.target.checked)} />纯音乐</label>
+        {!draft.instrumental && <label>演唱性别<select value={draft.gender}
+          onChange={event => patch("gender", event.target.value === "male" ? "male" : "female")}>
+          <option value="female">女声</option><option value="male">男声</option>
+        </select></label>}
         <div className="migu-wide"><GenrePicker value={draft.genres} onChange={value => patch("genres", value)} /></div>
         <label>版权授权范围<select value={draft.copyrightScope} required onChange={event =>
           patch("copyrightScope", miguCopyrightScopes.find(scope => scope === event.target.value) ?? "")}>

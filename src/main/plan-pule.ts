@@ -446,8 +446,13 @@ export function createPlanPuleRunner(options:Options){
             songs[index]={id,title,lyrics:'',file,mime:'audio/wav'};
           },
           generateCover:async()=>{},
-        },{},pagePhase),{onFailure});
-        await withPuleDownloadRetry(runPage,phase,()=>phase.kind==='download'
+        },{},pagePhase),{retainUntilNextTask:true,retainOnLoginRequired:true,retainOnError:()=>paid||phase.kind==='download',onFailure,onLaunchRetry:diagnosticsRoot?async error=>{
+          await captureAutomationFailure(diagnosticsRoot,provider,'opening',undefined,'WORKFLOW_MUSIC_BROWSER_RELAUNCH',
+            task.runId,error,scope.attemptId);
+        }:undefined});
+        await withPuleDownloadRetry(async(pagePhase,useDownloadRetry)=>{
+          await runPage(pagePhase,useDownloadRetry);
+        },phase,()=>phase.kind==='download'
           ?{...phase,versions:phase.versions.filter(version=>!songs[version==='B'?1:0])}:undefined,check);
         if(phase.kind==='download'){
           await check();

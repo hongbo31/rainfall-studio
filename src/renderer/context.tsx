@@ -48,6 +48,7 @@ export const names: Record<string, string> = {
   migu: "咪咕音乐",
   netease: "网易云音乐",
   qishui: "汽水音乐",
+  miaoxiang: "妙响",
   qqmusic: "QQ 音乐",
   kugou: "酷狗音乐",
   douyin: "抖音视频",

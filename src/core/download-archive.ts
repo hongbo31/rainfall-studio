@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
@@ -17,6 +18,11 @@ import type { Repository, Row } from "./database";
 import { downloadSupportFolders, ensureDownloadSubfolder, fanqieArchiveDirectory, fanqieArchiveParts, isDownloadFolderPart,
   miguArchiveDirectory, miguArchiveParts, publicationDirectoryPart, safeDownloadLabel as safeName, snapshotDownloadFile, songDownloadCollisionStem, type DownloadFileSnapshot } from "./download-filenames";
 import { requireMiguTemplate } from "./migu-templates";
+import { resolveImageSelection } from "./platform-image";
+import { QishuiStudioCoverSchema, QishuiStudioExportArchiveSchema } from "../shared/qishui";
+import { readQishuiStudioRun } from "./qishui-studio";
+import { COVER_API_IMAGE_MAX_BYTES } from "../shared/cover-handoff";
+import { coverResolutionSchema } from "../shared/cover-handoff";
 import { readMiguWorkScope } from "./migu-creation-work";
 import { listPlatformConfigurations } from "./platform-config";
 import { CenterStore } from "./plan-center/storage";
@@ -132,6 +138,111 @@ export function readDownloadArchive(repo: Repository): DownloadArchiveSettings {
 
 export function resolveDownloadArchiveRoot(repo: Repository) {
   return resolveConfiguredDownloadArchiveRoot(readDownloadArchiveRootConfiguration(repo));
+}
+
+const miaoxiangCoverKey = (accountId: string, requestId: string, title: string, variant?: "A" | "B") =>
+  `qishui-studio-cover:${accountId}:${requestId}:${variant ?? "both"}:${digest(title).slice(0, 10)}`;
+
+export function resolveQishuiStudioCoverScope(repo: Repository, raw: unknown) {
+  const input = QishuiStudioCoverSchema.parse(raw);
+  if (!resolveDownloadArchiveRoot(repo)) throw Error("DOWNLOAD_ROOT_REQUIRED");
+  const run = readQishuiStudioRun(repo, input.accountId, input.requestId);
+  const checkpoint = repo.maybe("settings", `qishui-studio-run:${input.accountId}:${input.requestId}`)?.value as { phase?: string; title?: string } | undefined;
+  const exporting = run?.state === "unknown" && checkpoint?.phase === "exporting";
+  if (!run || !(["candidate_ready", "completed"].includes(run.state) || exporting) || !(input.title ?? run.title ?? checkpoint?.title))
+    throw Error("QISHUI_STUDIO_RUN_CHANGED");
+  resolveImageSelection(repo, input.image);
+  const account = publicationAccount(repo, input.target.accountId, input.target.platform);
+  let resolution: number;
+  if (input.target.platform === "migu") {
+    const template = requireMiguTemplate(repo, account.id, input.target.templateId);
+    resolution = template.coverResolution;
+  } else {
+    const artist = repo.maybe("accountLocalArtists", input.target.artistId);
+    if (!artist || artist.accountId !== account.id) throw Error("IMAGE_ARTIST_PLATFORM_MISMATCH");
+    resolution = coverResolutionSchema.parse(artist.defaults?.coverResolution);
+  }
+  return { title: input.title ?? run.title!, resolution };
+}
+
+export async function saveQishuiStudioCover(repo: Repository, raw: unknown) {
+  const input = QishuiStudioCoverSchema.extend({ base64: z.string().min(1).max(40_000_000) }).parse(raw);
+  const scope = resolveQishuiStudioCoverScope(repo, input);
+  const key = miaoxiangCoverKey(input.accountId, input.requestId, scope.title, input.variant);
+  const previous = repo.maybe("settings", key)?.value as { title?: string; paths?: string[] } | undefined;
+  if (previous?.title === scope.title && previous.paths?.length) return previous.paths;
+  const bytes = Buffer.from(input.base64, "base64");
+  if (!bytes.length || bytes.length > COVER_API_IMAGE_MAX_BYTES || bytes[0] !== 0xff || bytes[1] !== 0xd8)
+    throw Error("IMAGE_RESPONSE_INVALID");
+  const filename = safeWorkFilenameStem(scope.title) + "-封面.jpg";
+  let folders: string[][];
+  if (input.target.platform === "migu") {
+    const account = publicationAccount(repo, input.target.accountId, "migu");
+    const template = requireMiguTemplate(repo, account.id, input.target.templateId);
+    const { parents, names } = miguRecordingFolders(account.name, template);
+    folders = input.variant ? [[...parents, names[input.variant]]] : [[...parents, names.A], [...parents, names.B]];
+  } else {
+    const artist = repo.maybe("accountLocalArtists", input.target.artistId);
+    const account = publicationAccount(repo, input.target.accountId, "fanqie");
+    if (!artist || artist.accountId !== account.id) throw Error("IMAGE_ARTIST_PLATFORM_MISMATCH");
+    folders = fanqieRecordingFolders(repo, config(repo), account.id, primarySinger(artist),
+      artist.secondSinger?.name?.trim() || undefined, undefined, artist.id)
+      .filter(folder => !input.variant || folder.audioVersion === input.variant)
+      .map(folder => downloadArchiveFolderParts(folder));
+  }
+  const paths: string[] = [];
+  for (const folder of folders) {
+    const saved = await saveConfiguredDownload(repo, filename, file => {
+      fs.writeFileSync(file, bytes, { flag: "wx" });
+      return { path: file };
+    }, folder);
+    paths.push(saved.path);
+  }
+  repo.save("settings", { id: key, value: { title: scope.title, paths, at: new Date().toISOString() } });
+  return paths;
+}
+
+export async function archiveQishuiStudioExport(repo: Repository, raw: unknown) {
+  const input = QishuiStudioExportArchiveSchema.parse(raw);
+  const source = path.resolve(input.sourceFile);
+  const temporaryRoot = path.resolve(os.tmpdir());
+  const relative = path.relative(temporaryRoot, source);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw Error("DOWNLOAD_SOURCE_INVALID");
+  const info = fs.lstatSync(source, { throwIfNoEntry: false });
+  if (!info?.isFile() || info.isSymbolicLink() || info.size <= 0 || info.size > 250 * 1024 * 1024)
+    throw Error("DOWNLOAD_SOURCE_INVALID");
+  const extension = path.extname(source).slice(1).toLowerCase();
+  if (!/^(?:mp3|wav|m4a|flac|aac|ogg)$/u.test(extension)) throw Error("DOWNLOAD_SOURCE_INVALID");
+  const targetAccount = publicationAccount(repo, input.target.accountId, input.target.platform);
+  let folders: string[];
+  if (input.target.platform === "migu") {
+    const template = requireMiguTemplate(repo, targetAccount.id, input.target.templateId);
+    const { parents, names } = miguRecordingFolders(targetAccount.name, template);
+    folders = [...parents, names[input.variant]];
+  } else {
+    const artist = repo.maybe("accountLocalArtists", input.target.artistId);
+    if (!artist || artist.accountId !== targetAccount.id) throw Error("IMAGE_ARTIST_PLATFORM_MISMATCH");
+    const recordings = fanqieRecordingFolders(repo, config(repo), targetAccount.id, primarySinger(artist),
+      artist.secondSinger?.name?.trim() || undefined, undefined, artist.id);
+    const folder = recordings.find(entry => entry.audioVersion === input.variant);
+    if (!folder) throw Error("DOWNLOAD_ARTIST_REQUIRED");
+    folders = downloadArchiveFolderParts(folder);
+  }
+  const filename = safeWorkFilenameStem(input.title) + "." + extension;
+  const audio = await saveConfiguredDownload(repo, filename, destination => {
+    fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+    return { bytes: info.size };
+  }, folders);
+  let lyricPath: string | undefined;
+  if (input.lyrics?.trim()) {
+    const lyricName = safeWorkFilenameStem(input.title) + ".txt";
+    const lyric = await saveConfiguredDownload(repo, lyricName, destination => {
+      fs.writeFileSync(destination, input.lyrics!, { flag: "wx" });
+      return { bytes: Buffer.byteLength(input.lyrics!) };
+    }, folders);
+    lyricPath = lyric.path;
+  }
+  return { audioPath: audio.path, lyricPath };
 }
 
 export function readDownloadArchiveRootConfiguration(repo: Repository) {

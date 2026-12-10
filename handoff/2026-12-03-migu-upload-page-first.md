@@ -1,6 +1,6 @@
 # 咪咕音频上传页和官网标签识别
 
-2026-12-03 北京时间 21:20 至 21:22 的三次浏览器版执行均准备 10 首，完成 `checking-login` 后在 `checking-audio-drafts` 返回 `MIGU_AUDIO_TAB_UNVERIFIED`。日志未进入音频上传或提交阶段。对应诊断文件 ID 为 `fef533f0-ec68-47b3-a474-63c910e2acec`、`e73e026d-3a85-4af5-b921-34737b558362`、`b4fb19e9-540f-4dca-a657-f53a116cd795`。
+2026-12-03 北京时间 21:20 至 21:22 的三次浏览器版执行均准备 10 首，完成 `checking-login` 后在 `checking-audio-drafts` 返回 `MIGU_AUDIO_TAB_UNVERIFIED`。日志未进入音频上传或提交阶段。对应诊断文件 ID 为 `[脱敏标识]`、`[脱敏标识]`、`[脱敏标识]`。
 
 咪咕官网草稿页输出带首尾空格的「音频（数量）」原始文本，而旧 Playwright `hasText` 正则要求首尾紧贴。用相同文案搭建的无头页面在旧实现下重现 `MIGU_AUDIO_TAB_UNVERIFIED`，修正边界空白后通过。官网自动化原来先访问「我上传的」以识别同名冲突，导致这三次还未打开「发布音频」页面就退出。 [咪咕草稿页脚本](https://poke.migu.cn/static/index-42589ca7.js)
 

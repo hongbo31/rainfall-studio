@@ -20,6 +20,7 @@ import { publicationDirectoryPart } from "./download-filenames";
 import type { Studio } from "./studio";
 import { sqliteFailureKind } from "./sqlite-diagnostics";
 import { CenterStore } from "./plan-center/storage";
+import { qishuiGenerationRetryableRejection } from "../shared/qishui";
 
 const workflowArtistDetails = z.object({ profile: artistProfileSchema, secondSinger: secondSingerSchema.nullish() });
 
@@ -248,7 +249,7 @@ export function authorizeGraphPlanExecution(plan: PlanCenterPlan, publish = fals
   if (isLocalPublicationWorkflow(plan.workflow?.graph)) return { ...plan, authorization: { ...plan.authorization, publish } };
   if (isQishuiStudioWorkflow(plan.workflow?.graph)) {
     const text = qishuiStudioUsesLyrics(plan.workflow?.graph);
-    return { ...plan, authorization: { text, music: true, publish: false },
+    return { ...plan, authorization: { text, music: true, publish },
       text: { ...plan.text, consent: text }, music: { ...plan.music, consent: true } };
   }
   return { ...plan, authorization: { text: true, music: true, publish }, text: { ...plan.text, consent: true },
@@ -410,7 +411,7 @@ function alignBrowserVocalStyle(style: string, gender: "male" | "female") {
     : /\bmale[\s_-]*(?=(?:vocals?|voice|lead|singer|rap|rapper|tenor|baritone|bass)\b)/giu;
   return style.split(/([,，;；\n]+)/u).map(part => {
     // Keep exclusions as written. The selected lead vocal is sent separately from these tags.
-    if (/^\s*(?:-|(?:no|avoid|without)\b|不使用|不要|避免|排除|禁止)/iu.test(part)) return part;
+    if (/^\s*(?:-|(?:no|avoid|without)\b|不使用|不要|避免|排除|禁止|禁忌|不含|无)/iu.test(part)) return part;
     return part.replace(differentVoice, gender === "male" ? "男" : "女").replace(differentEnglishVoice, "");
   }).join("");
 }
@@ -432,7 +433,8 @@ export function workflowCreationDraft(run: PlanCenterRun, item: PlanCenterItem, 
   return CreationTaskDraftSchema.parse({
     ...fields,
     ...(vocalGender ? { vocalGender } : {}),
-    ...(music && !preserveStyle && vocalGender && typeof fields.style === "string" ? { style: alignBrowserVocalStyle(fields.style, vocalGender) } : {}),
+    ...(music && vocalGender && typeof fields.style === "string" && (music.provider === "suno_cn" || !preserveStyle)
+      ? { style: alignBrowserVocalStyle(fields.style, vocalGender) } : {}),
   });
 }
 
@@ -470,6 +472,15 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
     if (rejected?.state === "failed" && rejected.reason === sunoSensitiveContentRejected &&
         !rejected.externalTaskId && !rejected.evidenceId && lyricIndex > rejectedIndex)
       compositionGuidance = "根据苏诺的内容审核结果，保留当前引擎的曲风、本首主题和选定蓝本的主题方向，针对涉及审核的表达做符合平台内容要求的原创改写。";
+  }
+  if (!run.stopRequested && !existing?.externalTaskId && ["ready", "dispatching"].includes(next.state) &&
+      isQishuiStudioWorkflow(run.snapshot.workflow?.graph) && qishuiStudioUsesLyrics(run.snapshot.workflow?.graph)) {
+    const attempts = store.stagesForRunItem(run.id, item.id);
+    const rejectedIndex = attempts.findLastIndex(row => row.stage === "music_submit");
+    const rejected = attempts[rejectedIndex];
+    const lyricIndex = existing ? attempts.findIndex(row => row.id === existing.id) : attempts.length;
+    if (rejected?.state === "failed" && rejected.reason === qishuiGenerationRetryableRejection && lyricIndex > rejectedIndex)
+      compositionGuidance = "汽水音乐刚刚拒绝了上一版歌曲描述。请重新构思本首歌词与风格描述，保留提示词引擎、主题和借鉴蓝本方向，但彻底重写表达；避免引用或复现参考歌曲原句，使用清晰、简洁且适合汽水生成的原创内容。";
   }
   if (run.snapshot.workflow?.doubaoLyrics) return tickDoubaoPlanLyrics(s, run, item, next, compositionGuidance);
   const center = s.planCenterService();
@@ -559,7 +570,7 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
           maxRewrites: 0, consent: true,
         };
         const job = qishui
-          ? lyricService.startQishuiForPlan({ ...input, artistId: null }, attemptId, qishui, retrySource)
+          ? lyricService.startQishuiForPlan({ ...input, artistId: null }, attemptId, qishui, retrySource, compositionGuidance)
           : workflowSnapshot?.miguCreation
           ? lyricService.startMiguForPlan({ ...input, artistId: null }, attemptId, workflowSnapshot.miguCreation, retrySource, compositionGuidance)
           : lyricService.startForPlan({ ...input, artistId: run.snapshot.artistId }, attemptId, retrySource, {

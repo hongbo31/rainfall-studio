@@ -1,12 +1,15 @@
 import type { Page } from "playwright-core";
+import { randomInt } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AutomationBrowserMode } from "../shared/automation-browser";
 import type { QishuiStudioCheckpoint, QishuiStudioInput, QishuiStudioRun, QishuiStudioSettings } from "../shared/qishui";
 import { captureAutomationFailure } from "./automation-diagnostics";
 import { navigatePlatformPage } from "./browser-navigation";
 import { setQishuiWindowMode } from "./qishui-browser-window";
-import { qishuiCreateUrl, qishuiOrigin } from "../shared/qishui";
-import { authorizeQishuiRelease, generateQishuiCandidate, openQishuiCandidateRelease,
-  prepareQishuiAuthorization, prepareQishuiCreation } from "./qishui-studio-page";
+import { qishuiCreateUrl, qishuiGenerationRetryableRejection, qishuiOrigin } from "../shared/qishui";
+import { authorizeQishuiRelease, findAlternateQishuiCandidate, generateQishuiCandidate, openQishuiCandidateRelease,
+  exportQishuiCandidate, prepareQishuiAuthorization, prepareQishuiCreation } from "./qishui-studio-page";
 
 type OwnedPages = { accountId: string; tabs: Set<Page>; studio?: Page };
 type Task = {
@@ -23,7 +26,26 @@ type Task = {
   applyWindowMode?: (page: Page, mode: AutomationBrowserMode) => Promise<void>;
   promptEngine?: string;
   checkPlan?: () => Promise<void>;
+  publication: QishuiStudioInput["publication"];
+  alternateCandidate?: { id: string; title: string };
+  archiveExport?: (file: string, variant: "A" | "B", title: string, lyrics: string) => Promise<unknown>;
 };
+
+async function waitForQishuiCandidate(page: Page, candidate: { id: string }, guard: () => void) {
+  const deadline = Date.now() + 120_000;
+  do {
+    guard();
+    const ready = await page.locator("[data-library-material-id]").evaluateAll((nodes, candidateId) =>
+      nodes.some(node => node.getAttribute("data-library-material-id") === candidateId &&
+        node.getClientRects().length > 0), candidate.id);
+    if (ready) {
+      guard();
+      return;
+    }
+    await delay(400);
+  } while (Date.now() < deadline);
+  throw Error("QISHUI_EXPORT_SECOND_CANDIDATE_UNAVAILABLE");
+}
 type OpenStudio = (guard: () => void) => Promise<Page>;
 type PreparedStudio = { runId: string; stopped: boolean; page: Promise<Page | undefined> };
 export type QishuiPlanExecution = { runId: string; check: () => Promise<void>; promptEngine?: string };
@@ -94,7 +116,8 @@ export class QishuiStudio {
 
   start(input: QishuiStudioInput, settings: QishuiStudioSettings, workspace: () => void,
     open: OpenStudio, plan?: QishuiPlanExecution, windowMode?: AutomationBrowserMode,
-    applyWindowMode?: (page: Page, mode: AutomationBrowserMode) => Promise<void>) {
+    applyWindowMode?: (page: Page, mode: AutomationBrowserMode) => Promise<void>,
+    archiveExport?: (file: string, variant: "A" | "B", title: string, lyrics: string) => Promise<unknown>) {
     const previous = this.status(input.accountId);
     if (previous?.requestId === input.requestId) return previous;
     if (previous && ["running", "authorization"].includes(previous.state)) throw Error("QISHUI_STUDIO_BUSY");
@@ -114,6 +137,7 @@ export class QishuiStudio {
       },
       stopped: false, dispatched: false, authorizing: false,
       planRunId: plan?.runId, windowMode, applyWindowMode, checkPlan: plan?.check, promptEngine: plan?.promptEngine,
+      publication: input.publication, archiveExport,
     };
     this.tasks.set(input.accountId, task);
     void this.run(task, input, settings, open);
@@ -157,17 +181,154 @@ export class QishuiStudio {
       this.progress(task, "filling-creation");
       const studioGuard = await prepareQishuiCreation(page, input, settings, task.guard);
       this.progress(task, "generating");
-      const candidate = await generateQishuiCandidate(page, studioGuard, () => this.dispatch(task, "generating"));
-      this.progress(task, "opening-release", candidate.title);
-      const release = await openQishuiCandidateRelease(page, candidate, studioGuard, task.guard,
-        popup => this.trackPage(task, popup));
-      this.trackPage(task, release);
-      const terms = await prepareQishuiAuthorization(release, candidate.title, settings, task.guard,
-        step => this.progress(task, step));
-      task.view = { ...task.view, state: "authorization", step: "reviewing-authorization", terms };
-      if (task.planRunId) this.authorize(input.accountId, input.requestId);
+      const generated = await generateQishuiCandidate(page, studioGuard, () => this.dispatch(task, "generating"),
+        true, () => { task.dispatched = true; });
+      if (Array.isArray(generated) && input.publication.platform !== "qishui") {
+        if (!task.archiveExport || !input.titleA?.trim() || !input.titleB?.trim()) throw Error("QISHUI_EXPORT_ARCHIVE_UNAVAILABLE");
+        task.view = { ...task.view, title: input.titleA, step: "exporting-first" };
+        await this.record(task, "exporting", generated[0]);
+        const downloaded: Array<{ file: string; lyrics: string; variant: "A" | "B"; title: string }> = [];
+        const warnings: string[] = [];
+        try {
+          for (let index = 0; index < generated.length; index++) {
+            task.guard();
+            const candidate = generated[index];
+            const title = index === 0 ? input.titleA : input.titleB;
+            if (index > 0) {
+              this.progress(task, "returning-to-create", title);
+              try {
+                await navigatePlatformPage(page, qishuiCreateUrl, 20_000,
+                  { platform: "ACCOUNT", origin: qishuiOrigin, guard: task.guard });
+                await waitForQishuiCandidate(page, candidate, studioGuard);
+              } catch (error) {
+                if (error instanceof Error && /^QISHUI_[A-Z0-9_]{1,70}$/u.test(error.message)) throw error;
+                throw Error("QISHUI_EXPORT_RETURN_TO_CREATE_FAILED");
+              }
+            }
+            this.progress(task, index === 0 ? "exporting-first" : "exporting-second", title);
+            const exported = await exportQishuiCandidate(page, candidate, title!, input, studioGuard,
+              step => this.progress(task, step, title));
+            downloaded.push({ ...exported, variant: index === 0 ? "A" : "B", title: title! });
+          }
+          let archiveFailure: { error: unknown; variant: "A" | "B" } | undefined;
+          for (const item of downloaded) {
+            task.guard();
+            this.progress(task, item.variant === "A" ? "archiving-first" : "archiving-second", item.title);
+            try {
+              const archived = await task.archiveExport(item.file, item.variant, item.title, item.lyrics);
+              if (archived && typeof archived === "object" && "coverWarning" in archived &&
+                typeof archived.coverWarning === "string") warnings.push(`${item.variant}:${archived.coverWarning}`);
+            }
+            catch (error) { archiveFailure ??= { error, variant: item.variant }; }
+          }
+          if (archiveFailure) {
+            const { error, variant } = archiveFailure;
+            if (error instanceof Error && /^[A-Z][A-Z0-9_]{1,70}$/u.test(error.message)) throw error;
+            throw Error(variant === "A" ? "QISHUI_EXPORT_ARCHIVE_FIRST_FAILED" : "QISHUI_EXPORT_ARCHIVE_SECOND_FAILED");
+          }
+        } finally {
+          await Promise.all(downloaded.map(item => rm(item.file, { force: true }).catch(() => undefined)));
+        }
+        task.view = { ...task.view, state: "completed", step: "export-complete", title: input.titleA,
+          ...(warnings.length ? { warnings: [...new Set(warnings)] } : {}) };
+        // Once both files are safely archived, a metadata checkpoint must not turn a
+        // completed download into a failed run. Plan Center receives this completed
+        // status immediately after start() returns and can reconcile its own record.
+        try { await this.record(task, "exported", generated[0]); }
+        catch {
+          task.view = { ...task.view, warnings: [...new Set([...(task.view.warnings ?? []), "QISHUI_EXPORT_CHECKPOINT_FAILED"])] };
+        }
+        await this.closePages(task.pages.tabs);
+        return;
+      }
+      const candidate = Array.isArray(generated) ? generated[randomInt(generated.length)]! : generated;
+      if (Array.isArray(generated)) task.alternateCandidate = generated.find(item => item.id !== candidate.id);
+      task.view = { ...task.view, state: "candidate_ready", step: "candidate-ready", title: candidate.title,
+        candidateId: candidate.id };
+      await this.record(task, "generated");
+      if (task.planRunId) await this.continueRelease(task, candidate);
     } catch (error) {
       await this.fail(task, error);
+    }
+  }
+
+  async releaseCandidate(accountId: string, requestId: string, candidate: { id: string; title: string },
+    settings: QishuiStudioSettings, workspace: () => void, open: OpenStudio,
+    windowMode?: AutomationBrowserMode,
+    applyWindowMode?: (page: Page, mode: AutomationBrowserMode) => Promise<void>, plan?: QishuiPlanExecution) {
+    let task = this.tasks.get(accountId);
+    if (task?.view.requestId === requestId) {
+      if (task.view.state !== "candidate_ready" || task.view.candidateId !== candidate.id || task.view.title !== candidate.title)
+        throw Error("QISHUI_STUDIO_RUN_CHANGED");
+    } else {
+      if (task && ["running", "authorization"].includes(task.view.state)) throw Error("QISHUI_STUDIO_BUSY");
+      task = {
+        view: { requestId, state: "candidate_ready", step: "candidate-ready", title: candidate.title, candidateId: candidate.id },
+        settings, pages: { accountId, tabs: new Set<Page>() }, guard: workspace,
+        stopped: false, dispatched: true, authorizing: false, windowMode, applyWindowMode,
+        planRunId: plan?.runId, checkPlan: plan?.check, promptEngine: plan?.promptEngine,
+        publication: { platform: "qishui" },
+      };
+      this.tasks.set(accountId, task);
+    }
+    if (task.view.state !== "candidate_ready") throw Error("QISHUI_STUDIO_RUN_CHANGED");
+    void this.resumeCandidateRelease(task, candidate, open);
+    return task.view;
+  }
+
+  private async resumeCandidateRelease(task: Task, candidate: { id: string; title: string }, open: OpenStudio) {
+    try {
+      if (!task.page || task.page.isClosed()) {
+        const page = await open(task.guard);
+        this.trackPage(task, page);
+        task.pages.studio = page;
+        task.pages.studio = page;
+        if (task.windowMode && task.applyWindowMode) {
+          await task.applyWindowMode(page, task.windowMode);
+          task.guard();
+          if (task.windowMode === "visible") await page.bringToFront();
+        }
+      }
+      await this.continueRelease(task, candidate);
+    } catch (error) {
+      await this.fail(task, error);
+    }
+  }
+
+  private async continueRelease(task: Task, candidate: { id: string; title: string }) {
+    const studio = task.pages.studio;
+    if (!studio || studio.isClosed()) throw Error("QISHUI_WINDOW_REQUIRED");
+    task.alternateCandidate ??= await findAlternateQishuiCandidate(studio, candidate, task.guard);
+    let selected = candidate;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      task.guard();
+      await this.record(task, "releasing");
+      this.progress(task, "opening-release", selected.title);
+      task.view = { ...task.view, title: selected.title, candidateId: selected.id };
+      const release = await openQishuiCandidateRelease(studio, selected, task.guard, task.guard,
+        popup => this.trackPage(task, popup));
+      this.trackPage(task, release);
+      try {
+        const terms = await prepareQishuiAuthorization(release, selected.title, task.settings, task.guard,
+          step => this.progress(task, step));
+        task.view = { ...task.view, state: "authorization", step: "reviewing-authorization", terms,
+          title: selected.title, candidateId: selected.id };
+        if (task.planRunId) this.authorize(task.settings.accountId, task.view.requestId);
+        return;
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== "QISHUI_RELEASE_AUDIO_CUTOFF" || attempt > 0)
+          throw error;
+        const alternate = task.alternateCandidate ?? await findAlternateQishuiCandidate(studio, selected, task.guard);
+        if (!alternate || alternate.id === selected.id) throw Error("QISHUI_RELEASE_ALTERNATE_CANDIDATE_UNAVAILABLE");
+        if (release !== studio && !release.isClosed()) await release.close();
+        task.alternateCandidate = undefined;
+        this.progress(task, "returning-to-create", alternate.title);
+        await navigatePlatformPage(studio, qishuiCreateUrl, 20_000,
+          { platform: "ACCOUNT", origin: qishuiOrigin, guard: task.guard });
+        await waitForQishuiCandidate(studio, alternate, task.guard);
+        this.trackPage(task, studio);
+        selected = alternate;
+      }
     }
   }
 
@@ -243,11 +404,13 @@ export class QishuiStudio {
     return task;
   }
 
-  private record(task: Task, phase: QishuiStudioCheckpoint["phase"]) {
+  private record(task: Task, phase: QishuiStudioCheckpoint["phase"], candidate?: { id: string; title: string }) {
     task.guard();
     return this.checkpoint({ accountId: task.settings.accountId, requestId: task.view.requestId,
       promptTemplateId: task.settings.promptTemplateId, promptEngine: task.promptEngine,
-      phase, title: task.view.title, at: new Date().toISOString() });
+      phase, title: candidate?.title ?? task.view.title, candidateId: candidate?.id ?? task.view.candidateId,
+      publication: task.publication,
+      at: new Date().toISOString() });
   }
 
   private async dispatch(task: Task, phase: "generating" | "submitting") {
@@ -255,7 +418,6 @@ export class QishuiStudio {
     await task.checkPlan?.();
     task.guard();
     await this.record(task, phase);
-    task.dispatched = true;
     task.guard();
   }
 
@@ -275,10 +437,17 @@ export class QishuiStudio {
       return;
     }
     const message = error instanceof Error ? error.message : "";
-    const reason = /^(QISHUI_[A-Z0-9_]{1,70}|WORKSPACE_CHANGED)$/u.test(message) ? message : "QISHUI_STUDIO_CONTROL_CHANGED";
+    const reason = /^(?:QISHUI_[A-Z0-9_]{1,70}|WORKSPACE_CHANGED|DOWNLOAD_[A-Z0-9_]{1,70}|IMAGE_[A-Z0-9_]{1,70}|HTTP_[A-Z0-9_]{1,70}|PUBLICATION_[A-Z0-9_]{1,70})$/u.test(message)
+      ? message
+      : task.view.step === "archiving-first" ? "QISHUI_EXPORT_ARCHIVE_FIRST_FAILED"
+        : task.view.step === "archiving-second" ? "QISHUI_EXPORT_ARCHIVE_SECOND_FAILED"
+          : "QISHUI_STUDIO_CONTROL_CHANGED";
     const { screenshotId } = await captureAutomationFailure(this.root, "qishui", task.authorizing ? "accept" : task.view.step,
       task.page, reason, task.view.requestId);
     task.pages.studio = undefined;
-    task.view = { ...task.view, state: task.dispatched ? "unknown" : "failed", terms: undefined, reason, screenshotId };
+    const definitiveRejection = reason === qishuiGenerationRetryableRejection ||
+      reason === "QISHUI_GENERATION_DESCRIPTION_UNSUPPORTED" || reason === "QISHUI_GENERATION_REJECTED";
+    task.view = { ...task.view, state: task.dispatched && !definitiveRejection ? "unknown" : "failed",
+      terms: undefined, reason, screenshotId };
   }
 }

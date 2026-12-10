@@ -58,6 +58,7 @@ const miguTemplateFields = miguAccount.extend({
   promptTemplateId: z.uuid(),
   language: z.enum(miguLanguages),
   instrumental: z.boolean(),
+  gender: z.enum(["male", "female"]).default("female"),
   genres: z.array(z.enum(miguGenres)).min(1).max(miguGenres.length),
   copyrightScope: z.enum(miguCopyrightScopes),
   copyrightProofMode: z.literal(miguCopyrightProofMode).default(miguCopyrightProofMode),
@@ -74,7 +75,7 @@ export const MiguCreationRevisionSchema = MiguPublishSelectionSchema.extend({
   templateRevision: revision, promptTemplateRevision: revision,
 });
 export const MiguCreationSnapshotSchema = MiguCreationRevisionSchema.omit({ promptTemplateRevision: true }).extend({
-  ...miguTemplateFields.pick({ language: true, genres: true, instrumental: true, aName: true, bName: true }).shape,
+  ...miguTemplateFields.pick({ language: true, genres: true, instrumental: true, gender: true, aName: true, bName: true }).shape,
   templateName: miguTemplateFields.shape.name,
   coverResolution: coverResolutionSchema.optional(),
   prompt: z.strictObject({ id: z.uuid(), revision, name: z.string().min(1), content: z.string().min(1) }),

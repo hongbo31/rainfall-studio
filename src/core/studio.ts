@@ -23,7 +23,7 @@ import { exportPublicationHistory } from "./publication-history-export";
 import {requestPlanPuleRecovery} from './plan-pule';
 import { readDownloadArchive, setDownloadAccount, setDownloadDirectory } from './download-archive';
 import { deleteMiguTemplate, listMiguTemplates, saveMiguTemplate } from './migu-templates';
-import { listQishuiStyles, qishuiStudioSettings, saveQishuiStudioSettings, saveQishuiStyle } from "./qishui-studio";
+import { listQishuiStyles, listQishuiStudioGeneratedCandidates, qishuiStudioSettings, saveQishuiStudioSettings, saveQishuiStyle } from "./qishui-studio";
 import { Repository, hash, type RepositoryQuerySample, type Row, type Table } from "./database";
 import type {PlanAlbumService} from './plan-albums';
 import {createPlanAlbumService,executePlanAlbums} from './plan-albums-integration';
@@ -607,6 +607,7 @@ export class Studio {
       case "qishui.studio.save": return saveQishuiStudioSettings(this.repo, v);
       case "qishui.studio.styles.list": return listQishuiStyles(this.repo, v.accountId);
       case "qishui.studio.styles.save": return saveQishuiStyle(this.repo, v);
+      case "qishui.studio.generated.list": return listQishuiStudioGeneratedCandidates(this.repo, v.accountId);
       case 'generationConfig.save': return saveGenerationConfig(this.repo,v);
       case "promptLibrary.list": return listPrompts(this.repo, v.query);
       case "promptLibrary.get": return getPrompt(this.repo, v.id);

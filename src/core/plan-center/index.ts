@@ -21,6 +21,7 @@ import {workflowBrowserMusic} from '../../shared/plan-workflow-fields';
 import {readSunoBrowserReceipt} from '../../shared/plan-pule';
 import {structuredLyricsFormat,sunoWavIdentityMissing} from '../../shared/pule-browser';
 import {readWorkflowPublication} from '../plan-workflow-publication';
+import {qishuiGenerationRetryableRejection} from '../../shared/qishui';
 export { isLegacyOwned } from './storage';
 
 export type PlanCenterOptions = {
@@ -142,6 +143,8 @@ export class PlanCenterService {
       const local=isLocalPublicationWorkflow(planInput.workflow?.graph);
       const routed=local?planInput:freezePlanIdentities(this.repo,freezePlanRoutes(this.repo,planInput));
       let inputPlan=routed.workflow?freezePlanWorkflow(this.repo,routed):freezeArtist(this.repo,routed);
+      if(isQishuiStudioWorkflow(inputPlan.workflow?.graph)&&workflowPublicationPlatforms(inputPlan.workflow?.graph).length)
+        inputPlan={...inputPlan,authorization:{...inputPlan.authorization,publish:true}};
       this.checkWorkflowSchedule(inputPlan);
       if(!inputPlan.workflow&&old?.routeSnapshot&&digest(old.routeSnapshot)!==digest(inputPlan.routeSnapshot)){inputPlan={...inputPlan,text:{...inputPlan.text,consent:false},music:{...inputPlan.music,consent:false},authorization:{...inputPlan.authorization,text:false,music:false}};}
       if(inputPlan.material.source==='provider'&&!instrumental&&inputPlan.text.profileId){
@@ -198,7 +201,7 @@ export class PlanCenterService {
   }
   private checkWorkflowSchedule(plan:PlanCenterPlan) {
     if(plan.enabled&&workflowPublicationPlatforms(plan.workflow?.graph).length){
-      if(!plan.authorization.publish)throw Error('WORKFLOW_PUBLICATION_CONFIRMATION_REQUIRED');
+      if(!plan.authorization.publish&&!isQishuiStudioWorkflow(plan.workflow?.graph))throw Error('WORKFLOW_PUBLICATION_CONFIRMATION_REQUIRED');
       const issue=planWorkflowIssue(this.repo,withWorkflowMusicInputs(plan));
       if(issue)throw Error(issue);
     }
@@ -326,6 +329,8 @@ export class PlanCenterService {
     };
   }
   private createRun(plan:PlanCenterPlan,source:PlanCenterRun['source'],requestId:string,summaryHash:string,occurrenceKey?:string,prepareContract?:boolean) {
+    if(source==='scheduled'&&isQishuiStudioWorkflow(plan.workflow?.graph)&&workflowPublicationPlatforms(plan.workflow?.graph).length)
+      plan={...plan,authorization:{...plan.authorization,publish:true}};
     if(missingTheme(plan))throw Error('THEME_REQUIRED');
     const activeRuns=this.store.activeRunsForPlan(plan.id),activity=this.activityForRuns(activeRuns.map(run=>run.id));
     const activeRun=activeRuns.find(run=>planRunBlocksDeletion(run,activity));
@@ -489,7 +494,7 @@ export class PlanCenterService {
       if(run.stopRequested)throw Error('STOP_REQUESTED');if(terminalRuns.has(run.state))throw Error('RUN_TERMINAL');
       const itemAttempts=this.store.stagesForRunItem(run.id,item.id);
       const attempts=itemAttempts.filter(a=>a.stage===p.stage),success=attempts.find(a=>a.state==='succeeded');
-      const contentRetry=this.sunoContentRetry(run,itemAttempts);
+      const contentRetry=this.qishuiGenerationRetry(run,itemAttempts)??this.sunoContentRetry(run,itemAttempts);
       const newContentAttempt=contentRetry?.stage===p.stage&&contentRetry.state==='ready';
       if(p.requestHash&&attempts.length&&!newContentAttempt&&p.requestHash!==attempts.at(-1)!.requestHash)
         throw Error('REQUEST_HASH_CONFLICT');
@@ -528,7 +533,26 @@ export class PlanCenterService {
     }
     if(lastLyrics.state==='succeeded')return {stage:'lyric_write' as const,state:'ready'};
   }
+  private qishuiGenerationRetry(run:PlanCenterRun,attempts:PlanCenterStageAttempt[]) {
+    if(!isQishuiStudioWorkflow(run.snapshot.workflow?.graph)||!qishuiStudioUsesLyrics(run.snapshot.workflow?.graph))return;
+    const submissions=attempts.filter(a=>a.stage==='music_submit');
+    const lastSubmission=submissions.at(-1);
+    const retryCount=submissions.filter(a=>a.state==='failed'&&a.reason===qishuiGenerationRetryableRejection).length;
+    if(!lastSubmission||lastSubmission.state!=='failed'||lastSubmission.reason!==qishuiGenerationRetryableRejection||retryCount>3)return;
+    const lastLyrics=attempts.filter(a=>a.stage==='lyric_write').at(-1);
+    if(!lastLyrics)return;
+    if(attempts.indexOf(lastLyrics)>attempts.indexOf(lastSubmission)) {
+      if(lastLyrics.state==='succeeded')return {stage:'music_submit' as const,state:'ready'};
+      return {stage:'lyric_write' as const,state:lastLyrics.state,reason:lastLyrics.reason,attemptId:lastLyrics.id};
+    }
+    if(lastLyrics.state==='succeeded')return {stage:'lyric_write' as const,state:'ready'};
+  }
   private itemNext(run:PlanCenterRun,item:PlanCenterItem,attempts:PlanCenterStageAttempt[],required:PlanCenterStage[]) {
+    const qishuiRetry=this.qishuiGenerationRetry(run,attempts);
+    if(qishuiRetry) {
+      const next={...qishuiRetry,runId:run.id,itemId:item.id};
+      return qishuiRetry.state==='ready'?{...next,...this.stageGate(run,item,qishuiRetry.stage)}:next;
+    }
     const retry=this.sunoContentRetry(run,attempts);
     if(retry) {
       const next={...retry,runId:run.id,itemId:item.id};
@@ -832,9 +856,15 @@ export class PlanCenterService {
       return;
     }
     if(isLocalPublicationWorkflow(run.snapshot.workflow?.graph))return;
-    const workflowPublishes=run.snapshot.authorization.publish&&workflowPublicationPlatforms(run.snapshot.workflow?.graph).length>0;
-    const workflowPublication=workflowPublishes?readWorkflowPublication(this.repo,run.id):undefined;
     const qishuiStudio=isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
+    const workflowPlatform=workflowPublicationPlatforms(run.snapshot.workflow?.graph);
+    // A QiShui publish node is executed inside the QiShui generation action: it
+    // creates the candidate, opens the release flow, and completes after release
+    // authorization. It does not produce local work/material rows for the
+    // generic publication-preparation pipeline.
+    const qishuiReleaseHandledByGeneration=qishuiStudio&&workflowPlatform.includes('qishui');
+    const workflowPublishes=run.snapshot.authorization.publish&&workflowPlatform.length>0&&!qishuiReleaseHandledByGeneration;
+    const workflowPublication=workflowPublishes?readWorkflowPublication(this.repo,run.id):undefined;
     if(qishuiStudio)items.sort((left,right)=>left.ordinal-right.ordinal);
     const required=this.stages(run.snapshot);
     let complete=0,blocked=false,waiting=false,blockedReason:string|undefined;
@@ -849,6 +879,11 @@ export class PlanCenterService {
       const itemAttempts=stages.filter(a=>a.itemId===item.id);
       const next=this.itemNext(run,item,itemAttempts,required);
       if(!next) {
+        if(qishuiReleaseHandledByGeneration){
+          complete++;
+          this.store.put('item',{...item,state:'completed',reason:undefined,updatedAt:now});
+          continue;
+        }
         if(workflowPublishes&&workflowPublication?.state!=='completed'){
           waiting=true;
           blocked ||= workflowPublication?.state==='action_required'||workflowPublication?.state==='failed';

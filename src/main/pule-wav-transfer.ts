@@ -5,6 +5,11 @@ import { generatedAudioMaxBytes, generatedAudioSizeError } from "../shared/music
 import { browserConnectionFailure } from "./browser-navigation";
 
 export type PuleWaveDownload = Pick<Download, "saveAs" | "cancel">;
+export type PuleWavePreparationState = {
+  requestObserved: () => boolean;
+  responseStatus: () => number | undefined;
+  downloadObserved: () => Download | undefined;
+};
 
 const wavMediaHosts = new Set(["oss.yourmusic.fun", "storage.googleapis.com"]);
 const wavMimeTypes = new Set(["audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave"]);
@@ -15,6 +20,35 @@ function mediaUrl(value: unknown): URL | undefined {
     const url = new URL(value);
     if (url.protocol === "https:" && !url.username && !url.password && !url.port && !url.hash) return url;
   } catch { /* The site may return an error instead of a URL. */ }
+}
+
+function waveResponseUrl(payload: unknown): URL | undefined {
+  const direct = mediaUrl(payload);
+  if (direct) return direct;
+  if (!payload || typeof payload !== "object") return;
+  const queue: unknown[] = [payload];
+  const visited = new Set<object>();
+  const urlKeys = ["url", "downloadUrl", "download_url", "audioUrl", "audio_url", "wavUrl", "wav_url",
+    "fileUrl", "file_url", "href", "downloadLink", "download_link"];
+  const containerKeys = ["data", "result", "file", "audio", "download"];
+  while (queue.length) {
+    const value = queue.shift();
+    if (!value || typeof value !== "object" || visited.has(value)) continue;
+    visited.add(value);
+    if (Array.isArray(value)) { queue.push(...value); continue; }
+    const record = value as Record<string, unknown>;
+    for (const key of urlKeys) {
+      const candidate = mediaUrl(record[key]);
+      if (candidate) return candidate;
+      if (record[key] && typeof record[key] === "object") queue.push(record[key]);
+    }
+    for (const key of containerKeys) {
+      const nested = record[key];
+      const candidate = mediaUrl(nested);
+      if (candidate) return candidate;
+      if (nested && typeof nested === "object") queue.push(nested);
+    }
+  }
 }
 
 function isWaveLinkRequest(request: Request) {
@@ -29,23 +63,65 @@ function waveLinkSongId(request: Request): string | undefined {
   } catch { /* The request does not identify a usable song. */ }
 }
 
-export async function preparePuleWave<T>(page: Page, prepare: (requestObserved: () => boolean) => Promise<T | undefined>) {
+export async function preparePuleWave<T>(page: Page, prepare: (state: PuleWavePreparationState) => Promise<T | undefined>) {
   // The official WAV dialog may request musicSongId instead of the row's public songId.
   const ids = new Set<string>();
+  const requests = new Set<Request>();
   let invalid = false;
+  let preparedRequest: Request | undefined;
+  let responseStatus: number | undefined;
+  let requestFailed = false;
+  const downloads: Download[] = [];
+  const popups = new Set<Page>();
   const onRequest = (request: Request) => {
     if (!isWaveLinkRequest(request)) return;
+    requests.add(request);
     const id = waveLinkSongId(request);
-    if (id) ids.add(id);
+    if (id) { ids.add(id); preparedRequest ??= request; }
     else invalid = true;
   };
+  const onResponse = (response: Response) => {
+    if (requests.has(response.request())) responseStatus = response.status();
+  };
+  const onRequestFailed = (request: Request) => {
+    if (requests.has(request)) requestFailed = true;
+  };
+  const onDownload = (download: Download) => { downloads.push(download); };
+  const onPopup = (popup: Page) => {
+    popups.add(popup);
+    popup.on("download", onDownload);
+  };
+  const state: PuleWavePreparationState = {
+    requestObserved: () => ids.size > 0 || invalid,
+    responseStatus: () => responseStatus,
+    downloadObserved: () => downloads.at(-1),
+  };
   page.on("request", onRequest);
+  page.on("response", onResponse);
+  page.on("requestfailed", onRequestFailed);
+  page.on("download", onDownload);
+  page.on("popup", onPopup);
   try {
-    const control = await prepare(() => ids.size > 0 || invalid);
+    const control = await prepare(state);
     if (invalid || ids.size > 1) throw Error("PULE_WAV_IDENTITY_UNCONFIRMED");
-    if (control === undefined) throw Error(ids.size ? "PULE_WAV_LINK_TIMEOUT" : "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
-    return { control, preparedSongId: ids.values().next().value };
-  } finally { page.off("request", onRequest); }
+    if (control === undefined) {
+      if (responseStatus !== undefined && responseStatus >= 400) throw Error(linkError(responseStatus));
+      if (requestFailed) throw Error("PULE_WAV_LINK_FAILED");
+      const preparedDownload = downloads.at(-1);
+      if (preparedDownload || (responseStatus !== undefined && preparedRequest))
+        return { control, preparedSongId: ids.values().next().value, preparedRequest, preparedDownload, responseStatus };
+      if (responseStatus !== undefined) throw Error("PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
+      throw Error(ids.size ? "PULE_WAV_LINK_TIMEOUT" : "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
+    }
+    return { control, preparedSongId: ids.values().next().value, preparedRequest, preparedDownload: downloads.at(-1), responseStatus };
+  } finally {
+    page.off("request", onRequest);
+    page.off("response", onResponse);
+    page.off("requestfailed", onRequestFailed);
+    page.off("download", onDownload);
+    page.off("popup", onPopup);
+    for (const popup of popups) popup.off("download", onDownload);
+  }
 }
 
 function linkError(status: number) {
@@ -173,6 +249,9 @@ function inlineWaveDownload(popup: Page, href: string, timeout: number, guard: (
 export async function receivePuleWave(page: Page, options: {
   songId: string;
   preparedSongId?: string;
+  preparedRequest?: Request;
+  preparedDownload?: Download;
+  requestDownloadFromLink?: boolean;
   deadline: number;
   poll: number;
   click: (remaining: number) => Promise<void>;
@@ -192,6 +271,7 @@ export async function receivePuleWave(page: Page, options: {
   let active = true;
   let receiving = false;
   let failure: string | undefined;
+  let directDownloadStarted = false;
   const remainingTime = () => Math.ceil(options.deadline - performance.now());
   const hasBoundMediaDnsFailure = () => !!url && failedMediaGets.some(request => {
     try {
@@ -210,14 +290,15 @@ export async function receivePuleWave(page: Page, options: {
     if (!active) return;
     if (!response || !response.ok()) { failure = linkError(response?.status() ?? 0); return; }
     if (await response.finished()) { if (active) failure = "PULE_WAV_LINK_FAILED"; return; }
-    if ((await request.sizes()).responseBodySize > 32_768) return;
+    if ((await request.sizes()).responseBodySize > 32_768) { failure = "PULE_WAV_LINK_FAILED"; return; }
     const payload = await response.json();
     if (!active) return;
     if (typeof payload?.code === "number" && (payload.code < 200 || payload.code >= 300)) {
       failure = linkError(payload.code);
       return;
     }
-    url = mediaUrl(payload?.data)?.href;
+    url = waveResponseUrl(payload)?.href;
+    if (!url) failure = "PULE_WAV_LINK_FAILED";
   };
   const onRequest = (request: Request) => {
     if (seenLink || !isWaveLinkRequest(request)) return;
@@ -263,9 +344,18 @@ export async function receivePuleWave(page: Page, options: {
   context.on("response", onResponse);
   context.on("requestfailed", onRequestFailed);
   try {
+    if (options.preparedDownload) {
+      const downloadPage = options.preparedDownload.page();
+      if (downloadPage !== page) {
+        popups.add(downloadPage);
+        downloadPage.on("download", onDownload);
+      }
+      downloads.push({ file: options.preparedDownload, at: performance.now() });
+    }
+    if (options.preparedRequest && !options.preparedDownload) onRequest(options.preparedRequest);
     const clickTime = remainingTime();
     if (clickTime <= 0) throw Error("PULE_DOWNLOAD_TIMEOUT");
-    await options.click(clickTime);
+    if (!options.preparedDownload) await options.click(clickTime);
     while (true) {
       await options.guard();
       if (failure) throw Error(failure === "PULE_WAV_TRANSFER_FAILED" && hasBoundMediaDnsFailure() ? "PULE_WAV_DNS_FAILED" : failure);
@@ -281,7 +371,7 @@ export async function receivePuleWave(page: Page, options: {
           (entry.response.ok() || entry.response.status() >= 400);
       }) : undefined;
       if (media && !media.response.ok()) throw Error("PULE_WAV_TRANSFER_FAILED");
-      const native = downloads.find(({ file, at }) => {
+      const native = options.preparedDownload ?? downloads.find(({ file, at }) => {
         const primary = file.page() === page;
         const downloadUrl = file.url();
         if (primary && !options.preparedSongId && !seenLink && !unboundRequest) return true;
@@ -291,6 +381,21 @@ export async function receivePuleWave(page: Page, options: {
           downloadUrl.startsWith(`blob:${puleOrigin}/`);
       })?.file;
       if (native) { await markReceiving(); await options.save(native); return; }
+      if (!directDownloadStarted && options.requestDownloadFromLink && url) {
+        const target = mediaUrl(url);
+        if (!target || !knownMediaHost(target.hostname)) throw Error("PULE_WAV_LINK_FAILED");
+        directDownloadStarted = true;
+        await page.evaluate(href => {
+          const anchor = document.createElement("a");
+          anchor.href = href;
+          anchor.download = "";
+          anchor.rel = "noopener";
+          anchor.style.display = "none";
+          document.body.append(anchor);
+          anchor.click();
+          anchor.remove();
+        }, target.href);
+      }
       if (media) {
         await markReceiving();
         const popup = responsePage(media.response);
