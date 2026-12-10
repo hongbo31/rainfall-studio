@@ -435,7 +435,8 @@ async function readCards(page: Page) {
 }
 
 async function dismissGenerationFailureNotices(page: Page, guard: Guard) {
-  const notices = page.locator(".semi-notification-notice-error").filter({ visible: true });
+  const notices = page.locator(".semi-notification-notice-error").filter({ visible: true })
+    .filter({ has: page.locator(".semi-notification-notice-title").getByText("歌曲生成失败", { exact: true }) });
   for (let closed = 0; closed < 12; closed++) {
     guard();
     if (!await notices.count()) return;
@@ -468,6 +469,9 @@ export async function findAlternateQishuiCandidate(page: Page, candidate: { id: 
 export async function generateQishuiCandidate(page: Page, guard: Guard, dispatched: () => void | Promise<void>, allCandidates = false,
   markDispatched: () => void = () => {}) {
   const submit = await ready(page.getByTestId("create-song-button"), guard, "QISHUI_GENERATE_UNAVAILABLE");
+  // A reused studio tab may retain failure notifications from an earlier
+  // attempt. Remove those before dispatch so only this click can be rejected.
+  await dismissGenerationFailureNotices(page, guard);
   const library = page.getByRole("button", { name: "来自PC", exact: true }).filter({ visible: true });
   const emptyLibrary = page.getByText("期待你的作品", { exact: true }).filter({ visible: true });
   let generationDispatchedAt = 0;
