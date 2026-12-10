@@ -8,9 +8,18 @@
 
 ## 构建和验证
 
-构建前：待执行。`Build-Latest.ps1 -Local -Installer -DeferCleanup` 须从提交后的隔离检出运行；仅构建通过压缩包清单、哈希和随包组件校验后才可发布。
+已从源码提交 `49de772404c0319e2f1aa9d101da42a95b59cfb6` 执行 `Build-Latest.ps1 -Local -Installer -DeferCleanup`。安装包清单的 3,566 项载荷匹配，SQLite、PowerShell、FFmpeg/FFprobe、Sharp、Chromium 与 APK 布局通过隔离检查；相对已发布 preview.24 的差分更新包为 2,383,275 字节。构建目录为 `E:\WYX\wyx\rainfall-studio-build\release-preview26-20261210\out-release`，源码及 tag `v0.12.0-preview.26` 已推送到 GitHub。
+
+| 产物 | 大小 | SHA-256 |
+| --- | ---: | --- |
+| `RainfallStudio-0.12.0-preview.26-49de772404c0-win-x64-Setup.exe` | 563,359,744 字节 | `a39f12cf207a3d2308b59a21f504310aecfa3e5a6386fdfb16b7ebca1c5f8cec` |
+| `RainfallStudioClient-0.12.0-preview26-full.nupkg` | 564,593,504 字节 | `ec4d59e8768226f46f5fa52ab73ccedb439f95f665ca00f905f63063b81e7ffb` |
+| `RainfallStudioClient-0.12.0-preview26-delta.nupkg` | 2,383,275 字节 | `efabfe7c6a85a9b6b49f3cee92d7ee6dfd486fc4bee5636aeeebb4c923b7a0db` |
+| `RELEASES` | 102 字节 | `94bd0600d4b3e3be53fa5bba1d8182ede2a30cc4da95ae6bd6dfcbea46cefc8d` |
 
 GitHub Release 和更新源：待执行。必须确认 Release 资产及 `RELEASES` 指向 preview.26 后，方可声称应用内可更新。
+
+上传路径调整：本机 GitHub 网页的系统文件选择框无法被自动输入，且本机没有 GitHub CLI 授权。增加 `.github/workflows/publish-preview26.yml`，使用 GitHub 官方 Windows runner、仓库内的 `Build-Latest.ps1` 和 Actions 自带的 `GITHUB_TOKEN` 从已固定的 preview.26 标签重新构建。工作流先验证成品及更新索引，上传到草稿 Release，核对六个文件均存在后才设置为 Latest。该远程构建不会包含本机已生成的差分包，客户端可使用完整更新包。需要待远程运行成功后记录资产哈希和可达性。
 
 未验证：可见 Windows 客户端安装与真实谱乐页面下载流程。不会自动启动客户端或重提歌曲。
 
