@@ -17,7 +17,7 @@
 
 - C 盘与 E 盘源码各自通过 node node_modules/typescript/bin/tsc --noEmit。
 - 两处相关源码通过 git diff --check。
-- E 盘执行 scripts/Start-Rainfall-Browser.ps1 -BuildOnly 成功，生成私有构建快照：E:/WYX/wyx/rainfall-studio-browser-dev/runtime/win32-x64-24.14.0-8f938c343c227724/source-0692f588。已核对快照中的三份源码与 E 盘工作源码字节一致，打包 main bundle 含浏览器重试诊断标记。
+- 执行 scripts/Start-Rainfall-Browser.ps1 -BuildOnly 成功，生成私有构建快照。已核对快照中的三份源码与工作源码字节一致，打包 main bundle 含浏览器重试诊断标记。
 - 未运行测试、未启动计划或浏览器、未重启工作台，未进行真实账号下载或桌面验收；由用户自行验收。
 
 ## 回退
