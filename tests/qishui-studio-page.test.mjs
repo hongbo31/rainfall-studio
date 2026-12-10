@@ -393,6 +393,41 @@ test("汽水作品列表刷新时继续等待新生成的两首歌", async t => 
   assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
 });
 
+test("汽水提交前清除上次失败通知，本次生成成功不误触发重新作词", async t => {
+  const stale = studio.replace('<section id="assets"></section>', `<section id="assets"></section>
+    <div class="semi-notification-notice semi-notification-notice-error" role="alert">
+      <div class="semi-notification-notice-title">歌曲生成失败</div>
+      <div class="semi-notification-notice-content">描述暂不支持生成，请调整后重试</div>
+      <button class="semi-notification-notice-icon-close" onclick="this.closest('[role=alert]').remove()">关闭</button>
+    </div>`).replace('<button data-testid="create-song-button"',
+      '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
+  const { page, input, settings, guard } = await setup(t, stale);
+  const creation = await prepareQishuiCreation(page, input, settings, guard);
+  const result = await generateQishuiCandidate(page, creation, guard);
+  assert.ok(["401_402", "401_403"].includes(result.id));
+  assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
+  assert.equal(await page.locator(".semi-notification-notice-error").count(), 0);
+});
+
+test("汽水提交后新出现生成失败通知时关闭提示并交给画布重跑", async t => {
+  const rejected = studio.replace("function generate() {", `function generate() {
+      document.body.dataset.sent = String(Number(document.body.dataset.sent || 0) + 1);
+      const toast = document.createElement('div');
+      toast.className = 'semi-notification-notice semi-notification-notice-error';
+      toast.setAttribute('role', 'alert');
+      toast.innerHTML = '<div class="semi-notification-notice-title">歌曲生成失败</div>' +
+        '<div class="semi-notification-notice-content">描述暂不支持生成，请调整后重试</div>' +
+        '<button class="semi-notification-notice-icon-close" onclick="this.closest(\\'[role=alert]\\').remove()">关闭</button>';
+      document.body.append(toast);
+      return;`).replace('<button data-testid="create-song-button"',
+      '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
+  const { page, input, settings, guard } = await setup(t, rejected);
+  const creation = await prepareQishuiCreation(page, input, settings, guard);
+  await assert.rejects(generateQishuiCandidate(page, creation, guard), /QISHUI_GENERATION_RETRYABLE_REJECTION/);
+  assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
+  assert.equal(await page.locator(".semi-notification-notice-error").count(), 0);
+});
+
 test("汽水生成按钮中心被浮层挡住时改用按钮内可点击位置", async t => {
   const { page, input, settings, guard } = await setup(t);
   const creation = await prepareQishuiCreation(page, input, settings, guard);

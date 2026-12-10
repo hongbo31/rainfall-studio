@@ -1,5 +1,9 @@
 # Rainfall Studio 项目交接
 
+## preview.27 Windows 发布准备（2026-12-10）
+
+以已发布的 preview.26 源码为基线，仅纳入汽水妙响复用创作页时清除上一次“歌曲生成失败”通知的修复和两条回归测试。该执行器由浏览器版和 Windows 客户端共享；本轮版本升至 `0.12.0-preview.27`。构建、GitHub Release、更新源与未验证范围见[preview.27 发布记录](2026-12-10-preview27-release.md)。既有正式数据和桌面入口保留。
+
 ## preview.26 发布准备（2026-12-10）
 
 以已推送的 preview.25 源码为基线，纳入 2026-12-10 谱乐下载阶段弹窗指针拦截修复，升级 Windows 客户端版本为 `0.12.0-preview.26`。本轮构建、GitHub Release 与客户端更新源核验见[preview.26 发布记录](2026-12-10-preview26-release.md)；弹窗改动详见[弹窗指针拦截修复](2026-12-10-pule-popup-pointer-blocked.md)。保留既有正式数据及桌面入口。
