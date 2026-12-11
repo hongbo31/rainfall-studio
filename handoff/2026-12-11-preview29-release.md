@@ -27,6 +27,18 @@
 | `RainfallStudioClient-0.12.0-preview29-delta.nupkg` | 2,316,767 | `61f3656c9ad5218b214a07cd17013fec5726fa277f75aaa4b8114f29ffab85fc` |
 | `rainfall-update-delta.json` | 898 | `2cfe1fc4089510ae193394ad1f8f5978e6cadba95db7a718a28151ff37609350` |
 
-本机产物位置：`E:\WYX\wyx\rainfall-studio-build\release-preview29-20261211\out-local-verified`。源码和标签 `v0.12.0-preview.29` 已推送到 GitHub，均指向上述构建提交。云端发布及公开更新源核对待补记。
+本机产物位置：`E:\WYX\wyx\rainfall-studio-build\release-preview29-20261211\out-local-verified`。源码和标签 `v0.12.0-preview.29` 已推送到 GitHub，均指向上述构建提交。
 
-本轮不启动可见客户端或真实付费生成、不重复提交不明状态歌曲、不接受用户协议或授权。Windows 原生窗口点击「检查更新」及真实官网流程待用户验收。构建或上传失败时保留 preview.28 Latest、当前桌面入口、正式数据和回退包。
+GitHub Actions 运行 [48749794918](https://github.com/hongbo31/rainfall-studio/actions/runs/48749794918) 从该固定标签重新构建，构建校验和上传步骤均成功。[preview.29 Release](https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.29) 已发布并设为 Latest，`draft=false`，10 项资产均为 `uploaded`（Setup、完整包、差分包、RELEASES、差分索引及各自 SHA-256 附件）。云端二进制与本机产物哈希不同；用户更新以 GitHub 附件为准。
+
+| GitHub 实际资产 | 字节 | GitHub SHA-256 |
+| --- | ---: | --- |
+| `RainfallStudio-0.12.0-preview.29-2ec25f829363-win-x64-Setup.exe` | 563,386,368 | `ae6437addd199bc28a604b60f225c4215aa462d8f9b22deaba3b838ca882b7e5` |
+| `RainfallStudioClient-0.12.0-preview29-full.nupkg` | 564,618,745 | `ba58666bfdf340e4a9e5ec37e0c09e0f0ac4a93b6e56cd55a8b2908e8a931fb8` |
+| `RainfallStudioClient-0.12.0-preview29-delta.nupkg` | 2,316,762 | `f10f1a08329ac71d48cb482e3459e66f86651ffcefcc21b44a2e805240ddd021` |
+| `rainfall-update-delta.json` | 898 | `3735559094dfef66705cb7a62b272e61fcf98360f9f2e590a23eb9a7e938a294` |
+| `RELEASES` | 102 | `0f0d3d7616d8e98eae43e5d51ec27294f6a221cf46fe88055623c07c42bf434a` |
+
+公开 `releases/latest/download/rainfall-update-delta.json` 与 `RELEASES` 均 GET 200，SHA-256 与 GitHub 资产摘要一致。索引的基包 SHA-256 `2f2124a89a44bd11bc9ba5206a72f5154705d6eff93e2a5e7ef1c308a229f160` 与已公开 preview.28 完整包一致，目标版本为 preview.29，差分大小与摘要匹配；`RELEASES` 指向 preview.29 完整包及实际大小。完整包、差分包和 Setup 的公开 Latest 下载地址 HEAD 均返回 200；完整包和差分包的在线 `.sha256` 内容也与 GitHub 摘要一致。客户端真实窗口内点击「检查更新」及安装重启未执行。
+
+本轮不启动可见客户端或真实付费生成、不重复提交不明状态歌曲、不接受用户协议或授权。Windows 原生窗口点击「检查更新」及真实官网流程待用户验收。若新版行为需回退，保留 preview.28 Release、当前桌面入口、正式数据和回退包；在发布端恢复上一版 Latest 前先核对更新源版本，避免旧客户端误取未验证文件。
