@@ -171,8 +171,8 @@ test("the workflow editor exposes a count and a canvas", async () => {
   });
   const linked = qishui(true);
   const palette = label => linked.match(new RegExp(`role="group" aria-label="${label}">(.*?)</div></div>`))?.[1] ?? "";
-  assert.match(palette("发布平台"), /汽水创作与发行/u);
-  assert.doesNotMatch(palette("歌曲生成"), /汽水创作与发行/u);
+  assert.match(palette("发布平台"), /汽水音乐/u);
+  assert.match(palette("歌曲生成"), /妙响 · 生成歌曲/u);
   assert.match(linked, /<select[^>]+aria-label="歌词"[^>]*>.*<option value="lyrics" selected="">歌词<[/]option><[/]select>/u);
   assert.match(linked, /<select[^>]+aria-label="风格描述"[^>]*>.*<option value="style" selected="">风格描述<[/]option>/u);
   assert.doesNotMatch(linked, /旧歌词|旧风格/u);
@@ -190,7 +190,8 @@ async function openQishuiPlanEditor(t) {
       import { workflowNodesCatalog } from './src/shared/platform-directory';
       const root = createRoot(document.body);
       const accounts = [{ id: 'first', name: '汽水首选账号', provider: 'qishui' },
-        { id: 'second', name: '汽水备用账号', provider: 'qishui' }];
+        { id: 'second', name: '汽水备用账号', provider: 'qishui' },
+        { id: 'third', name: '妙响生成账号', provider: 'miaoxiang' }];
       const prompts = [{ id: 'default', name: '账号引擎', content: '账号提示词' },
         { id: 'backup', name: '备用账号引擎', content: '备用账号提示词' },
         { id: 'override', name: '计划引擎', content: '计划独立提示词' },
@@ -234,31 +235,35 @@ async function openQishuiPlanEditor(t) {
 test("Qishui plan editor only offers the selected account's styles and restores their settings", async t => {
   const page = await openQishuiPlanEditor(t);
   await page.getByRole("combobox", { name: "发布平台", exact: true }).selectOption("qishui");
-  const prompt = page.getByLabel("风格模版", { exact: true });
+  await page.getByRole("group", { name: "流程模块" }).getByRole("button", { name: "妙响 · 生成歌曲", exact: true }).click();
+  await page.getByLabel("妙响生成账号", { exact: true }).selectOption("third");
+  await page.getByLabel("妙响发布账号", { exact: true }).selectOption("first");
+  const prompt = page.getByLabel("汽水音乐风格模板", { exact: true });
   await expect(page.getByLabel("艺人信息", { exact: true })).toHaveCount(0);
-  await expect(prompt.locator("option")).toHaveText(["使用账号默认 · 账号引擎", "国风风格"]);
-  await expect(prompt.locator("option:checked")).toHaveText("使用账号默认 · 账号引擎");
+  await expect(prompt.locator("option")).toHaveText(["选择风格模板", "账号引擎", "国风风格"]);
+  await expect(prompt.locator("option:checked")).toHaveText("账号引擎");
   await expect(page.getByText("全球", { exact: true })).toBeVisible();
   await page.getByText("查看风格模版", { exact: true }).click();
   await expect(page.getByLabel("提示词内容", { exact: true })).toHaveValue("账号提示词");
   await prompt.selectOption({ label: "国风风格" });
   await expect(page.getByText("中国（含港澳台）", { exact: true })).toBeVisible();
-  await page.getByLabel("发布账号", { exact: true }).selectOption("second");
-  await expect(prompt).toHaveValue("");
-  await expect(prompt.locator("option:checked")).toHaveText("使用账号默认 · 备用账号引擎");
-  await expect(prompt.locator("option")).toHaveText(["使用账号默认 · 备用账号引擎", "电音风格"]);
+  await page.getByLabel("妙响发布账号", { exact: true }).selectOption("second");
+  await expect(prompt).toHaveValue("second");
+  await expect(prompt.locator("option:checked")).toHaveText("备用账号引擎");
+  await expect(prompt.locator("option")).toHaveText(["选择风格模板", "备用账号引擎", "电音风格"]);
   await expect(page.getByText("中国大陆", { exact: true })).toBeVisible();
   await prompt.selectOption({ label: "电音风格" });
   await expect(page.getByText("中国（含港澳台）", { exact: true })).toBeVisible();
-  await page.getByRole("group", { name: "流程模块" }).getByRole("button", { name: "汽水创作与发行", exact: true }).click();
   await page.getByLabel("名称", { exact: true }).fill("汽水测试计划");
   await page.getByLabel("灵感", { exact: true }).fill("一个晴天");
+  await page.getByLabel("歌名一", { exact: true }).fill("测试甲曲");
+  await page.getByLabel("歌名二", { exact: true }).fill("测试乙曲");
   const autoAuthorize = page.getByRole("checkbox", { name: "允许本计划自动同意汽水歌曲授权并提交审核" });
   await expect(autoAuthorize).toHaveCount(0);
   await page.getByRole("button", { name: "保存计划", exact: true }).click();
   const saved = await page.evaluate(() => window.savedPlan);
-  assert.equal(saved.workflow.accountId, "second");
-  assert.equal(saved.workflow.qishuiStudio.styleTemplateId, "studio-style");
+  assert.equal(saved.workflow.accountId, "third");
+  assert.equal(saved.workflow.qishuiStudio.publication.styleTemplateId, "studio-style");
   assert.equal(saved.workflow.qishuiStudio.promptTemplateId, undefined);
   assert.equal(saved.workflow.qishuiStudio.inspiration, "一个晴天");
   assert.equal(saved.workflow.qishuiStudio.inputs, undefined);
@@ -276,10 +281,8 @@ test("Qishui plan editor only offers the selected account's styles and restores 
   await page.evaluate(plan => window.renderQishuiPlan(plan), withLegacyPrompt("override"));
   await expect(prompt.locator("option:checked")).toHaveText("电音风格");
   await page.evaluate(plan => window.renderQishuiPlan(plan), withLegacyPrompt("unassigned"));
-  await expect(prompt.locator("option:checked")).toHaveText("原风格模版不可用");
+  await expect(prompt.locator("option:checked")).toHaveText("电音风格");
   const save = page.getByRole("button", { name: "保存计划", exact: true });
-  await expect(save).toBeDisabled();
-  await prompt.selectOption("");
   await expect(save).toBeEnabled();
 });
 
@@ -288,35 +291,41 @@ test("Qishui plan editor chooses upstream fields and saves the active mappings",
   const palette = page.getByRole("group", { name: "流程模块", exact: true });
   const canvas = page.getByLabel("工作流程画布", { exact: true });
   const save = page.getByRole("button", { name: "保存计划", exact: true });
-  const configureQishui = canvas.getByRole("button", { name: "配置汽水创作与发行", exact: true });
-  const config = page.getByRole("group", { name: "汽水创作与发行节点配置", exact: true });
+  const configureQishui = canvas.getByRole("button", { name: "配置妙响 · 生成歌曲", exact: true });
+  const config = page.getByRole("group", { name: "妙响 · 生成歌曲节点配置", exact: true });
   const mode = config.getByRole("combobox", { name: "创作模式", exact: true });
+  const titleA = config.getByRole("combobox", { name: "歌名一", exact: true });
+  const titleB = config.getByRole("combobox", { name: "歌名二", exact: true });
   const inspiration = config.getByRole("combobox", { name: "灵感", exact: true });
   const lyrics = config.getByRole("combobox", { name: "歌词", exact: true });
   const style = config.getByRole("combobox", { name: "风格描述", exact: true });
   const fieldOptions = ["选择上游字段", "歌名一", "歌名二", "风格描述", "歌词"];
   const connect = async () => {
     await canvas.getByRole("button", { name: "AI作词输出", exact: true }).click();
-    await canvas.getByRole("button", { name: "汽水创作与发行输入", exact: true }).click();
+    await canvas.getByRole("button", { name: "妙响 · 生成歌曲输入", exact: true }).click();
     await configureQishui.press("Enter");
   };
 
   await page.getByRole("combobox", { name: "发布平台", exact: true }).selectOption("qishui");
   await page.getByLabel("名称", { exact: true }).fill("汽水手动选字段");
-  await palette.getByRole("button", { name: "汽水创作与发行", exact: true }).click();
+  await palette.getByRole("button", { name: "妙响 · 生成歌曲", exact: true }).click();
+  await page.getByLabel("妙响生成账号", { exact: true }).selectOption("third");
+  await page.getByLabel("妙响发布账号", { exact: true }).selectOption("first");
   await palette.getByRole("button", { name: "AI作词", exact: true }).click();
   await connect();
   await expect(inspiration.locator("option")).toHaveText(fieldOptions, { timeout: 1800 });
   await expect(inspiration).toHaveValue("");
   await expect(save).toBeDisabled();
   await canvas.getByRole("button", { name: "配置AI作词", exact: true }).click();
-  await expect(page.getByText("请在汽水创作与发行节点选择上游字段。", { exact: true })).toBeVisible();
+  await expect(page.getByText("请在妙响生成节点选择上游字段。", { exact: true })).toBeVisible();
   await configureQishui.press("Enter");
+  await titleA.selectOption("title");
+  await titleB.selectOption("alternateTitle");
   await inspiration.selectOption("alternateTitle");
   await expect(save).toBeEnabled();
   await save.click();
   let saved = await page.evaluate(() => window.savedPlan);
-  assert.deepEqual(saved.workflow.qishuiStudio.inputs, { inspiration: "alternateTitle" });
+  assert.deepEqual(saved.workflow.qishuiStudio.inputs, { title: "title", alternateTitle: "alternateTitle", inspiration: "alternateTitle" });
 
   await mode.selectOption("professional");
   await expect(lyrics.locator("option")).toHaveText(fieldOptions);
@@ -331,7 +340,7 @@ test("Qishui plan editor chooses upstream fields and saves the active mappings",
   await expect(style).toHaveValue("title");
   await save.click();
   saved = await page.evaluate(() => window.savedPlan);
-  assert.deepEqual(saved.workflow.qishuiStudio.inputs, { lyrics: "alternateTitle", style: "title" });
+  assert.deepEqual(saved.workflow.qishuiStudio.inputs, { title: "title", alternateTitle: "alternateTitle", lyrics: "alternateTitle", style: "title" });
 
   await page.evaluate(plan => window.renderQishuiPlan(plan), saved);
   await expect(page.getByRole("dialog", { name: "编辑计划" })).toBeVisible();
@@ -346,17 +355,19 @@ test("Qishui plan editor chooses upstream fields and saves the active mappings",
 
   await lyrics.selectOption("lyrics");
   await style.selectOption("lyrics");
-  await page.getByLabel("发布账号", { exact: true }).selectOption("second");
-  await expect(page.getByText("纯音乐", { exact: true })).toBeVisible();
+  await page.getByLabel("妙响发布账号", { exact: true }).selectOption("second");
+  await expect(page.getByText("纯音乐", { exact: true }).first()).toBeVisible();
   await expect(lyrics).toHaveCount(0);
   await expect(style.locator("option")).toHaveText(fieldOptions.slice(0, -1));
   await expect(style).toHaveValue("");
   await expect(save).toBeDisabled();
+  await titleA.selectOption("title");
+  await titleB.selectOption("alternateTitle");
   await style.selectOption("style");
   await save.click();
   saved = await page.evaluate(() => window.savedPlan);
   assert.equal(saved.songType, "instrumental");
-  assert.deepEqual(saved.workflow.qishuiStudio.inputs, { style: "style" });
+  assert.deepEqual(saved.workflow.qishuiStudio.inputs, { title: "title", alternateTitle: "alternateTitle", style: "style" });
 });
 
 test("the workflow editor can create and edit a plan at the 100-round limit", async t => {
@@ -814,7 +825,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(navigation.getByRole("button", { name: "素材列表", exact: true })).toHaveCount(0);
   await planCenter.click();
   const table = page.getByRole("table", { name: "计划列表" });
-  await expect(table.getByRole("columnheader")).toHaveText(["名称", "创建时间", "执行结果", "操作"]);
+  await expect(table.getByRole("columnheader")).toHaveText(["名称", "创建时间", "最新执行时间", "执行结果", "操作"]);
   await expect(table).toHaveAttribute("aria-busy", "true");
   await expect(table.locator(".loading-spinner")).toBeVisible();
   snapshotGate = Promise.withResolvers();

@@ -16,15 +16,23 @@ const listSelector = ".create-list-panel";
 const titleSelector = ".song-title";
 const createdAtSelector = ".song-meta";
 const itemSelector = ".create-list-scroll > .song-item";
-const moreSelector = '.icon-more, button[aria-label="更多操作"]';
+const songsPanelXPath = '//span[normalize-space(.)="我的歌曲"]/../../..';
+const songsRowsXPath = songsPanelXPath + '/div[2]/div[1]/div';
+const moreSelector = '.icon-more, button[aria-label="更多操作"], button[data-testid="work-more-btn"], button.work-more-trigger-btn';
+const moreTextSelector = 'xpath=.//span[normalize-space(.)="更多" and not(ancestor::*[contains(concat(" ", normalize-space(@class), " "), " song-title ")])]';
+const renameMenuLabel = /^(?:修改歌名|修改歌曲名称)$/u;
 const pendingSelector = /^\s*(?:进行中|排队中|生成中|正在生成)[.。…]*\s*$/u;
 const createSelector = /^创作(?:\s*2\s*首)?(?:\s*[·｜|（(].*)?$/u;
-const wavMenuLabel = /^\s*下载\s*WAV\s*音频\s*$/iu;
+const wavMenuLabel = /^\s*下载\s*WAV(?:\s*音频)?\s*$/iu;
 const wavMenuStableMs = 220;
 const waveMenuUnavailable = "SUNO_CN_WAV_MENU_UNAVAILABLE";
 const sunoVersions = ["A", "B"] as const;
 const providerRetryDelays = [30_000, 60_000, 120_000] as const;
 const visible = (locator: Locator) => locator.filter({ visible: true });
+
+async function moreControl(row: ElementHandle) {
+  return await row.$(moreSelector) ?? await row.$(moreTextSelector);
+}
 
 async function wavMenuActionReady(action: ElementHandle) {
   return action.evaluate((node, label) => {
@@ -92,14 +100,18 @@ async function readyPair(page: Page, rows: Locator, baseline: ElementHandle[], t
   let ready = false;
   try {
     if (pair.length !== 2) return;
-    ready = await page.evaluate(({ pair, baseline, title, listSelector, itemSelector, titleSelector, moreSelector }) => {
-      const current = document.querySelector(listSelector)?.querySelectorAll(itemSelector);
+    ready = await page.evaluate(({ pair, baseline, title, listSelector, itemSelector, titleSelector, createdAtSelector, songsRowsXPath }) => {
+      const legacy = document.querySelector(listSelector)?.querySelectorAll(itemSelector);
+      const found = document.evaluate(songsRowsXPath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+      const current = legacy?.length ? [...legacy] : Array.from({ length: found.snapshotLength }, (_, index) => found.snapshotItem(index));
       return pair.every((row, index) => {
-        if (!(row instanceof Element) || row !== current?.[index] || baseline.includes(row) || !row.querySelector(moreSelector)) return false;
+        if (!(row instanceof Element) || row !== current?.[index] || baseline.includes(row)) return false;
         const actualTitle = row.querySelector(titleSelector)?.textContent?.trim();
-        return !!actualTitle && (title === undefined || actualTitle === title);
+        const hasIdentity = !!row.getAttribute("data-id")?.trim() ||
+          !!row.querySelector(createdAtSelector)?.textContent?.trim();
+        return !!actualTitle && hasIdentity && (title === undefined || actualTitle === title);
       });
-    }, { pair, baseline, title, listSelector, itemSelector, titleSelector, moreSelector });
+    }, { pair, baseline, title, listSelector, itemSelector, titleSelector, createdAtSelector, songsRowsXPath });
     if (ready) return pair;
   } finally {
     await Promise.all(candidates.slice(ready ? 2 : 0).map(row => row.dispose()));
@@ -109,10 +121,13 @@ async function readyPair(page: Page, rows: Locator, baseline: ElementHandle[], t
 type SunoProviderRow = PlanPuleSunoRows[number];
 
 async function readProviderRowEvidence(page: Page, handles?: ElementHandle[]) {
-  const observed = await page.evaluate(({ handles, listSelector, itemSelector, titleSelector, createdAtSelector, moreSelector }) => {
-    const rows = handles ?? [...document.querySelectorAll(`${listSelector} ${itemSelector}`)];
+  const observed = await page.evaluate(({ handles, listSelector, itemSelector, titleSelector, createdAtSelector, moreSelector, songsRowsXPath }) => {
+    const legacy = [...document.querySelectorAll(`${listSelector} ${itemSelector}`)];
+    const found = document.evaluate(songsRowsXPath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    const current = legacy.length ? legacy : Array.from({ length: found.snapshotLength }, (_, index) => found.snapshotItem(index));
+    const rows = handles ?? current;
     return rows.map(node => {
-      if (!(node instanceof Element) || !node.isConnected || !node.matches(itemSelector) || !node.closest(listSelector))
+      if (!(node instanceof Element) || !node.isConnected || !current.includes(node))
         return { title: "", hasMore: false };
       const providerId = node.getAttribute("data-id")?.trim();
       const title = node.querySelector(titleSelector)?.textContent?.trim() ?? "";
@@ -124,9 +139,11 @@ async function readProviderRowEvidence(page: Page, handles?: ElementHandle[]) {
         .filter(value => value.length <= 100);
       const images = node.querySelectorAll("img");
       const image = images.length === 1 ? images[0] : undefined;
-      return { providerId, title, metaText, timeTexts, coverUrl: image?.currentSrc || image?.src, hasMore: !!node.querySelector(moreSelector) };
+      const hasMore = !!node.querySelector(moreSelector) || [...node.querySelectorAll("span")]
+        .some(span => span.textContent?.trim() === "更多" && !span.closest(titleSelector));
+      return { providerId, title, metaText, timeTexts, coverUrl: image?.currentSrc || image?.src, hasMore };
     });
-  }, { handles, listSelector, itemSelector, titleSelector, createdAtSelector, moreSelector });
+  }, { handles, listSelector, itemSelector, titleSelector, createdAtSelector, moreSelector, songsRowsXPath });
   return observed.map(({ providerId, title, metaText, timeTexts, coverUrl, hasMore }) => {
     const times = new Set(timeTexts?.map(sunoCreationTime).filter(Boolean));
     const createdAt = (metaText && sunoCreationTime(metaText)) || (times.size === 1 ? [...times][0] : metaText);
@@ -571,7 +588,12 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
   const model = page.locator(".create-model .current-model");
   await hooks.step("form");
   const form = page.locator(".c-suno");
-  const list = page.locator(listSelector);
+  const legacyList = page.locator(listSelector);
+  const anchoredList = page.locator(`xpath=${songsPanelXPath}`);
+  const anchoredCount = await anchoredList.count();
+  const useLegacyList = await legacyList.locator(itemSelector).count() > 0 || anchoredCount === 0;
+  if (!useLegacyList && anchoredCount !== 1) throw Error("SUNO_CN_LIST_AMBIGUOUS");
+  const list = useLegacyList ? legacyList : anchoredList;
   const textMode = input.creationMode === "text";
   const usesLyricField = !textMode && !input.instrumental;
   const lyricField = visible(form.locator('[aria-labelledby="suno-custom-lyrics-heading"] textarea'));
@@ -674,7 +696,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     throw controlFailure(controlStep, error);
   }
 
-  const rows = list.locator(itemSelector);
+  const rows = useLegacyList ? list.locator(itemSelector) : page.locator(`xpath=${songsRowsXPath}`);
   const empty = list.getByText(/^\s*暂无作品[~～]?\s*$/u);
   const pending = visible(list.getByText(pendingSelector).and(list.locator(":not(.song-title, .song-title *)")));
   try {
@@ -706,7 +728,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         if (!handle) throw Error(`SUNO_CN_WAV_RECOVERY_ROW_DISAPPEARED_${index === 0 ? "A" : "B"}`);
         pair.push(handle);
         const [currentRow] = await readProviderRows(page, [handle]);
-        const more = await handle.$(moreSelector);
+        const more = await moreControl(handle);
         const hasMore = !!more;
         await more?.dispose();
         if (!currentRow.title || !hasMore || !matchesProviderRow(currentRow,rowInfo,allowedTitles))
@@ -872,13 +894,12 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         : (!original.createdAt || current.createdAt === (sunoCreationTime(original.createdAt) ?? original.createdAt)) && (!original.coverKey || current.coverKey === original.coverKey));
       if (current.title !== expected || !sameIdentity) throw Error("SUNO_CN_RESULT_UNCLEAR");
     };
-    const openMenus = visible(page.locator(".menu_popover, .menu_popover_sub"));
+    const openMenus = visible(page.locator(".menu_popover, .menu_popover_sub, [data-testid='more-menu-mega']"));
       const moreMenuOpen = async (row: ElementHandle) => {
-        const expanded = await row.evaluate((node, selector) => {
-          if (!(node instanceof Element)) return false;
-          const more = node.querySelector(selector);
-          return more?.closest("[aria-controls]")?.getAttribute("aria-expanded") === "true";
-        }, moreSelector);
+        const more = await moreControl(row);
+        const expanded = more ? await more.evaluate(node =>
+          node.closest("[aria-controls]")?.getAttribute("aria-expanded") === "true") : false;
+        await more?.dispose();
         return expanded || await openMenus.count() > 0;
       };
       const closeMoreMenu = async (row: ElementHandle, timeout = () => control) => {
@@ -887,7 +908,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           await guard();
         }
         if (!(await moreMenuOpen(row))) return true;
-        const more = await row.$(moreSelector);
+        const more = await moreControl(row);
         if (!more) return false;
         try { await more.click({ timeout: timeout() }); }
         catch { await guard(); return false; }
@@ -899,7 +920,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         await dismissActivityVoucher();
         await assertSong(row, expected);
         await checkFrequencyNotice();
-        const more = await row.$(moreSelector);
+        const more = await moreControl(row);
         if (!more) throw Error(failure);
         try {
           const popupId = await more.evaluate(element => element.closest("[aria-controls]")?.getAttribute("aria-controls") ?? null);
@@ -978,7 +999,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           const currentTitle = pageTitles[index], targetTitle = titles[index];
           if (currentTitle === targetTitle) continue;
           try {
-            await menuItem(pair[index], currentTitle, "编辑管理", "修改歌曲名称", "SUNO_CN_RENAME_MENU_UNAVAILABLE");
+            await menuItem(pair[index], currentTitle, "编辑管理", renameMenuLabel, "SUNO_CN_RENAME_MENU_UNAVAILABLE");
           } catch (error) {
             if (!options.downloadPinnedRowsIfNeeded || downloadState.resumeRows || await rename.count() ||
                 !(error instanceof Error) || error.message !== "SUNO_CN_RENAME_MENU_UNAVAILABLE" ||
@@ -1013,7 +1034,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           has: page.getByText("修改歌曲名称", { exact: true }),
         }));
         try {
-          await menuItem(pair[1], pageTitles[1], "编辑管理", "修改歌曲名称", "SUNO_CN_RENAME_MENU_UNAVAILABLE");
+          await menuItem(pair[1], pageTitles[1], "编辑管理", renameMenuLabel, "SUNO_CN_RENAME_MENU_UNAVAILABLE");
           await rename.getByRole("textbox").fill(titles[1], { timeout: control });
           await click(rename.getByRole("button", { name: /^(确定|确认)$/u }));
           await checkFrequencyNotice();
@@ -1040,10 +1061,10 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       }
       if (options.prepareOnly && (!options.downloadPinnedRowsIfNeeded || downloadState.resumeRows)) return;
 
-      const dialog = visible(page.locator(".download-dialog-body").filter({
+      const dialog = visible(page.locator('.download-dialog-body, [role="dialog"]:not(:has(.download-dialog-body)), .el-dialog:not(:has(.download-dialog-body))').filter({
         has: page.getByText("WAV 音频下载", { exact: true }),
       }));
-      const wave = visible(dialog.locator(".download-dialog-ready").getByRole("button", { name: /^下载\s*WAV$/iu }));
+      const wave = visible(dialog.getByRole("button", { name: /^下载\s*WAV$/iu }));
       const timeoutNotice = visible(page.getByText(/^\s*获取\s*WAV\s*文件超时[，,]\s*请稍后重试\s*[。！!]?\s*$/iu));
       const conversionFailure = visible(page.getByText(/^\s*创建\s*WAV\s*转换任务失败\s*[。！!]?\s*$/iu));
       const retryNotice = timeoutNotice.or(conversionFailure);

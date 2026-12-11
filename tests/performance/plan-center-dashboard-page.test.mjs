@@ -147,14 +147,51 @@ test("Plan Center finds Qishui creation-and-release plans under Qishui", t => {
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
   const store = new CenterStore(repo);
-  store.put("plan", PlanCenterPlanSchema.parse({
+  const plan = PlanCenterPlanSchema.parse({
     id: randomUUID(), title: "汽水创作与发行", artistId: "", schedule: { kind: "daily", localTime: "09:00" },
     material: { source: "workflow" }, outputs: { lyrics: false, cover: false, music: true }, text: {}, music: { route: "manual" },
     workflow: { accountId: randomUUID(), platform: "qishui", graph: { nodes: ["music:qishui_studio"], edges: [] },
       qishuiStudio: { creationMode: "inspiration", inspiration: "海边晚风", style: "", lyrics: "" },
       mode: "musician", inspiration: "", maxRewrites: 0 },
-  }));
+  });
+  const { publication, ...legacyStudio } = plan.workflow.qishuiStudio;
+  repo.save("settings", { id: store.key("plan", plan.id), value: {
+    ...plan, workflow: { ...plan.workflow, qishuiStudio: legacyStudio },
+  } });
   const result = readPlanDashboardPage(store, 1, "", undefined, { platform: "qishui" });
   assert.deepEqual(result.rows.map(({ plan }) => plan.title), ["汽水创作与发行"]);
   assert.equal(readPlanDashboardPage(store, 1, "", undefined, { platform: "fanqie" }).total, 0);
+});
+
+test("Plan Center filters Miaoxiang by the selected release platform before paging", t => {
+  const repo = new Repository(":memory:");
+  t.after(() => repo.close());
+  const store = new CenterStore(repo);
+  const fanqie = { platform: "fanqie", accountId: randomUUID(), artistId: randomUUID() };
+  const migu = { platform: "migu", accountId: randomUUID(), templateId: randomUUID() };
+  const makePlan = (title, publication, createdAt) => store.put("plan", PlanCenterPlanSchema.parse({
+    id: randomUUID(), title, createdAt, artistId: "", schedule: { kind: "daily", localTime: "09:00" },
+    material: { source: "workflow" }, outputs: { lyrics: false, cover: false, music: true }, text: {}, music: { route: "manual" },
+    workflow: { accountId: randomUUID(), platform: "qishui", graph: { nodes: ["music:qishui_studio"], edges: [] },
+      qishuiStudio: { creationMode: "inspiration", inspiration: "海边晚风", style: "", lyrics: "", publication },
+      mode: "musician", inspiration: "", maxRewrites: 0 },
+  }));
+  const fanqiePlan = makePlan("妙响 6080 苦情女歌手", fanqie, "2026-12-11T03:37:00.000Z");
+  const miguPlan = makePlan("妙响 咪咕国风", migu, "2026-12-11T03:38:00.000Z");
+  const qishuiPlan = makePlan("妙响 汽水国风", { platform: "qishui" }, "2026-12-11T03:39:00.000Z");
+  const find = (platform, query = "妙响") => readPlanDashboardPage(store, 99, query, undefined, { platform });
+  const ids = result => result.rows.map(({ plan }) => plan.id);
+
+  assert.deepEqual(ids(find("fanqie", "6080")), [fanqiePlan.id]);
+  assert.equal(find("fanqie").total, 1);
+  assert.equal(find("fanqie").page, 1);
+  assert.deepEqual(ids(find("migu")), [miguPlan.id]);
+  assert.deepEqual(ids(find("qishui")), [qishuiPlan.id]);
+  assert.equal(find().total, 3);
+
+  store.put("plan", { ...fanqiePlan, revision: fanqiePlan.revision + 1, workflow: {
+    ...fanqiePlan.workflow, qishuiStudio: { ...fanqiePlan.workflow.qishuiStudio, publication: migu },
+  } });
+  assert.equal(find("fanqie").total, 0);
+  assert.deepEqual(ids(find("migu")), [miguPlan.id, fanqiePlan.id]);
 });

@@ -313,6 +313,38 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
   });
 }
 
+test("苏诺之音文生音乐已生成但更多按钮缺失时仍保存作品身份", { timeout: 10_000 }, async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const context = await browser.newContext({ acceptDownloads: true });
+  await context.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+    ? route.fulfill({ contentType: "text/html; charset=utf-8", body: html.replace("SCENARIO", "text-result-no-more") })
+    : route.abort());
+  const page = await context.newPage();
+  const requestId = randomUUID();
+  const saved = [];
+  await assert.rejects(() => runSunoCnBrowser(page, {
+    requestId, accountId: randomUUID(), artistId: randomUUID(), mode: "custom", creationMode: "text",
+    title: "窗边的灯", alternateTitle: "灯外的雨", style: "五音助眠", inspiration: "五音助眠",
+    lyrics: "", instrumental: true,
+  }, {
+    guard: () => {}, step: () => {}, validateAudio: () => {}, beforeCharge: () => {},
+    identify: (ids, rows) => saved.push({ ids, rows }),
+    approveCover: () => assert.fail("No cover requested"),
+    generateCover: () => {}, saveWave: () => assert.fail("No WAV requested"),
+  }, { prepareOnly: true, control: 650, generation: 1400, lyricPreflight: 80, poll: 25 }),
+  { message: "SUNO_CN_RENAME_MENU_UNAVAILABLE" });
+  const checkpoint = saved.at(-1);
+  assert.deepEqual(checkpoint.ids, [requestId + ":A", requestId + ":B"]);
+  assert.deepEqual(checkpoint.rows.map(({ title, createdAt }) => ({ title, createdAt })), [
+    { title: "Spring Water Meditation", createdAt: "2026-01-02 03:04:05" },
+    { title: "Spring Water Meditation", createdAt: "2026-01-02 03:04:05" },
+  ]);
+  assert.match(checkpoint.rows[0].coverKey, /^[a-f0-9]{64}$/u);
+  assert.match(checkpoint.rows[1].coverKey, /^[a-f0-9]{64}$/u);
+  assert.notEqual(checkpoint.rows[0].coverKey, checkpoint.rows[1].coverKey);
+});
+
 test("苏诺之音文生音乐在 B 版改名失败前保存原曲检查点，重开后只下载原 WAV", { timeout: 10_000 }, async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
@@ -753,7 +785,7 @@ for (const scenario of ["clears", "times out", "stops", "ignores a song title"])
   });
 }
 
-for (const scenario of ["vocal", "instrumental", "create-label-vocal", "create-label-instrumental",
+for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "create-label-vocal", "create-label-instrumental",
   "create-label-native-download", "create-label-three", "long-cover-prompt", "cover-rejection", "wav-label-variant", "wav-menu-missing", "wav-menu-retry-b",
   "wav-menu-independent-budget", "wav-menu-replaced-b", "wav-menu-stop-b", "wav-prepare-timeout",
   "wav-prepare-rejected", "wav-download-not-started", "unchanged", "signed-out", "account-origin", "login-hydration", "layout-overflow", "generation-repaint", "already-pending",
@@ -964,7 +996,7 @@ for (const scenario of ["vocal", "instrumental", "create-label-vocal", "create-l
       assert.equal(await fs.readFile(file.lyrics.path, "utf8"), input.lyrics);
       assert.equal(file.cover.path, path.join(recording.dir, recording.name + ".png"));
     }
-    if (["wav-menu-retry-b", "wav-menu-independent-budget", "wav-prepare-timeout", "wav-download-not-started"].includes(scenario)) {
+    if (["current-ui", "latest-ui", "wav-menu-retry-b", "wav-menu-independent-budget", "wav-prepare-timeout", "wav-download-not-started"].includes(scenario)) {
       assert.equal(coverPrompts.length, 1);
       assert.deepEqual(await fs.readFile(job.files[0].cover.path), await fs.readFile(job.files[1].cover.path));
       return;

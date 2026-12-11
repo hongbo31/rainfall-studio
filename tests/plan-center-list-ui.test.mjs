@@ -1,4 +1,5 @@
 import test from "node:test";
+import assert from "node:assert/strict";
 import { chromium, expect } from "@playwright/test";
 import { build } from "esbuild";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
@@ -21,6 +22,9 @@ test("Plan Center filters by platform and name, pages results and restores the s
       import { createRoot } from 'react-dom/client';
       import { Context } from './src/renderer/context';
       import PlanCenter from './src/renderer/pages/PlanCenter';
+      import './src/renderer/ui-system.css';
+      import './src/renderer/plan-center.css';
+      import './src/renderer/themes.css';
 
       const data = {
         mode: 'simulation',
@@ -37,7 +41,7 @@ test("Plan Center filters by platform and name, pages results and restores the s
       );
       window.showFixturePlanCenter(true);
     ` },
-    bundle: true, write: false,
+    bundle: true, write: false, outfile: "plan-list.js",
   });
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
@@ -47,6 +51,8 @@ test("Plan Center filters by platform and name, pages results and restores the s
     ...fixturePlans("fanqie", "夜雨番茄", 12),
     ...fixturePlans("fanqie", "秋风番茄", 4),
   ];
+  rows[0].latest = { id: "latest-run", state: "failed", source: "manual", createdAt: "2026-12-05T17:23:00Z" };
+  rows[0].active = { id: "older-run", state: "waiting", source: "manual", createdAt: "2026-12-05T15:00:00Z" };
   const requests = [];
   let preferences = { platform: null, pageSize: 50 };
   let holdNextSave;
@@ -75,7 +81,8 @@ test("Plan Center filters by platform and name, pages results and restores the s
     page.setDefaultTimeout(2_000);
     await page.route("**/*", route => route.abort());
     await page.exposeFunction("planCenterFixtureCall", call);
-    await page.addScriptTag({ content: outputFiles[0].text });
+    await page.addStyleTag({ content: outputFiles.find(file => file.path.endsWith(".css")).text });
+    await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js")).text });
     return {
       page,
       platform: page.getByRole("combobox", { name: "发布平台", exact: true }),
@@ -88,6 +95,33 @@ test("Plan Center filters by platform and name, pages results and restores the s
   const latestDashboard = () => requests.findLast(request => request.method === "planCenter.dashboard")?.input;
   const view = await openPlanCenter();
   await expect(view.names).toHaveCount(50);
+  const table = view.page.getByRole("table", { name: "计划列表" });
+  await expect(table.getByRole("columnheader")).toHaveText(["名称", "创建时间", "最新执行时间", "执行结果", "操作"]);
+  const recent = table.getByRole("row").filter({ has: view.page.getByRole("rowheader", { name: "秋风咪咕1", exact: true }) });
+  await expect(recent.locator('time[datetime="2026-12-05T17:23:00Z"]')).toHaveText("2026/12/06 01:23");
+  const notRun = table.getByRole("row").filter({ has: view.page.getByRole("rowheader", { name: "秋风咪咕2", exact: true }) });
+  await expect(notRun.getByRole("cell").nth(1)).toHaveText("—");
+
+  const toolbar = view.page.getByRole("search", { name: "查询计划" });
+  await expect(toolbar).toBeVisible();
+  const desktopSearch = await view.search.boundingBox();
+  const desktopPlatform = await view.platform.boundingBox();
+  assert.equal(desktopSearch.y, desktopPlatform.y);
+  assert.equal(desktopSearch.height, desktopPlatform.height);
+  await view.page.setViewportSize({ width: 390, height: 640 });
+  const [narrowSearch, narrowPlatform, narrowToolbar] = await Promise.all([
+    view.search.boundingBox(), view.platform.boundingBox(), toolbar.boundingBox(),
+  ]);
+  assert.ok(narrowSearch.y < narrowPlatform.y);
+  assert.ok(narrowPlatform.x + narrowPlatform.width <= narrowToolbar.x + narrowToolbar.width);
+  const narrowActions = await recent.getByRole("button").evaluateAll(buttons =>
+    buttons.map(button => button.getBoundingClientRect().y));
+  assert.equal(new Set(narrowActions).size, 1, "the scrollable table keeps row actions on one line");
+  await toolbar.getByRole("button", { name: "运行与停止" }).focus();
+  await expect(toolbar.getByRole("tooltip")).toBeVisible();
+  await view.page.keyboard.press("Escape");
+  await expect(toolbar.getByRole("tooltip")).toBeHidden();
+  await view.page.setViewportSize({ width: 1280, height: 720 });
   await expect(view.platform.locator("option:checked")).toHaveText("全部平台", { timeout: 2_000 });
   await expect(view.platform.getByRole("option")).toHaveText(["全部平台", "咪咕音乐", "番茄音乐"]);
   await expect(view.size).toHaveValue("50");

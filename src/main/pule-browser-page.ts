@@ -78,14 +78,15 @@ const more = /^更多(?:操作)?$/u;
 const generating = /^生成中(?:[.…]+)?$/u;
 const uploading = /^版权歌曲上传中(?:[.…]+)?$/u;
 const retryableDownloadErrors = new Set(["PULE_DOWNLOAD_NOT_STARTED", "PULE_DOWNLOAD_TIMEOUT", "PULE_WAV_LINK_TIMEOUT",
-  "PULE_WAV_LINK_FAILED", "PULE_WAV_TRANSFER_FAILED", "PULE_WAV_DNS_FAILED"]);
+  "PULE_WAV_LINK_FAILED", "PULE_WAV_TRANSFER_FAILED", "PULE_WAV_DNS_FAILED", "PULE_POPUP_POINTER_TARGET_BLOCKED"]);
 const coverFailureCode = /^PULE_COVER_(?:GENERATION_FAILED|GENERATION_UNCONFIRMED|HTTP_4\d\d|INVALID|SAVE_FAILED)$/u;
 
 const visible = (locator: Locator) => locator.filter({ visible: true });
 const songList = (page: Page) => page.locator("#music-list");
 // Within a song li, the official title is div[1]/div[2]/div[1]/a and More is div[2]/button.
 const songTitlePath = ":scope > div:nth-of-type(1) > div:nth-of-type(2) > div:nth-of-type(1) > a";
-const songMorePath = ":scope > div:nth-of-type(2) > button";
+const songMorePath = 'xpath=./div[2]//span[normalize-space(text())="更多"]';
+const legacySongMorePath = ":scope > div:nth-of-type(2) > button";
 type SongRow = { id: string | null; title: string };
 type VerifiedSong = { id: string; title: string };
 
@@ -647,7 +648,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       if (matches.length > 1) throw Error("PULE_RESULT_UNCLEAR");
       const [index] = matches;
       if (index === undefined || songs[index].title !== song.title) return;
-      const control = await elements[index].$(songMorePath);
+      const control = await elements[index].$(songMorePath) ?? await elements[index].$(legacySongMorePath);
       if (!control) return;
       try {
         const label = await control.getAttribute("aria-label");

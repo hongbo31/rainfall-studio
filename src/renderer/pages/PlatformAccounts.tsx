@@ -12,7 +12,6 @@ import { Badge, names, PageHead, useStudio } from "../context";
 import { isRendererQueryCancelled, rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
 import AccountBinding from "../components/AccountBinding";
 import ChoiceButtons from "../components/ChoiceButtons";
-import FanqieUploadAuthorization from "../components/FanqieUploadAuthorization";
 import LocalArtistCreator, { type LocalArtist } from "../components/LocalArtistCreator";
 import MiguLoginCredentials from "../components/MiguLoginCredentials";
 import { miguErrorText } from "../components/MiguTemplateSelection";
@@ -31,7 +30,6 @@ function AccountDetails({ account, artists, status, onStatus }: {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [identityArtist, setIdentityArtist] = useState("");
-  const [uploadAuthorizationOpen, setUploadAuthorizationOpen] = useState(false);
   const [loginCredentialsOpen, setLoginCredentialsOpen] = useState(false);
   const [miguIdentity, setMiguIdentity] = useState<MiguCreatorIdentity | null>();
   const credentialsButton = useRef<HTMLButtonElement>(null);
@@ -183,11 +181,6 @@ function AccountDetails({ account, artists, status, onStatus }: {
         )}
         {message && <p role="status">{message}</p>}
         {error && <p role="alert">{error}</p>}
-        {fanqie && production && <details onToggle={event => setUploadAuthorizationOpen(event.currentTarget.open)}>
-          <summary>番茄上传授权</summary>
-          {uploadAuthorizationOpen && <FanqieUploadAuthorization accountId={account.id}
-            artistCredits={artists.length === 1 ? artists[0].profile : undefined} />}
-        </details>}
         {account.provider === "tme" && identity && (
           <details>
             <summary>腾讯官网身份核对</summary>
@@ -387,8 +380,8 @@ export default function PlatformAccounts({
             <AccountDetails account={selected} artists={accountArtists} status={production ? sessions[selected.id] : undefined}
               onStatus={status => setSession(selected.id, status)} />
             {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> :
-              selected.provider === "qishui" || selected.provider === "miaoxiang"
-                ? <QishuiStudioSettings accountId={selected.id} /> : !["yourmusic", "doubao_web"].includes(selected.provider) && (
+              selected.provider === "qishui"
+                ? <QishuiStudioSettings accountId={selected.id} /> : !["miaoxiang", "suno_cn", "yourmusic", "doubao_web"].includes(selected.provider) && (
               <LocalArtistCreator account={selected} artists={accountArtists} unassigned={unassignedArtists} />
             )}
           </React.Fragment>}

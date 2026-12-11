@@ -75,7 +75,7 @@
   </div>
 </div>
 <dialog id="editSongName">
-  <h2>修改歌名</h2>
+  <header>修改歌名</header>
   <label>新歌名 <input type="text" id="newSongName"></label>
   <button onclick="editSongName.close()">取消</button>
   <button onclick="saveSongName()">保存</button>
@@ -194,7 +194,9 @@
     const controls = document.createElement("div");
     const more = document.createElement("button");
     more.setAttribute("aria-label", "更多");
-    more.textContent = "更多";
+    const moreLabel = document.createElement("span");
+    moreLabel.textContent = "更多";
+    more.append(moreLabel);
     more.onclick = () => {
       eventLog("more:" + id);
       if (config.realSubmitDelay) eventLog("after-submit-ms:" + Math.round(performance.now() - submittedAt));
@@ -243,7 +245,11 @@
       menu.append(entry, coverEntry, spacer, rename);
       document.body.append(menu);
     };
-    controls.append(more);
+    if (config.currentSongControls) {
+      const container = document.createElement("div");
+      container.append(more);
+      controls.append(container);
+    } else controls.append(more);
     row.append(details, controls);
     songs.insertBefore(row, before);
   }

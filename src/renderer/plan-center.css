@@ -49,8 +49,87 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
   color: var(--accent);
 }
 
-.plan-toolbar input[type="search"] {
-  width: min(20rem, 100%);
+.plan-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin: 18px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-raised);
+}
+.plan-toolbar-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 26rem) minmax(12rem, 16rem) 1fr auto;
+  align-items: center;
+  gap: 12px;
+}
+.plan-toolbar-fields > .help-note { grid-column: 4; white-space: nowrap; }
+.plan-search-field { position: relative; min-width: 0; }
+.plan-search-icon {
+  position: absolute;
+  inset-inline-start: 13px;
+  top: 50%;
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  color: var(--muted);
+  transform: translateY(-60%);
+  pointer-events: none;
+}
+.plan-search-icon::after {
+  content: "";
+  position: absolute;
+  right: -4px;
+  bottom: -2px;
+  width: 5px;
+  height: 1.5px;
+  border-radius: 1px;
+  background: currentColor;
+  transform: rotate(45deg);
+}
+.plan-toolbar-platform {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: inherit;
+  white-space: nowrap;
+}
+.plan-toolbar-fields :is(input, select) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  margin: 0;
+  padding: 0 12px;
+  border-radius: 8px;
+}
+.plan-toolbar-fields input[type="search"] { padding-inline-start: 36px; }
+.plan-toolbar-fields :is(input, select):focus-visible {
+  border-color: var(--accent);
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+.plan-toolbar-notice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+@media (max-width: 760px) {
+  .plan-toolbar-fields { grid-template-columns: minmax(0, 1fr) auto; }
+  .plan-search-field { grid-column: 1 / -1; }
+  .plan-toolbar-fields > .help-note { grid-column: 2; }
 }
 .plan-table-frame {
   overflow-x: auto;
@@ -60,7 +139,7 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 }
 .plan-table {
   width: 100%;
-  min-width: 39rem;
+  min-width: 47rem;
   border-collapse: collapse;
   text-align: left;
 }
@@ -78,7 +157,7 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 }
 .plan-table tbody tr:last-child > * { border-bottom: 0; }
 .plan-table tbody th {
-  width: 38%;
+  width: 30%;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -94,7 +173,6 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 }
 .plan-row-actions {
   display: flex;
-  flex-wrap: wrap;
   gap: 6px;
 }
 .plan-row-actions > button {
@@ -379,5 +457,4 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 .plan-manual-reconciliation textarea { min-height: 72px; resize: vertical; }
 .plan-manual-reconciliation p { margin: 0; font-size: 12px; }
 .plan-list-control { display: inline-flex; align-items: center; gap: 8px; }
-.plan-toolbar .plan-list-control select { min-width: 9rem; }
 .plan-list-pagination { justify-content: flex-end; align-items: center; margin-top: 16px; color: var(--muted); }

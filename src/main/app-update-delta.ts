@@ -3,8 +3,10 @@ import { createReadStream, type Stats } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, rmdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Net } from "electron";
 import { fingerprintSquirrelPayload } from "../shared/squirrel-update-payload.mjs";
+import type { UpdateByteProgress } from "./app-updater";
 
 const INDEX_FILE = "rainfall-update-delta.json";
 const RELEASES_FILE = "RELEASES";
@@ -20,8 +22,10 @@ const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 5;
 const MAX_REDIRECT_LOCATION_LENGTH = 8192;
 const PREPARATION_TIMEOUT_MS = 55_000;
+const DELTA_DOWNLOAD_TIMEOUT_MS = 60 * 60_000;
 const INDEX_TIMEOUT_MS = 5_000;
 const RELEASES_TIMEOUT_MS = 8_000;
+const MAX_DELTA_CHAIN = 32;
 
 export interface PrepareAppUpdateDeltaOptions {
   feedUrl: string;
@@ -29,6 +33,7 @@ export interface PrepareAppUpdateDeltaOptions {
   packagesDirectory: string;
   temporaryRoot: string;
   fetch: typeof globalThis.fetch;
+  onDownloadProgress?: UpdateByteProgress;
 }
 
 export interface PreparedAppUpdateDelta {
@@ -37,6 +42,7 @@ export interface PreparedAppUpdateDelta {
 }
 
 type Version = {
+  text: string;
   major: number;
   minor: number;
   patch: number;
@@ -48,10 +54,13 @@ type PackageFile = { name: string; size: number };
 type FullRelease = PackageFile & { sha1: string };
 type PayloadFingerprint = { sha256: string; size: number; files: number };
 type DeltaIndex = {
-  base: PackageFile & { sha256: string; payload?: PayloadFingerprint };
+  baseVersion: Version;
+  targetVersion: Version;
+  base: PackageFile & { sha1?: string; sha256: string; payload?: PayloadFingerprint };
   full: FullRelease;
   delta: FullRelease & { sha256: string };
 };
+type DeltaStep = { feed: URL; index: DeltaIndex };
 
 function invalidDelta(): never {
   throw new Error("Invalid Windows differential update");
@@ -67,7 +76,7 @@ function parseVersion(value: unknown): Version {
   if ([major, minor, patch, preview ?? 0].some(component => component > 0x7fffffff)) invalidDelta();
   const packageStem = "RainfallStudioClient-" + majorText + "." + minorText + "." + patchText +
     (previewText === undefined ? "" : "-preview" + previewText);
-  return { major, minor, patch, preview, packageStem };
+  return { text: value, major, minor, patch, preview, packageStem };
 }
 
 function compareVersions(left: Version, right: Version, nativeSquirrelOrder = false): number {
@@ -100,9 +109,9 @@ function packageFile(value: Record<string, unknown>, name: string): PackageFile 
   return { name, size: positiveSize(value.size) };
 }
 
-function parseIndex(contents: string, currentVersion: string): DeltaIndex {
+function parseIndex(contents: string): DeltaIndex {
   const data = record(JSON.parse(contents));
-  if (data.schemaVersion !== 1 || data.baseVersion !== currentVersion) invalidDelta();
+  if (data.schemaVersion !== 1) invalidDelta();
   const baseVersion = parseVersion(data.baseVersion);
   const targetVersion = parseVersion(data.targetVersion);
   if (compareVersions(targetVersion, baseVersion) <= 0 ||
@@ -115,6 +124,7 @@ function parseIndex(contents: string, currentVersion: string): DeltaIndex {
     ...packageFile(baseData, baseVersion.packageStem + "-full.nupkg"),
     sha256: hash(baseData.sha256, /^[0-9a-f]{64}$/iu),
   };
+  if (baseData.sha1 !== undefined) base.sha1 = hash(baseData.sha1, /^[0-9a-f]{40}$/iu);
   if (baseData.payload !== undefined) {
     const payload = record(baseData.payload);
     base.payload = {
@@ -133,7 +143,7 @@ function parseIndex(contents: string, currentVersion: string): DeltaIndex {
     sha256: hash(deltaData.sha256, /^[0-9a-f]{64}$/iu),
   };
   if (delta.size >= full.size) invalidDelta();
-  return { base, full, delta };
+  return { baseVersion, targetVersion, base, full, delta };
 }
 
 function latestFullRelease(contents: string): FullRelease {
@@ -244,6 +254,58 @@ async function readAsset(fetch: typeof globalThis.fetch, feed: URL, name: string
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
+function githubReleaseFeed(feed: URL, version: Version): URL {
+  const repository = /^\/([\w.-]+\/[\w.-]+)\/releases\/latest\/download\/$/u.exec(feed.pathname);
+  if (feed.origin !== MAIN_GITHUB_ORIGIN || !repository) invalidDelta();
+  return new URL("/" + repository[1] + "/releases/download/v" + version.text + "/", feed);
+}
+
+async function verifyAdjacentRelease(fetch: typeof globalThis.fetch, feed: URL, previous: FullRelease,
+  nextBase: DeltaIndex["base"], signal: AbortSignal) {
+  if (!samePackage(previous, nextBase)) invalidDelta();
+  if (nextBase.sha1) {
+    if (previous.sha1 !== nextBase.sha1) invalidDelta();
+    return;
+  }
+  // Earlier indexes recorded only the base SHA-256. Confirm it against the tagged assets.
+  const lookup = new AbortController();
+  const metadataSignal = AbortSignal.any([signal, lookup.signal, AbortSignal.timeout(RELEASES_TIMEOUT_MS)]);
+  try {
+    const [manifest, checksum] = await Promise.all([
+      readAsset(fetch, feed, RELEASES_FILE, MAX_RELEASES_BYTES, metadataSignal),
+      readAsset(fetch, feed, previous.name + ".sha256", 1024, metadataSignal),
+    ]);
+    const release = latestFullRelease(manifest);
+    const [digest, filename, extra] = checksum.trim().split(/\s+/u);
+    if (!samePackage(release, previous) || release.sha1 !== previous.sha1 ||
+        hash(digest, /^[0-9a-f]{64}$/iu) !== nextBase.sha256 || filename !== previous.name || extra) invalidDelta();
+  } finally {
+    lookup.abort();
+  }
+}
+
+async function readDeltaChain(options: PrepareAppUpdateDeltaOptions, feed: URL, signal: AbortSignal): Promise<DeltaStep[]> {
+  async function readIndex(source: URL) {
+    const indexSignal = AbortSignal.any([signal, AbortSignal.timeout(INDEX_TIMEOUT_MS)]);
+    return parseIndex(await readAsset(options.fetch, source, INDEX_FILE, MAX_INDEX_BYTES, indexSignal));
+  }
+
+  const installed = parseVersion(options.currentVersion);
+  let next = await readIndex(feed);
+  const chain: DeltaStep[] = [{ feed, index: next }];
+  while (next.baseVersion.text !== installed.text) {
+    if (chain.length >= MAX_DELTA_CHAIN || compareVersions(next.baseVersion, installed) <= 0 ||
+        compareVersions(next.baseVersion, installed, true) <= 0) invalidDelta();
+    const previousFeed = githubReleaseFeed(feed, next.baseVersion);
+    const previous = await readIndex(previousFeed);
+    if (previous.targetVersion.text !== next.baseVersion.text) invalidDelta();
+    await verifyAdjacentRelease(options.fetch, previousFeed, previous.full, next.base, signal);
+    chain.push({ feed: previousFeed, index: previous });
+    next = previous;
+  }
+  return chain.reverse();
+}
+
 async function readLocalReleases(packagesDirectory: string, signal: AbortSignal): Promise<FullRelease> {
   const filename = path.join(packagesDirectory, RELEASES_FILE);
   const stat = await lstat(filename);
@@ -295,20 +357,52 @@ async function verifyPublishedFull(options: PrepareAppUpdateDeltaOptions, feed: 
   if (!samePackage(release, full) || release.sha1 !== full.sha1) invalidDelta();
 }
 
-async function downloadDelta(options: PrepareAppUpdateDeltaOptions, feed: URL, target: string, delta: DeltaIndex["delta"], signal: AbortSignal) {
+async function downloadDelta(fetch: typeof globalThis.fetch, feed: URL, target: string, delta: DeltaIndex["delta"],
+  signal: AbortSignal, onBytes: (bytes: number) => void) {
   const output = await open(target, "wx");
   try {
     const sha1 = createHash("sha1");
     const sha256 = createHash("sha256");
-    const response = await fetchAsset(options.fetch, feed, delta.name, signal);
+    const response = await fetchAsset(fetch, feed, delta.name, signal);
     for await (const chunk of responseChunks(response, delta.size, signal, delta.size)) {
       sha1.update(chunk);
       sha256.update(chunk);
       await output.writeFile(chunk);
+      onBytes(chunk.byteLength);
     }
     if (sha1.digest("hex") !== delta.sha1 || sha256.digest("hex") !== delta.sha256) invalidDelta();
   } finally {
     await output.close();
+  }
+}
+
+/** Squirrel writes its full package to disk during transfer, but Electron exposes only lifecycle events. */
+export async function watchNativeAppUpdate(options: Pick<PrepareAppUpdateDeltaOptions, "feedUrl" | "packagesDirectory" | "fetch">,
+  signal: AbortSignal, report: UpdateByteProgress) {
+  if (!path.isAbsolute(options.packagesDirectory)) return;
+  const startedAt = Date.now();
+  const feed = validatedFeedUrl(options.feedUrl);
+  const manifestSignal = AbortSignal.any([signal, AbortSignal.timeout(RELEASES_TIMEOUT_MS)]);
+  const release = latestFullRelease(await readAsset(options.fetch, feed, RELEASES_FILE, MAX_RELEASES_BYTES, manifestSignal));
+  const filename = path.join(options.packagesDirectory, release.name);
+  let previous: Stats | undefined;
+  let sawMissingFile = false;
+  let currentTransfer = false;
+  while (!signal.aborted) {
+    const stat = await lstat(filename).catch(() => undefined);
+    if (signal.aborted) return;
+    const file = stat?.isFile() && stat.size <= release.size ? stat : undefined;
+    if (file) {
+      // Windows may defer updating the write time until Squirrel closes the file.
+      const sizeChanged = previous && (previous.ino !== file.ino || previous.size !== file.size);
+      currentTransfer ||= sawMissingFile || !!sizeChanged || Math.max(file.birthtimeMs, file.mtimeMs) > startedAt;
+    }
+    sawMissingFile ||= !stat;
+    previous = file;
+    report(currentTransfer && file ? file.size : 0, release.size);
+    await delay(500, undefined, { signal, ref: false }).catch(error => {
+      if (!signal.aborted) throw error;
+    });
   }
 }
 
@@ -319,24 +413,27 @@ function line(release: FullRelease) {
 export async function prepareAppUpdateDelta(options: PrepareAppUpdateDeltaOptions): Promise<PreparedAppUpdateDelta | undefined> {
   if (!path.isAbsolute(options.packagesDirectory) || !path.isAbsolute(options.temporaryRoot)) return undefined;
 
-  const overall = AbortSignal.timeout(PREPARATION_TIMEOUT_MS);
+  const preparation = AbortSignal.timeout(PREPARATION_TIMEOUT_MS);
   let dispose: (() => Promise<void>) | undefined;
   try {
     const feed = validatedFeedUrl(options.feedUrl);
-    const indexSignal = AbortSignal.any([overall, AbortSignal.timeout(INDEX_TIMEOUT_MS)]);
-    const index = parseIndex(await readAsset(options.fetch, feed, INDEX_FILE, MAX_INDEX_BYTES, indexSignal), options.currentVersion);
-    const local = await readLocalReleases(options.packagesDirectory, overall);
-    if (local.name !== index.base.name) invalidDelta();
+    const chain = await readDeltaChain(options, feed, preparation);
+    const base = chain[0].index.base;
+    const full = chain[chain.length - 1].index.full;
+    const total = chain.reduce((sum, { index }) => sum + index.delta.size, 0);
+    if (!Number.isSafeInteger(total) || total >= full.size) invalidDelta();
+    const local = await readLocalReleases(options.packagesDirectory, preparation);
+    if (local.name !== base.name) invalidDelta();
 
-    const baseFilename = path.join(options.packagesDirectory, index.base.name);
+    const baseFilename = path.join(options.packagesDirectory, base.name);
     const verification = new AbortController();
-    const verificationSignal = AbortSignal.any([overall, verification.signal]);
+    const verificationSignal = AbortSignal.any([preparation, verification.signal]);
     const releasesSignal = AbortSignal.any([verificationSignal, AbortSignal.timeout(RELEASES_TIMEOUT_MS)]);
     let checkedBase: Stats;
     try {
       [checkedBase] = await Promise.all([
-        verifyBasePackage(baseFilename, index.base, local, verificationSignal),
-        verifyPublishedFull(options, feed, index.full, releasesSignal),
+        verifyBasePackage(baseFilename, base, local, verificationSignal),
+        verifyPublishedFull(options, feed, full, releasesSignal),
       ]);
     } finally {
       verification.abort();
@@ -344,20 +441,28 @@ export async function prepareAppUpdateDelta(options: PrepareAppUpdateDeltaOption
 
     await mkdir(options.temporaryRoot, { recursive: true });
     const directory = await mkdtemp(path.join(options.temporaryRoot, "app-update-delta-"));
-    const deltaFilename = path.join(directory, index.delta.name);
+    const downloads = chain.map(step => ({ ...step, filename: path.join(directory, step.index.delta.name) }));
     const releasesFilename = path.join(directory, RELEASES_FILE);
     let disposal: Promise<void> | undefined;
     dispose = () => disposal ??= (async () => {
-      await Promise.allSettled([unlink(deltaFilename), unlink(releasesFilename)]);
+      await Promise.allSettled([...downloads.map(item => unlink(item.filename)), unlink(releasesFilename)]);
       await rmdir(directory).catch(() => undefined);
     })();
 
-    await downloadDelta(options, feed, deltaFilename, index.delta, overall);
-    const currentLocal = await readLocalReleases(options.packagesDirectory, overall);
+    const download = AbortSignal.timeout(DELTA_DOWNLOAD_TIMEOUT_MS);
+    let received = 0;
+    options.onDownloadProgress?.(received, total);
+    for (const item of downloads) {
+      await downloadDelta(options.fetch, item.feed, item.filename, item.index.delta, download, bytes => {
+        received += bytes;
+        options.onDownloadProgress?.(received, total);
+      });
+    }
+    const currentLocal = await readLocalReleases(options.packagesDirectory, download);
     if (!samePackage(currentLocal, local) || currentLocal.sha1 !== local.sha1 ||
         !sameFile(checkedBase, await lstat(baseFilename))) invalidDelta();
-    overall.throwIfAborted();
-    await writeFile(releasesFilename, line(index.full) + line(index.delta), { flag: "wx" });
+    download.throwIfAborted();
+    await writeFile(releasesFilename, line(full) + chain.map(step => line(step.index.delta)).join(""), { flag: "wx" });
     return { url: directory, dispose };
   } catch {
     await dispose?.();

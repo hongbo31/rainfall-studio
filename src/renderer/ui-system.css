@@ -28,6 +28,50 @@
 .configuration-center { max-width: 1240px; margin-inline: auto; }
 .configuration-guide { margin: 0 0 20px; }
 .configuration-guide > summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.software-update-progress { max-width: 38rem; margin-bottom: 1rem; }
+.software-update-progress progress { display: block; width: 100%; height: .7rem; accent-color: var(--accent); }
+.software-update-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem 1rem;
+  margin-top: .45rem;
+  color: var(--muted);
+  font-size: .875rem;
+  font-variant-numeric: tabular-nums;
+}
+.api-create.text-api-create {
+  grid-template-columns: minmax(0, 20rem) auto;
+  justify-content: start;
+}
+.text-api-create button { grid-column: auto; }
+.api-profile.text-api-profile-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+}
+.text-api-profile-row h3 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+dialog.text-api-profile-dialog {
+  inset: 0;
+  margin: auto;
+  width: min(580px, calc(100% - 24px));
+  height: fit-content;
+  max-height: calc(100% - 24px);
+  border-radius: 12px;
+}
+.text-api-profile-form {
+  display: grid;
+  gap: 12px;
+}
+.text-api-profile-form :is(label, input, select, p) { margin: 0; }
+.text-api-profile-form .credential-input {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+.text-api-profile-actions { justify-content: flex-end; }
 
 /* Keep dialog actions outside the region that scrolls. */
 .scroll-panel:where(:not(dialog), [open]) {

@@ -79,6 +79,7 @@ import type {TmeAiPrepareService} from './tme-ai-prepare';
 import {initializePlatformConfigurations,listPlatformConfigurations,savePlatformConfiguration,setPlatformDefaultAccount} from './platform-config';
 import {publishSelection,savePublishSelection,previewPublication,publishSimple,listSimplePublicationRequests,listPublicationPendingTerms} from './simple-publication';
 import { artistNameFromSinger, baseArtistDefaults as baseDefaults } from "../shared/local-artist";
+import { assertPublicationCoverAsset, uploadPublicationCoverChunk } from "./publication-cover";
 export { baseDefaults };
 
 const legacyManualCheckpoints = ["candidate", "cover", "finished"] as const;
@@ -626,7 +627,12 @@ export class Studio {
       case "lyricWriting.retryTitle": return this.lyricWritingService().retryTitle(v);
       case "accountLocalArtist.list": return listAccountLocalArtists(this.repo, v.accountId);
       case "accountLocalArtist.read": return this.repo.maybe("accountLocalArtists", v.id) ?? null;
-      case "accountLocalArtist.save": return saveAccountLocalArtist(this.repo, v);
+      case "accountLocalArtist.save": {
+        if (v.defaults.generateCover === false)
+          assertPublicationCoverAsset(this.repo, v.defaults.coverAssetId, v.defaults.coverResolution);
+        return saveAccountLocalArtist(this.repo, v);
+      }
+      case "publicationCover.uploadChunk": return uploadPublicationCoverChunk(this, v);
       case "accountLocalArtist.assign": return assignAccountLocalArtist(this.repo, v);
       case "accountLocalArtist.copy": return copyAccountLocalArtist(this.repo, v);
       case "accountLocalArtist.delete": return deleteAccountLocalArtist(this.repo, v.id, v.expected);

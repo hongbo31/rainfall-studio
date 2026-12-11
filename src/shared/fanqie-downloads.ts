@@ -74,7 +74,7 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_AUDIO_ALREADY_RECORDED: "这份音频已有已确认投稿记录；系统按音频内容防重复，不会因歌名相同阻止不同音频。",
   FANQIE_DOWNLOAD_UPLOAD_NOT_CONFIRMED: "上次上传未走到确认，已核对为未上传。可以重新扫描后执行。",
   FANQIE_TITLE_INVALID: "歌名不能为空，且须在 50 字以内。",
-  FANQIE_CONFIGURATION_REQUIRED: "请在账号管理为该账号保存番茄上传授权。",
+  FANQIE_CONFIGURATION_REQUIRED: "请在平台管理打开「番茄音乐 → 执行」，选择该账号并补齐发布设置。",
   FANQIE_CONFIGURATION_CHANGED: "账号的署名或签约配置已变化，请先核对已上传作品，再重新扫描剩余歌曲。",
   FANQIE_LYRICS_INVALID: "歌词须为非空 UTF-8 文本。",
   FANQIE_AUDIO_FORMAT: "音频须为 WAV 或 MP3，且不超过 200 MB。",

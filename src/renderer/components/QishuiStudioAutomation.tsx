@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { imageApiModels, supportsImageApiModel } from "../../shared/api-profiles";
 import { artistSongType } from "../../shared/local-artist";
 import { publicationPlatforms, type PlatformTarget } from "../../shared/platform-config";
-import { qishuiInstrumentalStyleSuffix, qishuiModels, qishuiPromptLimit, qishuiRegions, qishuiStudioCreationErrors, qishuiStudioStepLabels as steps, qishuiStudioWarningMessage, type QishuiStudioInput, type QishuiStudioRun,
+import { qishuiAiVideoModels, qishuiInstrumentalStyleSuffix, qishuiModels, qishuiPromptLimit, qishuiRegions, qishuiStudioCreationErrors, qishuiStudioStepLabels as steps, qishuiStudioWarningMessage, type QishuiStudioInput, type QishuiStudioRun,
   type QishuiStudioSettings } from "../../shared/qishui";
 import type { MiguTemplate } from "../../shared/migu";
 import type { SavedPrompt } from "../../shared/prompt-library";
@@ -23,7 +23,6 @@ const errors: Record<string, string> = {
   QISHUI_STUDIO_MODEL_UNAVAILABLE: "未能在汽水官网选中指定模型，请核对官网模型选项。",
   QISHUI_STUDIO_BUSY: "该账号已有汽水创作正在执行。",
   QISHUI_STYLE_TOO_LONG: "风格描述过长，请精简后重试。",
-  QISHUI_GENERATION_ALREADY_RUNNING: "官网还有歌曲正在生成，请等完成后再执行。",
   QISHUI_GENERATION_AMBIGUOUS: "生成已提交，无法唯一确认本次候选歌曲，请在官网核对。",
   QISHUI_GENERATION_TIMEOUT: "等待两首候选歌曲超时，请查看官网作品记录。",
   QISHUI_CANDIDATE_UNAVAILABLE: "请在官网「我的资产」中找到本次歌曲，打开「发行全曲」。",
@@ -77,6 +76,47 @@ const errors: Record<string, string> = {
   DOWNLOAD_SOURCE_INVALID: "汽水导出的音频文件无效或超出 250 MB。",
 };
 
+type AiMaterialKind = "referenceImages" | "audio" | "characters" | "scenes" | "style";
+type NamedAiMaterial = { path: string; name: string; description: string };
+const aiMusicModels = qishuiModels;
+const emptyNamedMaterial = (): NamedAiMaterial => ({ path: "", name: "", description: "" });
+
+function AiPathEntries({ label, paths, max, onChange }: {
+  label: string; paths: string[]; max: number; onChange: (paths: string[]) => void;
+}) {
+  return <fieldset className="qishui-studio-fields" aria-label={label}>
+    <legend>{label} · 最多 {max} 项</legend>
+    {paths.map((path, index) => <div className="qishui-studio-options" key={index}>
+      <label>{label}地址 {index + 1}<input value={path} maxLength={32767} placeholder="文件或目录地址"
+        onChange={event => onChange(paths.map((item, at) => at === index ? event.target.value : item))} /></label>
+      <button type="button" disabled={paths.length === 1} onClick={() => onChange(paths.filter((_, at) => at !== index))}>删除{label} {index + 1}</button>
+    </div>)}
+    <button type="button" disabled={paths.length >= max} onClick={() => onChange([...paths, ""])}>添加{label}</button>
+  </fieldset>;
+}
+
+function AiNamedEntries({ label, entries, max, onChange }: {
+  label: string; entries: NamedAiMaterial[]; max: number; onChange: (entries: NamedAiMaterial[]) => void;
+}) {
+  const update = (index: number, field: keyof NamedAiMaterial, value: string) =>
+    onChange(entries.map((entry, at) => at === index ? { ...entry, [field]: value } : entry));
+  return <fieldset className="qishui-studio-fields" aria-label={label}>
+    <legend>{label} · 最多 {max} 项</legend>
+    {entries.map((entry, index) => <div className="qishui-studio-fields" key={index}>
+      <label>{label}地址 {index + 1}<input value={entry.path} maxLength={32767} placeholder="文件或目录地址"
+        onChange={event => update(index, "path", event.target.value)} /></label>
+      <label>{label}名称 {index + 1}<input value={entry.name} maxLength={100}
+        onChange={event => update(index, "name", event.target.value)} /></label>
+      <label>{label}描述 {index + 1}<textarea value={entry.description} maxLength={2000} rows={2}
+        onChange={event => update(index, "description", event.target.value)} /></label>
+      {max > 1 && <button type="button" disabled={entries.length === 1}
+        onClick={() => onChange(entries.filter((_, at) => at !== index))}>删除{label} {index + 1}</button>}
+    </div>)}
+    {max > 1 && <button type="button" disabled={entries.length >= max}
+      onClick={() => onChange([...entries, emptyNamedMaterial()])}>添加{label}</button>}
+  </fieldset>;
+}
+
 export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode = "generate", requestScope, savedFailure, onBusy }: {
   accountId?: string;
   mode?: "generate" | "release";
@@ -104,6 +144,10 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
   const miguTemplate = (miguTemplates.value ?? []).find((template: MiguTemplate) => template.id === templateChoice);
   const qishuiStyle = (qishuiStyles.value ?? []).find(template => template.id === templateChoice);
   const fanqieArtist = artists.find(artist => artist.id === templateChoice);
+  const fanqieCover = fanqieArtist?.defaults as { generateCover?: boolean; coverAssetId?: string } | undefined;
+  const generatesCover = publicationPlatform === "migu" ? miguTemplate?.generateCover !== false
+    : publicationPlatform === "fanqie" ? fanqieCover?.generateCover !== false : false;
+  const staticCoverAssetId = publicationPlatform === "migu" ? miguTemplate?.coverAssetId : fanqieCover?.coverAssetId;
   const targetSongType = publicationPlatform === "migu" && miguTemplate
     ? miguTemplate.instrumental ? "instrumental" : "vocal"
     : publicationPlatform === "qishui" ? qishuiStyle?.settings.songType
@@ -140,6 +184,17 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
   const templatePrompt = useCenterQuery(templatePromptId ? readTemplatePrompt : null,
     { key: `miaoxiang-template-prompt:${data.mode}:${templatePromptId ?? ""}`, interval: 0 });
   const promptId = useId();
+  const [writingMode, setWritingMode] = useState<"classic" | "ai">("classic");
+  const [aiModelCategory, setAiModelCategory] = useState<"auto" | "music" | "video">("auto");
+  const [aiModel, setAiModel] = useState("");
+  const [aiInspiration, setAiInspiration] = useState("");
+  const [aiMaterials, setAiMaterials] = useState<AiMaterialKind[]>([]);
+  const [aiReferenceImages, setAiReferenceImages] = useState([""]);
+  const [aiAudioPath, setAiAudioPath] = useState("");
+  const [aiAudioRange, setAiAudioRange] = useState<"full" | "highlight1" | "highlight2" | "highlight3">("full");
+  const [aiCharacters, setAiCharacters] = useState<NamedAiMaterial[]>([emptyNamedMaterial()]);
+  const [aiScenes, setAiScenes] = useState<NamedAiMaterial[]>([emptyNamedMaterial()]);
+  const [aiStyle, setAiStyle] = useState<NamedAiMaterial>(emptyNamedMaterial());
   const [creationMode, setCreationMode] = useState<QishuiStudioInput["creationMode"]>("inspiration");
   const [model, setModel] = useState("");
   const [inspiration, setInspiration] = useState("");
@@ -184,10 +239,21 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
     : publicationPlatform === "qishui" ? !!qishuiStyle : publicationPlatform === "fanqie" ? !!fanqieArtist : false;
   const voiceReady = pure || targetVoice === "male" || targetVoice === "female";
   const settingsReady = !!settings || (["migu", "fanqie"].includes(publicationPlatform) && !!targetSongType);
+  const aiMaterialReady = (!aiMaterials.includes("referenceImages") || aiReferenceImages.every(path => !!path.trim())) &&
+    (!aiMaterials.includes("audio") || !!aiAudioPath.trim()) &&
+    (!aiMaterials.includes("characters") || aiCharacters.every(entry => !!entry.path.trim() && !!entry.name.trim())) &&
+    (!aiMaterials.includes("scenes") || aiScenes.every(entry => !!entry.path.trim() && !!entry.name.trim())) &&
+    (!aiMaterials.includes("style") || !!aiStyle.path.trim() && !!aiStyle.name.trim());
+  const aiReady = !!aiInspiration.trim() && aiInspiration.length <= 50000 &&
+    (aiModelCategory === "auto" || !!aiModel) && aiMaterialReady;
+  const coverReady = !["migu", "fanqie"].includes(publicationPlatform) ||
+    (generatesCover ? !!imageCredential.profile && !!imageCredential.status?.configured && !!imageModelId
+      : !!staticCoverAssetId);
   const canStart = mode === "generate" && settingsReady && isSupportedPlatform && !!publicationAccountId && platformTemplateReady &&
-    voiceReady && !!targetSongType && !!titleA.trim() && !!titleB.trim() && !!style.trim() && style.trim().length <= styleLimit &&
-    (pure || creationMode === "inspiration" || !!lyrics.trim()) &&
-    (!(["migu", "fanqie"].includes(publicationPlatform)) || !!imageCredential.profile && !!imageCredential.status?.configured && !!imageModelId) &&
+    voiceReady && !!targetSongType && !!titleA.trim() && !!titleB.trim() &&
+    (writingMode === "ai" ? aiReady : !!style.trim() && style.trim().length <= styleLimit &&
+      (pure || creationMode === "inspiration" || !!lyrics.trim())) &&
+    coverReady &&
     !settingsQuery.error && !progress.error && !progress.loading && !active && !busy;
   const invoke = async (perform: () => Promise<unknown>) => {
     if (flight.current) return;
@@ -213,19 +279,35 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
       const id = requestId ?? crypto.randomUUID();
       setRequestId(id);
       setConfirmedRun(undefined);
-      if (publicationPlatform === "migu" && miguTemplate && imageCredential.profile && imageModelId) {
+      const coverPromptStyle = (writingMode === "ai" ? aiInspiration.trim() : style.trim()).slice(0, 600);
+      if (generatesCover && publicationPlatform === "migu" && miguTemplate && imageCredential.profile && imageModelId) {
         coverOptionsByRequest.current.set(id, { titles: { A: titleA.trim(), B: titleB.trim() }, target: { platform: "migu", accountId: publicationAccountId, templateId: miguTemplate.id },
           image: { profileId: imageCredential.profile.id, expectedRevision: imageCredential.profile.revision,
             providerId: imageProviderId, modelId: imageModelId },
-          prompt: `生成适合咪咕音乐发布的正方形封面。风格：${style.trim()}。画面不要文字、标志或水印。` });
-      } else if (publicationPlatform === "fanqie" && fanqieArtist && imageCredential.profile && imageModelId) {
+          prompt: `生成适合咪咕音乐发布的正方形封面。风格：${coverPromptStyle}。画面不要文字、标志或水印。` });
+      } else if (generatesCover && publicationPlatform === "fanqie" && fanqieArtist && imageCredential.profile && imageModelId) {
         coverOptionsByRequest.current.set(id, { titles: { A: titleA.trim(), B: titleB.trim() }, target: { platform: "fanqie", accountId: publicationAccountId, artistId: fanqieArtist.id },
           image: { profileId: imageCredential.profile.id, expectedRevision: imageCredential.profile.revision,
             providerId: imageProviderId, modelId: imageModelId },
-          prompt: `生成适合番茄音乐发布的正方形封面。风格：${style.trim()}。画面不要文字、标志或水印。` });
+          prompt: `生成适合番茄音乐发布的正方形封面。风格：${coverPromptStyle}。画面不要文字、标志或水印。` });
       }
       await request("qishui.studio.start", {
-        accountId, requestId: id, creationMode, ...(model ? { model } : {}),
+        accountId, requestId: id, writingMode, creationMode,
+        ...(writingMode === "classic" && model ? { model } : {}),
+        ...(writingMode === "ai" ? { aiSong: {
+          modelCategory: aiModelCategory, ...(aiModelCategory === "auto" ? {} : { model: aiModel }),
+          inspiration: aiInspiration.trim(),
+          materials: {
+            referenceImages: aiMaterials.includes("referenceImages") ? aiReferenceImages.map(path => path.trim()) : [],
+            ...(aiMaterials.includes("audio") ? { audio: { path: aiAudioPath.trim(), range: aiAudioRange } } : {}),
+            characters: aiMaterials.includes("characters") ? aiCharacters.map(entry => ({ path: entry.path.trim(), name: entry.name.trim(),
+              ...(entry.description.trim() ? { description: entry.description.trim() } : {}) })) : [],
+            scenes: aiMaterials.includes("scenes") ? aiScenes.map(entry => ({ path: entry.path.trim(), name: entry.name.trim(),
+              ...(entry.description.trim() ? { description: entry.description.trim() } : {}) })) : [],
+            ...(aiMaterials.includes("style") ? { style: { path: aiStyle.path.trim(), name: aiStyle.name.trim(),
+              ...(aiStyle.description.trim() ? { description: aiStyle.description.trim() } : {}) } } : {}),
+          },
+        } } : {}),
         exportMode, masteringStyle,
         publication: publicationPlatform === "migu" && miguTemplate
           ? { platform: "migu", accountId: publicationAccountId, templateId: miguTemplate.id }
@@ -234,10 +316,10 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
             : { platform: "qishui" },
         titleA: titleA.trim(), titleB: titleB.trim(),
         ...(targetSongType ? { songType: targetSongType } : {}), ...(targetVoice ? { voice: targetVoice } : {}),
-        inspiration: advanced ? "" : ["风格描述：" + style.trim(), inspiration.trim()]
+        inspiration: writingMode === "ai" || advanced ? "" : ["风格描述：" + style.trim(), inspiration.trim()]
           .filter(Boolean).join("\n\n"),
-        style: advanced ? style.trim() : "",
-        lyrics: advanced && !pure ? lyrics : "",
+        style: writingMode === "classic" && advanced ? style.trim() : "",
+        lyrics: writingMode === "classic" && advanced && !pure ? lyrics : "",
       });
       setRequestId(undefined);
       await progress.refresh();
@@ -343,7 +425,10 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
             <option value="">{artists.length ? "选择艺人配置" : "该账号暂无艺人配置"}</option>
             {artists.map(artist => <option key={artist.id} value={artist.id}>{artist.profile?.singer || artist.name}</option>)}
           </select></label>}
-          {["migu", "fanqie"].includes(publicationPlatform) && <>
+          {["migu", "fanqie"].includes(publicationPlatform) && !generatesCover && !!platformTemplateReady &&
+            (staticCoverAssetId ? <p role="status">使用发布模板中的封面</p>
+              : <p role="alert">请先在发布模板中上传封面。</p>)}
+          {["migu", "fanqie"].includes(publicationPlatform) && generatesCover && <>
             <label>封面图像服务<select aria-label="封面图像服务" value={imageProviderId} onChange={event => {
               setImageProviderChoice(event.target.value); setImageChannelChoice(""); setImageModelChoice("");
             }}>
@@ -388,7 +473,11 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
           {templatePrompt.value?.content && <pre>{templatePrompt.value.content}</pre>}
           {!!templatePrompt.error && <button type="button" onClick={() => void templatePrompt.refresh()}>重试读取提示词内容</button>}
         </details>}
-        <div className="qishui-studio-options">
+        <label>写歌模式<select aria-label="写歌模式" value={writingMode}
+          onChange={event => setWritingMode(event.target.value === "ai" ? "ai" : "classic")}>
+          <option value="classic">经典创作模式</option><option value="ai">AI 写歌</option>
+        </select></label>
+        {writingMode === "classic" ? <div className="qishui-studio-options">
           <label>创作模式<select aria-label="创作模式" value={creationMode} onChange={event =>
             setCreationMode(event.target.value === "professional" ? "professional" : "inspiration")}>
             <option value="inspiration">灵感创作</option><option value="professional">专业模式</option>
@@ -397,7 +486,55 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
             <option value="">沿用官网选择</option>
             {qishuiModels.map(name => <option key={name} value={name}>{name}</option>)}
           </select></label>
-        </div>
+        </div> : <>
+          <div className="qishui-studio-options">
+            <label>选择模型<select aria-label="AI 模型类别" value={aiModelCategory} onChange={event => {
+              setAiModelCategory(event.target.value === "music" ? "music" : event.target.value === "video" ? "video" : "auto");
+              setAiModel("");
+            }}>
+              <option value="auto">自动</option><option value="music">音乐</option><option value="video">视频</option>
+            </select></label>
+            {aiModelCategory !== "auto" && <label>模型<select aria-label="AI 具体模型" value={aiModel}
+              onChange={event => setAiModel(event.target.value)}>
+              <option value="">选择模型</option>
+              {(aiModelCategory === "music" ? aiMusicModels : qishuiAiVideoModels).map(name =>
+                <option key={name} value={name}>{name === "modelName-aATc2D" ? "Seedance 2.5" : name}</option>)}
+            </select></label>}
+          </div>
+          <details>
+            <summary>从素材库增加 · {aiMaterials.length ? `已选 ${aiMaterials.length} 项` : "无"}</summary>
+            <fieldset className="qishui-studio-fields" aria-label="从素材库增加">
+            <div className="button-row">
+              <label className="check"><input type="checkbox" checked={!aiMaterials.length}
+                onChange={() => setAiMaterials([])} />无</label>
+              {([ ["referenceImages", "参考图"], ["audio", "音频"], ["characters", "角色"],
+                ["scenes", "场景"], ["style", "风格"] ] as const).map(([kind, label]) =>
+                <label className="check" key={kind}><input type="checkbox" checked={aiMaterials.includes(kind)}
+                  onChange={event => setAiMaterials(current => event.target.checked ? [...current, kind]
+                    : current.filter(item => item !== kind))} />{label}</label>)}
+            </div>
+            {aiMaterials.includes("referenceImages") && <AiPathEntries label="参考图" paths={aiReferenceImages}
+              max={30} onChange={setAiReferenceImages} />}
+            {aiMaterials.includes("audio") && <div className="qishui-studio-options">
+              <label>音频地址<input maxLength={32767} value={aiAudioPath} placeholder="文件或目录地址"
+                onChange={event => setAiAudioPath(event.target.value)} /></label>
+              <label>音频选择范围<select aria-label="音频选择范围" value={aiAudioRange}
+                onChange={event => setAiAudioRange(event.target.value as typeof aiAudioRange)}>
+                <option value="full">全曲</option><option value="highlight1">高光片段 1</option>
+                <option value="highlight2">高光片段 2</option><option value="highlight3">高光片段 3</option>
+              </select></label>
+            </div>}
+            {aiMaterials.includes("characters") && <AiNamedEntries label="角色" entries={aiCharacters}
+              max={20} onChange={setAiCharacters} />}
+            {aiMaterials.includes("scenes") && <AiNamedEntries label="场景" entries={aiScenes}
+              max={30} onChange={setAiScenes} />}
+            {aiMaterials.includes("style") && <AiNamedEntries label="风格" entries={[aiStyle]}
+              max={1} onChange={entries => setAiStyle(entries[0] ?? emptyNamedMaterial())} />}
+            </fieldset>
+          </details>
+          <label>灵感创作<textarea aria-label="灵感创作" maxLength={50000} rows={6} value={aiInspiration}
+            onChange={event => setAiInspiration(event.target.value)} /></label>
+        </>}
         <div className="qishui-studio-options">
           <label>选择模式<select aria-label="选择模式" value={exportMode} onChange={event =>
             setExportMode(event.target.value === "ai-mastering" ? "ai-mastering" : "mixing-mastering")}>
@@ -413,7 +550,7 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
           <label>歌名一<input required maxLength={80} value={titleA} onChange={event => setTitleA(event.target.value)} /></label>
           <label>歌名二<input required maxLength={80} value={titleB} onChange={event => setTitleB(event.target.value)} /></label>
         </div>
-        <label className="check"><input type="checkbox" checked={pure} disabled />纯音乐</label>
+        {writingMode === "classic" && <><label className="check"><input type="checkbox" checked={pure} disabled />纯音乐</label>
         {advanced && !pure && <label>歌词<textarea required maxLength={2000} rows={5} value={lyrics}
           onChange={event => setLyrics(event.target.value)} /></label>}
         <div>
@@ -431,7 +568,7 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
           </div>
           <textarea required maxLength={qishuiPromptLimit} rows={4} value={inspiration}
             onChange={event => setInspiration(event.target.value)} />
-        </div>}
+        </div>}</>}
         <div className="qishui-studio-footer button-row">
           <p className="muted">{pure ? "纯音乐" : "带歌词"}
             {!pure && (targetVoice === "male" ? " · 男声" : targetVoice === "female" ? " · 女声" : " · 请先在平台账号配置性别")} · {publicationPlatforms.find(row => row.id === publicationPlatform)?.label}</p>
@@ -451,14 +588,16 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
           : run.reason === "QISHUI_CANDIDATE_UNAVAILABLE" ? "已生成 · 未打开全曲发行"
           : run.state === "stopped" ? "已停止后续操作" : run.state === "failed" ? "执行失败"
           : run.state === "unknown" ? "结果待核对"
-            : requestScope && run.state === "authorization" ? "本次执行停在旧版授权步骤" : steps[run.step]}</p>
+            : requestScope && run.state === "authorization" && !run.releaseUrl ? "本次执行停在旧版授权步骤" : steps[run.step]}</p>
       {run.warnings?.length ? <p role="status">{qishuiStudioWarningMessage(run.warnings)}</p> : null}
+      {run.releaseUrl && <label>汽水发布跳转链接<input readOnly value={run.releaseUrl} onFocus={event => event.currentTarget.select()} /></label>}
       {run.reason && <p role="alert">{run.reason !== "QISHUI_CANDIDATE_UNAVAILABLE" && `${steps[run.step]} · `}
         {errors[run.reason] ?? `官网操作失败（${run.reason}），请查看对应窗口。`}</p>}
       {coverState?.key === `${accountId}:${run.requestId}` && mode === "generate" && <p role="status">{coverState.label}</p>}
       {!requestScope && mode === "release" && run.state === "candidate_ready" && <button type="button" className="primary"
         disabled={busy || !run.candidateId} onClick={() => runCommand("qishui.studio.releaseCandidate")}>继续发行全曲</button>}
-      {!requestScope && mode === "release" && run.state === "authorization" && run.terms && <>
+      {(!requestScope && mode === "release" || !!requestScope && !!run.releaseUrl) &&
+        run.state === "authorization" && run.terms && <>
         <details open><summary>本次歌曲授权条款</summary><p>{run.terms}</p></details>
         <label className="check"><input type="checkbox" checked={confirmedRun === run.requestId} disabled={busy}
           onChange={event => setConfirmedRun(event.target.checked ? run.requestId : undefined)} />我已核对本次授权协议，同意授权并提交审核。</label>

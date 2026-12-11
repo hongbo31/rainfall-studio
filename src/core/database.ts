@@ -3398,14 +3398,19 @@ export class Repository {
     const nameFilter = normalizedQuery
       ? "AND instr(lower(CASE WHEN json_valid(data) THEN json_extract(data, '$.value.title') END), lower(@query))>0"
       : "";
-    const platformFilter = platform ? `AND CASE WHEN json_valid(data) THEN (
-      json_extract(data, '$.value.workflow.platform') = @platform
-      OR EXISTS (SELECT 1 FROM json_each(data, '$.value.workflow.graph.nodes') AS node
-        WHERE node.value = 'publish:' || @platform)
-      OR EXISTS (SELECT 1 FROM json_each(data, '$.value.publishTargets') AS target
-        WHERE CASE WHEN target.type = 'object' THEN json_extract(target.value, '$.platform') END = @platform)
-      OR (@platform = 'fanqie' AND json_type(data, '$.value.fanqie') = 'object')
-    ) END` : "";
+    // Studio workflows store the editor's publication choice separately from their generation platform.
+    const platformFilter = platform ? `AND CASE WHEN json_valid(data) THEN CASE
+      WHEN json_type(data, '$.value.workflow.qishuiStudio') = 'object'
+        THEN COALESCE(json_extract(data, '$.value.workflow.qishuiStudio.publication.platform'), 'qishui') = @platform
+      ELSE (
+        json_extract(data, '$.value.workflow.platform') = @platform
+        OR EXISTS (SELECT 1 FROM json_each(data, '$.value.workflow.graph.nodes') AS node
+          WHERE node.value = 'publish:' || @platform)
+        OR EXISTS (SELECT 1 FROM json_each(data, '$.value.publishTargets') AS target
+          WHERE CASE WHEN target.type = 'object' THEN json_extract(target.value, '$.platform') END = @platform)
+        OR (@platform = 'fanqie' AND json_type(data, '$.value.fanqie') = 'object')
+      )
+    END END` : "";
     const predicate = `WHERE id GLOB 'plan-center:plan:*' ${nameFilter} ${platformFilter}`;
     const params = { ...(normalizedQuery && { query: normalizedQuery }), ...(platform && { platform }) };
     const startedAt = performance.now();

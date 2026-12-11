@@ -21,7 +21,7 @@ import {workflowBrowserMusic} from '../../shared/plan-workflow-fields';
 import {readSunoBrowserReceipt} from '../../shared/plan-pule';
 import {structuredLyricsFormat,sunoWavIdentityMissing} from '../../shared/pule-browser';
 import {readWorkflowPublication} from '../plan-workflow-publication';
-import {qishuiGenerationRetryableRejection} from '../../shared/qishui';
+import {qishuiCanvasRetryReasons,qishuiReleaseRetryableCutoff} from '../../shared/qishui';
 export { isLegacyOwned } from './storage';
 
 export type PlanCenterOptions = {
@@ -534,11 +534,13 @@ export class PlanCenterService {
     if(lastLyrics.state==='succeeded')return {stage:'lyric_write' as const,state:'ready'};
   }
   private qishuiGenerationRetry(run:PlanCenterRun,attempts:PlanCenterStageAttempt[]) {
-    if(!isQishuiStudioWorkflow(run.snapshot.workflow?.graph)||!qishuiStudioUsesLyrics(run.snapshot.workflow?.graph))return;
+    if(!isQishuiStudioWorkflow(run.snapshot.workflow?.graph))return;
     const submissions=attempts.filter(a=>a.stage==='music_submit');
     const lastSubmission=submissions.at(-1);
-    const retryCount=submissions.filter(a=>a.state==='failed'&&a.reason===qishuiGenerationRetryableRejection).length;
-    if(!lastSubmission||lastSubmission.state!=='failed'||lastSubmission.reason!==qishuiGenerationRetryableRejection||retryCount>3)return;
+    const canRestart=(attempt:PlanCenterStageAttempt)=>attempt.state==='failed'&&!!attempt.reason&&qishuiCanvasRetryReasons.has(attempt.reason);
+    if(!lastSubmission||!canRestart(lastSubmission)||submissions.filter(canRestart).length>3)return;
+    if(!qishuiStudioUsesLyrics(run.snapshot.workflow?.graph))
+      return lastSubmission.reason===qishuiReleaseRetryableCutoff?{stage:'music_submit' as const,state:'ready'}:undefined;
     const lastLyrics=attempts.filter(a=>a.stage==='lyric_write').at(-1);
     if(!lastLyrics)return;
     if(attempts.indexOf(lastLyrics)>attempts.indexOf(lastSubmission)) {

@@ -23,6 +23,8 @@ import { QishuiStudioCoverSchema, QishuiStudioExportArchiveSchema } from "../sha
 import { readQishuiStudioRun } from "./qishui-studio";
 import { COVER_API_IMAGE_MAX_BYTES } from "../shared/cover-handoff";
 import { coverResolutionSchema } from "../shared/cover-handoff";
+import sharp from "sharp";
+import { publicationCoverFile } from "./publication-cover";
 import { readMiguWorkScope } from "./migu-creation-work";
 import { listPlatformConfigurations } from "./platform-config";
 import { CenterStore } from "./plan-center/storage";
@@ -199,6 +201,62 @@ export async function saveQishuiStudioCover(repo: Repository, raw: unknown) {
     paths.push(saved.path);
   }
   repo.save("settings", { id: key, value: { title: scope.title, paths, at: new Date().toISOString() } });
+  return paths;
+}
+
+/** Archive the configured static cover after a Miaoxiang audio export. */
+export async function saveQishuiStudioStaticCover(studio: Studio, raw: unknown) {
+  const input = QishuiStudioCoverSchema.omit({ image: true, prompt: true }).parse(raw);
+  const repo = studio.repo;
+  const account = publicationAccount(repo, input.target.accountId, input.target.platform);
+  const template = input.target.platform === "migu"
+    ? requireMiguTemplate(repo, account.id, input.target.templateId) : undefined;
+  const artist = input.target.platform === "fanqie"
+    ? repo.maybe("accountLocalArtists", input.target.artistId) : undefined;
+  if (input.target.platform === "fanqie" && (!artist || artist.accountId !== account.id))
+    throw Error("IMAGE_ARTIST_PLATFORM_MISMATCH");
+  if ((template?.generateCover ?? artist?.defaults?.generateCover ?? true) !== false) return [];
+  const resolution = coverResolutionSchema.parse(template?.coverResolution ?? artist?.defaults?.coverResolution);
+  const assetId: string | null | undefined = template?.coverAssetId ?? artist?.defaults?.coverAssetId;
+  if (!assetId) throw Error("PUBLICATION_COVER_REQUIRED");
+  const run = readQishuiStudioRun(repo, input.accountId, input.requestId);
+  const checkpoint = repo.maybe("settings", `qishui-studio-run:${input.accountId}:${input.requestId}`)?.value as
+    { phase?: string; title?: string } | undefined;
+  const exporting = run?.state === "unknown" && checkpoint?.phase === "exporting";
+  const title = input.title ?? run?.title ?? checkpoint?.title;
+  if (!run || !(run.state === "candidate_ready" || run.state === "completed" || exporting) || !title)
+    throw Error("QISHUI_STUDIO_RUN_CHANGED");
+  if (!resolveDownloadArchiveRoot(repo)) throw Error("DOWNLOAD_ROOT_REQUIRED");
+  const key = miaoxiangCoverKey(input.accountId, input.requestId, title, input.variant) + `:static:${assetId}`;
+  const previous = repo.maybe("settings", key)?.value as { title?: string; paths?: string[]; sha256?: string } | undefined;
+  if (previous?.title === title && previous.paths?.length && previous.sha256 &&
+    previous.paths.every(file => fs.existsSync(file) && fileDigest(file) === previous.sha256))
+    return previous.paths;
+  const source = await publicationCoverFile(studio, assetId, resolution);
+  const jpg = await sharp(source, { limitInputPixels: resolution * resolution }).jpeg({ quality: 85, mozjpeg: true }).toBuffer();
+  const bytes = jpg.length <= COVER_API_IMAGE_MAX_BYTES ? jpg
+    : await sharp(source, { limitInputPixels: resolution * resolution }).jpeg({ quality: 65, mozjpeg: true }).toBuffer();
+  if (bytes.length > COVER_API_IMAGE_MAX_BYTES) throw Error("PUBLICATION_COVER_SIZE");
+  let folders: string[][];
+  if (template) {
+    const { parents, names } = miguRecordingFolders(account.name, template);
+    folders = input.variant ? [[...parents, names[input.variant]]] : [[...parents, names.A], [...parents, names.B]];
+  } else {
+    folders = fanqieRecordingFolders(repo, config(repo), account.id, primarySinger(artist!),
+      artist!.secondSinger?.name?.trim() || undefined, undefined, artist!.id)
+      .filter(folder => !input.variant || folder.audioVersion === input.variant)
+      .map(folder => downloadArchiveFolderParts(folder));
+  }
+  const filename = safeWorkFilenameStem(title) + "-封面.jpg";
+  const paths: string[] = [];
+  for (const folder of folders) {
+    const saved = await saveConfiguredDownload(repo, filename, file => {
+      fs.writeFileSync(file, bytes, { flag: "wx" });
+      return { path: file };
+    }, folder);
+    paths.push(saved.path);
+  }
+  repo.save("settings", { id: key, value: { title, paths, sha256: digest(bytes), at: new Date().toISOString() } });
   return paths;
 }
 

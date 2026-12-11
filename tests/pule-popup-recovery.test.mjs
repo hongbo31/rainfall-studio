@@ -60,3 +60,27 @@ test("Radix 指针锁下只点击积分弹窗的关闭按钮", async t => {
   assert.deepEqual(events.filter(event => event.code === "PULE_POPUP_DISMISSED").map(event => event.popupKind),
     ["announcement", "leave_prompt"]);
 });
+
+test("谱乐关闭控件被重绘时重新扫描原弹窗", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(pageHtml(true));
+  let replaced = false;
+  const dismissed = await dismissPuleStartupPopups(page, () => undefined, 2_500, true, async event => {
+    if (replaced || event.code !== "PULE_POPUP_PAGE_ACTIVATION_STARTED") return;
+    replaced = true;
+    await page.locator("#dismiss").evaluate(button => {
+      button.disabled = true;
+      setTimeout(() => {
+        const replacement = button.cloneNode(true);
+        replacement.disabled = false;
+        replacement.onclick = () => replacement.closest('[role="dialog"]').remove();
+        button.replaceWith(replacement);
+      }, 130);
+    });
+  });
+  assert.equal(replaced, true);
+  assert.equal(dismissed, true);
+  assert.equal(await page.locator('[role="dialog"]').count(), 0);
+});

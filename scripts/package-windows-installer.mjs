@@ -84,7 +84,8 @@ const verifiedFiles = manifest.files.length + 2;
 let updateDelta;
 try {
   updateDelta = await buildVerifiedSquirrelDelta({
-    recordsDirectory, expectedBaseSha256, targetVersion: manifest.version, targetPackage: updatePackage,
+    recordsDirectory, expectedBaseSha256, feedUrl: process.env.RAINFALL_UPDATE_FEED_URL,
+    targetVersion: manifest.version, targetPackage: updatePackage,
     targetSize: updatePackageStat.size, targetSha1: releaseEntry[0].toLowerCase(), workspace, vendor, verifiedFiles,
   });
   if (updateDelta) {

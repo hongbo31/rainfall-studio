@@ -20,7 +20,12 @@ const defaultPreference: FanqieAuthorizationPreference = {
   confirmContractManually: true,
 };
 
-export default function FanqieUploadAuthorization({ accountId, artistCredits }: { accountId: string; artistCredits?: Authors }) {
+export default function FanqieUploadAuthorization({ accountId, artistCredits, onSaved, onBusy }: {
+  accountId: string;
+  artistCredits?: Authors;
+  onSaved: () => void;
+  onBusy: (busy: boolean) => void;
+}) {
   const [configuration, setConfiguration] = useState<SavedConfiguration | null>();
   const [authors, setAuthors] = useState<Authors>(blank);
   const [preference, setPreference] = useState(defaultPreference);
@@ -28,7 +33,6 @@ export default function FanqieUploadAuthorization({ accountId, artistCredits }: 
   const [signContract, setSignContract] = useState(defaultFanqieDirectoryPreferences.signContract);
   const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -56,7 +60,7 @@ export default function FanqieUploadAuthorization({ accountId, artistCredits }: 
     event.preventDefault();
     if (busy || !canSave || !directory.success) return;
     setBusy(true);
-    setStatus("");
+    onBusy(true);
     setError("");
     try {
       const result = await window.rainfall.fanqieUpload("saveConfiguration", {
@@ -70,12 +74,12 @@ export default function FanqieUploadAuthorization({ accountId, artistCredits }: 
         directoryPreferences: directory.data,
       });
       if (!result.ok) throw Error(result.error.message);
-      setConfiguration(result.value.configuration);
-      setStatus("已保存上传授权");
+      onSaved();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "保存未完成");
     } finally {
       setBusy(false);
+      onBusy(false);
     }
   };
 
@@ -100,7 +104,6 @@ export default function FanqieUploadAuthorization({ accountId, artistCredits }: 
       <label className="inline-check"><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} />允许上传已核对且有权发布的作品。合同由本人确认。</label>
       <button type="submit" disabled={busy || !canSave}>{busy ? "保存中…" : "保存上传授权"}</button>
     </fieldset>
-    {status && <p role="status">{status}</p>}
     {error && <p role="alert">{error}</p>}
   </form>;
 }

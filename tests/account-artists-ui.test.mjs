@@ -45,7 +45,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   const loginStates = new Map([[first.id, "valid"], [second.id, "expired"]]);
   await call("platformConfig.setAccount", { target: "fanqie", accountId: second.id, expectedRevision: 0 });
   await call("downloadArchive.setAccount", { accountId: second.id, expectedRevision: 0 });
-  const uploadSettings = new Map();
+  const uploadCalls = [];
   const addArtist = (singer, accountId) => call("accountLocalArtist.save", {
     defaults: baseDefaults,
     profile: { lyricist: "词作者甲", composer: "曲作者乙", singer, contractMode: "non_exclusive" },
@@ -54,9 +54,6 @@ test("account management scopes the artist roster and edits it in a right panel"
   });
   await addArtist("素素的歌手", first.id);
   const secondArtist = await addArtist("另一位歌手", second.id);
-  const retainedCredits = { [secondArtist.id]: { lyricist: "原词作者", composer: "原曲作者", singer: "原歌手" } };
-  uploadSettings.set(second.id, { version: 1, authors: retainedCredits[secondArtist.id], artistAuthors: retainedCredits,
-    publicationConsent: true, useWorkMaterials: true });
   const legacy = await addArtist("未关联的旧艺人");
   const puleArtist = await addArtist("谱乐原有艺人", pule.id);
 
@@ -64,9 +61,9 @@ test("account management scopes the artist roster and edits it in a right panel"
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1663, height: 900 } });
   page.setDefaultTimeout(4500);
-  await page.exposeFunction("fanqieFixtureUpload", (action, { accountId, ...input }) => {
-    if (action === "saveConfiguration") uploadSettings.set(accountId, input);
-    return { ok: true, value: { configuration: uploadSettings.get(accountId) ?? null } };
+  await page.exposeFunction("fanqieFixtureUpload", (action, input) => {
+    uploadCalls.push({ action, input });
+    return { ok: true, value: { configuration: null } };
   });
   await page.exposeFunction("artistFixtureCredentialStatus", ({ profileId }) => {
     const configured = profileId === avatarProfiles[1].id;
@@ -137,20 +134,22 @@ test("account management scopes the artist roster and edits it in a right panel"
   await expect(roster.getByText("另一位歌手", { exact: true })).toHaveCount(0);
   await expect(roster.getByText("未关联的旧艺人", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "平台配置", exact: true })).toHaveCount(0);
-  const openUploadAuthorization = () => page.getByText("番茄上传授权", { exact: true }).click();
-  const saveUploadAuthorization = page.getByRole("button", { name: "保存上传授权", exact: true });
-  await openUploadAuthorization();
-  await expect(page.getByLabel("备用歌手")).toHaveValue("素素的歌手");
-  await expect(saveUploadAuthorization).toBeDisabled();
-  await page.getByRole("checkbox", { name: /允许上传已核对/ }).check();
-  await saveUploadAuthorization.click();
-  await expect(page.getByText("已保存上传授权", { exact: true })).toBeVisible();
-  expect(uploadSettings.get(first.id).authorizationPreference.confirmContractManually).toBe(true);
-  await openUploadAuthorization();
+  await expect(page.getByText("番茄上传授权", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "同步官网资料", exact: true })).toBeVisible();
 
   await roster.getByRole("button", { name: "编辑 素素的歌手" }).click();
   const editor = drawer.getByRole("form", { name: /编辑艺人信息/ });
   await expect(editor).toBeVisible();
+  const generateCover = editor.getByRole("combobox", { name: "是否生成封面" });
+  await expect(generateCover).toHaveValue("true");
+  await expect(editor.locator('input[type="file"]')).toHaveCount(1);
+  await generateCover.selectOption("false");
+  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await expect(editor.getByRole("alert")).toContainText("请先填写封面分辨率");
+  await editor.getByRole("textbox", { name: "封面分辨率", exact: true }).fill("1024 × 1024");
+  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await expect(editor.getByRole("alert")).toContainText("请选择与封面分辨率一致的静态封面");
+  await generateCover.selectOption("true");
   const musicType = editor.getByRole("combobox", { name: "音乐类型", exact: true });
   await expect(musicType.locator("option")).toHaveText(["原创", "翻唱"]);
   await expect(musicType).toHaveValue("original");
@@ -245,14 +244,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   await accountList.getByRole("button", { name: "其他账号", exact: true }).click();
   await expect(roster.getByText("另一位歌手", { exact: true })).toBeVisible();
   await expect(roster.getByText("素素的歌手（副本）", { exact: true })).toHaveCount(0);
-  await openUploadAuthorization();
-  await expect(page.getByLabel("备用歌手")).toHaveValue("原歌手");
-  await page.getByLabel("账号签约偏好").selectOption("nonexclusive");
-  await saveUploadAuthorization.click();
-  await expect(page.getByText("已保存上传授权", { exact: true })).toBeVisible();
-  expect(uploadSettings.get(second.id).artistAuthors).toEqual(retainedCredits);
-  expect(uploadSettings.get(first.id).authors.singer).toBe("素素的歌手");
-  await openUploadAuthorization();
+  await expect(page.getByText("番茄上传授权", { exact: true })).toHaveCount(0);
 
   await roster.getByRole("button", { name: "关联已有艺人", exact: true }).click();
   await drawer.getByRole("button", { name: "关联 未关联的旧艺人", exact: true }).click();
@@ -359,12 +351,17 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect(studio.get("accountLocalArtists", secondArtist.id).accountId).toBeUndefined();
   expect(studio.get("artists", secondArtist.id).accountId).toBeUndefined();
   expect((await call("platformConfig.list")).find(row => row.target === "fanqie").accountId).toBeNull();
+  expect(uploadCalls).toEqual([]);
   expect((await call("downloadArchive.read")).accountId).toBeNull();
 });
 
 test("Qishui lists style names and edits or creates templates in a right-side dialog without artist management", async t => {
   const qishui = { id: randomUUID(), name: "汽水原账号", provider: "qishui" };
   const otherQishui = { id: randomUUID(), name: "汽水另一账号", provider: "qishui" };
+  const miaoxiang = { id: randomUUID(), name: "妙响账号", provider: "miaoxiang" };
+  const sunoCn = { id: randomUUID(), name: "苏诺之音账号", provider: "suno_cn" };
+  const suno = { id: randomUUID(), name: "Suno 账号", provider: "suno" };
+  const styleRequests = [];
   const templates = new Map([[qishui.id, [{ id: qishui.id, name: "原有模版", isDefault: true, settings: {
     accountId: qishui.id, promptTemplateId: null, songType: "instrumental", region: "china", artistLink: "none", voice: "male",
   } }]]]);
@@ -388,7 +385,10 @@ test("Qishui lists style names and edits or creates templates in a right-side di
   t.after(() => browser.close());
   const page = await browser.newPage();
   await page.exposeFunction("fixtureCall", (method, input) => {
-    if (method === "qishui.studio.styles.list") return templates.get(input.accountId) ?? [];
+    if (method === "qishui.studio.styles.list") {
+      styleRequests.push(input.accountId);
+      return templates.get(input.accountId) ?? [];
+    }
     if (method === "qishui.studio.styles.save") {
       const { accountId, templateId, name, ...settings } = input;
       const previous = templates.get(accountId) ?? [];
@@ -405,11 +405,28 @@ test("Qishui lists style names and edits or creates templates in a right-side di
   await page.addStyleTag({ content: outputFiles.find(file => file.path.endsWith(".css")).text });
   await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js")).text });
   await page.evaluate(({ accounts, artists }) => window.renderAccounts(accounts, artists), {
-    accounts: [qishui, otherQishui], artists: [{ id: randomUUID(), name: "汽水原有艺人", accountId: qishui.id }],
+    accounts: [qishui, otherQishui, miaoxiang, sunoCn, suno],
+    artists: [
+      { id: randomUUID(), name: "汽水原有艺人", accountId: qishui.id },
+      { id: randomUUID(), name: "苏诺之音原有艺人", accountId: sunoCn.id },
+    ],
   });
   const accountList = page.getByRole("region", { name: "平台账号列表" });
-  await accountList.getByRole("button", { name: qishui.name, exact: true }).click();
   const promptPanel = page.getByRole("region", { name: "风格模版", exact: true });
+  const artistPanel = page.getByRole("region", { name: "艺人信息", exact: true });
+  const platform = page.getByRole("combobox", { name: "账号平台" });
+  const session = page.getByRole("region", { name: "账号会话" });
+  for (const account of [miaoxiang, sunoCn]) {
+    await platform.selectOption(account.provider);
+    await expect(session.getByRole("heading")).toHaveText(account.name);
+    await expect(session.getByRole("button", { name: "打开专属登录窗口" })).toBeEnabled();
+    await expect(promptPanel).toHaveCount(0);
+    await expect(artistPanel).toHaveCount(0);
+  }
+  await platform.selectOption(suno.provider);
+  await expect(artistPanel).toBeVisible();
+  await platform.selectOption(qishui.provider);
+  await accountList.getByRole("button", { name: qishui.name, exact: true }).click();
   await expect(page.getByRole("region", { name: "艺人信息", exact: true })).toHaveCount(0);
   await expect(page.getByText("管理艺人", { exact: true })).toHaveCount(0);
   await expect(page.getByText("汽水原有艺人", { exact: true })).toHaveCount(0);
@@ -439,4 +456,5 @@ test("Qishui lists style names and edits or creates templates in a right-side di
   await accountList.getByRole("button", { name: qishui.name, exact: true }).click();
   await edit.click();
   await expect(region).toHaveValue("mainland");
+  expect(styleRequests).not.toContain(miaoxiang.id);
 });

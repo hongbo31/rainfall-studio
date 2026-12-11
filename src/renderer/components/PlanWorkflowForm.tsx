@@ -19,7 +19,8 @@ import {
   type PlanCenterPlan, type PlanCenterPlanInput, type PlanWorkflowGraph, type PlanWorkflowPublicationTarget,
 } from "../../shared/plan-center";
 import { isQishuiStudioWorkflow, localPublicationPlatform, qishuiStudioNode, qishuiStudioUsesLyrics, workflowProvider, workflowPublicationPlatforms, workflowSequence } from "../../shared/plan-workflow-graph";
-import { qishuiInstrumentalStyleSuffix, qishuiModels, qishuiPromptLimit, qishuiRegions, resolveQishuiPlanStyle, type QishuiStudioInput } from "../../shared/qishui";
+import { QishuiAiSongSchema, qishuiAiVideoModels, qishuiInstrumentalStyleSuffix, qishuiModels, qishuiPromptLimit, qishuiRegions,
+  resolveQishuiPlanStyle, type QishuiAiSongInput, type QishuiStudioInput } from "../../shared/qishui";
 import { useQishuiStyles } from "../use-qishui-styles";
 import { browserMusicProvider, browserMusicProviders, defaultWorkflowQishuiInputs, withoutWorkflowLyrics,
   workflowBrowserMusic, workflowLyricComposition, workflowLyricFields, workflowQishuiInputFields, workflowQishuiInputsComplete,
@@ -42,6 +43,46 @@ const modeLabels = { inspiration: "输入灵感", musician: "按艺人信息" };
 const defaultSchedule = { kind: "daily", localTime: "09:00" } as const;
 const musicInputLabels = { title: "歌名", alternateTitle: "B 版歌名（可选）", style: "音乐风格", lyrics: "歌词" } as const;
 const qishuiInputLabels = { title: "歌名一", alternateTitle: "歌名二", inspiration: "灵感", style: "风格描述", lyrics: "歌词" } as const;
+type AiNamedMaterial = QishuiAiSongInput["materials"]["characters"][number];
+const emptyAiNamedMaterial = (): AiNamedMaterial => ({ path: "", name: "" });
+const emptyAiSong = (): QishuiAiSongInput => ({ modelCategory: "auto", inspiration: "",
+  materials: { referenceImages: [], characters: [], scenes: [] } });
+
+function AiSongPathEntries({ label, paths, max, onChange }: {
+  label: string; paths: string[]; max: number; onChange: (paths: string[]) => void;
+}) {
+  return <fieldset className="plan-workflow-ai-materials" aria-label={label}>
+    <legend>{label} · 最多 {max} 项</legend>
+    {paths.map((path, index) => <div className="form-grid" key={index}>
+      <label>{label}地址 {index + 1}<input maxLength={32767} value={path} placeholder="文件或目录地址"
+        onChange={event => onChange(paths.map((item, at) => at === index ? event.target.value : item))} /></label>
+      <button type="button" disabled={paths.length === 1} onClick={() => onChange(paths.filter((_, at) => at !== index))}>删除{label} {index + 1}</button>
+    </div>)}
+    <button type="button" disabled={paths.length >= max} onClick={() => onChange([...paths, ""])}>添加{label}</button>
+  </fieldset>;
+}
+
+function AiSongNamedEntries({ label, entries, max, onChange }: {
+  label: string; entries: AiNamedMaterial[]; max: number; onChange: (entries: AiNamedMaterial[]) => void;
+}) {
+  const update = (index: number, field: keyof AiNamedMaterial, value: string) =>
+    onChange(entries.map((entry, at) => at === index ? { ...entry, [field]: value } : entry));
+  return <fieldset className="plan-workflow-ai-materials" aria-label={label}>
+    <legend>{label} · 最多 {max} 项</legend>
+    {entries.map((entry, index) => <div className="form-grid" key={index}>
+      <label>{label}地址 {index + 1}<input maxLength={32767} value={entry.path} placeholder="文件或目录地址"
+        onChange={event => update(index, "path", event.target.value)} /></label>
+      <label>{label}名称 {index + 1}<input maxLength={100} value={entry.name}
+        onChange={event => update(index, "name", event.target.value)} /></label>
+      <label>{label}描述 {index + 1}<textarea maxLength={2000} rows={2} value={entry.description ?? ""}
+        onChange={event => update(index, "description", event.target.value)} /></label>
+      {max > 1 && <button type="button" disabled={entries.length === 1}
+        onClick={() => onChange(entries.filter((_, at) => at !== index))}>删除{label} {index + 1}</button>}
+    </div>)}
+    {max > 1 && <button type="button" disabled={entries.length >= max}
+      onClick={() => onChange([...entries, emptyAiNamedMaterial()])}>添加{label}</button>}
+  </fieldset>;
+}
 const musicInputLabel = (field: keyof typeof musicInputLabels, textMode = false) =>
   field === "style" && textMode ? "音乐风格 / 文生灵感来源" : musicInputLabels[field];
 type ProfileIds = Partial<Record<GenerationRole, string | null>>;
@@ -158,8 +199,10 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
     const account = (data.accounts as PlatformAccount[] | undefined)?.find(account => account.id === plan.workflow?.accountId);
     return <ReadonlyFields values={{
       发布平台: names.qishui, 发布账号: account?.name, 歌曲类型: songType,
-      创作模式: qishuiStudio.creationMode === "professional" ? "专业模式" : "灵感创作",
-      模型: qishuiStudio.model ?? "沿用官网选择",
+      写歌模式: qishuiStudio.writingMode === "ai" ? "AI 写歌" : "经典创作模式",
+      ...(qishuiStudio.writingMode === "ai" ? {} : {
+        创作模式: qishuiStudio.creationMode === "professional" ? "专业模式" : "灵感创作" }),
+      模型: qishuiStudio.writingMode === "ai" ? qishuiStudio.aiSong?.model ?? "自动" : qishuiStudio.model ?? "沿用官网选择",
       发行范围: qishuiStudioSnapshot && qishuiRegions[qishuiStudioSnapshot.region],
       风格模版: qishuiStudioSnapshot?.styleTemplateName ?? qishuiStudioSnapshot?.prompt?.name,
     }} />;
@@ -269,9 +312,15 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     const localPlatform = localPublicationPlatform(initial?.workflow?.graph);
     return localPlatform ? `publish:${localPlatform}` : isQishuiStudioWorkflow(initial?.workflow?.graph) ? qishuiStudioNode : "";
   });
-  const [qishuiDraft, setQishuiDraft] = useState<Omit<QishuiStudioInput, "accountId" | "requestId"> & { promptTemplateId?: string; styleTemplateId?: string }>(
-    initial?.workflow?.qishuiStudio ?? { creationMode: "inspiration", inspiration: "", style: "", lyrics: "",
-      exportMode: "mixing-mastering", masteringStyle: "standard", publication: { platform: "qishui" } });
+  const [qishuiDraft, setQishuiDraft] = useState<Omit<QishuiStudioInput, "accountId" | "requestId"> & { promptTemplateId?: string; styleTemplateId?: string }>(() => {
+    const saved = initial?.workflow?.qishuiStudio;
+    return { writingMode: "classic", creationMode: "inspiration", inspiration: "", style: "", lyrics: "",
+      exportMode: "mixing-mastering", masteringStyle: "standard", ...saved,
+      publication: saved?.publication ?? { platform: "qishui" } };
+  });
+  const qishuiWritingMode = qishuiDraft.writingMode ?? "classic";
+  const aiSong = qishuiDraft.aiSong ?? emptyAiSong();
+  const setAiSong = (next: QishuiAiSongInput) => setQishuiDraft(previous => ({ ...previous, aiSong: next }));
   const [qishuiInputs, setQishuiInputs] = useState<WorkflowQishuiInputs>(() =>
     initial?.workflow?.qishuiStudio?.inputs ??
     (qishuiStudioUsesLyrics(initial?.workflow?.graph) ? defaultWorkflowQishuiInputs : {}));
@@ -374,6 +423,11 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     qishuiPublicationAccountId, qishuiDraft.publication.platform === "fanqie" ? qishuiDraft.publication.artistId : "");
   const qishuiFanqieArtist = qishuiFanqieArtists.choices.find(row => row.id ===
     (qishuiDraft.publication.platform === "fanqie" ? qishuiDraft.publication.artistId : undefined));
+  const qishuiFanqieCover = qishuiFanqieArtist?.defaults as { generateCover?: boolean; coverAssetId?: string } | undefined;
+  const qishuiGeneratesCover = qishuiPublicationPlatform === "migu" ? qishuiMiguTemplate?.generateCover !== false
+    : qishuiPublicationPlatform === "fanqie" ? qishuiFanqieCover?.generateCover !== false : false;
+  const qishuiStaticCoverAssetId = qishuiPublicationPlatform === "migu" ? qishuiMiguTemplate?.coverAssetId
+    : qishuiFanqieCover?.coverAssetId;
   const qishuiTargetStyles = useQishuiStyles(qishuiStudio && qishuiPublicationPlatform === "qishui"
     ? qishuiPublicationAccountId : undefined);
   const qishuiTargetStyle = resolveQishuiPlanStyle(qishuiTargetStyles.value ?? [], {
@@ -550,7 +604,9 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const writesLyrics = workflowLyricComposition(instrumental ? "instrumental" : "vocal", qishuiSetup
     ? { qishuiStudio: { creationMode: qishuiDraft.creationMode, inputs: availableQishuiInputs } }
     : { browserMusic: browser }) === "vocal";
-  const qishuiInputReady = studioWithLyrics
+  const qishuiInputReady = qishuiWritingMode === "ai"
+    ? QishuiAiSongSchema.safeParse(qishuiDraft.aiSong).success && !!qishuiDraft.titleA?.trim() && !!qishuiDraft.titleB?.trim()
+    : studioWithLyrics
     ? workflowQishuiInputsComplete(availableQishuiInputs, qishuiDraft.creationMode, instrumental)
     : qishuiAdvanced
       ? qishuiDraft.style.trim().length <= qishuiStyleLimit && !!qishuiDraft.style.trim() &&
@@ -560,10 +616,11 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     : qishuiPublicationPlatform === "fanqie" ? !!qishuiFanqieArtist && qishuiFanqieArtists.verified
       : qishuiPublicationPlatform === "qishui" ? !!qishuiTargetStyle : false;
   const qishuiCoverReady = !["migu", "fanqie"].includes(qishuiPublicationPlatform) ||
-    !!qishuiImageProfile && !!qishuiImageCredential.status?.configured && !!qishuiImageModelId;
+    (qishuiGeneratesCover ? !!qishuiImageProfile && !!qishuiImageCredential.status?.configured && !!qishuiImageModelId
+      : !!qishuiStaticCoverAssetId);
   const validQishui = title.trim() && completeGraph && !!qishuiAccountId && !!qishuiTargetSongType &&
     (instrumental || qishuiTargetVoice === "male" || qishuiTargetVoice === "female") && qishuiPublicationReady && qishuiPublicationGraphMatches &&
-    qishuiCoverReady && (qishuiDraft.creationMode !== "professional" || qishuiDraft.style.trim().length <= qishuiStyleLimit) &&
+    qishuiCoverReady && (qishuiWritingMode === "ai" || qishuiDraft.creationMode !== "professional" || qishuiDraft.style.trim().length <= qishuiStyleLimit) &&
      qishuiInputReady && validCount && (qishuiDraft.publication.platform !== "qishui" || !!qishuiTargetStyle) &&
     (!studioWithLyrics || qishuiPrompt && (useDoubao ? validDoubao : selected("text", textProfiles)));
   const valid = qishuiStudio ? !!validQishui : !!(title.trim() && completeGraph && !incompatiblePublication && !refreshingMiguSource &&
@@ -599,6 +656,14 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       return;
     }
     if (isQishuiStudioWorkflow(next) && !qishuiStudio) {
+      // The basics fields keep the user's publication choice until this node is added.
+      // Carry that choice into the studio draft, which owns the fields and saved target afterward.
+      if (platform === "fanqie") setQishuiDraft(previous => ({ ...previous,
+        publication: { platform: "fanqie", accountId: fallbackAccountId, artistId: "" },
+      }));
+      else if (platform === "migu") setQishuiDraft(previous => ({ ...previous,
+        publication: { platform: "migu", accountId: miguChoice.accountId, templateId: miguChoice.miguTemplateId ?? "" },
+      }));
       setQishuiAccountId(previous => previous || qishuiGeneratorAccounts.find(account => account.provider === "miaoxiang")?.id || qishuiGeneratorAccounts[0]?.id || "");
       setSelectedNode(qishuiStudioNode);
       return;
@@ -643,21 +708,24 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               : platform === "fanqie" ? { platform, accountId: qishuiPublicationAccountId, ...(fanqieBatch.success ? { fanqieBatch: fanqieBatch.data } : {}) }
                 : { platform, accountId: qishuiPublicationAccountId }) } : {}),
           ...(useDoubao && { doubaoLyrics: doubaoOptions }),
-          qishuiStudio: { creationMode: qishuiDraft.creationMode, model: qishuiDraft.model,
+          qishuiStudio: { writingMode: qishuiWritingMode, ...(qishuiWritingMode === "ai" ? { aiSong } : {}),
+            creationMode: qishuiDraft.creationMode, model: qishuiWritingMode === "classic" ? qishuiDraft.model : undefined,
             exportMode: qishuiDraft.exportMode, masteringStyle: qishuiDraft.masteringStyle,
             publication: qishuiDraft.publication,
-            titleA: studioWithLyrics ? undefined : qishuiDraft.titleA?.trim(),
-            titleB: studioWithLyrics ? undefined : qishuiDraft.titleB?.trim(),
+            titleA: studioWithLyrics && qishuiWritingMode === "classic" ? undefined : qishuiDraft.titleA?.trim(),
+            titleB: studioWithLyrics && qishuiWritingMode === "classic" ? undefined : qishuiDraft.titleB?.trim(),
             songType: qishuiTargetSongType,
             voice: qishuiTargetVoice,
-            ...(qishuiCoverReady && qishuiImageProfile && qishuiImageModelId && ["migu", "fanqie"].includes(qishuiPublicationPlatform)
+            ...(qishuiCoverReady && qishuiGeneratesCover && qishuiImageProfile && qishuiImageModelId && ["migu", "fanqie"].includes(qishuiPublicationPlatform)
               ? { coverImage: { profileId: qishuiImageProfile.id, expectedRevision: qishuiImageProfile.revision,
                 providerId: qishuiImageProfile.providerId as ImageApiProviderId, modelId: qishuiImageModelId } } : {}),
-            inspiration: qishuiAdvanced || studioWithLyrics ? "" : qishuiDraft.inspiration,
-            style: qishuiAdvanced && !studioWithLyrics ? qishuiDraft.style : "",
-            lyrics: qishuiAdvanced && !instrumental && !studioWithLyrics ? qishuiDraft.lyrics : "",
-            inputs: studioWithLyrics ? Object.fromEntries(qishuiInputFields.map(field => [field, availableQishuiInputs[field]])) : undefined,
-            promptTemplateId: qishuiPromptId ?? undefined, styleTemplateId: qishuiTargetStyle?.isDefault ? undefined : qishuiTargetStyle?.id },
+            inspiration: qishuiWritingMode === "ai" || qishuiAdvanced || studioWithLyrics ? "" : qishuiDraft.inspiration,
+            style: qishuiWritingMode === "classic" && qishuiAdvanced && !studioWithLyrics ? qishuiDraft.style : "",
+            lyrics: qishuiWritingMode === "classic" && qishuiAdvanced && !instrumental && !studioWithLyrics ? qishuiDraft.lyrics : "",
+            inputs: qishuiWritingMode === "classic" && studioWithLyrics
+              ? Object.fromEntries(qishuiInputFields.map(field => [field, availableQishuiInputs[field]])) : undefined,
+            promptTemplateId: qishuiPublicationPlatform === "qishui" ? undefined : qishuiPromptId ?? undefined,
+            styleTemplateId: qishuiTargetStyle?.isDefault ? undefined : qishuiTargetStyle?.id },
           mode: "musician", inspiration: "", maxRewrites: 0 },
         material: { source: "workflow" }, outputs: { lyrics: studioWithLyrics, cover: false, music: true },
         ...(studioWithLyrics && (textId || useDoubao) ? { routing: { text: useDoubao ? { source: "default" } : { source: "override", profileId: textId },
@@ -947,7 +1015,12 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               人声: qishuiTargetSongType === "instrumental" ? "无" : qishuiTargetVoice === "male" ? "男声" : qishuiTargetVoice === "female" ? "女声" : "未配置",
               A名称: qishuiMiguTemplate?.aName, B名称: qishuiMiguTemplate?.bName,
             }} />}
-            <label>创作模式<select value={qishuiDraft.creationMode} onChange={event => setQishuiDraft({
+            <label>写歌模式<select aria-label="妙响写歌模式" value={qishuiWritingMode} onChange={event => setQishuiDraft(previous => ({
+              ...previous, writingMode: event.target.value === "ai" ? "ai" : "classic",
+              aiSong: previous.aiSong ?? emptyAiSong() }))}>
+              <option value="classic">经典创作模式</option><option value="ai">AI 写歌</option>
+            </select></label>
+            {qishuiWritingMode === "classic" ? <><label>创作模式<select value={qishuiDraft.creationMode} onChange={event => setQishuiDraft({
               ...qishuiDraft, creationMode: event.target.value === "professional" ? "professional" : "inspiration" })}>
               <option value="inspiration">灵感创作</option><option value="professional">专业模式</option>
             </select></label>
@@ -955,7 +1028,77 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               ...qishuiDraft, model: qishuiModels.find(model => model === event.target.value) })}>
               <option value="">沿用官网选择</option>
               {qishuiModels.map(model => <option key={model}>{model}</option>)}
-            </select></label>
+            </select></label></> : <>
+              <label>选择模型<select aria-label="妙响 AI 模型类别" value={aiSong.modelCategory} onChange={event => setAiSong({
+                ...aiSong, modelCategory: event.target.value === "music" ? "music" : event.target.value === "video" ? "video" : "auto",
+                model: undefined })}>
+                <option value="auto">自动</option><option value="music">音乐</option><option value="video">视频</option>
+              </select></label>
+              {aiSong.modelCategory !== "auto" && <label>模型<select aria-label="妙响 AI 具体模型" value={aiSong.model ?? ""}
+                onChange={event => setAiSong({ ...aiSong, model: event.target.value || undefined })}>
+                <option value="">选择模型</option>
+                {(aiSong.modelCategory === "music" ? qishuiModels : qishuiAiVideoModels).map(model =>
+                  <option key={model} value={model}>{model}</option>)}
+              </select></label>}
+              <details>
+                <summary>从素材库增加 · {Object.values(aiSong.materials).filter(value =>
+                  Array.isArray(value) ? value.length > 0 : !!value).length || "无"}</summary>
+                <fieldset className="plan-workflow-ai-materials" aria-label="从素材库增加">
+                  <div className="button-row">
+                    <label className="check"><input type="checkbox" checked={!aiSong.materials.referenceImages.length &&
+                      !aiSong.materials.audio && !aiSong.materials.characters.length && !aiSong.materials.scenes.length && !aiSong.materials.style}
+                      onChange={() => setAiSong({ ...aiSong, materials: { referenceImages: [], characters: [], scenes: [] } })} />无</label>
+                    <label className="check"><input type="checkbox" checked={!!aiSong.materials.referenceImages.length}
+                      onChange={event => setAiSong({ ...aiSong, materials: { ...aiSong.materials,
+                        referenceImages: event.target.checked ? [""] : [] } })} />参考图</label>
+                    <label className="check"><input type="checkbox" checked={!!aiSong.materials.audio}
+                      onChange={event => setAiSong({ ...aiSong, materials: { ...aiSong.materials,
+                        audio: event.target.checked ? { path: "", range: "full" } : undefined } })} />音频</label>
+                    <label className="check"><input type="checkbox" checked={!!aiSong.materials.characters.length}
+                      onChange={event => setAiSong({ ...aiSong, materials: { ...aiSong.materials,
+                        characters: event.target.checked ? [emptyAiNamedMaterial()] : [] } })} />角色</label>
+                    <label className="check"><input type="checkbox" checked={!!aiSong.materials.scenes.length}
+                      onChange={event => setAiSong({ ...aiSong, materials: { ...aiSong.materials,
+                        scenes: event.target.checked ? [emptyAiNamedMaterial()] : [] } })} />场景</label>
+                    <label className="check"><input type="checkbox" checked={!!aiSong.materials.style}
+                      onChange={event => setAiSong({ ...aiSong, materials: { ...aiSong.materials,
+                        style: event.target.checked ? emptyAiNamedMaterial() : undefined } })} />风格</label>
+                  </div>
+                  {!!aiSong.materials.referenceImages.length && <AiSongPathEntries label="参考图" max={30}
+                    paths={aiSong.materials.referenceImages} onChange={referenceImages => setAiSong({ ...aiSong,
+                      materials: { ...aiSong.materials, referenceImages } })} />}
+                  {aiSong.materials.audio && <div className="form-grid">
+                    <label>音频地址<input maxLength={32767} value={aiSong.materials.audio.path} placeholder="文件或目录地址"
+                      onChange={event => setAiSong({ ...aiSong, materials: { ...aiSong.materials,
+                        audio: { ...aiSong.materials.audio!, path: event.target.value } } })} /></label>
+                    <label>音频选择范围<select aria-label="音频选择范围" value={aiSong.materials.audio.range}
+                      onChange={event => setAiSong({ ...aiSong, materials: { ...aiSong.materials,
+                        audio: { ...aiSong.materials.audio!, range: event.target.value as NonNullable<QishuiAiSongInput["materials"]["audio"]>["range"] } } })}>
+                      <option value="full">全曲</option><option value="highlight1">高光片段 1</option>
+                      <option value="highlight2">高光片段 2</option><option value="highlight3">高光片段 3</option>
+                    </select></label>
+                  </div>}
+                  {!!aiSong.materials.characters.length && <AiSongNamedEntries label="角色" max={20}
+                    entries={aiSong.materials.characters} onChange={characters => setAiSong({ ...aiSong,
+                      materials: { ...aiSong.materials, characters } })} />}
+                  {!!aiSong.materials.scenes.length && <AiSongNamedEntries label="场景" max={30}
+                    entries={aiSong.materials.scenes} onChange={scenes => setAiSong({ ...aiSong,
+                      materials: { ...aiSong.materials, scenes } })} />}
+                  {aiSong.materials.style && <AiSongNamedEntries label="风格" max={1}
+                    entries={[aiSong.materials.style]} onChange={entries => setAiSong({ ...aiSong,
+                      materials: { ...aiSong.materials, style: entries[0] } })} />}
+                </fieldset>
+              </details>
+              <label>灵感创作<textarea aria-label="妙响 AI 灵感创作" maxLength={50000} rows={6} value={aiSong.inspiration}
+                onChange={event => setAiSong({ ...aiSong, inspiration: event.target.value })} /></label>
+              {studioWithLyrics && <p className="muted">有上游作词节点时，其结果会追加到灵感。</p>}
+              <div className="form-grid plan-workflow-models">
+                <label>歌名一<input required maxLength={80} value={qishuiDraft.titleA ?? ""}
+                  onChange={event => setQishuiDraft({ ...qishuiDraft, titleA: event.target.value })} /></label>
+                <label>歌名二<input required maxLength={80} value={qishuiDraft.titleB ?? ""}
+                  onChange={event => setQishuiDraft({ ...qishuiDraft, titleB: event.target.value })} /></label>
+              </div>
+            </>}
             <label>选择模式<select aria-label="妙响导出模式" value={qishuiDraft.exportMode} onChange={event => setQishuiDraft({
               ...qishuiDraft, exportMode: event.target.value === "ai-mastering" ? "ai-mastering" : "mixing-mastering" })}>
               <option value="mixing-mastering">智能混音 &amp; 母带</option><option value="ai-mastering">智能母带</option>
@@ -964,7 +1107,10 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               ...qishuiDraft, masteringStyle: event.target.value as QishuiStudioInput["masteringStyle"] })}>
               <option value="standard">标准</option><option value="powerful">强劲</option><option value="warm">温暖</option>
             </select></label>
-            {qishuiPublicationPlatform !== "qishui" && <>
+            {qishuiPublicationPlatform !== "qishui" && !qishuiGeneratesCover && !!qishuiPublicationReady &&
+              (qishuiStaticCoverAssetId ? <p role="status">使用发布模板中的封面</p>
+                : <p role="alert">请先在发布模板中上传封面。</p>)}
+            {qishuiPublicationPlatform !== "qishui" && qishuiGeneratesCover && <>
               <label>封面图像服务<select aria-label="妙响封面图像服务" value={imageProviderId ?? ""} onChange={event => {
                 const providerId = event.target.value as ImageApiProviderId;
                 const providerProfiles = imageCredentialProfiles(profiles, providerId, defaults.image);
@@ -998,7 +1144,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               {!qishuiImageCredential.checking && !qishuiImageCredential.status?.configured &&
                 <p role="alert">{qishuiImageCredential.error ?? "请先在配置中心保存所选图像服务的 API Key。"}</p>}
             </>}
-            {qishuiUpstream ? <>
+            {qishuiWritingMode === "classic" && (qishuiUpstream ? <>
               <p className="muted">上游节点 · {titleOf(qishuiUpstream)}</p>
               <div className="form-grid plan-workflow-models">
                 {qishuiInputFields.map(field => <label key={field}>{qishuiInputLabels[field]}
@@ -1029,7 +1175,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
                 <label>歌名二<input required maxLength={80} value={qishuiDraft.titleB ?? ""}
                   onChange={event => setQishuiDraft({ ...qishuiDraft, titleB: event.target.value })} /></label>
               </div>
-            </>}
+            </>)}
           </>}
           {selectedNode.kind === "music" && selectedNode.id !== qishuiStudioNode && !browser &&
             renderProfile("music", `${selectedNode.label} 音乐 API`, musicProfiles)}

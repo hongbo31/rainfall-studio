@@ -283,21 +283,88 @@ test("命名排除最近500首的两个歌名，且不会覆盖并行任务刚�
   assert.equal(done.versions[0].alternateTitle, "画梦成笺");
 });
 
-test("可用歌名保留，非法 Windows 文件名或超长歌名只重取命名阶段", t => {
+test("三次重新作词仍取不到有效歌名时保留最后一稿，并可手动补名", t => {
   const f = setup(t, "直接原创。");
   const start = f.input({ mode: "inspiration", artistId: null });
   f.service.start(start);
-  f.record(f.service.claim(start.id), { style });
-  for (const title of ["COM1", "夜".repeat(41), "《🎵！？》"]) {
-    const result = f.record(f.service.claim(start.id), { title, alternateTitle: "灯火长夜" });
-    assert.equal(result.phase, "title");
-    assert.equal(result.versions.length, 0);
+  let service = f.service;
+  for (let round = 0; round <= 3; round++) {
+    const request = service.claim(start.id);
+    assert.equal(request.phase, "generate");
+    assert.equal(request.revisionId, null);
+    f.record(request, { style: `${style} ${round}` }, {}, service);
+    for (const title of ["COM1", "夜".repeat(41), "《🎵！？》"]) {
+      const naming = service.claim(start.id);
+      assert.equal(naming.phase, "title");
+      const result = f.record(naming, { title, alternateTitle: "灯火长夜" }, {}, service);
+      assert.equal(result.versions.length, 0);
+    }
+    service = new LyricWritingService(f.repo, f.clock);
   }
-  assert.equal(f.service.read(start.id).reason, "LYRIC_TITLE_DUPLICATE_EXHAUSTED");
-  const resumed = f.service.retryTitle({ id: start.id, consent: true });
+  const blocked = service.read(start.id);
+  assert.equal(blocked.reason, "LYRIC_TITLE_DUPLICATE_EXHAUSTED");
+  assert.equal(blocked.state, "blocked");
+  assert.equal(blocked.draft.style, `${style} 3`);
+  assert.equal(blocked.requestLogs.filter(log => log.phase === "generate").length, 4);
+  assert.deepEqual(service.ready(), []);
+  const resumed = service.retryTitle({ id: start.id, consent: true });
   assert.equal(resumed.state, "ready");
-  const done = f.record(f.service.claim(start.id), { title: "后巷来信" });
+  const done = f.record(service.claim(start.id), { title: "后巷来信" }, {}, service);
   assert.equal(done.versions[0].alternateTitle, "灯火长夜");
+});
+
+test("补名耗尽后以冻结的提示词引擎重作词，使用新稿和新歌名推进", t => {
+  const f = setup(t);
+  const input = f.input();
+  f.service.start(input);
+  f.record(f.service.claim(input.id), { lyrics: initial, style, referenceTitles: ["首轮蓝本"] });
+  f.record(f.service.claim(input.id), { analysis: "", lyrics: optimized, score: 88 });
+  for (let attempt = 0; attempt < 3; attempt++)
+    f.record(f.service.claim(input.id), { title: "首轮蓝本", alternateTitle: "旧稿留名" });
+  const pending = f.service.read(input.id);
+  assert.equal(pending.state, "ready");
+  assert.equal(pending.phase, "generate");
+  assert.equal(pending.draft.lyrics, optimized);
+  const newTemplate = "别的提示词引擎内容";
+  f.repo.save("promptTemplates", { id: f.engine.slice(9), name: "改后的模板", content: newTemplate, revision: 2 });
+  const generate = f.service.claim(input.id);
+  assert.equal(generate.jobId, input.id);
+  assert.equal(generate.profileId, input.profileId);
+  assert.ok(generate.messages[1].content.startsWith(f.template + "\n\n"));
+  assert.ok(generate.messages[1].content.includes(input.inspiration));
+  assert.ok(!generate.messages[1].content.includes(newTemplate));
+  assert.ok(exclusions(generate, referenceHeading).includes("首轮蓝本"));
+
+  const fresh = "[Verse 1]\n石桥上遇见远归的你\n";
+  f.record(generate, { style, lyrics: fresh, referenceTitles: ["新稿蓝本"] });
+  f.record(f.service.claim(input.id), { analysis: "", lyrics: fresh, score: 92 });
+  const done = f.record(f.service.claim(input.id), { title: "石桥相见", alternateTitle: "归程晴好" });
+  assert.equal(done.state, "complete");
+  assert.equal(done.versions[0].lyrics, fresh);
+  assert.equal(done.versions[0].alternateTitle, "归程晴好");
+  assert.deepEqual(f.history.recent(f.engine), ["首轮蓝本", "新稿蓝本"]);
+});
+
+test("停止请求或额度不足都不会触发完整重作词", t => {
+  const f = setup(t, "直接原创。");
+  for (const shouldStop of [true, false]) {
+    const input = f.input({ mode: "inspiration", artistId: null });
+    f.service.start(input);
+    f.record(f.service.claim(input.id), { style });
+    for (let attempt = 0; attempt < 2; attempt++)
+      f.record(f.service.claim(input.id), { title: "同一歌名", alternateTitle: "同一歌名" });
+    const naming = f.service.claim(input.id);
+    if (shouldStop) f.service.stop(input.id);
+    else {
+      const job = f.repo.get("lyricJobs", input.id);
+      f.repo.save("lyricJobs", { ...job, budgetMicros: job.spentMicros + 50 });
+    }
+    const result = f.record(naming, { title: "同一歌名", alternateTitle: "同一歌名" });
+    assert.equal(result.state, shouldStop ? "stopped" : "blocked");
+    assert.equal(result.draft.style, style);
+    assert.equal(result.requestLogs.filter(log => log.phase === "generate").length, 1);
+    assert.deepEqual(f.service.ready(), []);
+  }
 });
 
 test("历史成稿仍可读，旧待发稿和新在途请求重启后不重发", t => {

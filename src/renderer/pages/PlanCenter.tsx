@@ -163,7 +163,7 @@ const lyricReviewFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyri
 const lyricTitleFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&lyricTitleRetryReasons.has(attempt.reason??'');
 const lyricResponseFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&!lyricReviewFailure(attempt)&&!lyricTitleFailure(attempt)&&!!attempt.externalTaskId&&canResumeLyricResponse(attempt.reason);
 function retryStageLabel(run:PlanCenterRun,attempt:PlanCenterStageAttempt){
- if(attempt.stage==='music_assets'&&workflowBrowserMusic(run.snapshot.workflow)?.provider==='suno_cn')return '重试下载原曲';
+ if(attempt.stage==='music_assets'&&workflowBrowserMusic(run.snapshot.workflow))return '重试下载原曲';
  const newLyricPipeline=attempt.result?.lyricPipelineVersion===1;
  if(lyricReviewFailure(attempt))return newLyricPipeline?'重试歌词优化和评分':'重试作词阶段';
  if(lyricTitleFailure(attempt)){
@@ -450,30 +450,35 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const showPublicationConsent=pagePlans.some(({plan})=>workflowPublicationPlatforms(plan.workflow?.graph).length>0);
  return <section className="plan-center" aria-label="计划中心">
   <div className="plan-heading"><h1>计划中心</h1><button className="primary" disabled={busy} onClick={()=>editWorkflow()}>＋ 新建计划</button></div>
-  <div className="plan-toolbar">
-   <input type="search" aria-label="搜索计划名称" placeholder="搜索计划名称" value={search} onChange={event=>{setSearch(event.target.value);setListPage(1);}}/>
-   <label className="plan-list-control">发布平台
-    <select value={platform??""} disabled={preferencesLoading} onChange={event=>{
-     const chosen=publicationPlatforms.find(option=>option.id===event.currentTarget.value)?.id??null;
-     savePreferences({platform:chosen});
-     setListPage(1);
-    }}>
-     <option value="">全部平台</option>
-     {publicationPlatforms.map(option=><option key={option.id} value={option.id}>{option.label}</option>)}
-    </select>
-   </label>
-   <HelpNote label="运行与停止">停止后续步骤后，已提交的外部请求仍会更新结果。</HelpNote>
-   {(showGenerationCost||showPublicationConsent)&&<span className="muted" id="plan-execution-notice">
-    {showGenerationCost&&'生成按服务计费。'}
-    {showPublicationConsent&&'执行发布计划即确认已核对发布权、AI 标注和歌词。'}
-   </span>}
+  <div className="plan-toolbar" role="search" aria-label="查询计划">
+   <div className="plan-toolbar-fields">
+    <div className="plan-search-field">
+     <span className="plan-search-icon" aria-hidden="true" />
+     <input type="search" aria-label="搜索计划名称" placeholder="搜索计划名称" value={search} onChange={event=>{setSearch(event.target.value);setListPage(1);}}/>
+    </div>
+    <label className="plan-toolbar-platform">发布平台
+     <select value={platform??""} disabled={preferencesLoading} onChange={event=>{
+      const chosen=publicationPlatforms.find(option=>option.id===event.currentTarget.value)?.id??null;
+      savePreferences({platform:chosen});
+      setListPage(1);
+     }}>
+      <option value="">全部平台</option>
+      {publicationPlatforms.map(option=><option key={option.id} value={option.id}>{option.label}</option>)}
+     </select>
+    </label>
+    <HelpNote label="运行与停止">停止后续步骤后，已提交的外部请求仍会更新结果。</HelpNote>
+   </div>
+   {(showGenerationCost||showPublicationConsent)&&<p className="plan-toolbar-notice" id="plan-execution-notice">
+    {showGenerationCost&&<span>生成按服务计费。</span>}
+    {showPublicationConsent&&<span>执行发布计划即确认已核对发布权、AI 标注和歌词。</span>}
+   </p>}
   </div>
   {!workflowEditor&&!editing&&!detail&&!retryConfirm&&!deleting&&errorNotice}
   {!detail&&selected&&runQuery.loading&&<p role="status"><LoadingIndicator label="正在读取执行结果…" /></p>}
   {!detail&&selected&&!!runQuery.error&&<p className="plan-error" role="alert">{message(errorCode(runQuery.error))}</p>}
   <div className="plan-table-frame">
    <table className="plan-table" aria-label="计划列表" aria-busy={listLoading}>
-    <thead><tr><th scope="col">名称</th><th scope="col">创建时间</th><th scope="col">执行结果</th><th scope="col">操作</th></tr></thead>
+    <thead><tr><th scope="col">名称</th><th scope="col">创建时间</th><th scope="col">最新执行时间</th><th scope="col">执行结果</th><th scope="col">操作</th></tr></thead>
     <tbody>
      {pagePlans.map(({plan,active:running,latest:recent,deleteBlocked:locked})=>{
       const latest=recent??running;
@@ -482,6 +487,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
       return <tr key={plan.id} id={`plan-${plan.id}`}>
        <th scope="row">{plan.title}</th>
        <td>{plan.createdAt?<time dateTime={plan.createdAt} title="北京时间">{formatTime(plan.createdAt)}</time>:'—'}</td>
+       <td>{latest?.createdAt?<time dateTime={latest.createdAt} title="北京时间">{formatTime(latest.createdAt)}</time>:'—'}</td>
        <td><span className={latest?`plan-run-status is-${latest.state}`:'plan-run-status'}>{latest?message(latest.state):'未执行'}</span></td>
        <td><div className="plan-row-actions">
         {running&&!blockedRun?stopButton(running,'停止'):<button type="button" disabled={busy}
@@ -497,7 +503,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
        </div></td>
       </tr>;
      })}
-     {pagePlans.length===0&&<tr><td colSpan={4} className="plan-table-empty" role="status">
+     {pagePlans.length===0&&<tr><td colSpan={5} className="plan-table-empty" role="status">
       {listLoading?<LoadingIndicator label="正在读取计划…" />:dashboard.value
        ?(search.trim()||platform?'未找到匹配的计划':'暂无计划')
        :<><span>计划列表读取失败</span> <button type="button" onClick={()=>void dashboard.refresh()}>重试</button></>}

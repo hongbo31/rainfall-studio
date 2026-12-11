@@ -48,6 +48,17 @@ test("Configuration Center reports a stalled update and continues observing the 
   const install = panel.getByRole("button", { name: "重启并更新", exact: true });
   await check.click();
   await expect(panel.getByRole("status")).toContainText("正在检查更新");
+  status = { ...initial, state: "downloading", pending: true, download: {
+    kind: "full", receivedBytes: 20_480, totalBytes: 102_400, bytesPerSecond: 10_240, idleSeconds: 0,
+  } };
+  await page.clock.runFor(1500);
+  await expect(panel.getByRole("progressbar", { name: "客户端下载进度" })).toHaveAttribute("value", "20480");
+  await expect(panel).toContainText("20 KB / 100 KB");
+  await expect(panel).toContainText("20.0%");
+  await expect(panel).toContainText("10 KB/s");
+  status = { ...status, download: { ...status.download, bytesPerSecond: 0, idleSeconds: 12 } };
+  await page.clock.runFor(1500);
+  await expect(panel).toContainText("12 秒未收到新数据");
   status = { ...initial, state: "error", failure: "download-timeout", pending: true };
   await page.clock.runFor(1500);
   await expect(panel.getByRole("status")).toContainText("新版下载等待超时");
@@ -55,9 +66,26 @@ test("Configuration Center reports a stalled update and continues observing the 
   await expect(check).toBeDisabled();
   await expect(install).toHaveCount(0);
 
+  status = { ...initial, state: "downloading", pending: true, download: {
+    kind: "full", receivedBytes: 102_400, totalBytes: 102_400, bytesPerSecond: 0, idleSeconds: 12,
+  } };
+  await page.clock.runFor(1500);
+  await expect(panel.getByRole("status")).toContainText("正在校验并准备安装");
+  await expect(panel).toContainText("100.0%");
+  await expect(panel.getByText("12 秒未收到新数据")).toHaveCount(0);
+  await expect(install).toHaveCount(0);
+
   status = { ...initial, state: "downloaded", releaseName: "1.0.1" };
   await page.clock.runFor(1500);
   await expect(panel.getByRole("status")).toContainText("1.0.1");
+  await expect(panel.getByRole("progressbar")).toHaveCount(0);
   await expect(install).toBeEnabled();
   assert.deepEqual([checks, installs], [1, 0]);
+
+  status = { ...initial, supported: false, state: "unsupported" };
+  await page.getByRole("tab", { name: "外观", exact: true }).click();
+  await page.getByRole("tab", { name: "客户端更新", exact: true }).click();
+  await expect(panel.getByRole("status")).toContainText("此运行方式不支持客户端内更新");
+  await expect(panel.getByRole("progressbar")).toHaveCount(0);
+  await expect(check).toBeDisabled();
 });

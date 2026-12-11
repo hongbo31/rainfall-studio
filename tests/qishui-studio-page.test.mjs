@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
@@ -11,7 +13,7 @@ const { outputFiles } = await build({
 });
 const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
-  prepareQishuiAuthorization, authorizeQishuiRelease, QishuiStudio,
+  prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady, QishuiStudio,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const origin = "https://music.douyin.com";
@@ -90,6 +92,7 @@ const release = title => `
     <label><input type="radio" name="home">不关联</label></div>
   <button onclick="document.querySelector('#agreement').hidden=false">发布歌曲</button>
   <div role="dialog" aria-label="歌曲授权确认" id="agreement" hidden>
+    <h5>歌曲授权确认</h5>
     <div id="douyin-music-modal-body">本次授权条款</div>
     <label><input type="checkbox" onchange="document.querySelector('#accept').disabled=!this.checked">我已阅读并理解<span>《汽水音乐合作平台授权协议》</span></label>
     <button id="accept" disabled onclick="location.href='/console/review'">同意授权</button>
@@ -114,6 +117,49 @@ async function setup(t, studioPage = studio, releasePage = release) {
     settings: { accountId, promptTemplateId: null, songType: "instrumental", region: "china", artistLink: "none", voice: "female" },
     guard: () => {} };
 }
+
+test("妙响经典模式等确认导出按钮挂载后才进入填写阶段", async t => {
+  const { page, guard } = await setup(t);
+  await page.evaluate(() => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.className = "exportModal-test";
+    dialog.innerHTML = '<div class="songNameSection-test"><input type="text"></div>';
+    document.body.append(dialog);
+    setTimeout(() => {
+      const confirm = document.createElement("button");
+      confirm.setAttribute("aria-label", "确认导出");
+      confirm.textContent = "确认导出";
+      confirm.disabled = true;
+      dialog.append(confirm);
+    }, 500);
+  });
+  const started = Date.now();
+  const confirm = await waitForQishuiExportDialogReady(page.locator('[role="dialog"][class*="exportModal"]'), guard);
+  assert.ok(Date.now() - started >= 500);
+  assert.equal(await confirm.isEnabled(), false, "required export fields may keep the button disabled until filled");
+  assert.equal(await page.locator('[class*="songNameSection"] input').inputValue(), "");
+});
+
+test("汽水点发布歌曲后三秒并等授权标题出现才交给协议流程", async t => {
+  const releasePage = title => release(title).replace("<h5>歌曲授权确认</h5>", "<h5 hidden>歌曲授权确认</h5>")
+    .replace('aria-label="歌曲授权确认"', "") + `<script>
+    document.querySelector('button').addEventListener('click', () => {
+      document.body.dataset.publishAt = String(performance.now());
+      setTimeout(() => { document.querySelector('#agreement h5').hidden = false; }, 3500);
+    });
+  </script>`;
+  const { page, settings, guard } = await setup(t, studio, releasePage);
+  const title = "等待授权标题";
+  await page.goto(origin + "/console/complete-publish?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  const elapsed = await page.evaluate(() => performance.now() - Number(document.body.dataset.publishAt));
+  assert.ok(elapsed >= 3_500, `authorization advanced after ${elapsed}ms`);
+  assert.equal(await page.locator("#agreement h5").isVisible(), true);
+  assert.equal(terms, "本次授权条款");
+  assert.equal(await page.getByRole("checkbox").isChecked(), false);
+});
 
 const semiModelMenu = studio.slice(0, studio.indexOf('  <button data-testid="model-select"')) + `
   <div data-testid="model-selection">
@@ -342,6 +388,47 @@ async function waitForRound(automation, accountId) {
   }
 }
 
+for (const platform of ["fanqie", "qishui"]) {
+  test(`妙响经典模式在歌曲生成后等五秒并确认本曲发行入口就绪（${platform}）`, async t => {
+    const loading = studio.replace('<button data-testid="create-song-button"',
+      '<button class="createBtnEnabled-test" style="background:green" data-testid="create-song-button"')
+      .replace('<a id="release"><span>发行全曲</span></a>',
+        '<button type="button" onclick="followup()">编辑器</button><a id="release"><span>发布全曲</span></a>')
+      .replace('    function generate() {', `    function followup() {
+      const release = document.querySelector('#release');
+      sessionStorage.setItem('followup', JSON.stringify({
+        ready: release.dataset.ready === 'true', title: document.querySelector('#detail-title').textContent,
+        candidateDelay: Number(sessionStorage.getItem('candidateDelay')),
+      }));
+    }
+    function generate() {`)
+      .replace("      setTimeout(() => {\n        for (const [row, title]", "      setTimeout(() => {\n        window.generatedAt = performance.now();\n        for (const [row, title]")
+      .replace("        document.querySelector('#details').hidden = false;", `        document.querySelector('#details').hidden = false;
+        sessionStorage.setItem('candidateDelay', String(performance.now() - window.generatedAt));
+        document.querySelector('#detail-title').textContent = '历史作品';
+        release.dataset.ready = 'false';
+        release.onclick = () => followup();
+        setTimeout(() => { document.querySelector('#detail-title').textContent = row.dataset.title; }, 450);
+        setTimeout(() => { release.dataset.ready = 'true'; }, 850);`);
+    const { page, input, settings, guard } = await setup(t, loading);
+    const automation = new QishuiStudio("", async () => {});
+    const runId = randomUUID();
+    automation.start({ ...input, titleA: "测试甲", titleB: "测试乙", publication: { platform } }, settings,
+      guard, async () => page, { runId, check: async () => {} }, undefined, undefined, async () => {});
+    try {
+      const signal = await page.waitForFunction(() => sessionStorage.getItem('followup'), undefined, { timeout: 18_000 })
+        .catch(error => { throw Error(`后续入口未触发，任务状态 ${JSON.stringify(automation.status(input.accountId))}`, { cause: error }); });
+      const observed = JSON.parse(await signal.jsonValue());
+      assert.equal(observed.ready, true);
+      assert.match(observed.title, /^新歌[甲乙]$/u);
+      assert.ok(observed.candidateDelay >= 5_000, `生成后仅等了 ${observed.candidateDelay}ms`);
+    } finally {
+      automation.stopPlan(runId);
+      await automation.closePlanPages(runId);
+    }
+  });
+}
+
 test("汽水同页发行后在原标签回到创作台，原标签被关闭时才补开", async t => {
   const { page, input, settings, guard } = await setup(t);
   const runId = randomUUID();
@@ -374,16 +461,71 @@ test("汽水同页发行后在原标签回到创作台，原标签被关闭时�
   assert.equal(context.pages().length, 0);
 });
 
+test("汽水等原生成队列清空后才提交并识别本轮作品", async t => {
+  const busy = studio.replace('<button data-testid="create-song-button"',
+    '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
+  const { page, input, settings, guard } = await setup(t, busy);
+  const creation = await prepareQishuiCreation(page, input, settings, guard);
+  await page.evaluate(() => {
+    const row = document.createElement("div");
+    row.dataset.libraryMaterialId = "390_391";
+    row.dataset.duration = "0";
+    row.textContent = "旧作品正在生成";
+    const progress = document.createElement("span");
+    progress.textContent = "0/2首歌曲生成中…";
+    document.querySelector("#assets").append(row, progress);
+    setTimeout(() => {
+      row.dataset.title = "上轮作品";
+      row.dataset.duration = "180000";
+      row.dataset.vid = "old-audio";
+      row.textContent = "上轮作品";
+      progress.remove();
+    }, 800);
+  });
+  let submitted = 0;
+  const waitStates = [];
+  const pair = await generateQishuiCandidate(page, creation, async () => {
+    assert.equal(await page.getByText("0/2首歌曲生成中…", { exact: true }).count(), 0);
+    submitted++;
+  }, true, undefined, waiting => waitStates.push(waiting));
+  assert.deepEqual(waitStates, [true, false]);
+  assert.equal(submitted, 1);
+  assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
+  assert.deepEqual(pair.map(item => item.id).sort(), ["401_402", "401_403"]);
+});
+
+test("汽水提交检查期间出现旧队列时停在点击前且等待可取消", async t => {
+  const styled = studio.replace('<button data-testid="create-song-button"',
+    '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
+  const { page, input, settings } = await setup(t, styled);
+  let stopped = false;
+  const creation = await prepareQishuiCreation(page, input, settings, () => {
+    if (stopped) throw Error("QISHUI_STUDIO_STOPPED");
+  });
+  let clickMarked = false;
+  await assert.rejects(generateQishuiCandidate(page, creation, () => page.evaluate(() => {
+    const progress = document.createElement("div");
+    progress.textContent = "0 / 2 首歌曲生成中…";
+    document.body.append(progress);
+  }), true, () => { clickMarked = true; }, waiting => { stopped = waiting; }),
+  { message: "QISHUI_STUDIO_STOPPED" });
+  assert.equal(clickMarked, false);
+  assert.equal(await page.locator("body").getAttribute("data-sent"), null);
+});
+
 test("汽水作品列表刷新时继续等待新生成的两首歌", async t => {
   const refreshing = studio.replace(
     "const a = addCard('401_402', '未命名歌曲', 0), b = addCard('401_403', '未命名歌曲', 0);",
     `const a = addCard('401_402', '未命名歌曲', 0), b = addCard('401_403', '未命名歌曲', 0);
       addCard('300_301', '滚动后出现的旧作品甲', 195000);
       addCard('300_302', '滚动后出现的旧作品乙', 190000);
-      const placeholder = addCard('loading-row', '未命名歌曲', 0);
+      const placeholder = document.createElement('div');
+      placeholder.textContent = '加载中';
+      document.querySelector('#assets').prepend(placeholder);
       setTimeout(() => placeholder.remove(), 180);
       b.hidden = true;
-      setTimeout(() => { b.hidden = false; }, 350);`);
+      setTimeout(() => { b.hidden = false; }, 350);`).replace('<button data-testid="create-song-button"',
+    '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
   const { page, input, settings, guard } = await setup(t, refreshing);
   const creation = await prepareQishuiCreation(page, input, settings, guard);
   let submitted = 0;
@@ -428,6 +570,86 @@ test("汽水提交后新出现生成失败通知时关闭提示并交给画布�
   assert.equal(await page.locator(".semi-notification-notice-error").count(), 0);
 });
 
+test("汽水明确拒绝生成时关闭控件不可用也保留拒绝结果", async t => {
+  const rejected = studio.replace("function generate() {", `function generate() {
+      document.body.dataset.sent = String(Number(document.body.dataset.sent || 0) + 1);
+      const toast = document.createElement('div');
+      toast.className = 'semi-notification-notice-error';
+      toast.innerHTML = '<div class="semi-notification-notice-title">歌曲生成失败</div>' +
+        '<div>描述暂不支持生成，请调整后重试</div>' +
+        '<button class="semi-notification-notice-icon-close" disabled>关闭</button>';
+      document.body.append(toast);
+      return;`).replace('<button data-testid="create-song-button"',
+      '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
+  const { page, input, settings, guard } = await setup(t, rejected);
+  const creation = await prepareQishuiCreation(page, input, settings, guard);
+  await assert.rejects(generateQishuiCandidate(page, creation, guard), { message: "QISHUI_GENERATION_RETRYABLE_REJECTION" });
+  assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
+});
+
+for (const refreshStatus of [200, 503]) test(
+  refreshStatus === 200 ? "汽水明确拒绝后刷新原页，再向画布报告可重跑"
+    : "汽水明确拒绝后刷新原页失败，保留已拒绝且暂停重跑", async t => {
+  const styled = studio.replace('<button data-testid="create-song-button"',
+    '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
+  const { page, input, settings, guard } = await setup(t, styled);
+  await page.getByTestId("create-song-button").evaluate(button => {
+    button.onclick = () => {
+      const toast = document.createElement("div");
+      toast.className = "semi-notification-notice-error";
+      toast.innerHTML = '<div class="semi-notification-notice-title">歌曲生成失败</div>' +
+        '<div>描述暂不支持生成，请调整后重试</div>';
+      document.body.append(toast);
+    };
+  });
+  const phases = [];
+  const repo = path.resolve(import.meta.dirname, "..");
+  const evidenceRoot = path.join(path.dirname(repo), path.basename(repo) + "-build", "qishui-rejection-test");
+  await mkdir(evidenceRoot, { recursive: true });
+  const automation = new QishuiStudio(evidenceRoot, async record => { phases.push(record.phase); });
+  const statesDuringReload = [];
+  await page.route(origin + "/studio/create", route => {
+    statesDuringReload.push(automation.status(input.accountId)?.state);
+    return route.fulfill({ status: refreshStatus, contentType: "text/html; charset=utf-8", body: styled });
+  });
+  const runId = randomUUID();
+  automation.start({ ...input, publication: { platform: "qishui" } }, settings, guard, async () => page,
+    { runId, check: async () => {} });
+  await waitForRound(automation, input.accountId);
+  const result = automation.status(input.accountId);
+  assert.equal(result.state, "failed");
+  assert.equal(result.reason, refreshStatus === 200 ? "QISHUI_GENERATION_RETRYABLE_REJECTION"
+    : "QISHUI_GENERATION_RETRY_REFRESH_FAILED");
+  assert.deepEqual(statesDuringReload, ["running"]);
+  assert.deepEqual(phases, ["generating"]);
+  assert.equal(await page.locator(".semi-notification-notice-error").count(), 0);
+  await automation.closePlanPages(runId);
+});
+
+test("汽水两首歌曲持续生成超过十五秒后出现失败提示仍重跑画布", async t => {
+  const rejected = studio.replace("function generate() {", `function generate() {
+      document.body.dataset.sent = String(Number(document.body.dataset.sent || 0) + 1);
+      addCard('401_402', '未命名歌曲', 0);
+      addCard('401_403', '未命名歌曲', 0);
+      setTimeout(() => {
+        const toast = document.createElement('div');
+        toast.className = 'semi-notification-notice semi-notification-notice-error';
+        toast.setAttribute('role', 'alert');
+        toast.innerHTML = '<div class="semi-notification-notice-title">歌曲生成失败</div>' +
+          '<div class="semi-notification-notice-content">歌曲生成失败，请调整后重试</div>' +
+          '<button class="semi-notification-notice-icon-close">关闭</button>';
+        toast.querySelector('button').onclick = () => toast.remove();
+        document.body.append(toast);
+      }, 16_000);
+      return;`).replace('<button data-testid="create-song-button"',
+      '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
+  const { page, input, settings, guard } = await setup(t, rejected);
+  const creation = await prepareQishuiCreation(page, input, settings, guard);
+  await assert.rejects(generateQishuiCandidate(page, creation, guard), /QISHUI_GENERATION_RETRYABLE_REJECTION/);
+  assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
+  assert.equal(await page.locator(".semi-notification-notice-error").count(), 0);
+});
+
 test("汽水生成按钮中心被浮层挡住时改用按钮内可点击位置", async t => {
   const { page, input, settings, guard } = await setup(t);
   const creation = await prepareQishuiCreation(page, input, settings, guard);
@@ -463,7 +685,8 @@ test("汽水达到当日生成次数上限时立即返回官网提示并停止�
       toast.className = 'semi-toast-content-text';
       toast.textContent = '今日生成次数已达上限， 明日0点左右重置';
       document.body.append(toast);
-      return;`);
+      return;`).replace('<button data-testid="create-song-button"',
+      '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
   const { page, input, settings, guard } = await setup(t, limited);
   const creation = await prepareQishuiCreation(page, input, settings, guard);
   await assert.rejects(generateQishuiCandidate(page, creation, guard), /QISHUI_GENERATION_DAILY_LIMIT/);
@@ -506,6 +729,58 @@ test("汽水灵感创作只发行本次候选，授权内容被修改时停止�
   await range.evaluate(element => { element.textContent = "中国（含港澳台）"; });
   await authorizeQishuiRelease(target, candidate.title, terms, settings, guard, guard);
   assert.equal(new URL(target.url()).pathname, "/console/review");
+});
+
+for (const delayMs of [120, 5_700]) test(
+  `汽水发布后 ${delayMs} 毫秒的截断提示只在五秒内触发画布重跑`, async t => {
+  const { page, settings, guard } = await setup(t, studio, title => release(title).replace(
+    '<button onclick="document.querySelector(\'#agreement\').hidden=false">发布歌曲</button>',
+    `<button id="publish"><span>发布歌曲</span></button><script>
+      document.getElementById("publish").onclick = () => {
+        document.body.dataset.publishClicks = String(Number(document.body.dataset.publishClicks || 0) + 1);
+        setTimeout(() => {
+          const rejection = document.createElement("div");
+          rejection.textContent = "音频结尾有明显截断感，请调整淡出效果后重新上传";
+          document.body.append(rejection);
+        }, ${delayMs});
+      };
+    </script>`));
+  const candidate = { id: "301_302", title: "历史作品" };
+  const target = await openQishuiCandidateRelease(page, candidate, guard, guard, guard);
+  const expected = delayMs < 5_000 ? "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE" : "QISHUI_RELEASE_AUDIO_CUTOFF";
+  await assert.rejects(prepareQishuiAuthorization(target, candidate.title, settings, guard, undefined, true),
+    { message: expected });
+  assert.equal(await target.locator("body").getAttribute("data-publish-clicks"), "1");
+});
+
+test("汽水计划遇到发布截断时报告明确拒绝，只点击本次候选一次", async t => {
+  const styled = studio.replace('<button data-testid="create-song-button"',
+    '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
+  const { page, input, settings, guard } = await setup(t, styled, title => release(title).replace(
+    '<button onclick="document.querySelector(\'#agreement\').hidden=false">发布歌曲</button>',
+    `<button onclick="document.querySelector('#cutoff').hidden=false"><span>发布歌曲</span></button>
+     <div hidden id="cutoff">音频结尾有明显截断感，请调整淡出效果后重新上传</div>`));
+  const repo = path.resolve(import.meta.dirname, "..");
+  const evidenceRoot = path.join(path.dirname(repo), path.basename(repo) + "-build", "qishui-rejection-test");
+  await mkdir(evidenceRoot, { recursive: true });
+  const phases = [];
+  const automation = new QishuiStudio(evidenceRoot, async record => { phases.push(record.phase); });
+  const runId = randomUUID();
+  let releaseNavigations = 0;
+  page.context().on("request", request => {
+    if (request.isNavigationRequest() && new URL(request.url()).pathname === "/console/complete-publish")
+      releaseNavigations++;
+  });
+  automation.start({ ...input, publication: { platform: "qishui" } }, settings, guard, async () => page,
+    { runId, check: async () => {} });
+  await waitForRound(automation, input.accountId);
+  const result = automation.status(input.accountId);
+  assert.equal(result.state, "failed");
+  assert.equal(result.reason, "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE");
+  assert.equal(releaseNavigations, 1);
+  assert.deepEqual(phases, ["generating", "generated", "releasing"]);
+  assert.ok(result.screenshotId);
+  await automation.closePlanPages(runId);
 });
 
 test("汽水发行关闭遮挡按钮的收藏提示，只点击本曲详情中的入口", async t => {

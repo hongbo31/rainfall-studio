@@ -15,7 +15,8 @@ export default function PlatformAutomationPanel({ title, className, closeDisable
   }, []);
 
   return <dialog ref={dialog} className={className ? `platform-automation-dialog scroll-panel ${className}` : "platform-automation-dialog scroll-panel"}
-    aria-labelledby={titleId} onClose={onClose} onCancel={event => { if (closeDisabled) event.preventDefault(); }}>
+    aria-labelledby={titleId} onClose={event => { if (event.target === event.currentTarget) onClose(); }}
+    onCancel={event => { if (event.target === event.currentTarget && closeDisabled) event.preventDefault(); }}>
     <div className="section-title">
       <h2 id={titleId}>{title}</h2>
       <button type="button" disabled={closeDisabled} onClick={() => dialog.current?.close()}>关闭</button>
