@@ -15,9 +15,18 @@
 
 ## 验证状态
 
-E 开发检出 TypeScript 检查通过；妙响 AI 写歌相关 12 文件无头回归记录 56/56，本轮 QA 复核其中五文件 28/28。苏诺当前页面专项通过。扩大运行旧计划中心测试仍有 17 项失败，全量苏诺旧断言仍有 11 项失败；不能声称全仓测试全绿。当前隔离发布候选的构建、压缩包清单、组件与更新包校验待完成。
+E 开发检出 TypeScript 检查通过；妙响 AI 写歌相关 12 文件无头回归记录 56/56。本轮 QA 复核静态封面、AI 写歌、汽水队列/拒绝和苏诺新界面共 33/33。隔离正式构建源码的 TypeScript 检查也通过。扩大运行旧计划中心测试仍有 17 项失败，全量苏诺旧断言仍有 11 项失败；不能声称全仓测试全绿。
 
-GitHub 源码、标签、Release 六项资产及 `releases/latest/download/RELEASES` 可用性待完成。在这些核对结束前，不声称客户端已可更新。
+从源码提交 `86f3bcc656c9cfa51ef61d14ef908959d9bebc06` 执行 `Build-Latest.ps1 -Local -Installer -DeferCleanup`。本次显式使用 `E:\WYX\wyx\rainfall-studio-build` 作为构建根，应用程序不依赖该盘符。安装包 3,566 项载荷与清单一致；SQLite、PowerShell 7、FFmpeg/FFprobe、Sharp、Chromium 和安卓 APK 布局通过隔离验证。相对 preview.27 的本地差分包为 2,367,055 字节。新包及校验文件已落盘，旧包与桌面入口保留。
+
+| 本机产物 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| `RainfallStudio-0.12.0-preview.28-86f3bcc656c9-win-x64-Setup.exe` | 563,378,688 | `58792ffe55f17d8365dd9ec6c336d5d371165a686c46137750a45e74deb822a8` |
+| `RainfallStudioClient-0.12.0-preview28-full.nupkg` | 564,613,925 | `41612ed2c7d5ad38e5eabffcc9a7bb4b212c38cee657798bee603c145f134f5a` |
+| `RainfallStudioClient-0.12.0-preview28-delta.nupkg` | 2,367,055 | `c730b8437385c0b0d48e9f23c8e4031f9f306a571255d0a1e0b9f65e7e0648ef` |
+| `RELEASES` | 102 | `6713eeb2f53841fc1dd2f3f3fd5dcadcf9404496847ceec4a329693f9079dae6` |
+
+GitHub 源码和 `v0.12.0-preview.28` 标签已推送。新增 `.github/workflows/publish-preview28.yml` 从固定标签在 Windows runner 上重建、校验并上传六个文件，核对后设为 Latest。本地差分包不在云端上传范围。工作流成功、Release 资产与 `releases/latest/download/RELEASES` 可用性仍待核对；在此之前不声称客户端已可更新。云端重建的二进制哈希以 GitHub 资产为准，不与本机包哈希混用。
 
 未验证：真实官网付费生成、完整歌曲下载和正式发布；可见 Windows 客户端安装及实际点击“检查更新”。本轮遵守后台开发偏好，不重启在用客户端、不重提未知结果歌曲、不代替用户接受合同或授权。
 

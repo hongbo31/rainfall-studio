@@ -1,0 +1,111 @@
+name: Publish Windows preview.28
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-preview28.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.12.0-preview.28
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: release-support
+
+      - name: Build and verify Windows installer and update feed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = (git rev-parse HEAD).Trim()
+          if ($source -cne '86f3bcc656c9cfa51ef61d14ef908959d9bebc06') { throw "Unexpected source commit: $source" }
+          git switch -c release-preview28
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to prepare a local source branch.' }
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'rainfall-studio-build'
+          $apkSource = Join-Path $env:GITHUB_WORKSPACE 'release-support/.github/release-assets'
+          $apkDirectory = Join-Path $buildRoot 'android-sms'
+          New-Item -ItemType Directory -Path $apkDirectory -Force | Out-Null
+          foreach ($name in @('Rainfall-SMS.apk', 'Rainfall-SMS.apk.sha256')) {
+            Copy-Item -LiteralPath (Join-Path $apkSource $name) -Destination (Join-Path $apkDirectory $name)
+          }
+          $apk = Join-Path $apkDirectory 'Rainfall-SMS.apk'
+          $expectedApkHash = ((Get-Content -LiteralPath "$apk.sha256" -Raw).Trim() -split '\s+')[0]
+          if ($expectedApkHash -cne '3010cb8d7a140d0beef7e60ef25a7142935979850de4787887d97e2c5cc609a2' -or
+              (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash -ine $expectedApkHash) {
+            throw 'Release-support APK checksum mismatch.'
+          }
+          $output = Join-Path $buildRoot 'release-preview28'
+          & .\Build-Latest.ps1 -Local -Installer -DeferCleanup -BuildRoot $buildRoot -OutputDirectory $output
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Build-Latest.ps1 failed: $LASTEXITCODE" }
+          $setup = @(Get-ChildItem -LiteralPath $output -File -Filter '*-Setup.exe')
+          $feedDirectory = @(Get-ChildItem -LiteralPath (Join-Path $output 'update-feed') -Directory)
+          if ($setup.Count -ne 1 -or $feedDirectory.Count -ne 1) { throw 'Expected one installer and one update feed.' }
+          $feed = $feedDirectory[0].FullName
+          $full = @(Get-ChildItem -LiteralPath $feed -File -Filter '*-full.nupkg')
+          if ($full.Count -ne 1) { throw 'Expected one complete Squirrel update package.' }
+          $assets = @(
+            $setup[0].FullName,
+            "$($setup[0].FullName).sha256",
+            $full[0].FullName,
+            "$($full[0].FullName).sha256",
+            (Join-Path $feed 'RELEASES'),
+            (Join-Path $feed 'RELEASES.sha256')
+          )
+          foreach ($asset in $assets) {
+            if (!(Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -le 0) {
+              throw "Missing release asset: $asset"
+            }
+          }
+          $releaseEntry = (Get-Content -LiteralPath (Join-Path $feed 'RELEASES') -Raw).Trim() -split '\s+'
+          if ($releaseEntry.Count -ne 3 -or $releaseEntry[1] -cne $full[0].Name -or
+              [long]$releaseEntry[2] -ne $full[0].Length) { throw 'RELEASES does not identify the complete update package.' }
+          $assets | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'rainfall-release-assets.txt') -Encoding utf8
+
+      - name: Upload verified assets to a draft Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v0.12.0-preview.28'
+          $notes = Join-Path $env:RUNNER_TEMP 'rainfall-release-notes.md'
+          @'
+          ## 本次优化
+
+          - 妙响新增 AI 写歌模式：配置模型、灵感和素材，识别同轮两首歌曲并导出音轨；汽水链接发行会打开官网发行页供用户核对，取得链接不会直接标记为发布完成。旧配置沿用经典模式。
+          - 咪咕发布模板与番茄艺人可选择静态正方形封面，关闭自动出图时使用已导入素材；旧配置继续自动生成封面。
+          - 汽水创作等待已有生成队列清空，官网明确拒绝或生成等待期出现新失败提示时按现有上限重试，避免旧作品与旧通知误判。
+          - 谱乐原曲下载遇弹窗控件瞬时变化时重扫并重试；苏诺之音兼容当前“我的歌曲”双首作品行、改名菜单与两阶段 WAV 下载按钮，并保留作品身份核对。
+
+          ## Windows 客户端更新
+
+          包含 Windows x64 安装程序及 Squirrel 完整更新文件。已安装客户端可在「配置中心 → 客户端更新」点击「检查更新」。
+          本版从 preview.27 已发布主线选择性纳入改动。真实官网付费生成、正式发布及可见客户端按钮点击尚未验收；旧计划中心和苏诺扩展测试仍有历史断言失败，详见仓库 handoff/2026-12-11-preview28-release.md。
+
+          构建源码：86f3bcc656c9cfa51ef61d14ef908959d9bebc06。
+          '@ | Set-Content -LiteralPath $notes -Encoding utf8
+          gh release create $tag --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title 'Rainfall Studio 0.12.0-preview.28 Windows x64' --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to create the draft Release.' }
+          $assets = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'rainfall-release-assets.txt')
+          foreach ($asset in $assets) {
+            gh release upload $tag $asset --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw "Unable to upload: $asset" }
+          }
+          $remote = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets | ConvertFrom-Json
+          $expected = @($assets | ForEach-Object { [IO.Path]::GetFileName($_) })
+          foreach ($name in $expected) {
+            if (@($remote.assets | Where-Object name -CEQ $name).Count -ne 1) { throw "Release asset missing: $name" }
+          }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the verified Release.' }
