@@ -26,7 +26,15 @@ E 开发检出 TypeScript 检查通过；妙响 AI 写歌相关 12 文件无头�
 | `RainfallStudioClient-0.12.0-preview28-delta.nupkg` | 2,367,055 | `c730b8437385c0b0d48e9f23c8e4031f9f306a571255d0a1e0b9f65e7e0648ef` |
 | `RELEASES` | 102 | `6713eeb2f53841fc1dd2f3f3fd5dcadcf9404496847ceec4a329693f9079dae6` |
 
-GitHub 源码和 `v0.12.0-preview.28` 标签已推送。新增 `.github/workflows/publish-preview28.yml` 从固定标签在 Windows runner 上重建、校验并上传六个文件，核对后设为 Latest。本地差分包不在云端上传范围。工作流成功、Release 资产与 `releases/latest/download/RELEASES` 可用性仍待核对；在此之前不声称客户端已可更新。云端重建的二进制哈希以 GitHub 资产为准，不与本机包哈希混用。
+GitHub 源码和 `v0.12.0-preview.28` 标签已推送。`.github/workflows/publish-preview28.yml` 从固定标签在 Windows runner 上重建、校验并上传六个文件。Actions 运行 `48694875476` 的构建和上传步骤均成功；Release `https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.28` 已发布并设为 Latest，`draft=false`，六项资产均为 `uploaded`。本地差分包不在云端上传范围；远端更新使用约 565 MB 的完整包。云端重建二进制哈希与本机包不同，以 GitHub 资产为准。
+
+| GitHub 实际资产 | 字节 | GitHub SHA-256 |
+| --- | ---: | --- |
+| `RainfallStudio-0.12.0-preview.28-86f3bcc656c9-win-x64-Setup.exe` | 563,376,640 | `3ea503dc3992e3c6a7e843af5ba5f98a2cbab9cd6fbdeb40b66bdd50b3a617a2` |
+| `RainfallStudioClient-0.12.0-preview28-full.nupkg` | 564,613,921 | `2f2124a89a44bd11bc9ba5206a72f5154705d6eff93e2a5e7ef1c308a229f160` |
+| `RELEASES` | 102 | `52cef6c0342e6a2cd9a7b496c5e884b0875d9ba1e8cc0e88c65ef114e1510905` |
+
+公开 `releases/latest/download/RELEASES` 返回 200，其 SHA-256 与 GitHub 摘要一致，索引指向 `RainfallStudioClient-0.12.0-preview28-full.nupkg`、大小 564,613,921 字节。完整包和 Setup 的公开下载地址 HEAD 均返回 200，`Content-Length` 与 API 一致。已安装客户端的 Latest 更新源现可提供 preview.28；未在可见客户端内实际点击更新按钮。
 
 未验证：真实官网付费生成、完整歌曲下载和正式发布；可见 Windows 客户端安装及实际点击“检查更新”。本轮遵守后台开发偏好，不重启在用客户端、不重提未知结果歌曲、不代替用户接受合同或授权。
 
