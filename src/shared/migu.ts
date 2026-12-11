@@ -53,6 +53,7 @@ export type PublicationDownloadTarget = z.infer<typeof PublicationDownloadTarget
 export type MiguDownloadTarget = Extract<PublicationDownloadTarget, { platform: "migu" }>;
 
 const legacyProofPath = z.string().min(1).max(32767).nullable();
+const coverAssetId = z.uuid().nullable();
 const miguTemplateFields = miguAccount.extend({
   name: name.refine(value => value.length <= 30, "MIGU_TEMPLATE_NAME_TOO_LONG"),
   promptTemplateId: z.uuid(),
@@ -69,6 +70,7 @@ const miguTemplateFields = miguAccount.extend({
 export const MiguTemplateSchema = miguTemplateFields.extend({
   id: z.uuid(), revision, copyrightProofPath: legacyProofPath.default(null), batchLimit: MiguBatchLimitSchema.default(miguBatchLimit),
   coverResolution: coverResolutionSchema.default(miguCoverResolution),
+  generateCover: z.boolean().default(true), coverAssetId: coverAssetId.default(null),
 });
 export type MiguTemplate = z.infer<typeof MiguTemplateSchema>;
 export const MiguCreationRevisionSchema = MiguPublishSelectionSchema.extend({
@@ -78,6 +80,7 @@ export const MiguCreationSnapshotSchema = MiguCreationRevisionSchema.omit({ prom
   ...miguTemplateFields.pick({ language: true, genres: true, instrumental: true, gender: true, aName: true, bName: true }).shape,
   templateName: miguTemplateFields.shape.name,
   coverResolution: coverResolutionSchema.optional(),
+  generateCover: z.boolean().optional(), coverAssetId: coverAssetId.optional(),
   prompt: z.strictObject({ id: z.uuid(), revision, name: z.string().min(1), content: z.string().min(1) }),
 });
 export type MiguCreationSnapshot = z.infer<typeof MiguCreationSnapshotSchema>;
@@ -85,6 +88,7 @@ export const MiguTemplateInputSchema = miguTemplateFields.extend({
   templateId: z.uuid().optional(), expectedRevision: revision.optional(), copyrightProofPath: legacyProofPath.optional(),
   batchLimit: MiguBatchLimitSchema.optional(),
   coverResolution: coverResolutionSchema.optional(),
+  generateCover: z.boolean().optional(), coverAssetId: coverAssetId.optional(),
 }).refine(input => !!input.templateId === !!input.expectedRevision, "MIGU_TEMPLATE_REVISION_REQUIRED");
 export const MiguTemplateDeleteSchema = MiguPublishSelectionSchema.extend({ expectedRevision: revision });
 export const MiguPublishSourceSchema = MiguPublishSelectionSchema.extend({
@@ -154,6 +158,12 @@ export const miguErrors: Record<string, string> = {
   MIGU_BATCH_CHANGED: "本批歌曲、材料、模板或上传上限已变化，请重新扫描。",
   MIGU_ALREADY_SUBMITTED: "本批含该咪咕账号已提交或待核对的音频，请重新预览。",
   MIGU_TEMPLATE_CHANGED: "咪咕发布模板已更新，请重新选择。",
+  PUBLICATION_COVER_REQUIRED: "请选择静态封面后再保存。",
+  PUBLICATION_COVER_RESOLUTION: "静态封面的尺寸须与封面分辨率一致。",
+  PUBLICATION_COVER_INVALID: "封面图片无法读取，请选择有效的静态图片。",
+  PUBLICATION_COVER_ANIMATED: "请选择静态图片，不能使用动图。",
+  PUBLICATION_COVER_SIZE: "封面文件不能超过 20 MB。",
+  PUBLICATION_COVER_FORMAT: "请选择 PNG、JPEG 或 WebP 图片。",
   MIGU_SOURCE_BUSY: "本批文件正在另一次咪咕发布中，请稍后重新预览。",
   MIGU_RUN_BUSY: "该咪咕账号已有一批正在执行。",
   MIGU_WAITING_ACCOUNT: "正在等待同一咪咕账号的当前批次结束。",

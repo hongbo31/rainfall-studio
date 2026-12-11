@@ -434,15 +434,25 @@ async function readCards(page: Page) {
     })));
 }
 
-async function dismissGenerationFailureNotices(page: Page, guard: Guard) {
-  const notices = page.locator(".semi-notification-notice-error").filter({ visible: true })
+function generationFailureNotices(page: Page) {
+  return page.locator(".semi-notification-notice-error").filter({ visible: true })
     .filter({ has: page.locator(".semi-notification-notice-title").getByText("歌曲生成失败", { exact: true }) });
+}
+
+async function dismissGenerationFailureNotices(page: Page, guard: Guard) {
+  const notices = generationFailureNotices(page);
   for (let closed = 0; closed < 12; closed++) {
     guard();
     if (!await notices.count()) return;
     const close = notices.first().locator("button.semi-notification-notice-icon-close").filter({ visible: true });
     if (await close.count() !== 1 || !await close.isEnabled()) throw Error("QISHUI_GENERATION_NOTICE_DISMISS_FAILED");
-    await close.click({ timeout: readyTimeout });
+    try {
+      await close.click({ timeout: 2_000 });
+    } catch (error) {
+      guard();
+      if (!await notices.count()) return;
+      throw Error("QISHUI_GENERATION_NOTICE_DISMISS_FAILED", { cause: error });
+    }
   }
   if (await notices.count()) throw Error("QISHUI_GENERATION_NOTICE_DISMISS_FAILED");
 }
@@ -454,6 +464,7 @@ const batchSequence = (id: string) => {
   return Number.isSafeInteger(value) ? value : undefined;
 };
 const pendingCard = (row: { ready: boolean; duration: number }) => !row.ready && row.duration === 0;
+const existingGenerationTimeoutMs = 15 * 60_000;
 const generationStartTimeoutMs = 30_000;
 const candidateIdentityTimeoutMs = 90_000;
 
@@ -467,31 +478,40 @@ export async function findAlternateQishuiCandidate(page: Page, candidate: { id: 
 }
 
 export async function generateQishuiCandidate(page: Page, guard: Guard, dispatched: () => void | Promise<void>, allCandidates = false,
-  markDispatched: () => void = () => {}) {
-  const submit = await ready(page.getByTestId("create-song-button"), guard, "QISHUI_GENERATE_UNAVAILABLE");
-  // A reused studio tab may retain failure notifications from an earlier
-  // attempt. Remove those before dispatch so only this click can be rejected.
-  await dismissGenerationFailureNotices(page, guard);
+  markDispatched: () => void = () => {}, onQueueWait: (waiting: boolean) => void | Promise<void> = () => {}) {
+  const submit = page.getByTestId("create-song-button");
   const library = page.getByRole("button", { name: "来自PC", exact: true }).filter({ visible: true });
   const emptyLibrary = page.getByText("期待你的作品", { exact: true }).filter({ visible: true });
+  const progress = page.getByText(/^\s*\d+\s*\/\s*2\s*首歌曲生成中/u).filter({ visible: true });
+  const dailyLimit = page.getByText(/今日生成次数已达上限\s*[，,]\s*明日0点左右重置/u).filter({ visible: true });
+  const checkDailyLimit = async () => {
+    if (await dailyLimit.count()) throw Error("QISHUI_GENERATION_DAILY_LIMIT");
+  };
   let generationDispatchedAt = 0;
   await waitFor(guard, async () => {
-    if (await page.getByText(/今日生成次数已达上限\s*[，,]\s*明日0点左右重置/u).filter({ visible: true }).count())
-      throw Error("QISHUI_GENERATION_DAILY_LIMIT");
+    await checkDailyLimit();
     if (await library.count() === 1 || await emptyLibrary.count() === 1 && !await page.locator(cards).filter({ visible: true }).count())
       return true;
   }, readyTimeout, "QISHUI_GENERATE_UNAVAILABLE");
-  const existing = await readCards(page);
-  if (existing.some(row => row.visible && pendingCard(row)) ||
-    await page.getByText(/^\d+\/2首歌曲生成中/u).filter({ visible: true }).count())
-    throw Error("QISHUI_GENERATION_ALREADY_RUNNING");
-  const baseline = new Set(existing.map(row => batchId(row.id)).filter((id): id is string => !!id));
-  const baselineCardIds = new Set(existing.map(row => row.id));
-  // The library may lazily mount older cards after submission. The numeric
-  // batch prefix is ordered by creation, so treat unseen prefixes at or below
-  // the newest pre-submit prefix as history, not as work from this click.
-  const baselineSequences = [...baseline].map(batchSequence).filter((value): value is number => value !== undefined);
-  const newestBaselineSequence = baselineSequences.length ? Math.max(...baselineSequences) : undefined;
+  const baselineCardIds = new Set<string>();
+  const queueBusy = async () => {
+    const rows = await readCards(page);
+    for (const row of rows) if (row.id) baselineCardIds.add(row.id);
+    return rows.some(row => row.visible && pendingCard(row)) || await progress.count() > 0;
+  };
+  let queueDeadline: number | undefined;
+  const waitForExistingGeneration = async (confirmedBusy: boolean) => {
+    if (!confirmedBusy && !await queueBusy()) return;
+    queueDeadline ??= Date.now() + existingGenerationTimeoutMs;
+    await onQueueWait(true);
+    let idleSamples = 0;
+    await waitFor(guard, async () => {
+      await checkDailyLimit();
+      idleSamples = await queueBusy() ? 0 : idleSamples + 1;
+      if (idleSamples >= 2) return true;
+    }, Math.max(0, queueDeadline - Date.now()), "QISHUI_GENERATION_EXISTING_TIMEOUT");
+    await onQueueWait(false);
+  };
   const pendingCandidateIds: string[] = [];
   let lastButtonFailure: "not-ready" | "obscured" = "obscured";
   let hoveredPoint: PointerPoint | undefined;
@@ -499,9 +519,13 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
   let stableBoundsSamples = 0;
   let previousVisualState: string | undefined;
   let stableVisualSamples = 0;
-  await waitFor(guard, async () => {
-    if (await page.getByText(/今日生成次数已达上限\s*[，,]\s*明日0点左右重置/u).filter({ visible: true }).count())
-      throw Error("QISHUI_GENERATION_DAILY_LIMIT");
+  const submitWhenReady = () => waitFor(guard, async () => {
+    await checkDailyLimit();
+    if (await queueBusy()) return false;
+    if (await submit.count() !== 1 || !await submit.isVisible()) {
+      lastButtonFailure = "not-ready";
+      return;
+    }
     await submit.scrollIntoViewIfNeeded({ timeout: readyTimeout });
     guard();
     await dismissBlockingRecommendationSurvey(page, submit);
@@ -564,8 +588,10 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
       stableVisualSamples = 0;
       return;
     }
+    if (await queueBusy()) return false;
     guard();
     await dispatched();
+    if (await queueBusy()) return false;
     const dispatchCheck = await findGenerateButtonPoints(submit, point);
     if (dispatchCheck.points.length === 0 || dispatchCheck.visualState !== finalCheck.visualState ||
       !sameGenerateButtonBounds(finalCheck.bounds, dispatchCheck.bounds)) {
@@ -593,25 +619,39 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
     if (lastButtonFailure === "not-ready") throw Error("QISHUI_GENERATE_UNAVAILABLE");
     throw error;
   });
+  let confirmedBusy = false;
+  for (;;) {
+    guard();
+    await waitForExistingGeneration(confirmedBusy);
+    // Any failure toast from the earlier batch belongs to the pre-submit baseline.
+    await dismissGenerationFailureNotices(page, guard);
+    hoveredPoint = undefined;
+    if (await submitWhenReady()) break;
+    confirmedBusy = true;
+  }
+  // Older rows can mount lazily after submission. Keep the newest numeric
+  // prefix observed before the click, including work from the prior queue.
+  const baseline = new Set([...baselineCardIds].map(batchId).filter((id): id is string => !!id));
+  const baselineSequences = [...baseline].map(batchSequence).filter((value): value is number => value !== undefined);
+  const newestBaselineSequence = baselineSequences.length ? Math.max(...baselineSequences) : undefined;
   let pairIds: string[] | undefined;
   let generationStartConfirmed = false;
   let candidateIdentityMissingSince: number | undefined;
   const pair = await waitFor(guard, async () => {
-    const dailyLimit = page.getByText(/今日生成次数已达上限\s*[，,]\s*明日0点左右重置/u).filter({ visible: true });
-    if (await dailyLimit.count()) throw Error("QISHUI_GENERATION_DAILY_LIMIT");
+    await checkDailyLimit();
     // The site reports rejected prompts in a transient toast. Detect it during
     // candidate polling so a definitive rejection does not sit for 15 minutes
     // and get mislabeled as an unknown timeout.
-    const unsupportedDescription = await page.getByText(/描述暂不支持生成/u).filter({ visible: true }).count();
-    const generationRejected = unsupportedDescription || await page.getByText(/歌曲生成失败/u).filter({ visible: true }).count();
-    if (generationRejected) {
-      await dismissGenerationFailureNotices(page, guard);
-      if (unsupportedDescription || Date.now() - generationDispatchedAt <= 15_000)
-        throw Error(qishuiGenerationRetryableRejection);
-      throw Error(unsupportedDescription ? "QISHUI_GENERATION_DESCRIPTION_UNSUPPORTED" : "QISHUI_GENERATION_REJECTED");
+    if (await generationFailureNotices(page).count()) {
+      try {
+        await dismissGenerationFailureNotices(page, guard);
+      } catch (error) {
+        guard();
+        throw Error(qishuiGenerationRetryableRejection, { cause: error });
+      }
+      throw Error(qishuiGenerationRetryableRejection);
     }
     const rows = (await readCards(page)).filter(row => row.visible);
-    const progress = page.getByText(/\d+\s*\/\s*2\s*首歌曲生成中/u).filter({ visible: true });
     const progressVisible = await progress.count() > 0;
     if (progressVisible) {
       candidateIdentityMissingSince = undefined;

@@ -485,6 +485,11 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
         variant, title, sourceFile: file, lyrics });
       guard();
       if (!archived.ok) throw Error(archived.error.code);
+      const staticCover = await rpc("internal.qishui.studio.saveStaticCover", {
+        accountId, requestId: input.requestId, target: input.publication, variant, title,
+      });
+      guard();
+      if (!staticCover.ok) throw Error(staticCover.error.code);
       if (input.coverImage) {
         try {
           const coverInput = qishuiStudioSchemas["qishui.studio.cover.generate"].parse({ accountId,
@@ -710,6 +715,13 @@ async function qishuiAction(method:string,raw:unknown){
   const input=QishuiFillSchema.parse(raw);
   if(scope&&(input.variant!==scope.variant||input.performer!==scope.credits.performer||
     input.composer!==scope.credits.composer||input.lyricist!==scope.credits.lyricist||!input.ai))throw Error('WORKFLOW_QISHUI_SCOPE');
+  if(input.writingMode==='ai'){
+   if(!input.publishUrl)throw Error('QISHUI_AI_PUBLISH_URL_REQUIRED');
+   await accountBrowsers.open(account,input.publishUrl,workspaceGuard,undefined,browserMode);
+   page=await accountBrowsers.qishuiPage(accountId);
+   await guard();
+   return {ok:true,value:await qishuiFlow.fillAiUrl(page,input,guard,browserMode)};
+  }
   const source=await rpc('internal.qishui.work',input);await guard();
   if(!source.ok)return source;
   await accountBrowsers.open(account,qishuiPublishUrl,workspaceGuard,source.value.artistId,browserMode);

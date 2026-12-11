@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { QishuiFillInput, QishuiJobStage } from "../../shared/qishui";
+import { QishuiAiPublishUrlSchema, type QishuiFillInput, type QishuiJobStage } from "../../shared/qishui";
 import { workRecordingSinger } from "../../shared/local-artist";
 import { workVersionTitle } from "../../shared/work-versions";
 import { useStudio } from "../context";
@@ -22,6 +22,11 @@ type Job = {
 };
 
 const errors: Record<string, string> = {
+  QISHUI_AI_PUBLISH_URL_REQUIRED: "请填写汽水音乐生成的发布跳转链接。",
+  QISHUI_AI_PUBLISH_URL_INVALID: "链接必须是汽水音乐官网的发布页面。",
+  QISHUI_AI_PUBLISH_PAGE_UNVERIFIED: "链接没有打开预期的完整版发布页，请核对官网页面。",
+  QISHUI_AI_RELEASE_AUDIO_NOT_READY: "完整版音频尚未加载完成，请在官网核对后重试。",
+  QISHUI_AI_RELEASE_TITLE_REQUIRED: "发布页没有预填歌曲标题，请在官网核对本次歌曲。",
   QISHUI_POSSIBLE_DUPLICATE: "官网已发现同名作品，请先核对发布记录，避免重复上传。",
   QISHUI_EXISTING_JOB_REVIEW_REQUIRED: "这首作品已有操作记录，请核对官网当前结果后继续。",
   QISHUI_MULTIPLE_TABS: "账号窗口打开了多个汽水页面，请只保留本次发布页面。",
@@ -62,6 +67,9 @@ function QishuiPublishForm({ plan, accountId: debugAccountId }: PublisherProps) 
   const [selectedAccount, setAccount] = useState("");
   const [selectedWork, setWork] = useState("");
   const [selectedVariant, setVariant] = useState<QishuiFillInput["variant"]>("A");
+  const [writingMode, setWritingMode] = useState<"classic" | "ai">("classic");
+  const [publishUrl, setPublishUrl] = useState("");
+  const [aiWorkId] = useState(() => crypto.randomUUID());
   const [manualCredits, setCredits] = useState<Credits>({ performer: "", lyricist: "", composer: "" });
   const [manualAi, setAi] = useState(true);
   const [aiTool, setTool] = useState(plan ? "其他" : "Suno");
@@ -76,11 +84,12 @@ function QishuiPublishForm({ plan, accountId: debugAccountId }: PublisherProps) 
   const scope = useRef("");
 
   const { accountId, workId, variant, credits } = plan ?? {
-    accountId: debugAccountId ?? selectedAccount, workId: selectedWork, variant: selectedVariant, credits: manualCredits,
+    accountId: debugAccountId ?? selectedAccount, workId: writingMode === "ai" ? aiWorkId : selectedWork,
+    variant: selectedVariant, credits: manualCredits,
   };
   const { performer, lyricist, composer } = credits;
   const { work: selectedWorkDetail } = useWork(workId);
-  const ai = !!plan || manualAi;
+  const ai = !!plan || writingMode === "ai" || manualAi;
   scope.current = `${accountId}:${workId}`;
   const accounts = data.accounts.filter((account: any) => account.provider === "qishui");
   const manualWork = !plan ? selectedWorkDetail : undefined;
@@ -156,33 +165,41 @@ function QishuiPublishForm({ plan, accountId: debugAccountId }: PublisherProps) 
           <option value="">请选择</option>
           {accounts.map((account: any) => <option key={account.id} value={account.id}>{account.name}</option>)}
         </select></label>}
-        <label>作品<select aria-label="作品" value={workId} onChange={event => selectWork(event.target.value)}>
+        <label>写歌模式<select value={writingMode} onChange={event => setWritingMode(event.target.value === "ai" ? "ai" : "classic")}>
+          <option value="classic">经典创作模式</option><option value="ai">AI写歌</option>
+        </select></label>
+        {writingMode === "ai" && <label>汽水发布跳转链接<input type="url" value={publishUrl}
+          onChange={event => setPublishUrl(event.target.value)} placeholder="https://music.douyin.com/console/…" /></label>}
+        {writingMode === "classic" && <label>作品<select aria-label="作品" value={workId} onChange={event => selectWork(event.target.value)}>
           <option value="">请选择</option>
           {catalog.items.map((work: any) => <option key={work.id} value={work.id}>{work.title}</option>)}
-        </select></label>
-        {catalog.hasMore && <button type="button" disabled={catalog.loadingMore} onClick={() => void catalog.loadMore()}>
+        </select></label>}
+        {writingMode === "classic" && catalog.hasMore && <button type="button" disabled={catalog.loadingMore} onClick={() => void catalog.loadMore()}>
           {catalog.loadingMore ? "正在读取…" : "加载更多作品"}
         </button>}
-        <label>版本<select value={variant} disabled={!!debugAccountId && (!manualWork || !!job)}
+        {writingMode === "classic" && <label>版本<select value={variant} disabled={!!debugAccountId && (!manualWork || !!job)}
           onChange={event => selectVersion(event.target.value === "B" ? "B" : "A")}>
           <option disabled={!!debugAccountId && !manualWork?.assets?.audio_A}>A</option>
           <option disabled={!!debugAccountId && !manualWork?.assets?.audio_B}>B</option>
-        </select></label>
+        </select></label>}
       </>}
       {creditFields.map(([field, label]) => <label key={field}>{label}
         <input value={credits[field]} readOnly={!!plan}
           onChange={plan ? undefined : event => setCredits({ ...manualCredits, [field]: event.target.value })} />
       </label>)}
-      {!plan && <label className="check"><input type="checkbox" checked={manualAi} onChange={event => setAi(event.target.checked)} />AI 创作</label>}
+      {!plan && writingMode === "classic" && <label className="check"><input type="checkbox" checked={manualAi} onChange={event => setAi(event.target.checked)} />AI 创作</label>}
       {ai && <label>AI 工具<select value={aiTool} onChange={event => setTool(event.target.value)}>
         {aiTools.map(tool => <option key={tool}>{tool}</option>)}
       </select></label>}
       <button type="button" disabled={!accountId} onClick={() => void act("accountSession.open", { accountId })}>打开账号窗口</button>
       <button type="button" disabled={!accountId || !workId || !performer || !composer || !lyricist || !!job ||
-        (!!debugAccountId && !manualWork?.assets?.[`audio_${variant}`])}
+        (writingMode === "ai" && !QishuiAiPublishUrlSchema.safeParse(publishUrl).success) ||
+        (writingMode === "classic" && !!debugAccountId && !manualWork?.assets?.[`audio_${variant}`])}
         onClick={() => void act("publish.qishui.fill", {
-          ...jobScope, variant, ...(debugAccountId ? { useVersionMetadata: true } : {}), performer, composer, lyricist, ai, aiTool,
-        })}>填写并上传到官网</button>
+          ...jobScope, variant, writingMode, ...(writingMode === "ai" ? { publishUrl } : {}),
+          ...(writingMode === "classic" && debugAccountId ? { useVersionMetadata: true } : {}),
+          performer, composer, lyricist, ai, aiTool,
+        })}>{writingMode === "ai" ? "打开链接并填写" : "填写并上传到官网"}</button>
       <button type="button" disabled={!accountId || !workId} onClick={() => void act("publish.qishui.status", jobScope)}>读取任务记录</button>
       {job?.stage === "form_ready" && <>
         <label>授权模式<select value={mode} onChange={event => setMode(event.target.value)}>

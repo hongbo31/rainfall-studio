@@ -1,5 +1,9 @@
 # Rainfall Studio 项目交接
 
+## preview.28 Windows 发布准备（2026-12-11）
+
+从 preview.27 已发布主线择需纳入 E 浏览器开发检出 12 月 11 日完成的源码、测试和交接：妙响 AI 写歌及汽水链接发行、咪咕/番茄静态封面、汽水队列与拒绝恢复、谱乐原曲下载、苏诺双首改名和 WAV 新控件适配。保留主线 `browser-accounts.ts` 与 `PlanWorkflowCanvas.tsx`，避免旧分支退步。版本升至 `0.12.0-preview.28`。构建、发布、验证及回退状态见[preview.28 发布记录](2026-12-11-preview28-release.md)；不改正式数据与桌面入口。
+
 ## preview.27 Windows 发布准备（2026-12-10）
 
 以已发布的 preview.26 源码为基线，仅纳入汽水妙响复用创作页时清除上一次“歌曲生成失败”通知的修复和两条回归测试。该执行器由浏览器版和 Windows 客户端共享；本轮版本升至 `0.12.0-preview.27`。构建、GitHub Release、更新源与未验证范围见[preview.27 发布记录](2026-12-10-preview27-release.md)。既有正式数据和桌面入口保留。

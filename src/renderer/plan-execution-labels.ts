@@ -176,6 +176,8 @@ export function needsOutcomeCheck(state: string, reason?: string) {
  return state === 'unknown' || state === 'not_found' || !!reason && uncertainOutcome.has(reason);
 }
 export function planStageStatus(state: string, reason?: string, stage?: string) {
+ if (state === 'waiting' && (reason === 'QISHUI_GENERATION_WAITING_EXISTING' ||
+     reason === 'QISHUI_GENERATION_REFRESHING')) return planExecutionMessage(reason);
  if (reason === 'QISHUI_CANDIDATE_UNAVAILABLE') return '歌曲已生成 · 未打开全曲发行';
  if (reason === 'QISHUI_RELEASE_PAGE_UNVERIFIED' || reason === 'QISHUI_RELEASE_ENTRY_UNAVAILABLE' ||
      reason === 'QISHUI_RELEASE_PUBLISH_UNAVAILABLE') return '歌曲已生成 · 发行待核对';
@@ -281,6 +283,7 @@ Object.assign(reasons, {
  PULE_VOICE_VALUE_CHANGED:'谱乐 AI 没有保留本次人声设置；本次未提交生成',
  ...pulePageErrors,
  PULE_BROWSER_CONTROL_TIMEOUT:'等待谱乐网页响应超时',
+ PULE_POPUP_POINTER_TARGET_BLOCKED:'谱乐弹窗的关闭按钮仍不可操作，可重试下载原曲',
  PULE_BROWSER_INTERRUPTED:'谱乐网页操作中断',
  PULE_RESULT_UNCLEAR:'谱乐网页未能确认本次生成的两首歌曲',
  PULE_RESULT_BASELINE_UNAVAILABLE:'提交前未能读取谱乐歌曲列表',

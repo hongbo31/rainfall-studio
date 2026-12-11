@@ -30,6 +30,7 @@ import { PublicationHistoryExportQuerySchema, PublicationHistoryQuerySchema } fr
 import { fanqieWorkIdSchemas } from "./fanqie-work-id-backfill";
 import { TmeInputSchema } from './tme';
 import { CoverRequestSchema, GenerateCoverSchema, RetryCoverSchema, coverResolutionSchema } from './cover-handoff';
+import { PublicationCoverUploadChunkSchema } from './publication-cover';
 import { TmeObservationSchemas } from './tme-observations';
 import { SimplePublishingSchemas } from './platform-config';
 import {PlanAlbumTargetSchema,PlanAlbumSelectSchema,PlanAlbumCreateSchema,PlanAlbumRunTargetSchema,PlanAlbumOperationIdSchema,PlanAlbumAuthorizeSchema,PlanAlbumStatusSchema} from './plan-albums';
@@ -43,6 +44,8 @@ export const defaultsSchema = z
     bpmMax: z.number().int().min(20).max(300),
     coverStyle: z.string().max(2000),
     coverResolution: coverResolutionSchema.optional(),
+    generateCover: z.boolean().optional(),
+    coverAssetId: id.optional(),
     instruments: z.string().max(1000).optional(),
     seriesStory: z.string().max(4000).optional(),
     language: z.string().max(100),
@@ -203,6 +206,7 @@ export const methodSchemas: Record<string, z.ZodType> = {
     secondSinger: secondSingerSchema.nullable().optional(),
     promptTemplateId: id.nullable(),
   }),
+  "publicationCover.uploadChunk": PublicationCoverUploadChunkSchema,
   "accountLocalArtist.assign": z.strictObject({ id, expected: z.number().int().positive(), accountId: id }),
   "accountLocalArtist.copy": z.strictObject({ id, expected: z.number().int().positive(), accountId: id, requestId: id }),
   "accountLocalArtist.delete": z.strictObject({ id, expected: z.number().int().positive(), confirmed: z.literal(true) }),

@@ -113,10 +113,11 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
     if (await explicitClose.count() > 0) return explicitClose;
     return visible(scope.locator("button").filter({ hasText: deferName }));
   };
-  const preparePointerClose = async (button: Locator, allowAriaHidden = false) => button.evaluate((element, allowAriaHidden) => {
+  const preparePointerClose = async (button: ElementHandle, allowAriaHidden = false) => button.evaluate((element, allowAriaHidden) => {
+    if (!(element instanceof HTMLButtonElement) || !element.isConnected || element.disabled ||
+      element.getAttribute("aria-disabled") === "true") return null;
     const label = (element.getAttribute("aria-label") ?? element.getAttribute("title") ?? element.textContent ?? "").trim();
-    if (!/^(?:close|dismiss|关闭|知道了|×|✕|x|稍后|暂不|以后再说|下次再说|not now|later)$/iu.test(label) ||
-      !(element instanceof HTMLButtonElement) || element.disabled || element.getAttribute("aria-disabled") === "true") return null;
+    if (!/^(?:close|dismiss|关闭|知道了|×|✕|x|稍后|暂不|以后再说|下次再说|not now|later)$/iu.test(label)) return null;
     let current: Element | null = element;
     while (current) {
       const style = getComputedStyle(current);
@@ -148,11 +149,11 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
       if (saved.oldValue) element.style.setProperty("pointer-events", saved.oldValue, saved.oldPriority);
       else element.style.removeProperty("pointer-events");
     }, previous).catch(() => undefined);
-  const dispatchPopupCloseByDom = async (button: Locator, allowAriaHidden = false) => button.evaluate((element, allowAriaHidden) => {
-    const label = (element.getAttribute("aria-label") ?? element.getAttribute("title") ?? element.textContent ?? "").trim();
+  const dispatchPopupCloseByDom = async (button: ElementHandle, allowAriaHidden = false) => button.evaluate((element, allowAriaHidden) => {
     if (!(element instanceof HTMLButtonElement) || !element.isConnected || element.disabled ||
-      element.getAttribute("aria-disabled") === "true" ||
-      !/^(?:close|dismiss|关闭|知道了|×|✕|x|稍后|暂不|以后再说|下次再说|not now|later)$/iu.test(label)) return false;
+      element.getAttribute("aria-disabled") === "true") return false;
+    const label = (element.getAttribute("aria-label") ?? element.getAttribute("title") ?? element.textContent ?? "").trim();
+    if (!/^(?:close|dismiss|关闭|知道了|×|✕|x|稍后|暂不|以后再说|下次再说|not now|later)$/iu.test(label)) return false;
     let current: Element | null = element;
     while (current) {
       const style = getComputedStyle(current);
@@ -351,7 +352,8 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
   };
   let dismissed = false;
   let emptyScans = 0;
-  for (let attempt = 0; attempt < 20; attempt++) {
+  let blockedScans = 0;
+  scan: for (let attempt = 0; attempt < 20; attempt++) {
     const active = await getActivePopups();
     if (!active.length) {
       if (emptyScans++ === 0) {
@@ -419,8 +421,6 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
           code: "PULE_POPUP_ALREADY_HIDDEN", popupAttempt: clickAttempt + 1, ...popupDetails });
         break;
       }
-      const currentClose = await popupCloseButton(popup);
-      if (await currentClose.count() !== 1) break;
       await trace?.({ event: "popup_closed", outcome: "started", matchCount: 1,
         interaction, code: "PULE_POPUP_PAGE_ACTIVATION_STARTED", popupAttempt: clickAttempt + 1, ...popupDetails });
       try {
@@ -431,13 +431,19 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
         throw Error("PULE_POPUP_PAGE_ACTIVATION_FAILED", { cause: error });
       }
       await guard();
-      const pointerTarget = await preparePointerClose(currentClose, selected.knownPopup);
+      const pointerTarget = await preparePointerClose(closeHandle, selected.knownPopup);
       if (!pointerTarget) {
         interaction = "dom_click";
-        clicked = await dispatchPopupCloseByDom(currentClose, selected.knownPopup);
+        clicked = await dispatchPopupCloseByDom(closeHandle, selected.knownPopup);
         if (!clicked) {
-          await trace?.({ event: "popup_closed", outcome: "failed", matchCount: 1,
+          await closeHandle.dispose().catch(() => undefined);
+          const retry = ++blockedScans < 3 && attempt < 19;
+          await trace?.({ event: "popup_closed", outcome: retry ? "retry" : "failed", matchCount: 1,
             interaction, code: "PULE_POPUP_POINTER_TARGET_BLOCKED", popupAttempt: clickAttempt + 1, ...popupDetails });
+          if (retry) {
+            await page.waitForTimeout(250);
+            continue scan;
+          }
           throw Error("PULE_POPUP_POINTER_TARGET_BLOCKED");
         }
         await trace?.({ event: "popup_closed", outcome: "started", matchCount: 1,
@@ -489,6 +495,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
         code: "PULE_POPUP_CLOSE_TIMEOUT", popupAttempt: 3, ...popupDetails });
       throw Error("PULE_POPUP_CLOSE_TIMEOUT");
     }
+    blockedScans = 0;
     dismissed = true;
   }
   if ((await getActivePopups()).length) throw Error("PULE_POPUP_DISMISS_LIMIT");

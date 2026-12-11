@@ -12,6 +12,7 @@ import type { ArtistDefaults } from "../../shared/schemas";
 import { useStudio } from "../context";
 import { useImageCredential } from "../image-credential";
 import ArtistProfileFields, { ArtistPromptSelect, formatCoverResolution, profileDraft, readProfile } from "./ArtistProfileFields";
+import { PublicationCoverPicker, uploadPublicationCover } from "./PublicationCoverPicker";
 
 export type LocalArtist = {
   id: string;
@@ -265,6 +266,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
   const [coverResolutionText, setCoverResolutionText] = useState(() => formatCoverResolution(
     artist ? artist.defaults?.coverResolution : provider === "fanqie" ? fanqieCoverResolution : undefined,
   ));
+  const [coverFile, setCoverFile] = useState<File | null>(null);
   const [songType, setSongType] = useState(() => artistSongType(artist?.defaults));
   const [musicType, setMusicType] = useState<ArtistMusicType>(artist?.musicType ?? "original");
   const [songAttribute, setSongAttribute] = useState<ArtistSongAttribute | "">(artist?.songAttribute ?? "");
@@ -280,6 +282,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
     if (!previous) return;
     setDefaults({ ...baseArtistDefaults, genre: "", ...previous.defaults });
     setCoverResolutionText(formatCoverResolution(previous.defaults?.coverResolution));
+    setCoverFile(null);
     setSongType(artistSongType(previous.defaults));
     setMusicType(previous.musicType ?? "original");
     setSongAttribute(previous.songAttribute ?? "");
@@ -304,6 +307,14 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
       setError(`请输入方形封面的分辨率，边长须为 ${COVER_RESOLUTION_MIN}–${COVER_RESOLUTION_MAX} 像素。`);
       return;
     }
+    if (provider === "fanqie" && defaults.generateCover === false && coverResolution.data === undefined) {
+      setError("使用静态封面时，请先填写封面分辨率。");
+      return;
+    }
+    if (provider === "fanqie" && defaults.generateCover === false && !coverFile && !defaults.coverAssetId) {
+      setError("请选择与封面分辨率一致的静态封面。");
+      return;
+    }
     inFlight.current = true;
     setSaving(true);
     setError("");
@@ -311,10 +322,13 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
       ? (parsed.data.gender === "male" ? "male" : baseArtistDefaults.voice) : defaults.voice;
     const { secondSinger, ...credits } = parsed.data;
     try {
+      const coverAssetId = provider === "fanqie" && coverFile
+        ? await uploadPublicationCover(call, coverFile, coverResolution.data!) : defaults.coverAssetId;
       const saved = await call("accountLocalArtist.save", {
         ...(artist ? { id: artist.id, expected: artist.revision } : {}),
         ...(accountId ? { accountId } : {}),
-        defaults: { ...defaults, genre: defaults.genre.trim(), voice, coverResolution: coverResolution.data },
+        defaults: { ...defaults, genre: defaults.genre.trim(), voice, coverResolution: coverResolution.data,
+          ...(provider === "fanqie" ? { generateCover: defaults.generateCover ?? true, coverAssetId } : {}) },
         musicType,
         songAttribute: songAttribute || undefined,
         ...(provider === "fanqie" ? {
@@ -334,6 +348,11 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         ARTIST_PROMPT_NOT_FOUND: "所选提示词已删除，请重新选择或取消关联。",
         ARTIST_ACCOUNT_MISMATCH: "该艺人已关联其他账号。",
         REVISION_CONFLICT: "艺人资料已有更新，请重新打开后再编辑。",
+        PUBLICATION_COVER_REQUIRED: "请选择静态封面后再保存。",
+        PUBLICATION_COVER_RESOLUTION: "静态封面的尺寸须与封面分辨率一致。",
+        PUBLICATION_COVER_INVALID: "封面图片无法读取，请选择有效的静态图片。",
+        PUBLICATION_COVER_ANIMATED: "请选择静态图片，不能使用动图。",
+        PUBLICATION_COVER_SIZE: "封面文件不能超过 20 MB。",
         NOT_FOUND: "该艺人已删除。",
       };
       setError(messages[code ?? ""] ?? (error instanceof Error ? error.message : "艺人信息保存失败，请重试。"));
@@ -391,8 +410,19 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         <label>
           封面分辨率
           <input placeholder={provider === "fanqie" ? `例如 ${formatCoverResolution(fanqieCoverResolution)}` : "例如 2048 × 2048"}
-            value={coverResolutionText} onChange={event => setCoverResolutionText(event.target.value)} />
+            value={coverResolutionText} onChange={event => {
+              setCoverResolutionText(event.target.value);
+              setDefaults(old => ({ ...old, coverAssetId: undefined }));
+            }} />
         </label>
+        {provider === "fanqie" && <>
+          <label>是否生成封面<select value={String(defaults.generateCover ?? true)} onChange={event =>
+            setDefaults(old => ({ ...old, generateCover: event.target.value === "true" }))}>
+            <option value="true">是</option><option value="false">否</option>
+          </select></label>
+          <div><PublicationCoverPicker file={coverFile} onChange={setCoverFile} disabled={saving} />
+            {defaults.coverAssetId && !coverFile && <small>已上传静态封面</small>}</div>
+        </>}
         <ArtistProfileFields value={profile} onChange={setProfile} required />
         <label>版权证明<select value={hasCopyrightProof === undefined ? "" : String(hasCopyrightProof)}
           onChange={event => setHasCopyrightProof(event.target.value === "true")}>

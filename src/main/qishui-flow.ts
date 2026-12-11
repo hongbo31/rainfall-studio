@@ -118,12 +118,67 @@ export class QishuiFlow{
    }catch(error){this.save({...job,stage:'unknown'});throw error;}
   });
  }
+ async fillAiUrl(page:Page,input:QishuiFillInput,guard:Guard,mode:AutomationBrowserMode='visible'){
+  return this.lock(input.accountId,async()=>{
+   await this.assertPage(page,guard);
+   if(input.writingMode!=='ai'||!input.publishUrl)throw Error('QISHUI_AI_PUBLISH_URL_REQUIRED');
+   const current=new URL(page.url()),requested=new URL(input.publishUrl);
+   if(current.origin!==requested.origin||!/^\/console\/complete-publish(?:-astra)?\/?$/u.test(current.pathname))
+    throw Error('QISHUI_AI_PUBLISH_PAGE_UNVERIFIED');
+   const old=this.status(input.accountId,input.workId);
+   if(old)throw Error('QISHUI_EXISTING_JOB_REVIEW_REQUIRED');
+   await page.getByText('音频片段',{exact:false}).first().waitFor({timeout:180_000});
+   await page.getByText(/完整版音频|完整版本音频/).first().waitFor({timeout:180_000});
+   await page.getByText(/加载中|上传中|处理中/).first().waitFor({state:'hidden',timeout:180_000});
+   await this.assertPage(page,guard);
+   if(await page.getByRole('button',{name:/上传完整版/}).count())throw Error('QISHUI_AI_RELEASE_AUDIO_NOT_READY');
+   const titleField=await uniqueVisible(page.getByRole('textbox',{name:'歌曲标题*',exact:true}));
+   const title=(await titleField.inputValue()).trim();
+   if(!title)throw Error('QISHUI_AI_RELEASE_TITLE_REQUIRED');
+   const performer=await fieldGroup(page,'表演者*','combobox');
+   if(await performer.getByRole('button',{name:input.performer+' close',exact:true}).count()!==1)
+    throw Error('QISHUI_PERFORMER_MISMATCH');
+   // The agent link already supplies the audio. The catalog check is read-only.
+   const catalog=await (mode==='background'?openBackgroundOfficialPage(page):page.context().newPage());
+   try{
+    await catalog.goto(qishuiOrigin+'/console/songs',{waitUntil:'domcontentloaded'});
+    await catalog.getByRole('heading',{name:'我的歌曲',exact:true}).waitFor({timeout:20_000});
+    if(await catalog.getByRole('link').filter({hasText:title}).count())throw Error('QISHUI_POSSIBLE_DUPLICATE');
+    const next=catalog.getByRole('button',{name:'Next',exact:true});
+    if(await next.count()&&await next.isEnabled())throw Error('QISHUI_CATALOG_REVIEW_REQUIRED');
+   }finally{await catalog.close();}
+   await this.assertPage(page,guard);
+   let job:Job={accountId:input.accountId,workId:input.workId,planRunId:input.planRunId,title,
+    fingerprint:createHash('sha256').update(input.publishUrl+'\n'+title).digest('hex'),
+    stage:'prepared',step:'preflight',updatedAt:new Date().toISOString()};
+   this.save(job);
+   const act=async(step:string,run:()=>Promise<unknown>)=>{
+    await this.assertPage(page,guard);job={...job,stage:'running',step};this.save(job);await run();await this.assertPage(page,guard);
+   };
+   try{
+    await act('ai',async()=>{const group=await fieldGroup(page,'以下歌曲均使用AI创作*','radio');
+      await group.getByRole('radio',{name:'是',exact:true}).check();});
+    await act('ai-tool',async()=>{await(await uniqueVisible(page.getByRole('combobox',{name:'使用的AI工具',exact:true}))).click();
+      await(await uniqueVisible(page.getByRole('option',{name:'tick '+input.aiTool,exact:true}))).click();});
+    for(const [label,name] of [['曲作者*',input.composer],['词作者*',input.lyricist]]){
+      await act(label,async()=>{
+        const group=await fieldGroup(page,label,'combobox');
+        if(await group.getByRole('button',{name:name+' close',exact:true}).count()===1)return;
+        if(name!==input.performer)throw Error('QISHUI_AUTHOR_SELECTION_REQUIRED');
+        await(await uniqueVisible(group.getByRole('button',{name:'添加自己',exact:true}))).click();
+        await group.getByRole('button',{name:name+' close',exact:true}).waitFor({timeout:20_000});
+      });
+    }
+    job={...job,stage:'form_ready',step:'review-upload'};this.save(job);return job;
+   }catch(error){this.save({...job,stage:'unknown'});throw error;}
+  });
+ }
  async authorization(page:Page,input:{accountId:string;workId:string;mode:string},guard:Guard){
   return this.lock(input.accountId,async()=>{
    const job=this.status(input.accountId,input.workId);
    if(!job||job.stage!=='form_ready')throw Error('QISHUI_FORM_REVIEW_REQUIRED');
    await this.assertPage(page,guard);
-   if(new URL(page.url()).pathname!=='/console/complete-publish'||await page.getByRole('textbox',{name:'歌曲标题*',exact:true}).inputValue()!==job.title)throw Error('QISHUI_PAGE_CHANGED');
+   if(!/^\/console\/complete-publish(?:-astra)?\/?$/u.test(new URL(page.url()).pathname)||await page.getByRole('textbox',{name:'歌曲标题*',exact:true}).inputValue()!==job.title)throw Error('QISHUI_PAGE_CHANGED');
    this.save({...job,stage:'running',step:'authorization'});
    try{
     await(await uniqueVisible(page.getByRole('button',{name:'下一步',exact:true}))).click();

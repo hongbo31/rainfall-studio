@@ -11,6 +11,7 @@ import { formatCoverResolution } from "./ArtistProfileFields";
 import HelpNote from "./HelpNote";
 import { MiguBatchLimitSelect, miguErrorCode, miguErrorText, MiguTemplateReadError, useMiguTemplates } from "./MiguTemplateSelection";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
+import { PublicationCoverPicker, uploadPublicationCover } from "./PublicationCoverPicker";
 import "../platform-management.css";
 
 type TemplateFields = Omit<MiguTemplate, "id" | "accountId" | "revision" | "copyrightProofMode" | "copyrightProofPath">;
@@ -25,6 +26,7 @@ const emptyTemplate: TemplateDraft = {
   name: "", promptTemplateId: "", language: "", instrumental: false, gender: "female", genres: [],
   copyrightScope: "", creatorDeclaration: "", aName: "", bName: "", batchLimit: miguBatchLimit,
   coverResolution: formatCoverResolution(miguCoverResolution),
+  generateCover: true, coverAssetId: null,
 };
 
 function GenrePicker({ value, onChange }: {
@@ -64,6 +66,7 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
       coverResolution: formatCoverResolution(draft.coverResolution ?? miguCoverResolution) };
   });
   const [saving, setSaving] = useState(false);
+  const [coverFile, setCoverFile] = useState<File | null>(null);
   const [issue, setIssue] = useState<{ code?: string; message: string }>();
   const flight = useRef(false);
   const nameInput = useRef<HTMLInputElement>(null);
@@ -78,7 +81,8 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
     draft.bName.trim().normalize().toLocaleLowerCase("en-US");
   const { data: coverResolution } = coverResolutionInputSchema.safeParse(draft.coverResolution);
   const valid = draft.name.trim() && draft.aName.trim() && draft.bName.trim() && !badName && distinctNames && knownPrompt &&
-    draft.language && draft.genres.length && draft.copyrightScope && draft.creatorDeclaration && coverResolution !== undefined;
+    draft.language && draft.genres.length && draft.copyrightScope && draft.creatorDeclaration && coverResolution !== undefined &&
+    (draft.generateCover || !!coverFile || !!draft.coverAssetId);
 
   function patch<K extends keyof TemplateDraft>(key: K, value: TemplateDraft[K]) {
     setDraft(previous => ({ ...previous, [key]: value }));
@@ -91,14 +95,16 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
     setSaving(true);
     setIssue(undefined);
     try {
+      const coverAssetId = coverFile ? await uploadPublicationCover(request, coverFile, coverResolution!) : draft.coverAssetId;
       await request("migu.templates.save", {
-        ...draft, accountId, coverResolution, copyrightProofMode: miguCopyrightProofMode,
+        ...draft, accountId, coverResolution, coverAssetId, copyrightProofMode: miguCopyrightProofMode,
         name: draft.name.trim(), aName: draft.aName.trim(), bName: draft.bName.trim(),
         ...(template && { templateId: template.id, expectedRevision: template.revision }),
       });
       onChanged("发布模板已保存");
     } catch (cause) {
-      setIssue({ code: miguErrorCode(cause), message: miguErrorText(cause, "保存发布模板失败，请重试。") });
+      setIssue({ code: miguErrorCode(cause), message: miguErrorText(cause,
+        cause instanceof Error ? cause.message : "保存发布模板失败，请重试。") });
     } finally {
       flight.current = false;
       setSaving(false);
@@ -151,13 +157,22 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
           onChange={event => patch("bName", event.target.value)} /></label>
         <MiguBatchLimitSelect label="每批上传上限" value={draft.batchLimit} onChange={value => patch("batchLimit", value)} />
         <label>封面分辨率<input required value={draft.coverResolution} aria-invalid={coverResolution === undefined}
-          maxLength={20} onChange={event => patch("coverResolution", event.target.value)} /></label>
+          maxLength={20} onChange={event => setDraft(previous => ({ ...previous,
+            coverResolution: event.target.value, coverAssetId: null }))} /></label>
+        <label>是否生成封面<select value={String(draft.generateCover)} onChange={event =>
+          patch("generateCover", event.target.value === "true")}>
+          <option value="true">是</option><option value="false">否</option>
+        </select></label>
+        <div className="migu-wide"><PublicationCoverPicker file={coverFile} onChange={setCoverFile} disabled={saving} />
+          {draft.coverAssetId && !coverFile && <small>已上传静态封面</small>}</div>
       </fieldset>
       {badName && <p className="notice" role="alert">模板名称、A名称和B名称须能用作文件夹名称。</p>}
       {!distinctNames && draft.aName.trim() && draft.bName.trim() && <p className="notice" role="alert">A名称和B名称须不同。</p>}
       {coverResolution === undefined && <p className="notice" role="alert">
         请输入边长为 {COVER_RESOLUTION_MIN}–{COVER_RESOLUTION_MAX} 像素的正方形尺寸，例如 1440 × 1440。
       </p>}
+      {!draft.generateCover && !coverFile && !draft.coverAssetId &&
+        <p className="notice" role="alert">请选择与封面分辨率一致的静态封面。</p>}
       {prompts.loading && <p className="muted" role="status">正在读取提示词引擎…</p>}
       {!!prompts.error && <div className="migu-feedback">
         <p className="notice" role="alert">读取提示词引擎失败，请重试。</p>

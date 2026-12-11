@@ -163,7 +163,7 @@ const lyricReviewFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyri
 const lyricTitleFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&lyricTitleRetryReasons.has(attempt.reason??'');
 const lyricResponseFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&!lyricReviewFailure(attempt)&&!lyricTitleFailure(attempt)&&!!attempt.externalTaskId&&canResumeLyricResponse(attempt.reason);
 function retryStageLabel(run:PlanCenterRun,attempt:PlanCenterStageAttempt){
- if(attempt.stage==='music_assets'&&workflowBrowserMusic(run.snapshot.workflow)?.provider==='suno_cn')return '重试下载原曲';
+ if(attempt.stage==='music_assets'&&workflowBrowserMusic(run.snapshot.workflow))return '重试下载原曲';
  const newLyricPipeline=attempt.result?.lyricPipelineVersion===1;
  if(lyricReviewFailure(attempt))return newLyricPipeline?'重试歌词优化和评分':'重试作词阶段';
  if(lyricTitleFailure(attempt)){

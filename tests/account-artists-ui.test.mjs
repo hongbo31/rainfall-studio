@@ -151,6 +151,16 @@ test("account management scopes the artist roster and edits it in a right panel"
   await roster.getByRole("button", { name: "编辑 素素的歌手" }).click();
   const editor = drawer.getByRole("form", { name: /编辑艺人信息/ });
   await expect(editor).toBeVisible();
+  const generateCover = editor.getByRole("combobox", { name: "是否生成封面" });
+  await expect(generateCover).toHaveValue("true");
+  await expect(editor.locator('input[type="file"]')).toHaveCount(1);
+  await generateCover.selectOption("false");
+  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await expect(editor.getByRole("alert")).toContainText("请先填写封面分辨率");
+  await editor.getByRole("textbox", { name: "封面分辨率", exact: true }).fill("1024 × 1024");
+  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await expect(editor.getByRole("alert")).toContainText("请选择与封面分辨率一致的静态封面");
+  await generateCover.selectOption("true");
   const musicType = editor.getByRole("combobox", { name: "音乐类型", exact: true });
   await expect(musicType.locator("option")).toHaveText(["原创", "翻唱"]);
   await expect(musicType).toHaveValue("original");

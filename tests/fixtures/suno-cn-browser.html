@@ -36,9 +36,26 @@
 const byId = id => document.getElementById(id);
 const log = data => console.log("fixture:" + JSON.stringify(data));
 const scenario = "SCENARIO";
+const latestUi = scenario === "latest-ui";
+if (scenario === "current-ui") {
+  byId("menu").className = "mega-menu";
+  byId("menu").dataset.testid = "more-menu-mega";
+}
+if (latestUi) {
+  const songsPanel = document.querySelector(".create-list-panel");
+  songsPanel.className = "suno-songs-panel";
+  songsPanel.innerHTML = '<div><div><span>我的歌曲</span></div></div><div><div class="song-rows"></div></div>';
+  byId("menu").className = "suno-work-menu";
+  byId("rename").textContent = "修改歌名";
+  byId("wave-request").textContent = "下载 WAV";
+  byId("menu").append(byId("rename"), byId("wave-request"));
+  byId("wave-dialog").className = "suno-wav-dialog";
+  byId("wave-dialog").setAttribute("role", "dialog");
+  byId("wave-ready").className = "";
+}
 const menuScenario = scenario.startsWith("wav-menu-");
-const resumablePair = menuScenario || ["wav-prepare-timeout", "wav-download-not-started"].includes(scenario);
-const partialRename = scenario === "text-rename-partial";
+const resumablePair = latestUi || menuScenario || ["wav-prepare-timeout", "wav-download-not-started"].includes(scenario);
+const partialRename = scenario === "text-rename-partial" || scenario === "text-result-no-more";
 const resumedRename = scenario === "text-rename-resume";
 const originalTitle = "Spring Water Meditation";
 const firstTitle = "窗边的灯";
@@ -51,7 +68,7 @@ if (scenario.startsWith("create-label-")) {
   byId("lyrics-section").hidden = true;
   document.querySelector(".custom-vocal-segment").hidden = true;
 }
-const list = document.querySelector(".create-list-scroll");
+const list = document.querySelector(".create-list-scroll, .song-rows");
 const popup = byId("menu");
 const waveDialog = byId("wave-dialog");
 const waveReady = byId("wave-ready");
@@ -76,17 +93,24 @@ if (scenario === "signed-out" || scenario === "login-hydration") {
 
 function song(id, title, timestamp) {
   const row = document.createElement("div");
-  row.className = "song-item";
+  row.className = latestUi ? "suno-song-card" : "song-item";
   rowKeys.set(row, id);
   if (!timestamp) row.dataset.id = id;
   const label = document.createElement("span");
   label.className = "song-title";
   label.textContent = title;
   const more = document.createElement("button");
-  more.className = "icon-more";
-  more.textContent = "...";
+  more.className = latestUi ? "" : scenario === "current-ui" ? "work-more-trigger-btn" : "icon-more";
+  if (scenario === "current-ui") more.dataset.testid = "work-more-btn";
+  more.innerHTML = latestUi ? "<span> 更多 </span>" : "...";
   more.onclick = () => { activeSong = row; popup.hidden = false; };
-  row.append(label, more);
+  row.append(label);
+  if (scenario !== "text-result-no-more" || id === "old") row.append(more);
+  if (scenario === "text-result-no-more" && (id === "A" || id === "B")) {
+    const image = document.createElement("img");
+    image.src = `https://example.com/cover-${id}.png`;
+    row.append(image);
+  }
   if (timestamp) {
     const meta = document.createElement("div");
     meta.className = "song-meta";

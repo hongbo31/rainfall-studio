@@ -161,12 +161,15 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
   await expect(proof).toHaveValue("统一发布协议");
   await proof.focus();
   await expect(proof).toBeFocused();
-  await expect(editor.locator('input[type="file"]')).toHaveCount(0);
+  await expect(editor.locator('input[type="file"]')).toHaveCount(1);
   await expect(editor.getByRole("button", { name: "选择文件", exact: true })).toHaveCount(0);
   await editor.getByLabel("创作者声明").selectOption(draft.creatorDeclaration);
   await editor.getByLabel("A名称").fill(draft.aName);
   await editor.getByLabel("B名称").fill(draft.bName);
   await expect(editor.getByLabel("封面分辨率")).toHaveValue("1440 × 1440");
+  await editor.getByLabel("是否生成封面").selectOption("false");
+  await expect(editor.getByRole("button", { name: "保存模板" })).toBeDisabled();
+  await editor.getByLabel("是否生成封面").selectOption("true");
   const uploadLimit = editor.getByLabel("每批上传上限");
   await expect(uploadLimit).toHaveValue("10");
   await expect(uploadLimit.locator("option")).toHaveText(Array.from({ length: 10 }, (_, index) => `${index + 1} 首`));
@@ -174,7 +177,8 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
   await editor.getByRole("button", { name: "保存模板" }).click();
   await expect(editor).toBeHidden();
   const creation = calls.find(row => row.method === "migu.templates.save");
-  assert.deepEqual(creation.input, { accountId: primary.id, ...draft, batchLimit: 2, coverResolution: 1440 });
+  assert.deepEqual(creation.input, { accountId: primary.id, ...draft, batchLimit: 2, coverResolution: 1440,
+    gender: "female", generateCover: true, coverAssetId: null });
 
   const legacyPath = "C:\\fixture\\old-proof.pdf";
   const { copyrightProofMode, coverResolution, ...legacy } = saved;

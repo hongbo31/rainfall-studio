@@ -1,5 +1,5 @@
 import type { Page } from "playwright-core";
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AutomationBrowserMode } from "../shared/automation-browser";
@@ -7,7 +7,9 @@ import type { QishuiStudioCheckpoint, QishuiStudioInput, QishuiStudioRun, Qishui
 import { captureAutomationFailure } from "./automation-diagnostics";
 import { navigatePlatformPage } from "./browser-navigation";
 import { setQishuiWindowMode } from "./qishui-browser-window";
-import { qishuiCreateUrl, qishuiGenerationRetryableRejection, qishuiOrigin } from "../shared/qishui";
+import { qishuiAiStudioUrl, qishuiCreateUrl, qishuiGenerationRetryableRejection, qishuiOrigin } from "../shared/qishui";
+import { exportQishuiAiSong, generateQishuiAiSongs, readQishuiAiSongLyrics,
+  type QishuiAiSongCandidate } from "./qishui-ai-song-page";
 import { authorizeQishuiRelease, findAlternateQishuiCandidate, generateQishuiCandidate, openQishuiCandidateRelease,
   exportQishuiCandidate, prepareQishuiAuthorization, prepareQishuiCreation } from "./qishui-studio-page";
 
@@ -121,9 +123,12 @@ export class QishuiStudio {
     const previous = this.status(input.accountId);
     if (previous?.requestId === input.requestId) return previous;
     if (previous && ["running", "authorization"].includes(previous.state)) throw Error("QISHUI_STUDIO_BUSY");
-    if (input.creationMode === "inspiration" && !input.inspiration) throw Error("QISHUI_INSPIRATION_REQUIRED");
-    if (input.creationMode === "professional" && !input.style) throw Error("QISHUI_STYLE_REQUIRED");
-    if (input.creationMode === "professional" && settings.songType === "vocal" && !input.lyrics.trim())
+    if (input.writingMode === "ai" && !input.aiSong) throw Error("QISHUI_AI_INPUT_REQUIRED");
+    if (input.writingMode !== "ai" && input.creationMode === "inspiration" && !input.inspiration)
+      throw Error("QISHUI_INSPIRATION_REQUIRED");
+    if (input.writingMode !== "ai" && input.creationMode === "professional" && !input.style)
+      throw Error("QISHUI_STYLE_REQUIRED");
+    if (input.writingMode !== "ai" && input.creationMode === "professional" && settings.songType === "vocal" && !input.lyrics.trim())
       throw Error("QISHUI_LYRICS_REQUIRED");
     const pages = plan && this.planPages.get(plan.runId);
     if (pages && pages.accountId !== input.accountId) throw Error("QISHUI_ACCOUNT_REQUIRED");
@@ -156,7 +161,8 @@ export class QishuiStudio {
         task.guard();
         // Reset the previous round's form and details in the same owned tab.
         try {
-          await navigatePlatformPage(page, qishuiCreateUrl, 20_000, { platform: "ACCOUNT", origin: qishuiOrigin, guard: task.guard });
+          await navigatePlatformPage(page, input.writingMode === "ai" ? qishuiAiStudioUrl : qishuiCreateUrl, 20_000,
+            { platform: "ACCOUNT", origin: qishuiOrigin, guard: task.guard });
         } catch (error) {
           task.guard();
           if (!studio.isClosed()) throw error;
@@ -178,11 +184,25 @@ export class QishuiStudio {
         task.guard();
         if (task.windowMode === "visible") await page.bringToFront();
       }
+      if (input.writingMode === "ai") {
+        await this.runAi(task, input, page);
+        return;
+      }
       this.progress(task, "filling-creation");
       const studioGuard = await prepareQishuiCreation(page, input, settings, task.guard);
       this.progress(task, "generating");
       const generated = await generateQishuiCandidate(page, studioGuard, () => this.dispatch(task, "generating"),
-        true, () => { task.dispatched = true; });
+        true, () => { task.dispatched = true; },
+        async waiting => {
+          if (waiting) {
+            this.progress(task, "waiting-existing-generation");
+            return;
+          }
+          this.progress(task, "filling-creation");
+          // An earlier batch completing can rerender and reset the shared composer.
+          await prepareQishuiCreation(page, input, settings, task.guard);
+          this.progress(task, "generating");
+        });
       if (Array.isArray(generated) && input.publication.platform !== "qishui") {
         if (!task.archiveExport || !input.titleA?.trim() || !input.titleB?.trim()) throw Error("QISHUI_EXPORT_ARCHIVE_UNAVAILABLE");
         task.view = { ...task.view, title: input.titleA, step: "exporting-first" };
@@ -249,6 +269,84 @@ export class QishuiStudio {
       if (task.planRunId) await this.continueRelease(task, candidate);
     } catch (error) {
       await this.fail(task, error);
+    }
+  }
+
+  private aiCheckpointCandidate(candidate: QishuiAiSongCandidate) {
+    const digits = BigInt("0x" + createHash("sha256")
+      .update(candidate.messageId + ":" + candidate.ordinal).digest("hex").slice(0, 20)).toString();
+    return { id: `${candidate.ordinal}_${digits}`, title: candidate.title };
+  }
+
+  private async runAi(task: Task, input: QishuiStudioInput, page: Page) {
+    if (!input.aiSong || !input.titleA?.trim() || !input.titleB?.trim()) throw Error("QISHUI_AI_INPUT_REQUIRED");
+    await navigatePlatformPage(page, qishuiAiStudioUrl, 20_000,
+      { platform: "ACCOUNT", origin: qishuiOrigin, guard: task.guard });
+    this.progress(task, "ai-preparing");
+    const candidates = await generateQishuiAiSongs(page, input, task.guard, async () => {
+      await this.dispatch(task, "generating");
+      task.dispatched = true;
+      this.progress(task, "ai-generating");
+    });
+    const checkpointCandidate = { ...this.aiCheckpointCandidate(candidates[0]), title: input.titleA.trim() };
+    task.view = { ...task.view, title: input.titleA.trim(), candidateId: checkpointCandidate.id,
+      alternateTitle: candidates[1].title };
+    await this.record(task, "exporting", checkpointCandidate);
+    const destination = input.publication.platform === "qishui" ? "qishui" : "download";
+    const downloaded: string[] = [];
+    const warnings: string[] = [];
+    try {
+      for (let index = 0; index < (destination === "qishui" && !task.planRunId ? 1 : 2); index++) {
+        task.guard();
+        const title = index === 0 ? input.titleA.trim() : input.titleB.trim();
+        const currentCandidate = { ...this.aiCheckpointCandidate(candidates[index]!), title };
+        if (index > 0) await this.record(task, "exporting", currentCandidate);
+        this.progress(task, index === 0 ? "ai-exporting-first" : "ai-exporting-second", title);
+        const result = await exportQishuiAiSong(page, candidates[index]!, {
+          title, exportMode: input.exportMode, masteringStyle: input.masteringStyle, destination,
+        }, task.guard);
+        if (result.releaseUrl) {
+          const releasePage = result.releasePage;
+          this.trackPage(task, releasePage);
+          task.view = { ...task.view, title, releaseUrl: result.releaseUrl,
+            alternateTitle: candidates[1].title };
+          if (!task.planRunId) break;
+          await this.record(task, "releasing", currentCandidate);
+          this.progress(task, "opening-release", title);
+          if (releasePage.isClosed()) throw Error("QISHUI_AI_RELEASE_PAGE_UNVERIFIED");
+          try {
+            const terms = await prepareQishuiAuthorization(releasePage, title, task.settings, task.guard,
+              step => this.progress(task, step));
+            task.view = { ...task.view, state: "authorization", step: "reviewing-authorization", terms, title,
+              candidateId: currentCandidate.id };
+            return;
+          } catch (error) {
+            if (!(error instanceof Error) || error.message !== "QISHUI_RELEASE_AUDIO_CUTOFF" || index > 0) throw error;
+            if (releasePage === page) throw Error("QISHUI_AI_SECOND_CANDIDATE_CONTEXT_UNAVAILABLE");
+            await releasePage.close();
+            this.trackPage(task, page);
+            task.view = { ...task.view, releaseUrl: undefined };
+            this.progress(task, "returning-to-create", input.titleB.trim());
+            continue;
+          }
+        }
+        if (!result.file || !task.archiveExport) throw Error("QISHUI_EXPORT_ARCHIVE_UNAVAILABLE");
+        downloaded.push(result.file);
+        const lyrics = await readQishuiAiSongLyrics(page, candidates[index]!);
+        if (!lyrics.trim()) warnings.push(`AI_LYRICS_UNAVAILABLE_${index === 0 ? "A" : "B"}`);
+        this.progress(task, index === 0 ? "archiving-first" : "archiving-second", title);
+        const archived = await task.archiveExport(result.file, index === 0 ? "A" : "B", title, lyrics);
+        if (archived && typeof archived === "object" && "coverWarning" in archived &&
+          typeof archived.coverWarning === "string") warnings.push(`${index === 0 ? "A" : "B"}:${archived.coverWarning}`);
+      }
+      if (destination === "qishui" && task.planRunId) throw Error("QISHUI_AI_RELEASE_LINK_UNVERIFIED");
+      task.view = { ...task.view, state: "completed",
+        step: destination === "qishui" ? "ai-release-link-ready" : "export-complete",
+        title: input.titleA.trim(), ...(warnings.length ? { warnings } : {}) };
+      try { await this.record(task, "exported", checkpointCandidate); }
+      catch { task.view = { ...task.view, warnings: [...new Set([...(task.view.warnings ?? []), "QISHUI_EXPORT_CHECKPOINT_FAILED"])] }; }
+    } finally {
+      await Promise.all(downloaded.map(file => rm(file, { force: true }).catch(() => undefined)));
     }
   }
 
@@ -409,6 +507,7 @@ export class QishuiStudio {
     return this.checkpoint({ accountId: task.settings.accountId, requestId: task.view.requestId,
       promptTemplateId: task.settings.promptTemplateId, promptEngine: task.promptEngine,
       phase, title: candidate?.title ?? task.view.title, candidateId: candidate?.id ?? task.view.candidateId,
+      releaseUrl: task.view.releaseUrl, alternateTitle: task.view.alternateTitle,
       publication: task.publication,
       at: new Date().toISOString() });
   }
@@ -444,10 +543,35 @@ export class QishuiStudio {
           : "QISHUI_STUDIO_CONTROL_CHANGED";
     const { screenshotId } = await captureAutomationFailure(this.root, "qishui", task.authorizing ? "accept" : task.view.step,
       task.page, reason, task.view.requestId);
-    task.pages.studio = undefined;
+    let retryReason = reason;
+    let refreshed = false;
+    if (task.planRunId && reason === qishuiGenerationRetryableRejection) {
+      try {
+        await task.checkPlan?.();
+        this.progress(task, "refreshing-after-rejection");
+        const page = task.pages.studio;
+        if (!page || page.isClosed()) throw Error("QISHUI_WINDOW_REQUIRED");
+        const original = new URL(page.url());
+        if (original.origin !== qishuiOrigin || !/^\/studio(?:\/|$)/u.test(original.pathname))
+          throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+        const response = await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
+        task.guard();
+        const current = new URL(page.url());
+        if (!response?.ok() || current.origin !== original.origin || current.pathname !== original.pathname)
+          throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+        refreshed = true;
+      } catch {
+        retryReason = "QISHUI_GENERATION_RETRY_REFRESH_FAILED";
+      }
+    }
+    if (task.stopped) {
+      this.stopped(task);
+      return;
+    }
+    if (!refreshed) task.pages.studio = undefined;
     const definitiveRejection = reason === qishuiGenerationRetryableRejection ||
       reason === "QISHUI_GENERATION_DESCRIPTION_UNSUPPORTED" || reason === "QISHUI_GENERATION_REJECTED";
     task.view = { ...task.view, state: task.dispatched && !definitiveRejection ? "unknown" : "failed",
-      terms: undefined, reason, screenshotId };
+      terms: undefined, reason: retryReason, screenshotId };
   }
 }

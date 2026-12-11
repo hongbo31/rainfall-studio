@@ -12,6 +12,10 @@ import { defaultWorkflowQishuiInputs, workflowQishuiInputsComplete, type Workflo
 import { isQishuiStudioWorkflow, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
 import { qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioSchemas, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 
+function selectedQishuiInputs(inputs?: WorkflowQishuiInputs): WorkflowQishuiInputs {
+  return inputs ? { title: "title", alternateTitle: "alternateTitle", ...inputs } : defaultWorkflowQishuiInputs;
+}
+
 export function freezeQishuiStudioPlan(repo: Repository, plan: PlanCenterPlan): PlanCenterPlan {
   const workflow = plan.workflow!;
   const draft = workflow.qishuiStudio!;
@@ -55,13 +59,13 @@ export function freezeQishuiStudioPlan(repo: Repository, plan: PlanCenterPlan): 
     styleName = style.name;
   }
   const usesLyrics = qishuiStudioUsesLyrics(workflow.graph);
-  if (usesLyrics && !workflowQishuiInputsComplete(draft.inputs ?? defaultWorkflowQishuiInputs,
+  if (usesLyrics && draft.writingMode !== "ai" && !workflowQishuiInputsComplete(selectedQishuiInputs(draft.inputs),
     draft.creationMode, settings.songType === "instrumental")) throw Error("QISHUI_STUDIO_PLAN_INPUT_INVALID");
   const { promptTemplateId } = settings;
   const source = promptTemplateId ? repo.maybe("promptTemplates", promptTemplateId) : undefined;
   const prompt = source?.content?.trim()
     ? { id: source.id, revision: source.revision, name: source.name, content: source.content } : null;
-  if (usesLyrics && !prompt) throw Error("QISHUI_PROMPT_REQUIRED");
+  if (usesLyrics && draft.writingMode !== "ai" && !prompt) throw Error("QISHUI_PROMPT_REQUIRED");
   const frozen = { ...plan, songType: settings.songType, workflow: {
     ...workflow,
     qishuiStudio: { ...draft, promptTemplateId: undefined },
@@ -88,9 +92,10 @@ export function qishuiStudioPlanIssue(repo: Repository, plan: PlanCenterPlan) {
   }
   if (!qishuiStudioUsesLyrics(plan.workflow?.graph)) return;
   const draft = plan.workflow!.qishuiStudio!;
-  if (!workflowQishuiInputsComplete(draft.inputs ?? defaultWorkflowQishuiInputs, draft.creationMode, plan.songType === "instrumental"))
+  if (draft.writingMode !== "ai" && !workflowQishuiInputsComplete(selectedQishuiInputs(draft.inputs),
+    draft.creationMode, plan.songType === "instrumental"))
     return "QISHUI_STUDIO_PLAN_INPUT_INVALID";
-  if (!frozen.prompt) return "QISHUI_PROMPT_REQUIRED";
+  if (draft.writingMode !== "ai" && !frozen.prompt) return "QISHUI_PROMPT_REQUIRED";
   if (workflow?.doubaoLyrics) return;
   const route = plan.routeSnapshot?.text;
   const provider = plan.workflow?.graph?.nodes.find(node => node.startsWith("text:"))?.slice(5);
@@ -106,7 +111,7 @@ function planInput(plan: PlanCenterPlan, requestId: string, item?: PlanCenterIte
   const advanced = draft.creationMode === "professional";
   const linked = qishuiStudioUsesLyrics(workflow.graph);
   const material = item?.material;
-  const inputs = draft.inputs ?? defaultWorkflowQishuiInputs;
+  const inputs = selectedQishuiInputs(draft.inputs);
   const fields = { title: material?.title, alternateTitle: material?.alternateTitle, style: material?.musicPrompt, lyrics: material?.lyrics };
   const fromText = (field: keyof WorkflowQishuiInputs) => {
     const source = inputs[field];
@@ -114,8 +119,14 @@ function planInput(plan: PlanCenterPlan, requestId: string, item?: PlanCenterIte
     return typeof value === "string" ? value : "";
   };
   const styleLimit = pure ? qishuiPromptLimit - qishuiInstrumentalStyleSuffix.length : qishuiPromptLimit;
+  const aiSong = draft.aiSong && draft.writingMode === "ai" ? {
+    ...draft.aiSong,
+    inspiration: [draft.aiSong.inspiration,
+      ...(linked ? [fromText("style"), fromText("lyrics")].filter(Boolean) : [])].join("\n\n").slice(0, 50_000),
+  } : undefined;
   const parsed = qishuiStudioSchemas["qishui.studio.start"].safeParse({
-    accountId: workflow.accountId, requestId, creationMode: draft.creationMode,
+    accountId: workflow.accountId, requestId, writingMode: draft.writingMode, aiSong,
+    creationMode: draft.creationMode,
     ...(draft.model ? { model: draft.model } : {}),
     titleA: linked ? fromText("title") : draft.titleA,
     titleB: linked ? fromText("alternateTitle") : draft.titleB,
@@ -130,7 +141,8 @@ function planInput(plan: PlanCenterPlan, requestId: string, item?: PlanCenterIte
   });
   if (!parsed.success) throw Error("QISHUI_STUDIO_PLAN_INPUT_INVALID");
   const { inspiration, style, lyrics } = parsed.data;
-  if (advanced ? !style || style.length > styleLimit || !pure && !lyrics.trim() : !inspiration)
+  if (draft.writingMode === "ai" ? !parsed.data.aiSong || !parsed.data.titleA || !parsed.data.titleB
+    : advanced ? !style || style.length > styleLimit || !pure && !lyrics.trim() : !inspiration)
     throw Error("QISHUI_STUDIO_PLAN_INPUT_INVALID");
   return parsed.data;
 }
@@ -140,6 +152,7 @@ const report = z.strictObject({ runId: z.uuid(), status: z.object({
   requestId: z.uuid(), state: z.enum(["running", "candidate_ready", "authorization", "completed", "failed", "stopped", "unknown"]),
   step: z.string().regex(/^[a-z0-9-]{1,80}$/), title: z.string().trim().max(500).optional(),
   reason: z.string().max(500).optional(), screenshotId: z.string().max(500).optional(),
+  releaseUrl: z.url().optional(), alternateTitle: z.string().trim().max(200).optional(),
   warnings: z.array(z.string().max(120)).max(10).optional(),
 }) });
 const live = new Set(["running", "waiting"]);
@@ -225,7 +238,10 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
     : status.state === "failed" || status.state === "stopped" ? "failed" : "waiting";
   const warning = status.warnings?.length ? qishuiStudioWarningMessage(status.warnings) : undefined;
   const reason = status.state === "authorization" ? "QISHUI_STUDIO_AUTHORIZATION_REQUIRED"
-    : status.state === "stopped" ? "QISHUI_STUDIO_STOPPED" : warning ?? status.reason;
+    : status.state === "stopped" ? "QISHUI_STUDIO_STOPPED"
+    : status.state === "running" && status.step === "waiting-existing-generation" ? "QISHUI_GENERATION_WAITING_EXISTING"
+    : status.state === "running" && status.step === "refreshing-after-rejection" ? "QISHUI_GENERATION_REFRESHING"
+    : warning ?? status.reason;
   if (attempt.state === state && attempt.reason === reason && attempt.result?.step === status.step &&
       attempt.result?.title === status.title && attempt.result?.screenshotId === status.screenshotId) return null;
   if (state === "succeeded" && status.title) {
@@ -235,6 +251,8 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
   return studio.planCenterService().record({
     attemptId: attempt.id, status: state, reason, ...(state === "succeeded" ? { evidenceId: status.requestId } : {}),
     result: { step: status.step, ...(status.title ? { title: status.title } : {}),
+      ...(status.releaseUrl ? { releaseUrl: status.releaseUrl } : {}),
+      ...(status.alternateTitle ? { alternateTitle: status.alternateTitle } : {}),
       ...(status.screenshotId ? { screenshotId: status.screenshotId } : {}) },
   });
 }

@@ -12,7 +12,8 @@ test("汽水历史执行保留候选歌名、官网入口和失败截图", async
       import { createRoot } from 'react-dom/client';
       import { Context } from './src/renderer/context';
       import QishuiStudioAutomation from './src/renderer/components/QishuiStudioAutomation';
-      const value = { data: { mode: 'production' }, call: window.fixtureCall };
+      const value = { data: { mode: 'production', accounts: [], artists: [], works: [],
+        platformWorkflow: { profiles: [] } }, runtime: {}, call: window.fixtureCall };
       createRoot(document.getElementById('root')).render(<Context.Provider value={value}>
         <QishuiStudioAutomation accountId="original-account" requestScope="original-request"
           savedFailure={{ step: 'opening-release', reason: 'QISHUI_CANDIDATE_UNAVAILABLE',
@@ -81,42 +82,20 @@ test("the Qishui execution drawer fills its width and stacks inputs in a narrow 
   await page.goto(url);
   await page.addStyleTag({ content: outputFiles.find(file => file.path.endsWith(".css")).text });
   await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js")).text });
-  const drawer = page.getByRole("dialog", { name: "汽水音乐 · 创作与发行" });
+  const drawer = page.getByRole("dialog", { name: "汽水音乐 · 发行歌曲" });
   const account = drawer.getByLabel("发布账号", { exact: true });
-  const mode = drawer.getByLabel("创作模式", { exact: true });
-  const model = drawer.getByLabel("模型选择", { exact: true });
-  const start = drawer.getByRole("button", { name: "开始生成" });
-  const inspiration = drawer.getByLabel("灵感", { exact: true });
-  await expect(inspiration).toBeVisible();
-  await expect(start).toBeDisabled();
-  assert.ok((await inspiration.boundingBox()).width > (await account.boundingBox()).width - 42);
-  assert.equal((await mode.boundingBox()).y, (await model.boundingBox()).y);
-  await drawer.getByRole("button", { name: "载入账号提示词" }).click();
-  await expect(inspiration).toHaveValue("安静的春雨与木吉他");
-  await mode.selectOption("professional");
-  await expect(drawer.getByLabel("歌词", { exact: true })).toBeVisible();
-  const style = drawer.getByLabel("风格描述", { exact: true });
-  assert.ok((await style.boundingBox()).width > (await account.boundingBox()).width - 42);
-  await expect(start).toBeDisabled();
-  await mode.selectOption("inspiration");
-  await expect(inspiration).toHaveValue("安静的春雨与木吉他");
-
+  await expect(account).toBeVisible();
+  await expect(drawer.getByRole("region", { name: "汽水发行歌曲" })).toBeVisible();
+  await drawer.getByText("发布已有作品", { exact: true }).click();
+  const writingMode = drawer.getByRole("combobox", { name: "写歌模式", exact: true });
+  await expect(writingMode).toBeVisible();
+  await writingMode.selectOption("ai");
+  await expect(drawer.getByLabel("汽水发布跳转链接", { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 360, height: 530 });
   await account.selectOption("instrumental");
-  await expect(mode).toBeVisible();
-  await mode.selectOption("professional");
-  await expect(drawer.getByLabel("歌词", { exact: true })).toHaveCount(0);
-  assert.ok((await model.boundingBox()).y > (await mode.boundingBox()).y);
-  await model.selectOption("Sway v5.5");
-  await style.fill("纯音乐 · 木吉他与雨声");
-  await expect(drawer.getByText("发布已有作品", { exact: true })).toBeVisible();
   await expect(drawer.getByRole("button", { name: "关闭", exact: true })).toBeInViewport();
   assert.equal(await drawer.locator(".scroll-panel-body").evaluate(el => el.scrollWidth - el.clientWidth), 0);
-  await start.click();
-  await expect.poll(() => calls.filter(call => call.method === "qishui.studio.start").length).toBe(1);
-  const run = calls.find(call => call.method === "qishui.studio.start").input;
-  assert.deepEqual({ ...run, requestId: undefined }, { accountId: "instrumental", requestId: undefined,
-    creationMode: "professional", model: "Sway v5.5", inspiration: "", style: "纯音乐 · 木吉他与雨声", lyrics: "" });
+  assert.equal(calls.filter(call => call.method === "qishui.studio.start").length, 0);
 });
 
 test("the plan publisher scopes the current contract and requires user confirmation to record submission", async t => {
@@ -208,7 +187,7 @@ test("the plan publisher scopes the current contract and requires user confirmat
   assert.deepEqual(calls.filter(call => call.method === "work.read"), [{ method: "work.read", input: { id: plan.workId } }]);
   assert.deepEqual(calls.filter(call => call.method !== "works.page" && call.method !== "work.read"), [
     { method: "publish.qishui.status", input: scope },
-    { method: "publish.qishui.fill", input: { ...scope, variant: "B", performer: "计划表演者", composer: "计划曲作者", lyricist: "计划词作者", ai: true, aiTool: "其他" } },
+    { method: "publish.qishui.fill", input: { ...scope, variant: "B", writingMode: "classic", performer: "计划表演者", composer: "计划曲作者", lyricist: "计划词作者", ai: true, aiTool: "其他" } },
     { method: "publish.qishui.authorization", input: { ...scope, mode: "exclusive_agency" } },
     { method: "publish.qishui.contract", input: scope },
     { method: "publish.qishui.accept", input: { ...scope, contractHash: contract.contractHash, reviewToken: contract.reviewToken, confirmed: true } },

@@ -8,6 +8,15 @@ export const qishuiCreateUrl = qishuiOrigin + "/studio/create";
 export const qishuiPublishUrl = qishuiOrigin + "/console/publish?source=nav";
 export const qishuiModels = ["Sodance v3.0", "MiniMax v2.6", "TemPolor v4.1a", "音潮 v3.0",
   "SeedMusic v1.0 preview", "TemPolor v4.0", "Sway v5.5"] as const;
+export const qishuiAiVideoModels = ["modelName-aATc2D", "Seedance 2.0 Pro", "Seedance 2.0 Mini"] as const;
+export const qishuiAiStudioUrl = qishuiOrigin + "/studio";
+export const QishuiAiPublishUrlSchema = z.url().refine(value => {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.origin === qishuiOrigin &&
+      /^\/console\/complete-publish(?:-astra)?\/?$/u.test(url.pathname);
+  } catch { return false; }
+}, "QISHUI_AI_PUBLISH_URL_INVALID");
 export const qishuiRegions = { global: "全球", china: "中国（含港澳台）", mainland: "中国大陆" } as const;
 export const qishuiPromptLimit = 1000;
 export const qishuiInstrumentalStyleSuffix = "\n纯音乐，无人声、无歌词。";
@@ -39,8 +48,34 @@ export function resolveQishuiPlanStyle(styles: readonly QishuiStyleTemplate[], s
   if (matches.length === 1) return matches[0];
 }
 
+const aiMaterialPath = z.string().trim().min(1).max(32767);
+const aiNamedMaterial = z.strictObject({
+  path: aiMaterialPath,
+  name: z.string().trim().min(1).max(100),
+  description: z.string().trim().max(2000).optional(),
+});
+export const QishuiAiSongSchema = z.strictObject({
+  modelCategory: z.enum(["auto", "music", "video"]),
+  model: z.string().trim().optional(),
+  inspiration: z.string().trim().min(1).max(50_000),
+  materials: z.strictObject({
+    referenceImages: z.array(aiMaterialPath).max(30),
+    audio: z.strictObject({ path: aiMaterialPath,
+      range: z.enum(["full", "highlight1", "highlight2", "highlight3"]) }).optional(),
+    characters: z.array(aiNamedMaterial).max(20),
+    scenes: z.array(aiNamedMaterial).max(30),
+    style: aiNamedMaterial.optional(),
+  }),
+}).refine(value => value.modelCategory === "auto" ? !value.model
+  : value.modelCategory === "music" ? qishuiModels.includes(value.model as typeof qishuiModels[number])
+    : qishuiAiVideoModels.includes(value.model as typeof qishuiAiVideoModels[number]),
+  "QISHUI_AI_MODEL_INVALID");
+export type QishuiAiSongInput = z.infer<typeof QishuiAiSongSchema>;
+
 const studioInput = account.extend({
   requestId: z.uuid(),
+  writingMode: z.enum(["classic", "ai"]).default("classic"),
+  aiSong: QishuiAiSongSchema.optional(),
   creationMode: z.enum(["inspiration", "professional"]),
   model: z.enum(qishuiModels).optional(),
   titleA: z.string().trim().max(80).optional(),
@@ -105,9 +140,13 @@ export type QishuiStudioRun = {
   warnings?: string[];
   terms?: string;
   screenshotId?: string;
+  releaseUrl?: string;
+  alternateTitle?: string;
 };
 const qishuiStudioWarningLabels: Record<string, string> = {
   ...credentialFailureMessages,
+  AI_LYRICS_UNAVAILABLE_A: "第一首歌词未能从本次对话读取，请在官网核对并补存",
+  AI_LYRICS_UNAVAILABLE_B: "第二首歌词未能从本次对话读取，请在官网核对并补存",
   QISHUI_COVER_ARCHIVE_FAILED: "封面处理未完成",
   QISHUI_COVER_CONFIGURATION_INVALID: "封面配置字段不完整或格式无效，请重新选择图像渠道和模型",
   QISHUI_COVER_STEP_FAILED: "封面处理遇到未分类错误，请检查图像渠道配置、封面分辨率和下载目录",
@@ -161,6 +200,8 @@ export const QishuiStudioCheckpointSchema = account.extend({
   publication: studioInput.shape.publication.default({ platform: "qishui" }),
   title: z.string().trim().min(1).max(200).optional(),
   candidateId: z.string().regex(/^\d+_\d{1,30}$/u).optional(),
+  releaseUrl: QishuiAiPublishUrlSchema.optional(),
+  alternateTitle: z.string().trim().min(1).max(200).optional(),
   promptTemplateId: z.uuid().nullable(),
   promptEngine: z.string().optional(),
   at: z.iso.datetime(),
@@ -171,11 +212,16 @@ export const qishuiStudioCreationErrors = {
   QISHUI_GENERATE_UNAVAILABLE: "汽水官网没有显示可用的生成按钮；请核对创作模式、模型、输入内容和页面提示。",
   QISHUI_GENERATE_BUTTON_OBSCURED: "汽水生成按钮滚动到视口后，按钮内部仍未找到安全点击位置；可能被页面浮层遮挡。本次未提交，请关闭遮挡内容后重试。",
   QISHUI_GENERATE_BUTTON_NOT_ACTIONABLE: "汽水生成按钮可见，但页面变化期间未能通过安全点击检查；可能有悬停动画、位置变化或浮层拦截。本次未提交，请查看失败截图后重试。",
-  [qishuiGenerationRetryableRejection]: "汽水明确拒绝了本次歌曲描述。系统会从画布作词节点重新生成，再提交妙响；最多自动重试 3 次。",
+  [qishuiGenerationRetryableRejection]: "妙响明确提示本次歌曲生成失败。系统会从画布作词节点重新生成，再提交妙响；最多自动重试 3 次。",
   QISHUI_GENERATION_DESCRIPTION_UNSUPPORTED: "汽水官网拒绝了本次创作描述：描述暂不支持生成。请调整风格描述或歌词后再执行。",
   QISHUI_GENERATION_REJECTED: "汽水官网提示歌曲生成失败；请查看失败截图中的官网提示，调整内容后再执行。",
   QISHUI_GENERATION_AMBIGUOUS: "汽水已收到生成操作，但页面候选无法确认本次生成的两首歌曲。请在官网核对结果，不要重复提交。",
   QISHUI_GENERATION_START_UNCONFIRMED: "汽水生成操作后，页面未确认出现生成中状态或失败提示。请在官网核对原任务，不要重复提交。",
+  QISHUI_GENERATION_ALREADY_RUNNING: "汽水账号当时已有歌曲正在生成，本轮尚未提交。",
+  QISHUI_GENERATION_WAITING_EXISTING: "正在等待汽水账号已有歌曲生成结束",
+  QISHUI_GENERATION_EXISTING_TIMEOUT: "等待汽水账号已有歌曲生成结束超时，本轮尚未提交。请查看官网生成进度。",
+  QISHUI_GENERATION_REFRESHING: "汽水明确拒绝了本轮创作，正在刷新创作页",
+  QISHUI_GENERATION_RETRY_REFRESH_FAILED: "汽水明确拒绝了本轮创作。创作页刷新失败，画布重跑已暂停。",
   QISHUI_GENERATION_CANDIDATES_UNCONFIRMED: "汽水生成状态已出现，但进度结束后仍未能读取本次两首歌曲。请在官网核对原任务，不要重复提交。",
   QISHUI_GENERATION_TIMEOUT: "汽水已收到生成操作，但 15 分钟内没有确认本次候选歌曲。请在官网核对原任务，不要重复提交。",
   QISHUI_GENERATION_NOTICE_DISMISS_FAILED: "汽水官网显示生成失败，但未能关闭所有失败提示；本次没有自动重试，请查看官网窗口。",
@@ -227,9 +273,16 @@ export const qishuiStudioCreationErrors = {
 };
 
 export const qishuiStudioStepLabels: Record<string, string> = {
+  "ai-preparing": "正在配置 AI 写歌模型和素材",
+  "ai-generating": "AI 正在创作并生成两首歌曲",
+  "ai-exporting-first": "正在编辑并导出第一首歌曲",
+  "ai-exporting-second": "正在编辑并导出第二首歌曲",
+  "ai-release-link-ready": "汽水发布入口已准备好",
   "opening-studio": "正在打开汽水创作台",
   "filling-creation": "正在设置创作参数",
   generating: "正在等待两首候选歌曲",
+  "waiting-existing-generation": "正在等待汽水账号已有歌曲生成结束",
+  "refreshing-after-rejection": "汽水明确拒绝了本轮创作，正在刷新创作页",
   "candidate-ready": "已生成候选歌曲，等待汽水发行模块继续",
   "exporting-first": "正在导出并下载第一首候选歌曲",
   "exporting-second": "正在导出并下载第二首候选歌曲",
@@ -265,12 +318,14 @@ export type QishuiSessionState = "closed" | "login_required" | "studio_ready" | 
 
 export const QishuiFillSchema = z.strictObject({
   accountId:z.uuid(), workId:z.uuid(), planRunId:z.uuid().optional(), variant:z.enum(['A','B']),
+  writingMode: z.enum(["classic", "ai"]).default("classic"),
+  publishUrl: QishuiAiPublishUrlSchema.optional(),
   useVersionMetadata:z.literal(true).optional(),
   performer:z.string().trim().min(1).max(100),
   lyricist:z.string().trim().min(1).max(100),
   composer:z.string().trim().min(1).max(100),
   ai:z.boolean(), aiTool:z.enum(['Suno','Udio','天音','海绵音乐','腾讯启明星','天工AI','Mureka','其他']),
-});
+}).refine(value => value.writingMode !== "ai" || !!value.publishUrl, "QISHUI_AI_PUBLISH_URL_REQUIRED");
 export type QishuiFillInput=z.infer<typeof QishuiFillSchema>;
 export const QishuiJobSchema=z.strictObject({accountId:z.uuid(),workId:z.uuid(),planRunId:z.uuid().optional()});
 export const QishuiAuthorizationSchema=QishuiJobSchema.extend({mode:z.enum(['exclusive_agency','exclusive','nonexclusive'])});

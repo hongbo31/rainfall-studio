@@ -38,7 +38,7 @@ import {resolveFanqieWorkAsync} from './fanqie-work';
 import {createFanqieDownloadScanner,startFanqieDownloadWorker} from './fanqie-download-worker';
 import {resolveFanqieArtistCreation} from './fanqie-artist';
 import { resolveMusicBrowserCoverProfile, resolvePlatformImage } from './platform-image';
-import { archiveFanqieDownloads, archiveImportedCertificate, archiveQishuiStudioExport, findRecordingArchiveArtist, recordFanqieArchiveAudio, resolveDownloadArchiveRoot, resolvePuleDownloadArchive, resolveQishuiStudioCoverScope, saveQishuiStudioCover, setDownloadDirectory } from './download-archive';
+import { archiveFanqieDownloads, archiveImportedCertificate, archiveQishuiStudioExport, findRecordingArchiveArtist, recordFanqieArchiveAudio, resolveDownloadArchiveRoot, resolvePuleDownloadArchive, resolveQishuiStudioCoverScope, saveQishuiStudioCover, saveQishuiStudioStaticCover, setDownloadDirectory } from './download-archive';
 import { requireMiguTemplate, resolveMiguPublishScope } from './migu-templates';
 import { recordMiguUploadHistory } from './migu-publication-history';
 import { listFanqieWorkIdCandidates, saveFanqieWorkId } from './fanqie-work-id-backfill';
@@ -549,6 +549,10 @@ if (!startFanqieDownloadWorker() && port) {
     if (method === "internal.qishui.studio.saveCover") {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
       return saveQishuiStudioCover(studio.repo, input);
+    }
+    if (method === "internal.qishui.studio.saveStaticCover") {
+      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+      return saveQishuiStudioStaticCover(studio, input);
     }
     if (method === "internal.qishui.studio.archiveExport") {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");

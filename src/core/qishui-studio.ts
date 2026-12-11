@@ -76,9 +76,10 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
   if (typeof id !== "string") return null;
   const row = repo.maybe("settings", runKey(accountId, id))?.value;
   if (!row) return null;
-  const { phase, title } = QishuiStudioCheckpointSchema.parse(row);
+  const { phase, title, releaseUrl, alternateTitle } = QishuiStudioCheckpointSchema.parse(row);
   if (phase === "reviewing" || phase === "exported") return { requestId: id, title, state: "completed",
-    step: phase === "reviewing" ? "in-review" : "export-complete" };
+    step: phase === "reviewing" ? "in-review" : releaseUrl ? "ai-release-link-ready" : "export-complete",
+    ...(releaseUrl ? { releaseUrl } : {}), ...(alternateTitle ? { alternateTitle } : {}) };
   if (phase === "exporting") return { requestId: id, title, candidateId: row.candidateId, state: "unknown",
     step: "exporting-first", reason: "QISHUI_EXPORT_RECEIPT_UNKNOWN" };
   if (phase === "generated") return { requestId: id, title, candidateId: row.candidateId,
