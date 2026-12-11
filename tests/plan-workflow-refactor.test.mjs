@@ -148,6 +148,38 @@ test("Qishui plans with old authorization settings can start without edits", t =
   assert.ok(action("Jobs").some(job => job.runId === legacyRun.id));
 });
 
+test("Qishui release cutoff reruns the canvas at most three times with fresh request IDs", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { run, action } = qishuiFixture(x);
+  const requests = new Set();
+  for (let ordinal = 1; ordinal <= 4; ordinal++) {
+    const [job] = action("Jobs");
+    assert.equal(job?.runId, run.id);
+    assert.equal(requests.has(job.input.requestId), false);
+    requests.add(job.input.requestId);
+    action("Record", { runId: run.id, status: { requestId: job.input.requestId,
+      state: "failed", step: "waiting-authorization", reason: "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE" } });
+    const detail = x.rpc("runDetail", { runId: run.id });
+    assert.equal(detail.stageAttempts.filter(attempt => attempt.stage === "music_submit").length, ordinal);
+  }
+  assert.equal(x.rpc("runDetail", { runId: run.id }).run.state, "failed");
+  assert.deepEqual(action("Jobs"), []);
+});
+
+test("Qishui release cutoff restarts a lyric-linked canvas from lyric writing", t => {
+  const x = fixture(t, { archive: false });
+  const { run, action } = qishuiFixture(x, true);
+  tickPlanCenter(x.studio);
+  finishQishuiLyrics(x, "");
+  const [job] = action("Jobs");
+  action("Record", { runId: run.id, status: { requestId: job.input.requestId,
+    state: "failed", step: "waiting-authorization", reason: "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE" } });
+  assert.deepEqual(action("Jobs"), []);
+  const next = x.center.next({ runId: run.id });
+  assert.equal(next?.stage, "lyric_write");
+  assert.equal(next.state, "ready");
+});
+
 test("Qishui named styles preserve the account default and freeze selected settings for an active run", t => {
   const x = fixture(t, { configure: false, archive: false });
   const distinctPrompt = { id: randomUUID(), name: "夜间提示词", revision: 1, content: "合成器低音与安静的夜色" };
@@ -1892,7 +1924,7 @@ test("a task-center Suno instrumental plan takes a title and style reply straigh
   assert.equal(task.custom.lyrics, "");
 });
 
-test("an instrumental plan retries only naming after the automatic attempts end", t => {
+test("an instrumental plan waits during three automatic rewrites, then supports explicit title repair", t => {
   const x = musicFixture(t, { count: 1, instrumental: true, browser: () => ({}) });
   x.tick();
   const [job] = x.lyrics.ready();
@@ -1902,8 +1934,18 @@ test("an instrumental plan retries only naming after the automatic attempts end"
   x.repo.save("lyricJobs", { ...stored, id: randomUUID(), createdAt: "2026-11-19T00:00:00Z", state: "complete",
     versions: [{ id: randomUUID(), title: duplicate, alternateTitle: "另一侧的薄雾", style, review: null }] });
   const next = output => recordLyricReply(x.lyrics, x.lyrics.claim(job.id), output);
-  assert.equal(next({ style }).phase, "title");
-  for (let index = 0; index < 3; index++) next({ title: duplicate, alternateTitle: retained });
+  for (let round = 0; round <= 3; round++) {
+    assert.equal(next({ style }).phase, "title");
+    for (let index = 0; index < 3; index++) next({ title: duplicate, alternateTitle: retained });
+    if (round < 3) {
+      x.tick();
+      const [waiting] = x.center.list().stageAttempts;
+      assert.equal(waiting.id, originalAttempt.id);
+      assert.equal(waiting.state, "waiting");
+      assert.equal(waiting.reason, "LYRIC_CREATING_DRAFT");
+      assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
+    }
+  }
   const failedJob = x.lyrics.read(job.id);
   assert.equal(failedJob.reason, "LYRIC_TITLE_DUPLICATE_EXHAUSTED");
   assert.equal(failedJob.titleRepairPending, true);

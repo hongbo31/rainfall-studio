@@ -1,18 +1,21 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import CredentialInput from './CredentialInput';
 import {credentialFailureText} from '../../shared/credential-errors';
 import { httpsConnectionFailureMessage } from "../../shared/https-failure";
 import { useStudio } from "../context";
 import HelpHint from "./HelpHint";
 import ImageCredentialSettings from "./ImageCredentialSettings";
+import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import TextConfiguration from "./TextConfiguration";
 import {
   apiProviders,
   canStoreApiCredential,
   textApiModelCatalogs,
+  textProviderBaseUrls,
   type ApiProfile,
   type CredentialStatus,
   type ApiConnectionCheck,
+  type TextPricing,
 } from "../../shared/api-profiles";
 
 const statusNames = {
@@ -41,24 +44,15 @@ function ProfileCard({
 }) {
   const [label, setLabel] = useState(profile.label);
   const [modelId,setModelId]=useState(profile.modelId??'');
-  const [inputPrice,setInputPrice]=useState(profile.textPricing?String(profile.textPricing.inputMicrosPerMillionTokens/1_000_000):'');
-  const [outputPrice,setOutputPrice]=useState(profile.textPricing?String(profile.textPricing.outputMicrosPerMillionTokens/1_000_000):'');
-  const [priceSource,setPriceSource]=useState(profile.textPricing?.source??'');
-  const [priceVersion,setPriceVersion]=useState(profile.textPricing?.version??'');
-  const [responseModels,setResponseModels]=useState(profile.textPricing?.responseModelIds.join(', ')??'');
   const [secret, setSecret] = useState("");
   useEffect(()=>setSecret(''),[profile.id,profile.revision,simulation]);
   const [status, setStatus] = useState<CredentialStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [pricingError, setPricingError] = useState("");
   const [connection, setConnection] = useState<ApiConnectionCheck | null>(null);
   const { call } = useStudio();
   const provider = apiProviders.find((p) => p.id === profile.providerId)!;
   const eligible = canStoreApiCredential(profile);
-  const textCatalog=profile.providerId==='deepseek'||profile.providerId==='doubao'
-    ? textApiModelCatalogs[profile.providerId] : undefined;
-  const currency=profile.providerId==='doubao'?'CNY':'USD';
   useEffect(() => {
     if(!eligible)return;
     let active = true;
@@ -79,53 +73,19 @@ function ProfileCard({
   }, [profile.id, profile.revision, simulation]);
   useEffect(() => {
     setLabel(profile.label);
-    setModelId(profile.modelId??'');setInputPrice(profile.textPricing?String(profile.textPricing.inputMicrosPerMillionTokens/1_000_000):'');
-    setOutputPrice(profile.textPricing?String(profile.textPricing.outputMicrosPerMillionTokens/1_000_000):'');setPriceSource(profile.textPricing?.source??'');setPriceVersion(profile.textPricing?.version??'');setResponseModels(profile.textPricing?.responseModelIds.join(', ')??'');
-    setPricingError("");
+    setModelId(profile.modelId ?? "");
     setConnection(null);
   }, [profile.id, profile.label, profile.revision, simulation]);
 
-  const changeTextModel = (value: string) => {
-    setModelId(value);
-    const id = value.trim();
-    if (id === modelId.trim()) return;
-    const preset = textCatalog?.models.find(model => model.id === id);
-    setInputPrice(preset ? String(preset.inputPrice) : "");
-    setOutputPrice(preset ? String(preset.outputPrice) : "");
-    setPriceSource(preset ? textCatalog?.source ?? "" : "");
-    setPriceVersion(preset ? textCatalog?.version ?? "" : "");
-    setResponseModels(preset?.id ?? "");
-    setPricingError("");
-  };
-
-  const action = async (kind: "save" | "clear" | "label" | "text" | "model") => {
+  const action = async (kind: "save" | "clear" | "label" | "model") => {
     setBusy(true);
     setError("");
     setConnection(null);
     try {
-      if (kind === "label" || kind==='text'||kind==='model') {
+      if (kind === "label" || kind === "model") {
         const { revision, ...metadata } = profile;
-        let textMetadata={};
-        if(kind==='text'){
-          setPricingError("");
-          const fields: [string, string][] = [
-            ["输入价", inputPrice], ["输出价", outputPrice],
-            ["价格来源", priceSource], ["价格版本 / 核对日期", priceVersion],
-          ];
-          const hasPrice = fields.some(([, value]) => value.trim());
-          if (hasPrice) {
-            const missing = fields.filter(([, value]) => !value.trim()).map(([name]) => name);
-            if (missing.length) { setPricingError(`请填写${missing.join("、")}。`); return; }
-            const decimal = /^\d+(\.\d{1,6})?$/;
-            if (!decimal.test(inputPrice.trim()) || !decimal.test(outputPrice.trim()) || Number(outputPrice) <= 0) {
-              setPricingError("请输入有效的输入价和输出价，最多保留 6 位小数，输出价须大于 0。");
-              return;
-            }
-          }
-          textMetadata={modelId:modelId.trim()||null,textPricing:hasPrice?{currency,modelId:modelId.trim(),inputMicrosPerMillionTokens:Math.round(Number(inputPrice)*1_000_000),outputMicrosPerMillionTokens:Math.round(Number(outputPrice)*1_000_000),source:priceSource.trim(),version:priceVersion.trim(),responseModelIds:(responseModels.trim()?responseModels.split(','):[modelId]).map(v=>v.trim()).filter(Boolean)}:null};
-        }
         await call("apiProfile.save", {
-          profile: { ...metadata, label,...textMetadata,...(kind==='model'?{modelId:modelId.trim()||null}:{}) },
+          profile: { ...metadata, label, ...(kind === "model" ? { modelId: modelId.trim() || null } : {}) },
           expectedRevision: revision,
         });
         await refresh();
@@ -212,27 +172,6 @@ function ProfileCard({
           保存配置名称
         </button>
       </div>
-      {textCatalog&&<div className="api-profile-fields" data-testid="api-text-configuration">
-        <label>官方模型<select aria-label="官方模型" disabled={busy}
-          value={textCatalog.models.some(model => model.id === modelId.trim()) ? modelId.trim() : ""}
-          onChange={e=>changeTextModel(e.target.value)}>
-          <option value="" disabled>选择型号</option>
-          {textCatalog.models.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
-        </select></label>
-        <label>模型 ID / 推理接入点 ID<input aria-label="模型 ID / 推理接入点 ID" value={modelId} maxLength={200} disabled={busy} placeholder={profile.providerId==='doubao'?'doubao-seed-2-1-pro-260915 或 ep-…':'deepseek-flash'} onChange={e=>changeTextModel(e.target.value)}/></label>
-        <label>官方 baseURL<input aria-label="官方 baseURL" value={profile.baseUrl??(profile.providerId==='doubao'?'https://ark.cn-beijing.volces.com/api/v3':'https://api.deepseek.com')} readOnly/></label>
-        <details><summary>计费依据 · {currency}</summary>
-          <label>输入价（{currency} / 百万 token）<input aria-label="输入价" value={inputPrice} inputMode="decimal" disabled={busy} onChange={e=>setInputPrice(e.target.value)}/></label>
-          <label>输出价（{currency} / 百万 token）<input aria-label="输出价" value={outputPrice} inputMode="decimal" disabled={busy} onChange={e=>setOutputPrice(e.target.value)}/></label>
-          <label>价格来源<input aria-label="价格来源" value={priceSource} maxLength={2000} disabled={busy} onChange={e=>setPriceSource(e.target.value)}/></label>
-          <label>价格版本 / 核对日期<input aria-label="价格版本" value={priceVersion} maxLength={200} disabled={busy} onChange={e=>setPriceVersion(e.target.value)}/></label>
-          <label>响应模型 ID<input aria-label="响应模型 ID" value={responseModels} maxLength={4000} disabled={busy} placeholder="默认与模型 ID 相同，多个用英文逗号分隔" onChange={e=>setResponseModels(e.target.value)}/></label>
-          <HelpHint label="计费依据说明">填写该模型当前的官方价格，并分别填写价格来源和核对日期。若使用 ep- 推理接入点，请填写其实际响应模型 ID。</HelpHint>
-        </details>
-        <button disabled={busy||!modelId.trim()} onClick={()=>void action('text')}>保存模型与计费</button>
-        {pricingError && <p role="alert" className="api-error">{pricingError}</p>}
-        {profile.providerId==='doubao'&&<HelpHint label="豆包连接说明">使用火山方舟 API Key。在 AI作词或计划中确认授权后会发送请求。</HelpHint>}
-      </div>}
       {profile.kind==='music'&&<div className="api-profile-fields"><label>底层音乐模型 ID<input aria-label="底层音乐模型 ID" value={modelId} maxLength={200} disabled={busy} onChange={e=>setModelId(e.target.value)} placeholder="填写渠道实际支持的模型 ID"/></label><button disabled={busy||!modelId.trim()} onClick={()=>void action('model')}>保存音乐模型</button><p className="muted">渠道：{provider.name}。模型可用性、价格和生成授权仍需核实；配置默认值不触发请求。</p></div>}
       {eligible && !simulation ? (
         <>
@@ -258,7 +197,7 @@ function ProfileCard({
             保存后清空输入框。Key 使用 Windows 安全存储加密，不进入备份。保存
             Key 不会联网或创建音乐任务。
           </HelpHint>
-          {["yourmusic", "deepseek"].includes(profile.providerId) && (
+          {profile.providerId === "yourmusic" && (
             <div className="api-connection-check">
               <button
                 disabled={busy || !status?.configured}
@@ -267,9 +206,7 @@ function ProfileCard({
                 检查连接（只读）
               </button>
               <HelpHint label="连接检查说明">
-                {profile.providerId === "deepseek"
-                  ? "仅查询官方模型列表，不发送歌词或发起生成。"
-                  : "仅查询一页生成历史并丢弃作品内容。官方说明查询不扣积分；不会启用生成或自动重试。"}
+                仅查询一页生成历史并丢弃作品内容。官方说明查询不扣积分；不会启用生成或自动重试。
               </HelpHint>
               {connection && (
                 <p role="status" data-testid="api-connection-result">
@@ -282,10 +219,7 @@ function ProfileCard({
                       <br />
                     </>
                   )}
-                  检查时间：{connection.checkedAt} · 来源：
-                  {connection.providerId === "deepseek"
-                    ? "DeepSeek 官方模型列表"
-                    : "谱乐 API 历史查询"}
+                  检查时间：{connection.checkedAt} · 来源：谱乐 API 历史查询
                 </p>
               )}
             </div>
@@ -313,6 +247,162 @@ function ProfileCard({
   );
 }
 
+type TextEditorTarget = { providerId: ApiProfile["providerId"]; profile?: ApiProfile };
+
+function TextApiProfileDialog({ target, simulation, onSaved, onClose }: {
+  target: TextEditorTarget;
+  simulation: boolean;
+  onSaved: (profile: ApiProfile) => void;
+  onClose: () => void;
+}) {
+  const { call } = useStudio();
+  const provider = target.providerId === "deepseek" || target.providerId === "doubao" ? target.providerId : undefined;
+  const catalog = provider ? textApiModelCatalogs[provider] : undefined;
+  const catalogModel = (profile?: ApiProfile) => catalog?.models.find(model => model.id === profile?.modelId)?.id ??
+    catalog?.models.find(model => profile?.textPricing?.responseModelIds.includes(model.id))?.id ?? "";
+  const [saved, setSaved] = useState(target.profile);
+  const [label, setLabel] = useState(target.profile?.label ?? "");
+  const [officialModel, setOfficialModel] = useState(target.profile ? catalogModel(target.profile) : catalog?.models[0].id ?? "");
+  const [modelId, setModelId] = useState(target.profile ? target.profile.modelId ?? "" : officialModel);
+  const [secret, setSecret] = useState("");
+  const [configured, setConfigured] = useState(false);
+  const [clearKey, setClearKey] = useState(false);
+  const [pending, setPending] = useState<"save" | "check" | null>(null);
+  const [error, setError] = useState("");
+  const [connection, setConnection] = useState<ApiConnectionCheck | null>(null);
+  const mounted = useRef(true);
+  const credentialsEnabled = !!provider && !simulation;
+  const modelRequired = !!provider && (!saved || !!saved.modelId);
+  const id = target.profile?.id;
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!id || !credentialsEnabled) return;
+    let active = true;
+    void window.rainfall.apiCredentialStatus({ profileId: id }).then(result => {
+      if (!active) return;
+      if (result.ok) {
+        const status: CredentialStatus = result.value;
+        setConfigured(status.configured);
+      }
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [id, credentialsEnabled]);
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault();
+    if (pending || !label.trim() || (modelRequired && !modelId.trim())) return;
+    const dialog = event.currentTarget.closest("dialog");
+    setPending("save");
+    setError("");
+    setConnection(null);
+    let writingKey = false;
+    try {
+      const nextModel = modelId.trim() || null;
+      const preset = catalog?.models.find(model => model.id === officialModel);
+      let pricing: TextPricing | null = null;
+      if (saved?.textPricing && saved.modelId === nextModel && catalogModel(saved) === officialModel) {
+        pricing = saved.textPricing;
+      } else if (catalog && preset && nextModel) {
+        pricing = {
+          currency: provider === "doubao" ? "CNY" : "USD",
+          modelId: nextModel,
+          inputMicrosPerMillionTokens: Math.round(preset.inputPrice * 1_000_000),
+          outputMicrosPerMillionTokens: Math.round(preset.outputPrice * 1_000_000),
+          source: catalog.source,
+          version: catalog.version,
+          responseModelIds: [preset.id],
+        };
+      }
+      let profile = saved;
+      if (!profile || profile.label !== label.trim() || profile.modelId !== nextModel ||
+          pricing !== (profile.textPricing ?? null)) {
+        profile = await call("apiProfile.save", {
+          profile: { id: saved?.id ?? crypto.randomUUID(), kind: "text", providerId: target.providerId,
+            label: label.trim(), modelId: nextModel, textPricing: pricing, executionEnabled: false },
+          expectedRevision: saved?.revision ?? null,
+        }, { refreshSnapshot: false }) as ApiProfile;
+        if (!mounted.current) return;
+        setSaved(profile);
+        onSaved(profile);
+      }
+      if (credentialsEnabled && (secret.trim() || clearKey)) {
+        writingKey = true;
+        const identity = { profileId: profile.id, expectedRevision: profile.revision };
+        const result = secret.trim()
+          ? await window.rainfall.writeApiCredential({ ...identity, secret: secret.trim() })
+          : await window.rainfall.clearApiCredential(identity);
+        if (!result.ok) throw Error(result.error.code);
+      }
+      if (mounted.current) dialog?.close();
+    } catch (cause) {
+      setError((writingKey ? "配置已保存。 " : "") + credentialFailureText(cause));
+    } finally {
+      setPending(null);
+    }
+  }
+
+  async function checkConnection() {
+    if (!saved || !configured || pending) return;
+    setPending("check");
+    setError("");
+    setConnection(null);
+    try {
+      const result = await window.rainfall.checkApiConnection({ profileId: saved.id, expectedRevision: saved.revision });
+      if (!result.ok) throw Error(result.error.code);
+      setConnection(result.value);
+    } catch (cause) {
+      setError(credentialFailureText(cause));
+    } finally {
+      setPending(null);
+    }
+  }
+
+  return <PlatformAutomationPanel title={target.profile ? "编辑 API 配置" : "新增 API 配置"}
+    className="text-api-profile-dialog" closeDisabled={!!pending} onClose={onClose}>
+    <form className="text-api-profile-form" onSubmit={save}>
+      <label>配置显示名称<input autoFocus required maxLength={100} value={label} disabled={!!pending}
+        onChange={event => setLabel(event.target.value)} /></label>
+      <label>官方模型<select aria-label="官方模型" value={officialModel} disabled={!!pending || !catalog} onChange={event => {
+        setOfficialModel(event.target.value);
+        setModelId(event.target.value);
+      }}>
+        <option value="" disabled>{catalog ? "请选择官方模型" : "此渠道无官方模型目录"}</option>
+        {catalog?.models.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
+      </select></label>
+      <label>模型 ID / 推理接入点 ID<input value={modelId} maxLength={200} required={modelRequired} disabled={!!pending}
+        onChange={event => {
+          const value = event.target.value;
+          setModelId(value);
+          const known = catalog?.models.find(model => model.id === value.trim());
+          if (known) setOfficialModel(known.id);
+        }} /></label>
+      <label>官方 baseURL<input value={provider ? textProviderBaseUrls[provider] : ""} readOnly /></label>
+      <CredentialInput value={secret} configured={configured} disabled={!!pending || !credentialsEnabled}
+        onChange={value => { setSecret(value); setClearKey(false); }} />
+      {connection && <p role="status" data-testid="api-connection-result">
+        {connectionNames[connection.state]} · HTTP {connection.httpStatus ?? "未知"}
+        {connection.failureCode && <> · {httpsConnectionFailureMessage(connection.failureCode) ?? connection.failureCode}</>}
+      </p>}
+      {error && <p role="alert" className="api-error">{error}</p>}
+      <div className="button-row text-api-profile-actions">
+        {configured && credentialsEnabled && !secret.trim() && <>
+          {provider === "deepseek" && !clearKey && <button type="button" disabled={!!pending}
+            onClick={() => void checkConnection()}>检查连接（只读）</button>}
+          <button type="button" disabled={!!pending} onClick={() => setClearKey(value => !value)}>
+            {clearKey ? "撤销清除 Key" : "清除 Key"}
+          </button>
+        </>}
+        <button type="submit" className="primary" disabled={!!pending || !label.trim() || (modelRequired && !modelId.trim())}>
+          {pending === "save" ? "保存中…" : "保存"}
+        </button>
+      </div>
+    </form>
+  </PlatformAutomationPanel>;
+}
+
 const groups = [
   { id: "text", label: "歌词与提示词", hint: "AI作词和计划中心共用这里的文本模型、计价和 API Key。" },
   { id: "image", label: "封面图片", hint: "" },
@@ -323,15 +413,17 @@ export default function ApiSettings({ scope }: {
   compact?: boolean;
   scope?: "text" | "image";
 } = {}) {
-  const { runtime, call } = useStudio();
+  const { data, runtime, call, refresh: refreshSnapshot } = useStudio();
   const [profiles, setProfiles] = useState<ApiProfile[]>([]);
   const [role, setRole] = useState<ApiProfile["kind"]>(scope ?? "text");
-  const [providerId, setProviderId] = useState<string>(() => apiProviders.find(provider => provider.kind === role)!.id);
+  const [providerId, setProviderId] = useState<ApiProfile["providerId"]>(() => apiProviders.find(provider => provider.kind === role)!.id);
   const [label, setLabel] = useState("");
+  const [textEditor, setTextEditor] = useState<TextEditorTarget>();
+  const editorTrigger = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [defaults, setDefaults] = useState<{ revision: number; roles: Record<ApiProfile["kind"], string | null> } | null>(null);
-  const simulation = runtime.mode === "simulation";
+  const simulation = data.mode === "simulation" || runtime.mode === "simulation";
   const refresh = async () => {
     const [profiles, defaults] = await Promise.all([call("apiProfile.list"), call("generationConfig.read")]);
     setProfiles(profiles);
@@ -339,7 +431,23 @@ export default function ApiSettings({ scope }: {
   };
   useEffect(() => {
     if (role !== "image") void refresh().catch(error => setError(error.code ?? error.message));
-  }, [runtime.mode, role]);
+    setTextEditor(undefined);
+  }, [data.mode, runtime.mode, role]);
+
+  const openTextEditor = (trigger: HTMLButtonElement, target: TextEditorTarget) => {
+    editorTrigger.current = trigger;
+    setTextEditor(target);
+  };
+  const closeTextEditor = () => {
+    setTextEditor(undefined);
+    editorTrigger.current?.focus();
+  };
+  const saveTextProfile = (profile: ApiProfile) => {
+    setProfiles(previous => previous.some(entry => entry.id === profile.id)
+      ? previous.map(entry => entry.id === profile.id ? profile : entry)
+      : [...previous, profile]);
+    void refreshSnapshot().catch(() => undefined);
+  };
 
   const act = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -384,26 +492,41 @@ export default function ApiSettings({ scope }: {
       }}>
       <option value="">未配置 · 执行前需处理</option>
       {visible.map(profile => <option key={profile.id} value={profile.id}>
-        {profile.label} · {providers.find(provider => provider.id === profile.providerId)?.name} · {profile.modelId ?? "模型待配置"}
+        {role === "text" ? profile.label :
+          `${profile.label} · ${providers.find(provider => provider.id === profile.providerId)?.name} · ${profile.modelId ?? "模型待配置"}`}
       </option>)}
     </select></label>
     {!scope && <p className="muted">三类默认值彼此独立。已创建任务保留配置快照，默认值变化后，旧计划需编辑并重新核对授权。</p>}
-    <form className="api-create" onSubmit={create}>
-      <label>提供商 / 渠道<select aria-label="API 平台" disabled={busy} value={providerId} onChange={event => setProviderId(event.target.value)}>
+    <form className={role === "text" ? "api-create text-api-create" : "api-create"}
+      onSubmit={role === "text" ? event => event.preventDefault() : create}>
+      <label>提供商 / 渠道<select aria-label="API 平台" disabled={busy} value={providerId} onChange={event =>
+        setProviderId(event.target.value as ApiProfile["providerId"])}>
         {providers.map(provider => <option key={provider.id} value={provider.id}>
           {provider.name}{!provider.credentialInput ? " · 外部导入 / 待接入" : ""}
         </option>)}
       </select></label>
-      <label>配置名称<input aria-label="配置名称" value={label} disabled={busy} maxLength={100}
-        onChange={event => setLabel(event.target.value)} placeholder="例如：个人创作默认配置" /></label>
-      <button className="primary" disabled={busy || !label.trim()} type="submit">添加 API 配置</button>
+      {role === "text" ? <button className="primary" type="button" disabled={busy} aria-haspopup="dialog"
+        onClick={event => openTextEditor(event.currentTarget, { providerId })}>添加 API 配置</button> : <>
+        <label>配置名称<input aria-label="配置名称" value={label} disabled={busy} maxLength={100}
+          onChange={event => setLabel(event.target.value)} placeholder="例如：个人创作默认配置" /></label>
+        <button className="primary" disabled={busy || !label.trim()} type="submit">添加 API 配置</button>
+      </>}
     </form>
     {simulation && <p className="notice">模拟工作区不读取或保存真实 Key</p>}
     {error && <p role="alert" className="api-error">{error}</p>}
-    <div className="api-profiles">{visible.map(profile => <ProfileCard key={profile.id} profile={profile} refresh={refresh} simulation={simulation} />)}</div>
+    <div className="api-profiles">{visible.map(profile => role === "text"
+      ? <article className="api-profile text-api-profile-row" key={profile.id} data-testid="api-profile-card"
+          data-profile-id={profile.id} aria-label={profile.label}>
+          <h3>{profile.label}</h3>
+          <button type="button" aria-label={`编辑 ${profile.label}`} aria-haspopup="dialog"
+            onClick={event => openTextEditor(event.currentTarget, { providerId: profile.providerId, profile })}>编辑</button>
+        </article>
+      : <ProfileCard key={profile.id} profile={profile} refresh={refresh} simulation={simulation} />)}</div>
     {!visible.length && <p className="api-empty">尚无{group.label}配置，先选择提供商或导入方式。</p>}
     </>}
   </section>
-  {!scope && role === "text" && <TextConfiguration />}
+  {role === "text" && textEditor && <TextApiProfileDialog target={textEditor} simulation={simulation}
+    onSaved={saveTextProfile} onClose={closeTextEditor} />}
+  {!scope && role === "text" && <TextConfiguration profiles={visible} />}
   </>;
 }

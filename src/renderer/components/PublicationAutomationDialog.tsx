@@ -5,6 +5,7 @@ import { publicationWorkflowHandler, type WorkflowNodeDefinition } from "../../s
 import type { WorkVersion } from "../../shared/work-versions";
 import { useStudio } from "../context";
 import FanqieDownloadUpload from "./FanqieDownloadUpload";
+import type { LocalArtist } from "./LocalArtistCreator";
 import MiguAutomation from "./MiguAutomation";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PublicationPipelineProgress from "./PublicationPipelineProgress";
@@ -38,6 +39,8 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
   const [accountId, setAccountId] = useState(() => defaultAccountId ?? (accounts.length === 1 ? accounts[0].id : ""));
   const [uploading, setUploading] = useState(false);
   const account = accounts.find(row => row.id === accountId);
+  const accountArtists: LocalArtist[] = account && platform === "fanqie"
+    ? (data.accountLocalArtists ?? []).filter((artist: LocalArtist) => artist.accountId === account.id) : [];
   const migu = platform === "migu";
   const handler = data.mode === "production" && !runtime.offlineAcceptance && (migu || node.available)
     ? migu ? "migu" : publicationWorkflowHandler(platform) : undefined;
@@ -58,7 +61,8 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
         <QishuiStudioAutomation mode="release" onBusy={setUploading} />
         {account && <details className="qishui-existing-publication"><summary>发布已有作品</summary><QishuiPublisher accountId={account.id} /></details>}
       </>
-      : handler === "fanqie" ? account && <FanqieDownloadUpload key={account.id} accountId={account.id} onBusy={setUploading} />
+      : handler === "fanqie" ? account && <FanqieDownloadUpload key={account.id} accountId={account.id}
+        artistCredits={accountArtists.length === 1 ? accountArtists[0].profile : undefined} onBusy={setUploading} />
       : !migu && <PublicationAutomationForm key={`${handler}:${account?.id}`} platform={platform} account={account} kind={handler ?? "preview"} />}
   </PlatformAutomationPanel>;
 }

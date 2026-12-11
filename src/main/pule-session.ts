@@ -169,7 +169,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
     element.click();
     return true;
   }, allowAriaHidden).catch(() => false);
-  const protectedContent = /(?:用户协议|隐私政策|服务条款|授权|同意|确认支付|立即支付|购买|续费|开通会员|生成歌曲|提交生成|发布歌曲|删除作品|永久删除|退出登录|sign\s*in|log\s*in|terms|privacy|payment|purchase|subscribe|publish|delete)/iu;
+  const protectedContent = /(?:用户协议|隐私政策|服务条款|授权|同意|确认支付|立即支付|购买|续费|开通会员|生成歌曲|提交生成|发布歌曲|删除作品|永久删除|退出登录|下载\s*WAV|下载文件|sign\s*in|log\s*in|terms|privacy|payment|purchase|subscribe|publish|delete)/iu;
   const knownPopup = (dialog: Locator) => dialog.filter({
     has: page.getByText(/(?:HappyWan 上线|谱乐\s*AI\s*上线\s*Nano Banana 3|你真的要离开吗|登录领取积分|新用户登录即送积分|氛围 MV 大升级)/u),
   });

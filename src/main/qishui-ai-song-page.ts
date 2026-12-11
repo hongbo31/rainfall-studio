@@ -444,6 +444,17 @@ export async function exportQishuiAiSong(page: Page, candidate: QishuiAiSongCand
   await open.click();
   const dialog = page.locator('[role="dialog"][aria-modal="true"][class*="exportModal"]').filter({ visible: true });
   await waitUntil(guard, async () => await dialog.count() === 1, 30_000, "QISHUI_AI_EXPORT_DIALOG_UNAVAILABLE");
+  const confirm = dialog.locator('button[aria-label="确认导出"]')
+    .or(dialog.getByRole("button", { name: "确认导出", exact: true }))
+    .or(dialog.getByRole("button", { name: "导出", exact: true })).filter({ visible: true });
+  let confirmReadyChecks = 0;
+  await waitUntil(guard, async () => {
+    const count = await confirm.count();
+    if (count > 1) throw Error("QISHUI_AI_EXPORT_CONFIRM_UNAVAILABLE");
+    confirmReadyChecks = count === 1 && await confirm.getAttribute("aria-busy") !== "true"
+      ? confirmReadyChecks + 1 : 0;
+    return confirmReadyChecks >= 2;
+  }, 30_000, "QISHUI_AI_EXPORT_CONFIRM_UNAVAILABLE");
   const name = await uniqueVisible(page, dialog.locator('[class*="songNameSection"] input[type="text"]'),
     "QISHUI_AI_EXPORT_NAME_UNAVAILABLE");
   await name.fill(settings.title);
@@ -453,8 +464,6 @@ export async function exportQishuiAiSong(page: Page, candidate: QishuiAiSongCand
   const mastering = await uniqueVisible(page, dialog.getByRole("radio", {
     name: masteringLabels[settings.masteringStyle], exact: true }), "QISHUI_AI_EXPORT_STYLE_UNAVAILABLE");
   await mastering.click();
-  const confirm = dialog.getByRole("button", { name: "确认导出", exact: true })
-    .or(dialog.getByRole("button", { name: "导出", exact: true })).filter({ visible: true });
   if (await confirm.count() !== 1 || !await confirm.isEnabled()) throw Error("QISHUI_AI_EXPORT_CONFIRM_UNAVAILABLE");
   guard();
   await confirm.click();

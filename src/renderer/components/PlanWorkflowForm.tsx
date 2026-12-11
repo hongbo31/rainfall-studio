@@ -656,6 +656,14 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       return;
     }
     if (isQishuiStudioWorkflow(next) && !qishuiStudio) {
+      // The basics fields keep the user's publication choice until this node is added.
+      // Carry that choice into the studio draft, which owns the fields and saved target afterward.
+      if (platform === "fanqie") setQishuiDraft(previous => ({ ...previous,
+        publication: { platform: "fanqie", accountId: fallbackAccountId, artistId: "" },
+      }));
+      else if (platform === "migu") setQishuiDraft(previous => ({ ...previous,
+        publication: { platform: "migu", accountId: miguChoice.accountId, templateId: miguChoice.miguTemplateId ?? "" },
+      }));
       setQishuiAccountId(previous => previous || qishuiGeneratorAccounts.find(account => account.provider === "miaoxiang")?.id || qishuiGeneratorAccounts[0]?.id || "");
       setSelectedNode(qishuiStudioNode);
       return;

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter, getEventListeners } from "node:events";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, open, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 import { ZipArchive } from "archiver";
 import { buildSync } from "esbuild";
@@ -21,7 +22,7 @@ const compiled = buildSync({
 }).outputFiles[0].text;
 const compiledModule = { exports: {} };
 compileFunction(compiled, ["module", "exports", "require"])(compiledModule, compiledModule.exports, createRequire(import.meta.url));
-const { createElectronDeltaFetcher, prepareAppUpdateDelta } = compiledModule.exports;
+const { createElectronDeltaFetcher, prepareAppUpdateDelta, watchNativeAppUpdate } = compiledModule.exports;
 
 const feedUrl = "https://github.com/rainfall-test/studio/releases/latest/download/";
 const indexName = "rainfall-update-delta.json";
@@ -71,7 +72,7 @@ async function fixture(t) {
   }
 
   return {
-    index, routes, calls, packagesDirectory, temporaryRoot,
+    index, routes, calls, fetch, packagesDirectory, temporaryRoot,
     run: (options = {}) => prepareAppUpdateDelta({
       feedUrl, currentVersion: "0.12.0-preview.19", packagesDirectory, temporaryRoot, fetch, ...options,
     }),
@@ -80,8 +81,17 @@ async function fixture(t) {
 
 test("stages an exact verified differential feed and cleans up after use", async t => {
   const f = await fixture(t);
-  const staged = await f.run();
+  const progress = [];
+  f.routes.set(feedUrl + deltaName, () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(delta.subarray(0, 5));
+      controller.enqueue(delta.subarray(5));
+      controller.close();
+    },
+  })));
+  const staged = await f.run({ onDownloadProgress: (...sample) => progress.push(sample) });
   assert.ok(staged);
+  assert.deepEqual(progress, [[0, delta.length], [5, delta.length], [delta.length, delta.length]]);
   assert.equal(path.dirname(staged.url), f.temporaryRoot);
   assert.deepEqual((await readdir(staged.url)).sort(), [deltaName, "RELEASES"].sort());
   assert.deepEqual(await readFile(path.join(staged.url, deltaName)), delta);
@@ -92,6 +102,147 @@ test("stages an exact verified differential feed and cleans up after use", async
   await staged.dispose();
   await staged.dispose();
   assert.deepEqual(await readdir(f.temporaryRoot), []);
+});
+
+test("reports full package bytes as Squirrel writes them and ignores a cached copy", async t => {
+  const f = await fixture(t);
+  const filename = path.join(f.packagesDirectory, fullName);
+  await writeFile(filename, full);
+  const oldTime = new Date(2000, 0, 1);
+  await utimes(filename, oldTime, oldTime);
+  await delay(20);
+
+  const controller = new AbortController();
+  const samples = [];
+  let wake;
+  const receive = () => new Promise(resolve => { wake = resolve; });
+  let sample = receive();
+  const observer = watchNativeAppUpdate({ feedUrl, packagesDirectory: f.packagesDirectory, fetch: f.fetch },
+    controller.signal, (...progress) => {
+      samples.push(progress);
+      wake(progress);
+    });
+  const deadline = new AbortController();
+  const timeout = delay(5_000, undefined, { signal: deadline.signal }).then(
+    () => assert.fail("Timed out waiting for native progress"), () => undefined);
+  try {
+    assert.deepEqual(await Promise.race([sample, timeout]), [0, full.length]);
+    const output = await open(filename, "w");
+    try {
+      sample = receive();
+      await output.write(full.subarray(0, 30));
+      await utimes(filename, oldTime, oldTime);
+      assert.deepEqual(await Promise.race([sample, timeout]), [30, full.length]);
+      sample = receive();
+      await output.write(full.subarray(30));
+      assert.deepEqual(await Promise.race([sample, timeout]), [full.length, full.length]);
+    } finally {
+      await output.close();
+    }
+    assert.deepEqual(samples, [[0, full.length], [30, full.length], [full.length, full.length]]);
+    assert.deepEqual(f.calls.map(call => call.url), [feedUrl + "RELEASES"]);
+  } finally {
+    controller.abort();
+    deadline.abort();
+    await observer;
+  }
+});
+
+async function multiReleaseFixture(t) {
+  const f = await fixture(t);
+  const v20 = structuredClone(f.index);
+  const indexes = [v20];
+  const assets = [delta];
+  for (const number of [21, 22]) {
+    const previous = indexes.at(-1);
+    const payload = Buffer.alloc(120, number);
+    const patch = Buffer.from("changed files for " + number);
+    const stem = "RainfallStudioClient-0.12.0-preview" + number;
+    indexes.push({
+      schemaVersion: 1, baseVersion: previous.targetVersion, targetVersion: "0.12.0-preview." + number,
+      base: { ...previous.full, sha256: sha256(Buffer.alloc(120, number === 21 ? 42 : number - 1)) },
+      full: { name: stem + "-full.nupkg", size: payload.length, sha1: sha1(payload) },
+      delta: { name: stem + "-delta.nupkg", size: patch.length, sha1: sha1(patch), sha256: sha256(patch) },
+    });
+    assets.push(patch);
+  }
+  const latest = indexes.at(-1);
+  const feeds = indexes.map((index, position) => position === indexes.length - 1 ? feedUrl :
+    feedUrl.replace("latest/download/", "download/v" + index.targetVersion + "/"));
+  for (const [position, feed] of feeds.entries()) {
+    f.routes.set(feed + indexName, () => new Response(JSON.stringify(indexes[position])));
+    f.routes.set(feed + indexes[position].delta.name, () => new Response(assets[position]));
+  }
+  f.routes.set(feedUrl + "RELEASES", () => new Response(releaseLine(latest.full.name, Buffer.alloc(120, 22))));
+  return { ...f, indexes, assets, feeds, latest };
+}
+
+test("stages every linked delta in version order and reports aggregate progress", async t => {
+  const f = await multiReleaseFixture(t);
+  const measured = [];
+  const staged = await f.run({ onDownloadProgress: (...sample) => measured.push(sample) });
+  assert.ok(staged);
+  try {
+    const lines = (await readFile(path.join(staged.url, "RELEASES"), "utf8")).trim().split(/\r?\n/u);
+    assert.deepEqual(lines.map(line => line.split(" ")[1]), [f.latest.full.name, ...f.indexes.map(index => index.delta.name)]);
+    assert.deepEqual(f.calls.filter(call => call.url.endsWith(".nupkg")).map(call => call.url),
+      f.indexes.map((index, position) => f.feeds[position] + index.delta.name));
+    const total = f.assets.reduce((bytes, asset) => bytes + asset.length, 0);
+    assert.deepEqual(measured, [[0, total], [f.assets[0].length, total],
+      [f.assets[0].length + f.assets[1].length, total], [total, total]]);
+    for (const [position, index] of f.indexes.entries())
+      assert.deepEqual(await readFile(path.join(staged.url, index.delta.name)), f.assets[position]);
+  } finally {
+    await staged.dispose();
+  }
+  assert.deepEqual(await readdir(f.temporaryRoot), []);
+});
+
+test("falls back before downloading any delta when a history entry is missing or disagrees with the next base", async t => {
+  const f = await multiReleaseFixture(t);
+  const url = f.feeds[1] + indexName;
+  const valid = f.routes.get(url);
+  f.routes.set(url, () => new Response(null, { status: 404 }));
+  assert.equal(await f.run(), undefined);
+  assert.ok(f.calls.some(call => call.url === url));
+  assert.ok(!f.calls.some(call => call.url.endsWith(".nupkg")));
+  f.routes.set(url, valid);
+  f.indexes[1].full.sha1 = "0".repeat(40);
+  assert.equal(await f.run(), undefined);
+  assert.ok(!f.calls.some(call => call.url.endsWith(".nupkg")));
+});
+
+test("links a legacy index using that release's published SHA-256 and RELEASES", async t => {
+  const f = await multiReleaseFixture(t);
+  delete f.latest.base.sha1;
+  const previous = f.indexes[1].full;
+  const history = f.feeds[1];
+  f.routes.set(history + "RELEASES", () => new Response(releaseLine(previous.name, Buffer.alloc(120, 21))));
+  f.routes.set(history + previous.name + ".sha256", () => new Response(f.latest.base.sha256 + "  " + previous.name));
+  const staged = await f.run();
+  assert.ok(staged);
+  await staged.dispose();
+
+  f.calls.length = 0;
+  f.routes.set(history + previous.name + ".sha256", () => new Response("0".repeat(64) + "  " + previous.name));
+  assert.equal(await f.run(), undefined);
+  assert.ok(!f.calls.some(call => call.url.endsWith(".nupkg")));
+});
+
+test("disposes already staged deltas if a later download fails verification", async t => {
+  const f = await multiReleaseFixture(t);
+  f.routes.set(f.feeds[1] + f.indexes[1].delta.name, () => new Response(Buffer.alloc(f.assets[1].length, 0)));
+  assert.equal(await f.run(), undefined);
+  assert.deepEqual(f.calls.filter(call => call.url.endsWith(".nupkg")).map(call => call.url),
+    f.indexes.slice(0, 2).map((index, position) => f.feeds[position] + index.delta.name));
+  assert.deepEqual(await readdir(f.temporaryRoot), []);
+});
+
+test("chooses the full package when all valid deltas together would be larger", async t => {
+  const f = await multiReleaseFixture(t);
+  for (const index of f.indexes) index.delta.size = 50;
+  assert.equal(await f.run(), undefined);
+  assert.ok(!f.calls.some(call => call.url.endsWith(".nupkg")));
 });
 
 test("uses the standard release when the optional delta index is missing", async t => {

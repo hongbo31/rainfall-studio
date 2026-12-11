@@ -77,8 +77,8 @@ function wave(note) {
   return data;
 }
 
-async function waitFor(read, description) {
-  const deadline = Date.now() + 12_000;
+async function waitFor(read, description, timeout = 12_000) {
+  const deadline = Date.now() + timeout;
   do {
     const value = read();
     if (value) return value;
@@ -270,11 +270,11 @@ async function fixture(t, browser, options = {}) {
     mode: "custom", title: "雨夜未归人", lyrics: "雨声一阵一阵", style: "复古民谣", instrumental: false };
   const current = () => jobs.status().find(job => job.id === input.requestId);
   const diagnose = () => JSON.stringify({ job: current(), events, requests, coverRequests });
-  const wait = (status, kind) => waitFor(() => {
+  const wait = (status, kind, timeout = 12_000) => waitFor(() => {
     const job = current();
     if (job?.status === status && (!kind || job.quote?.kind === kind)) return job;
     if (job && !["running", "awaiting_confirmation"].includes(job.status)) assert.fail(diagnose());
-  }, status);
+  }, status, timeout);
   const waitDownload = () => waitFor(() => {
     if (requests.includes("/fixture-new-b.wav")) return true;
     if (current()?.status === "needs_review") assert.fail(diagnose());
@@ -368,6 +368,25 @@ test("谱乐第一首的下载弹窗自行关闭后继续保存第二首", async
   ]);
   assert.deepEqual(fixtureRun.requests, ["/fixture-new-a.wav", "/fixture-new-b.wav"]);
   assert.ok(fixtureRun.events.includes("download-dialog-dismissed:new-a"));
+});
+
+test("谱乐新版歌曲行嵌套更多按钮仍按身份改名并顺序下载两首 WAV", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const f = await fixture(t, browser, { currentSongControls: true, oldSameTitle: true, renameReorders: true });
+  await f.jobs.start({ ...f.input, alternateTitle: "夜灯" });
+  const result = await waitFor(() => {
+    const job = f.jobs.status()[0];
+    if (job?.status === "completed") return job;
+    if (job && !["running", "awaiting_confirmation"].includes(job.status))
+      assert.fail(JSON.stringify({ job, events: f.events }));
+  }, "current-page song flow", 45_000);
+  assert.deepEqual(result.files.map(file => [file.version, file.songId, file.name]), [
+    ["A", "new-a", "雨夜未归人.wav"], ["B", "new-b", "夜灯.wav"],
+  ]);
+  assert.deepEqual(f.requests, ["/fixture-new-a.wav", "/fixture-new-b.wav"]);
+  assert.ok(f.events.indexOf("more:new-b") < f.events.indexOf("name-applied:new-b:夜灯"));
+  assert.ok(f.events.indexOf("download-file:new-a") < f.events.indexOf("download-file:new-b"));
 });
 
 test("谱乐最多重新下载原歌曲三次并保留已保存的版本", async t => {
@@ -1151,12 +1170,12 @@ test("谱乐 AI Playwright control and task recovery", async t => {
   });
 });
 
-test("谱乐第二版 WAV 确认框首次缺失时仅重试同一首歌一次", async t => {
+test("谱乐第二版 WAV 确认框首次缺失时仅重试同一首歌一次", { timeout: 60_000 }, async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
-  const f = await fixture(t, browser, { missingDownloadDialogOnce: "new-b" });
+  const f = await fixture(t, browser, { missingDownloadDialogOnce: "new-b", downloadTimeout: 6_000 });
   await f.jobs.start(f.input);
-  const completed = await f.wait("completed").catch(error => {
+  const completed = await f.wait("completed", undefined, 45_000).catch(error => {
     assert.fail(error.message + ": " + JSON.stringify({ job: f.jobs.status()[0], events: f.events }));
   });
   assert.deepEqual(completed.files.map(file => file.version), ["A", "B"]);

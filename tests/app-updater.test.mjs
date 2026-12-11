@@ -63,6 +63,27 @@ test("a check observation timeout keeps the original Squirrel operation in fligh
   assert.deepEqual(installs, [true]);
 });
 
+test("real full-package bytes report speed and time since the last new bytes", () => {
+  let report, observation;
+  const { updater, squirrel, advances } = fixture({
+    watchFullDownload: (_url, signal, onProgress) => { observation = signal; report = onProgress; },
+  });
+  updater.check();
+  squirrel.emit("update-available");
+  report(0, 102_400);
+  advances(2_000);
+  report(20_480, 102_400);
+  assert.deepEqual(updater.status().download, {
+    kind: "full", receivedBytes: 20_480, totalBytes: 102_400, bytesPerSecond: 10_240, idleSeconds: 0,
+  });
+  advances(12_000);
+  assert.equal(updater.status().download.bytesPerSecond, 0);
+  assert.equal(updater.status().download.idleSeconds, 12);
+  squirrel.emit("update-downloaded", {}, undefined, "1.0.1");
+  assert.equal(observation.aborted, true);
+  assert.equal(updater.status().download, undefined);
+});
+
 test("a stalled Squirrel download exposes a deadline and enables manual retry only after a terminal error", () => {
   const { updater, squirrel, checks, advances } = fixture();
   updater.check();
@@ -117,6 +138,28 @@ test("only an eligible installed client can request an update", () => {
 
 const stagedFeedUrl = "C:\\updates\\rainfall-delta-test";
 const standardFeedUrl = "https://updates.example.test/releases/";
+
+test("a delta transfer uses the download deadline before Squirrel starts", async () => {
+  let report, finish;
+  const { updater, checks, advances } = fixture({
+    prepareDeltaFeed: (_feed, progress) => {
+      report = progress;
+      return new Promise(resolve => { finish = resolve; });
+    },
+  });
+  updater.check();
+  await nextTurn();
+  report(0, 100);
+  advances(checkLimit + 1);
+  report(25, 100);
+  assert.equal(updater.status().state, "downloading");
+  assert.equal(updater.status().download.receivedBytes, 25);
+  assert.deepEqual(checks, []);
+  finish(undefined);
+  await nextTurn();
+  assert.equal(updater.status().download, undefined);
+  assert.deepEqual(checks, [standardFeedUrl]);
+});
 
 test("a verified delta is handed to Squirrel once and released after download", async () => {
   const prepareCalls = [];

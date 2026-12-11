@@ -80,7 +80,7 @@ import {createUnifiedPublishBroker,createTmeAiTransportProvider} from './tme/uni
 import {externalReceiptBarrier,persistExternalReceiptBarrier,persistExternalReceiptStop} from './tme/external-receipt-barrier';
 import {installNativeDiagnostics} from './native-diagnostics';
 import {createAppUpdater} from './app-updater';
-import {createElectronDeltaFetcher, prepareAppUpdateDelta} from './app-update-delta';
+import {createElectronDeltaFetcher, prepareAppUpdateDelta, watchNativeAppUpdate} from './app-update-delta';
 import type {AppUpdateStatus} from '../shared/app-update';
 import {cleanupExpiredDiagnostics} from './diagnostic-retention';
 import { createAutomationBrowserSettings } from './automation-browser-settings';
@@ -1869,19 +1869,24 @@ app
     });
     const updateExe = path.resolve(path.dirname(app.getPath("exe")), "..", "Update.exe");
     const currentVersion = app.getVersion();
+    const packagesDirectory = path.join(path.dirname(updateExe), "packages");
+    const fetchUpdate = createElectronDeltaFetcher(net.request);
     appUpdater = createAppUpdater({
       updater: autoUpdater,
       currentVersion,
       feedUrl: process.env.RAINFALL_UPDATE_FEED_URL ?? "",
       squirrelInstalled: !browserOnly && process.platform === "win32" && app.isPackaged && fs.existsSync(updateExe),
       squirrelFirstRun: process.argv.includes("--squirrel-firstrun"),
-      prepareDeltaFeed: offlineAcceptance ? undefined : feedUrl => prepareAppUpdateDelta({
+      prepareDeltaFeed: offlineAcceptance ? undefined : (feedUrl, onDownloadProgress) => prepareAppUpdateDelta({
         feedUrl,
         currentVersion,
-        packagesDirectory: path.join(path.dirname(updateExe), "packages"),
+        packagesDirectory,
         temporaryRoot: path.join(root, "runtime"),
-        fetch: createElectronDeltaFetcher(net.request),
+        fetch: fetchUpdate,
+        onDownloadProgress,
       }),
+      watchFullDownload: offlineAcceptance ? undefined : (feedUrl, signal, report) =>
+        watchNativeAppUpdate({ feedUrl, packagesDirectory, fetch: fetchUpdate }, signal, report),
     });
     protocol.handle("app", (request) => {
       const url = new URL(request.url);

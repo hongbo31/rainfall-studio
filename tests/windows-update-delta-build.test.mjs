@@ -6,7 +6,7 @@ import path from "node:path";
 import { finished } from "node:stream/promises";
 import test from "node:test";
 import { ZipArchive } from "archiver";
-import { selectVerifiedSquirrelBase, verifyDeltaPayload } from "../scripts/build-windows-update-delta.mjs";
+import { resolvePublishedSquirrelBase, selectVerifiedSquirrelBase, verifyDeltaPayload } from "../scripts/build-windows-update-delta.mjs";
 
 const digest = (algorithm, content) => createHash(algorithm).update(content).digest("hex");
 
@@ -98,6 +98,51 @@ test("pinned public digest wins over a newer local build at the same version", a
   const selected = await selectVerifiedSquirrelBase(env.recordsDirectory, "0.12.0-preview.20", published.record.updatePackageSha256);
   assert.equal(selected.file, published.archive);
   assert.equal(await selectVerifiedSquirrelBase(env.recordsDirectory, "0.12.0-preview.20", "0".repeat(64)), undefined);
+});
+
+test("builds against the last public package despite newer local build receipts", async t => {
+  const env = await fixture(t);
+  const body = Buffer.from("official public build");
+  const published = await writeVerifiedBase(env, "0.12.0-preview.21", "00000001", {}, body);
+  await writeVerifiedBase(env, "0.12.0-preview.22", "00000002");
+  const feedUrl = "https://github.com/rainfall-test/studio/releases/latest/download/";
+  const tagged = "https://github.com/rainfall-test/studio/releases/download/v0.12.0-preview.21/";
+  const { updatePackageName: name, updatePackageSha256: sha256 } = published.record;
+  const sha1 = digest("sha1", body);
+  const calls = [];
+  const fetch = async url => {
+    calls.push(String(url));
+    if (String(url) === feedUrl + "RELEASES") return new Response(sha1 + " " + name + " " + body.length);
+    if (String(url) === tagged + name + ".sha256") return new Response(sha256 + "  " + name);
+    if (String(url) === tagged + name) return new Response(body);
+    assert.fail("Unexpected asset: " + String(url));
+  };
+  const options = { recordsDirectory: env.recordsDirectory, workspace: env.root, targetVersion: "0.12.0-preview.23", feedUrl, fetch };
+  const cached = await resolvePublishedSquirrelBase(options);
+  assert.equal(cached.file, published.archive);
+  assert.equal(cached.sha1, sha1);
+  assert.deepEqual(calls, [feedUrl + "RELEASES", tagged + name + ".sha256"]);
+  await fs.unlink(published.archive);
+  const downloaded = await resolvePublishedSquirrelBase(options);
+  assert.deepEqual(await fs.readFile(downloaded.file), body);
+  assert.equal(downloaded.sha256, sha256);
+  assert.equal(calls.at(-1), tagged + name);
+});
+
+test("rejects a public package when its downloaded contents disagree with the published checksum", async t => {
+  const env = await fixture(t);
+  const feedUrl = "https://github.com/rainfall-test/studio/releases/latest/download/";
+  const name = "RainfallStudioClient-0.12.0-preview21-full.nupkg";
+  const body = Buffer.from("official");
+  const responses = [
+    digest("sha1", body) + " " + name + " " + body.length,
+    digest("sha256", body) + "  " + name,
+    "modified",
+  ];
+  await assert.rejects(resolvePublishedSquirrelBase({
+    recordsDirectory: env.recordsDirectory, workspace: env.root, targetVersion: "0.12.0-preview.23", feedUrl,
+    fetch: async () => new Response(responses.shift()),
+  }), /hash|checksum/iu);
 });
 
 test("accepts only reconstructed packages with an identical, complete Windows runtime", async t => {

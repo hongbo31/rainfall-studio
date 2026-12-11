@@ -11,6 +11,14 @@ export type AppUpdateState =
 
 export type AppUpdateFailure = "check-failed" | "check-timeout" | "download-failed" | "download-timeout";
 
+export interface AppUpdateDownloadProgress {
+  kind: "delta" | "full";
+  receivedBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number;
+  idleSeconds: number;
+}
+
 export interface AppUpdateStatus {
   supported: boolean;
   state: AppUpdateState;
@@ -18,4 +26,5 @@ export interface AppUpdateStatus {
   releaseName?: string;
   failure?: AppUpdateFailure;
   pending?: true;
+  download?: AppUpdateDownloadProgress;
 }

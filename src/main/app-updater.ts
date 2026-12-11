@@ -1,5 +1,5 @@
 import type { AutoUpdater } from "electron";
-import type { AppUpdateFailure, AppUpdateState, AppUpdateStatus } from "../shared/app-update";
+import type { AppUpdateDownloadProgress, AppUpdateFailure, AppUpdateState, AppUpdateStatus } from "../shared/app-update";
 
 const phaseSettings = {
   checking: { deadline: 60_000, failure: "check-failed", timeout: "check-timeout" },
@@ -7,6 +7,8 @@ const phaseSettings = {
 } as const;
 type UpdatePhase = keyof typeof phaseSettings;
 type PreparedUpdateFeed = { url: string; dispose: () => Promise<void> };
+export type UpdateByteProgress = (receivedBytes: number, totalBytes: number) => void;
+type Transfer = Omit<AppUpdateDownloadProgress, "idleSeconds"> & { lastBytesAt: number; sampleAt: number; sampleBytes: number };
 
 function validatedFeedUrl(value: string): string | undefined {
   if (!value.trim()) return undefined;
@@ -28,7 +30,8 @@ export function createAppUpdater(options: {
   feedUrl: string;
   squirrelInstalled: boolean;
   squirrelFirstRun: boolean;
-  prepareDeltaFeed?: (feedUrl: string) => Promise<PreparedUpdateFeed | undefined>;
+  prepareDeltaFeed?: (feedUrl: string, report: UpdateByteProgress) => Promise<PreparedUpdateFeed | undefined>;
+  watchFullDownload?: (feedUrl: string, signal: AbortSignal, report: UpdateByteProgress) => void | Promise<void>;
 }): {
   status(): AppUpdateStatus;
   check(): AppUpdateStatus;
@@ -47,7 +50,35 @@ export function createAppUpdater(options: {
   let deltaFeed: PreparedUpdateFeed | undefined;
   let nativeRunning = false;
   let observationTimeout: ReturnType<typeof setTimeout> | undefined;
+  let transfer: Transfer | undefined;
+  let fullObservation: AbortController | undefined;
   const checkAvailableAt = options.squirrelFirstRun ? Date.now() + 10_000 : 0;
+
+  function reportTransfer(kind: Transfer["kind"], receivedBytes: number, totalBytes: number) {
+    if (!Number.isSafeInteger(receivedBytes) || !Number.isSafeInteger(totalBytes) ||
+        receivedBytes < 0 || totalBytes <= 0 || receivedBytes > totalBytes) return;
+    const now = Date.now();
+    if (!transfer || transfer.kind !== kind || transfer.totalBytes !== totalBytes || receivedBytes < transfer.receivedBytes) {
+      transfer = { kind, receivedBytes, totalBytes, bytesPerSecond: 0,
+        lastBytesAt: now, sampleAt: now, sampleBytes: receivedBytes };
+      return;
+    }
+    if (receivedBytes === transfer.receivedBytes) return;
+    transfer.receivedBytes = receivedBytes;
+    transfer.lastBytesAt = now;
+    const elapsed = now - transfer.sampleAt;
+    if (elapsed >= 1_000) {
+      transfer.bytesPerSecond = (receivedBytes - transfer.sampleBytes) * 1_000 / elapsed;
+      transfer.sampleBytes = receivedBytes;
+      transfer.sampleAt = now;
+    }
+  }
+
+  function clearTransfer() {
+    fullObservation?.abort();
+    fullObservation = undefined;
+    transfer = undefined;
+  }
 
   const clearObservationTimeout = () => {
     if (observationTimeout) clearTimeout(observationTimeout);
@@ -77,6 +108,7 @@ export function createAppUpdater(options: {
 
   function finish(next: AppUpdateState, reason?: AppUpdateFailure) {
     clearObservationTimeout();
+    clearTransfer();
     nativeRunning = false;
     disposeDeltaFeed();
     phase = undefined;
@@ -87,6 +119,20 @@ export function createAppUpdater(options: {
   function startNative(url: string) {
     observe("checking");
     nativeRunning = true;
+    const watch = options.watchFullDownload;
+    if (url === feedUrl && watch) {
+      clearTransfer();
+      const observation = new AbortController();
+      fullObservation = observation;
+      try {
+        void Promise.resolve(watch(url, observation.signal, (received, total) => {
+          if (!observation.signal.aborted && nativeRunning && phase === "downloading")
+            reportTransfer("full", received, total);
+        })).catch(() => undefined);
+      } catch {
+        // A missing progress sample cannot block the native update.
+      }
+    } else if (url === feedUrl) clearTransfer();
     try {
       options.updater.setFeedURL({ url });
       options.updater.checkForUpdates();
@@ -99,6 +145,7 @@ export function createAppUpdater(options: {
     if (!deltaFeed || !feedUrl) return false;
     nativeRunning = false;
     disposeDeltaFeed();
+    clearTransfer();
     observe("checking");
     queueMicrotask(() => startNative(feedUrl));
     return true;
@@ -126,6 +173,10 @@ export function createAppUpdater(options: {
 
   const snapshot = (): AppUpdateStatus => {
     if (state === "initializing" && Date.now() >= checkAvailableAt) state = "idle";
+    const idleSeconds = transfer ? Math.max(0, Math.floor((Date.now() - transfer.lastBytesAt) / 1_000)) : 0;
+    const download = transfer && { kind: transfer.kind, receivedBytes: transfer.receivedBytes, totalBytes: transfer.totalBytes,
+      bytesPerSecond: idleSeconds >= 3 || transfer.receivedBytes === transfer.totalBytes ? 0 : transfer.bytesPerSecond,
+      idleSeconds };
     return {
       supported,
       state,
@@ -133,6 +184,7 @@ export function createAppUpdater(options: {
       ...(releaseName ? { releaseName } : {}),
       ...(failure ? { failure } : {}),
       ...(phase ? { pending: true } : {}),
+      ...(download ? { download } : {}),
     };
   };
 
@@ -147,7 +199,11 @@ export function createAppUpdater(options: {
       const prepareDeltaFeed = options.prepareDeltaFeed;
       if (prepareDeltaFeed) {
         observe("checking");
-        void Promise.resolve().then(() => prepareDeltaFeed(feedUrl)).then(prepared => {
+        void Promise.resolve().then(() => prepareDeltaFeed(feedUrl, (received, total) => {
+          if (nativeRunning || !phase) return;
+          if (phase === "checking") observe("downloading");
+          reportTransfer("delta", received, total);
+        })).then(prepared => {
           deltaFeed = prepared;
           startNative(prepared?.url ?? feedUrl);
         }, () => startNative(feedUrl));

@@ -85,7 +85,8 @@ const visible = (locator: Locator) => locator.filter({ visible: true });
 const songList = (page: Page) => page.locator("#music-list");
 // Within a song li, the official title is div[1]/div[2]/div[1]/a and More is div[2]/button.
 const songTitlePath = ":scope > div:nth-of-type(1) > div:nth-of-type(2) > div:nth-of-type(1) > a";
-const songMorePath = ":scope > div:nth-of-type(2) > button";
+const songMorePath = 'xpath=./div[2]//span[normalize-space(text())="更多"]';
+const legacySongMorePath = ":scope > div:nth-of-type(2) > button";
 type SongRow = { id: string | null; title: string };
 type VerifiedSong = { id: string; title: string };
 
@@ -647,7 +648,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       if (matches.length > 1) throw Error("PULE_RESULT_UNCLEAR");
       const [index] = matches;
       if (index === undefined || songs[index].title !== song.title) return;
-      const control = await elements[index].$(songMorePath);
+      const control = await elements[index].$(songMorePath) ?? await elements[index].$(legacySongMorePath);
       if (!control) return;
       try {
         const label = await control.getAttribute("aria-label");

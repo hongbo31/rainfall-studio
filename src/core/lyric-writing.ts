@@ -10,7 +10,7 @@ import { publicationPlatforms } from "../shared/platform-config";
 import { qishuiStudioSchemas } from "../shared/qishui";
 import {
   bestLyricVersion, canResumeLyricResponse, comparableLyricTitle, limitLyricStyle,
-  lyricPhaseRequestLimit, lyricResultVersion, lyricStyleLimit, LyricInspirationStartSchema, LyricMiguStartSchema,
+  lyricPhaseRequestLimit, lyricResultVersion, lyricStyleLimit, lyricTitleRegenerationLimit, LyricInspirationStartSchema, LyricMiguStartSchema,
   LyricQishuiStartSchema, LyricRetryTitleSchema, LyricStartFieldsSchema, LyricStartSchema,
   type LyricJob, type LyricJobHistoryCursor, type LyricJobSummary, type LyricJobSummaryPage,
   type LyricProviderRequestLog, type LyricTextIssue, type LyricVersion,
@@ -56,6 +56,8 @@ type Job = LyricJob & {
   compositionKind?: LyricPipelineKind;
   draftId?: string;
   attempts?: Partial<Record<Phase, number>>;
+  titleRegenerations?: number;
+  manualTitleRepair?: true;
   automaticBudget?: true;
   feedback?: string;
   retainedTitles?: Partial<LyricNamePair>;
@@ -89,6 +91,10 @@ const historicStates = ["lyricJobs", "inspirationJobs"] as const;
 function compositionPhase(job: Job): Phase {
   if (job.pipelineVersion !== 1 || job.phase === "rewrite" || job.phase === "prompt") throw Error(replacedPipeline);
   return job.phase;
+}
+
+function phaseRequestLimit(job: Job, phase: Phase) {
+  return phase === "generate" && job.titleRegenerations ? 1 : lyricPhaseRequestLimit[phase];
 }
 
 function responseProblem(result: ProviderTextResult) {
@@ -365,6 +371,8 @@ export class LyricWritingService {
       phase: compositionPhase(prior), draft: prior.draft, draftId: prior.draftId, referenceTitles: prior.referenceTitles,
       compositionGuidance: prior.compositionGuidance,
       retainedTitles: prior.retainedTitles, rejectedTitles: prior.rejectedTitles, feedback: prior.feedback,
+      titleRegenerations: prior.titleRegenerations,
+      manualTitleRepair: prior.phase === "title" ? true : undefined,
     };
   }
 
@@ -394,9 +402,15 @@ export class LyricWritingService {
       title: lyricBytes + 500 * (2 * 40 * 6 + 6) + 40_000,
     };
     const phases: Phase[] = job.compositionKind === "vocal" ? ["generate", "score", "title"] : ["generate", "title"];
-    return Math.min(budgetCeiling, Math.max(1, phases.reduce((total, phase) => total +
-      lyricPhaseRequestLimit[phase] * providerTextCost(job.price,
-        { promptTokens: bounds[phase], completionTokens: outputTokens[phase] * (phase === "title" ? 1 : 2) }), 0)));
+    const estimate = phases.reduce((total, phase) => {
+      const initialRequests = lyricPhaseRequestLimit[phase];
+      const retryRequests = lyricTitleRegenerationLimit * (phase === "generate" ? 1 : initialRequests);
+      const price = providerTextCost(job.price, {
+        promptTokens: bounds[phase], completionTokens: outputTokens[phase] * (phase === "title" ? 1 : 2),
+      });
+      return total + (initialRequests + retryRequests) * price;
+    }, 0);
+    return Math.min(budgetCeiling, Math.max(1, estimate));
   }
 
   private generationContext(job: Job) {
@@ -471,7 +485,7 @@ export class LyricWritingService {
         if (job.state !== "ready" || job.stopRequested || job.pipelineVersion !== 1) throw Error("LYRIC_STATE_NOT_READY");
         const phase = compositionPhase(job);
         const count = job.attempts?.[phase] ?? 0;
-        if (count >= lyricPhaseRequestLimit[phase]) throw Error("LYRIC_REQUEST_LIMIT_REACHED");
+        if (count >= phaseRequestLimit(job, phase)) throw Error("LYRIC_REQUEST_LIMIT_REACHED");
         this.profile(job.profileId, job.profileRevision);
         const messages = this.messages(job, phase);
         const { maxOutputTokens, reservedMicros } = this.requestCost(job, phase, messages);
@@ -480,7 +494,7 @@ export class LyricWritingService {
         const parsed = ProviderTextRequestSchema.safeParse({
           operationId, jobId: id, ownerKey: "lyric-writing:" + id, providerId: job.providerId,
           profileId: job.profileId, profileRevision: job.profileRevision, modelId: job.modelId, price: job.price,
-          phase, maxOutputTokens, messages, revisionId: job.draftId ?? null, pairHash: null,
+          phase, maxOutputTokens, messages, revisionId: phase === "generate" ? null : job.draftId ?? null, pairHash: null,
         });
         if (!parsed.success) throw Error("LYRIC_INPUT_TOO_LARGE");
         const now = this.now().toISOString();
@@ -516,7 +530,7 @@ export class LyricWritingService {
   }
 
   private retryResponse(job: Job, phase: Phase, reason: string, feedback?: string): Partial<Job> {
-    if ((job.attempts?.[phase] ?? 0) < lyricPhaseRequestLimit[phase]) {
+    if ((job.attempts?.[phase] ?? 0) < phaseRequestLimit(job, phase)) {
       const nextFeedback = feedback ?? "请按规定的字段和格式返回完整结果。";
       const { reservedMicros } = this.requestCost(job, phase, this.messages({ ...job, feedback: nextFeedback }, phase));
       if (job.spentMicros + reservedMicros <= job.budgetMicros)
@@ -533,15 +547,17 @@ export class LyricWritingService {
       return this.retryResponse(job, "generate", "LYRIC_BLUEPRINT_INVALID", "请按本引擎要求返回实际借鉴曲目数。");
     if (this.exceedsLyricLimit(job, generated.draft.lyrics)) return this.retryResponse(job, "generate", "WORKFLOW_LYRICS_TOO_LONG",
       "歌词超出音乐平台字数限制，请在限制内返回完整歌词并保留结构标记。");
-    const conflict = this.references.record(job.promptEngineId!, job.id, generated.referenceTitles);
+    const draftId = randomUUID();
+    const conflict = this.references.record(job.promptEngineId!, job.titleRegenerations ? draftId : job.id, generated.referenceTitles);
     if (conflict === "invalid") return this.retryResponse(job, "generate", "LYRIC_BLUEPRINT_INVALID",
       "借鉴曲名格式无效，请返回清楚、非空的实际歌曲名称。");
     return {
       state: "ready", reason: null, feedback: undefined, textIssue: undefined, rejectedReferenceTitles: undefined,
       referenceIssue: conflict ? { kind: conflict, titles: generated.referenceTitles } : undefined,
-      phase: generated.draft.lyrics === undefined ? "title" : "score", draftId: randomUUID(),
+      phase: generated.draft.lyrics === undefined ? "title" : "score", draftId,
       draft: { ...generated.draft, language: job.miguCreation?.language ?? generated.draft.language },
-      ...(generated.referenceTitles.length ? { referenceTitles: generated.referenceTitles } : {}),
+      referenceTitles: generated.referenceTitles.length ? generated.referenceTitles : undefined,
+      retainedTitles: undefined, rejectedTitles: undefined,
     };
   }
 
@@ -569,12 +585,24 @@ export class LyricWritingService {
       typeof entry[1] === "string" && lyricTitleQualityIssue(entry[1]) === null)) as Partial<LyricNamePair>;
     const merged = { ...acceptable, ...previous.retained };
     const { retained, rejected } = retainUniqueLyricTitles(merged, history, [...previous.rejected, ...qualityRejected]);
-    if (!retained.title || !retained.alternateTitle) return {
-      ...this.retryResponse(job, "title", onlyTitleRetry, qualityRejected.length
+    if (!retained.title || !retained.alternateTitle) {
+      const names = { retainedTitles: retained, rejectedTitles: rejected };
+      const retry = this.retryResponse({ ...job, ...names }, "title", onlyTitleRetry, qualityRejected.length
         ? "歌名像一句描述而非正式歌名，或含宣传标签/超出长度。请改为简短、自然、易记且贴合本首主题的歌名。已保留的合格歌名保持原样。"
-        : "重名或不合规则的字段请换新名字。已保留的歌名保持原样。"),
-      retainedTitles: retained, rejectedTitles: rejected,
-    };
+        : "重名或不合规则的字段请换新名字。已保留的歌名保持原样。");
+      const titleRegenerations = job.titleRegenerations ?? 0;
+      if (!job.manualTitleRepair && (job.attempts?.title ?? 0) >= lyricPhaseRequestLimit.title &&
+          titleRegenerations < lyricTitleRegenerationLimit) {
+        const regenerate = { state: "ready", reason: null, phase: "generate", attempts: {}, textIssue: undefined,
+          feedback: "上一稿未能取得两个合格且不同的歌名。请按同一提示词引擎和本次创作要求重新创作。",
+          titleRegenerations: titleRegenerations + 1 } as const;
+        const next = { ...job, ...regenerate };
+        const { reservedMicros } = this.requestCost(next, "generate", this.messages(next, "generate"));
+        if (job.spentMicros + reservedMicros <= job.budgetMicros)
+          return { ...regenerate, ...names };
+      }
+      return { ...retry, ...names };
+    }
     const version: LyricVersion = {
       id: draftId, title: retained.title, alternateTitle: retained.alternateTitle, style: draft.style,
       ...(draft.lyrics === undefined ? {} : { lyrics: draft.lyrics }),
@@ -584,7 +612,7 @@ export class LyricWritingService {
     return {
       state: "complete", reason: null, feedback: undefined, textIssue: undefined,
       resultVersionId: version.id, versions: [version], titleRecordedAt: this.now().toISOString(),
-      titleRepaired: (job.attempts?.title ?? 0) > 1 || job.retainedTitles ? true : undefined,
+      titleRepaired: (job.attempts?.title ?? 0) > 1 || job.retainedTitles || job.titleRegenerations ? true : undefined,
       retainedTitles: undefined, rejectedTitles: undefined,
     };
   }
@@ -669,7 +697,7 @@ export class LyricWritingService {
         providerTextCost(job.price, { promptTokens: Buffer.byteLength(JSON.stringify(this.messages(job, "title"))) + 8192,
           completionTokens: outputTokens.title })) : job.budgetMicros;
       return this.view(this.save({ ...job, state: "ready", reason: null, operationId: null,
-        budgetMicros, attempts: { ...job.attempts, title: 0 }, textIssue: undefined }));
+        budgetMicros, attempts: { ...job.attempts, title: 0 }, manualTitleRepair: true, textIssue: undefined }));
     });
   }
 }

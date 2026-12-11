@@ -341,6 +341,7 @@ try {
         $fullEntry = (Get-Content -LiteralPath $releasesTemp.FullName -Raw).Trim() -split '\s+'
         if ($fullEntry.Count -ne 3 -or $deltaIndex.schemaVersion -ne 1 -or
             $deltaIndex.baseVersion -cne $delta.baseVersion -or $deltaIndex.targetVersion -cne $manifest.version -or
+            $deltaIndex.base.sha1 -cnotmatch '^[0-9a-f]{40}$' -or
             $deltaIndex.full.name -cne $updatePackageName -or $deltaIndex.full.size -ne $updatePackageTemp.Length -or
             $deltaIndex.full.sha1 -ine $fullEntry[0] -or $deltaIndex.delta.name -cne $expectedDeltaName -or
             $deltaIndex.delta.size -ne $deltaPackageTemp.Length -or $deltaIndex.delta.sha256 -cne $delta.deltaPackageSha256) {

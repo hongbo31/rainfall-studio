@@ -21,6 +21,10 @@ export const qishuiRegions = { global: "全球", china: "中国（含港澳台�
 export const qishuiPromptLimit = 1000;
 export const qishuiInstrumentalStyleSuffix = "\n纯音乐，无人声、无歌词。";
 export const qishuiGenerationRetryableRejection = "QISHUI_GENERATION_RETRYABLE_REJECTION";
+export const qishuiReleaseRetryableCutoff = "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE";
+export const qishuiCanvasRetryReasons: ReadonlySet<string> = new Set([
+  qishuiGenerationRetryableRejection, qishuiReleaseRetryableCutoff,
+]);
 const account = z.strictObject({ accountId: z.uuid() });
 export const QishuiStudioSettingsSchema = account.extend({
   promptTemplateId: z.uuid().nullable(),
@@ -151,6 +155,7 @@ const qishuiStudioWarningLabels: Record<string, string> = {
   QISHUI_COVER_CONFIGURATION_INVALID: "封面配置字段不完整或格式无效，请重新选择图像渠道和模型",
   QISHUI_COVER_STEP_FAILED: "封面处理遇到未分类错误，请检查图像渠道配置、封面分辨率和下载目录",
   QISHUI_EXPORT_CHECKPOINT_FAILED: "执行记录同步未完成",
+  QISHUI_PROJECT_CLEANUP_UNVERIFIED: "工程文件清理未完成，请到妙响的「工程文件」核对剩余的「新项目」",
   REVISION_CONFLICT: "所选图像渠道配置已更新，请刷新计划并重新选择渠道和模型",
   PROFILE_NOT_FOUND: "所选图像渠道配置不存在，请重新选择",
   CREDENTIAL_NOT_CONFIGURED: "所选图像渠道尚未配置可用 API Key",
@@ -213,6 +218,7 @@ export const qishuiStudioCreationErrors = {
   QISHUI_GENERATE_BUTTON_OBSCURED: "汽水生成按钮滚动到视口后，按钮内部仍未找到安全点击位置；可能被页面浮层遮挡。本次未提交，请关闭遮挡内容后重试。",
   QISHUI_GENERATE_BUTTON_NOT_ACTIONABLE: "汽水生成按钮可见，但页面变化期间未能通过安全点击检查；可能有悬停动画、位置变化或浮层拦截。本次未提交，请查看失败截图后重试。",
   [qishuiGenerationRetryableRejection]: "妙响明确提示本次歌曲生成失败。系统会从画布作词节点重新生成，再提交妙响；最多自动重试 3 次。",
+  [qishuiReleaseRetryableCutoff]: "汽水拒绝发布，提示音频结尾有明显截断感。当前歌曲的画布最多自动重跑 3 次。",
   QISHUI_GENERATION_DESCRIPTION_UNSUPPORTED: "汽水官网拒绝了本次创作描述：描述暂不支持生成。请调整风格描述或歌词后再执行。",
   QISHUI_GENERATION_REJECTED: "汽水官网提示歌曲生成失败；请查看失败截图中的官网提示，调整内容后再执行。",
   QISHUI_GENERATION_AMBIGUOUS: "汽水已收到生成操作，但页面候选无法确认本次生成的两首歌曲。请在官网核对结果，不要重复提交。",
@@ -278,6 +284,7 @@ export const qishuiStudioStepLabels: Record<string, string> = {
   "ai-exporting-first": "正在编辑并导出第一首歌曲",
   "ai-exporting-second": "正在编辑并导出第二首歌曲",
   "ai-release-link-ready": "汽水发布入口已准备好",
+  "cleaning-projects": "正在清理工程文件中的「新项目」",
   "opening-studio": "正在打开汽水创作台",
   "filling-creation": "正在设置创作参数",
   generating: "正在等待两首候选歌曲",

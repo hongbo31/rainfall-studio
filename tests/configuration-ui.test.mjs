@@ -29,13 +29,14 @@ test("configuration center exposes settings and removes publication diagnostics"
   assert.doesNotMatch(html, /诊断与历史|发布平台配置|番茄发布规则|艺人资料与创作默认值|category-(?:artists|platforms|diagnostics)/);
 });
 
-test("account management retains artist editing, default accounts and scoped Fanqie upload authorization", () => {
+test("account management retains artist editing and default accounts without the Fanqie upload authorization panel", () => {
   const accounts = renderAccountManagement();
   assert.match(accounts, /<select[^>]*aria-label="账号平台"/);
   for (const text of ["新增艺人", "默认发布账号", 'aria-label="QQ 音乐默认账号"', 'aria-label="酷狗音乐默认账号"', "打开专属登录窗口"])
     assert.ok(accounts.includes(text), text);
   assert.doesNotMatch(accounts, /账号资料|发布艺人绑定|>平台配置<|番茄上传授权/);
   const fanqie = renderAccountManagement("fanqie");
-  assert.match(fanqie, /<summary>番茄上传授权<\/summary>/);
-  assert.doesNotMatch(fanqie, /规则适用账号|>平台配置</);
+  assert.match(fanqie, /同步官网资料/);
+  assert.match(fanqie, /新增艺人/);
+  assert.doesNotMatch(fanqie, /规则适用账号|>平台配置<|番茄上传授权|保存上传授权/);
 });

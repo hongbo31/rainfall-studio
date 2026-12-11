@@ -521,7 +521,6 @@ export function fanqieCatalogError(error: unknown) {
     FANQIE_AUTHORIZATION_PLATFORM_UNVERIFIED: '官网发行平台未能核对，已保留当前页面。',
     FANQIE_AUTHORIZATION_INCOMPLETE: '官网授权信息尚未完整，已保留页面供核对。',
     PRODUCTION_REQUIRED: '请切换到真实作品库。',
-    FANQIE_CONFIGURATION_REQUIRED: '请先在配置中心保存番茄音乐的署名和发布规则。',
     FANQIE_AI_DISCLOSURE_REQUIRED: '请先在作品资料中设置 AI 标注。',
     FANQIE_MUSIC_TYPE_UNSUPPORTED: '此番茄上传流程暂只支持原创作品，请核对作品类型。',
     FANQIE_INSTRUMENTAL_FORM_UNVERIFIED: '未能核对官网纯音乐选项，请在专属窗口检查表单。',

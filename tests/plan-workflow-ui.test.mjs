@@ -825,7 +825,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(navigation.getByRole("button", { name: "素材列表", exact: true })).toHaveCount(0);
   await planCenter.click();
   const table = page.getByRole("table", { name: "计划列表" });
-  await expect(table.getByRole("columnheader")).toHaveText(["名称", "创建时间", "执行结果", "操作"]);
+  await expect(table.getByRole("columnheader")).toHaveText(["名称", "创建时间", "最新执行时间", "执行结果", "操作"]);
   await expect(table).toHaveAttribute("aria-busy", "true");
   await expect(table.locator(".loading-spinner")).toBeVisible();
   snapshotGate = Promise.withResolvers();

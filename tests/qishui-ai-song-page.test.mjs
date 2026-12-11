@@ -326,8 +326,8 @@ test("AI 写歌按回复与位置打开指定歌曲，处理保存并打开，�
     { messageId: "old", ordinal: 0, title: "同名歌" }, () => {}), /QISHUI_AI_CANDIDATE_IDENTITY_CHANGED/);
 });
 
-async function installExportFixture(page) {
-  await page.evaluate(() => {
+async function installExportFixture(page, confirmDelayMs = 0) {
+  await page.evaluate(confirmDelayMs => {
     const row = document.createElement("div");
     row.className = "assistantMessageRow-test";
     row.dataset.agentMessageId = "export-message";
@@ -383,9 +383,16 @@ async function installExportFixture(page) {
             '<button value="AIMastering">母带</button>' +
             '<div role="radio" aria-label="标准风格">标准</div>' +
             '<div role="radio" aria-label="强劲风格">强劲</div>' +
-            '<div role="radio" aria-label="温暖风格">温暖</div>' +
-            '<button>确认导出</button>';
-          dialog.querySelector("button:last-child").onclick = () => {
+            '<div role="radio" aria-label="温暖风格">温暖</div>';
+          const confirm = document.createElement("button");
+          confirm.setAttribute("aria-label", "确认导出");
+          confirm.textContent = "确认导出";
+          confirm.disabled = confirmDelayMs > 0;
+          dialog.querySelector("input").addEventListener("input", () => {
+            if (!confirm.isConnected) window.exportInputBeforeReady = true;
+            if (confirm.isConnected) confirm.disabled = false;
+          });
+          confirm.onclick = () => {
             const title = dialog.querySelector("input").value;
             dialog.remove();
             const result = document.createElement("div");
@@ -408,13 +415,25 @@ async function installExportFixture(page) {
             document.body.append(result);
           };
           document.body.append(dialog);
+          if (confirmDelayMs) setTimeout(() => dialog.append(confirm), confirmDelayMs);
+          else dialog.append(confirm);
         };
         document.body.append(publish);
       };
       document.body.append(entry);
     };
-  });
+  }, confirmDelayMs);
 }
+
+test("AI 写歌等待确认导出按钮就绪后才填写歌名", { timeout: 30_000 }, async t => {
+  const page = await setup(t);
+  await installExportFixture(page, 2_000);
+  const result = await exportQishuiAiSong(page, { messageId: "export-message", ordinal: 0, title: "源歌曲" },
+    { title: "发布歌名", exportMode: "mixing-mastering", masteringStyle: "standard", destination: "download" }, () => {});
+  assert.equal(await page.evaluate(() => !!window.exportInputBeforeReady), false);
+  assert.equal(await fs.readFile(result.file, "utf8"), "fixture audio");
+  await fs.rm(result.file, { force: true });
+});
 
 test("AI 写歌导出后保存临时音频，供其他平台归档", async t => {
   const page = await setup(t);

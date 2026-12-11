@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { PlanCenterPlan } from "../../shared/plan-center";
 import { defaultFanqieAccountId } from "../../shared/platform-accounts";
+import { fanqieDownloadIssues } from "../../shared/fanqie-downloads";
 import { useStudio } from "../context";
 import {
   fanqieChoices,
@@ -54,8 +55,8 @@ export default function PlanFanqieFields({
     try {
       const config = await window.rainfall.fanqieUpload("configuration", scope);
       if (!active.current) return;
-      if (!config.ok || !config.value.configurationHash)
-        throw Error("请先保存该账号的番茄上传授权。");
+      if (!config.ok) throw Error(config.error.message);
+      if (!config.value.configurationHash) throw Error(fanqieDownloadIssues.FANQIE_CONFIGURATION_REQUIRED);
       const read = await window.rainfall.fanqieCatalog("read", scope);
       if (!active.current) return;
       if (!read.ok) throw Error(read.error.message);
@@ -115,9 +116,10 @@ export default function PlanFanqieFields({
           {error}{" "}
           <button
             type="button"
-            onClick={() => go("platform-accounts", "fanqie")}
+            onClick={() => error === fanqieDownloadIssues.FANQIE_CONFIGURATION_REQUIRED
+              ? go("platform-management") : go("platform-accounts", "fanqie")}
           >
-            管理账号
+            {error === fanqieDownloadIssues.FANQIE_CONFIGURATION_REQUIRED ? "打开平台管理" : "管理账号"}
           </button>
         </p>
       )}

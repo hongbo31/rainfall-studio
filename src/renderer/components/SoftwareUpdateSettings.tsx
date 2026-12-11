@@ -22,6 +22,9 @@ const failureLabels: Record<AppUpdateFailure, string> = {
   "download-timeout": "新版下载等待超时。",
 };
 
+const kilobytes = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
+const formatKB = (bytes: number) => kilobytes.format(bytes / 1024);
+
 export default function SoftwareUpdateSettings() {
   const request = useStudioRequest();
   const [status, setStatus] = useState<AppUpdateStatus>();
@@ -70,8 +73,14 @@ export default function SoftwareUpdateSettings() {
 
   const canCheck = !!status?.supported && !status.pending &&
     !["not-configured", "initializing", "checking", "downloading", "downloaded"].includes(status.state);
+  const download = status?.download;
+  const showProgress = !!download || status?.state === "downloading" ||
+    status?.failure === "download-timeout" && status.pending;
+  const receivingDone = !!download && download.receivedBytes === download.totalBytes;
   const statusMessage = status?.failure ? failureLabels[status.failure] +
     (status.pending ? "更新程序仍在处理，请稍候。" : "请检查网络或系统代理后重试。") :
+    receivingDone ? "更新包接收完成，正在校验并准备安装。" :
+    download?.kind === "delta" ? "正在下载差分更新包…" :
     status ? stateLabels[status.state] : "正在读取更新状态…";
 
   return (
@@ -82,6 +91,17 @@ export default function SoftwareUpdateSettings() {
         {message || statusMessage}
         {status?.releaseName && status.state === "downloaded" ? ` · ${status.releaseName}` : ""}
       </p>
+      {showProgress && <div className="software-update-progress">
+        <progress aria-label="客户端下载进度" value={download?.receivedBytes} max={download?.totalBytes} />
+        <div className="software-update-metrics">
+          {download ? <>
+            <span>已下载 {formatKB(download.receivedBytes)} KB / {formatKB(download.totalBytes)} KB</span>
+            <span>{(download.receivedBytes / download.totalBytes * 100).toFixed(1)}%</span>
+            {!receivingDone && <span>{formatKB(download.bytesPerSecond)} KB/s</span>}
+            {!receivingDone && download.idleSeconds >= 10 && <span>{download.idleSeconds} 秒未收到新数据</span>}
+          </> : <span>等待下载数据…</span>}
+        </div>
+      </div>}
       <div className="button-row">
         <button type="button" onClick={() => void check()} disabled={!canCheck || installing}>
           {status?.state === "checking" ? "正在检查…" : "检查更新"}

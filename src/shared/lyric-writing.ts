@@ -11,9 +11,11 @@ export const legacyLyricTargetScore = 95;
 export const lyricRewriteLimit = 10;
 export const lyricNoveltyRetryLimit = 2;
 export const lyricPhaseRequestLimit = { generate: 3, score: 2, title: 3 } as const;
+export const lyricTitleRegenerationLimit = 3;
 
 export function lyricWritingRequestLimit(hasLyrics: boolean) {
-  return lyricPhaseRequestLimit.generate + lyricPhaseRequestLimit.title + (hasLyrics ? lyricPhaseRequestLimit.score : 0);
+  const reviewAndName = lyricPhaseRequestLimit.title + (hasLyrics ? lyricPhaseRequestLimit.score : 0);
+  return lyricPhaseRequestLimit.generate + reviewAndName + lyricTitleRegenerationLimit * (1 + reviewAndName);
 }
 
 export const lyricTitleLimit = 40;

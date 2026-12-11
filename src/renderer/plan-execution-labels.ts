@@ -306,7 +306,6 @@ Object.assign(reasons, {
  PULE_DOWNLOAD_TIMEOUT:'原始音频下载超时，可重试下载原曲',
  WORKFLOW_FANQIE_ACCOUNT_REQUIRED:'所选番茄账号的发布配置不可用',
  WORKFLOW_FANQIE_ACCOUNT_CONNECTING:'正在读取所选番茄账号的发布配置',
- FANQIE_CONFIGURATION_REQUIRED:'请在账号管理为所选番茄账号保存上传授权',
  FANQIE_LOGIN_REQUIRED:'请在账号管理登录所选番茄账号',
  FANQIE_ACCOUNT_ID_UNVERIFIED:'暂时无法读取所选番茄账号的登录信息',
  WORKFLOW_PUBLICATION_COVER_REQUIRED:'发布前需要生成或导入封面',

@@ -884,9 +884,10 @@ async function waitForTransfer(area: Locator, verify: (text: string) => boolean,
   throw Error('FANQIE_UPLOAD_READBACK_TIMEOUT');
 }
 
-function failedTransferRetryControl(area: Locator) {
-  const failedRows = visible(area.locator('[class*="upload-list-item-"]').filter({hasText: /上传失败|上传出错/u}));
-  return {failedRows, controls: visible(failedRows.locator('.serial-fm-icon-general_reload'))};
+export function failedTransferRetryControl(area: Locator) {
+  const failedRows = visible(area.locator('span:not(:has(span))').filter({hasText: /^上传失败$|^上传出错$/u}));
+  const controls = visible(area.locator('[class*="main-detail-action-"] .serial-fm-icon-general_reload.music-batch-upload-file-action'));
+  return {failedRows, controls};
 }
 
 async function waitForTransferRetryStart(area: Locator, assertScope: () => void, checkStopped?: FanqieDirectoryFormCallbacks['checkStopped']) {
@@ -1202,7 +1203,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
       if (song.assets.lyrics && needs('lyrics')) await traceSong('upload:lyrics', async () => {
         const area = await uploadMaterial('lyrics');
         let retries = 0;
-        await waitForTransfer(area, text => fanqieTransferVerified(text, spec.lyrics!), assertScope, 120_000, undefined, async () => {
+        await waitForTransfer(area, text => fanqieTransferVerified(text, spec.lyrics!), assertScope, 120_000, callbacks.checkStopped, async () => {
           if (retries >= 3) throw Error('FANQIE_UPLOAD_RETRIES_EXHAUSTED');
           retries++;
           await traceSong(`upload:lyrics:retry:${retries}`, async () => {
@@ -1210,7 +1211,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
             if (await failedRows.count() !== 1 || await controls.count() !== 1) throw Error('FANQIE_UPLOAD_RETRY_CONTROL_UNVERIFIED');
             await writeSong(`upload:lyrics:retry:${retries}`);
             await controls.click();
-            await waitForTransferRetryStart(area, assertScope);
+            await waitForTransferRetryStart(area, assertScope, callbacks.checkStopped);
           });
         });
       });

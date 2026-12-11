@@ -3,6 +3,8 @@ import { defaultFanqieDirectoryPreferences, fanqieDirectoryPreferencesSchema, fa
   isFanqieDownloadItemSettled, isFanqieRecycledRejection,
   type FanqieDownloadBatch, type FanqieDownloadBatchItem, type FanqieDownloadPreview, type FanqieSignatureStage } from "../../shared/fanqie-downloads";
 import FanqieBatchFields, { type FanqieBatchDraft } from "./FanqieBatchFields";
+import FanqieUploadAuthorization from "./FanqieUploadAuthorization";
+import type { LocalArtist } from "./LocalArtistCreator";
 import { rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
 
 const batchStatus = {
@@ -44,7 +46,11 @@ const issueText = (issue: string, title?: string, state?: FanqieDownloadBatchIte
 const uploadErrorText = (code: string, message: string) => code === "FANQIE_ARTIST_NAME_NOT_FOUND"
   ? message : fanqieDownloadIssues[code] ?? message;
 
-export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId: string; onBusy: (busy: boolean) => void }) {
+export default function FanqieDownloadUpload({ accountId, artistCredits, onBusy }: {
+  accountId: string;
+  artistCredits?: LocalArtist["profile"];
+  onBusy: (busy: boolean) => void;
+}) {
   const [preview, setPreview] = useState<FanqieDownloadPreview>();
   const [batch, setBatch] = useState<FanqieDownloadBatch | null>(null);
   const [scan, setScan] = useState(0);
@@ -52,6 +58,8 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
   const [consent, setConsent] = useState(false);
   const [draft, setDraft] = useState<Partial<FanqieBatchDraft>>({});
   const [busy, setBusy] = useState(false);
+  const [editingSetup, setEditingSetup] = useState(false);
+  const [savingSetup, setSavingSetup] = useState(false);
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
   const flight = useRef(false);
@@ -151,6 +159,8 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
   const reconcileBatch = batch && !cleanupBatch && (batch.state === "needs_review" ||
     batch.state === "complete" && batch.items.some(item => item.state === "skipped" &&
       ["FANQIE_AUDIO_JOB_PENDING", "FANQIE_DUPLICATE_AUDIO_PENDING"].includes(item.issue ?? ""))) ? batch : null;
+  const showSetup = !running && !active && (editingSetup ||
+    preview?.configurationRequired && !cleanupBatch && (!reconcileBatch || error === fanqieDownloadIssues.FANQIE_CONFIGURATION_REQUIRED));
   const canConfirm = !loading && !running && !active && !!preview &&
     !preview.rootIssue && settings.success && (!!cleanupBatch || !!reconcileBatch || !preview.configurationRequired && count > 0);
   const signature = batch?.state === "awaiting_signature" && batch.signatureStage ? signatureStatus[batch.signatureStage] : undefined;
@@ -218,7 +228,20 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
   };
 
   return <>
-    <form onSubmit={event => {
+    {showSetup ? <section aria-labelledby="fanqie-release-setup">
+      <div className="section-title">
+        <h3 id="fanqie-release-setup">番茄发布设置</h3>
+        {editingSetup && <button type="button" disabled={savingSetup} onClick={() => setEditingSetup(false)}>取消编辑</button>}
+      </div>
+      <FanqieUploadAuthorization accountId={accountId} artistCredits={artistCredits}
+        onBusy={value => { setSavingSetup(value); onBusy(value); }}
+        onSaved={() => {
+          setEditingSetup(false);
+          setError("");
+          setConsent(false);
+          setScan(value => value + 1);
+        }} />
+    </section> : <form onSubmit={event => {
       event.preventDefault();
       void run();
     }}>
@@ -234,20 +257,24 @@ export default function FanqieDownloadUpload({ accountId, onBusy }: { accountId:
       <button type="submit" className="primary" disabled={!canConfirm || !consent}>
         {cleanupBatch ? "重试回收" : reconcileBatch ? "核对投稿并继续" : "执行上传"}
       </button>
-    </form>
+    </form>}
     {running && <p role="status">{progress || "正在上传本批歌曲…"}</p>}
     {error && <p className="notice" role="alert">{error}</p>}
     <section className="fanqie-downloads" aria-label="下载目录歌曲">
       <div className="section-title fanqie-download-heading">
         <h3>下载目录歌曲</h3>
         <div>
+          {preview && !preview.configurationRequired && !showSetup && !previousBatch &&
+            <button type="button" disabled={loading || running} onClick={() => {
+              setEditingSetup(true);
+              setConsent(false);
+            }}>发布设置</button>}
           {preview?.hasDiagnostics && <button type="button" disabled={loading || running} onClick={() => void showDiagnostics(true)}>打开扫描日志</button>}
-          <button type="button" disabled={loading || running} onClick={() => { setError(""); setScan(value => value + 1); }}>重新扫描</button>
+          <button type="button" disabled={loading || running || savingSetup} onClick={() => { setError(""); setScan(value => value + 1); }}>重新扫描</button>
         </div>
       </div>
       {loading && <p role="status">正在扫描下载目录…</p>}
       {preview?.rootIssue && <p className="notice" role="alert">{issueText(preview.rootIssue)}</p>}
-      {preview?.configurationRequired && <p className="notice" role="status">{issueText("FANQIE_CONFIGURATION_REQUIRED")}</p>}
       {preview && !preview.rootIssue && !loading && <p className="muted">
         {preview.items.length ? `共发现 ${preview.items.length} 首 · ${ready} 首待预检` : "该账号的下载目录下暂无歌曲。"}
       </p>}
