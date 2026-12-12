@@ -29,7 +29,9 @@
 ## 验证
 
 - 候选源码 TypeScript 检查通过；`git diff --check` 通过（仅保留 CRLF 格式提示）。行为回归测试未运行。
-- Windows 隔离构建、压缩包清单/哈希/随包运行组件、Squirrel 更新资产及 GitHub 发布核验待完成。
+- 本机 `Build-Latest.ps1 -Local -Installer -DeferCleanup` 隔离构建通过：Setup 解包后的 3,564 个文件与清单一致，随包 SQLite、PowerShell、FFmpeg/FFprobe、Sharp、Chromium 和 APK 组件验证通过。可安装包位于 `E:\WYX\wyx\rainfall-studio-build\release-preview30-20261212\out-local-full-only`。本机没有下载 preview.29 的 564 MB 基础包生成差分，差分由云端 CI 生成。
+- GitHub Actions [发布构建](https://github.com/hongbo31/rainfall-studio/actions/runs/48931049599)成功，验证了 preview.29 → preview.30 的 2,439,444 字节差分包，并生成完整包、RELEASES 与差分索引。GitHub Release 已发布并设为 Latest：[v0.12.0-preview.30](https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.30)，10 个资产均上传完成。
+- 源码已推到 `main`，发布标签 `v0.12.0-preview.30` 指向构建提交 `90441d809c0aad38a2e42d476a97b8f2f77a27a9`。GitHub 记录的安装程序 SHA-256：`2cb222ffbc200422c92a31f6026fb1295e5e02495cc59e2812da3009331cb784`；差分包 SHA-256：`6b25c26b827925645eb7937b93afcaa5a53640ea1b20a858fe435e407a2fe045`。
 
 未验证：真实妙响网页流程、真实收费生成、可见 Windows 客户端点击检查更新和安装。未启动客户端/浏览器，未改桌面指针。
 

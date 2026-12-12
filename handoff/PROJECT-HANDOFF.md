@@ -1,8 +1,8 @@
 # Rainfall Studio 项目交接
 
-## Windows preview.30 发布准备（2026-12-12）
+## Windows preview.30 已发布（2026-12-12）
 
-计划从已发布 preview.29 主线打包妙响上游动态结果映射修正。TypeScript 检查已通过；隔离构建和 GitHub 发布待完成，详见 [preview.30 发布交接](2026-12-12-preview30-release.md)。
+preview.30 已从 preview.29 主线集成妙响上游动态结果映射修正，并发布为 GitHub Latest。GitHub Actions 构建、差分/完整更新资产验证与 10 项上传成功；真实妙响网页和可见客户端点击检查更新未验。详见 [preview.30 发布交接](2026-12-12-preview30-release.md)。
 
 ## preview.29 Windows 已发布（2026-12-11）
 
