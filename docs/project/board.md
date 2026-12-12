@@ -1,5 +1,7 @@
 # Rainfall Studio 项目台账
 
+2026-12-12，准备 preview.30：以已发布 preview.29 为基线集成妙响上游全部返回字段选择，灵感支持多选/自定义、歌名一二可选任意字段或手动输入，旧计划沿用默认映射。TypeScript 检查和 diff 检查通过；隔离安装包、Squirrel 完整/差分更新资产及 GitHub Latest 待验证。[交接](../../handoff/2026-12-12-preview30-release.md)
+
 2026-12-11，preview.29 已发布并设为 GitHub Latest：从 preview.28 主线纳入客户端差分更新链与进度、AI 作词歌名重作、妙响/番茄/谱乐自动化和计划/配置界面修复。隔离源码 TypeScript、更新器 43/43、番茄重试 4/4、妙响收尾 5/5、谱乐同首 WAV 重试 1/1 通过；本机正式构建、3,566 项安装载荷及约 2.3 MB 差分还原通过。云端构建/上传成功，10 项 Release 资产和公开 Latest 索引已核对；真实官网与原生客户端未验。[发布记录](../../handoff/2026-12-11-preview29-release.md)。
 
 2026-12-11，preview.28 已发布并设为 GitHub Latest：以 preview.27 主线为基线，纳入妙响 AI 写歌/汽水链接发行、咪咕和番茄静态封面、汽水及谱乐恢复、苏诺当前页面双首改名和 WAV 控件适配。本机正式构建、安装包 3,566 项清单及组件校验通过，远端 Actions 构建上传成功；六项 Release 资产和公开 Latest 更新索引已核对。定向 33/33 与 TypeScript 通过；旧计划和苏诺扩展断言仍有失败，真实官网与原生客户端未验。[发布记录](../../handoff/2026-12-11-preview28-release.md)。保留正式数据和桌面入口。

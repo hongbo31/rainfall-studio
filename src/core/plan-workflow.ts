@@ -367,8 +367,8 @@ export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: s
     if (job.targetScore !== undefined && (!job.resultVersionId || version.review?.revisionId !== version.id || !hasLyrics))
       throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
   }
-  const material = { source: "workflow", title: version.title, alternateTitle: version.alternateTitle,
-    musicPrompt: version.style, ...(plan.songType !== "instrumental" && hasLyrics ? { lyrics: version.lyrics } : {}),
+  const material = { source: "workflow", ...version, musicPrompt: version.style,
+    ...(plan.songType === "instrumental" || !hasLyrics ? { lyrics: undefined } : {}),
     lyricJobId: jobId, lyricVersionId: version.id,
     ...(job.pipelineVersion === 1 ? { lyricPipelineVersion: 1 as const } : {}) };
   // Validate mapped values while recording the lyric result, before a music attempt can be claimed.

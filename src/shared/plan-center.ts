@@ -12,8 +12,8 @@ import { DoubaoLyricOptionsSchema } from './doubao-lyrics';
 import { isDoubaoLyricWorkflow } from './plan-workflow-graph';
 import { PlatformTargetSchema, platformTargets } from './platform-config';
 import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPlatform, PlanWorkflowGraphSchema, qishuiStudioUsesLyrics, workflowPublicationPlatforms } from './plan-workflow-graph';
-import { WorkflowBrowserMusicSchema, WorkflowPuleSchema, WorkflowQishuiInputsSchema } from './plan-workflow-fields';
-import { qishuiStudioSchemas, QishuiStudioSettingsSchema } from './qishui';
+import { WorkflowBrowserMusicSchema, WorkflowPuleSchema, WorkflowQishuiAiInputsSchema, WorkflowQishuiInputsSchema, defaultWorkflowQishuiAiInputs } from './plan-workflow-fields';
+import { QishuiAiSongSchema, qishuiStudioSchemas, QishuiStudioSettingsSchema } from './qishui';
 export { PlanWorkflowGraphSchema, connectedPlanWorkflowGraph, type PlanWorkflowGraph } from './plan-workflow-graph';
 
 const id = z.string().trim().min(1).max(500);
@@ -52,11 +52,24 @@ const workflowPublicationSchema = z.strictObject({
 export type PlanWorkflowPublicationTarget = z.infer<typeof workflowPublicationSchema>;
 export const QishuiStudioPlanFieldsSchema = qishuiStudioSchemas['qishui.studio.start']
   .omit({ accountId: true, requestId: true })
-  .extend({ promptTemplateId: z.uuid().optional(), styleTemplateId: z.uuid().optional(),
+  .safeExtend({ aiSong: QishuiAiSongSchema.safeExtend({ inspiration: z.string().trim().max(50_000) }).optional(),
+    aiInputs: WorkflowQishuiAiInputsSchema.optional(),
+    promptTemplateId: z.uuid().optional(), styleTemplateId: z.uuid().optional(),
     inputs: WorkflowQishuiInputsSchema.optional(),
     autoAuthorize: z.boolean().optional(), // Legacy plans may still contain the retired switch.
   })
-  .refine(input => !(input.styleTemplateId && input.promptTemplateId), "QISHUI_STUDIO_PLAN_INPUT_INVALID");
+  .superRefine((input, ctx) => {
+    if (input.styleTemplateId && input.promptTemplateId)
+      ctx.addIssue({ code: "custom", message: "QISHUI_STUDIO_PLAN_INPUT_INVALID" });
+    if (input.aiInputs && input.writingMode !== "ai")
+      ctx.addIssue({ code: "custom", path: ["aiInputs"], message: "QISHUI_STUDIO_PLAN_INPUT_INVALID" });
+    if (input.writingMode !== "ai") return;
+    const sources = input.aiInputs ?? defaultWorkflowQishuiAiInputs;
+    if (!input.aiSong || !input.titleA?.trim() && !sources.titleA ||
+        !input.titleB?.trim() && !sources.titleB ||
+        !input.aiSong.inspiration.trim() && !sources.inspiration.length)
+      ctx.addIssue({ code: "custom", message: "QISHUI_STUDIO_PLAN_INPUT_INVALID" });
+  });
 export const QishuiStudioPlanSnapshotSchema = QishuiStudioSettingsSchema.extend({
   styleTemplateName: z.string().optional(),
   prompt: z.strictObject({ id: z.uuid(), revision, name: z.string(), content: z.string() }).nullable(),
