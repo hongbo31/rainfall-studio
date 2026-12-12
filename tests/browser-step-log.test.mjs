@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+
+const project = fileURLToPath(new URL("..", import.meta.url));
+const { outputFiles: [bundle] } = await build({
+  stdin: { resolveDir: project, contents: "export * from './src/main/browser-step-log';" },
+  bundle: true, write: false, platform: "node", format: "esm",
+});
+const { withBrowserStepLog, markBrowserStage, traceBrowserOperation, readBrowserStepLogs } =
+  await import("data:text/javascript;base64," + Buffer.from(bundle.contents).toString("base64"));
+
+async function fixture(t) {
+  const buildRoot = path.resolve(project, "..", path.basename(project) + "-build");
+  await fs.mkdir(buildRoot, { recursive: true });
+  const workspace = await fs.mkdtemp(path.join(buildRoot, "browser-step-log-"));
+  t.after(async () => {
+    assert.equal(path.dirname(await fs.realpath(workspace)), await fs.realpath(buildRoot));
+    await fs.rm(workspace, { recursive: true, force: true });
+  });
+  const root = path.join(workspace, "data");
+  await fs.mkdir(root);
+  return root;
+}
+
+test("records ordered stage, wait and click operations with durations", async t => {
+  const root = await fixture(t), requestId = randomUUID();
+  await withBrowserStepLog(root, "suno_cn", requestId, async () => {
+    markBrowserStage("opening");
+    await traceBrowserOperation("wait", "submit-ready", "generate-song-button", 15_000,
+      async () => { await new Promise(resolve => setTimeout(resolve, 4)); });
+    markBrowserStage("generation");
+    await traceBrowserOperation("click", "submit", "generate-song-button", 15_000, async () => {});
+  });
+  const file = path.join(root, "diagnostics", "automation", "steps", `suno_cn--${requestId}.jsonl`);
+  const rows = (await fs.readFile(file, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(rows.map(row => `${row.operation}:${row.phase}:${row.step}`), [
+    "stage:begin:opening", "wait:begin:submit-ready", "wait:ok:submit-ready", "stage:ok:opening",
+    "stage:begin:generation", "click:begin:submit", "click:ok:submit", "stage:ok:generation",
+  ]);
+  assert.equal(rows[2].target, "generate-song-button");
+  assert.equal(rows[2].timeoutMs, 15_000);
+  assert.ok(rows[2].elapsedMs >= 0);
+  assert.equal((await readBrowserStepLogs(root, { requestId, limit: 100 })).length, rows.length);
+});
+
+test("errors retain a safe cause category without storing private content", async t => {
+  const root = await fixture(t), requestId = randomUUID(), secret = "C:\\private\\lyrics.txt 中文歌词";
+  await assert.rejects(withBrowserStepLog(root, "qishui", requestId, async () => {
+    markBrowserStage("generating");
+    await traceBrowserOperation("click", "submit", "generate-song-button", 100,
+      async () => { throw Object.assign(new Error(secret), { name: "TimeoutError" }); });
+  }));
+  const rows = await readBrowserStepLogs(root, { requestId, platform: "qishui" });
+  assert.equal(rows.find(row => row.operation === "click" && row.phase === "error").code, "ERROR_TIMEOUT");
+  assert.equal(rows.find(row => row.operation === "click" && row.phase === "error").reason, "等待超时");
+  assert.equal(rows.some(row => JSON.stringify(row).includes(secret)), false);
+  assert.equal(rows.some(row => row.operation === "stage" && row.phase === "ok"), false);
+  assert.deepEqual(await readBrowserStepLogs(root, { requestId: randomUUID() }), []);
+});
+

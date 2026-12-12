@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
@@ -40,6 +42,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
           document.body.append(header);
           const slider = document.createElement('div');
           slider.dataset.testid = 'track-volume-slider';
+          slider.style.height = '12px';
           document.body.append(slider);
           const canvas = document.createElement('canvas');
           canvas.width = 100;
@@ -57,6 +60,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
                 for (let count = 0; count < 2; count++) {
                   const stem = document.createElement('div');
                   stem.dataset.testid = 'track-volume-slider';
+                  stem.style.height = '12px';
                   document.body.append(stem);
                 }
                 split.remove();
@@ -97,9 +101,30 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
                 link.download = title + '.mp3';
                 link.click();
               };
-              result.querySelectorAll('button')[2].onclick = () => {
-                location.href = '/console/complete-publish?title=' + encodeURIComponent(title);
+              const exported = document.createElement('div');
+              exported.className = 'assistantMessageRow-test';
+              exported.dataset.agentMessageId = 'exported-' + index;
+              const card = document.createElement('div');
+              card.className = 'projectExportCard-test';
+              card.setAttribute('aria-label', title);
+              card.innerHTML = '<button aria-label="更多操作">更多</button>';
+              card.querySelector('button').onclick = () => {
+                const action = document.createElement('button');
+                action.textContent = '发行歌曲';
+                action.onclick = () => {
+                  action.remove();
+                  const reply = document.createElement('div');
+                  reply.className = 'assistantMessageRow-test';
+                  reply.dataset.agentMessageId = 'issued-' + index;
+                  reply.innerHTML = '<span>已完成思考</span><p></p><a>发行链接</a>';
+                  reply.querySelector('p').textContent = '《' + title + '》还没发行';
+                  reply.querySelector('a').href = '/console/complete-publish-astra?enter_from=astra&issuedId=' + (8100 + index);
+                  document.body.append(reply);
+                };
+                document.body.append(action);
               };
+              exported.append(card);
+              document.body.append(exported);
               document.body.append(result);
             };
             document.body.append(dialog);
@@ -147,21 +172,10 @@ const projects = `<meta charset="utf-8"><span onclick="openProjects()">工程文
   }
   </script>`;
 
-const release = `<meta charset="utf-8">
-  <label>歌曲标题*<input maxlength="200" value="发布甲"></label>
-  <div class="semi-form-field"><label for="authRegionType">发行范围</label><div role="combobox">全球</div></div>
-  <div data-release-slot="homeLinks"><label><input type="radio" checked>不关联</label></div>
-  <button onclick="document.querySelector('#agreement').hidden=false">发布歌曲</button>
-  <div role="dialog" aria-label="歌曲授权确认" id="agreement" hidden>
-    <div id="douyin-music-modal-body">模拟授权条款</div>
-    <label><input type="checkbox" onchange="document.querySelector('#accept').disabled=!this.checked">我已阅读并理解<span>《汽水音乐合作平台授权协议》</span></label>
-    <button id="accept" disabled onclick="location.href='/console/review'">同意授权</button>
-  </div>`;
-
 for (const [scenario, title] of [
   ["download", "AI 写歌两首归档后删除所有同名工程并关闭本次自动化页面"],
   ["link", "AI 写歌保存汽水发布链接后清理工程文件"],
-  ["plan", "AI 写歌计划等待确认授权与审核回执后才清理工程"],
+  ["plan", "AI 写歌计划保存本次发行链接后清理工程并完成"],
   ["blocked", "清理遇到既有确认弹窗时保留导出结果，提示核对工程"],
   ["no-menu", "有新项目但没有匹配的更多操作时正常关页"],
 ]) test(title, async t => {
@@ -175,22 +189,23 @@ for (const [scenario, title] of [
   const archived = [];
   const deleted = [];
   const checkpoints = [];
+  const releasePageRequests = [];
   await page.exposeFunction("deletedProject", id => {
     deleted.push(id);
     assert.equal(archived.length, scenario === "download" ? 2 : 0);
-    assert.equal(checkpoints.at(-1).phase, scenario === "plan" ? "reviewing" : "exported");
+    assert.equal(checkpoints.at(-1).phase, "exported");
   });
   let sends = 0;
   await page.exposeFunction("sentGeneration", () => { sends++; });
   await page.route("https://music.douyin.com/**", route => {
     const pathname = new URL(route.request().url()).pathname;
+    if (pathname.startsWith("/console/")) releasePageRequests.push(pathname);
     if (pathname === "/fixture-audio.mp3") return route.fulfill({ status: 200, contentType: "audio/mpeg",
       headers: { "Content-Disposition": 'attachment; filename="fixture.mp3"' }, body: "fixture audio" });
     const assets = scenario === "blocked" ? projects + '<button onclick="deletedProject(\'wrong\')"><span>确定</span></button>'
       : scenario === "no-menu" ? projects.replaceAll("更多操作", "查看操作") : projects;
-    const body = pathname === "/studio/assets" ? assets : pathname === "/console/complete-publish" ? release
-      : pathname === "/console/review" ? '<meta charset="utf-8"><h1>已完成作品上传，审核中...</h1>'
-        : html.replace("document.body.dataset.sends =", "sentGeneration(); document.body.dataset.sends =");
+    const body = pathname === "/studio/assets" ? assets
+      : html.replace("document.body.dataset.sends =", "sentGeneration(); document.body.dataset.sends =");
     return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
   });
   const accountId = "11111111-1111-4111-8111-111111111111";
@@ -203,7 +218,9 @@ for (const [scenario, title] of [
   exportMode: "mixing-mastering", masteringStyle: "standard",
   publication: scenario === "download" ? { platform: "migu", accountId, templateId: "33333333-3333-4333-8333-333333333333" }
     : { platform: "qishui" } };
-  const studio = new QishuiStudio(process.cwd(), async checkpoint => { checkpoints.push(checkpoint); });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "rainfall-qishui-export-test-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const studio = new QishuiStudio(root, async checkpoint => { checkpoints.push(checkpoint); });
   const plan = scenario === "plan" ? { runId: "fixture-plan", check: async () => {} } : undefined;
   studio.start(input, settings, () => {}, async () => page, plan, undefined, undefined,
     async (file, variant, title, lyrics) => {
@@ -212,16 +229,8 @@ for (const [scenario, title] of [
     });
   let status;
   const deadline = Date.now() + (scenario === "no-menu" ? 12_000 : 30_000);
-  let authorized = false;
   do {
     status = studio.status(accountId);
-    if (scenario === "plan" && status?.state === "authorization" && !authorized) {
-      assert.deepEqual(deleted, []);
-      assert.equal(page.isClosed(), false);
-      assert.equal(await page.getByRole("checkbox").isChecked(), false);
-      studio.authorize(accountId, requestId);
-      authorized = true;
-    }
     if (status?.state === "completed" || status?.state === "failed" || status?.state === "unknown") break;
     await new Promise(resolve => setTimeout(resolve, 100));
   } while (Date.now() < deadline);
@@ -229,9 +238,12 @@ for (const [scenario, title] of [
     body: !page.isClosed() && await page.locator("body").innerText() }));
   assert.equal(sends, 1);
   assert.deepEqual(archived.map(item => [item.variant, item.title]), scenario === "download" ? [["A", "发布甲"], ["B", "发布乙"]] : []);
-  assert.deepEqual(checkpoints.map(item => item.phase), scenario === "download" ? ["generating", "exporting", "exporting", "exported"]
-    : scenario === "plan" ? ["generating", "exporting", "releasing", "submitting", "reviewing"] : ["generating", "exporting", "exported"]);
-  if (scenario !== "download") assert.equal(new URL(status.releaseUrl).pathname, "/console/complete-publish");
+  assert.deepEqual(checkpoints.map(item => item.phase), ["generating", "exporting", "exported"]);
+  if (scenario !== "download") {
+    assert.equal(status.releaseUrl, "https://music.douyin.com/console/complete-publish-astra?enter_from=astra&issuedId=8100");
+    assert.equal(checkpoints.at(-1).releaseUrl, status.releaseUrl);
+  }
+  assert.deepEqual(releasePageRequests, []);
   assert.deepEqual(deleted, ["blocked", "no-menu"].includes(scenario) ? [] : ["old", "current"]);
   assert.equal(status.warnings?.includes("QISHUI_PROJECT_CLEANUP_UNVERIFIED") ?? false, scenario === "blocked");
   assert.equal(page.isClosed(), true);

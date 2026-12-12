@@ -11,7 +11,9 @@ import { chromium } from "playwright-core";
 import sharp from "sharp";
 import { headlessChromiumOptions, launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
-const bundle = path.resolve("output/suno-cn-browser-test.cjs");
+const bundle = path.join(process.env.RAINFALL_TEST_OUTPUT_DIR
+  ? path.resolve(process.env.RAINFALL_TEST_OUTPUT_DIR) : path.resolve("output"), "suno-cn-browser-test.cjs");
+await fs.mkdir(path.dirname(bundle), { recursive: true });
 await build({ stdin: { resolveDir: process.cwd(), contents: `
   export { runSunoCnBrowser } from './src/main/suno-cn-browser-page';
   export { puleStartSchema } from './src/shared/pule-browser';
@@ -19,9 +21,10 @@ await build({ stdin: { resolveDir: process.cwd(), contents: `
   export { PlatformBrowserSessions } from './src/main/browser-accounts';
   export { captureAutomationFailure, listAutomationFailures } from './src/main/automation-diagnostics';
   export { platformPageUrls, sunoCnOrigin } from './src/shared/platform-directory';
+  export { cleanPuleGeneratedText } from './src/shared/pule-browser';
 ` }, bundle: true, platform: "node", format: "cjs", packages: "external", outfile: bundle });
 const { runSunoCnBrowser, puleStartSchema, createPuleBrowserJobs, PlatformBrowserSessions,
-  captureAutomationFailure, listAutomationFailures, platformPageUrls, sunoCnOrigin } = createRequire(import.meta.url)(bundle);
+  captureAutomationFailure, listAutomationFailures, platformPageUrls, sunoCnOrigin, cleanPuleGeneratedText } = createRequire(import.meta.url)(bundle);
 const html = await fs.readFile(new URL("./fixtures/suno-cn-browser.html", import.meta.url), "utf8");
 
 for (const scenario of ["rename", "download", "still limited", "missing identity", "identity changed"]) {
@@ -288,6 +291,7 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
       assert.equal(entry.sunoWav.providerNotice, "timeout");
       assert.equal(entry.sunoWav.providerRetries, 3);
       assert.equal(entry.sunoWav.providerRefreshes, 1);
+      assert.equal(entry.sunoWav.menuStage, "action-clicked");
       assert.deepEqual(saved, [first]);
     } else if (scenario === "still stalled" || scenario === "transfer") {
       const code = scenario === "transfer" ? "SUNO_CN_WAV_TRANSFER_INCOMPLETE_B" : "SUNO_CN_WAV_PREPARATION_STALLED_B";
@@ -305,10 +309,12 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
         assert.ok(trace.indexOf("menu-ready:B") < trace.indexOf("request:B:1"));
       }
     }
-    assert.equal(documents, ["stalled", "still stalled", "exhausted", "reload recovers", "retry"].includes(scenario) ? 2
+    assert.equal(documents, scenario === "still stalled" ? 4
+      : ["stalled", "exhausted", "reload recovers", "retry"].includes(scenario) ? 2
       : scenario === "cross-version" ? 3 : 1);
     assert.equal(trace.filter(event => event.startsWith("request:A:")).length, scenario === "cross-version" ? 2 : 1);
-    const expectedB = scenario === "exhausted" ? 4 : ["retry", "stalled", "still stalled", "reload recovers"].includes(scenario) ? 2 : 1;
+    const expectedB = ["exhausted", "still stalled"].includes(scenario) ? 4
+      : ["retry", "stalled", "reload recovers"].includes(scenario) ? 2 : 1;
     assert.equal(trace.filter(event => event.startsWith("request:B:")).length, expectedB);
   });
 }
@@ -343,6 +349,32 @@ test("苏诺之音文生音乐已生成但更多按钮缺失时仍保存作品�
   assert.match(checkpoint.rows[0].coverKey, /^[a-f0-9]{64}$/u);
   assert.match(checkpoint.rows[1].coverKey, /^[a-f0-9]{64}$/u);
   assert.notEqual(checkpoint.rows[0].coverKey, checkpoint.rows[1].coverKey);
+});
+
+test("苏诺之音按 A 改名下载再 B 改名下载", { timeout: 12_000 }, async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const context = await browser.newContext({ acceptDownloads: true });
+  await context.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+    ? route.fulfill({ contentType: "text/html; charset=utf-8", body: html.replace("SCENARIO", "text-sequential") })
+    : route.abort());
+  const page = await context.newPage(), traces = [], saved = [];
+  page.on("console", message => {
+    if (message.text().startsWith("fixture:")) traces.push(JSON.parse(message.text().slice(8)));
+  });
+  const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom",
+    creationMode: "text", title: "窗边的灯", alternateTitle: "灯外的雨", style: "五音助眠",
+    inspiration: "五音助眠", lyrics: "", instrumental: true };
+  await runSunoCnBrowser(page, input, {
+    guard: () => {}, step: () => {}, validateAudio: () => {}, beforeCharge: () => {}, identify: () => {},
+    approveCover: () => assert.fail("Unexpected cover credits"), generateCover: () => {},
+    saveWave: async (version, _id, file) => {
+      const bytes = await fs.readFile(await file.path());
+      saved.push([version, bytes.readInt16LE(44)]);
+    },
+  }, { control: 1200, generation: 2000, lyricPreflight: 80, prepare: 1600, downloadStart: 750, menuOpen: 0, poll: 25 });
+  assert.deepEqual(traces, ["text-mode", "text-create", "rename:A:窗边的灯", "download:A", "rename:B:灯外的雨", "download:B"]);
+  assert.deepEqual(saved, [["A", 100], ["B", 200]]);
 });
 
 test("苏诺之音文生音乐在 B 版改名失败前保存原曲检查点，重开后只下载原 WAV", { timeout: 10_000 }, async t => {
@@ -785,7 +817,7 @@ for (const scenario of ["clears", "times out", "stops", "ignores a song title"])
   });
 }
 
-for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "create-label-vocal", "create-label-instrumental",
+for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "latest-ui-menu-scroll", "latest-ui-site-menu-preopened", "latest-ui-site-menu-second-preopened", "latest-ui-site-menu-rerender", "latest-ui-site-menu-accessible-label", "latest-ui-site-menu-nested-mega", "latest-ui-site-menu-aria-lag", "latest-ui-site-menu-with-legacy-list", "latest-ui-wav-timeout", "latest-ui-wav-timeout-b", "latest-ui-wav-exhausted", "create-label-vocal", "create-label-instrumental",
   "create-label-native-download", "create-label-three", "long-cover-prompt", "cover-rejection", "wav-label-variant", "wav-menu-missing", "wav-menu-retry-b",
   "wav-menu-independent-budget", "wav-menu-replaced-b", "wav-menu-stop-b", "wav-prepare-timeout",
   "wav-prepare-rejected", "wav-download-not-started", "unchanged", "signed-out", "account-origin", "login-hydration", "layout-overflow", "generation-repaint", "already-pending",
@@ -828,7 +860,7 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "cre
     const miguArchive = scenario === "cover-rejection" ? {
       A: ["咪咕音乐", "账号", "民谣", "甲名称"], B: ["咪咕音乐", "账号", "民谣", "乙名称"],
     } : undefined;
-    const instrumental = scenario === "instrumental" || scenario === "create-label-instrumental";
+    const instrumental = scenario === "instrumental" || scenario === "create-label-instrumental" || scenario === "latest-ui-site-menu-preopened";
     let pageRuns = 0, stopRequested = false;
     const jobs = createPuleBrowserJobs({
       root, provider: "suno_cn", captureWorkspace: () => () => {}, chooseAudio: async () => null,
@@ -867,8 +899,10 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "cre
           await hooks.beforeCharge(...args);
           if (scenario === "submit-blocked") await page.locator(".suno-custom-create-action").evaluate(button => { button.disabled = true; });
         },
-      }, { control: scenario.startsWith("wav-menu-") ? 600 : 2000, existingGeneration: 600, generation: 2200, lyricPreflight: 150,
-        download: 3600, downloadStart: 550, prepareRetryDelays: [140, 170, 210], poll: 30 }),
+      }, { control: scenario === "latest-ui-site-menu-with-legacy-list" ? 900
+        : scenario.startsWith("wav-menu-") || scenario === "latest-ui-site-menu-rerender" ? 600 : 2000, existingGeneration: 600, generation: 2200, lyricPreflight: 150,
+        prepare: scenario.startsWith("latest-ui-wav-") ? 650 : 15 * 60_000,
+        download: 3600, downloadStart: 550, menuOpen: 20, prepareRetryDelays: [140, 170, 210], poll: 30 }),
     });
     const title = scenario === "unchanged" ? "旧歌" : "窗边的灯";
     const lyrics = scenario === "long-cover-prompt" ? "[Verse]\n我在窗边等你\n" + "雨滴落在窗台上\n".repeat(93) : "我在窗边等你";
@@ -878,7 +912,7 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "cre
       ...(selectedCover && { coverImage: selectedCover }),
       ...(miguArchive && { publication: { platform: "migu", accountId: randomUUID(), templateId: randomUUID() } }) };
     await jobs.start(input);
-    for (let attempt = 0; attempt < 160 && jobs.status()[0]?.status === "running"; attempt++) await delay(40);
+    for (let attempt = 0; attempt < (scenario.startsWith("latest-ui-wav-") ? 300 : 160) && jobs.status()[0]?.status === "running"; attempt++) await delay(40);
     const job = jobs.status()[0];
     if (scenario === "account-origin" || scenario === "login-hydration") assert.equal(job.status, "completed", job.code);
     assert.equal(navigations[0], creation);
@@ -887,6 +921,9 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "cre
         : scenario === "wav-menu-independent-budget" ? 4 : 1;
       assert.deepEqual(navigations, Array(expectedLoads).fill(creation));
     }
+    if (["latest-ui-wav-timeout", "latest-ui-wav-timeout-b"].includes(scenario))
+      assert.deepEqual(navigations, [creation, creation]);
+    if (scenario === "latest-ui-wav-exhausted") assert.deepEqual(navigations, Array(4).fill(creation));
     if (scenario === "signed-out" || scenario === "already-pending") {
       assert.equal(job.status, "failed");
       assert.equal(job.code, scenario === "signed-out" ? "SUNO_CN_LOGIN_REQUIRED" : "SUNO_CN_EXISTING_GENERATION");
@@ -919,7 +956,7 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "cre
     if (scenario === "layout-overflow")
       assert.equal(await page.locator(".main-shell").getAttribute("data-scroll-after-mode"), "0,0");
     if (scenario.startsWith("create-label-")) assert.equal(job.status, "completed", job.code);
-    assert.deepEqual(traces[0], { title, lyrics: input.lyrics, style: input.style, instrumental,
+    assert.deepEqual(traces[0], { title, lyrics: input.lyrics, style: cleanPuleGeneratedText(input.style), instrumental,
       voice: instrumental ? "随机" : "女声", timbre: instrumental ? "" : "小川", weights: instrumental ? [25, 50] : [0, 63] });
     if (scenario === "unchanged") {
       assert.equal(job.status, "needs_review");
@@ -933,9 +970,16 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "cre
       assert.equal(job.code, "SUNO_CN_WAV_MENU_UNAVAILABLE");
       assert.deepEqual(job.chargeAttempts, [{ kind: "generation" }]);
       assert.deepEqual(job.songIds, [input.requestId + ":A", input.requestId + ":B"]);
-      assert.deepEqual(traces.slice(1), ["rename:B:灯外的雨", "menu:A:1", "menu:A:2", "menu:A:3", "menu:A:4"]);
+      assert.deepEqual(traces.slice(1), ["menu:A:1", "menu:A:2", "menu:A:3", "menu:A:4"]);
       assert.equal(job.files.length, 0);
       assert.equal(coverPrompts.length, 0);
+      return;
+    }
+    if (scenario === "latest-ui-wav-exhausted") {
+      assert.equal(job.status, "needs_review");
+      assert.equal(job.code, "SUNO_CN_WAV_PREPARATION_STALLED_A");
+      assert.deepEqual(job.files, []);
+      assert.deepEqual(traces.slice(1), ["prepare:A:1", "prepare:A:2", "prepare:A:3", "prepare:A:4"]);
       return;
     }
     if (scenario === "wav-menu-replaced-b" || scenario === "wav-menu-stop-b") {
@@ -944,14 +988,14 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "cre
       assert.deepEqual(job.chargeAttempts, [{ kind: "generation" }]);
       assert.deepEqual(job.songIds, [input.requestId + ":A", input.requestId + ":B"]);
       assert.deepEqual(job.files.map(file => file.version), ["A"]);
-      assert.deepEqual(traces.slice(1), ["rename:B:灯外的雨", "menu:A:1", "download:A", "menu:B:1"]);
+      assert.deepEqual(traces.slice(1), ["menu:A:1", "download:A", "rename:B:灯外的雨", "menu:B:1"]);
       assert.equal(coverPrompts.length, 0);
       return;
     }
     if (scenario === "wav-prepare-rejected") {
       assert.equal(job.status, "needs_review");
       assert.equal(job.code, "SUNO_CN_WAV_CONVERSION_RETRIES_EXHAUSTED_A");
-      assert.deepEqual(traces.slice(1), ["rename:B:灯外的雨", "prepare:A:1", "prepare:A:2", "prepare:A:3", "prepare:A:4"]);
+      assert.deepEqual(traces.slice(1), ["prepare:A:1", "prepare:A:2", "prepare:A:3", "prepare:A:4"]);
       assert.deepEqual(job.chargeAttempts, [{ kind: "generation" }]);
       assert.equal(job.files.length, 0);
       return;
@@ -979,6 +1023,7 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "cre
       return;
     }
     assert.equal(job.status, "completed", `${job.code ?? ""} ${JSON.stringify(traces)}`);
+    if (scenario === "latest-ui-site-menu-with-legacy-list") assert.deepEqual(navigations, [creation]);
     assert.deepEqual(job.chargeAttempts, [{ kind: "generation" }]);
     const downloadTrace = scenario === "wav-menu-retry-b"
       ? ["menu:A:1", "download:A", "menu:B:1", "menu:B:2", "menu:B:3", "menu:B:4", "download:B"]
@@ -986,23 +1031,26 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "cre
       ? ["menu:A:1", "menu:A:2", "prepare:A:1", "menu:A:3", "prepare:A:2", "download:A", "menu:A:4", "menu:A:5", "prepare:A:3", "download:A", "menu:B:1", "prepare:B:1", "download:B"]
       : scenario === "wav-prepare-timeout"
       ? ["prepare:A:1", "prepare:A:2", "download:A", "prepare:B:1", "download:B"]
+      : scenario === "latest-ui-wav-timeout"
+      ? ["prepare:A:1", "prepare:A:2", "download:A", "download:B"]
+      : scenario === "latest-ui-wav-timeout-b"
+      ? ["download:A", "prepare:B:1", "prepare:B:2", "download:B"]
       : scenario === "wav-download-not-started" ? ["download:A", "download:A", "download:B"] : ["download:A", "download:B"];
-    assert.deepEqual(traces.slice(1), ["rename:B:灯外的雨", ...downloadTrace]);
+    if (scenario === "latest-ui-menu-scroll") assert.equal(traces.filter(trace => trace === "scroll:menu").length, 1);
+    const firstB = downloadTrace.findIndex(trace => /^(?:menu|prepare|download):B/u.test(trace));
+    assert.deepEqual(traces.slice(1).filter(trace => trace !== "scroll:menu"), [
+      ...downloadTrace.slice(0, firstB), "rename:B:灯外的雨", ...downloadTrace.slice(firstB),
+    ]);
     assert.deepEqual(job.files.map(file => file.name), [title + ".wav", input.alternateTitle + ".wav"]);
     for (const [index, file] of job.files.entries()) {
       const folder = ["账号_甲_引擎", "账号_乙_引擎"][index];
       const recording = path.parse(file.path);
       assert.equal(recording.dir, path.join(archiveRoot, folder));
-      assert.equal(await fs.readFile(file.lyrics.path, "utf8"), input.lyrics);
+      assert.equal(await fs.readFile(file.lyrics.path, "utf8"), instrumental ? input.style : input.lyrics);
       assert.equal(file.cover.path, path.join(recording.dir, recording.name + ".png"));
     }
-    if (["current-ui", "latest-ui", "wav-menu-retry-b", "wav-menu-independent-budget", "wav-prepare-timeout", "wav-download-not-started"].includes(scenario)) {
-      assert.equal(coverPrompts.length, 1);
-      assert.deepEqual(await fs.readFile(job.files[0].cover.path), await fs.readFile(job.files[1].cover.path));
-      return;
-    }
-    assert.equal(coverPrompts.length, 2);
-    assert.notEqual(coverPrompts[0], coverPrompts[1]);
+    assert.equal(coverPrompts.length, 1);
+    assert.deepEqual(await fs.readFile(job.files[0].cover.path), await fs.readFile(job.files[1].cover.path));
     if (scenario === "long-cover-prompt") {
       for (const prompt of coverPrompts) assert.match(prompt, /我在窗边等你/u);
     }

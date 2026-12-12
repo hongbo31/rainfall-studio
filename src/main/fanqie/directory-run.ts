@@ -20,6 +20,7 @@ import {
 } from "../../shared/fanqie-downloads";
 import { isOfficialSignInRoute, scopedDirectory } from "../browser-accounts";
 import { navigatePlatformPage } from "../browser-navigation";
+import { withBrowserStepLog } from "../browser-step-log";
 import { fanqieRosterNameKey } from "./artist-creation";
 import { authorizeFanqieRecords } from "./authorize-records";
 import { FanqieCatalogSession, fanqieCatalogError } from "./catalog-session";
@@ -703,6 +704,10 @@ export class FanqieDirectoryRun {
     if(journal.accountKey&&account.report.accountKey!==journal.accountKey)throw Error("FANQIE_BATCH_SCOPE_CHANGED");
   }
   private async run(journal:Journal,config:Configuration,generation:number) {
+    return withBrowserStepLog(this.options.root,"fanqie",journal.id,
+      ()=>this.runLogged(journal,config,generation));
+  }
+  private async runLogged(journal:Journal,config:Configuration,generation:number) {
     const preferences=journal.preferences!;
     const prepareContracts=journal.prepareContracts||preferences.signContract;
     const guard=()=>this.options.guard(generation);

@@ -446,6 +446,10 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 .plan-stage-diagnostics { margin: 4px 0 10px; color: var(--muted); overflow-wrap: anywhere; }
 .plan-stage-diagnostics summary { cursor: pointer; }
 .plan-stage-diagnostics p { margin: 4px 0; }
+.execution-step-logs ol { margin: 8px 0; padding-left: 22px; }
+.execution-step-logs li + li { margin-top: 6px; }
+.plan-stage-diagnostics .automation-step-log-list { margin: 8px 0; padding-left: 22px; }
+.plan-stage-diagnostics .automation-step-log-list li + li { margin-top: 6px; }
 .plan-reconciliation-observations { margin-top: 8px; }
 .plan-reconciliation-observations h4 { margin: 0 0 4px; }
 .plan-reconciliation-observations ol { margin: 0; padding-inline-start: 1.5em; }

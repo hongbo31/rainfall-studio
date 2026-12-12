@@ -8,7 +8,7 @@ import { artistSongType } from "../shared/local-artist";
 import { CenterStore } from "./plan-center/storage";
 import type { Studio } from "./studio";
 import { QishuiStudioPlanSnapshotSchema, type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun, type PlanCenterStageAttempt } from "../shared/plan-center";
-import { defaultWorkflowQishuiInputs, workflowQishuiInputsComplete, type WorkflowQishuiInputs } from "../shared/plan-workflow-fields";
+import { defaultWorkflowQishuiAiInputs, defaultWorkflowQishuiInputs, resolveQishuiAiSongInputs, workflowOutputText, workflowQishuiInputsComplete, type WorkflowQishuiInputs } from "../shared/plan-workflow-fields";
 import { isQishuiStudioWorkflow, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
 import { qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioSchemas, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 
@@ -112,24 +112,33 @@ function planInput(plan: PlanCenterPlan, requestId: string, item?: PlanCenterIte
   const linked = qishuiStudioUsesLyrics(workflow.graph);
   const material = item?.material;
   const inputs = selectedQishuiInputs(draft.inputs);
-  const fields = { title: material?.title, alternateTitle: material?.alternateTitle, style: material?.musicPrompt, lyrics: material?.lyrics };
+  const upstreamOutputs = material ? {
+    ...material,
+    style: typeof material.style === "string" ? material.style : material.musicPrompt,
+  } : undefined;
   const fromText = (field: keyof WorkflowQishuiInputs) => {
     const source = inputs[field];
-    const value = source && fields[source];
-    return typeof value === "string" ? value : "";
+    return workflowOutputText(upstreamOutputs, source);
   };
   const styleLimit = pure ? qishuiPromptLimit - qishuiInstrumentalStyleSuffix.length : qishuiPromptLimit;
+  const aiInputs = draft.aiInputs ?? (linked ? defaultWorkflowQishuiAiInputs : undefined);
+  const resolvedAiInputs = resolveQishuiAiSongInputs({
+    outputs: upstreamOutputs,
+    customInspiration: draft.aiSong?.inspiration ?? "",
+    ...(linked && aiInputs ? { sources: aiInputs } : {}),
+    manualTitleA: draft.titleA,
+    manualTitleB: draft.titleB,
+  });
   const aiSong = draft.aiSong && draft.writingMode === "ai" ? {
     ...draft.aiSong,
-    inspiration: [draft.aiSong.inspiration,
-      ...(linked ? [fromText("style"), fromText("lyrics")].filter(Boolean) : [])].join("\n\n").slice(0, 50_000),
+    inspiration: resolvedAiInputs.inspiration,
   } : undefined;
   const parsed = qishuiStudioSchemas["qishui.studio.start"].safeParse({
     accountId: workflow.accountId, requestId, writingMode: draft.writingMode, aiSong,
     creationMode: draft.creationMode,
     ...(draft.model ? { model: draft.model } : {}),
-    titleA: linked ? fromText("title") : draft.titleA,
-    titleB: linked ? fromText("alternateTitle") : draft.titleB,
+    titleA: linked ? draft.writingMode === "ai" ? resolvedAiInputs.titleA : fromText("title") : draft.titleA,
+    titleB: linked ? draft.writingMode === "ai" ? resolvedAiInputs.titleB : fromText("alternateTitle") : draft.titleB,
     exportMode: draft.exportMode, masteringStyle: draft.masteringStyle,
     publication: draft.publication,
     ...(draft.coverImage ? { coverImage: draft.coverImage } : {}),
@@ -201,7 +210,7 @@ function listJobs(studio: Studio, store: CenterStore) {
       }
       if (!attempt.externalTaskId) service.record({ attemptId: attempt.id, externalTaskId: requestId, status: "waiting" });
       const { prompt, styleTemplateName, ...settings } = frozen;
-      return [{ runId: run.id, input, settings, ...(prompt?.name ? { promptEngine: prompt.name } : {}) }];
+      return [{ runId: run.id, attemptId: attempt.id, input, settings, ...(prompt?.name ? { promptEngine: prompt.name } : {}) }];
     });
   });
 }
@@ -243,7 +252,8 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
     : status.state === "running" && status.step === "refreshing-after-rejection" ? "QISHUI_GENERATION_REFRESHING"
     : warning ?? status.reason;
   if (attempt.state === state && attempt.reason === reason && attempt.result?.step === status.step &&
-      attempt.result?.title === status.title && attempt.result?.screenshotId === status.screenshotId) return null;
+      attempt.result?.title === status.title && attempt.result?.screenshotId === status.screenshotId &&
+      attempt.result?.releaseUrl === status.releaseUrl && attempt.result?.alternateTitle === status.alternateTitle) return null;
   if (state === "succeeded" && status.title) {
     const item = store.get("item", attempt.itemId);
     if (item) store.put("item", { ...item, material: { ...item.material, title: status.title, source: "workflow" } });

@@ -1,9 +1,11 @@
 import type { DoubaoLyricOptions, DoubaoLyricRun } from "../shared/doubao-lyrics";
 import type { DoubaoChat } from "./doubao-browser";
+import { markBrowserStage, recordBrowserStep, withBrowserStepLog } from "./browser-step-log";
 
 type Ticket = { requestId: string; accountId: string; mode: DoubaoLyricOptions["mode"] };
 type Turn = { prompt: string; turnId: string };
 type Dependencies = {
+  stepLogRoot?: string;
   available(): boolean; generation(): number;
   rpc(method: string, input?: unknown): Promise<{ ok: boolean; value?: any; error?: { code: string } }>;
   withChat(accountId: string, mode: Ticket["mode"], signal: AbortSignal, run: (chat: DoubaoChat) => Promise<void>): Promise<void>;
@@ -46,7 +48,10 @@ export class DoubaoLyricRunner {
         busyAccounts.add(ticket.accountId);
         const cancel = new AbortController();
         this.active.set(ticket.requestId, { ticket, cancel });
-        void this.execute(ticket, cancel.signal, generation, epoch).catch(() => false).then(settled => {
+        const execute = () => this.execute(ticket, cancel.signal, generation, epoch);
+        void (this.deps.stepLogRoot
+          ? withBrowserStepLog(this.deps.stepLogRoot, "doubao_web", ticket.requestId, execute)
+          : execute()).catch(() => false).then(settled => {
           this.active.delete(ticket.requestId);
           // A disconnected Core or an already claimed turn needs its next notification/heartbeat.
           if (settled) this.wake();
@@ -63,14 +68,18 @@ export class DoubaoLyricRunner {
     let settled = false;
     const { requestId } = ticket;
     try {
+      markBrowserStage("doubao-chat-open");
       await this.deps.withChat(ticket.accountId, ticket.mode, signal, async chat => {
         while (current()) {
+          markBrowserStage("doubao-next-turn");
           const turn = await this.call<Turn | null>("next", { requestId });
           if (!turn || !current()) return;
           turnId = turn.turnId;
+          markBrowserStage("doubao-send-prompt");
           const reply = await chat.send(turn.prompt);
           if (!current()) return;
           const job = await this.call<DoubaoLyricRun>("answer", { requestId, turnId, reply });
+          markBrowserStage("doubao-record-answer");
           turnId = undefined;
           if (job.state !== "running" && job.state !== "queued") { settled = true; return; }
         }
@@ -85,6 +94,7 @@ export class DoubaoLyricRunner {
         : turnId ? error instanceof Error && error.name === "TimeoutError"
           ? "DOUBAO_BROWSER_ACTION_TIMEOUT" : "DOUBAO_BROWSER_ACTION_FAILED"
           : "DOUBAO_BROWSER_UNAVAILABLE";
+      await recordBrowserStep("stage", "error", "doubao-send-prompt", { code: reason });
       await this.call("fail", { requestId, reason, turnId });
       settled = true;
     }

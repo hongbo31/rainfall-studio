@@ -143,8 +143,15 @@ export function readPlanRunDetail(s: Studio, store: CenterStore, runId: string):
   const fanqieDiagnostics = s.mode === 'production' && !!fanqieDirectoryDiagnostics(s.root, run);
   const catalog = execution.publication.length ? planCatalog(s.repo) : undefined;
   const stageAttempts=store.all('stage',scope).map(attempt=>({...attempt,observations:attempt.observations?.map(observation=>({...observation,evidenceId:redactPlanEvidenceId(observation.evidenceId)}))}));
+  const publishAttempts=store.all('publish',scope);
+  const albumBindingsById=new Map(store.all('album',{field:'createdByRunId',values:[runId]}).map(binding=>[binding.id,binding]));
+  for(const attempt of publishAttempts){
+    const binding=store.get('album',attempt.bindingId);
+    if(binding)albumBindingsById.set(binding.id,binding);
+  }
   const executionNumber = run.source === 'publication_task' ? undefined : store.runExecutionNumber(runId, run);
-  return { run, executionNumber, items, execution, fanqieCleanup, fanqieDiagnostics, stageAttempts, publishAttempts: store.all('publish', scope),
+  return { run, executionNumber, items, execution, fanqieCleanup, fanqieDiagnostics, stageAttempts, publishAttempts,
+    albumBindings:[...albumBindingsById.values()],
     catalog };
 }
 

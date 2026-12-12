@@ -76,6 +76,7 @@ import {AccountWorkWindowSchema, PlatformAccountIdSchema, type PlatformAccount} 
 import {createPlanFanqiePublisher} from './fanqie/plan-publisher';
 import {createPlanFanqieDirectoryPublisher} from './fanqie/plan-directory-publisher';
 import {createPlanPuleRunner} from './plan-pule';
+import {importPlanBrowserSteps} from './plan-browser-step-import';
 import {createUnifiedPublishBroker,createTmeAiTransportProvider} from './tme/unified-publish';
 import {externalReceiptBarrier,persistExternalReceiptBarrier,persistExternalReceiptStop} from './tme/external-receipt-barrier';
 import {installNativeDiagnostics} from './native-diagnostics';
@@ -85,6 +86,7 @@ import type {AppUpdateStatus} from '../shared/app-update';
 import {cleanupExpiredDiagnostics} from './diagnostic-retention';
 import { createAutomationBrowserSettings } from './automation-browser-settings';
 import { automationScreenshotFile, captureAutomationFailure, listAutomationFailures, readAutomationFailureHistory } from './automation-diagnostics';
+import { browserStepQuery, markBrowserStage, readBrowserStepLogs, recordBrowserStep, traceBrowserOperation, withBrowserStepLog } from './browser-step-log';
 import {cleanupExpiredCrashReports} from './runtime-artifact-retention';
 import {sweepPreparedRetention} from './fanqie/prepared-retention';
 import {schedulePreparedRetention} from './fanqie/prepared-retention-schedule';
@@ -310,6 +312,7 @@ const apiCredentials = new ApiCredentials({
   },
 });
 const generatePlatformImage = createPlatformImageGenerator({
+  stepLogRoot: root,
   rpc,
   credentials: apiCredentials,
   captureWorkspace: () => {
@@ -332,11 +335,13 @@ const accountIdentity=createAccountIdentityBroker({session:tmeAiCloud,rpc:(metho
 const automationBrowsers = createAutomationBrowserSettings(root);
 const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get);
 const doubaoRunner = new DoubaoLyricRunner({
+  stepLogRoot: root,
   available: () => mode === "production" && !offlineAcceptance && !switching && !closing,
   generation: () => coreGeneration, rpc,
   withChat: (accountId, mode, signal, run) => accountBrowsers.withDoubaoChat(accountId, mode, signal, run),
 });
 const miguPublication = new MiguPublication({
+  stepLogRoot: root,
   stateDirectory: path.join(root, "production", "migu-publication"),
   recordUploadHistory: async receipt => {
     const result = await rpc("internal.migu.recordUploadHistory", receipt);
@@ -659,8 +664,8 @@ async function pumpQishuiPlans() {
     const jobs = await rpc("internal.planWorkflow.qishuiStudioJobs");
     guard();
     if (!jobs.ok) throw Error(jobs.error.code);
-    const plans: Array<Omit<QishuiPlanExecution, "check"> & { input: QishuiStudioInput; settings: QishuiStudioSettings }> = jobs.value;
-    await Promise.allSettled(plans.map(async ({ runId, input, settings, promptEngine }) => {
+    const plans: Array<Omit<QishuiPlanExecution, "check"> & { attemptId: string; input: QishuiStudioInput; settings: QishuiStudioSettings }> = jobs.value;
+    await Promise.allSettled(plans.map(async ({ runId, attemptId, input, settings, promptEngine }) => {
       const check = async () => {
         guard();
         const result = await rpc("internal.planWorkflow.qishuiStudioCheck", { runId, requestId: input.requestId });
@@ -677,6 +682,7 @@ async function pumpQishuiPlans() {
         status = { requestId: input.requestId, state: "failed", step: "opening-studio",
           reason: /^QISHUI_[A-Z0-9_]{1,70}$/u.test(reason) ? reason : "QISHUI_STUDIO_CONTROL_CHANGED" };
       }
+      await importPlanBrowserSteps(rpc, root, attemptId, "qishui", input.requestId).catch(() => undefined);
       guard();
       const { terms: _terms, ...progress } = status;
       const recorded = await rpc("internal.planWorkflow.qishuiStudioRecord", { runId, status: progress });
@@ -1036,6 +1042,7 @@ const planAlbums=createPlanAlbumBroker({rpc:(method,input)=>rpc(method,input),av
 },onAppend:()=>unifiedPublish.pump(),reconcileAppend:taskId=>unifiedPublish.reconcile(taskId)});
 const providerText=createProviderTextBroker({credentials:apiCredentials,rpc,available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
 const lyricWriting=createProviderTextBroker({queue:'lyricWriting',credentials:apiCredentials,rpc,
+  stepLogRoot: root,
   available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,
   recordTiming:event=>performanceTelemetry.record('main',event)});
 const materialWorkbench=createMaterialWorkbenchBroker({stagingDirectory:path.join(root,"staging"),credentials:apiCredentials,rpc,available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,chooseDirectory:()=>showOpenDialog({title:'选择只读素材目录',properties:['openDirectory']})});
@@ -1438,6 +1445,8 @@ function handlers() {
         updater.install();
         return { ok: true, value: null };
       }
+      if (method === "automation.stepLogs")
+        return { ok: true, value: await readBrowserStepLogs(root, browserStepQuery.parse(input)) };
       if (typeof method === "string" && method.startsWith("migu.")) {
         try { return await miguAction(method, validate(method, input)); }
         catch (error) { return { ok: false, error: miguPublicationFailure(error) }; }
@@ -1450,8 +1459,13 @@ function handlers() {
           return { ok: false, error: { code, message: code } };
         }
       }
-      if (typeof method === 'string' && isFanqieWorkIdMethod(method))
-        return fanqieWorkIdAction(method, PlatformAccountIdSchema.parse(input));
+      if (typeof method === 'string' && isFanqieWorkIdMethod(method)) {
+        const parsed = PlatformAccountIdSchema.parse(input);
+        return withBrowserStepLog(root, "fanqie", randomUUID(), async () => {
+          markBrowserStage(method);
+          return fanqieWorkIdAction(method, parsed);
+        });
+      }
       const parsed = validate(method, input);
       if (method === 'publish.history.export') {
         const generation = coreGeneration, epoch = importEpoch;
@@ -1603,6 +1617,25 @@ function handlers() {
       if(method==='planCenter.checkPuleBrowserReceipt'){
         const {attemptId}=z.strictObject({attemptId:z.string().min(1).max(500)}).parse(parsed);
         return {ok:true,value:await planPuleRunner.checkStoppedBrowserReceipt(attemptId)};
+      }
+      if (method.startsWith("lyricWriting.start")) {
+        const jobId = (parsed as { id: string }).id;
+        return withBrowserStepLog(root, "text_api", jobId, async () => {
+          markBrowserStage("text-job-create");
+          const result = await traceBrowserOperation("wait", "text-job-create", "core-lyric-job", undefined,
+            () => rpc(method, parsed));
+          if (!result.ok) await recordBrowserStep("stage", "error", "text-job-create", { code: result.error.code });
+          return result;
+        });
+      }
+      if (method === "lyricWriting.read") {
+        const started = performance.now();
+        const result = await rpc(method, parsed);
+        const jobId = (parsed as { id: string }).id;
+        await withBrowserStepLog(root, "text_api", jobId, () => recordBrowserStep("wait", result.ok ? "ok" : "error",
+          "text-job-read", { target: "core-lyric-job", elapsedMs: Math.round(performance.now() - started),
+            code: result.ok ? undefined : result.error.code }));
+        return result;
       }
       if(method==='publicationTasks.stop'||method==='planCenter.stop')return stopPlanWindows(method,parsed);
       if(method==='planCenter.run')return startPlanExecution(parsed);

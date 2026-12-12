@@ -25,8 +25,8 @@ export function doubaoPlanMaterial(repo: Repository, attemptId: string, jobId: s
   const lyrics = job.result.lyrics?.trim() ? job.result.lyrics : undefined;
   if (workflowLyricComposition(plan.songType, plan.workflow) === "vocal" && lyrics === undefined)
     throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
-  return { source: "workflow", title: job.result.title, alternateTitle: job.result.alternateTitle,
-    musicPrompt: job.result.style, ...(lyrics === undefined ? {} : { lyrics }), doubaoLyricRunId: jobId };
+  return { source: "workflow", ...job.result, ...(lyrics === undefined ? { lyrics: undefined } : {}),
+    musicPrompt: job.result.style, doubaoLyricRunId: jobId };
 }
 
 const lyricProgress: Record<DoubaoPhase, string> = {

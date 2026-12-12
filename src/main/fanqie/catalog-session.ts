@@ -10,6 +10,7 @@ import {isOfficialSignInRoute,launchAccountBrowser} from '../browser-accounts';
 import {openBackgroundOfficialPage} from '../background-page';
 import {showBrowserPage} from '../browser-window';
 import {navigatePlatformPage} from '../browser-navigation';
+import {traceBrowserOperation} from '../browser-step-log';
 import {fanqieAccountTab, fanqieArtistUrl, fanqieHomeUrl, fanqieProfileUrl as accountPage, fanqieUploadFormUrl, withFanqieReadFrame} from './directory-page';
 import {fanqieOrigin} from '../../shared/fanqie';
 import {fanqieBrowserFailureCode} from './browser-errors';
@@ -123,7 +124,8 @@ export class FanqieCatalogSession {
         const signIn = fanqieSignInForm(page);
         const uid = page.getByText('UID', {exact:true}).filter({visible:true});
         // The site may redirect after DOMContentLoaded or render login in place.
-        await uid.or(signIn).first().waitFor({state:'visible',timeout:8_000}).catch(error => {
+        await traceBrowserOperation('wait','fanqie-account-login-ready','account-uid-or-login',8_000,
+          ()=>uid.or(signIn).first().waitFor({state:'visible',timeout:8_000})).catch(error => {
           if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
         });
         guard();
@@ -211,7 +213,8 @@ export class FanqieCatalogSession {
       const signIn = fanqieSignInForm(frame);
       if (response?.status() === 401 || isOfficialSignInRoute(frame.url(), fanqieOrigin)) throw Error('FANQIE_LOGIN_REQUIRED');
       if (!this.options.account) {
-        await uid.or(signIn).first().waitFor({state: 'visible', timeout: 8000}).catch(error => {
+        await traceBrowserOperation('wait','fanqie-work-account-ready','account-uid-or-login',8_000,
+          ()=>uid.or(signIn).first().waitFor({state: 'visible', timeout: 8000})).catch(error => {
           if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
         });
         guard();

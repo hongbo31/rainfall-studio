@@ -5,6 +5,7 @@ import sharp from 'sharp';
 import type {Frame,Page} from 'playwright-core';
 import {fanqieOrigin} from '../../shared/fanqie';
 import {recordAutomationFailure} from '../automation-diagnostics';
+import {recordBrowserStep} from '../browser-step-log';
 import {isOfficialSignInRoute} from '../browser-accounts';
 import {directoryInlineError, directoryPageError} from './directory-validation';
 import {fanqieBrowserFailureCode} from './browser-errors';
@@ -663,6 +664,7 @@ export class FanqieDirectoryTrace {
 
   round(number:number):FanqieDirectoryTracePort {
     const steps=new WeakMap<Page,PageSteps>();
+    const started=new Map<string,number[]>();
     const currentStep=(steps?:PageSteps)=>steps?.open.at(-1)??steps?.recent;
     const watchers=new WeakMap<Page,PageWatcher>();
     const signingWatchers=new WeakMap<Page,PageWatcher>();
@@ -749,6 +751,13 @@ export class FanqieDirectoryTrace {
     return {
       trace:async(step,phase,page,songIndex,error,details)=>{
         const location={step:/^[a-z][a-z0-9:_-]{0,79}$/u.test(step)?step:'operation',songIndex:slot(songIndex)};
+        const logKey=`${location.step}:${location.songIndex??'all'}`;
+        if(phase==='begin')started.set(logKey,[...(started.get(logKey)??[]),performance.now()]);
+        const previousTimes=started.get(logKey);
+        const began=phase==='begin'?undefined:previousTimes?.pop();
+        if(previousTimes&&!previousTimes.length)started.delete(logKey);
+        const logOperation=/:(?:click|next|confirm|remove|select|open)(?::|-|$)/u.test(location.step)?'click':
+          /:(?:wait|watch|readback|transfer)(?::|-|$)/u.test(location.step)?'wait':'stage';
         const signing=page&&signingScopes.get(page);
         if(page){
           const watcher=(signing?signingWatchers:watchers).get(page),group=steps.get(page);
@@ -771,6 +780,9 @@ export class FanqieDirectoryTrace {
         const code=phase==='error'?operationError(error,signing):undefined;
         const blocked=code&&page?screenshotBlock(page,signing):undefined;
         const restricted=signing||location.step.startsWith('contract:')||blocked==='sign-in-page'||blocked==='non-fanqie-origin';
+        await recordBrowserStep(logOperation,phase,location.step,{target:location.step,
+          ...(began===undefined?{}:{elapsedMs:Math.max(0,Math.round(performance.now()-began))}),
+          ...(phase==='error'?{code:code??'FANQIE_OPERATION_FAILED'}:{})});
         return this.append(number,{...location,event:phase,code,
           failure:code?safeFailure(error,restricted?code:undefined):undefined,details:signing?undefined:safeDetails(details)},
           page,signing?{signing:{scope:signing}}:undefined);

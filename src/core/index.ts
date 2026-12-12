@@ -431,6 +431,8 @@ if (!startFanqieDownloadWorker() && port) {
     if(isPlanAlbumFileAction(method))return executePlanAlbumFileAction(studio,method,input,publicationCheckpoint);
     if(method.startsWith('internal.planAlbums.'))return executeInternalPlanAlbums(studio,method.slice('internal.planAlbums.'.length),input);
     if(method==='internal.planCenter.recordModelEvidence')return recordPlanModelEvidence(studio.repo,input,studio.now().toISOString());
+    if(method==='internal.planCenter.stepLog')return studio.planCenterService().appendStepLog(input);
+    if(method==='internal.planCenter.stepLogs')return studio.planCenterService().appendStepLogs(input);
     if(method==='internal.planCenter.invalidateModelEvidence')return invalidatePlanModelEvidence(studio.repo,input);
     if(method==='internal.inboxBridge.configure')return studio.inboxController().configureBridge(input);
     if(method.startsWith(unifiedPublishPrefix)){

@@ -3,6 +3,7 @@ import type { Locator, Page } from "playwright-core";
 import { miguOrigin, miguPortalUrl } from "../../shared/migu";
 import { awaitBeforeAbort } from "../../core/workflow/await-before-abort";
 import { navigatePlatformPage } from "../browser-navigation";
+import { traceBrowserOperation } from "../browser-step-log";
 
 export const miguPageLoadingSelector = ".el-loading-mask, .video-header[aria-busy=true]";
 const miguLoginButtonSelector = ".video-header .video-right-btn";
@@ -161,12 +162,27 @@ export async function waitMigu<T>(
   read: () => Promise<T | undefined>,
   timeout = stepTimeout,
 ) {
-  const result = await pollMigu(portal.signal, timeout, async () => {
-    portal.guard();
-    return read();
+  return traceBrowserOperation("wait", "migu-control-ready", miguLogTarget(message), timeout, async () => {
+    const result = await pollMigu(portal.signal, timeout, async () => {
+      portal.guard();
+      return read();
+    });
+    if (result === undefined) throw new MiguPortalError(message);
+    return result;
   });
-  if (result === undefined) throw new MiguPortalError(message);
-  return result;
+}
+
+function miguLogTarget(message: string) {
+  if (/发布音频/u.test(message)) return "publish-audio-entry";
+  if (/发布作品/u.test(message)) return "publish-work-menu";
+  if (/批量上传歌词|批量上传封面|批量上传歌词\/封面/u.test(message)) return "batch-material-upload";
+  if (/音频上传|批量音频|本批音频/u.test(message)) return "batch-audio-upload";
+  if (/歌词/u.test(message)) return "lyrics-control";
+  if (/封面/u.test(message)) return "cover-control";
+  if (/艺人/u.test(message)) return "artist-control";
+  if (/确认|提交/u.test(message)) return "submit-confirmation";
+  if (/关闭|收起/u.test(message)) return "close-control";
+  return "migu-page-control";
 }
 
 export async function miguControl(portal: MiguPortalPage, locator: Locator, message: string, timeout = stepTimeout) {
@@ -181,7 +197,8 @@ export async function clickMigu(portal: MiguPortalPage, locator: Locator, messag
   const target = await miguControl(portal, locator, message, timeout);
   portal.guard();
   try {
-    await target.click({ timeout });
+    await traceBrowserOperation("click", "migu-click", miguLogTarget(message), timeout,
+      () => target.click({ timeout }));
   } catch {
     portal.guard();
     throw new MiguPortalError(message);

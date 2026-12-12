@@ -10,6 +10,7 @@ import { cleanMiguUploadDirectory, MiguBatchLimitSchema, miguBatchLimit, MiguFai
   type MiguPublishSelection, type MiguPublishSource, type MiguRunStatus, type MiguTemplate } from "../../shared/migu";
 import { diagnosticRetentionMs } from "../../shared/diagnostic-retention";
 import { MiguPortalError } from "./portal-page";
+import { markBrowserStage, recordBrowserStep, withBrowserStepLog } from "../browser-step-log";
 import {
   checkMiguDirectory, miguAudioHash, miguFingerprint, miguMaterialFiles, miguPathKey,
   originalMiguFile, scanMiguMaterials, type MiguMaterial,
@@ -32,6 +33,7 @@ type MiguPortalJob = {
 type MiguPortalResult = { publishedTitles: string[]; failedTitles: string[]; warning?: string };
 type Options = {
   stateDirectory: string;
+  stepLogRoot?: string;
   diagnosticsDirectory?: string;
   protectedDirectory?: string;
   available?: () => boolean;
@@ -435,7 +437,11 @@ export class MiguPublication {
       } else persist();
       if (status.state !== "running") return status;
       for (const file of sources) this.activeFiles.add(file);
-      const task = Promise.resolve().then(() => this.execute(selection, batch, status, controller, persist, plan, passwordLogin))
+      const stepLogRequestId = plan?.runId ?? randomUUID();
+      const task = Promise.resolve().then(() => this.options.stepLogRoot
+        ? withBrowserStepLog(this.options.stepLogRoot, "migu", stepLogRequestId,
+          () => this.execute(selection, batch, status, controller, persist, plan, passwordLogin))
+        : this.execute(selection, batch, status, controller, persist, plan, passwordLogin))
         .finally(() => {
           this.loginRuns.delete(accountId);
           this.jobs.delete(accountId);
@@ -498,6 +504,7 @@ export class MiguPublication {
       this.trace(status, { code, screenshot: status.screenshot });
     };
     try {
+      markBrowserStage("preparing");
       const files = songs.flatMap(miguMaterialFiles);
       const byPath = new Map(files.map(file => [miguPathKey(file.file), file]));
       const verifyFiles = (paths: readonly string[]) => {
@@ -552,6 +559,7 @@ export class MiguPublication {
           this.assertAvailable();
           signal.throwIfAborted();
           status.step = step;
+          markBrowserStage(step);
           if (isMiguLoginStep(step)) {
             if (passwordLogin) persist();
             this.trace(status, detail === "creator-id-reload" ? { detail } : {});
@@ -608,6 +616,8 @@ export class MiguPublication {
         else if (status.cleanupErrors?.length) status.reason = "MIGU_LOCAL_CLEANUP_FAILED";
       }
     } catch (error) {
+      await recordBrowserStep("stage", "error", status.step, {
+        code: error instanceof Error ? error.message : undefined });
       const configurationChanged = signal.aborted && signal.reason instanceof Error &&
         signal.reason.message === "MIGU_LOGIN_CONFIG_CHANGED";
       const reported = miguPublicationFailure(configurationChanged ? signal.reason : error);

@@ -4,6 +4,7 @@ import { miguBatchLimit, miguErrors, miguOrigin, miguPortalUrl } from "../../sha
 import type { MiguPasswordLogin } from "../../shared/migu-login";
 import { readMiguMaskedAccount, resolveMiguPasswordLogin, verifyMiguAuthenticated } from "./password-login";
 import { browserConnectionFailure, navigatePlatformPage } from "../browser-navigation";
+import { traceBrowserOperation } from "../browser-step-log";
 import {
   clickMigu, exactText, miguControl, miguDialogTimeout, miguDraftArea, miguDraftRow, MiguPortalError, miguName, miguPage, miguPortalLoginMarker, miguText,
   miguPageLoading, waitMiguDialogClosed, waitMiguDialogReady,
@@ -65,7 +66,8 @@ async function setMiguFiles(
   portal.guard();
   onHandoff?.();
   try {
-    await target.setInputFiles(paths, { timeout: 10_000 });
+    await traceBrowserOperation("fill", "migu-upload-files", "file-upload-input", 10_000,
+      () => target.setInputFiles(paths, { timeout: 10_000 }));
   } catch {
     portal.guard();
     throw new MiguPortalError(message);

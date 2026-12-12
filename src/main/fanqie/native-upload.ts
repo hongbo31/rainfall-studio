@@ -3,6 +3,7 @@ import type {BrowserContext, Page, Locator} from 'playwright-core';
 import {fanqieOrigin,fanqieRoles,type FanqieInput} from '../../shared/fanqie';
 import {openBackgroundOfficialPage} from '../background-page';
 import {navigatePlatformPage} from '../browser-navigation';
+import {traceBrowserOperation} from '../browser-step-log';
 import {readFanqieAccountUid} from './identity';
 import {fanqieHomeUrl} from './directory-page';
 import {chooseFanqieFile, fanqieFileControl} from './form';
@@ -84,21 +85,26 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
   await intent('open-release');
   callbacks.diagnostic?.({stage:'home-release',controls:await page.getByText('发布作品',{exact:true}).evaluateAll(elements=>elements.map(element=>({tag:element.tagName,role:element.getAttribute('role'),className:element.getAttribute('class'),visible:!!(element as HTMLElement).offsetWidth&&!!(element as HTMLElement).offsetHeight,ancestors:[element.parentElement,element.parentElement?.parentElement].filter(Boolean).map(parent=>({tag:parent!.tagName,role:parent!.getAttribute('role'),className:parent!.getAttribute('class')}))})))});
   const release=page.locator('.sidebar-menu .publish-works .publish-works__title').filter({hasText:/^发布作品$/});
-  await release.waitFor({state:'visible',timeout:15000});
+  await traceBrowserOperation('wait','fanqie-release-ready','publish-works-entry',15000,
+    ()=>release.waitFor({state:'visible',timeout:15000}));
   if(await release.count()!==1)throw Error('FANQIE_RELEASE_ENTRY_AMBIGUOUS');
-  await release.click();
+  await traceBrowserOperation('click','fanqie-open-release','publish-works-entry',30000,()=>release.click());
   await intent('open-finished-release');
-  await page.locator('.release-info-container').filter({hasText:'成品发行'}).getByRole('button', {name:'发布作品', exact:true}).click();
-  await intent('add-song'); await page.getByText('点击添加歌曲', {exact:true}).click();
+  await traceBrowserOperation('click','fanqie-open-finished-release','finished-release-button',30000,
+    ()=>page.locator('.release-info-container').filter({hasText:'成品发行'}).getByRole('button', {name:'发布作品', exact:true}).click());
+  await intent('add-song'); await traceBrowserOperation('click','fanqie-add-song','add-song-button',30000,
+    ()=>page.getByText('点击添加歌曲', {exact:true}).click());
   await assertScope();
   const before = await readFanqieVisibleForm(adapter);
   if (before.title || Object.values(before.authors).some(v => v.length) || before.coverPreview.length || /上传完成/.test(before.audioText + before.lyricsText))
     throw Error('FANQIE_EXISTING_FORM_REQUIRES_RECONCILIATION');
   if (before.musicType !== '原创' || input.musicType !== 'original') throw Error('FANQIE_MUSIC_TYPE_UNSUPPORTED');
-  await intent('fill-title'); await page.getByRole('textbox', {name:'作品名称', exact:true}).fill(input.title);
+  await intent('fill-title'); await traceBrowserOperation('fill','fanqie-fill-title','song-title-input',30000,
+    ()=>page.getByRole('textbox', {name:'作品名称', exact:true}).fill(input.title));
   if (before.ai !== (input.ai ? '是' : '否')) {
     const ai = page.locator('.arco-form-item').filter({has:page.locator('label[for="songs_0_ai_usage_type_input"]')});
-    await intent('declare-ai'); await ai.getByText(input.ai ? '是' : '否', {exact:true}).click();
+    await intent('declare-ai'); await traceBrowserOperation('click','fanqie-declare-ai','ai-declaration-option',30000,
+      ()=>ai.getByText(input.ai ? '是' : '否', {exact:true}).click());
   }
   for (const role of ['lyricist','composer','singer'] as const) {
     callbacks.progress('正在填写署名');
@@ -149,7 +155,8 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
           await chooseFanqieFile(adapter, control, asset, assertScope);
           const crop=page.getByRole('dialog',{name:'裁剪图片 (1/1)',exact:true});
           const failed=page.locator('#songs_0_coverImage .upload-img-item-mask').getByText('上传失败',{exact:true});
-          try { await crop.or(failed).first().waitFor({state:'visible',timeout:coverCropWaitTimeoutMs}); }
+          try { await traceBrowserOperation('wait','fanqie-cover-crop-ready','cover-crop-or-failure',coverCropWaitTimeoutMs,
+            ()=>crop.or(failed).first().waitFor({state:'visible',timeout:coverCropWaitTimeoutMs})); }
           catch(error) {
             if(error instanceof Error&&error.name==='TimeoutError')throw Error('FANQIE_COVER_CROP_TIMEOUT',{cause:error});
             throw error;
@@ -158,14 +165,18 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
           await intent('confirm-square-crop'); await assertScope();
           const confirm=crop.getByRole('button',{name:'确定',exact:true});
           try {
-            await confirm.waitFor({state:'visible',timeout:coverCropWaitTimeoutMs});
-            await confirm.click({timeout:coverCropWaitTimeoutMs});
-            await crop.waitFor({state:'hidden',timeout:coverCropWaitTimeoutMs});
+            await traceBrowserOperation('wait','fanqie-cover-confirm-ready','cover-crop-confirm',coverCropWaitTimeoutMs,
+              ()=>confirm.waitFor({state:'visible',timeout:coverCropWaitTimeoutMs}));
+            await traceBrowserOperation('click','fanqie-confirm-cover-crop','cover-crop-confirm',coverCropWaitTimeoutMs,
+              ()=>confirm.click({timeout:coverCropWaitTimeoutMs}));
+            await traceBrowserOperation('wait','fanqie-cover-crop-closed','cover-crop-dialog',coverCropWaitTimeoutMs,
+              ()=>crop.waitFor({state:'hidden',timeout:coverCropWaitTimeoutMs}));
           } catch(error) {
             if(error instanceof Error&&error.name==='TimeoutError')throw Error('FANQIE_COVER_CROP_TIMEOUT',{cause:error});
             throw error;
           }
-          await waitReadback(role, s => s.coverPreview.length === 1 && s.coverPreview[0].complete && s.coverPreview[0].width > 0 && s.coverPreview[0].width === s.coverPreview[0].height);
+          await traceBrowserOperation('wait','fanqie-cover-upload-readback','cover-upload-result',120000,
+            ()=>waitReadback(role, s => s.coverPreview.length === 1 && s.coverPreview[0].complete && s.coverPreview[0].width > 0 && s.coverPreview[0].width === s.coverPreview[0].height));
           break;
         } catch(error) {
           if (!(error instanceof Error)||!['FANQIE_COVER_UPLOAD_FAILED','FANQIE_COVER_CROP_TIMEOUT'].includes(error.message)) throw error;
@@ -178,8 +189,10 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
               const close=crop.locator('.arco-modal-close-icon, .arco-modal-close');
               if(await close.count()!==1)throw Error('FANQIE_COVER_CROP_CLOSE_UNVERIFIED');
               await intent(`close-cover-crop:retry:${retries}`); await assertScope();
-              await close.click({timeout:coverCropWaitTimeoutMs});
-              await crop.waitFor({state:'hidden',timeout:coverCropWaitTimeoutMs});
+              await traceBrowserOperation('click','fanqie-close-cover-crop','cover-crop-close',coverCropWaitTimeoutMs,
+                ()=>close.click({timeout:coverCropWaitTimeoutMs}));
+              await traceBrowserOperation('wait','fanqie-cover-crop-closed','cover-crop-dialog',coverCropWaitTimeoutMs,
+                ()=>crop.waitFor({state:'hidden',timeout:coverCropWaitTimeoutMs}));
             }
           }
         }
@@ -187,8 +200,10 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
     } else {
       await intent('upload:'+role); await assertScope();
       await chooseFanqieFile(adapter, await fanqieFileControl(adapter, role),asset,assertScope);
-      if (role === 'audio') await waitReadback(role, s => fanqieTransferVerified(s.audioText, expected.audio));
-      else await waitReadback(role, s => fanqieTransferVerified(s.lyricsText, expected.lyrics!));
+      if (role === 'audio') await traceBrowserOperation('wait','fanqie-audio-upload-readback','audio-upload-result',120000,
+        ()=>waitReadback(role, s => fanqieTransferVerified(s.audioText, expected.audio)));
+      else await traceBrowserOperation('wait','fanqie-lyrics-upload-readback','lyrics-upload-result',120000,
+        ()=>waitReadback(role, s => fanqieTransferVerified(s.lyricsText, expected.lyrics!)));
     }
   }
   assertFanqieFirstStepReadback(await readFanqieVisibleForm(adapter), expected);

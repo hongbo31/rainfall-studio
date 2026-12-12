@@ -105,6 +105,44 @@ test('checking and recording a stage do not load rows from other plan runs', t =
     (row.value?.runId ?? row.runId ?? row.value?.createdByRunId) === run.id),
     'scoped queries do not return records from another run');
 });
+test('stage logs retain click targets, wait durations and failure reasons without changing old receipts', t => {
+  const x = setup(t, { capabilities: full });
+  const plan = x.save();
+  const run = trigger(x, plan);
+  const item = x.service.list().items.find(row => row.runId === run.id);
+  const attempt = x.service.claim({ runId: run.id, itemId: item.id, stage: 'dot' });
+  assert.equal(attempt.stepLogs[0].action, '阶段开始');
+  x.now('2026-10-18T00:00:02Z');
+  x.service.appendStepLog({ attemptId: attempt.id, action: '点击', target: '提交按钮', outcome: 'succeeded', durationMs: 230 });
+  x.now('2026-10-18T00:00:05Z');
+  x.service.record({ attemptId: attempt.id, status: 'waiting', reason: '等待官网回执' });
+  x.now('2026-10-18T00:00:09Z');
+  const failed = x.service.record({ attemptId: attempt.id, status: 'failed', reason: 'OFFICIAL_REJECTION' });
+  assert.deepEqual(failed.stepLogs.map(log => log.action), ['阶段开始', '点击', '等待', '阶段失败']);
+  assert.equal(failed.stepLogs[2].durationMs, 3000);
+  assert.equal(failed.stepLogs[3].durationMs, 9000);
+  assert.equal(failed.stepLogs[3].reason, 'OFFICIAL_REJECTION');
+  assert.deepEqual(x.service.list().stageAttempts.find(row => row.id === attempt.id).stepLogs, failed.stepLogs);
+  assert.equal(x.service.record({ attemptId: attempt.id, status: 'failed', reason: 'OFFICIAL_REJECTION' }).stepLogs.length, 4);
+  const browserRows = [{ at: '2026-10-18T00:00:03.000Z', action: '点击', target: 'generate-button',
+    outcome: 'succeeded', durationMs: 230, sourceId: 'browser-row-1' }];
+  const imported=x.service.appendStepLogs({ attemptId: attempt.id, logs: browserRows });
+  assert.equal(imported.stepLogs.length, 5);
+  assert.deepEqual(imported.stepLogs.map(log=>log.at),[...imported.stepLogs.map(log=>log.at)].sort(),
+    'late browser diagnostics preserve the actual event timeline');
+  assert.equal(x.service.appendStepLogs({ attemptId: attempt.id, logs: browserRows }).stepLogs.length, 5,
+    'browser diagnostics may be replayed after a restart without duplicating step rows');
+  for(let batch=0;batch<4;batch++)x.service.appendStepLogs({attemptId:attempt.id,logs:Array.from({length:500},(_,offset)=>{
+    const index=batch*500+offset;
+    return {at:new Date(Date.parse('2026-10-18T00:00:10Z')+index).toISOString(),action:'等待',
+      target:'provider-result',outcome:'waiting',sourceId:`browser-poll-${index}`};
+  })});
+  const bounded=x.service.list().stageAttempts.find(row=>row.id===attempt.id).stepLogs;
+  assert.equal(bounded.length,2000);
+  assert.equal(bounded[0].action,'阶段开始');
+  assert.equal(bounded[1].action,'日志截断');
+  assert.equal(w.PlanCenterStageAttemptSchema.parse({ ...failed, stepLogs: undefined }).stepLogs, undefined);
+});
 test('scheduler snapshots scope history reads to active plan runs', async t => {
   const x=setup(t,{capabilities:full});
   const active=trigger(x,x.save({id:randomUUID()}));
@@ -218,16 +256,26 @@ test('album binding reuses across runs, unknown does not recreate; material gate
   const targets=[{platform:'tme',accountId:'fixture-account',enabled:true,album:{mode:'new',title:'雨集'}},{platform:'other',accountId:'other-account',enabled:true,album:{mode:'existing',albumId:'real-fixture-album'}}];
   const p=x.save({publishTargets:targets,authorization:{text:false,music:false,publish:true}}),r=trigger(x,p),i=x.service.list().items[0];
   const b=x.service.claimAlbum({runId:r.id,platform:'tme',accountId:'fixture-account'});
+  assert.equal(b.stepLogs[0].action,'相册创建开始');
   x.service.recordAlbum({bindingId:b.id,status:'unknown',reason:'timeout'});
   assert.throws(()=>x.service.claimAlbum({runId:r.id,platform:'tme',accountId:'fixture-account'}),/ALBUM_RECONCILE_REQUIRED/);
-  x.service.recordAlbum({bindingId:b.id,status:'bound',albumId:'created-fixture',evidenceId:'official-fixture'});
+  const bound=x.service.recordAlbum({bindingId:b.id,status:'bound',albumId:'created-fixture',evidenceId:'official-fixture'});
+  assert.deepEqual(bound.stepLogs.map(log=>log.action),['相册创建开始','相册结果待核对','相册绑定完成']);
+  assert.equal(w.PlanCenterAlbumBindingSchema.parse({...bound,stepLogs:undefined}).stepLogs,undefined);
   assert.throws(()=>x.service.claimPublish({runId:r.id,itemId:i.id,platform:'tme',accountId:'fixture-account'}),/MATERIALS_INCOMPLETE/);
   x.service.setMaterials({itemId:i.id,title:'雨',lyrics:'词',coverAssetId:'cover',audioAssetId:'audio-a',rightsEvidenceId:'rights',consistencyEvidenceId:'consistency',selectedVersion:'A'});
   const pa=x.service.claimPublish({runId:r.id,itemId:i.id,platform:'tme',accountId:'fixture-account'});
-  x.service.recordPublish({attemptId:pa.id,status:'rejected',evidenceId:'platform-rejection',reason:'fixture-rejected'});
+  assert.equal(pa.stepLogs[0].action,'发布开始');
+  const rejected=x.service.recordPublish({attemptId:pa.id,status:'rejected',evidenceId:'platform-rejection',reason:'fixture-rejected'});
+  assert.equal(rejected.stepLogs.at(-1).reason,'fixture-rejected');
+  assert.equal(w.PlanCenterPublishAttemptSchema.parse({...rejected,stepLogs:undefined}).stepLogs,undefined);
   const pb=x.service.claimPublish({runId:r.id,itemId:i.id,platform:'other',accountId:'other-account'});
   x.service.recordPublish({attemptId:pb.id,status:'submitted',externalId:'submission-fixture',evidenceId:'official-fixture'});
   assert.deepEqual(x.service.list().publishAttempts.map(a=>a.state),['rejected','submitted']);
+  const detail=w.executePlanCenter({repo:x.repo,mode:'test',root:path.dirname(x.filename),
+    now:()=>new Date(),planCenterService:()=>x.service},'planCenter.runDetail',{runId:r.id});
+  assert.deepEqual(detail.albumBindings.map(binding=>binding.id).sort(),
+    x.service.list().albumBindings.map(binding=>binding.id).sort());
   x.service.stop({runId:r.id});x.service.recordPublish({attemptId:pb.id,status:'published',externalId:'submission-fixture',evidenceId:'official-published'});
   const r2=trigger(x,p);assert.equal(x.service.claimAlbum({runId:r2.id,platform:'tme',accountId:'fixture-account'}).albumId,'created-fixture');
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { build } from "esbuild";
@@ -13,7 +13,8 @@ const { outputFiles } = await build({
 });
 const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
-  prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady, QishuiStudio,
+  prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
+  findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, splitQishuiClassicTwoTracks, QishuiStudio,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const origin = "https://music.douyin.com";
@@ -125,7 +126,9 @@ test("妙响经典模式等确认导出按钮挂载后才进入填写阶段", as
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.className = "exportModal-test";
-    dialog.innerHTML = '<div class="songNameSection-test"><input type="text"></div>';
+    dialog.innerHTML = '<div class="exportTitle-test">导出</div>' +
+      '<div class="songNameSection-test"><input type="text"></div>' +
+      '<button value="MixingAIMastering">智能混音</button><button value="AIMastering">智能母带</button>';
     document.body.append(dialog);
     setTimeout(() => {
       const confirm = document.createElement("button");
@@ -140,6 +143,336 @@ test("妙响经典模式等确认导出按钮挂载后才进入填写阶段", as
   assert.ok(Date.now() - started >= 500);
   assert.equal(await confirm.isEnabled(), false, "required export fields may keep the button disabled until filled");
   assert.equal(await page.locator('[class*="songNameSection"] input').inputValue(), "");
+});
+
+test("汽水导出弹窗外层类名变化时仍按表单控件识别", async t => {
+  const { page, guard } = await setup(t);
+  await page.evaluate(() => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.className = "semi-modal-current";
+    dialog.innerHTML = '<div class="exportTitle-current">导出</div>' +
+      '<div class="songNameSection-current"><input type="text" value="新项目"></div>' +
+      '<button value="MixingAIMastering">智能混音</button>' +
+      '<button value="AIMastering">智能母带</button>' +
+      '<button aria-label="确认导出">导出</button>';
+    document.body.append(dialog);
+  });
+  const { dialog, confirmExport } = await findQishuiExportDialog(page, guard);
+  assert.equal(await dialog.count(), 1);
+  assert.equal(await confirmExport.innerText(), "导出");
+  assert.equal(await dialog.locator('input[type="text"]').inputValue(), "新项目");
+});
+
+test("汽水新版导出标题为 heading 且按钮保留确认标签时等待完整表单", async t => {
+  const { page, guard } = await setup(t);
+  await page.evaluate(() => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.className = "agentDialog-current";
+    dialog.innerHTML = '<div data-export-stage="settings"><header><h2>导出</h2></header>' +
+      '<div class="songNameSection-current"><input type="text" value="新项目"></div>' +
+      '<button value="MixingAIMastering">智能混音</button>' +
+      '<button value="AIMastering">智能母带</button>' +
+      '<button aria-label="确认导出">导出</button></div>';
+    document.body.append(dialog);
+    setTimeout(() => {
+      const settings = dialog.querySelector('[data-export-stage="settings"]');
+      settings.insertAdjacentHTML("beforeend", '<label>开始时间<input type="text" value="00:00.0"></label>' +
+        '<label>结束时间<input type="text" value="03:11.5"></label>' +
+        '<label><input type="checkbox" checked>去除首尾无声片段</label>' +
+        '<div>选择模式</div><button value="Merge">轨道合并</button>');
+    }, 700);
+  });
+  const started = Date.now();
+  const { confirmExport } = await findQishuiExportDialog(page, guard);
+  assert.ok(Date.now() - started >= 1_200, "wait for delayed settings despite the legacy button label");
+  assert.equal(await confirmExport.getAttribute("aria-label"), "确认导出");
+});
+
+test("导出点击没有请求或页面变化时仅补点一次", async t => {
+  const { page, guard } = await setup(t);
+  await page.evaluate(() => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.innerHTML = '<button aria-label="确认导出">导出</button>';
+    document.body.append(dialog);
+    let clicks = 0;
+    dialog.querySelector("button").addEventListener("click", () => {
+      document.body.dataset.exportClicks = String(++clicks);
+      if (clicks === 2) dialog.remove();
+    });
+  });
+  const dialog = page.locator('[role="dialog"]');
+  await clickQishuiExportWithReceipt(page, dialog, dialog.getByRole("button"), guard,
+    async () => await dialog.count() === 0, 500);
+  assert.equal(await page.locator("body").getAttribute("data-export-clicks"), "2");
+  assert.equal(await dialog.count(), 0);
+});
+
+test("导出点击已发请求时不重复点击", async t => {
+  const { page, guard } = await setup(t);
+  await page.evaluate(() => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.innerHTML = '<button aria-label="确认导出">导出</button>';
+    document.body.append(dialog);
+    dialog.querySelector("button").addEventListener("click", () => {
+      document.body.dataset.exportClicks = String(Number(document.body.dataset.exportClicks || "0") + 1);
+      void fetch("/studio/export-acceptance-test", { method: "POST" });
+    });
+  });
+  const dialog = page.locator('[role="dialog"]');
+  await clickQishuiExportWithReceipt(page, dialog, dialog.getByRole("button"), guard,
+    async () => false, 500);
+  assert.equal(await page.locator("body").getAttribute("data-export-clicks"), "1");
+});
+
+test("导出两次点击均无请求和页面变化时明确停止", async t => {
+  const { page, guard } = await setup(t);
+  await page.evaluate(() => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.innerHTML = '<button aria-label="确认导出">导出</button>';
+    document.body.append(dialog);
+    dialog.querySelector("button").addEventListener("click", () => {
+      document.body.dataset.exportClicks = String(Number(document.body.dataset.exportClicks || "0") + 1);
+    });
+  });
+  const dialog = page.locator('[role="dialog"]');
+  await assert.rejects(clickQishuiExportWithReceipt(page, dialog, dialog.getByRole("button"), guard,
+    async () => false, 500), /QISHUI_EXPORT_CLICK_NOT_ACCEPTED/);
+  assert.equal(await page.locator("body").getAttribute("data-export-clicks"), "2");
+});
+
+for (const platform of ["qishui", "fanqie"]) {
+  test(`经典新版导出成功后按发布平台完成交接（${platform}）`, async t => {
+    const { page, input } = await setup(t);
+    let phase = "打开候选编辑器";
+    const phases = [];
+    const deadline = Date.now() + 20_000;
+    const guard = () => { assert.ok(Date.now() < deadline, `经典新版导出等待超时：${phase}`); };
+    const title = "测试导出歌名";
+    const releaseUrl = `${origin}/console/complete-publish-astra?enter_from=astra&issuedId=${randomUUID()}`;
+    await page.evaluate(({ title, releaseUrl }) => {
+      const source = document.querySelector('[data-library-material-id="301_302"]');
+      source.textContent = "本轮经典候选";
+      source.dataset.title = source.textContent;
+      const details = document.querySelector("#details");
+      const editorButton = document.createElement("button");
+      editorButton.textContent = "编辑器";
+      details.append(editorButton);
+      editorButton.onclick = () => {
+        const editor = document.createElement("section");
+        editor.innerHTML = '<div data-testid="track-header"><span title="双击重命名">本轮经典候选</span></div>' +
+          '<button data-audio-control-bar-button-type="export">发布</button>' +
+          '<section class="chatPanel-current" data-parked="false"></section>' +
+          '<div style="height:10px" data-testid="track-volume-slider"></div>'.repeat(3);
+        document.body.append(editor);
+        const trackTitle = editor.querySelector('[title="双击重命名"]');
+        trackTitle.ondblclick = () => {
+          const field = document.createElement("input");
+          field.onkeydown = event => {
+            if (event.key === "Enter") {
+              trackTitle.textContent = field.value;
+              field.remove();
+            }
+          };
+          trackTitle.after(field);
+        };
+        const conversation = editor.querySelector('[data-parked="false"]');
+        const reply = (id, content) => {
+          const row = document.createElement("article");
+          row.className = "assistantMessageRow-current";
+          row.dataset.agentMessageId = id;
+          row.innerHTML = content;
+          conversation.append(row);
+          return row;
+        };
+        const work = `<div class="projectExportCard-current" aria-label="${title}">` +
+          `<span>${title}</span><button aria-label="更多操作">更多</button></div>`;
+        reply("historical", `${work}<p>已完成思考，《${title}》旧回复</p>` +
+          '<a href="/console/complete-publish-astra?issuedId=obsolete">历史链接</a>')
+          .querySelector("button").onclick = () => { document.body.dataset.historicalMore = "clicked"; };
+        editor.querySelector('[data-audio-control-bar-button-type="export"]').onclick = () => {
+          const modal = document.createElement("div");
+          modal.setAttribute("role", "dialog");
+          modal.setAttribute("aria-modal", "true");
+          modal.innerHTML = '<h2>导出</h2><div class="songNameSection-current"><input type="text"></div>' +
+            '<button value="MixingAIMastering" aria-pressed="false">智能混音</button>' +
+            '<button value="AIMastering" aria-pressed="false">智能母带</button>' +
+            '<div class="masteringStyleSection-current"><div role="radiogroup" aria-label="母带风格选择">' +
+            '<button role="radio" aria-label="标准风格" aria-checked="false">标准</button></div></div>' +
+            '<button aria-label="确认导出">导出</button>';
+          modal.querySelector('button[value="MixingAIMastering"]').onclick = event => event.currentTarget.setAttribute("aria-pressed", "true");
+          modal.querySelector('[role="radio"]').onclick = event => event.currentTarget.setAttribute("aria-checked", "true");
+          modal.querySelector('[aria-label="确认导出"]').onclick = () => {
+            document.body.dataset.exportedTitle = modal.querySelector('input[type="text"]').value;
+            document.body.dataset.exportClicks = String(Number(document.body.dataset.exportClicks ?? "0") + 1);
+            modal.innerHTML = '<h2>导出</h2><span>98%</span><p>为你导出中，即将完成</p>';
+            const row = reply("latest-export", `${work}<p>已为你导出，可在下方卡片中下载作品。</p>` +
+              '<button aria-label="下载作品">下载作品</button>');
+            row.querySelector('[aria-label="下载作品"]').onclick = () => { document.body.dataset.backgroundDownload = "clicked"; };
+            row.querySelector("button").onclick = () => {
+              document.body.dataset.currentMore = "clicked";
+              const issue = document.createElement("button");
+              issue.textContent = "发行歌曲";
+              issue.onclick = () => {
+                document.body.dataset.issue = "clicked";
+                issue.remove();
+                const issued = reply("latest-release", `<p>《${title}》的发行链接准备中。</p><a href="${releaseUrl}">查看链接</a>`);
+                setTimeout(() => {
+                  issued.prepend("已完成思考");
+                  document.body.dataset.replyFinished = "true";
+                }, 500);
+              };
+              row.append(issue);
+            };
+            setTimeout(() => {
+              modal.innerHTML = `<h2>导出</h2><p>导出成功</p><div data-testid="agent-export-result-card">${title}</div>` +
+                '<button aria-label="关闭导出弹窗">×</button><button hidden>下载作品</button><button>发布作品</button>';
+              const [close, download, release] = modal.querySelectorAll("button");
+              close.onclick = () => {
+                document.body.dataset.exportClosed = "true";
+                document.body.dataset.closeBeforeDownloadReady = String(download.hidden);
+                modal.remove();
+              };
+              download.onclick = () => {
+                document.body.dataset.downloaded = "true";
+                const link = document.createElement("a");
+                link.href = URL.createObjectURL(new Blob(["classic export audio"], { type: "audio/mpeg" }));
+                link.download = "classic-test.mp3";
+                link.click();
+              };
+              release.onclick = () => { document.body.dataset.modalPublish = "true"; };
+              setTimeout(() => { download.hidden = false; }, 1_100);
+            }, 1_300);
+          };
+          document.body.append(modal);
+        };
+      };
+    }, { title, releaseUrl });
+    const result = await exportQishuiCandidate(page, { id: "301_302", title: "本轮经典候选" }, title,
+      { ...input, publication: { platform }, exportMode: "mixing-mastering", masteringStyle: "standard" }, guard,
+      step => { phase = step; phases.push(step); });
+    const state = await page.locator("body").evaluate(body => ({ ...body.dataset }));
+    assert.equal(state.exportedTitle, title);
+    assert.equal(state.exportClicks, "1");
+    assert.equal(state.backgroundDownload, undefined);
+    assert.ok(phases.includes("export-in-progress"));
+    assert.equal(state.modalPublish, undefined);
+    assert.equal(state.historicalMore, undefined);
+    if (platform === "qishui") {
+      assert.deepEqual(result, { releaseUrl });
+      assert.equal(state.exportClosed, "true");
+      assert.equal(state.closeBeforeDownloadReady, "false");
+      assert.equal(state.currentMore, "clicked");
+      assert.equal(state.issue, "clicked");
+      assert.equal(state.replyFinished, "true");
+      assert.equal(state.downloaded, undefined);
+      assert.equal(page.url(), `${origin}/studio/create`);
+      assert.equal(page.context().pages().length, 1);
+    } else {
+      t.after(() => rm(result.file, { force: true }));
+      assert.equal(await readFile(result.file, "utf8"), "classic export audio");
+      assert.equal(result.lyrics, input.lyrics);
+      assert.equal(state.downloaded, "true");
+      assert.equal(state.currentMore, undefined);
+      assert.equal(state.issue, undefined);
+    }
+  });
+}
+
+test("经典模式音轨分离超时只刷新同一编辑器并最多重试三次", async () => {
+  let attempts = 0;
+  let refreshes = 0;
+  await splitQishuiClassicTwoTracks(() => {}, async () => {
+    attempts++;
+    if (attempts < 4) throw Error("QISHUI_AI_SPLIT_TIMEOUT");
+  }, async () => { refreshes++; });
+  assert.equal(attempts, 4);
+  assert.equal(refreshes, 3);
+});
+
+test("经典模式音轨分离三次刷新后仍超时则停止", async () => {
+  let attempts = 0;
+  let refreshes = 0;
+  await assert.rejects(splitQishuiClassicTwoTracks(() => {}, async () => {
+    attempts++;
+    throw Error("QISHUI_AI_SPLIT_TIMEOUT");
+  }, async () => { refreshes++; }), /QISHUI_CLASSIC_SPLIT_TIMEOUT/);
+  assert.equal(attempts, 4);
+  assert.equal(refreshes, 3);
+});
+
+test("经典模式音轨定位错误不会刷新并重提操作", async () => {
+  let refreshes = 0;
+  await assert.rejects(splitQishuiClassicTwoTracks(() => {}, async () => {
+    throw Error("QISHUI_AI_TRACK_CANVAS_AMBIGUOUS");
+  }, async () => { refreshes++; }), /QISHUI_AI_TRACK_CANVAS_AMBIGUOUS/);
+  assert.equal(refreshes, 0);
+});
+
+test("汽水导出弹窗分批挂载时等全部字段稳定后才写歌名", async t => {
+  const { page, guard } = await setup(t);
+  await page.evaluate(() => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.className = "exportModal-test";
+    dialog.innerHTML = '<div class="exportTitle-test">导出</div>' +
+      '<div class="songNameSection-test"><input type="text"></div>';
+    document.body.append(dialog);
+    setTimeout(() => { dialog.innerHTML += '<label>开始时间</label><label>结束时间</label>' +
+      '<label><input type="checkbox" checked>去除首尾无声片段</label><div>选择模式</div>' +
+      '<button value="MixingAIMastering">智能混音</button><button value="AIMastering">智能母带</button>' +
+      '<button>轨道合并</button>'; }, 650);
+    setTimeout(() => { dialog.innerHTML += '<button>导出</button>'; }, 900);
+    setTimeout(() => { dialog.querySelectorAll('label')[0].append(document.createElement('input'));
+      dialog.querySelectorAll('label')[1].append(document.createElement('input')); }, 1250);
+  });
+  const started = Date.now();
+  const action = await waitForQishuiExportDialogReady(page.locator('[role="dialog"][class*="exportModal"]'), guard);
+  assert.ok(Date.now() - started >= 1_900);
+  assert.equal(await action.innerText(), "导出");
+  assert.equal(await page.locator('[class*="songNameSection"] input').inputValue(), "");
+});
+
+test("汽水导出弹窗重复挂载时停止填写", async t => {
+  const { page, guard } = await setup(t);
+  await page.evaluate(() => {
+    for (let index = 0; index < 2; index++) {
+      const dialog = document.createElement("div");
+      dialog.setAttribute("role", "dialog");
+      dialog.className = "exportModal-test";
+      dialog.innerHTML = '<div class="exportTitle-test">导出</div><div class="songNameSection-test"><input type="text"></div>' +
+        '<button value="MixingAIMastering">智能混音</button><button value="AIMastering">智能母带</button>' +
+        '<button aria-label="确认导出">确认导出</button>';
+      document.body.append(dialog);
+    }
+  });
+  await assert.rejects(waitForQishuiExportDialogReady(page.locator('[role="dialog"][class*="exportModal"]'), guard),
+    /QISHUI_EXPORT_DIALOG_AMBIGUOUS/);
+});
+
+test("旧导出弹窗按钮显示导出但保留确认导出标签时不等待时间字段", async t => {
+  const { page, guard } = await setup(t);
+  await page.evaluate(() => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.className = "exportModal-test";
+    dialog.innerHTML = '<div class="exportTitle-test">导出</div><div class="songNameSection-test"><input type="text"></div>' +
+      '<button value="MixingAIMastering">智能混音</button><button value="AIMastering">智能母带</button>' +
+      '<button aria-label="确认导出">导出</button>';
+    document.body.append(dialog);
+  });
+  const action = await waitForQishuiExportDialogReady(page.locator('[role="dialog"][class*="exportModal"]'), guard);
+  assert.equal(await action.getAttribute("aria-label"), "确认导出");
 });
 
 test("汽水点发布歌曲后三秒并等授权标题出现才交给协议流程", async t => {
@@ -284,46 +617,46 @@ test("汽水遇到两个可见灵感输入框时明确报错，并保持未提�
   assert.equal(await page.locator("body").getAttribute("data-sent"), null);
 });
 
-test("汽水平台入口确认授权后关闭单次执行页面", async t => {
+test("汽水历史候选确认授权后关闭单次执行页面", async t => {
   const { page, input, settings, guard } = await setup(t);
   const checkpoints = [];
   const automation = new QishuiStudio("", async record => { checkpoints.push(record); });
   let opened = 0;
   const open = async () => { opened++; return page; };
   assert.equal(await page.locator("body").getAttribute("data-sent"), null);
-  automation.start(input, settings, guard, open);
+  await automation.releaseCandidate(input.accountId, input.requestId, { id: "301_302", title: "历史作品" },
+    settings, guard, open);
   await page.getByRole("dialog", { name: "歌曲授权确认" }).waitFor();
   assert.equal(opened, 1);
-  assert.deepEqual(checkpoints.map(record => record.phase), ["generating"]);
+  assert.deepEqual(checkpoints.map(record => record.phase), ["releasing"]);
   assert.equal(await page.getByRole("checkbox").isChecked(), false);
-  for (let attempt = 0; attempt < 30 && automation.status(input.accountId)?.state !== "authorization"; attempt++) {
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
+  await waitForRound(automation, input.accountId);
+  assert.equal(automation.status(input.accountId).state, "authorization");
   const closed = page.waitForEvent("close", { timeout: 7000 });
   automation.authorize(input.accountId, input.requestId);
   await closed;
+  await waitForRound(automation, input.accountId);
   assert.equal(automation.status(input.accountId).state, "completed");
-  assert.deepEqual(checkpoints.map(record => record.phase), ["generating", "submitting", "reviewing"]);
+  assert.deepEqual(checkpoints.map(record => record.phase), ["releasing", "submitting", "reviewing"]);
 });
 
-test("汽水计划复用预开页面，自动提交授权并记录审核回执", async t => {
+test("汽水计划接续历史候选，自动提交授权并记录审核回执", async t => {
   const { page, input, settings, guard } = await setup(t);
   const checkpoints = [], runId = randomUUID();
   let checks = 0, opened = 0;
   const open = async () => { opened++; return page; };
   const automation = new QishuiStudio("", async record => { checkpoints.push(record.phase); });
-  await automation.preparePlan(input.accountId, runId, guard, open);
-  assert.equal(opened, 1);
   assert.equal(await page.locator("body").getAttribute("data-sent"), null);
-  automation.start(input, settings, guard, open, { runId, check: async () => { checks++; } });
+  await automation.releaseCandidate(input.accountId, input.requestId, { id: "301_302", title: "历史作品" },
+    settings, guard, open, undefined, undefined, { runId, check: async () => { checks++; } });
   await page.getByText("已完成作品上传，审核中...", { exact: true }).waitFor({ timeout: 10_000 });
   for (let attempt = 0; attempt < 30 && automation.status(input.accountId)?.state !== "completed"; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   assert.equal(automation.status(input.accountId).state, "completed");
   assert.equal(opened, 1);
-  assert.deepEqual(checkpoints, ["generating", "submitting", "reviewing"]);
-  assert.equal(checks, 2);
+  assert.deepEqual(checkpoints, ["releasing", "submitting", "reviewing"]);
+  assert.equal(checks, 1);
 });
 
 test("汽水计划实际开始时按最新配置校正预开窗口模式", async t => {
@@ -355,35 +688,35 @@ test("停止等待作词的汽水计划会关闭本次预先打开的创作页",
   await closed;
 });
 
-test("汽水多轮复用创作页，每轮关闭独立发行页并保留用户标签", async t => {
-  const studioPage = studio.replace('<a id="release">', '<a id="release" target="_blank">');
+test("汽水计划接续多首历史候选，每轮关闭独立发行页并保留用户标签", async t => {
+  const studioPage = studio.replace('<a id="release">', '<a id="release" target="_blank">')
+    .replace("addCard('301_302', '历史作品', 120000);",
+      "addCard('301_302', '历史作品', 120000); addCard('401_402', '第二首历史作品', 120000);");
   const { page, input, settings, guard } = await setup(t, studioPage);
   const context = page.context();
   const runId = randomUUID();
   const automation = new QishuiStudio("", async () => {});
   const userTab = await context.newPage();
   await userTab.goto(origin + "/studio/create");
-  let opened = 0;
-  const open = async () => { opened++; return page; };
-  async function finishRound(requestId) {
+  async function finishRound(requestId, candidate) {
     await page.bringToFront();
     const popup = page.waitForEvent("popup", { timeout: 12_000 });
-    automation.start({ ...input, requestId }, settings, guard, open, { runId, check: async () => {} });
+    await automation.releaseCandidate(input.accountId, requestId, candidate, settings, guard, async () => page,
+      undefined, undefined, { runId, check: async () => {} });
     const releaseTab = await popup;
     await waitForRound(automation, input.accountId);
     assert.equal(automation.status(input.accountId).state, "completed");
     assert.equal(releaseTab.isClosed(), true);
     assert.deepEqual(context.pages(), [page, userTab]);
   }
-  await finishRound(input.requestId);
-  await finishRound(randomUUID());
-  assert.equal(opened, 1);
+  await finishRound(input.requestId, { id: "301_302", title: "历史作品" });
+  await finishRound(randomUUID(), { id: "401_402", title: "第二首历史作品" });
   await automation.closePlanPages(runId);
   assert.deepEqual(context.pages(), [userTab]);
 });
 
 async function waitForRound(automation, accountId) {
-  for (let attempt = 0; attempt < 240 && automation.status(accountId)?.state === "running"; attempt++) {
+  for (let attempt = 0; attempt < 240 && ["candidate_ready", "running"].includes(automation.status(accountId)?.state); attempt++) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
 }
@@ -429,36 +762,25 @@ for (const platform of ["fanqie", "qishui"]) {
   });
 }
 
-test("汽水同页发行后在原标签回到创作台，原标签被关闭时才补开", async t => {
+test("汽水计划接续历史候选在原标签完成同页发行，关闭计划时保留用户标签", async t => {
   const { page, input, settings, guard } = await setup(t);
   const runId = randomUUID();
   const context = page.context();
   const checkpoints = [];
   const automation = new QishuiStudio("", async record => { checkpoints.push(record.phase); });
-  let opened = 0;
-  const open = async () => {
-    if (++opened === 1) return page;
-    const replacement = await context.newPage();
-    await replacement.goto(origin + "/studio/create");
-    return replacement;
-  };
-  async function finishRound(requestId) {
-    automation.start({ ...input, requestId }, settings, guard, open, { runId, check: async () => {} });
-    await waitForRound(automation, input.accountId);
-    assert.equal(automation.status(input.accountId).state, "completed");
-  }
-  await finishRound(input.requestId);
-  await finishRound(randomUUID());
-  assert.equal(opened, 1);
-  assert.deepEqual(context.pages(), [page]);
+  const userTab = await context.newPage();
+  await userTab.goto(origin + "/studio/create");
+  await page.bringToFront();
+  await automation.releaseCandidate(input.accountId, input.requestId, { id: "301_302", title: "历史作品" },
+    settings, guard, async () => page, undefined, undefined, { runId, check: async () => {} });
+  await waitForRound(automation, input.accountId);
+  const status = automation.status(input.accountId);
+  assert.equal(status.state, "completed", `${status.step}: ${status.reason ?? ""}`);
+  assert.deepEqual(context.pages(), [page, userTab]);
   assert.match(page.url(), /\/console\/review$/u);
-  await page.close();
-  await finishRound(randomUUID());
-  assert.equal(opened, 2);
-  assert.equal(context.pages().length, 1);
-  assert.deepEqual(checkpoints, Array.from({ length: 3 }, () => ["generating", "submitting", "reviewing"]).flat());
+  assert.deepEqual(checkpoints, ["releasing", "submitting", "reviewing"]);
   await automation.closePlanPages(runId);
-  assert.equal(context.pages().length, 0);
+  assert.deepEqual(context.pages(), [userTab]);
 });
 
 test("汽水等原生成队列清空后才提交并识别本轮作品", async t => {
@@ -753,10 +1075,8 @@ for (const delayMs of [120, 5_700]) test(
   assert.equal(await target.locator("body").getAttribute("data-publish-clicks"), "1");
 });
 
-test("汽水计划遇到发布截断时报告明确拒绝，只点击本次候选一次", async t => {
-  const styled = studio.replace('<button data-testid="create-song-button"',
-    '<button class="createBtnEnabled-test" style="background-color: rgb(12, 180, 120)" data-testid="create-song-button"');
-  const { page, input, settings, guard } = await setup(t, styled, title => release(title).replace(
+test("汽水计划接续历史候选遇到发布截断时报告明确拒绝", async t => {
+  const { page, input, settings, guard } = await setup(t, studio, title => release(title).replace(
     '<button onclick="document.querySelector(\'#agreement\').hidden=false">发布歌曲</button>',
     `<button onclick="document.querySelector('#cutoff').hidden=false"><span>发布歌曲</span></button>
      <div hidden id="cutoff">音频结尾有明显截断感，请调整淡出效果后重新上传</div>`));
@@ -771,14 +1091,14 @@ test("汽水计划遇到发布截断时报告明确拒绝，只点击本次候�
     if (request.isNavigationRequest() && new URL(request.url()).pathname === "/console/complete-publish")
       releaseNavigations++;
   });
-  automation.start({ ...input, publication: { platform: "qishui" } }, settings, guard, async () => page,
-    { runId, check: async () => {} });
+  await automation.releaseCandidate(input.accountId, input.requestId, { id: "301_302", title: "历史作品" },
+    settings, guard, async () => page, undefined, undefined, { runId, check: async () => {} });
   await waitForRound(automation, input.accountId);
   const result = automation.status(input.accountId);
   assert.equal(result.state, "failed");
   assert.equal(result.reason, "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE");
   assert.equal(releaseNavigations, 1);
-  assert.deepEqual(phases, ["generating", "generated", "releasing"]);
+  assert.deepEqual(phases, ["releasing"]);
   assert.ok(result.screenshotId);
   await automation.closePlanPages(runId);
 });

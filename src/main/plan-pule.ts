@@ -17,9 +17,10 @@ import {runSunoCnBrowser,sunoDiagnosticPage} from './suno-cn-browser-page';
 import {scopedDirectory} from './browser-accounts';
 import type {TaskMusicWindowOptions,TaskMusicWindowScope} from './task-music-windows';
 import {captureAutomationFailure} from './automation-diagnostics';
+import {importPlanBrowserSteps} from './plan-browser-step-import';
 
 type ClaimedTask=PlanPuleTask&{
-  attemptId:string;
+  attemptId:string;attemptCreatedAt:string;
   prompt:string;receipt?:PlanPuleReceipt;draft?:CreativeDraft;custom?:PlanPuleCustomDraft;retention?:PlanPuleRetention;
 }&({browser?:never;profileId:string;profileRevision:number;modelId:string}
   |{browser:{accountId:string;artistId:string;provider?:BrowserMusicProvider;coverProfileId?:string;
@@ -92,8 +93,9 @@ function withMusicPage<T>(browser:BrowserPort,task:BrowserTask,signal:AbortSigna
 async function stageSunoWaves(browser: BrowserPort, task: BrowserTask, signal: AbortSignal, check: () => Promise<void>,
   beforeGeneration: PulePageHooks['beforeGeneration'],
   step: (step: PuleStep) => Promise<void>, markPaid: () => void, checkpoint: (receipt: PlanPuleReceipt) => Promise<PlanPuleReceipt>,
-  onFailure: TaskMusicWindowOptions['onFailure']) {
+  onFailure: TaskMusicWindowOptions['onFailure'], onRequestId?: (requestId: string) => void) {
   const requestId=randomUUID();
+  onRequestId?.(requestId);
   const custom=cleanBrowserDraft(task.custom);
   const versions:readonly PuleVersion[]=task.retention?.kind==='single'
     ?[task.retention.preferredIndex===0?'A':'B']:['A','B'];
@@ -316,6 +318,10 @@ export function createPlanPuleRunner(options:Options){
     const task:ClaimedTask|null=await rpc('claim',next);
     if(!task)return;
     const scope={...next,attemptId:task.attemptId};
+    const logStep=async(action:string,target:string,outcome:'started'|'succeeded'|'failed'|'waiting',durationMs?:number,reason?:string)=>{
+      await options.rpc('internal.planCenter.stepLog',{attemptId:scope.attemptId,action,target,outcome,
+        ...(durationMs===undefined?{}:{durationMs}),...(reason?{reason}:{})}).catch(()=>undefined);
+    };
     const check=async()=>{guard();await rpc('current',scope);guard();};
     const record=(status:string,reason?:string,receipt?:PlanPuleReceipt,browserError?:string)=>
       rpc('record',{...scope,status,reason,receipt,...(browserError?{browserError}:{})});
@@ -325,10 +331,20 @@ export function createPlanPuleRunner(options:Options){
       guard();
     };
     let lastPageStep:PuleStep='opening';
+    let browserStepRequestId:string|undefined;
+    let browserStepPlatform:'yourmusic'|'suno_cn'='yourmusic';
+    const flushBrowserSteps=async()=>{
+      const root=options.browser?.diagnosticsRoot;
+      if(!root||!browserStepRequestId)return;
+      // Diagnostics must not change the result of a paid or possibly paid provider request.
+      await importPlanBrowserSteps(options.rpc,root,scope.attemptId,browserStepPlatform,browserStepRequestId,
+        task.attemptCreatedAt).catch(()=>undefined);
+    };
     const pageStep=async(step:PuleStep)=>{
       lastPageStep=step;
       guard();
       await rpc('stepProgress',{...scope,step});
+      await flushBrowserSteps();
       guard();
     };
     const poll=async(outcome:'pending'|'error',hasFallback=false)=>{
@@ -352,6 +368,8 @@ export function createPlanPuleRunner(options:Options){
         const {accountId,artistId}=task.browser;
         const diagnosticsRoot=browser.diagnosticsRoot;
         const provider=task.browser.provider??'yourmusic';
+        browserStepPlatform=provider==='suno_cn'?'suno_cn':'yourmusic';
+        if(browserStepPlatform==='yourmusic')browserStepRequestId=task.runId;
         const onFailure:TaskMusicWindowOptions['onFailure']=diagnosticsRoot
           ? (page,error)=>captureAutomationFailure(diagnosticsRoot,provider,lastPageStep,provider==='suno_cn'?sunoDiagnosticPage(page,error):page,
             error instanceof Error&&/^[A-Z0-9_]+$/u.test(error.message)?error.message:
@@ -376,11 +394,13 @@ export function createPlanPuleRunner(options:Options){
               if(!paid)throw Error('MUSIC_RECEIPT_INVALID');
               sunoReceipt=await checkpointSuno('checkpointSunoReceipt',value);
               return sunoReceipt;
-            },onFailure);
+            },onFailure,id=>{browserStepRequestId=id;});
             if(!paid)throw Error('MUSIC_RECEIPT_INVALID');
             await check();
             await record('succeeded',undefined,receipt);
           }else{
+            const storedReceipt=readSunoBrowserReceipt(task.receipt);
+            if(storedReceipt)browserStepRequestId=storedReceipt.sunoWavs?.requestId??storedReceipt.trackingId.slice('suno-cn:'.length);
             const release=await submissions.acquire(accountId,signal);
             try{
               await progress('MUSIC_ASSETS_CHECKING');
@@ -472,6 +492,8 @@ export function createPlanPuleRunner(options:Options){
             await check();paid=true;
           };
           const custom=task.custom;
+          const submittedAt=performance.now();
+          await logStep('等待','音乐生成接口','started');
           const result=custom
             ?await adapter.submitCustom({title:custom.title,lyrics:custom.lyrics,tags:custom.style,negative_tags:custom.instrumental?'vocals, spoken word':'',
                model:task.modelId,instrumental:custom.instrumental,duration:custom.duration,is_max_mode:false,
@@ -479,6 +501,8 @@ export function createPlanPuleRunner(options:Options){
             :task.draft
             ?await adapter.submit({draft:task.draft,modelId:task.modelId,operationId:task.attemptId},dispatch)
             :await adapter.submitPrompt({prompt:task.prompt,modelId:task.modelId},dispatch);
+          await logStep('等待','音乐生成接口',result.state==='accepted'?'succeeded':'failed',
+            Math.round(performance.now()-submittedAt),result.state==='accepted'?undefined:result.reason);
           if(result.state==='accepted'&&result.songIds?.length===2)
             await record('succeeded',undefined,{trackingId:result.trackingId,songIds:result.songIds});
           else if(result.state==='accepted')await record('unknown','MUSIC_RECEIPT_INVALID');
@@ -555,12 +579,14 @@ export function createPlanPuleRunner(options:Options){
         return;
       }
       const failure=paid?(task.browser?'WORKFLOW_PULE_BROWSER_RECEIPT_UNKNOWN':'MUSIC_OUTCOME_UNKNOWN'):reason;
+      if(!task.browser)await logStep('音乐生成异常',task.stage==='music_submit'?'音乐生成接口':'音乐资产接口','failed',undefined,reason);
       const browserError=paid&&task.browser
         ? error instanceof Error&&error.name==='TimeoutError'?'PULE_BROWSER_CONTROL_TIMEOUT':
           reason==='PLAN_MUSIC_FAILED'?'PULE_BROWSER_INTERRUPTED':reason
         : undefined;
       await record(paid?'unknown':'failed',failure,undefined,browserError);
     }finally{
+      await flushBrowserSteps();
       removePlanAudioFiles(temporaryAudio);
       releaseGeneration?.();
       if(task.browser&&!retainWindow)await options.browser?.closeTaskWindow?.(task.runId).catch(()=>undefined);

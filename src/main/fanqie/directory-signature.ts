@@ -1,6 +1,7 @@
 import type {Page} from "playwright-core";
 import {setTimeout as delay} from "node:timers/promises";
 import {fanqieOrigin} from "../../shared/fanqie";
+import {traceBrowserOperation} from "../browser-step-log";
 import type {FanqieCatalogRow} from "../../shared/fanqie-catalog";
 import {assertFanqieAuthorizationLocation} from "./authorization";
 
@@ -40,17 +41,21 @@ export async function openFanqieContractLink(page:Page, contractId:string, works
   if(await row.count()!==1||await row.getByText("查看作品",{exact:true}).count()!==1)
     throw Error("FANQIE_EXISTING_CONTRACT_UNVERIFIED");
   assertLocation();
-  await row.getByText("查看作品",{exact:true}).click();
+  await traceBrowserOperation('click','fanqie-view-contract-works','view-works-button',30000,
+    ()=>row.getByText("查看作品",{exact:true}).click());
   const details=page.getByRole("dialog").filter({has:page.getByText("作品信息",{exact:true}),visible:true});
-  await details.waitFor({state:"visible",timeout:10_000});
+  await traceBrowserOperation('wait','fanqie-contract-works-ready','works-dialog',10_000,
+    ()=>details.waitFor({state:"visible",timeout:10_000}));
   const cells=await details.getByRole("row").filter({has:page.getByRole("cell")}).evaluateAll(rows=>rows.map(row=>
     [...row.querySelectorAll("td")].map(cell=>cell.innerText.trim())));
   const actual=cells.map(([title,id])=>[id,title].join("\n")).sort();
   const expected=works.map(({id,title})=>[id,title].join("\n")).sort();
   if(cells.some(row=>row.length!==2)||JSON.stringify(actual)!==JSON.stringify(expected))
     throw Error("FANQIE_AUTHORIZATION_WORK_MISMATCH");
-  await details.getByRole("button",{name:"关闭",exact:true}).click();
-  await details.waitFor({state:"hidden",timeout:5000});
+  await traceBrowserOperation('click','fanqie-close-contract-works','works-dialog-close',30000,
+    ()=>details.getByRole("button",{name:"关闭",exact:true}).click());
+  await traceBrowserOperation('wait','fanqie-contract-works-closed','works-dialog',5000,
+    ()=>details.waitFor({state:"hidden",timeout:5000}));
   await recheck();
   assertLocation();
   const link=row.getByRole("button",{name:"签约合同",exact:true});
@@ -59,7 +64,8 @@ export async function openFanqieContractLink(page:Page, contractId:string, works
     throw Error("FANQIE_EXISTING_CONTRACT_UNAVAILABLE");
   const opening=page.waitForEvent("popup",{timeout:15_000});
   void opening.catch(()=>{});
-  await link.click();
+  await traceBrowserOperation('click','fanqie-open-signing-page','sign-contract-button',30000,
+    ()=>link.click());
   const popup=await opening.catch(error=>{throw Error("FANQIE_EXISTING_CONTRACT_UNAVAILABLE",{cause:error});});
   assertLocation();
   if(await popup.opener()!==page)throw Error("FANQIE_AUTHORIZATION_SCOPE_CHANGED");

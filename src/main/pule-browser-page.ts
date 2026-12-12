@@ -9,6 +9,7 @@ import { dismissPuleStartupPopups, inspectPuleSession, puleSignInControl, puleSi
 import { repairPuleEntryDisplay } from "./pule-page-recovery";
 import { preparePuleWave, receivePuleWave, type PuleWaveDownload, type PuleWavePreparationState } from "./pule-wav-transfer";
 import { navigatePlatformPage } from "./browser-navigation";
+import { traceBrowserOperation } from "./browser-step-log";
 
 export type PulePageInput = PuleStart & Pick<PuleScope, "gender" | "timbre" | "timbreWeight" | "styleWeight"> & { audioPath?: string };
 type PuleDownloadPhase = { kind: "download"; songIds: readonly string[]; versions: readonly PuleVersion[]; includeCovers?: true };
@@ -347,6 +348,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   };
 
   const until = async <T>(read: () => Promise<T | undefined>, timeout: number, code: string): Promise<T> => {
+    return traceBrowserOperation("wait", code, code, timeout, async () => {
     const deadline = Date.now() + timeout;
     do {
       await check();
@@ -356,6 +358,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     } while (Date.now() < deadline);
     await check();
     throw Error(code);
+    });
   };
 
   const one = (locator: Locator, code = unavailableControlCode(), timeout = time.control) =>
@@ -364,10 +367,12 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       if (count > 1) throw Error(code);
       return count === 1 ? locator : undefined;
     }, timeout, code);
-  const click = async (locator: Locator, code?: string, timeout = time.control) => {
-    const action = await one(locator, code, timeout);
-    await hooks.guard();
-    await action.click({ timeout });
+  const click = async (locator: Locator, code?: string, timeout = time.control, target = code ?? "pule-control") => {
+    await traceBrowserOperation("click", target, target, timeout * 2, async () => {
+      const action = await one(locator, code, timeout);
+      await hooks.guard();
+      await action.click({ timeout });
+    });
   };
   const fill = async (locator: Locator, value: string, changedCode = "PULE_FORM_VALUE_CHANGED",
     unavailableCode = unavailableControlCode()) => {
@@ -375,7 +380,8 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     const expected = value.replace(/\r\n?/gu, "\n");
     for (let attempt = 0; attempt < 2; attempt++) {
       await hooks.guard();
-      await field.fill(value, { timeout: time.form });
+      await traceBrowserOperation("fill", "fill-form-field", unavailableCode, time.form,
+        () => field.fill(value, { timeout: time.form }));
       await page.waitForTimeout(time.inputSettle);
       try {
         await until(async () => await field.count() === 1 && await field.inputValue() === expected ? true : undefined,
@@ -395,14 +401,17 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     await check();
     const control = await selected.elementHandle({ timeout });
     try {
-      await control.click({ trial: true, timeout });
+      const target = kind === "generation" ? "generate-song-button" : "processing-button";
+      await traceBrowserOperation("wait", "submit-ready", target, timeout,
+        () => control.click({ trial: true, timeout }));
       const beforeSongIds = await prepare();
       await check();
       if (credits !== undefined && coverCredits(await control.innerText()) !== credits)
         throw Error("PULE_PRICE_CHANGED");
       await hooks.guard();
       await hooks.beforeCharge(kind, credits, beforeSongIds || undefined);
-      await control.click({ timeout });
+      await traceBrowserOperation("click", "submit", target, timeout,
+        () => control.click({ timeout }));
     } finally {
       await control.dispose();
     }
@@ -419,7 +428,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       try {
         await waitForCreate(customMode);
         if (await customMode.getAttribute("aria-selected") === "true") return;
-        await click(customMode, code, time.form);
+        await click(customMode, code, time.form, "custom-creation-tab");
         return;
       } catch (error) {
         if (attempt > 0 || !(error instanceof Error) || error.message !== code) throw error;
@@ -445,8 +454,8 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       if (!input.audioPath) throw Error("PULE_AUDIO_REQUIRED");
       hooks.validateAudio();
       await step("upload");
-      await click(button("上传音频"));
-      await click(button(/版权歌曲上传/u, dialogs));
+      await click(button("上传音频"), undefined, time.control, "upload-audio-button");
+      await click(button(/版权歌曲上传/u, dialogs), undefined, time.control, "copyright-upload-button");
       const choose = await one(button("选择音频文件", dialogs));
       const [chooser] = await Promise.all([
         page.waitForEvent("filechooser", { timeout: time.control }),
@@ -455,7 +464,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       await check();
       hooks.validateAudio();
       await chooser.setFiles(input.audioPath, { timeout: time.control });
-      await click(button("保存", dialogs));
+      await click(button("保存", dialogs), undefined, time.control, "upload-save-button");
       const cover = button("翻唱此歌曲");
       let previousCovers: ElementHandle[] = [];
       await step("processing");
@@ -499,15 +508,15 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     await until(async () => await instrumental.isChecked() === input.instrumental ? true : undefined,
       time.form, "PULE_INSTRUMENTAL_VALUE_CHANGED");
     if (!input.instrumental && input.timbre) {
-      await click(button("选择音色"));
+      await click(button("选择音色"), undefined, time.control, "select-timbre-button");
       const palette = dialogs.filter({ has: page.getByRole("button", { name: useTimbre, exact: true }) });
       const voice = visible(palette.getByRole("option").filter({
         has: page.getByRole("heading", { name: input.timbre, exact: true }),
       }));
-      await click(voice, "PULE_TIMBRE_UNAVAILABLE");
+      await click(voice, "PULE_TIMBRE_UNAVAILABLE", time.control, "timbre-option");
       await until(async () => await voice.getAttribute("aria-selected") === "true" ? true : undefined,
         time.control, "PULE_TIMBRE_UNAVAILABLE");
-      await click(button(useTimbre, palette));
+      await click(button(useTimbre, palette), undefined, time.control, "confirm-timbre-button");
       const applied = visible(page.locator("main").getByRole("heading", { name: input.timbre, exact: true }));
       await until(async () => !(await visible(palette).count()) && await applied.count() ? true : undefined,
         time.control, "PULE_TIMBRE_UNAVAILABLE");
@@ -578,7 +587,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     return until(async (): Promise<[VerifiedSong, VerifiedSong] | undefined> => {
       if (await twoSongPrompt.count()) {
         if (!promptConfirmed) {
-          await click(button(/^(?:确定|确认)$/u, twoSongPrompt));
+          await click(button(/^(?:确定|确认)$/u, twoSongPrompt), undefined, time.control, "two-song-confirm-button");
           promptConfirmed = true;
           resultsNotBefore = performance.now() + time.afterSubmit;
         }
@@ -710,14 +719,14 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     await step("rename");
     const rename = await openSongAction(second, renameAction, "PULE_RENAME_UNAVAILABLE");
     await rename.scrollIntoViewIfNeeded({ timeout: time.control });
-    await click(rename, "PULE_RENAME_UNAVAILABLE");
+    await click(rename, "PULE_RENAME_UNAVAILABLE", time.control, "rename-song-button");
     const editor = visible(dialogs.filter({ has: page.getByText("修改歌名", { exact: true }) })
       .filter({ has: page.getByRole("button", { name: "保存", exact: true }) }));
     const newName = await one(visible(editor.getByRole("textbox")), "PULE_RENAME_UNAVAILABLE", time.form);
     await until(async () => (await newName.inputValue()).trim() === second.title ? true : undefined,
       time.form, "PULE_RENAME_UNAVAILABLE");
     await fill(newName, input.alternateTitle, "PULE_RENAME_UNCONFIRMED");
-    await click(button("保存", editor), "PULE_RENAME_UNAVAILABLE", time.form);
+    await click(button("保存", editor), "PULE_RENAME_UNAVAILABLE", time.form, "save-song-name-button");
     takeB[1] = await until(async () => {
       if (await editor.count()) return;
       const matches = (await readSongs(page)).filter(row => row.id === second.id);

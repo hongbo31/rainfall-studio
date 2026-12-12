@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { imageChoiceSchema } from "./platform-image";
+import type { DoubaoLyricResult } from "./doubao-lyrics";
+import type { LyricVersion } from "./lyric-writing";
 import type { SongType } from "./local-artist";
 import type { QishuiStudioInput } from "./qishui";
 
@@ -31,10 +33,73 @@ export const WorkflowPuleSchema = z.strictObject({
 });
 export type WorkflowPule = z.infer<typeof WorkflowPuleSchema>;
 
-export const WorkflowQishuiInputsSchema = WorkflowPuleSchema.shape.inputs.pick({ title: true, alternateTitle: true, style: true, lyrics: true })
-  .extend({ inspiration: lyricField.optional() });
+const workflowOutputKey = z.string().trim().min(1).max(200);
+export const WorkflowQishuiInputsSchema = z.strictObject({
+  title: workflowOutputKey.optional(),
+  alternateTitle: workflowOutputKey.optional(),
+  style: workflowOutputKey.optional(),
+  lyrics: workflowOutputKey.optional(),
+  inspiration: workflowOutputKey.optional(),
+});
 export type WorkflowQishuiInputs = z.infer<typeof WorkflowQishuiInputsSchema>;
 export const defaultWorkflowQishuiInputs = { title: "title", alternateTitle: "alternateTitle", inspiration: "style", style: "style", lyrics: "lyrics" } as const satisfies WorkflowQishuiInputs;
+
+export const WorkflowQishuiAiInputsSchema = z.strictObject({
+  titleA: workflowOutputKey.optional(),
+  titleB: workflowOutputKey.optional(),
+  inspiration: z.array(workflowOutputKey).max(64),
+});
+export type WorkflowQishuiAiInputs = z.infer<typeof WorkflowQishuiAiInputsSchema>;
+// Keep AI-writing plans created before source selectors compatible with their original behavior.
+export const defaultWorkflowQishuiAiInputs = {
+  titleA: "title", titleB: "alternateTitle", inspiration: ["style", "lyrics"],
+} as const satisfies WorkflowQishuiAiInputs;
+
+export type WorkflowNodeOutput = { key: string; label: string };
+const lyricNodeOutputLabels = {
+  id: "版本标识", title: "歌名一", alternateTitle: "歌名二", style: "风格描述", lyrics: "歌词",
+  language: "语种", referenceTheme: "参考主题", creativeSummary: "创作摘要", rewriteNumber: "改写轮次",
+  review: "评分结果", reviewIssue: "评分问题",
+} satisfies Record<keyof LyricVersion, string>;
+export const workflowLyricNodeOutputs: readonly WorkflowNodeOutput[] = Object.entries(lyricNodeOutputLabels)
+  .map(([key, label]) => ({ key, label }));
+const doubaoNodeOutputLabels = {
+  title: "歌名一", alternateTitle: "歌名二", style: "风格描述", lyrics: "歌词", blueprints: "参考蓝本",
+} satisfies Record<keyof DoubaoLyricResult, string>;
+export const workflowDoubaoNodeOutputs: readonly WorkflowNodeOutput[] = Object.entries(doubaoNodeOutputLabels)
+  .map(([key, label]) => ({ key, label }));
+
+export function workflowOutputText(outputs: Readonly<Record<string, unknown>> | undefined, key: string | undefined): string {
+  if (!outputs || !key) return "";
+  let value: unknown = outputs;
+  for (const part of key.split(".")) {
+    if (!part || part === "__proto__" || part === "prototype" || part === "constructor" ||
+        !value || typeof value !== "object" || !Object.hasOwn(value, part)) return "";
+    value = (value as Record<string, unknown>)[part];
+  }
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return value.map(entry => workflowOutputText({ value: entry }, "value")).filter(Boolean).join("\n");
+  try { return JSON.stringify(value) ?? ""; } catch { return ""; }
+}
+
+export function resolveQishuiAiSongInputs(input: {
+  outputs?: Readonly<Record<string, unknown>>;
+  customInspiration: string;
+  sources?: WorkflowQishuiAiInputs;
+  manualTitleA?: string;
+  manualTitleB?: string;
+}) {
+  const outputs = input.outputs ?? {};
+  const mapped = (source: string | undefined) => workflowOutputText(outputs, source);
+  const titleA = input.sources?.titleA ? mapped(input.sources.titleA) : input.manualTitleA ?? "";
+  const titleB = input.sources?.titleB ? mapped(input.sources.titleB) : input.manualTitleB ?? "";
+  const inspiration = [input.customInspiration,
+    ...(input.sources?.inspiration ?? []).map(source => mapped(source))]
+    .map(value => value.trim()).filter(Boolean).join("\n\n").slice(0, 50_000);
+  return { titleA: Array.from(titleA).slice(0, 80).join(""), titleB: Array.from(titleB).slice(0, 80).join(""), inspiration };
+}
 
 export function workflowQishuiInputFields(creationMode: QishuiStudioInput["creationMode"],
   instrumental: boolean): readonly (keyof WorkflowQishuiInputs)[] {
@@ -96,7 +161,7 @@ export function workflowPuleInputsComplete(inputs: WorkflowPule["inputs"], instr
   return instrumental ? !inputs.lyrics && !mappedFields.includes("lyrics") : !!inputs.lyrics;
 }
 
-export function withoutWorkflowLyrics<T extends WorkflowPule["inputs"]>(inputs: T): T {
+export function withoutWorkflowLyrics<T extends WorkflowPule["inputs"] | WorkflowQishuiInputs>(inputs: T): T {
   const entries = Object.entries(inputs);
   const instrumental = entries.filter(([field, source]) => field !== "lyrics" && source !== "lyrics");
   return instrumental.length === entries.length ? inputs : Object.fromEntries(instrumental) as T;

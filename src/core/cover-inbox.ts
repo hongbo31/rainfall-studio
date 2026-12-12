@@ -180,6 +180,7 @@ export function planCoverImage(s:Studio,action:string,raw:unknown){
    return;
   }
   return {active,task:{requestId:entry.requestId,profileId:route.profileId,expectedRevision:route.profileRevision,model,
+   ...(active?.next.attemptId?{attemptId:active.next.attemptId}:{}),
    ...(route.modelOverride?{modelId:model}:{}),...(entry.manualGeneration?{manualGeneration:true}:{})}};
  };
  if(action==='list'){

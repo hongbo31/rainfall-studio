@@ -86,6 +86,13 @@ export async function cleanupExpiredDiagnostics(dataRoot:string,now=Date.now()):
   const automation=await pruneExpiredAutomationFailures(root,now);
   report.deleted+=automation.deleted;
   report.failures+=automation.failures;
+  const diagnosticsRoot=path.join(root,'diagnostics'),automationRoot=path.join(diagnosticsRoot,'automation');
+  const stepRoot=path.join(automationRoot,'steps');
+  if(await ownedDirectory(diagnosticsRoot,report)&&await ownedDirectory(automationRoot,report)&&
+    await ownedDirectory(stepRoot,report))for(const entry of await entries(stepRoot,report)){
+    if(!entry.directory&&/^(?:qishui|yourmusic|suno_cn|migu|fanqie|doubao_web|text_api|image_api)--[0-9a-f-]{36}\.jsonl$/iu.test(entry.name))
+      await removeOld(entry.path);
+  }
 
   const production=path.join(root,'production'),fanqie=path.join(production,'fanqie');
   const migu=path.join(production,'migu-publication');

@@ -12,7 +12,7 @@ const { outputFiles } = await build({ stdin: { contents: 'export * from "./src/m
 const { sendQishuiAiSongPrompt, waitForQishuiAiSongPair, openQishuiAiSongEditor,
   splitQishuiAiSongTwoTracks, exportQishuiAiSong, resolveQishuiAiMaterials,
   configureQishuiAiSongMaterials, readQishuiAiSongLyrics,
-  selectQishuiAiSongModel } = await import("data:text/javascript;base64," +
+  selectQishuiAiSongModel, waitForQishuiEditorExportReady } = await import("data:text/javascript;base64," +
   Buffer.from(outputFiles[0].contents).toString("base64"));
 
 async function setup(t, body = "") {
@@ -284,6 +284,8 @@ test("AI 写歌按回复与位置打开指定歌曲，处理保存并打开，�
           confirmation.remove();
           const slider = document.createElement("div");
           slider.dataset.testid = "track-volume-slider";
+          slider.style.cssText = "width:100px;height:12px";
+          slider.onclick = () => { document.body.dataset.trackSelected = "true"; };
           document.body.append(slider);
           const canvas = document.createElement("canvas");
           canvas.width = 100;
@@ -292,7 +294,7 @@ test("AI 写歌按回复与位置打开指定歌曲，处理保存并打开，�
             event.preventDefault();
             const split = document.createElement("div");
             split.setAttribute("role", "menuitem");
-            split.textContent = "音轨分离";
+            split.textContent = "音轨分离 ✦ AI";
             split.onmouseover = () => {
               const two = document.createElement("div");
               two.setAttribute("role", "menuitem");
@@ -301,6 +303,7 @@ test("AI 写歌按回复与位置打开指定歌曲，处理保存并打开，�
                 for (let i = 0; i < 2; i++) {
                   const stem = document.createElement("div");
                   stem.dataset.testid = "track-volume-slider";
+                  stem.style.cssText = "width:100px;height:12px";
                   document.body.append(stem);
                 }
                 split.remove();
@@ -320,14 +323,74 @@ test("AI 写歌按回复与位置打开指定歌曲，处理保存并打开，�
   const candidate = { messageId: "fresh", ordinal: 1, title: "同名歌" };
   await openQishuiAiSongEditor(page, candidate, () => {});
   assert.equal(await page.locator("body").getAttribute("data-selected"), "1");
+  const splitStarted = Date.now();
   await splitQishuiAiSongTwoTracks(page, () => {});
+  assert.equal(await page.locator("body").getAttribute("data-track-selected"), "true");
+  assert.ok(Date.now() - splitStarted >= 2_000);
   assert.equal(await page.getByTestId("track-volume-slider").count(), 3);
   await assert.rejects(() => openQishuiAiSongEditor(page,
     { messageId: "old", ordinal: 0, title: "同名歌" }, () => {}), /QISHUI_AI_CANDIDATE_IDENTITY_CHANGED/);
 });
 
-async function installExportFixture(page, confirmDelayMs = 0) {
-  await page.evaluate(confirmDelayMs => {
+test("带 AI 标记的音轨分离父项无菜单角色时仍能展开并点击 2 轨", async t => {
+  const page = await setup(t);
+  await page.evaluate(() => {
+    const slider = document.createElement("div");
+    slider.dataset.testid = "track-volume-slider";
+    slider.style.cssText = "width:100px;height:12px";
+    const canvas = document.createElement("canvas");
+    canvas.width = 120;
+    canvas.height = 60;
+    canvas.oncontextmenu = event => {
+      event.preventDefault();
+      const menu = document.createElement("div");
+      menu.innerHTML = "<span>音轨分离</span><span>AI</span>";
+      menu.onclick = () => {
+        document.body.dataset.splitMenuClicked = "true";
+        const option = document.createElement("div");
+        option.innerHTML = "<span>2轨（人声+伴奏）</span>";
+        option.onclick = () => {
+          document.body.dataset.twoTracksClicked = "true";
+          menu.remove();
+          option.remove();
+          for (let index = 0; index < 2; index++) {
+            const stem = document.createElement("div");
+            stem.dataset.testid = "track-volume-slider";
+            stem.style.cssText = "width:100px;height:12px";
+            document.body.append(stem);
+          }
+        };
+        menu.onmouseleave = () => option.remove();
+        document.body.append(option);
+      };
+      document.body.append(menu);
+    };
+    document.body.append(slider, canvas);
+  });
+  await splitQishuiAiSongTwoTracks(page, () => {});
+  assert.equal(await page.locator("body").getAttribute("data-split-menu-clicked"), "true");
+  assert.equal(await page.locator("body").getAttribute("data-two-tracks-clicked"), "true");
+  assert.equal(await page.getByTestId("track-volume-slider").count(), 3);
+});
+
+test("2 轨点击未被网页接受时及时报告而不空等十分钟", async t => {
+  const page = await setup(t, '<div data-testid="track-volume-slider" style="width:100px;height:12px"></div>' +
+    '<canvas width="120" height="60"></canvas><div role="menuitem">音轨分离</div>' +
+    '<div>2轨（人声+伴奏）</div>');
+  await assert.rejects(splitQishuiAiSongTwoTracks(page, () => {}),
+    /QISHUI_AI_SPLIT_TWO_TRACKS_NOT_ACCEPTED/);
+});
+
+async function installExportFixture(page, confirmDelayMs = 0, formDelayMs = 0, styleDelayMs = 0,
+  fullLayoutDelayMs = 0, clearTitleOnMode = false, legacyConfirmText = "确认导出") {
+  await page.evaluate(({ confirmDelayMs, formDelayMs, styleDelayMs, fullLayoutDelayMs, clearTitleOnMode, legacyConfirmText }) => {
+    const old = document.createElement("div");
+    old.className = "assistantMessageRow-test";
+    old.dataset.agentMessageId = "prior-export";
+    old.innerHTML = '<div class="projectExportCard-test" aria-label="发布歌名"><button aria-label="更多操作">旧卡片</button></div>' +
+      '<p>已完成思考 《发布歌名》<a href="/console/complete-publish-astra?issuedId=999">历史发行链接</a></p>';
+    old.querySelector("button").onclick = () => { window.oldCardClicked = true; };
+    document.body.append(old);
     const row = document.createElement("div");
     row.className = "assistantMessageRow-test";
     row.dataset.agentMessageId = "export-message";
@@ -344,6 +407,7 @@ async function installExportFixture(page, confirmDelayMs = 0) {
         entry.remove();
         const slider = document.createElement("div");
         slider.dataset.testid = "track-volume-slider";
+        slider.style.cssText = "width:100px;height:12px";
         document.body.append(slider);
         const canvas = document.createElement("canvas");
         canvas.width = 100;
@@ -361,6 +425,7 @@ async function installExportFixture(page, confirmDelayMs = 0) {
               for (let index = 0; index < 2; index++) {
                 const stem = document.createElement("div");
                 stem.dataset.testid = "track-volume-slider";
+                stem.style.cssText = "width:100px;height:12px";
                 document.body.append(stem);
               }
               split.remove();
@@ -378,22 +443,48 @@ async function installExportFixture(page, confirmDelayMs = 0) {
           dialog.setAttribute("role", "dialog");
           dialog.setAttribute("aria-modal", "true");
           dialog.className = "exportModal-test";
-          dialog.innerHTML = '<div class="songNameSection-test"><input type="text"></div>' +
-            '<button value="MixingAIMastering">智能混音</button>' +
-            '<button value="AIMastering">母带</button>' +
-            '<div role="radio" aria-label="标准风格">标准</div>' +
-            '<div role="radio" aria-label="强劲风格">强劲</div>' +
-            '<div role="radio" aria-label="温暖风格">温暖</div>';
+          const addStyles = () => {
+            dialog.insertAdjacentHTML("beforeend", '<div role="radio" aria-label="标准风格">标准</div>' +
+              '<div role="radio" aria-label="强劲风格">强劲</div>' +
+              '<div role="radio" aria-label="温暖风格">温暖</div>');
+            window.exportStyleReadyAt = performance.now();
+            dialog.querySelectorAll('[role="radio"]').forEach(radio => radio.onclick = () => {
+              dialog.querySelectorAll('[role="radio"]').forEach(other => other.setAttribute("aria-checked", "false"));
+              radio.setAttribute("aria-checked", "true");
+            });
+          };
+          const addForm = () => {
+            dialog.insertAdjacentHTML("afterbegin", `<div class="songNameSection-test">${fullLayoutDelayMs ? "<span>歌曲名</span>" : ""}<input type="text"></div>` +
+              `<button value="MixingAIMastering">${fullLayoutDelayMs ? "智能混音 & 母带" : "智能混音"}</button>` +
+              `<button value="AIMastering">${fullLayoutDelayMs ? "智能母带" : "母带"}</button>`);
+            window.exportFormReadyAt = performance.now();
+            if (fullLayoutDelayMs) setTimeout(() => {
+              dialog.insertAdjacentHTML("afterbegin", '<label>开始时间<input type="text" disabled></label>' +
+                '<label>结束时间<input type="text" disabled></label>' +
+                '<label>去除首尾无声片段<input type="checkbox" checked></label>' +
+                '<div>选择模式</div><div>轨道合并</div>');
+              window.exportFullLayoutReadyAt = performance.now();
+            }, fullLayoutDelayMs);
+            dialog.querySelector("input").addEventListener("input", () => {
+              window.exportNameFilledAt = performance.now();
+              if (!confirm.isConnected) window.exportInputBeforeReady = true;
+              if (confirm.isConnected) confirm.disabled = false;
+            });
+            dialog.querySelectorAll('button[value]').forEach(mode => mode.onclick = () => {
+              dialog.querySelectorAll('button[value]').forEach(other => other.setAttribute("aria-pressed", "false"));
+              mode.setAttribute("aria-pressed", "true");
+              if (clearTitleOnMode) dialog.querySelector('.songNameSection-test input').value = '';
+              if (styleDelayMs) setTimeout(addStyles, styleDelayMs);
+            });
+            if (!styleDelayMs) addStyles();
+          };
           const confirm = document.createElement("button");
-          confirm.setAttribute("aria-label", "确认导出");
-          confirm.textContent = "确认导出";
+          confirm.setAttribute("aria-label", fullLayoutDelayMs ? "导出" : "确认导出");
+          confirm.textContent = fullLayoutDelayMs ? "导出" : legacyConfirmText;
           confirm.disabled = confirmDelayMs > 0;
-          dialog.querySelector("input").addEventListener("input", () => {
-            if (!confirm.isConnected) window.exportInputBeforeReady = true;
-            if (confirm.isConnected) confirm.disabled = false;
-          });
           confirm.onclick = () => {
-            const title = dialog.querySelector("input").value;
+            window.exportConfirmClickedAt = performance.now();
+            const title = dialog.querySelector(".songNameSection-test input").value;
             dialog.remove();
             const result = document.createElement("div");
             result.setAttribute("role", "dialog");
@@ -402,27 +493,64 @@ async function installExportFixture(page, confirmDelayMs = 0) {
               <div class="songTitle-test"></div></div>
               <button>下载作品</button><button>发布作品</button>`;
             result.querySelector(".songTitle-test").textContent = title;
-            result.querySelectorAll("button")[0].onclick = () => result.remove();
+            result.querySelectorAll("button")[0].onclick = () => {
+              window.resultClosed = true;
+              result.remove();
+            };
             result.querySelectorAll("button")[1].onclick = () => {
+              window.downloadClicked = true;
               const link = document.createElement("a");
               link.href = URL.createObjectURL(new Blob(["fixture audio"], { type: "audio/mpeg" }));
               link.download = "test.mp3";
               link.click();
             };
             result.querySelectorAll("button")[2].onclick = () => {
-              location.href = "/console/complete-publish?source=agent";
+              window.modalPublishClicked = true;
             };
+            const reply = document.createElement("div");
+            reply.className = "assistantMessageRow-test";
+            reply.dataset.agentMessageId = "current-export";
+            const card = document.createElement("div");
+            card.className = "projectExportCard-test";
+            card.setAttribute("aria-label", title);
+            card.innerHTML = '<button aria-label="更多操作">...</button>';
+            card.querySelector("button").onclick = () => {
+              window.moreClickedAfterClose = window.resultClosed === true;
+              const menu = document.createElement("div");
+              menu.innerHTML = '<span>发行歌曲</span>';
+              menu.onclick = () => {
+                menu.remove();
+                window.issueClicks = (window.issueClicks ?? 0) + 1;
+                const answer = document.createElement("div");
+                answer.className = "assistantMessageRow-test";
+                answer.dataset.agentMessageId = "current-issue";
+                answer.setAttribute("aria-busy", "true");
+                answer.innerHTML = '<p></p><a href="/console/complete-publish-astra?issuedId=222">未完成回复</a>';
+                answer.querySelector("p").textContent = `已完成思考 《${title}》`;
+                document.body.append(answer);
+                setTimeout(() => {
+                  answer.querySelector("p").textContent = `已完成思考 《${title}》还没发行`;
+                  answer.querySelector("a").href = `/console/complete-publish-astra?enter_from=astra&issuedId=${window.issueId || "333"}`;
+                  answer.removeAttribute("aria-busy");
+                }, 950);
+              };
+              document.body.append(menu);
+            };
+            reply.append(card);
+            document.body.append(reply);
             document.body.append(result);
           };
           document.body.append(dialog);
           if (confirmDelayMs) setTimeout(() => dialog.append(confirm), confirmDelayMs);
           else dialog.append(confirm);
+          if (formDelayMs) setTimeout(addForm, formDelayMs);
+          else addForm();
         };
         document.body.append(publish);
       };
       document.body.append(entry);
     };
-  }, confirmDelayMs);
+  }, { confirmDelayMs, formDelayMs, styleDelayMs, fullLayoutDelayMs, clearTitleOnMode, legacyConfirmText });
 }
 
 test("AI 写歌等待确认导出按钮就绪后才填写歌名", { timeout: 30_000 }, async t => {
@@ -435,19 +563,79 @@ test("AI 写歌等待确认导出按钮就绪后才填写歌名", { timeout: 30_
   await fs.rm(result.file, { force: true });
 });
 
+test("AI 写歌等待导出表单和选中模式后的风格分步加载", { timeout: 30_000 }, async t => {
+  const page = await setup(t);
+  await installExportFixture(page, 0, 1_600, 1_200);
+  const result = await exportQishuiAiSong(page, { messageId: "export-message", ordinal: 0, title: "源歌曲" },
+    { title: "慢网歌名", exportMode: "mixing-mastering", masteringStyle: "warm", destination: "download" }, () => {});
+  const observed = await page.evaluate(() => ({ form: window.exportFormReadyAt, name: window.exportNameFilledAt,
+    style: window.exportStyleReadyAt, confirm: window.exportConfirmClickedAt }));
+  assert.ok(observed.name >= observed.form);
+  assert.ok(observed.confirm >= observed.style);
+  assert.equal(await fs.readFile(result.file, "utf8"), "fixture audio");
+  await fs.rm(result.file, { force: true });
+});
+
+test("AI 写歌新版导出窗口等时间输入与模式选项完整挂载后才写歌名", { timeout: 30_000 }, async t => {
+  const page = await setup(t);
+  await installExportFixture(page, 0, 400, 400, 1_600);
+  const result = await exportQishuiAiSong(page, { messageId: "export-message", ordinal: 0, title: "源歌曲" },
+    { title: "完整窗口歌名", exportMode: "ai-mastering", masteringStyle: "standard", destination: "download" }, () => {});
+  const observed = await page.evaluate(() => ({ layout: window.exportFullLayoutReadyAt,
+    name: window.exportNameFilledAt, confirm: window.exportConfirmClickedAt }));
+  assert.ok(observed.name >= observed.layout);
+  assert.ok(observed.confirm >= observed.name);
+  await fs.rm(result.file, { force: true });
+});
+
+test("AI 写歌模式切换重绘清空歌名时重新填入后导出", { timeout: 30_000 }, async t => {
+  const page = await setup(t);
+  await installExportFixture(page, 0, 0, 0, 0, true);
+  const result = await exportQishuiAiSong(page, { messageId: "export-message", ordinal: 0, title: "源歌曲" },
+    { title: "重绘后歌名", exportMode: "mixing-mastering", masteringStyle: "warm", destination: "download" }, () => {});
+  assert.equal(await fs.readFile(result.file, "utf8"), "fixture audio");
+  await fs.rm(result.file, { force: true });
+});
+
+test("AI 写歌旧确认导出按钮文字变成导出时仍兼容旧表单", { timeout: 30_000 }, async t => {
+  const page = await setup(t);
+  await installExportFixture(page, 0, 0, 0, 0, false, "导出");
+  const result = await exportQishuiAiSong(page, { messageId: "export-message", ordinal: 0, title: "源歌曲" },
+    { title: "兼容歌名", exportMode: "ai-mastering", masteringStyle: "standard", destination: "download" }, () => {});
+  assert.equal(await fs.readFile(result.file, "utf8"), "fixture audio");
+  await fs.rm(result.file, { force: true });
+});
+
 test("AI 写歌导出后保存临时音频，供其他平台归档", async t => {
   const page = await setup(t);
   await installExportFixture(page);
   const result = await exportQishuiAiSong(page, { messageId: "export-message", ordinal: 0, title: "源歌曲" },
     { title: "发布歌名", exportMode: "mixing-mastering", masteringStyle: "standard", destination: "download" }, () => {});
   assert.equal((await fs.readFile(result.file, "utf8")), "fixture audio");
+  assert.deepEqual(await page.evaluate(() => [window.downloadClicked, window.issueClicks ?? 0, !!window.modalPublishClicked]),
+    [true, 0, false]);
   await fs.rm(result.file, { force: true });
 });
 
-test("AI 写歌导出后仅取得汽水发布入口，不提交正式发布", async t => {
+test("汽水导出关闭成功窗口，从本次作品更多菜单等新回复取得动态发行链接", { timeout: 30_000 }, async t => {
   const page = await setup(t);
   await installExportFixture(page);
+  const issueId = String(Date.now());
+  await page.evaluate(value => { window.issueId = value; }, issueId);
   const result = await exportQishuiAiSong(page, { messageId: "export-message", ordinal: 0, title: "源歌曲" },
     { title: "发布歌名", exportMode: "ai-mastering", masteringStyle: "warm", destination: "qishui" }, () => {});
-  assert.equal(result.releaseUrl, "https://music.douyin.com/console/complete-publish?source=agent");
+  assert.equal(result.releaseUrl, `https://music.douyin.com/console/complete-publish-astra?enter_from=astra&issuedId=${issueId}`);
+  assert.deepEqual(await page.evaluate(() => [window.moreClickedAfterClose, window.issueClicks, !!window.oldCardClicked,
+    !!window.downloadClicked, !!window.modalPublishClicked]), [true, 1, false, false, false]);
+  assert.equal(page.url(), "https://music.douyin.com/studio");
+});
+
+test("导出进度到 100% 仍需等待弹窗下载按钮，超时明确提示", async t => {
+  const page = await setup(t, '<div role="dialog" aria-modal="true"><h2>导出</h2>' +
+    '<span>100%</span><p>为你导出中，即将完成</p></div><button>下载作品</button>');
+  let progressCount = 0;
+  await assert.rejects(waitForQishuiEditorExportReady(page, "发布歌名", () => {}, {
+    timeoutMs: 950, onProgress: () => { progressCount++; },
+  }), { message: "QISHUI_EXPORT_RESULT_TIMEOUT" });
+  assert.equal(progressCount, 1);
 });

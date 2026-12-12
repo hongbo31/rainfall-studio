@@ -1,0 +1,4 @@
+{"at":"2026-12-12T01:52:08.114Z","platform":"qishui","requestId":"a78336a0-14f9-4d5b-b00f-76955df67c96","step":"filling-creation","phase":"begin","operation":"stage"}
+{"at":"2026-12-12T01:52:08.114Z","platform":"qishui","requestId":"a78336a0-14f9-4d5b-b00f-76955df67c96","step":"QISHUI_STUDIO_CREATION_READY_TIMEOUT","phase":"begin","operation":"wait","target":"QISHUI_STUDIO_CREATION_READY_TIMEOUT","timeoutMs":25000}
+{"at":"2026-12-12T01:52:08.209Z","platform":"qishui","requestId":"a78336a0-14f9-4d5b-b00f-76955df67c96","step":"QISHUI_STUDIO_CREATION_READY_TIMEOUT","phase":"error","operation":"wait","target":"QISHUI_STUDIO_CREATION_READY_TIMEOUT","timeoutMs":25000,"elapsedMs":94,"code":"ERROR_UNCLASSIFIED","reason":"原因未知"}
+{"at":"2026-12-12T01:52:08.210Z","platform":"qishui","requestId":"a78336a0-14f9-4d5b-b00f-76955df67c96","step":"filling-creation","phase":"error","operation":"stage","code":"QISHUI_STUDIO_STOPPED","reason":"操作已停止"}

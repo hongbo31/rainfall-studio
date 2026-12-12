@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ProviderTextJobSchema, ProviderTextRequestSchema, type ProviderTextResult } from "../shared/provider-text";
 import type { ApiCredentials } from "./api-credentials";
 import type { PerformanceEvent } from "./performance-telemetry";
+import { markBrowserStage, recordBrowserStep, traceBrowserOperation, withBrowserStepLog } from "./browser-step-log";
 
 type Options = {
   credentials: Pick<ApiCredentials, "withProviderTextAdapter" | "apiCredentialStatus">;
@@ -11,6 +12,7 @@ type Options = {
   generation?: () => number;
   queue?: "lyricWriting";
   recordTiming?: (event: PerformanceEvent) => void;
+  stepLogRoot?: string;
 };
 const { id, profileId, profileRevision, state, stopRequested } = ProviderTextJobSchema.shape;
 const queueItem = z.object({ id, profileId, profileRevision, state, stopRequested, readyAt: z.string().optional() });
@@ -37,15 +39,21 @@ export function createProviderTextBroker(options: Options) {
     const traceId = recordTiming ? randomUUID() : undefined;
     try {
       guard();
-      const status = await options.credentials.apiCredentialStatus({ profileId: job.profileId });
+      markBrowserStage("credential-check");
+      const status = await traceBrowserOperation("wait", "credential-check", "text-credential-status", undefined,
+        () => options.credentials.apiCredentialStatus({ profileId: job.profileId }));
       guard();
       if (!status.configured) {
-        await rpc("note", { id: job.id, reason: status.state === "unavailable" ? "SECURE_STORAGE_UNAVAILABLE" : "CREDENTIAL_REQUIRED" });
+        const reason = status.state === "unavailable" ? "SECURE_STORAGE_UNAVAILABLE" : "CREDENTIAL_REQUIRED";
+        await recordBrowserStep("stage", "error", "credential-check", { code: reason });
+        await rpc("note", { id: job.id, reason });
         return false;
       }
       return await options.credentials.withProviderTextAdapter({ profileId: job.profileId, expectedRevision: job.profileRevision }, async adapter => {
         guard();
-        const claim = await rpc("claim", { id: job.id }, traceId);
+        markBrowserStage("claim-provider-request");
+        const claim = await traceBrowserOperation("wait", "claim-provider-request", "text-job-claim", undefined,
+          () => rpc("claim", { id: job.id }, traceId));
         const request = ProviderTextRequestSchema.parse(claim.request);
         guard();
         const claimedAt = performance.now();
@@ -59,7 +67,9 @@ export function createProviderTextBroker(options: Options) {
         let dispatchedAt: number | undefined;
         let result: ProviderTextResult;
         try {
-          result = await adapter.invoke(request, async () => {
+          markBrowserStage("provider-request");
+          result = await traceBrowserOperation("wait", "provider-request", `text-provider-${request.phase}`, undefined,
+            () => adapter.invoke(request, async () => {
             guard();
             const current = await rpc("context", { id: job.id }, traceId);
             guard();
@@ -71,7 +81,7 @@ export function createProviderTextBroker(options: Options) {
             report("dispatch", dispatchedAt - claimedAt);
           }), recordTiming && ((phase,elapsedMs) => {
             report(phase,elapsedMs);
-          }));
+          })));
         } catch {
           result = { operationId: request.operationId, providerId: request.providerId, requestedModelId: request.modelId,
             status: "unknown", providerRequestId: null, providerModel: null, finishReason: null,
@@ -81,7 +91,11 @@ export function createProviderTextBroker(options: Options) {
         const settledAt = performance.now();
         if (dispatchedAt !== undefined) report(result.httpStatus === null ? "unconfirmed" : "response", settledAt - dispatchedAt);
         else if (result.status === "confirmed_unsent") report("unsent", settledAt - claimedAt);
-        await rpc("record", { id: job.id, operationId: request.operationId, result }, traceId);
+        if (result.status !== "complete") await recordBrowserStep("stage", "error", "provider-response", {
+          code: result.reason ?? (result.status === "unknown" ? "TEXT_OUTCOME_UNKNOWN" : "TEXT_RESPONSE_INVALID") });
+        markBrowserStage("record-provider-result");
+        await traceBrowserOperation("wait", "record-provider-result", "text-result-persist", undefined,
+          () => rpc("record", { id: job.id, operationId: request.operationId, result }, traceId));
         return true;
       }, guard);
     } catch (error) {
@@ -90,6 +104,7 @@ export function createProviderTextBroker(options: Options) {
       if (queue === "lyricWriting" && message === "LYRIC_STATE_NOT_READY") return false;
       const reason = ["CREDENTIAL_REQUIRED", "SECURE_STORAGE_UNAVAILABLE", "TEXT_TRANSPORT_UNAVAILABLE",
         "TEXT_PROFILE_OR_PRICE_REQUIRED", "REVISION_CONFLICT"].includes(message) ? message : "TEXT_CONFIGURATION_UNAVAILABLE";
+      await recordBrowserStep("stage", "error", "text-api-execution", { code: reason });
       await rpc("note", { id: job.id, reason });
       return false;
     }
@@ -118,7 +133,10 @@ export function createProviderTextBroker(options: Options) {
           break;
         }
         activeLyricJobs.add(job.id);
-        started.push(processJob(job, guard).finally(() => {
+        const execute = () => processJob(job, guard);
+        started.push((options.stepLogRoot
+          ? withBrowserStepLog(options.stepLogRoot, "text_api", job.id, execute)
+          : execute()).finally(() => {
           activeLyricJobs.delete(job.id);
           resumeLyricWake();
         }));

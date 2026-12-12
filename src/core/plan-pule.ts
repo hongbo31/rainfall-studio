@@ -570,7 +570,7 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
         throw Error('MUSIC_OUTCOME_UNKNOWN');
       if(scope.stage==='music_assets'&&attempt.state==='dispatching')
         attempt=service.record({attemptId:attempt.id,status:'waiting',reason:'MUSIC_ASSETS_CHECKING'});
-      return {...scope,attemptId:attempt.id,prompt:task.brief.prompt,receipt:task.receipt,draft:task.draft,custom:task.custom,retention:task.retention,
+      return {...scope,attemptId:attempt.id,attemptCreatedAt:attempt.createdAt,prompt:task.brief.prompt,receipt:task.receipt,draft:task.draft,custom:task.custom,retention:task.retention,
         ...(task.browser?{browser:task.browser}:{}),
         profileId:task.profileId,profileRevision:task.profileRevision,modelId:task.modelId};
     });

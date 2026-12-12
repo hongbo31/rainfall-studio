@@ -6,6 +6,7 @@ import {platformImageFailure} from '../shared/platform-image';
 
 type ImageTask = {
   requestId: string;
+  attemptId?: string;
   profileId: string;
   expectedRevision: number;
   modelId?: string;
@@ -69,6 +70,12 @@ export function createPlanCoverImageRunner(options:{
   generation:()=>number;
 }){
   let busy=false;
+  const log=async(attemptId:string|undefined,action:string,target:string,outcome:'started'|'succeeded'|'failed',
+    durationMs?:number,reason?:string)=>{
+    if(!attemptId)return;
+    await options.rpc('internal.planCenter.stepLog',{attemptId,action,target,outcome,
+      ...(durationMs===undefined?{}:{durationMs}),...(reason?{reason}:{})}).catch(()=>undefined);
+  };
   async function rpc(action:string,input:unknown={}){
     const result=await options.rpc('internal.planCoverImage.'+action,input);
     if(!result.ok)throw Error(result.error?.code??'IMAGE_OPERATION_FAILED');
@@ -83,24 +90,31 @@ export function createPlanCoverImageRunner(options:{
       const guard=()=>{if(!current())throw Error('WORKSPACE_CHANGED');};
       try{
         const tasks:ImageTask[]=await rpc('list');
-        for(const {requestId,profileId,expectedRevision,modelId,manualGeneration} of tasks){
+        for(const {requestId,attemptId,profileId,expectedRevision,modelId,manualGeneration} of tasks){
           guard();
           const scope={requestId};
           let dispatched=false;
           let fallback: {reason:string;unknown:boolean}|undefined;
           try{
+            const statusStarted=performance.now();
+            await log(attemptId,'等待','封面服务凭据', 'started');
             const status=await options.credentials.apiCredentialStatus({profileId});
+            await log(attemptId,'等待','封面服务凭据', 'succeeded',Math.round(performance.now()-statusStarted));
             guard();
             if(!status.configured)throw Error(status.failureCode??'CREDENTIAL_REQUIRED');
             const task=await rpc('prepare',scope);
             let cover:Buffer;
             try{
+              const generationStarted=performance.now();
+              await log(attemptId,'等待','封面生成服务','started');
               const bytes=await options.credentials.generatePlanCover({profileId,expectedRevision,...(modelId?{modelId}:{})},task.prompt,async()=>{
                 guard();
                 await rpc('dispatch',scope);
+                await log(attemptId,'提交','封面生成服务','succeeded');
                 dispatched=true;
                 guard();
               },guard,task.coverResolution);
+              await log(attemptId,'等待','封面生成服务','succeeded',Math.round(performance.now()-generationStarted));
               guard();
               cover=await resizeCover(bytes,task.coverResolution).catch(error=>{
                 if(error instanceof Error&&error.message==='IMAGE_DIMENSIONS')throw error;
@@ -122,6 +136,7 @@ export function createPlanCoverImageRunner(options:{
             if(!manualGeneration&&!dispatched&&['COVER_IMPORT_PENDING','COVER_SCOPE_MISMATCH'].includes(code))continue;
             const reason=fallback?.reason??code;
             const unknown=fallback?.unknown??(dispatched&&!/^IMAGE_HTTP_4\d\d$/.test(reason));
+            await log(attemptId,'封面生成异常','封面生成服务','failed',undefined,reason);
             await rpc('failure',{...scope,unknown,reason});
             if(dispatched)return;
           }

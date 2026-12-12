@@ -12,8 +12,8 @@ import { DoubaoLyricOptionsSchema } from './doubao-lyrics';
 import { isDoubaoLyricWorkflow } from './plan-workflow-graph';
 import { PlatformTargetSchema, platformTargets } from './platform-config';
 import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPlatform, PlanWorkflowGraphSchema, qishuiStudioUsesLyrics, workflowPublicationPlatforms } from './plan-workflow-graph';
-import { WorkflowBrowserMusicSchema, WorkflowPuleSchema, WorkflowQishuiInputsSchema } from './plan-workflow-fields';
-import { qishuiStudioSchemas, QishuiStudioSettingsSchema } from './qishui';
+import { WorkflowBrowserMusicSchema, WorkflowPuleSchema, WorkflowQishuiAiInputsSchema, WorkflowQishuiInputsSchema, defaultWorkflowQishuiAiInputs } from './plan-workflow-fields';
+import { QishuiAiSongSchema, qishuiStudioSchemas, QishuiStudioSettingsSchema } from './qishui';
 export { PlanWorkflowGraphSchema, connectedPlanWorkflowGraph, type PlanWorkflowGraph } from './plan-workflow-graph';
 
 const id = z.string().trim().min(1).max(500);
@@ -52,11 +52,24 @@ const workflowPublicationSchema = z.strictObject({
 export type PlanWorkflowPublicationTarget = z.infer<typeof workflowPublicationSchema>;
 export const QishuiStudioPlanFieldsSchema = qishuiStudioSchemas['qishui.studio.start']
   .omit({ accountId: true, requestId: true })
-  .extend({ promptTemplateId: z.uuid().optional(), styleTemplateId: z.uuid().optional(),
+  .safeExtend({ aiSong: QishuiAiSongSchema.safeExtend({ inspiration: z.string().trim().max(50_000) }).optional(),
+    aiInputs: WorkflowQishuiAiInputsSchema.optional(),
+    promptTemplateId: z.uuid().optional(), styleTemplateId: z.uuid().optional(),
     inputs: WorkflowQishuiInputsSchema.optional(),
     autoAuthorize: z.boolean().optional(), // Legacy plans may still contain the retired switch.
   })
-  .refine(input => !(input.styleTemplateId && input.promptTemplateId), "QISHUI_STUDIO_PLAN_INPUT_INVALID");
+  .superRefine((input, ctx) => {
+    if (input.styleTemplateId && input.promptTemplateId)
+      ctx.addIssue({ code: "custom", message: "QISHUI_STUDIO_PLAN_INPUT_INVALID" });
+    if (input.aiInputs && input.writingMode !== "ai")
+      ctx.addIssue({ code: "custom", path: ["aiInputs"], message: "QISHUI_STUDIO_PLAN_INPUT_INVALID" });
+    if (input.writingMode !== "ai") return;
+    const sources = input.aiInputs ?? defaultWorkflowQishuiAiInputs;
+    if (!input.aiSong || !input.titleA?.trim() && !sources.titleA ||
+        !input.titleB?.trim() && !sources.titleB ||
+        !input.aiSong.inspiration.trim() && !sources.inspiration.length)
+      ctx.addIssue({ code: "custom", message: "QISHUI_STUDIO_PLAN_INPUT_INVALID" });
+  });
 export const QishuiStudioPlanSnapshotSchema = QishuiStudioSettingsSchema.extend({
   styleTemplateName: z.string().optional(),
   prompt: z.strictObject({ id: z.uuid(), revision, name: z.string(), content: z.string() }).nullable(),
@@ -192,6 +205,15 @@ export const PlanCenterStageSchema = z.enum(['dot','text_generate','text_score',
 export type PlanCenterStage = z.infer<typeof PlanCenterStageSchema>;
 export const PlanCenterClaimSchema = z.strictObject({runId:id,itemId:id,stage:PlanCenterStageSchema,requestHash:z.string().regex(/^[a-f0-9]{64}$/).optional()});
 export const PlanCenterRecordSchema = z.strictObject({attemptId:id,status:z.enum(['succeeded','failed','unknown','waiting']),externalTaskId:id.optional(),evidenceId:id.optional(),result:record.optional(),reason:z.string().max(2000).optional()});
+export const PlanCenterStepLogSchema = z.strictObject({
+  at:stamp,action:z.string().trim().min(1).max(120),target:z.string().trim().max(200).optional(),
+  durationMs:z.number().int().min(0).optional(),
+  outcome:z.enum(['started','succeeded','failed','waiting','unknown','stopped']),
+  reason:z.string().trim().max(1000).optional(),sourceId:z.string().trim().min(1).max(128).optional(),
+});
+export const PlanCenterStepLogAppendSchema = PlanCenterStepLogSchema.omit({at:true}).extend({attemptId:id});
+export const PlanCenterStepLogsAppendSchema = z.strictObject({attemptId:id,logs:z.array(PlanCenterStepLogSchema).max(500)});
+export type PlanCenterStepLog = z.infer<typeof PlanCenterStepLogSchema>;
 export const PlanCenterReconcileSchema = z.strictObject({attemptId:id,status:z.enum(['succeeded','failed','not_found','pending']),evidenceId:id,result:record.optional(),externalTaskId:id.optional(),reason:z.string().max(2000).optional(),source:z.enum(['user','system','provider']).default('system'),actor:id.optional()});
 export const PlanCenterManualObservationSchema = z.strictObject({attemptId:id,status:z.enum(['succeeded','failed','not_found','pending']),reason:z.string().trim().min(1).max(2000)});
 export const PlanCenterRetrySchema = z.strictObject({attemptId:id});
@@ -216,13 +238,13 @@ export const PlanCenterItemSchema = z.strictObject({id,runId:id,planId:id,ordina
 export type PlanCenterItem = z.infer<typeof PlanCenterItemSchema>;
 export const PlanCenterReconcileObservationSchema = z.strictObject({status:z.enum(['succeeded','failed','not_found','pending']),evidenceId:id,source:z.enum(['user','system','provider']),actor:id.optional(),observedAt:stamp,reason:z.string().max(2000).optional()});
 export type PlanCenterReconcileObservation = z.infer<typeof PlanCenterReconcileObservationSchema>;
-export const PlanCenterStageAttemptSchema = z.strictObject({id,runId:id,itemId:id,stage:PlanCenterStageSchema,ordinal:z.number().int().positive(),idempotencyKey:id,requestHash:id,state:z.enum(['dispatching','waiting','unknown','succeeded','failed','not_found']),externalTaskId:id.optional(),evidenceId:id.optional(),result:record.optional(),reason:z.string().optional(),observations:z.array(PlanCenterReconcileObservationSchema).optional(),supersededByRunId:id.optional(),createdAt:stamp,updatedAt:stamp});
+export const PlanCenterStageAttemptSchema = z.strictObject({id,runId:id,itemId:id,stage:PlanCenterStageSchema,ordinal:z.number().int().positive(),idempotencyKey:id,requestHash:id,state:z.enum(['dispatching','waiting','unknown','succeeded','failed','not_found']),externalTaskId:id.optional(),evidenceId:id.optional(),result:record.optional(),reason:z.string().optional(),observations:z.array(PlanCenterReconcileObservationSchema).optional(),stepLogs:z.array(PlanCenterStepLogSchema).max(2000).optional(),supersededByRunId:id.optional(),createdAt:stamp,updatedAt:stamp});
 export type PlanCenterStageAttempt = z.infer<typeof PlanCenterStageAttemptSchema>;
-export const PlanCenterPublishAttemptSchema = z.strictObject({id,runId:id,itemId:id,platform:id,accountId:id,bindingId:id,ordinal:z.number().int().positive(),idempotencyKey:id,requestHash:id,state:z.enum(['dispatching','submitted','reviewing','published','rejected','unknown','failed']),externalId:id.optional(),evidenceId:id.optional(),reason:z.string().optional(),createdAt:stamp,updatedAt:stamp});
+export const PlanCenterPublishAttemptSchema = z.strictObject({id,runId:id,itemId:id,platform:id,accountId:id,bindingId:id,ordinal:z.number().int().positive(),idempotencyKey:id,requestHash:id,state:z.enum(['dispatching','submitted','reviewing','published','rejected','unknown','failed']),externalId:id.optional(),evidenceId:id.optional(),reason:z.string().optional(),stepLogs:z.array(PlanCenterStepLogSchema).max(2000).optional(),createdAt:stamp,updatedAt:stamp});
 export type PlanCenterPublishAttempt = z.infer<typeof PlanCenterPublishAttemptSchema>;
 export const PlanCenterOccurrenceSchema = z.strictObject({id,planId:id,occurrenceKey:id,intendedAt:stamp,localDate:z.string(),status:z.enum(['claimed','skipped']),runId:id.optional(),reason:z.string().optional(),createdAt:stamp});
 export type PlanCenterOccurrence = z.infer<typeof PlanCenterOccurrenceSchema>;
-export const PlanCenterAlbumBindingSchema = z.strictObject({id,planId:id,createdByRunId:id.optional(),platform:id,accountId:id,selectionHash:id,selection:PlanCenterAlbumSelectionSchema,state:z.enum(['dispatching','unknown','bound','failed']),albumId:id.optional(),evidenceId:id.optional(),reason:z.string().optional(),createdAt:stamp,updatedAt:stamp});
+export const PlanCenterAlbumBindingSchema = z.strictObject({id,planId:id,createdByRunId:id.optional(),platform:id,accountId:id,selectionHash:id,selection:PlanCenterAlbumSelectionSchema,state:z.enum(['dispatching','unknown','bound','failed']),albumId:id.optional(),evidenceId:id.optional(),reason:z.string().optional(),stepLogs:z.array(PlanCenterStepLogSchema).max(2000).optional(),createdAt:stamp,updatedAt:stamp});
 export type PlanCenterAlbumBinding = z.infer<typeof PlanCenterAlbumBindingSchema>;
 export type PlanCenterMigration = {id:string;state:'applied'|'rolled_back';createdAt:string;entries:Array<{kind:'plans'|'dailyPlans'|'production-flow';sourceId:string;planId:string;original:Record<string,any>;ownedHash:string;planHash:string;ownerHash:string;history:Record<string,any>}>};
 export const PlanCenterMigrationSchema = z.strictObject({id,state:z.enum(['applied','rolled_back']),createdAt:stamp,entries:z.array(z.strictObject({kind:z.enum(['plans','dailyPlans','production-flow']),sourceId:id,planId:id,original:record,ownedHash:z.string().regex(/^[a-f0-9]{64}$/),planHash:z.string().regex(/^[a-f0-9]{64}$/),ownerHash:z.string().regex(/^[a-f0-9]{64}$/),history:record}))});
@@ -279,6 +301,7 @@ export type PlanCenterHistoryPage = {
 };
 export type PlanCenterRunDetail = Pick<PlanCenterList, 'items' | 'stageAttempts' | 'publishAttempts'> & {
   run: PlanCenterRun;
+  albumBindings?: PlanCenterAlbumBinding[];
   executionNumber?: number;
   execution: Record<string, any>;
   fanqieCleanup?: 'pending' | 'queued' | 'recycled';

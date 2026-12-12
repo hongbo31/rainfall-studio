@@ -1,6 +1,7 @@
 import {assertFanqieCatalogUrl, FanqieCatalogRowError, parseFanqieCatalog, parseFanqieWorkIdentity,
   readFanqieWorkStatus, type FanqieCatalog} from '../../shared/fanqie-catalog';
 import type {Locator,Page} from 'playwright-core';
+import {traceBrowserOperation} from '../browser-step-log';
 export * from '../../shared/fanqie-catalog';
 type CatalogLocator = {
   evaluate<T>(fn: (el: Element) => T): Promise<T>;
@@ -82,12 +83,14 @@ export async function readFanqieCatalogPages(page:Page, guard:()=>void, untilId?
   const next=pager.getByRole('listitem',{name:'下一页',exact:true})
     .and(pager.locator('.arco-pagination-item-next:not(.arco-pagination-item-disabled)')).filter({visible:true});
   for(let number=1;seen.size<first.total&&(!untilId||!seen.has(untilId));number++){
-    await current.waitFor({state:'visible',timeout:5000});
+    await traceBrowserOperation('wait','fanqie-catalog-page-ready','catalog-current-page',5000,
+      ()=>current.waitFor({state:'visible',timeout:5000}));
     if(await current.count()!==1||Number((await current.innerText()).trim())!==number||
        await next.count()!==1||!(await next.isEnabled()))break;
     guard();
     if(page.url()!==first.url)throw Error('FANQIE_CATALOG_PAGE_CHANGED');
-    await next.click({timeout:5000});
+    await traceBrowserOperation('click','fanqie-catalog-next','catalog-next-page',5000,
+      ()=>next.click({timeout:5000}));
     const deadline=Date.now()+15000;
     let advanced=false;
     while(Date.now()<deadline){

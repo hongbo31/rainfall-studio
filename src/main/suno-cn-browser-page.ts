@@ -8,10 +8,11 @@ import type { PulePageHooks, PulePageInput } from "./pule-browser-page";
 import { browserConnectionFailure, navigatePlatformPage } from "./browser-navigation";
 import type { SunoWavDiagnostic } from "../shared/automation-browser";
 import { sizeOpenedBrowserPage } from "./browser-window";
+import { traceBrowserOperation } from "./browser-step-log";
 
 // WAV preparation can remain pending on the provider after generation has completed.
 // Keep it separate from generation time and allow callers to override it per execution.
-const timeouts = { control: 15_000, existingGeneration: 5 * 60_000, generation: 20 * 60_000, lyricPreflight: 20_000, prepare: 15 * 60_000, download: 5 * 60_000, downloadStart: 30_000, poll: 750 };
+const timeouts = { control: 15_000, existingGeneration: 5 * 60_000, generation: 20 * 60_000, lyricPreflight: 20_000, prepare: 15 * 60_000, download: 5 * 60_000, downloadStart: 30_000, menuOpen: 1000, poll: 750 };
 const listSelector = ".create-list-panel";
 const titleSelector = ".song-title";
 const createdAtSelector = ".song-meta";
@@ -30,19 +31,35 @@ const sunoVersions = ["A", "B"] as const;
 const providerRetryDelays = [30_000, 60_000, 120_000] as const;
 const visible = (locator: Locator) => locator.filter({ visible: true });
 
+async function scrollOpenSongMenu(menu: Locator) {
+  return menu.evaluateAll(menus => {
+    for (const menu of menus) {
+      if (!(menu instanceof HTMLElement) || !menu.getClientRects().length) continue;
+      const candidates = [menu, ...menu.querySelectorAll<HTMLElement>("*")];
+      for (const element of candidates) {
+        if (element.scrollHeight <= element.clientHeight + 1 || !element.getClientRects().length) continue;
+        const previous = element.scrollTop;
+        element.scrollTop = Math.min(element.scrollHeight, previous + Math.max(80, element.clientHeight * 0.8));
+        if (element.scrollTop > previous) return true;
+      }
+    }
+    return false;
+  });
+}
+
 async function moreControl(row: ElementHandle) {
   return await row.$(moreSelector) ?? await row.$(moreTextSelector);
 }
 
-async function wavMenuActionReady(action: ElementHandle) {
+async function wavMenuActionReady(action: Locator, timeout: number) {
   return action.evaluate((node, label) => {
-    if (!node.isConnected || !(node instanceof HTMLElement) || !new RegExp(label, "iu").test(node.innerText)) return false;
+    if (!(node instanceof HTMLElement) || !new RegExp(label, "iu").test(node.innerText)) return false;
     const unavailable = ':disabled, [inert], [aria-disabled="true"], [aria-busy="true"], ' +
       '[data-disabled]:not([data-disabled="false"]), [data-loading="true"], [data-state="loading"]';
     if (node.closest(unavailable)) return false;
     const style = getComputedStyle(node);
     return node.getClientRects().length > 0 && style.visibility === "visible" && style.pointerEvents !== "none";
-  }, wavMenuLabel.source);
+  }, wavMenuLabel.source, { timeout });
 }
 
 /** Observe requests during WAV preparation without recording request contents or changing routing. */
@@ -415,6 +432,7 @@ export async function runSunoCnBrowser(page: Page, input: PulePageInput, hooks: 
     pendingVersions: new Set(versions),
     attempts: {},
     menuRefreshes: 0,
+    renamePending: !options.resumeRows,
   };
   let active = page;
   let reopening = false;
@@ -475,7 +493,7 @@ export async function runSunoCnBrowser(page: Page, input: PulePageInput, hooks: 
 async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: PulePageHooks,
   options: SunoBrowserOptions, downloadState: SunoDownloadState, reopening: boolean) {
   const { resumeRows } = downloadState;
-  const { control: configuredControl, existingGeneration, generation, lyricPreflight, prepare, download, downloadStart, poll } = { ...timeouts, ...options };
+  const { control: configuredControl, existingGeneration, generation, lyricPreflight, prepare, download, downloadStart, menuOpen, poll } = { ...timeouts, ...options };
   const pendingWave = downloadState.pageVersion && downloadState.attempts[downloadState.pageVersion];
   const controlBudget = () => pendingWave && reopening
     ? Math.max(1, Math.min(configuredControl, Math.ceil(pendingWave.deadline - performance.now()))) : configuredControl;
@@ -545,8 +563,10 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       const namedClose = visible(panel.getByRole("button", { name: /^(?:关闭此对话框|关闭弹窗|关闭|close|[×✕])$/iu }));
       const close = await namedClose.count() ? namedClose
         : visible(panel.locator("button.el-dialog__headerbtn, button.dialog-close, button.close-btn"));
-      await close.click({ timeout: controlBudget() });
-      await panel.waitFor({ state: "hidden", timeout: controlBudget() });
+      await traceBrowserOperation("click", "dismiss-promotion", "promotion-close-button", controlBudget(),
+        () => close.click({ timeout: controlBudget() }));
+      await traceBrowserOperation("wait", "dismiss-promotion", "promotion-panel-hidden", controlBudget(),
+        () => panel.waitFor({ state: "hidden", timeout: controlBudget() }));
     } catch (error) {
       await guard();
       if (await panel.count()) throw controlFailure("PROMO", error);
@@ -554,10 +574,11 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     await guard();
     return true;
   };
-  const click = async (locator: Locator) => {
+  const click = async (locator: Locator, target = "suno-control") => {
     await guard();
     await dismissActivityVoucher();
-    await visible(locator).click({ timeout: control });
+    await traceBrowserOperation("click", target, target, control,
+      () => visible(locator).click({ timeout: control }));
   };
   const login = visible(page.getByRole("button", { name: "登录", exact: true }));
   const signedIn = async (restoring = false) => {
@@ -588,12 +609,12 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
   const model = page.locator(".create-model .current-model");
   await hooks.step("form");
   const form = page.locator(".c-suno");
-  const legacyList = page.locator(listSelector);
+  const listByClass = page.locator(listSelector);
   const anchoredList = page.locator(`xpath=${songsPanelXPath}`);
   const anchoredCount = await anchoredList.count();
-  const useLegacyList = await legacyList.locator(itemSelector).count() > 0 || anchoredCount === 0;
-  if (!useLegacyList && anchoredCount !== 1) throw Error("SUNO_CN_LIST_AMBIGUOUS");
-  const list = useLegacyList ? legacyList : anchoredList;
+  const useClassBasedList = await listByClass.locator(itemSelector).count() > 0 || anchoredCount === 0;
+  if (!useClassBasedList && anchoredCount !== 1) throw Error("SUNO_CN_LIST_AMBIGUOUS");
+  const list = useClassBasedList ? listByClass : anchoredList;
   const textMode = input.creationMode === "text";
   const usesLyricField = !textMode && !input.instrumental;
   const lyricField = visible(form.locator('[aria-labelledby="suno-custom-lyrics-heading"] textarea'));
@@ -696,7 +717,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     throw controlFailure(controlStep, error);
   }
 
-  const rows = useLegacyList ? list.locator(itemSelector) : page.locator(`xpath=${songsRowsXPath}`);
+  const rows = useClassBasedList ? list.locator(itemSelector) : page.locator(`xpath=${songsRowsXPath}`);
   const empty = list.getByText(/^\s*暂无作品[~～]?\s*$/u);
   const pending = visible(list.getByText(pendingSelector).and(list.locator(":not(.song-title, .song-title *)")));
   try {
@@ -762,7 +783,8 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           continue;
         }
         try {
-          await submit.click({ trial: true, timeout: control });
+          await traceBrowserOperation("wait", "generation-submit-ready", "generate-song-button", control,
+            () => submit.click({ trial: true, timeout: control }));
         } catch (error) {
           await guard();
           await signedIn();
@@ -785,7 +807,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       if (await pending.count()) throw Error("SUNO_CN_EXISTING_GENERATION");
       await verifyLyricField();
       await hooks.beforeCharge("generation");
-      await click(submit).catch(async error => {
+      await click(submit, "generate-song-button").catch(async error => {
         await guard();
         throw Error("SUNO_CN_SUBMIT_UNCONFIRMED", { cause: error });
       });
@@ -894,13 +916,16 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         : (!original.createdAt || current.createdAt === (sunoCreationTime(original.createdAt) ?? original.createdAt)) && (!original.coverKey || current.coverKey === original.coverKey));
       if (current.title !== expected || !sameIdentity) throw Error("SUNO_CN_RESULT_UNCLEAR");
     };
-    const openMenus = visible(page.locator(".menu_popover, .menu_popover_sub, [data-testid='more-menu-mega']"));
+    const directMenus = visible(page.locator(".menu_popover--mega, .suno-work-menu"));
+    const songMenus = directMenus.or(visible(page.locator(".menu_popover, [data-testid='more-menu-mega']")));
+    const submenus = visible(page.locator(".menu_popover_sub"));
+    const openMenus = songMenus.or(submenus);
       const moreMenuOpen = async (row: ElementHandle) => {
         const more = await moreControl(row);
         const expanded = more ? await more.evaluate(node =>
-          node.closest("[aria-controls]")?.getAttribute("aria-expanded") === "true") : false;
+          node.closest("[aria-expanded]")?.getAttribute("aria-expanded") ?? null) : null;
         await more?.dispose();
-        return expanded || await openMenus.count() > 0;
+        return expanded === null ? await openMenus.count() > 0 : expanded === "true";
       };
       const closeMoreMenu = async (row: ElementHandle, timeout = () => control) => {
         for (let attempt = 0; attempt < 2 && await moreMenuOpen(row); attempt++) {
@@ -910,92 +935,157 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         if (!(await moreMenuOpen(row))) return true;
         const more = await moreControl(row);
         if (!more) return false;
-        try { await more.click({ timeout: timeout() }); }
+        try { await traceBrowserOperation("click", "close-song-menu", "song-more-button", timeout(),
+          () => more.click({ timeout: timeout() })); }
         catch { await guard(); return false; }
         finally { await more.dispose(); }
         return !(await moreMenuOpen(row));
       };
       const menuItem = async (row: ElementHandle, expected: string, heading: string,
-        label: string | RegExp, failure: string, timeout = () => control, onWavMenuReady?: (elapsedMs: number) => void) => {
+        label: string | RegExp, failure: string, timeout = () => control,
+        onWavMenuReady?: (elapsedMs: number) => void,
+        onWavMenuStage?: (stage: NonNullable<SunoWavDiagnostic["menuStage"]>) => void) => {
+        onWavMenuStage?.("identity-check");
         await dismissActivityVoucher();
         await assertSong(row, expected);
         await checkFrequencyNotice();
         const more = await moreControl(row);
         if (!more) throw Error(failure);
+        onWavMenuStage?.("more-found");
+        let menu = songMenus;
+        const resolveMenuAction = async () => {
+          const item = visible(menu.getByRole("menuitem", { name: label, exact: true }));
+          if (await item.count()) return item;
+          if (label === wavMenuLabel) {
+            const span = visible(menu.locator('xpath=.//span[text()="下载 WAV"]'));
+            if (await span.count()) return span;
+          }
+          return visible(menu.getByText(label, { exact: true }));
+        };
         try {
-          const popupId = await more.evaluate(element => element.closest("[aria-controls]")?.getAttribute("aria-controls") ?? null);
-          await more.click({ timeout: timeout() });
+          // The current UI toggles its menu. Re-clicking an already expanded
+          // trigger closes it and leaves the WAV action unavailable.
+          if (!await moreMenuOpen(row)) {
+            await traceBrowserOperation("click", "open-song-menu", "song-more-button", timeout(),
+              () => more.click({ timeout: timeout() }));
+          }
           if (await dismissActivityVoucher() && !await moreMenuOpen(row)) {
             await assertSong(row, expected);
-            await more.click({ timeout: timeout() });
+            await traceBrowserOperation("click", "open-song-menu", "song-more-button", timeout(),
+              () => more.click({ timeout: timeout() }));
           }
-          const popup = popupId && /^[\w:-]+$/u.test(popupId) ? page.locator(`[id="${popupId}"]`) : undefined;
-          const scopedHeading = popup ? visible(popup.getByText(heading, { exact: true })) : undefined;
-          const headingText = scopedHeading && await scopedHeading.count()
-            ? scopedHeading
-            : visible(page.getByText(heading, { exact: true }));
-          await headingText.hover({ timeout: timeout() });
+          const popupId = await more.evaluate(node => node.closest("[aria-controls]")?.getAttribute("aria-controls"));
+          const popup = popupId && /^[\w:-]+$/u.test(popupId) ? visible(page.locator(`[id="${popupId}"]`)) : undefined;
+          await (popup?.or(songMenus) ?? songMenus).first().waitFor({ state: "visible", timeout: timeout() });
+          onWavMenuStage?.("menu-opened");
+          if (popup && await popup.count()) menu = popup;
+          else if (await directMenus.count()) menu = directMenus;
+
+          // The site can serve a direct menu on the older song list layout.
+          const headingText = visible(menu.getByText(heading, { exact: true }));
+          const initialAction = await resolveMenuAction();
+          const hasSubmenu = await menu.and(directMenus).count() === 0 &&
+            await headingText.count() === 1 && await initialAction.count() === 0;
+          if (hasSubmenu) {
+            onWavMenuStage?.("legacy-submenu");
+            await headingText.hover({ timeout: timeout() });
+            menu = menu.or(submenus);
+          } else {
+            await delay(menuOpen);
+            if (!await moreMenuOpen(row)) {
+              // The portal can appear before the expanded state is updated.
+              const expandedOther = visible(page.locator(moreSelector).and(page.locator('[aria-expanded="true"]')));
+              const action = await resolveMenuAction();
+              if (await expandedOther.count() || await action.count() !== 1) {
+                onWavMenuStage?.("open-check-failed");
+                throw Error(failure);
+              }
+            }
+          }
         } catch (error) {
           await guard();
           await checkFrequencyNotice();
+          if (error instanceof Error && error.message === "SUNO_CN_RESULT_UNCLEAR") throw error;
           throw Error(failure, { cause: error });
         } finally { await more.dispose(); }
         await assertSong(row, expected);
         try {
-          const legacyItem = visible(page.locator(".menu_popover_sub").getByText(label, { exact: true }));
-          const menuAction = await legacyItem.count()
-            ? legacyItem
-            : visible(page.getByText(label, { exact: true }));
           if (!onWavMenuReady) {
-            await menuAction.click({ timeout: timeout() });
+            let menuAction = await resolveMenuAction();
+            for (let scroll = 0; scroll < 12 && await menuAction.count() === 0; scroll++) {
+              if (!await scrollOpenSongMenu(menu)) break;
+              await delay(Math.min(poll, timeout()));
+              menuAction = await resolveMenuAction();
+            }
+            if (await menuAction.count() !== 1) throw Error("SUNO_CN_MENU_ACTION_AMBIGUOUS_OR_MISSING");
+            await menuAction.scrollIntoViewIfNeeded({ timeout: timeout() });
+            await traceBrowserOperation("click", "song-menu-action", failure, timeout(),
+              () => menuAction.click({ timeout: timeout() }));
             return;
           }
           const started = performance.now(), deadline = started + timeout();
           const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
           const observeAgain = () => delay(Math.min(100, poll, remaining()));
+          let readySince: number | undefined;
+          onWavMenuStage?.("action-search");
           while (performance.now() < deadline) {
             await assertSong(row, expected);
             await checkFrequencyNotice();
             if (await dismissActivityVoucher() && !await moreMenuOpen(row)) throw Error(failure);
+            const menuAction = await resolveMenuAction();
             if (await menuAction.count() !== 1) {
+              onWavMenuStage?.("action-missing");
+              readySince = undefined;
+              await scrollOpenSongMenu(menu);
               await observeAgain();
               continue;
             }
-            const action = await menuAction.elementHandle({ timeout: remaining() });
-            try {
-              const stableSince = performance.now();
-              while (performance.now() < deadline && await wavMenuActionReady(action) && await menuAction.count() === 1) {
-                if (performance.now() - stableSince >= wavMenuStableMs) {
-                  await assertSong(row, expected);
-                  await signedIn();
-                  if (performance.now() >= deadline || !await wavMenuActionReady(action)) break;
-                  onWavMenuReady(Math.round(performance.now() - started));
-                  await action.click({ timeout: remaining() });
-                  return;
-                }
-                await observeAgain();
-                await guard();
-              }
-            } finally {
-              await action.dispose();
+            onWavMenuStage?.("action-found");
+            if (!await wavMenuActionReady(menuAction, remaining())) {
+              readySince = undefined;
+              await observeAgain();
+              await guard();
+              continue;
             }
-            await observeAgain();
+            readySince ??= performance.now();
+            if (performance.now() - readySince < wavMenuStableMs) {
+              await observeAgain();
+              await guard();
+              continue;
+            }
+            await assertSong(row, expected);
+            await signedIn();
+            if (!await wavMenuActionReady(menuAction, remaining())) {
+              readySince = undefined;
+              continue;
+            }
+            onWavMenuStage?.("clicking-action");
+            onWavMenuReady(Math.round(performance.now() - started));
+            // The provider may replace menu nodes while the menu stays visible.
+            // A live locator lets Playwright retry a detached node.
+            await traceBrowserOperation("click", "download-wav-menu-action", "wav-menu-item", remaining(),
+              () => menuAction.click({ timeout: remaining() }));
+            onWavMenuStage?.("action-clicked");
+            return;
           }
           throw Error(failure);
         } catch (error) {
           await guard();
           await checkFrequencyNotice();
+          if (error instanceof Error && error.message === "SUNO_CN_RESULT_UNCLEAR") throw error;
           throw Error(failure, { cause: error });
         }
       };
+      const renameThrough = async (throughIndex: number) => {
       const shouldRename = !resumeRows || downloadState.renamePending;
+      if (!shouldRename) return;
       if (shouldRename && textMode) {
         downloadState.renamePending = true;
         await hooks.step("rename");
         const rename = visible(page.locator('[role="dialog"], .el-dialog').filter({
           has: page.getByText("修改歌曲名称", { exact: true }),
         }));
-        for (const index of [0, 1]) {
+        for (const index of [0, 1].filter(index => index <= throughIndex)) {
           const currentTitle = pageTitles[index], targetTitle = titles[index];
           if (currentTitle === targetTitle) continue;
           try {
@@ -1027,7 +1117,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           // One successful rename can distinguish previously identical title and timestamp pairs.
           await checkpointOriginalRows();
         }
-      } else if (shouldRename && titles[1] !== pageTitles[1]) {
+      } else if (throughIndex >= 1 && titles[1] !== pageTitles[1]) {
         downloadState.renamePending = true;
         await hooks.step("rename");
         const rename = visible(page.locator('[role="dialog"], .el-dialog').filter({
@@ -1056,9 +1146,11 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       }
 
       if (shouldRename) {
-        downloadState.renamePending = false;
         if (!textMode) await checkpointOriginalRows();
+        if (throughIndex >= 1) downloadState.renamePending = false;
       }
+      };
+      if (options.prepareOnly) await renameThrough(1);
       if (options.prepareOnly && (!options.downloadPinnedRowsIfNeeded || downloadState.resumeRows)) return;
 
       const dialog = visible(page.locator('.download-dialog-body, [role="dialog"]:not(:has(.download-dialog-body)), .el-dialog:not(:has(.download-dialog-body))').filter({
@@ -1077,11 +1169,14 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           throw new SwitchSunoDownloadTab();
         }
         downloadState.pageVersion = version;
+        await renameThrough(index);
+        if (index === 0 && !downloadState.resumeRows) await renameThrough(1);
         await hooks.step("download");
         await hooks.audioProgress?.("preparing", version);
         const row = pair[index], title = pageTitles[index];
         const attempt = downloadState.attempts[version] ??= {
-          startedAt: performance.now(), deadline: performance.now() + prepare * (puleDownloadRetryLimit + 1),
+          startedAt: performance.now(),
+          deadline: performance.now() + (prepare + Math.min(downloadStart, configuredControl)) * (puleDownloadRetryLimit + 1) + configuredControl * 2,
           prepareRequests: 0, menuRetries: 0, providerRetries: 0, providerRefreshes: 0, stalledRefreshes: 0, receiveRetries: 0,
         };
         let wavClickAt: number | undefined;
@@ -1185,7 +1280,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
                     attempt.menuReadyMs = elapsed;
                     attempt.firstPreparationSignalMs = undefined;
                     wavClickAt = performance.now();
-                  });
+                  }, stage => { attempt.menuStage = stage; });
                   attempt.prepareRequests++;
                 } catch (error) {
                   if (!(error instanceof Error) || error.message !== waveMenuUnavailable) throw error;
@@ -1215,7 +1310,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
                 continue;
               }
               if (state === "stalled") {
-                if (!downloadState.resumeRows || attempt.stalledRefreshes || performance.now() >= attempt.deadline) throw stalled();
+                if (!downloadState.resumeRows || attempt.stalledRefreshes >= puleDownloadRetryLimit || performance.now() >= attempt.deadline) throw stalled();
                 const stoppedAt = await progress();
                 const late = await waitForNativeDownload(timeLeft(Math.min(downloadStart, control)));
                 if (late) return late;
@@ -1238,14 +1333,16 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
               if (capturedDownload) return capturedDownload;
               try {
                 await dismissActivityVoucher();
-                await wave.click({ timeout: timeLeft(control) });
+                await traceBrowserOperation("click", "confirm-wav-download", "wav-download-button", timeLeft(control),
+                  () => wave.click({ timeout: timeLeft(control) }));
               } catch (error) {
                 await guard();
                 if (capturedDownload) return capturedDownload;
                 await checkFrequencyNotice();
                 throw failure("SUNO_CN_WAV_CONFIRM_UNAVAILABLE", "receive", error);
               }
-              const file = await waitForNativeDownload(timeLeft(downloadStart));
+              const file = await traceBrowserOperation("wait", "wait-wav-download", "browser-download-event",
+                timeLeft(downloadStart), () => waitForNativeDownload(timeLeft(downloadStart)));
               if (file) return file;
               if (await dialog.count()) {
                 // A confirmed request can still hand off asynchronously. Never click it twice.
