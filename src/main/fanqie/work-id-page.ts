@@ -5,6 +5,7 @@ import {fanqieOrigin} from '../../shared/fanqie';
 import {fanqieCatalogPath, FanqieCatalogRowError, type FanqieCatalogRow} from '../../shared/fanqie-catalog';
 import {isOfficialSignInRoute} from '../browser-accounts';
 import {navigatePlatformPage} from '../browser-navigation';
+import {traceBrowserOperation} from '../browser-step-log';
 import type {FanqieCatalogSession} from './catalog-session';
 import {readFanqieCatalogWork} from './catalog';
 import {fanqieHomeUrl} from './directory-page';
@@ -142,15 +143,18 @@ async function searchCatalog(page: Page, title: string, guard: () => void) {
   await visible(search, scope, 'FANQIE_CATALOG_LAYOUT_CHANGED');
   if (await allTab.count() !== 1 || await allTab.getAttribute('aria-selected') !== 'true') throw Error('FANQIE_CATALOG_LAYOUT_CHANGED');
   const first = await readSearchResponse(page, title, 0, scope, async () => {
-    if (await search.inputValue() === title) await search.fill('');
+    if (await search.inputValue() === title) await traceBrowserOperation('fill','fanqie-clear-work-search','work-search-input',30000,
+      ()=>search.fill(''));
     scope();
-    await search.fill(title);
+    await traceBrowserOperation('fill','fanqie-fill-work-search','work-search-input',30000,
+      ()=>search.fill(title));
   }, () => search.press('Enter'));
   const rows: FanqieCatalogRow[] = [], seen = new Set<string>();
   for (let index = 0; index === 0 || seen.size < first.total; index++) {
     const result = index === 0 ? first : await readSearchResponse(page, title, index, scope, async () => {
       await verifyFilter();
-      await (await visible(next, scope, 'FANQIE_WORK_ID_SEARCH_UNVERIFIED')).click();
+      await traceBrowserOperation('click','fanqie-work-search-next','catalog-next-page',30000,async()=>
+        (await visible(next, scope, 'FANQIE_WORK_ID_SEARCH_UNVERIFIED')).click());
     });
     if (first.total !== result.total || first.size !== result.size) throw searchUnverified();
     const dom = await until(async () => {
@@ -217,8 +221,10 @@ export async function withFanqieWorkIdPage<T>(session: FanqieCatalogSession, opt
         home();
         return await release.count() === 1 || await works.count() === 1 ? true : undefined;
       }, guard, timeout).then(ready => { if (!ready) throw Error('FANQIE_CATALOG_LAYOUT_CHANGED'); });
-      if (!await release.count()) await works.click();
-      await (await visible(release, home, 'FANQIE_CATALOG_LAYOUT_CHANGED')).click();
+      if (!await release.count()) await traceBrowserOperation('click','fanqie-expand-works','works-menu',30000,
+        ()=>works.click());
+      await traceBrowserOperation('click','fanqie-open-catalog','finished-release-entry',30000,async()=>
+        (await visible(release, home, 'FANQIE_CATALOG_LAYOUT_CHANGED')).click());
       const arrived = await until(async () => {
         await checkLogin(page);
         return page.url() === catalogUrl ? true : undefined;

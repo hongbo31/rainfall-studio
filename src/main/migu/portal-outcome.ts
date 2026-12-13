@@ -2,6 +2,7 @@ import type { ElementHandle, Locator } from "playwright-core";
 import { clickMigu, miguDialogTimeout, miguDraftRow, miguName, miguPageLoading, miguText, readMiguDrafts,
   type MiguPortalPage, waitMigu, pollMigu, waitMiguDialogClosed, waitMiguDialogReady } from "./portal-page";
 import { miguAgreementRequired } from "./portal-template";
+import { traceBrowserOperation } from "../browser-step-log";
 
 export type MiguPortalResult = { publishedTitles: string[]; failedTitles: string[]; warning?: string };
 export type MiguDraftHandle = ElementHandle<HTMLElement | SVGElement>;
@@ -228,7 +229,8 @@ export async function deleteMiguFailure(portal: MiguPortalPage, name: string, an
   if (!button) return false;
   try {
     if (!await stillSameRow()) return false;
-    await button.click({ timeout: 5_000 });
+    await traceBrowserOperation("click", "migu-delete-failed-audio", "failed-audio-delete-button", 5_000,
+      () => button.click({ timeout: 5_000 }));
   } finally {
     await button.dispose();
   }

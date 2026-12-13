@@ -25,4 +25,5 @@ export type PlanWorkflowPublicationStatus = {
   dispatch?: PublicationDispatch;
   fanqieAccount?: z.infer<typeof PlanWorkflowFanqieAccountSchema>;
   qishui: PlanWorkflowQishuiJob[];
+  qishuiConversations?: { itemId: string; title: string; conversationUrl: string }[];
 };

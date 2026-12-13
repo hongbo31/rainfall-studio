@@ -10,6 +10,7 @@ import { usePublicationPlatforms } from "../use-publication-platforms";
 import ApiSettings from "../components/ApiSettings";
 import ImageGenerationDialog from "../components/ImageGenerationDialog";
 import PlatformAutomationPanel from "../components/PlatformAutomationPanel";
+import AutomationStepLogHistory from "../components/AutomationStepLogHistory";
 import PlatformCardHeader, { usePlatformPage } from "../components/PlatformCardHeader";
 import PuleBrowserGeneration from "../components/PuleBrowserGeneration";
 import PublicationAutomationDialog from "../components/PublicationAutomationDialog";
@@ -194,6 +195,7 @@ export default function PlatformManagement() {
   const { data, go } = useStudio();
   const publicationPlatforms = usePublicationPlatforms();
   const [settings, setSettings] = useState<"text" | "image">();
+  const [stepLogsOpen, setStepLogsOpen] = useState(false);
   const accounts: PlatformAccount[] = data.accounts ?? [];
   const configurations: PlatformConfiguration[] = data.platformConfigurations ?? [];
   const nodes: readonly WorkflowNodeDefinition[] = data.platformWorkflow?.nodes ?? workflowNodesCatalog;
@@ -205,7 +207,10 @@ export default function PlatformManagement() {
 
   return (
     <div className="platform-management">
-      <PageHead title="平台管理" action={<button type="button" onClick={() => go("accounts", "automation")}>浏览器自动化</button>} />
+      <PageHead title="平台管理" action={<div className="row actions">
+        <button type="button" onClick={() => setStepLogsOpen(true)}>执行步骤日志</button>
+        <button type="button" onClick={() => go("accounts", "automation")}>浏览器自动化</button>
+      </div>} />
       <section aria-labelledby="publication-platforms-title">
         <h2 id="publication-platforms-title">{workflowCategoryLabels.publish}</h2>
         <div className="platform-management-grid">
@@ -260,6 +265,9 @@ export default function PlatformManagement() {
       {settings && <PlatformAutomationPanel title={settings === "text" ? "配置文本模型" : "配置图像模型"}
         className="platform-model-settings" onClose={() => setSettings(undefined)}>
         <ApiSettings key={settings} scope={settings} />
+      </PlatformAutomationPanel>}
+      {stepLogsOpen && <PlatformAutomationPanel title="执行步骤日志" onClose={() => setStepLogsOpen(false)}>
+        <AutomationStepLogHistory />
       </PlatformAutomationPanel>}
     </div>
   );

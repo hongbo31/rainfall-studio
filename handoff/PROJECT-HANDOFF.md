@@ -1,5 +1,9 @@
 # Rainfall Studio 项目交接
 
+## Windows preview.31 候选（2026-12-13）
+
+从 GitHub preview.30 主线整合本地妙响/汽水、苏诺、咪咕及工作流日志源码。隔离发布树排除了 E 盘诊断截图与执行日志。构建和更新发布待完成；[交接](2026-12-13-preview31-release.md)。
+
 ## Windows preview.30 已发布（2026-12-12）
 
 preview.30 已从 preview.29 主线集成妙响上游动态结果映射修正，并发布为 GitHub Latest。GitHub Actions 构建、差分/完整更新资产验证与 10 项上传成功；真实妙响网页和可见客户端点击检查更新未验。详见 [preview.30 发布交接](2026-12-12-preview30-release.md)。

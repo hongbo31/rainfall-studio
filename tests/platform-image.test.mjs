@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { compileFunction } from "node:vm";
 import test from "node:test";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { buildSync } from "esbuild";
 import sharp from "sharp";
 
@@ -13,6 +15,7 @@ const { outputFiles } = buildSync({ stdin: { resolveDir: import.meta.dirname + "
   export { prepareImageCredentialProfile, resolvePlatformImage, setDefaultImageProfile } from './src/core/platform-image';
   export { ApiCredentials } from './src/main/api-credentials';
   export { createPlatformImageGenerator } from './src/main/platform-image';
+  export { readBrowserStepLogs } from './src/main/browser-step-log';
   export { platformImageFailure } from './src/shared/platform-image';
 ` }, bundle: true, write: false, platform: "node", format: "cjs", packages: "external" });
 const module = { exports: {} };
@@ -21,6 +24,7 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
 );
 const { Repository, listApiProfiles, saveApiProfile, readGenerationConfig, prepareImageCredentialProfile,
   resolvePlatformImage, setDefaultImageProfile, ApiCredentials, createPlatformImageGenerator, platformImageFailure } = module.exports;
+const { readBrowserStepLogs } = module.exports;
 const identity = profile => ({ profileId: profile.id, expectedRevision: profile.revision, providerId: profile.providerId, modelId: profile.modelId });
 
 test("each image provider reuses its own profile and default initialization preserves an existing workflow choice", t => {
@@ -107,4 +111,33 @@ test("platform image failures preserve safe network reasons through IPC and rend
     assert.ok(!response.message.includes(rawProviderMessage));
     assert.deepEqual(platformImageFailure(response.code), response);
   }
+});
+
+test("image API execution logs stages and safe errors without persisting the prompt or image", async t => {
+  const project = path.resolve(import.meta.dirname, "..");
+  const buildRoot = path.join(path.dirname(project), path.basename(project) + "-build");
+  await fs.mkdir(buildRoot, { recursive: true });
+  const workspace = await fs.mkdtemp(path.join(buildRoot, "image-api-log-"));
+  t.after(async () => {
+    assert.equal(path.dirname(await fs.realpath(workspace)), await fs.realpath(buildRoot));
+    await fs.rm(workspace, { recursive: true, force: true });
+  });
+  const root = path.join(workspace, "data");
+  await fs.mkdir(root);
+  const source = await sharp({ create: { width: 1024, height: 1024, channels: 3, background: "navy" } }).jpeg().toBuffer();
+  const prompt = "secret prompt 静夜歌词";
+  let reject = false;
+  const generate = createPlatformImageGenerator({ stepLogRoot: root, captureWorkspace: () => () => {},
+    rpc: async () => ({ ok: true, value: { artistName: "fixture artist", resolution: 1024 } }),
+    credentials: { generatePlanCover: async () => { if (reject) throw Error("IMAGE_HTTP_401"); return source; } } });
+  const input = { profileId: randomUUID(), expectedRevision: 1, providerId: "openai_image", modelId: "fixture-model",
+    platform: "qqmusic", artistId: randomUUID(), resolution: 1024, prompt };
+  await generate(input);
+  reject = true;
+  await assert.rejects(generate(input), /IMAGE_HTTP_401/u);
+  const rows = await readBrowserStepLogs(root, { platform: "image_api", limit: 100 });
+  assert.ok(rows.some(row => row.step === "image-provider-request" && row.operation === "wait" && row.phase === "ok"));
+  assert.ok(rows.some(row => row.code === "IMAGE_HTTP_401" && row.reason === "凭据未配置或失效"));
+  assert.equal(rows.some(row => JSON.stringify(row).includes(prompt)), false);
+  assert.equal(rows.some(row => JSON.stringify(row).includes(source.toString("base64"))), false);
 });

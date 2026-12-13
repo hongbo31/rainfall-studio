@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { imageApiModels, supportsImageApiModel } from "../../shared/api-profiles";
 import { artistSongType } from "../../shared/local-artist";
 import { publicationPlatforms, type PlatformTarget } from "../../shared/platform-config";
-import { qishuiAiVideoModels, qishuiInstrumentalStyleSuffix, qishuiModels, qishuiPromptLimit, qishuiRegions, qishuiStudioCreationErrors, qishuiStudioStepLabels as steps, qishuiStudioWarningMessage, type QishuiStudioInput, type QishuiStudioRun,
-  type QishuiStudioSettings } from "../../shared/qishui";
+import { QishuiProjectUrlSchema, qishuiAiVideoModels, qishuiInstrumentalStyleSuffix, qishuiModels, qishuiPromptLimit, qishuiRegions, qishuiReleaseLyricsLimit, qishuiStudioCreationErrors, qishuiStudioStepLabels as steps, qishuiStudioWarningMessage, type QishuiReleaseFailure, type QishuiStudioInput, type QishuiStudioRun,
+  type QishuiStudioReleaseSource, type QishuiStudioSettings } from "../../shared/qishui";
 import type { MiguTemplate } from "../../shared/migu";
 import type { SavedPrompt } from "../../shared/prompt-library";
 import { accountSupportsTarget } from "../../shared/platform-accounts";
@@ -19,6 +19,7 @@ import { downloadArchiveErrors } from "../../shared/download-archive";
 const errors: Record<string, string> = {
   ...qishuiStudioCreationErrors,
   ...downloadArchiveErrors,
+  QISHUI_PROJECT_ALREADY_SUBMITTED: "该工程已有提交审核记录或提交结果待核对，请在官网查看。",
   QISHUI_STUDIO_SETTINGS_REQUIRED: "请先在账号管理保存汽水创作与发行设置。",
   QISHUI_STUDIO_MODEL_UNAVAILABLE: "未能在汽水官网选中指定模型，请核对官网模型选项。",
   QISHUI_STUDIO_BUSY: "该账号已有汽水创作正在执行。",
@@ -51,13 +52,14 @@ const errors: Record<string, string> = {
   QISHUI_EXPORT_STYLE_UNVERIFIED: "汽水没有确认所选母带风格。",
   QISHUI_EXPORT_PREPARATION_TIMEOUT: "多次确认导出后，汽水仍未结束准备；已自动重试 3 次。",
   QISHUI_EXPORT_REPLY_TIMEOUT: "汽水多次未返回导出成功消息；已自动重试 3 次。",
-  QISHUI_EXPORT_PREPARATION_NOT_STARTED: "多次确认导出后，官网仍未开始准备；已自动重试 3 次。",
+  QISHUI_EXPORT_PREPARATION_NOT_STARTED: "已点击导出，但官网仍未显示进度或成功回执；请核对结果。",
+  QISHUI_EXPORT_CLICK_NOT_ACCEPTED: "导出按钮点击后未见提交请求或页面变化，请检查汽水窗口。",
   QISHUI_EXPORT_CARD_UNAVAILABLE: "汽水多次返回导出消息但未出现下载卡片；已自动重试 3 次。",
-  QISHUI_EXPORT_FAILED_CARD: "汽水明确返回“导出失败，请重试”；已自动重试 3 次。",
+  QISHUI_EXPORT_FAILED_CARD: "汽水明确返回“导出失败，请重试”。",
   QISHUI_EXPORT_DOWNLOAD_UNAVAILABLE: "没有找到导出作品的下载按钮。",
   QISHUI_EXPORT_CANDIDATE_TIMEOUT: "没有找到本次生成的候选歌曲。",
   QISHUI_EXPORT_LYRICS_UNAVAILABLE: "汽水资产中没有找到本首歌词，未继续导出；请检查歌曲详情后再重试。",
-  QISHUI_EXPORT_RECEIPT_UNKNOWN: "导出过程已中断，请检查本地发布目录和汽水窗口后再决定是否重试。",
+  QISHUI_EXPORT_RECEIPT_UNKNOWN: "上次执行在等待导出回执时中断。请打开本次官网窗口核对当前导出结果。",
   QISHUI_EXPORT_DOWNLOAD_TIMEOUT: "候选歌曲下载超过 15 分钟，请检查汽水窗口。",
   QISHUI_EXPORT_RETURN_TO_CREATE_FAILED: "第一首已下载，但返回汽水创作页失败；第二首尚未开始导出。",
   QISHUI_EXPORT_SECOND_CANDIDATE_UNAVAILABLE: "已返回汽水创作页，但没有重新加载出第二首候选歌曲；第二首尚未导出。",
@@ -117,20 +119,23 @@ function AiNamedEntries({ label, entries, max, onChange }: {
   </fieldset>;
 }
 
-export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode = "generate", requestScope, savedFailure, onBusy }: {
+export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode = "generate", requestScope,
+  releaseAccountId, onReleaseAccountChange, savedFailure, onBusy }: {
   accountId?: string;
   mode?: "generate" | "release";
   requestScope?: string;
+  releaseAccountId?: string;
+  onReleaseAccountChange?: (accountId: string) => void;
   savedFailure?: Pick<QishuiStudioRun, "step" | "reason" | "title" | "screenshotId">;
   onBusy: (busy: boolean) => void;
 }) {
   const request = useStudioRequest();
   const { data, go } = useStudio();
-  const allStudioAccounts = ((data.accounts ?? []) as Array<{ id: string; provider: string; name: string }>)
-    .filter(account => account.provider === "miaoxiang" || account.provider === "qishui");
-  const accountChoices = allStudioAccounts.filter(account => account.provider === "miaoxiang");
-  const [selectedAccountId, setSelectedAccountId] = useState("");
-  const accountId = fixedAccountId ?? (selectedAccountId || (mode === "release" ? allStudioAccounts[0]?.id : accountChoices[0]?.id) || "");
+  const accountChoices = ((data.accounts ?? []) as Array<{ id: string; provider: string; name: string }>)
+    .filter(account => account.provider === "miaoxiang");
+  const [selectedAccountId, setSelectedAccountId] = useState<string>();
+  const accountId = fixedAccountId ?? (selectedAccountId === "" ? "" :
+    accountChoices.find(account => account.id === selectedAccountId)?.id ?? accountChoices[0]?.id ?? "");
   const [publicationPlatform, setPublicationPlatform] = useState<PlatformTarget | "">("");
   const publicationAccounts = ((data.accounts ?? []) as Array<{ id: string; provider: string; name: string }>)
     .filter(account => publicationPlatform && accountSupportsTarget(account.provider, publicationPlatform));
@@ -208,26 +213,50 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
   const [busy, setBusy] = useState(false);
   const [requestId, setRequestId] = useState<string>();
   const [selectedRequestId, setSelectedRequestId] = useState("");
+  const [projectExecutionId, setProjectExecutionId] = useState<string>();
+  const [projectDraft, setProjectDraft] = useState<string>();
+  const [failureHistoryOpen, setFailureHistoryOpen] = useState(false);
+  const [recalledConversation, setRecalledConversation] = useState<{ requestId: string; url: string; title?: string }>();
   const flight = useRef(false);
   const [confirmedRun, setConfirmedRun] = useState<string>();
-  const readSettings = useCallback((): Promise<QishuiStudioSettings | null> => request("qishui.studio.settings", { accountId }), [request, accountId]);
+  const statusRequestId = requestScope || projectExecutionId || selectedRequestId;
+  const settingsAccountId = mode === "release" ? releaseAccountId : accountId;
+  const readSettings = useCallback((): Promise<QishuiStudioSettings | null> =>
+    request("qishui.studio.settings", { accountId: settingsAccountId }), [request, settingsAccountId]);
   const readStatus = useCallback((): Promise<QishuiStudioRun | null> => request("qishui.studio.status",
-    { accountId, ...(selectedRequestId ? { requestId: selectedRequestId } : {}) }), [request, accountId, selectedRequestId]);
-  const readGenerated = useCallback(() => request("qishui.studio.generated.list", { accountId }), [request, accountId]);
-  const settingsQuery = useCenterQuery(requestScope || mode === "release" || !accountId ? null : readSettings,
-    { key: `qishui-execution-settings:${data.mode}:${accountId}`, interval: 0 });
+    { accountId, ...(statusRequestId ? { requestId: statusRequestId } : {}) }),
+    [request, accountId, statusRequestId]);
+  const readGenerated = useCallback((): Promise<QishuiStudioReleaseSource[]> => request("qishui.studio.generated.list", { accountId }), [request, accountId]);
+  const readFailures = useCallback((): Promise<QishuiReleaseFailure[]> => request("qishui.studio.releaseFailures", {}), [request]);
+  const settingsQuery = useCenterQuery(requestScope || !settingsAccountId ? null : readSettings,
+    { key: `qishui-execution-settings:${data.mode}:${settingsAccountId ?? ""}`, interval: 0 });
   const progress = useCenterQuery(accountId ? readStatus : null,
-    { key: `qishui-run:${data.mode}:${accountId}:${selectedRequestId}`, interval: 1800 });
-  const generated = useCenterQuery(mode === "release" && accountId ? readGenerated : null,
+    { key: `qishui-run:${data.mode}:${accountId}:${statusRequestId}`, interval: 1800 });
+  const generated = useCenterQuery(mode === "release" && writingMode === "ai" && accountId ? readGenerated : null,
     { key: `qishui-generated:${data.mode}:${accountId}`, interval: 5000 });
+  const failures = useCenterQuery(mode === "release" && failureHistoryOpen ? readFailures : null,
+    { key: `qishui-release-failures:${data.mode}`, interval: 8000 });
   const settings = settingsQuery.value;
   const candidate = progress.value;
   const savedRun: QishuiStudioRun | undefined = requestScope && savedFailure ? {
     ...savedFailure, requestId: requestScope, state: "unknown",
   } : undefined;
-  const scopedRun = !requestScope || candidate?.requestId === requestScope ? candidate : undefined;
+  const scopedRun = !statusRequestId || candidate?.requestId === statusRequestId ? candidate : undefined;
   const run = savedRun && (!scopedRun || scopedRun.reason === "QISHUI_GENERATION_RECEIPT_UNKNOWN") ? savedRun : scopedRun;
-  const active = run?.state === "running" || run?.state === "authorization";
+  const active = run?.state === "running" || run?.state === "authorization" ||
+    !!projectExecutionId && !run && progress.loading;
+  const releaseSources = (generated.value ?? []).filter(source => source.writingMode === "ai");
+  const projectField = projectDraft ?? run?.projectUrl ?? "";
+  const projectUrl = QishuiProjectUrlSchema.safeParse(projectField.trim()).data;
+  const invalidProject = !!projectField.trim() && !projectUrl;
+  const conversation = writingMode === "ai" && selectedRequestId
+    ? recalledConversation?.requestId === selectedRequestId ? recalledConversation.url
+      : releaseSources.find(source => source.requestId === selectedRequestId)?.conversationUrl
+    : undefined;
+  const classicInstrumentalReady = run?.state === "completed" && run.step === "classic-instrumental-ready";
+  const canReleaseCandidate = writingMode === "classic" && !!run?.candidateId &&
+    (run.state === "candidate_ready" || classicInstrumentalReady);
+  const releaseLyrics = lyrics.trim() ? { releaseLyrics: lyrics } : {};
   const pure = targetSongType === "instrumental";
   const advanced = creationMode === "professional";
   const styleLimit = pure ? qishuiPromptLimit - qishuiInstrumentalStyleSuffix.length : qishuiPromptLimit;
@@ -238,7 +267,7 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
   const platformTemplateReady = publicationPlatform === "migu" ? !!miguTemplate
     : publicationPlatform === "qishui" ? !!qishuiStyle : publicationPlatform === "fanqie" ? !!fanqieArtist : false;
   const voiceReady = pure || targetVoice === "male" || targetVoice === "female";
-  const settingsReady = !!settings || (["migu", "fanqie"].includes(publicationPlatform) && !!targetSongType);
+  const settingsReady = publicationPlatform === "qishui" ? !!qishuiStyle : !!targetSongType;
   const aiMaterialReady = (!aiMaterials.includes("referenceImages") || aiReferenceImages.every(path => !!path.trim())) &&
     (!aiMaterials.includes("audio") || !!aiAudioPath.trim()) &&
     (!aiMaterials.includes("characters") || aiCharacters.every(entry => !!entry.path.trim() && !!entry.name.trim())) &&
@@ -313,7 +342,7 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
           ? { platform: "migu", accountId: publicationAccountId, templateId: miguTemplate.id }
           : publicationPlatform === "fanqie" && fanqieArtist
             ? { platform: "fanqie", accountId: publicationAccountId, artistId: fanqieArtist.id }
-            : { platform: "qishui" },
+            : { platform: "qishui", accountId: publicationAccountId, styleTemplateId: qishuiStyle?.id },
         titleA: titleA.trim(), titleB: titleB.trim(),
         ...(targetSongType ? { songType: targetSongType } : {}), ...(targetVoice ? { voice: targetVoice } : {}),
         inspiration: writingMode === "ai" || advanced ? "" : ["风格描述：" + style.trim(), inspiration.trim()]
@@ -342,6 +371,46 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
       await progress.refresh();
     });
   };
+  const executeRelease = (confirmAuthorization = false) => {
+    if (!accountId || !releaseAccountId || invalidProject || busy || active) return;
+    const authorization = confirmAuthorization ? { confirmAuthorization: true as const } : {};
+    if (projectUrl) {
+      void invoke(async () => {
+        const started: QishuiStudioRun = await request("qishui.studio.releaseProject", {
+          accountId, publicationAccountId: releaseAccountId, projectUrl, writingMode, ...releaseLyrics, ...authorization,
+        });
+        setSelectedRequestId("");
+        setConfirmedRun(undefined);
+        setProjectExecutionId(started?.requestId);
+        if (!started?.requestId) await progress.refresh();
+      });
+    } else if (conversation && selectedRequestId) {
+      void invoke(async () => {
+        await request("qishui.studio.releaseConversation", {
+          accountId, requestId: selectedRequestId, publicationAccountId: releaseAccountId, conversationUrl: conversation,
+          ...releaseLyrics, ...authorization,
+        });
+        setConfirmedRun(undefined);
+        await progress.refresh();
+      });
+    } else if (canReleaseCandidate) {
+      runCommand("qishui.studio.releaseCandidate", classicInstrumentalReady
+        ? { publicationAccountId: releaseAccountId, ...releaseLyrics, ...authorization } : releaseLyrics);
+    }
+  };
+  const fillReleaseFailure = (failure: QishuiReleaseFailure) => {
+    const sourceAccount = accountChoices.find(account => account.id === failure.accountId);
+    setSelectedAccountId(sourceAccount?.id ?? "");
+    onReleaseAccountChange?.(failure.publicationAccountId ?? "");
+    setWritingMode(failure.writingMode);
+    setProjectDraft(failure.projectUrl ?? "");
+    setLyrics(failure.releaseLyrics ?? "");
+    setProjectExecutionId(undefined);
+    setSelectedRequestId(!failure.projectUrl && failure.conversationUrl && sourceAccount ? failure.requestId : "");
+    setRecalledConversation(!failure.projectUrl && failure.conversationUrl && sourceAccount
+      ? { requestId: failure.requestId, url: failure.conversationUrl, title: failure.title } : undefined);
+    setError(sourceAccount ? "" : "原妙响账号不可用，请选择当前可用账号。");
+  };
 
   useEffect(() => {
     if (mode !== "generate" || !candidate || !["candidate_ready", "completed"].includes(candidate.state)) return;
@@ -366,23 +435,80 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
   }, [mode, candidate?.requestId, candidate?.state, accountId, request]);
 
   return <section className="qishui-studio" aria-label={mode === "generate" ? "妙响生成歌曲" : "汽水发行歌曲"}>
-    {mode === "release" && !fixedAccountId && <label>妙响账号<select aria-label="妙响账号" value={accountId}
-      disabled={busy || active} onChange={event => { setSelectedAccountId(event.target.value); setSelectedRequestId(""); }}>
-      <option value="">{allStudioAccounts.length ? "选择账号" : "暂无妙响账号"}</option>
-      {allStudioAccounts.map(account => <option key={account.id} value={account.id}>{account.name} · {account.provider === "miaoxiang" ? "妙响" : "旧汽水账号"}</option>)}
-    </select></label>}
-    {mode === "generate" && !fixedAccountId && <label>妙响账号<select aria-label="妙响账号" value={accountId}
-      disabled={busy || active} onChange={event => { setSelectedAccountId(event.target.value); setRequestId(undefined); setSelectedRequestId(""); }}>
+    {!fixedAccountId && <label>妙响账号<select aria-label="妙响账号" value={accountId}
+      disabled={busy || active} onChange={event => {
+        setSelectedAccountId(event.target.value);
+        setRequestId(undefined);
+        setSelectedRequestId("");
+        setProjectExecutionId(undefined);
+        setRecalledConversation(undefined);
+      }}>
       <option value="">{accountChoices.length ? "选择妙响账号" : "暂无妙响账号"}</option>
       {accountChoices.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
     </select></label>}
-    {mode === "release" && accountId && <label>待发行歌曲<select aria-label="待发行歌曲" value={selectedRequestId}
-      disabled={busy || active || generated.loading} onChange={event => setSelectedRequestId(event.target.value)}>
-      <option value="">选择待发行歌曲</option>
-      {(generated.value ?? []).map((item: { requestId: string; title: string; at: string }) =>
-        <option key={item.requestId} value={item.requestId}>《{item.title}》 · {new Date(item.at).toLocaleString("zh-CN")}</option>)}
+    {mode === "release" && <label>创作模式<select aria-label="汽水发行写歌模式" value={writingMode} disabled={busy || active}
+      onChange={event => {
+        setWritingMode(event.target.value === "ai" ? "ai" : "classic");
+        setSelectedRequestId("");
+        setProjectExecutionId(undefined);
+      }}>
+      <option value="classic">经典创作模式</option>
+      <option value="ai">AI 写歌</option>
     </select></label>}
-    {mode === "release" && !!generated.error && <button type="button" onClick={() => void generated.refresh()}>重试读取待发行歌曲</button>}
+    {mode === "release" && (classicInstrumentalReady || settings) && <p>创作类型 · {
+      classicInstrumentalReady || settings?.songType === "instrumental" ? "纯音乐" : "带歌词"}</p>}
+    {mode === "release" && accountId && writingMode === "ai" && <>
+      <label>跳转链接<select aria-label="跳转链接" value={selectedRequestId} disabled={busy || active || generated.loading}
+        onChange={event => {
+          setProjectExecutionId(undefined);
+          setSelectedRequestId(event.target.value);
+          setProjectDraft(event.target.value ? "" : undefined);
+        }}>
+        <option value="">选择上游作曲对话</option>
+        {releaseSources.map(item => <option key={item.requestId} value={item.requestId}>
+          《{item.title}》 · {item.conversationUrl}
+        </option>)}
+        {recalledConversation && !releaseSources.some(item => item.requestId === recalledConversation.requestId) &&
+          <option value={recalledConversation.requestId}>{recalledConversation.title || "历史作曲对话"} · {recalledConversation.url}</option>}
+      </select></label>
+      {!!generated.error && <button type="button" onClick={() => void generated.refresh()}>重试读取跳转链接</button>}
+    </>}
+    {mode === "release" && <>
+      <label>歌词<textarea rows={4} maxLength={qishuiReleaseLyricsLimit} value={lyrics}
+        disabled={busy || active} onChange={event => setLyrics(event.target.value)} /></label>
+      <label>汽水工程跳转链接<input value={projectField} disabled={busy || active} aria-invalid={invalidProject}
+        onChange={event => {
+          setProjectDraft(event.target.value);
+          setProjectExecutionId(undefined);
+        }} /></label>
+      {invalidProject && <p role="alert">请输入汽水音乐的工程跳转链接。</p>}
+      <div className="button-row">
+        {(projectUrl || conversation || canReleaseCandidate && classicInstrumentalReady) && <button type="button" className="primary"
+          disabled={busy || active || !accountId || !releaseAccountId || invalidProject}
+          onClick={() => executeRelease(true)}>同意授权并执行</button>}
+        <button type="button" className={projectUrl || conversation ? undefined : "primary"}
+          disabled={busy || active || !accountId || !releaseAccountId || invalidProject ||
+            !(projectUrl || conversation || canReleaseCandidate)} onClick={() => executeRelease()}>执行</button>
+      </div>
+      <details className="qishui-studio-run" onToggle={event => setFailureHistoryOpen(event.currentTarget.open)}>
+        <summary>历史失败记录</summary>
+        <button type="button" onClick={() => void failures.refresh()} disabled={failures.loading}>刷新记录</button>
+        {failures.loading && <p role="status">正在读取失败记录…</p>}
+        {!!failures.error && <p role="alert">失败记录读取未完成，请刷新。</p>}
+        {!failures.loading && !failures.error && !failures.value?.length && <p>暂无失败记录</p>}
+        {!!failures.value?.length && <ul className="automation-step-log-list">
+          {failures.value.map(failure => <li key={`${failure.requestId}:${failure.at}`}>
+            <p>{failure.title || "汽水发行"} · {new Date(failure.at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}</p>
+            <p>{steps[failure.step] ?? failure.step} · {errors[failure.reason] ?? failure.reason}</p>
+            <div className="button-row">
+              <button type="button" disabled={busy || active} onClick={() => fillReleaseFailure(failure)}>填入参数</button>
+              {failure.screenshotId && <button type="button" disabled={busy}
+                onClick={() => void invoke(() => request("automation.screenshot.open", { id: failure.screenshotId }))}>查看失败截图</button>}
+            </div>
+          </li>)}
+        </ul>}
+      </details>
+    </>}
     {mode === "release" && !accountId && <button type="button" onClick={() => go("platform-accounts", "miaoxiang")}>去配置妙响账号</button>}
     {settingsQuery.loading && <p role="status">正在读取汽水设置…</p>}
     {!!settingsQuery.error && <button type="button" onClick={() => void settingsQuery.refresh()}>重试读取设置</button>}
@@ -590,20 +716,21 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
           : run.state === "unknown" ? "结果待核对"
             : requestScope && run.state === "authorization" && !run.releaseUrl ? "本次执行停在旧版授权步骤" : steps[run.step]}</p>
       {run.warnings?.length ? <p role="status">{qishuiStudioWarningMessage(run.warnings)}</p> : null}
-      {run.releaseUrl && <label>汽水发布跳转链接<input readOnly value={run.releaseUrl} onFocus={event => event.currentTarget.select()} /></label>}
+      {mode !== "release" && run.releaseUrl && <label>汽水发布跳转链接<input readOnly value={run.releaseUrl} onFocus={event => event.currentTarget.select()} /></label>}
+      {mode !== "release" && run.projectUrl && <label>汽水工程跳转链接<input readOnly value={run.projectUrl} onFocus={event => event.currentTarget.select()} /></label>}
+      {run.conversationUrl && <label>汽水作曲对话地址<input readOnly value={run.conversationUrl}
+        onFocus={event => event.currentTarget.select()} /></label>}
       {run.reason && <p role="alert">{run.reason !== "QISHUI_CANDIDATE_UNAVAILABLE" && `${steps[run.step]} · `}
         {errors[run.reason] ?? `官网操作失败（${run.reason}），请查看对应窗口。`}</p>}
       {coverState?.key === `${accountId}:${run.requestId}` && mode === "generate" && <p role="status">{coverState.label}</p>}
-      {!requestScope && mode === "release" && run.state === "candidate_ready" && <button type="button" className="primary"
-        disabled={busy || !run.candidateId} onClick={() => runCommand("qishui.studio.releaseCandidate")}>继续发行全曲</button>}
-      {(!requestScope && mode === "release" || !!requestScope && !!run.releaseUrl) &&
-        run.state === "authorization" && run.terms && <>
-        <details open><summary>本次歌曲授权条款</summary><p>{run.terms}</p></details>
+      {(!requestScope && mode === "release" || !!requestScope && !!(run.releaseUrl || run.conversationUrl)) &&
+        run.state === "authorization" && run.terms && <section aria-label="歌曲授权确认">
+        <details open><summary>{run.title ? `《${run.title}》授权条款` : "本次歌曲授权条款"}</summary><p>{run.terms}</p></details>
         <label className="check"><input type="checkbox" checked={confirmedRun === run.requestId} disabled={busy}
           onChange={event => setConfirmedRun(event.target.checked ? run.requestId : undefined)} />我已核对本次授权协议，同意授权并提交审核。</label>
         <button type="button" className="primary" disabled={busy || confirmedRun !== run.requestId}
           onClick={() => runCommand("qishui.studio.authorize", { confirmed: true })}>同意授权并发布</button>
-      </>}
+      </section>}
       <div className="button-row">
         <button type="button" disabled={busy} onClick={() => runCommand("qishui.studio.openRun")}>查看官网窗口</button>
         {!requestScope && active && !["submitting-release", "waiting-review"].includes(run.step) &&

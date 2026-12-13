@@ -12,6 +12,7 @@ import {
 import { fanqieOrigin } from "../../shared/fanqie";
 import type { ApiCredentials } from "../api-credentials";
 import { isOfficialSignInRoute } from "../browser-accounts";
+import { traceBrowserOperation } from "../browser-step-log";
 import { fanqieArtistUrl } from "./directory-page";
 
 const loginUrl = fanqieOrigin + "/creator/music/login?invite_code=ZZYFID";
@@ -326,19 +327,24 @@ export async function createFanqieArtists(scope: FanqieArtistCreationScope, opti
 
     // The page also shows a second “新增艺人” in its empty state. Use the header action.
     guard();
-    await page.locator(".page-header").getByText("新增艺人", { exact: true }).click();
+    await traceBrowserOperation('click','fanqie-add-artist-open','add-artist-button',stageTimeout,
+      ()=>page.locator(".page-header").getByText("新增艺人", { exact: true }).click());
     const modal = page.locator(".arco-modal").filter({ visible: true, has: page.getByText("添加自定义艺人", { exact: true }) });
     const input = modal.getByPlaceholder("请输入艺人名称", { exact: true });
     const upload = modal.locator(".avatar-upload-container .image-upload-btn");
-    await upload.waitFor({ state: "visible", timeout: stageTimeout });
+    await traceBrowserOperation('wait','fanqie-artist-upload-ready','avatar-upload-button',stageTimeout,
+      ()=>upload.waitFor({ state: "visible", timeout: stageTimeout }));
     mark(`正在生成 ${version} 版艺人头像`);
     const avatar = await generateArtistAvatar(scope, options, guard);
     if (await options.verifyAccount() !== accountKey) throw Error("FANQIE_ACCOUNT_IDENTITY_MISMATCH");
     guard();
     mark(`正在上传 ${version} 版艺人头像`);
-    const [chooser] = await Promise.all([
-      page.waitForEvent("filechooser", { timeout: stageTimeout }), upload.click({ timeout: stageTimeout }),
-    ]).catch(() => { throw Error("FANQIE_ARTIST_AVATAR_UPLOAD"); });
+    const [chooser] = await traceBrowserOperation('wait','fanqie-avatar-filechooser','avatar-filechooser',stageTimeout,
+      ()=>Promise.all([
+        page.waitForEvent("filechooser", { timeout: stageTimeout }),
+        traceBrowserOperation('click','fanqie-avatar-upload','avatar-upload-button',stageTimeout,
+          ()=>upload.click({ timeout: stageTimeout })),
+      ])).catch(() => { throw Error("FANQIE_ARTIST_AVATAR_UPLOAD"); });
     guard();
     const accept = await chooser.element().getAttribute("accept");
     if (chooser.isMultiple() || !accept?.includes("image/jpeg")) throw Error("FANQIE_ARTIST_AVATAR_UPLOAD");
@@ -346,9 +352,11 @@ export async function createFanqieArtists(scope: FanqieArtistCreationScope, opti
 
     guard();
     mark(`正在填写 ${version} 版艺人名称和角色`);
-    await fillArtistFields(modal, input, name, guard);
+    await traceBrowserOperation('fill','fanqie-artist-fields','artist-form',stageTimeout,
+      ()=>fillArtistFields(modal, input, name, guard));
     mark(`正在核对 ${version} 版头像上传结果`);
-    const avatarSource = await waitForArtistAvatar(page, modal, guard);
+    const avatarSource = await traceBrowserOperation('wait','fanqie-avatar-upload-readback','avatar-preview',stageTimeout,
+      ()=>waitForArtistAvatar(page, modal, guard));
     const add = modal.getByRole("button", { name: "确认添加", exact: true });
     // Check actionability without clicking or reserving the name.
     await add.click({ trial: true, timeout: stageTimeout }).catch(error => {
@@ -371,17 +379,20 @@ export async function createFanqieArtists(scope: FanqieArtistCreationScope, opti
     // A lost reply keeps this name reserved. A later run clears it only when the artist is found.
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, new Date().toISOString(), { flag: "wx" });
-    const [response] = await Promise.all([
-      page.waitForResponse(reply => matchesAdd(reply, page, name), { timeout: stageTimeout }),
-      add.click({ timeout: stageTimeout }),
-    ]).catch(() => { throw Error("FANQIE_ARTIST_CREATE_UNCONFIRMED"); });
+    const [response] = await traceBrowserOperation('wait','fanqie-artist-create-receipt','artist-create-response',stageTimeout,
+      ()=>Promise.all([
+        page.waitForResponse(reply => matchesAdd(reply, page, name), { timeout: stageTimeout }),
+        traceBrowserOperation('click','fanqie-artist-create','confirm-add-artist-button',stageTimeout,
+          ()=>add.click({ timeout: stageTimeout })),
+      ])).catch(() => { throw Error("FANQIE_ARTIST_CREATE_UNCONFIRMED"); });
     const reply = z.object({ code: serviceCode }).safeParse(await response.json().catch(() => null));
     if (!response.ok() || !reply.success) throw Error("FANQIE_ARTIST_CREATE_UNCONFIRMED");
     if (reply.data.code !== 0) {
       clearPending(file);
       throw Error("FANQIE_ARTIST_CREATE_REJECTED");
     }
-    await modal.waitFor({ state: "hidden", timeout: stageTimeout });
+    await traceBrowserOperation('wait','fanqie-artist-modal-closed','artist-modal',stageTimeout,
+      ()=>modal.waitFor({ state: "hidden", timeout: stageTimeout }));
     if (!await findArtist(page, name, guard)) throw Error("FANQIE_ARTIST_CREATE_UNCONFIRMED");
     clearPending(file);
     verified.add(nameKey(name));

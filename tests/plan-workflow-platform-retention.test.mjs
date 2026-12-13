@@ -68,7 +68,6 @@ test("adding Miaoxiang music keeps the selected publication platform and account
   await expect(account).toHaveValue("fanqie-selected");
 
   await dialog.getByRole("group", { name: "流程模块" })
-    .getByRole("group", { name: "歌曲生成", exact: true })
     .getByRole("button", { name: "妙响 · 生成歌曲", exact: true }).click();
   await expect(platform).toHaveValue("fanqie");
   await expect(dialog.getByLabel("妙响发布账号", { exact: true })).toHaveValue("fanqie-selected");

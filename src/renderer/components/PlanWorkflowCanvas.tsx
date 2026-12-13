@@ -1,6 +1,6 @@
 import React, { useId, useRef, useState } from "react";
 import type { PlanWorkflowGraph } from "../../shared/plan-center";
-import { canConnectPlanWorkflowNodes, qishuiStudioNode } from "../../shared/plan-workflow-graph";
+import { canConnectPlanWorkflowNodes } from "../../shared/plan-workflow-graph";
 import { publicationPlatformOptions, workflowCategoryLabels, type WorkflowNodeDefinition } from "../../shared/platform-directory";
 import HelpNote from "./HelpNote";
 
@@ -226,8 +226,7 @@ export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSel
     <legend>工作流程</legend>
     <div className="plan-workflow-palette" role="group" aria-label="流程模块">
       {Object.entries(workflowCategoryLabels).map(([kind, label]) => {
-        const modules = kind === "publish" ? [...publicationPlatformOptions(catalog).map(({ node }) => node),
-          ...catalog.filter(node => node.id === qishuiStudioNode)]
+        const modules = kind === "publish" ? publicationPlatformOptions(catalog).map(({ node }) => node)
           : catalog.filter(node => node.kind === kind || (kind === "creation" && node.kind === "lyrics"));
         if (!modules.length) return null;
         return <div key={kind} className="plan-workflow-palette-group" role="group" aria-label={label}>

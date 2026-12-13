@@ -6,7 +6,7 @@ import { workVersionTitle } from "../shared/work-versions";
 import { PlanWorkflowFanqieAccountSchema, PlanWorkflowQishuiScopeSchema, PlanWorkflowQishuiSubmittedSchema, type PlanWorkflowPublicationStatus,
   type PlanWorkflowQishuiJob } from "../shared/plan-workflow-publication";
 import type { PlanCenterItem, PlanCenterList, PlanCenterRun } from "../shared/plan-center";
-import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
+import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, qishuiStudioNode, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
 import { hash, type Repository, type Row } from "./database";
 import { archivePublicationDownloads, type PlanArchiveCheckpoint } from "./download-archive";
 import { CenterStore } from "./plan-center/storage";
@@ -32,6 +32,16 @@ export function listWorkflowPublications(repo: Repository): PlanWorkflowPublicat
 
 function savePublication(repo: Repository, state: PlanWorkflowPublicationStatus) {
   repo.save("settings", { id: prefix + state.runId, value: state });
+}
+
+export function handoffQishuiConversation(repo: Repository, run: PlanCenterRun, result: {
+  itemId: string; title: string; conversationUrl: string;
+}) {
+  if (!run.snapshot.workflow?.graph?.edges.some(edge => edge.from === qishuiStudioNode && edge.to === "publish:qishui")) return;
+  const saved = readWorkflowPublication(repo, run.id);
+  const qishuiConversations = [...(saved?.qishuiConversations ?? []).filter(entry => entry.itemId !== result.itemId), result];
+  savePublication(repo, { runId: run.id, qishui: [], ...saved, state: "action_required",
+    detail: "WORKFLOW_QISHUI_CONVERSATION_READY", qishuiConversations });
 }
 
 function unboundFanqieTarget(run: PlanCenterRun) {

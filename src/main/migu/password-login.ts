@@ -3,6 +3,7 @@ import { awaitBeforeAbort } from "../../core/workflow/await-before-abort";
 import { miguLoginErrors, miguLoginTerms, type MiguPasswordLogin } from "../../shared/migu-login";
 import { miguOrigin, miguPortalUrl } from "../../shared/migu";
 import { navigatePlatformPage } from "../browser-navigation";
+import { traceBrowserOperation } from "../browser-step-log";
 import { miguPortalLoginState, pollMigu, waitMiguPortalReady, type MiguPortalLoginState } from "./portal-page";
 
 const passportOrigin = new URL(miguLoginTerms.service).origin;
@@ -60,6 +61,7 @@ async function creatorState(page: Page): Promise<MiguPortalLoginState | undefine
 }
 
 async function openPassport(page: Page) {
+  return traceBrowserOperation("click", "migu-open-passport", "login-register-button", 30_000, async () => {
   const opened = await safeRead(() => page.evaluate(({ origin, iframeSelector, loginButton }) => {
     if (window !== window.top || window.location.origin !== origin) return false;
     const shown = (element: Element) => element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
@@ -73,6 +75,7 @@ async function openPassport(page: Page) {
     return true;
   }, { origin: miguOrigin, iframeSelector, loginButton }));
   if (!opened) throw failure("MIGU_LOGIN_UNVERIFIED");
+  });
 }
 
 function passportPage(root: SVGElement | HTMLElement, input: PassportInput): FormState {
@@ -206,6 +209,19 @@ async function inspectPassport(
   page: Page, passport: Passport, signal: AbortSignal | undefined, action: Action,
   values?: Pick<PassportInput, "value" | "expected">,
 ): Promise<FormState> {
+  if (action !== "inspect" && action !== "outcome") return traceBrowserOperation(
+    action === "account" || action === "password" ? "fill" : "click",
+    "migu-login-" + action,
+    ({ "password-tab": "password-login-tab", account: "account-input", password: "password-input",
+      terms: "terms-checkbox", submit: "login-submit-button" } as Record<string, string>)[action] ?? "login-form",
+    30_000, () => inspectPassportAction(page, passport, signal, action, values));
+  return inspectPassportAction(page, passport, signal, action, values);
+}
+
+async function inspectPassportAction(
+  page: Page, passport: Passport, signal: AbortSignal | undefined, action: Action,
+  values?: Pick<PassportInput, "value" | "expected">,
+): Promise<FormState> {
   return await withPassportFrame(page, async frame => {
     if (frame !== passport.frame || frame.isDetached()) return "MIGU_LOGIN_FORM_UNVERIFIED";
     signal?.throwIfAborted();
@@ -233,6 +249,10 @@ async function credentialStep<T>(signal: AbortSignal | undefined, start: () => P
 }
 
 async function verifyOutcome(page: Page, signal: AbortSignal | undefined) {
+  return traceBrowserOperation("wait", "migu-login-outcome", "authenticated-account", outcomeTimeout,
+    () => verifyOutcomeAction(page, signal));
+}
+async function verifyOutcomeAction(page: Page, signal: AbortSignal | undefined) {
   const stable = stableState();
   const marker = await pollMigu(signal, outcomeTimeout, async () => {
     const state = await creatorState(page);

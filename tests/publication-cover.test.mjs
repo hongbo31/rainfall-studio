@@ -9,19 +9,24 @@ import test from "node:test";
 import { build } from "esbuild";
 import sharp from "sharp";
 
+const project = path.resolve(import.meta.dirname, "..");
+const browserWorkspace = path.join(path.dirname(project), path.basename(project) + "-browser-dev");
+const probeName = process.platform === "win32" ? "ffprobe.exe" : "ffprobe";
+const toolRoot = fs.existsSync(path.join(project, "tools", "media", probeName)) ? project : browserWorkspace;
 const { outputFiles } = await build({
-  stdin: { resolveDir: path.resolve(import.meta.dirname, ".."), contents: `
+  stdin: { resolveDir: project, contents: `
     export { Repository } from './src/core/database';
+    export { ffprobe } from './src/core/assets';
     export { uploadPublicationCoverChunk, publicationCoverFile, verifyPublicationCover } from './src/core/publication-cover';
     export { saveMiguTemplate, listMiguTemplates } from './src/core/migu-templates';
-    export { saveQishuiStudioStaticCover, setDownloadDirectory } from './src/core/download-archive';
+    export { archiveQishuiStudioExport, saveQishuiStudioStaticCover, setDownloadDirectory } from './src/core/download-archive';
   ` },
   bundle: true, write: false, platform: "node", packages: "external", format: "cjs",
 });
 const mod = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(mod, mod.exports,
-  createRequire(import.meta.url), path.resolve(import.meta.dirname, "../build"));
-const { Repository, uploadPublicationCoverChunk, publicationCoverFile, verifyPublicationCover,
+  createRequire(import.meta.url), path.join(toolRoot, "build"));
+const { Repository, ffprobe, archiveQishuiStudioExport, uploadPublicationCoverChunk, publicationCoverFile, verifyPublicationCover,
   saveMiguTemplate, listMiguTemplates, saveQishuiStudioStaticCover, setDownloadDirectory } = mod.exports;
 
 function fixture(t) {
@@ -67,6 +72,9 @@ test("static cover upload stores a verified image asset across multiple browser-
   setDownloadDirectory(repo, { root: downloads, expectedRevision: 0 });
   const input = { accountId: qishuiId, requestId, title: "静态封面测试", variant: "A",
     target: { platform: "migu", accountId, templateId: template.id } };
+  const prepared = await saveQishuiStudioStaticCover(studio, { ...input, prepareOnly: true });
+  assert.equal((await sharp(Buffer.from(prepared.base64, "base64")).metadata()).format, "jpeg");
+  assert.deepEqual(fs.readdirSync(downloads), []);
   const covers = await saveQishuiStudioStaticCover(studio, input);
   assert.equal(covers.length, 1);
   assert.equal((await sharp(covers[0]).metadata()).format, "jpeg");
@@ -82,7 +90,63 @@ test("legacy templates keep image generation and malformed static covers are rej
   assert.equal(template.coverAssetId, null);
   assert.deepEqual(await saveQishuiStudioStaticCover(studio, { accountId: randomUUID(), requestId: randomUUID(),
     target: { platform: "migu", accountId, templateId: template.id } }), []);
+  assert.equal(await saveQishuiStudioStaticCover(studio, { accountId: randomUUID(), requestId: randomUUID(),
+    target: { platform: "migu", accountId, templateId: template.id }, prepareOnly: true }), null);
   const wrongSize = await sharp({ create: { width: 512, height: 512, channels: 3, background: "red" } }).png().toBuffer();
   await assert.rejects(verifyPublicationCover(wrongSize, 1024), /PUBLICATION_COVER_RESOLUTION/u);
   await assert.rejects(verifyPublicationCover(Buffer.from("not an image"), 512), /PUBLICATION_COVER_INVALID/u);
+});
+
+test("AI songwriting requires an actual audio file, lyrics and a matching cover before archiving", {
+  skip: fs.existsSync(ffprobe) ? false : "ffprobe is required for the media acceptance test",
+}, async t => {
+  const { root, repo, accountId, fields } = fixture(t);
+  const template = saveMiguTemplate(repo, fields);
+  const sourceId = randomUUID(), requestId = randomUUID();
+  const target = { platform: "migu", accountId, templateId: template.id };
+  repo.save("accounts", { id: sourceId, provider: "qishui", name: "汽水账号" });
+  repo.save("settings", { id: `qishui-studio-run:${sourceId}:${requestId}`, value: {
+    accountId: sourceId, requestId, phase: "exporting", title: "归档歌曲", candidateId: "123_1",
+    publication: target, promptTemplateId: null, at: new Date().toISOString(),
+  } });
+  const downloads = path.join(root, "downloads");
+  fs.mkdirSync(downloads);
+  setDownloadDirectory(repo, { root: downloads, expectedRevision: 0 });
+  const sourceFile = path.join(root, "audio.wav");
+  fs.writeFileSync(sourceFile, "<html>并非音频</html>");
+  const cover = await sharp({ create: { width: 512, height: 512, channels: 3, background: "teal" } }).jpeg().toBuffer();
+  const input = { accountId: sourceId, strictRequestId: requestId, target, variant: "A", title: "归档歌曲",
+    sourceFile, lyrics: "第一行歌词\n第二行歌词", coverBase64: cover.toString("base64") };
+  await assert.rejects(archiveQishuiStudioExport(repo, { ...input, lyrics: " \n " }), /QISHUI_ARCHIVE_LYRICS_REQUIRED/u);
+  await assert.rejects(archiveQishuiStudioExport(repo, { ...input, coverBase64: undefined }), /QISHUI_ARCHIVE_COVER_REQUIRED/u);
+  await assert.rejects(archiveQishuiStudioExport(repo, input), /QISHUI_ARCHIVE_AUDIO_INVALID/u);
+  assert.deepEqual(fs.readdirSync(downloads), []);
+
+  const pcm = Buffer.alloc(44 + 16_000);
+  pcm.write("RIFF", 0);
+  pcm.writeUInt32LE(pcm.length - 8, 4);
+  pcm.write("WAVEfmt ", 8);
+  pcm.writeUInt32LE(16, 16);
+  pcm.writeUInt16LE(1, 20);
+  pcm.writeUInt16LE(1, 22);
+  pcm.writeUInt32LE(8000, 24);
+  pcm.writeUInt32LE(16_000, 28);
+  pcm.writeUInt16LE(2, 32);
+  pcm.writeUInt16LE(16, 34);
+  pcm.write("data", 36);
+  pcm.writeUInt32LE(16_000, 40);
+  fs.writeFileSync(sourceFile, pcm);
+  const first = await archiveQishuiStudioExport(repo, input);
+  assert.deepEqual(fs.readdirSync(path.dirname(first.audioPath)).sort(), ["归档歌曲.jpg", "归档歌曲.txt", "归档歌曲.wav"]);
+  assert.equal(fs.readFileSync(first.lyricPath, "utf8"), input.lyrics);
+  assert.deepEqual(fs.readFileSync(first.coverPath), cover);
+  assert.deepEqual(await archiveQishuiStudioExport(repo, input), first);
+
+  pcm.writeInt16LE(2300, 44);
+  fs.writeFileSync(sourceFile, pcm);
+  const second = await archiveQishuiStudioExport(repo, input);
+  assert.deepEqual([second.audioPath, second.coverPath, second.lyricPath].map(file => path.parse(file).name),
+    ["归档歌曲 (2)", "归档歌曲 (2)", "归档歌曲 (2)"]);
+  assert.equal(fs.readFileSync(first.audioPath).readInt16LE(44), 0);
+  assert.equal(fs.readFileSync(second.audioPath).readInt16LE(44), 2300);
 });

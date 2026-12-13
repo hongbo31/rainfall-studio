@@ -1,21 +1,30 @@
 import { randomInt } from "node:crypto";
-import { randomUUID } from "node:crypto";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Download, Locator, Page } from "playwright-core";
-import { qishuiInstrumentalStyleSuffix, qishuiOrigin, qishuiPromptLimit, qishuiRegions,
+import type { ElementHandle, FileChooser, Locator, Page } from "playwright-core";
+import { QishuiAiPublishUrlSchema, qishuiInstrumentalStyleSuffix, qishuiOrigin, qishuiProjectIdFromUrl, qishuiPromptLimit, qishuiRegions,
   qishuiGenerationRetryableRejection, qishuiReleaseRetryableCutoff, type QishuiStudioInput, type QishuiStudioSettings } from "../shared/qishui";
 import { navigatePlatformPage } from "./browser-navigation";
+import { openRelatedBrowserWindow } from "./background-page";
+import { markQishuiStudioPage } from "./qishui-browser-window";
+import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
+import { confirmQishuiEditorSwitch, findQishuiSourceWaveform, hasNewQishuiExportFailure, readQishuiEditorProjectUrl, qishuiEditorExportFailureDialog, qishuiEditorExportProgress,
+  qishuiEditorExportResult, qishuiEditorReplyIds,
+  qishuiEditorTrackVolumes, saveQishuiEditorExportDownload, splitQishuiAiSongTwoTracks, waitForQishuiEditorExportReady,
+  waitForQishuiEditorPublishButton } from "./qishui-ai-song-page";
 import { isQishuiLoginPage } from "./qishui-session";
+import { configureQishuiExportDialog, findQishuiExportDialog,
+  qishuiExportDialogTimeout as exportDialogTimeout } from "./qishui-editor-export-dialog";
+export { findQishuiExportDialog, waitForQishuiExportDialogReady } from "./qishui-editor-export-dialog";
 
 type Guard = () => void;
-type ReleaseProgress = (step: "opening-release-settings" | "waiting-release-data" | "filling-release" | "waiting-authorization") => void;
+type CreationGuard = Guard & { verifyForm?: () => Promise<void> };
+type ReleaseProgress = (step: "opening-release-settings" | "waiting-release-data" | "filling-release" | "filling-release-lyrics" | "generating-release-cover" | "waiting-release-cover" | "waiting-authorization") => void;
 type PointerPoint = { x: number; y: number };
 const readyTimeout = 25_000;
-const exportDownloadTimeout = 15 * 60_000;
 const releasePageTimeout = 90_000;
+const releaseCoverRetryLimit = 3;
+const releaseClipRetryLimit = 3;
+type ReleaseClipRetries = { count: number };
 const releaseDataTimeout = 10 * 60_000;
 const authorizationDialogTimeout = 90_000;
 const cards = "[data-library-material-id]";
@@ -42,6 +51,7 @@ const astraReleaseRoute = (page: Page) => qishuiPage(page) &&
   /^\/console\/complete-publish-astra\/?$/u.test(new URL(page.url()).pathname);
 
 async function waitFor<T>(guard: Guard, read: () => Promise<T | undefined>, timeout: number, code: string): Promise<T> {
+  return traceBrowserOperation("wait", code, code, timeout, async () => {
   const deadline = Date.now() + timeout;
   do {
     guard();
@@ -53,76 +63,16 @@ async function waitFor<T>(guard: Guard, read: () => Promise<T | undefined>, time
     await delay(400);
   } while (Date.now() < deadline);
   throw Error(code);
+  });
 }
 
-function clickAndWaitForDownload(page: Page, locator: Locator, guard: Guard, clickTimeout: number,
-  downloadTimeout: number): Promise<Download> {
-  const context = page.context();
-  return new Promise((resolve, reject) => {
-    const observed = new Set<Page>();
-    let settled = false;
-    const cleanup = () => {
-      clearTimeout(timer);
-      context.off("page", observe);
-      for (const target of observed) target.off("download", onDownload);
-    };
-    const finish = (error?: unknown, download?: Download) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (error) reject(error);
-      else if (download) resolve(download);
-      else reject(Error("QISHUI_EXPORT_DOWNLOAD_TIMEOUT"));
-    };
-    const onDownload = (download: Download) => {
-      try { guard(); finish(undefined, download); }
-      catch (error) { finish(error); }
-    };
-    const observe = (target: Page) => {
-      if (observed.has(target) || target.isClosed()) return;
-      observed.add(target);
-      target.on("download", onDownload);
-    };
-    const timer = setTimeout(() => {
-      try { guard(); finish(Error("QISHUI_EXPORT_DOWNLOAD_TIMEOUT")); }
-      catch (error) { finish(error); }
-    }, downloadTimeout);
-    for (const target of context.pages()) observe(target);
-    context.on("page", observe);
-    try { guard(); }
-    catch (error) { finish(error); return; }
-    void (async () => {
-      const pointAt = async () => waitFor<PointerPoint>(guard, async () => {
-        if (await locator.count() !== 1) return;
-        return locator.evaluate(button => {
-          if (!(button instanceof HTMLButtonElement) || button.disabled ||
-            button.getAttribute("aria-disabled") === "true" || button.closest("[inert]")) return;
-          button.scrollIntoView({ block: "center", inline: "center" });
-          const bounds = button.getBoundingClientRect();
-          if (bounds.width <= 0 || bounds.height <= 0) return;
-          const candidates = [
-            { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 },
-            { x: bounds.left + bounds.width * .25, y: bounds.top + bounds.height / 2 },
-            { x: bounds.left + bounds.width * .75, y: bounds.top + bounds.height / 2 },
-          ];
-          return candidates.find(point => {
-            const hit = document.elementFromPoint(point.x, point.y);
-            return !!hit && (hit === button || button.contains(hit));
-          });
-        });
-      }, clickTimeout, "QISHUI_EXPORT_DOWNLOAD_BUTTON_BLOCKED");
-      let point = await pointAt();
-      await hoverAt(locator, point, guard, "QISHUI_EXPORT_DOWNLOAD_BUTTON_BLOCKED");
-      // Hover can move the action row; recompute the actual hit point before clicking.
-      point = await pointAt();
-      guard();
-      await clickAt(locator, point, guard, "QISHUI_EXPORT_DOWNLOAD_BUTTON_BLOCKED");
-    })().catch(error => {
-      try { guard(); finish(error instanceof Error && error.message.startsWith("QISHUI_EXPORT_DOWNLOAD_BUTTON_")
-        ? error : Error("QISHUI_EXPORT_DOWNLOAD_CLICK_FAILED", { cause: error })); }
-      catch (guardError) { finish(guardError); }
-    });
-  });
+async function clickExportDownload(locator: Locator, guard: Guard, timeout: number) {
+  const blocked = "QISHUI_EXPORT_DOWNLOAD_BUTTON_BLOCKED";
+  const pointAt = () => waitFor(guard, async () => await releaseButtonPoint(locator), timeout, blocked);
+  const point = await pointAt();
+  await hoverAt(locator, point, guard, blocked);
+  // Hover can move the action row, so recompute the hit point.
+  await clickAt(locator, await pointAt(), guard, blocked, "download-exported-work");
 }
 
 async function ready(locator: Locator, guard: Guard, code = "QISHUI_STUDIO_CONTROL_CHANGED", timeout = readyTimeout) {
@@ -132,16 +82,18 @@ async function ready(locator: Locator, guard: Guard, code = "QISHUI_STUDIO_CONTR
   }, timeout, code);
 }
 
-async function click(locator: Locator, guard: Guard, code?: string, waitTimeout = readyTimeout) {
+async function click(locator: Locator, guard: Guard, code?: string, waitTimeout = readyTimeout, target = code ?? "qishui-control") {
+  await traceBrowserOperation("click", target, target, waitTimeout + readyTimeout, async () => {
   await (await ready(locator, guard, code, waitTimeout)).click({ timeout: readyTimeout }).catch(error => {
     guard();
     if (code && error instanceof Error && error.name === "TimeoutError") throw Error(code, { cause: error });
     throw error;
   });
   guard();
+  });
 }
 
-export async function deleteQishuiUntitledProjects(page: Page, check: Guard) {
+export async function deleteQishuiUntitledProjects(page: Page, check: Guard, protectedProjectIds: ReadonlySet<string> = new Set()) {
   const assetsUrl = qishuiOrigin + "/studio/assets";
   const error = "QISHUI_PROJECT_CLEANUP_UNVERIFIED";
   const guard = () => {
@@ -153,24 +105,35 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard) {
     { platform: "ACCOUNT", origin: qishuiOrigin, guard: check });
   guard();
   if (!response?.ok() || await isQishuiLoginPage(page)) throw Error(error);
+  await page.waitForLoadState("load", { timeout: readyTimeout });
+  guard();
 
   const exactSpan = (label: RegExp) => page.locator("span").filter({ hasText: label }).filter({ visible: true });
-  await click(exactSpan(/^工程文件$/u), guard, error);
-  await page.waitForLoadState("networkidle", { timeout: readyTimeout });
+  const projectsTab = page.getByRole("tab", { name: "工程文件", exact: true })
+    .or(page.getByRole("button", { name: "工程文件", exact: true })).filter({ visible: true });
+  const projectsTabText = page.locator('xpath=//div[text()="工程文件"] | //span[text()="工程文件"]').filter({ visible: true });
+  const tab = await waitFor(guard, async () => {
+    const tabs = await projectsTab.count();
+    if (tabs === 1) return projectsTab;
+    if (tabs === 0 && await projectsTabText.count() === 1) return projectsTabText;
+  }, readyTimeout, "QISHUI_PROJECT_TAB_UNAVAILABLE");
+  await click(tab, guard, "QISHUI_PROJECT_TAB_UNAVAILABLE", readyTimeout, "project-files-tab");
 
-  const projects = page.locator('article[aria-label="新项目"]').filter({ visible: true });
   const more = 'xpath=./div[3]//div[@aria-label="更多操作"]';
-  const loading = page.locator('[aria-busy="true"], [role="progressbar"], .semi-spin-spinning, .semi-skeleton-active')
-    .filter({ visible: true });
+  const projects = page.locator('article[aria-label="新项目"]').filter({ visible: true, has: page.locator(more) });
+  const panels = page.getByRole("tabpanel").filter({ visible: true });
+  const loading = '[aria-busy="true"], .semi-spin-spinning, .semi-skeleton-active';
+  const waitingSince = performance.now();
   let previousCount: number | undefined;
   let stableSince = 0;
   const count = await waitFor(guard, async () => {
-    if (await loading.count()) {
-      previousCount = undefined;
-      return;
-    }
+    if (performance.now() - waitingSince < 4_000) return;
     const current = await projects.locator(more).count();
-    if (current > 0 && await projects.count() !== current) {
+    const panelBusy = await panels.and(page.locator('[aria-busy="true"]')).count() > 0 ||
+      await panels.locator(loading).filter({ visible: true }).count() > 0;
+    const projectBusy = await projects.evaluateAll((rows, selectors) =>
+      rows.some(row => !!row.closest(selectors)), loading);
+    if (panelBusy || projectBusy || await projects.count() !== current) {
       previousCount = undefined;
       return;
     }
@@ -178,30 +141,93 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard) {
       previousCount = current;
       stableSince = performance.now();
     }
-    if (performance.now() - stableSince >= 500) return current;
-  }, readyTimeout, error);
+    if (performance.now() - stableSince >= 1_000) return current;
+  }, readyTimeout, "QISHUI_PROJECT_LIST_UNAVAILABLE");
+  await recordBrowserStep("wait", "ok", "project-files-count", { target: `untitled-project-count:${count}` });
   if (count === 0) return;
 
-  const remove = exactSpan(/^删除$/u);
+  const deleteAction = exactSpan(/^删除$/u);
+  const scopedDelete = deleteAction.and(page.locator('[role="menu"] span, .semi-dropdown-menu span'));
+  const deleteDialog = page.locator('[role="dialog"], [role="alertdialog"], .semi-modal-content, [aria-modal="true"]')
+    .filter({ has: page.getByText(/^确定删除工程文件[？?]$/u) }).filter({ visible: true });
+  const deleteTarget = deleteDialog.locator('[class*="deleteConfirmTarget-"]').filter({ hasText: /^新项目$/u })
+    .or(deleteDialog.getByText(/确认删除\s*新项目\s*吗[？?]/u)).filter({ visible: true });
+  // The current modal uses aria-label="confirm" with "删除" as its visible text.
+  const dialogDelete = deleteDialog.getByRole("button").filter({ has: deleteAction }).filter({ visible: true });
   const confirm = page.getByRole("button", { name: "确定", exact: true })
-    .filter({ has: exactSpan(/^确定$/u), visible: true });
-  for (let remaining = count; remaining > 0; remaining--) {
+    .or(page.locator('xpath=//button[span[text()="确定"]]')).filter({ visible: true });
+  const dialogConfirm = deleteDialog.getByRole("button").and(confirm);
+  const scopedConfirm = confirm.and(page.locator('[role="dialog"] button, [role="alertdialog"] button, ' +
+    '.semi-modal-content button, .semi-popconfirm button, [aria-modal="true"] button'));
+  const removeProject = async (project: Locator, removed: () => Promise<boolean>) => {
     guard();
-    if (await projects.count() !== remaining || await remove.count() || await confirm.count()) throw Error(error);
-    await click(projects.first().locator(more).filter({ visible: true }), guard, error);
-    await click(remove, guard, error);
-    await click(confirm, guard, error);
+    if (await project.count() !== 1 || await deleteDialog.count() || await scopedConfirm.count()) throw Error(error);
+    const unrelatedDelete = await deleteAction.count();
+    if (await scopedDelete.count()) throw Error("QISHUI_PROJECT_DELETE_MENU_UNAVAILABLE");
+    const trigger = project.locator(more).filter({ visible: true });
+    await project.hover({ timeout: readyTimeout });
+    await click(trigger, guard, "QISHUI_PROJECT_MORE_UNAVAILABLE", readyTimeout, "untitled-project-more");
+    const remove = await waitFor(guard, async () => {
+      if (await scopedDelete.count() === 1) return scopedDelete;
+      if (unrelatedDelete === 0 && await deleteAction.count() === 1) return deleteAction;
+    }, readyTimeout, "QISHUI_PROJECT_DELETE_MENU_UNAVAILABLE");
+    const unrelatedConfirm = await confirm.count();
+    await click(remove, guard, "QISHUI_PROJECT_DELETE_MENU_UNAVAILABLE", readyTimeout, "delete-project-menu-item");
+    const confirmation = await waitFor(guard, async () => {
+      const dialogs = await deleteDialog.count();
+      if (dialogs > 0) {
+        if (dialogs !== 1 || !await deleteTarget.count()) return;
+        const deleteButtons = await dialogDelete.count();
+        if (deleteButtons === 1) return dialogDelete;
+        if (deleteButtons === 0 && await dialogConfirm.count() === 1) return dialogConfirm;
+        return;
+      }
+      const scoped = await scopedConfirm.count();
+      if (scoped === 1) return scopedConfirm;
+      if (scoped === 0 && unrelatedConfirm === 0 && await confirm.count() === 1) return confirm;
+    }, readyTimeout, "QISHUI_PROJECT_DELETE_CONFIRM_UNAVAILABLE");
+    await click(confirmation, guard, "QISHUI_PROJECT_DELETE_CONFIRM_UNAVAILABLE", readyTimeout, "confirm-project-delete");
+    let removalChecks = 0;
     await waitFor(guard, async () => {
-      if (await projects.count() === remaining - 1 && !await confirm.count() && !await remove.count()) return true;
-    }, readyTimeout, error);
+      removalChecks = await removed() && !await deleteDialog.count() && !await confirmation.count() ? removalChecks + 1 : 0;
+      if (removalChecks >= 2) return true;
+    }, readyTimeout, "QISHUI_PROJECT_DELETE_RECEIPT_UNKNOWN");
+  };
+  if (!protectedProjectIds.size) {
+    for (let remaining = count; remaining > 0; remaining--) {
+      if (await projects.count() !== remaining) throw Error(error);
+      await removeProject(projects.first(), async () => await projects.count() === remaining - 1);
+    }
+    return;
   }
+
+  // Asset rows without a verified ID may be one of the saved jump links.
+  const identities = await projects.evaluateAll(rows => rows.map(row => ({
+    dataId: row.getAttribute("data-project-id"),
+    links: [...row.querySelectorAll("a[href]")].map(anchor => anchor.getAttribute("href") ?? ""),
+  })));
+  const attribute = (value: string) => `"${value.replace(/[\\"\n\r\f]/gu, ch => `\\${ch.codePointAt(0)!.toString(16)} `)}"`;
+  let skipped = false;
+  for (const { dataId, links } of identities) {
+    const navigation = links.filter(link => qishuiProjectIdFromUrl(link));
+    const ids = new Set([dataId?.trim(), ...navigation.map(qishuiProjectIdFromUrl)].filter(Boolean));
+    if (ids.size !== 1) { skipped = true; continue; }
+    const [id] = ids;
+    if (!id || protectedProjectIds.has(id)) continue;
+    const project = dataId?.trim()
+      ? projects.and(page.locator(`[data-project-id=${attribute(dataId)}]`))
+      : projects.filter({ has: page.locator(`a[href=${attribute(navigation[0])}]`) });
+    await removeProject(project, async () => await project.count() === 0);
+  }
+  if (skipped) throw Error(error);
 }
 
-async function clickAt(locator: Locator, point: PointerPoint, guard: Guard, code: string) {
+async function clickAt(locator: Locator, point: PointerPoint, guard: Guard, code: string, target = code) {
   const bounds = await locator.boundingBox();
   if (!bounds || point.x < bounds.x || point.y < bounds.y || point.x >= bounds.x + bounds.width ||
     point.y >= bounds.y + bounds.height) throw Error(code);
-  await locator.click({ force: true, position: { x: point.x - bounds.x, y: point.y - bounds.y }, timeout: readyTimeout })
+  await traceBrowserOperation("click", code, target, readyTimeout, () => locator.click({
+    force: true, position: { x: point.x - bounds.x, y: point.y - bounds.y }, timeout: readyTimeout }))
     .catch(error => {
       guard();
       if (error instanceof Error && error.name === "TimeoutError") throw Error(code, { cause: error });
@@ -223,12 +249,62 @@ async function hoverAt(locator: Locator, point: PointerPoint, guard: Guard, code
   guard();
 }
 
-async function fillCreationField(locator: Locator, text: string, guard: Guard, code: string) {
-  await (await ready(locator, guard, code)).fill(text, { timeout: readyTimeout }).catch(error => {
-    guard();
-    if (error instanceof Error && error.name === "TimeoutError") throw Error(code, { cause: error });
+type CreationField = { locator: Locator; text: string; code: string; lyrics?: true; optional?: true };
+
+async function stableCreationRead(guard: Guard, check: () => Promise<boolean>, code: string) {
+  let consecutive = 0;
+  await waitFor(guard, async () => {
+    consecutive = await check() ? consecutive + 1 : 0;
+    if (consecutive >= 3) return true;
+  }, readyTimeout, code);
+}
+
+async function creationFieldMatches(field: CreationField) {
+  const { locator, text, lyrics, optional, code } = field;
+  const count = await locator.count();
+  if (count > 1) throw Error(code);
+  if (!count) return optional === true;
+  const normalized = (value: string) => value.replace(/\s+/gu, " ").trim();
+  if (!optional && !await locator.isEditable()) return false;
+  try {
+    return lyrics ? normalized(await locator.innerText({ timeout: 2_000 })) === normalized(text)
+      : await locator.inputValue({ timeout: 2_000 }) === text;
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") return false;
     throw error;
-  });
+  }
+}
+
+async function fillCreationField(field: CreationField, guard: Guard) {
+  const { locator, text, code } = field;
+  let fills = 0;
+  let retryAfter = 0;
+  await stableCreationRead(guard, async () => {
+    if (await creationFieldMatches(field)) return true;
+    if (fills < 2 && performance.now() >= retryAfter && await locator.count() === 1 && await locator.isEditable()) {
+      guard();
+      await locator.fill(text, { timeout: 2_000 }).catch(error => {
+        guard();
+        if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
+      });
+      fills++;
+      retryAfter = performance.now() + 1_200;
+    }
+    return false;
+  }, code);
+}
+
+async function creationPrompt(field: Locator, input: QishuiStudioInput, text: string, limit: number, suffix = "") {
+  const maxLength = Number(await field.getAttribute("maxlength", { timeout: readyTimeout }));
+  const budget = Number.isSafeInteger(maxLength) && maxLength > 0 ? Math.min(maxLength, limit) : limit;
+  const hints = [input.titleA, input.titleB].filter((title): title is string => !!title?.trim());
+  const prefix = hints.length ? `歌名参考：${hints.join("、")}\n\n` : "";
+  const normalize = (value: string) => value.replace(/\r\n?/gu, "\n");
+  const normalized = normalize(prefix);
+  const header = normalized.length + suffix.length < budget ? normalized : "";
+  const content = normalize(text).slice(0, Math.max(0, budget - header.length - suffix.length)).replace(/[\uD800-\uDBFF]$/u, "");
+  if (!content.trim() || header.length + content.length + suffix.length > budget) throw Error("QISHUI_STYLE_TOO_LONG");
+  return header + content + suffix;
 }
 
 async function dismissBookmarkReminder(page: Page, guard: Guard) {
@@ -295,11 +371,12 @@ async function selectQishuiModel(page: Page, model: NonNullable<QishuiStudioInpu
   await ready(select, guard, unavailable);
   const selectedText = select.locator(".semi-select-selection-text");
   const hasSelection = async () => {
+    if (await select.count() !== 1) return;
     if (await select.getAttribute("aria-expanded") === "true") return;
     const label = await selectedText.count() === 1 ? selectedText : select;
     return (await label.innerText()).trim() === model ? true : undefined;
   };
-  if (await hasSelection()) return;
+  if (await hasSelection()) return hasSelection;
   if (await select.getAttribute("aria-expanded") !== "true") await click(select, guard, unavailable);
 
   const auto = page.getByRole("switch", { name: "自动选择模型", exact: true }).filter({ visible: true });
@@ -323,6 +400,7 @@ async function selectQishuiModel(page: Page, model: NonNullable<QishuiStudioInpu
     await click(option, guard, unavailable);
   }
   await waitFor(guard, hasSelection, readyTimeout, unavailable);
+  return hasSelection;
 }
 
 export async function prepareQishuiCreation(page: Page, input: QishuiStudioInput, settings: QishuiStudioSettings, check: Guard) {
@@ -331,16 +409,17 @@ export async function prepareQishuiCreation(page: Page, input: QishuiStudioInput
     if (qishuiLoginRoute(page)) throw Error("QISHUI_STUDIO_LOGIN_REQUIRED");
     if (!studioRoute(page)) throw Error("QISHUI_STUDIO_PAGE_CHANGED");
   };
+  let verifyForm: () => Promise<void>;
   try {
-    await configureQishuiCreation(page, input, settings, guard);
+    verifyForm = await configureQishuiCreation(page, input, settings, guard);
   } catch (error) {
     guard();
     // The official page can replace the initial document before its controls finish loading.
     if (!(error instanceof Error) || !/execution context was destroyed|cannot find context with specified id|frame was detached/iu.test(error.message))
       throw error;
-    await configureQishuiCreation(page, input, settings, guard);
+    verifyForm = await configureQishuiCreation(page, input, settings, guard);
   }
-  return guard;
+  return Object.assign(guard, { verifyForm });
 }
 
 async function configureQishuiCreation(page: Page, input: QishuiStudioInput, settings: QishuiStudioSettings, guard: Guard) {
@@ -413,59 +492,56 @@ async function configureQishuiCreation(page: Page, input: QishuiStudioInput, set
       retryAt = Date.now() + 1500;
     }
   }, readyTimeout, modeUnavailable);
+  await stableCreationRead(guard, modeReady, modeUnavailable);
   const pure = settings.songType === "instrumental";
   const pureToggle = page.getByTestId("pure-music-switch-toggle").filter({ visible: true });
   const pureState = pureToggle.getByRole("switch", { includeHidden: true });
   const pureMusicUnavailable = "QISHUI_STUDIO_PURE_MUSIC_UNVERIFIED";
+  const pureMatches = async () => await pureState.count() === 1 && await pureState.isChecked({ timeout: 2_000 }) === pure;
+  const controls = [{ code: modeUnavailable, matches: modeReady }];
+  const fields: CreationField[] = [];
   const setPureMusic = async () => {
     await ready(pureToggle, guard, pureMusicUnavailable);
     const semiSwitch = pureToggle.and(page.locator(".semi-switch"));
     await setSwitch(pureState, pure, guard, pureMusicUnavailable, await semiSwitch.count() === 1 ? semiSwitch : pureState);
+    await stableCreationRead(guard, pureMatches, pureMusicUnavailable);
   };
 
   // Configure the switch before filling the editor, which may be remounted by mode changes.
-  if (simple) await setPureMusic();
+  if (simple) {
+    await setPureMusic();
+    controls.push({ code: pureMusicUnavailable, matches: pureMatches });
+  }
 
   if (input.model) {
-    await selectQishuiModel(page, input.model, guard);
-    await waitFor(guard, async () => await modeReady() ? true : undefined, readyTimeout, modeUnavailable);
+    const selectedModel = await selectQishuiModel(page, input.model, guard);
+    const matches = async () => !!await selectedModel();
+    await stableCreationRead(guard, matches, "QISHUI_STUDIO_MODEL_UNAVAILABLE");
+    controls.push({ code: "QISHUI_STUDIO_MODEL_UNAVAILABLE", matches });
+    if (simple && !await pureMatches()) await setPureMusic();
   }
 
   if (simple) {
-    if (input.model) await waitFor(guard, async () => {
-      if (await pureState.count() === 1 && await pureState.isChecked({ timeout: readyTimeout }) === pure) return true;
-    }, readyTimeout, pureMusicUnavailable);
     const code = "QISHUI_STUDIO_INSPIRATION_UNVERIFIED";
-    const titleHints = [input.titleA, input.titleB].filter((title): title is string => !!title?.trim());
-    const prompt = [titleHints.length ? `歌名参考：${titleHints.join("、")}` : "", input.inspiration]
-      .filter(Boolean).join("\n\n").replace(/\r\n?/gu, "\n");
-    if (prompt.length > qishuiPromptLimit) throw Error("QISHUI_STYLE_TOO_LONG");
-    await fillCreationField(inspiration, prompt, guard, code);
-    await waitFor(guard, async () => await inspiration.inputValue({ timeout: readyTimeout }) === prompt ? true : undefined,
-      readyTimeout, code);
+    await ready(inspiration, guard, code);
+    fields.push({ locator: inspiration, text: await creationPrompt(inspiration, input, input.inspiration, 500), code });
   } else {
     const explicitInstrumental = await pureToggle.isVisible();
-    if (explicitInstrumental) await setPureMusic();
+    if (explicitInstrumental) {
+      await setPureMusic();
+      controls.push({ code: pureMusicUnavailable, matches: pureMatches });
+    }
     const lyrics = page.getByTestId("lyric-editor").locator('[contenteditable="true"]').filter({ visible: true });
     const lyricCode = "QISHUI_STUDIO_LYRICS_UNVERIFIED";
     if (!pure) {
-      await fillCreationField(lyrics, input.lyrics.replace(/\r\n?/gu, "\n"), guard, lyricCode);
-      const normalized = (text: string) => text.replace(/\s+/gu, " ").trim();
-      await waitFor(guard, async () => normalized(await lyrics.innerText({ timeout: readyTimeout })) === normalized(input.lyrics)
-        ? true : undefined, readyTimeout, lyricCode);
-    } else if (await lyrics.count()) {
-      await fillCreationField(lyrics, "", guard, lyricCode);
+      fields.push({ locator: lyrics, text: input.lyrics.replace(/\r\n?/gu, "\n"), code: lyricCode, lyrics: true });
+    } else {
+      fields.push({ locator: lyrics, text: "", code: lyricCode, lyrics: true, optional: true });
     }
-    const titleHints = [input.titleA, input.titleB].filter((title): title is string => !!title?.trim());
-    const styleWithTitles = [titleHints.length ? `歌名参考：${titleHints.join("、")}` : "", input.style]
-      .filter(Boolean).join("\n\n");
-    const styleText = (pure && !explicitInstrumental ? styleWithTitles + qishuiInstrumentalStyleSuffix : styleWithTitles)
-      .replace(/\r\n?/gu, "\n");
-    if (styleText.length > qishuiPromptLimit) throw Error("QISHUI_STYLE_TOO_LONG");
     const styleCode = "QISHUI_STUDIO_STYLE_UNVERIFIED";
-    await fillCreationField(style, styleText, guard, styleCode);
-    await waitFor(guard, async () => await style.inputValue({ timeout: readyTimeout }) === styleText ? true : undefined,
-      readyTimeout, styleCode);
+    await ready(style, guard, styleCode);
+    const suffix = pure && !explicitInstrumental ? qishuiInstrumentalStyleSuffix : "";
+    fields.push({ locator: style, text: await creationPrompt(style, input, input.style, qishuiPromptLimit, suffix), code: styleCode });
     if (!pure) {
       const gender = page.locator('[class*="genderSection-"]')
         .filter({ has: page.getByText("人声性别", { exact: true }) });
@@ -473,12 +549,43 @@ async function configureQishuiCreation(page: Page, input: QishuiStudioInput, set
         .filter({ hasText: settings.voice === "male" ? /^男声$/u : /^女声$/u, visible: true });
       const code = "QISHUI_STUDIO_VOICE_UNVERIFIED";
       await ready(voice, guard, code);
-      const selected = () => voice.evaluate(node => node.getAttribute("aria-checked") === "true" ||
+      const selected = async () => await voice.count() === 1 && await voice.evaluate(node => node.getAttribute("aria-checked") === "true" ||
         (node.getAttribute("class") ?? "").split(/\s+/u).some(name => /^(?:genderOption)?(?:selected|active|checked)(?:[-_]|$)/iu.test(name)));
       if (!await selected()) await click(voice, guard, code);
-      await waitFor(guard, async () => await selected() ? true : undefined, readyTimeout, code);
+      await stableCreationRead(guard, selected, code);
+      controls.push({ code, matches: selected });
     }
   }
+  for (const field of fields) await fillCreationField(field, guard);
+  const verificationCode = "QISHUI_STUDIO_CREATION_FORM_UNVERIFIED";
+  const verifyForm = async () => {
+    let blockingCode = verificationCode;
+    const restored = new Set<CreationField>();
+    try {
+      await stableCreationRead(guard, async () => {
+        for (const control of controls) {
+          if (await control.matches()) continue;
+          blockingCode = control.code;
+          return false;
+        }
+        for (const field of fields) {
+          if (await creationFieldMatches(field)) continue;
+          blockingCode = field.code;
+          if (!restored.has(field)) {
+            restored.add(field);
+            await fillCreationField(field, guard);
+          }
+          return false;
+        }
+        return true;
+      }, verificationCode);
+    } catch (error) {
+      if (error instanceof Error && error.message === verificationCode) throw Error(blockingCode, { cause: error });
+      throw error;
+    }
+  };
+  await verifyForm();
+  return verifyForm;
 }
 
 async function readCards(page: Page) {
@@ -535,8 +642,9 @@ export async function findAlternateQishuiCandidate(page: Page, candidate: { id: 
   return rows.length === 1 ? { id: rows[0]!.id, title: rows[0]!.title } : undefined;
 }
 
-export async function generateQishuiCandidate(page: Page, guard: Guard, dispatched: () => void | Promise<void>, allCandidates = false,
-  markDispatched: () => void = () => {}, onQueueWait: (waiting: boolean) => void | Promise<void> = () => {}) {
+export async function generateQishuiCandidate(page: Page, guard: CreationGuard, dispatched: () => void | Promise<void>, allCandidates = false,
+  markDispatched: () => void = () => {}, onQueueWait: (waiting: boolean) => void | Promise<void> = () => {},
+  inLibraryOrder = false, onPairBound: () => void = () => {}) {
   const submit = page.getByTestId("create-song-button");
   const library = page.getByRole("button", { name: "来自PC", exact: true }).filter({ visible: true });
   const emptyLibrary = page.getByText("期待你的作品", { exact: true }).filter({ visible: true });
@@ -648,6 +756,7 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
     }
     if (await queueBusy()) return false;
     guard();
+    await guard.verifyForm?.();
     await dispatched();
     if (await queueBusy()) return false;
     const dispatchCheck = await findGenerateButtonPoints(submit, point);
@@ -669,7 +778,8 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
     // automation independent of other top-level desktop windows (for example
     // Sandboxie compatibility prompts) covering the visible browser window.
     // The DOM hit-test above still rejects overlays inside the website itself.
-    await submit.click({ force: true, timeout: readyTimeout });
+    await traceBrowserOperation("click", "generate-song", "generate-song-button", readyTimeout,
+      () => submit.click({ force: true, timeout: readyTimeout }));
     generationDispatchedAt = Date.now();
     return true;
   }, readyTimeout, "QISHUI_GENERATE_BUTTON_OBSCURED").catch(error => {
@@ -692,7 +802,7 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
   const baseline = new Set([...baselineCardIds].map(batchId).filter((id): id is string => !!id));
   const baselineSequences = [...baseline].map(batchSequence).filter((value): value is number => value !== undefined);
   const newestBaselineSequence = baselineSequences.length ? Math.max(...baselineSequences) : undefined;
-  let pairIds: string[] | undefined;
+  let pairBound = false;
   let generationStartConfirmed = false;
   let candidateIdentityMissingSince: number | undefined;
   const pair = await waitFor(guard, async () => {
@@ -724,9 +834,21 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
     // those identities while they are pending, then wait for both same cards
     // to become playable. This excludes completed history that lazy-loads into
     // the library after the click and avoids matching by generated titles.
-    for (const row of rows) {
-      if (!baselineCardIds.has(row.id) && pendingCard(row) && !pendingCandidateIds.includes(row.id))
-        pendingCandidateIds.push(row.id);
+    if (!pairBound) {
+      for (const row of rows) {
+        if (!baselineCardIds.has(row.id) && pendingCard(row) && !pendingCandidateIds.includes(row.id))
+          pendingCandidateIds.push(row.id);
+      }
+      const group = batchId(pendingCandidateIds[0] ?? "");
+      const otherGroup = batchId(pendingCandidateIds[1] ?? "");
+      const sequence = group ? batchSequence(group) : undefined;
+      if (group && otherGroup && group !== otherGroup) throw Error("QISHUI_GENERATION_AMBIGUOUS");
+      if (pendingCandidateIds.length === 2 && group && group === otherGroup && !baseline.has(group) &&
+          (newestBaselineSequence === undefined || sequence !== undefined && sequence > newestBaselineSequence)) {
+        pairBound = true;
+        await recordBrowserStep("wait", "ok", "classic-generation-pair-bound", { target: "two-pending-candidates" });
+        onPairBound();
+      }
     }
     if (progressVisible || pendingCandidateIds.length > 0) generationStartConfirmed = true;
     if (!generationStartConfirmed) {
@@ -743,9 +865,7 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
         return;
       }
       const candidates = pendingPair as typeof rows;
-      if (pairIds && ids.some((id, index) => id !== pairIds?.[index])) throw Error("QISHUI_GENERATION_AMBIGUOUS");
-      pairIds = ids;
-      return candidates;
+      return inLibraryOrder ? rows.filter(row => ids.includes(row.id)) : candidates;
     }
     // The first list refresh can reveal older batches lazily. Exclude unseen
     // historical prefixes, then follow the newest remaining generation batch.
@@ -776,35 +896,79 @@ export async function generateQishuiCandidate(page: Page, guard: Guard, dispatch
       return;
     }
     const candidates = newestBatch;
-    const ids = [...new Set(candidates.map(row => row.id))].sort();
-    if (pairIds && ids.some((id, index) => id !== pairIds?.[index])) throw Error("QISHUI_GENERATION_AMBIGUOUS");
-    pairIds = ids;
     return candidates;
   }, 15 * 60_000, "QISHUI_GENERATION_TIMEOUT");
   return allCandidates ? pair : pair[randomInt(pair.length)];
 }
 
-const exportModeValues = { "mixing-mastering": "MixingAIMastering", "ai-mastering": "AIMastering" } as const;
-const masteringStyleLabels = { standard: "标准风格", powerful: "强劲风格", warm: "温暖风格" } as const;
-const selectedExportChoice = (choice: Locator) => choice.evaluate(node => node.getAttribute("aria-pressed") === "true" ||
-  node.getAttribute("aria-checked") === "true" || /(?:^|\s)(?:selected|active|checked)(?:[-_\s]|$)/iu.test(node.getAttribute("class") ?? ""));
-
-export async function waitForQishuiExportDialogReady(dialog: Locator, guard: Guard) {
-  const confirmExport = dialog.locator('button[aria-label="确认导出"]')
-    .or(dialog.getByRole("button", { name: "确认导出", exact: true })).filter({ visible: true });
-  let confirmReadyChecks = 0;
-  await waitFor(guard, async () => {
+export async function clickQishuiExportWithReceipt(page: Page, dialog: Locator, confirmExport: Locator,
+  guard: Guard, hasReceipt: () => Promise<boolean>, observationMs = 10_000) {
+  let mutatingRequests = 0;
+  const onRequest = (request: import("playwright-core").Request) => {
+    try {
+      if (new URL(request.url()).origin === qishuiOrigin && /^(POST|PUT|PATCH)$/u.test(request.method()) &&
+        mutatingRequests++ === 0)
+        void recordBrowserStep("wait", "ok", "export-submit-request-observed", { target: "same-origin-write" });
+    } catch { /* Ignore opaque requests. */ }
+  };
+  const hasSubmissionEvidence = async () => {
+    if (mutatingRequests > 0 || await hasReceipt() || await dialog.count() === 0) return true;
     const count = await confirmExport.count();
-    if (count > 1) throw Error("QISHUI_EXPORT_CONFIRM_BUTTON_UNAVAILABLE");
-    confirmReadyChecks = count === 1 && await confirmExport.getAttribute("aria-busy") !== "true"
-      ? confirmReadyChecks + 1 : 0;
-    return confirmReadyChecks >= 2 ? true : undefined;
-  }, readyTimeout, "QISHUI_EXPORT_CONFIRM_BUTTON_UNAVAILABLE");
-  return confirmExport;
+    return count === 0 || count === 1 && await confirmExport.getAttribute("aria-busy") === "true";
+  };
+  page.on("request", onRequest);
+  try {
+    await traceBrowserOperation("click", "export-confirming", "confirm-export-button", exportDialogTimeout,
+      () => confirmExport.click({ timeout: exportDialogTimeout }));
+    const submittedAt = Date.now();
+    const deadline = submittedAt + observationMs;
+    while (Date.now() < deadline) {
+      guard();
+      if (await hasSubmissionEvidence()) return submittedAt;
+      await delay(400);
+    }
+    guard();
+    if (!await hasSubmissionEvidence() && await dialog.count() === 1 && await confirmExport.count() === 1 &&
+      await confirmExport.isEnabled() && !await hasSubmissionEvidence()) {
+      await recordBrowserStep("wait", "ok", "export-click-unacknowledged", {
+        target: "no-mutating-request-or-page-change", elapsedMs: observationMs });
+      await traceBrowserOperation("click", "export-confirming-retry", "confirm-export-button", exportDialogTimeout,
+        () => confirmExport.click({ timeout: exportDialogTimeout }));
+      const retryDeadline = Date.now() + observationMs;
+      while (Date.now() < retryDeadline) {
+        guard();
+        if (await hasSubmissionEvidence()) return submittedAt;
+        await delay(400);
+      }
+      if (!await hasSubmissionEvidence()) throw Error("QISHUI_EXPORT_CLICK_NOT_ACCEPTED");
+    }
+    return submittedAt;
+  } finally {
+    page.off("request", onRequest);
+  }
+}
+
+export async function splitQishuiClassicTwoTracks(guard: Guard, split: () => Promise<void>,
+  restoreEditor: () => Promise<void>, reportStep?: (step: string) => void) {
+  for (let retry = 0; retry <= 3; retry++) {
+    guard();
+    reportStep?.(retry === 0 ? "editor-splitting-tracks" : `editor-splitting-retry-${retry}`);
+    try {
+      await split();
+      return;
+    } catch (error) {
+      guard();
+      if (!(error instanceof Error) || error.message !== "QISHUI_AI_SPLIT_TIMEOUT") throw error;
+      if (retry === 3) throw Error("QISHUI_CLASSIC_SPLIT_TIMEOUT");
+      reportStep?.(`editor-split-refresh-${retry + 1}`);
+      await restoreEditor();
+    }
+  }
 }
 
 export async function exportQishuiCandidate(page: Page, candidate: { id: string; title: string }, title: string,
-  input: QishuiStudioInput, guard: Guard, reportStep?: (step: string) => void) {
+  input: QishuiStudioInput, guard: Guard, reportStep?: (step: string) => void):
+  Promise<{ file: string; lyrics: string; projectUrl?: never } | { projectUrl: string; file?: never }> {
   const row = page.locator('[data-library-material-id="' + candidate.id + '"]').filter({ visible: true });
   const point = await waitFor(guard, async () => {
     if (await row.count() !== 1) return;
@@ -812,12 +976,12 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
     return target ? target : undefined;
   }, 5 * 60_000, "QISHUI_EXPORT_CANDIDATE_TIMEOUT");
   guard();
-  await clickAt(row, point, guard, "QISHUI_EXPORT_CANDIDATE_TIMEOUT");
+  await clickAt(row, point, guard, "QISHUI_EXPORT_CANDIDATE_TIMEOUT", "candidate-card");
   const details = candidateDetails(page, candidate.title);
   const release = candidateReleaseButton(details);
   await waitForReleaseButton(page, release, guard, "QISHUI_RELEASE_ENTRY_UNAVAILABLE", 5 * 60_000);
   let lyrics = input.lyrics.trim();
-  if (!lyrics && input.songType !== "instrumental") {
+  if (input.publication.platform !== "qishui" && !lyrics && input.songType !== "instrumental") {
     const tabs = page.locator('[class*="tabsContainer"] [class*="tabItem"]').filter({ visible: true });
     const lyricsTab = tabs.filter({ hasText: /^歌词$/u });
     await waitFor(guard, async () => await lyricsTab.count() === 1 ? true : undefined,
@@ -837,7 +1001,9 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
   const rename = page.locator('[title="双击重命名"]').filter({ visible: true });
   if (!await rename.count()) {
     const editor = details.getByRole("button", { name: /^编辑器/u }).filter({ visible: true });
-    await click(editor, guard, "QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT", 5 * 60_000);
+    await click(editor, guard, "QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT", 5 * 60_000, "editor-button");
+    await confirmQishuiEditorSwitch(page, guard, async () => await rename.count() === 1,
+      5 * 60_000, "QISHUI_EXPORT_EDITOR_TIMEOUT");
   }
   await waitFor(guard, async () => await rename.count() === 1 ? true : undefined, 5 * 60_000, "QISHUI_EXPORT_EDITOR_TIMEOUT");
   await rename.dblclick({ timeout: readyTimeout });
@@ -847,130 +1013,74 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
   await renameInput.press("Enter", { timeout: readyTimeout });
   await waitFor(guard, async () => (await rename.textContent())?.trim() === title ? true : undefined,
     readyTimeout, "QISHUI_EXPORT_RENAME_UNVERIFIED");
-  const retryableExportOutcomes = new Set([
-    "QISHUI_EXPORT_PREPARATION_NOT_STARTED",
-    "QISHUI_EXPORT_PREPARATION_TIMEOUT",
-    "QISHUI_EXPORT_REPLY_TIMEOUT",
-    "QISHUI_EXPORT_CARD_UNAVAILABLE",
-    "QISHUI_EXPORT_FAILED_CARD",
-  ]);
-  let retries = 0;
-  while (true) {
-  try {
-  let exportButton = page.locator('button[data-audio-control-bar-button-type="export"]').filter({ visible: true });
-  if (!await exportButton.count()) exportButton = page.getByRole("button", { name: "发布", exact: true }).filter({ visible: true });
-  await waitFor(guard, async () => await exportButton.count() === 1 ? true : undefined, readyTimeout, "QISHUI_EXPORT_BUTTON_UNAVAILABLE");
-  reportStep?.("export-opening-dialog");
-  await exportButton.click({ timeout: readyTimeout });
-  // The current editor renders an export modal whose aria-labelledby points to
-  // a missing id (semi-modal-title). Role/name lookup therefore misses a modal
-  // that is visibly open. Locate the modal by its stable export-specific shell.
-  const visibleDialogs = page.locator('[role="dialog"][aria-modal="true"]').filter({ visible: true });
-  await waitFor(guard, async () => await visibleDialogs.count() > 0 ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_DIALOG_OPEN_TIMEOUT");
-  if (await visibleDialogs.count() !== 1) throw Error("QISHUI_EXPORT_DIALOG_AMBIGUOUS");
-  const dialog = page.locator('[role="dialog"][aria-modal="true"][class*="exportModal"]').filter({ visible: true });
-  await waitFor(guard, async () => await dialog.count() === 1 ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_DIALOG_CONTENT_UNAVAILABLE");
-  const confirmExport = await waitForQishuiExportDialogReady(dialog, guard);
-  const dialogTitle = dialog.locator('[class*="exportTitle"]').getByText("导出", { exact: true }).filter({ visible: true });
-  await waitFor(guard, async () => await dialogTitle.count() === 1 ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_DIALOG_TITLE_UNAVAILABLE");
-  const name = dialog.locator('[class*="songNameSection"] input[type="text"]').filter({ visible: true });
-  await waitFor(guard, async () => await name.count() === 1 ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_SONG_NAME_FIELD_UNAVAILABLE");
-  reportStep?.("export-filling-settings");
-  await name.fill(title, { timeout: readyTimeout });
-  const mode = dialog.locator(`button[value="${exportModeValues[input.exportMode]}"]`).filter({ visible: true });
-  await waitFor(guard, async () => await mode.count() === 1 ? true : undefined, readyTimeout, "QISHUI_EXPORT_MODE_UNAVAILABLE");
-  await mode.click({ timeout: readyTimeout });
-  await waitFor(guard, async () => await selectedExportChoice(mode) ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_MODE_UNVERIFIED");
-  const masteringSection = dialog.locator('[class*="masteringStyleSection"]').filter({ visible: true });
-  await waitFor(guard, async () => await masteringSection.count() === 1 ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_STYLE_SECTION_UNAVAILABLE");
-  const masteringGroup = masteringSection.getByRole("radiogroup", { name: "母带风格选择", exact: true }).filter({ visible: true });
-  await waitFor(guard, async () => await masteringGroup.count() === 1 ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_STYLE_GROUP_UNAVAILABLE");
-  const mastering = masteringGroup.getByRole("radio", { name: masteringStyleLabels[input.masteringStyle], exact: true })
-    .filter({ visible: true });
-  await waitFor(guard, async () => await mastering.count() === 1 ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_STYLE_OPTION_UNAVAILABLE");
-  await mastering.click({ timeout: readyTimeout });
-  await waitFor(guard, async () => await selectedExportChoice(mastering) ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_STYLE_SELECTION_UNVERIFIED");
-  // The editor duplicates recent replies in an aria-hidden, inert floating
-  // surface. Scope to the active conversation so `.last()` cannot pick that
-  // non-interactive clone even when Playwright still reports descendants visible.
-  const conversation = page.locator('section[class*="chatPanel"][data-parked="false"]');
-  await waitFor(guard, async () => await conversation.count() === 1 ? true : undefined,
-    5 * 60_000, "QISHUI_EXPORT_CONVERSATION_UNAVAILABLE");
-  const replyRows = conversation.locator('[class*="messageRow"]')
-    .filter({ hasText: /已为你导出，可在下方卡片中下载作品。/u }).filter({ visible: true });
-  const previousReplies = await replyRows.count();
-  const latestReplyFailed = async () => {
-    const row = replyRows.last();
-    const failure = row.locator('[class*="songFailedCard"]').filter({ visible: true });
-    return await failure.count() > 0 && /导出失败\s*[，,]\s*请重试/u.test(await failure.innerText().catch(() => ""));
-  };
-  await waitFor(guard, async () => await confirmExport.count() === 1 ? true : undefined,
-    readyTimeout, "QISHUI_EXPORT_CONFIRM_BUTTON_UNAVAILABLE");
-  reportStep?.("export-confirming");
-  await confirmExport.click({ timeout: readyTimeout });
-  const preparing = conversation.getByText(/导出准备中\s*\d+%/u).filter({ visible: true });
-  reportStep?.("export-waiting-preparation");
-  const accepted = await waitFor<"preparing" | "replied" | "failed">(guard, async () => {
-    if (await replyRows.count() > previousReplies) {
-      if (await latestReplyFailed()) return "failed";
-      return await preparing.count() > 0 ? "preparing" : "replied";
+  const sliders = qishuiEditorTrackVolumes(page);
+  const waitForEditorTracks = () => waitFor(guard, async () => {
+    const count = await sliders.count();
+    if (count >= 3) return true;
+    return count === 1 && await findQishuiSourceWaveform(page, sliders)
+      ? true : undefined;
+  }, 5 * 60_000, "QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE");
+  await waitForEditorTracks();
+  const restoreEditor = async () => {
+    guard();
+    await traceBrowserOperation("wait", "editor-split-refresh", "same-editor-page-reload", readyTimeout,
+      () => page.reload({ waitUntil: "domcontentloaded", timeout: readyTimeout }));
+    const editorDeadline = Date.now() + 90_000;
+    while (Date.now() < editorDeadline && await sliders.count() === 0) {
+      guard();
+      await delay(400);
     }
-    if (await preparing.count() > 0) return "preparing";
-  }, 60_000, "QISHUI_EXPORT_PREPARATION_NOT_STARTED");
-  if (accepted === "failed") throw Error("QISHUI_EXPORT_FAILED_CARD");
-  if (accepted === "preparing") {
-    reportStep?.("export-preparing");
-    await waitFor(guard, async () => await preparing.count() === 0 ? true : undefined,
-      5 * 60_000, "QISHUI_EXPORT_PREPARATION_TIMEOUT");
+    if (await sliders.count() === 0) {
+      const sameCandidate = page.locator(`[data-library-material-id="${candidate.id}"]`).filter({ visible: true });
+      const samePoint = await waitFor(guard, async () => {
+        if (await sameCandidate.count() !== 1) return;
+        return await findCandidatePoint(sameCandidate, candidate.title);
+      }, 5 * 60_000, "QISHUI_CLASSIC_SPLIT_CANDIDATE_UNAVAILABLE");
+      await clickAt(sameCandidate, samePoint, guard, "QISHUI_CLASSIC_SPLIT_CANDIDATE_UNAVAILABLE", "same-candidate-card");
+      const sameEditor = candidateDetails(page, candidate.title).getByRole("button", { name: /^编辑器/u })
+        .filter({ visible: true });
+      await click(sameEditor, guard, "QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE", 5 * 60_000, "same-candidate-editor");
+      await confirmQishuiEditorSwitch(page, guard, async () => await sliders.count() > 0,
+        5 * 60_000, "QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE");
+    }
+    await waitForEditorTracks();
+  };
+  await splitQishuiClassicTwoTracks(guard,
+    () => traceBrowserOperation("wait", "editor-splitting-tracks", "two-track-separation", 10 * 60_000 + 2_000,
+      () => splitQishuiAiSongTwoTracks(page, guard)), restoreEditor, reportStep);
+  const exportButton = await waitForQishuiEditorPublishButton(page, guard, "QISHUI_EXPORT_BUTTON_UNAVAILABLE");
+  reportStep?.("export-opening-dialog");
+  await traceBrowserOperation("click", "export-opening-dialog", "export-button", readyTimeout,
+    () => exportButton.click({ timeout: readyTimeout }));
+  // The editor's modal class and aria-labelledby change between site builds.
+  // Identify the only visible modal by its export controls instead.
+  const exportDialog = await findQishuiExportDialog(page, guard);
+  reportStep?.("export-filling-settings");
+  await configureQishuiExportDialog(exportDialog, { title, exportMode: input.exportMode,
+    masteringStyle: input.masteringStyle }, "classic", guard);
+  const { dialog, confirmExport } = exportDialog;
+  reportStep?.("export-confirming");
+  const beforeExport = await qishuiEditorReplyIds(page);
+  const progress = qishuiEditorExportProgress(page);
+  const result = qishuiEditorExportResult(page);
+  const failure = qishuiEditorExportFailureDialog(page);
+  const submittedAt = await clickQishuiExportWithReceipt(page, dialog, confirmExport, guard,
+    async () => await progress.count() > 0 || await result.count() > 0 || await failure.count() > 0 ||
+      await hasNewQishuiExportFailure(page, beforeExport));
+  reportStep?.("export-waiting-result");
+  await waitForQishuiEditorExportReady(page, title, guard,
+    { submittedAt, beforeExport, onRetry: count => reportStep?.(`export-retrying-${count}`),
+      onProgress: () => reportStep?.("export-in-progress") });
+  if (input.publication.platform === "qishui") {
+    reportStep?.("export-reading-project-link");
+    return { projectUrl: await readQishuiEditorProjectUrl(page, guard) };
   }
-  reportStep?.("export-waiting-reply");
-  await waitFor(guard, async () => await replyRows.count() > previousReplies ? true : undefined, 5 * 60_000, "QISHUI_EXPORT_REPLY_TIMEOUT");
-  const message = replyRows.last();
-  const exportCard = message.locator('[class*="projectExportCard"]').filter({ visible: true });
-  await waitFor(guard, async () => await exportCard.count() === 1 ? true : undefined,
-    5 * 60_000, "QISHUI_EXPORT_CARD_UNAVAILABLE");
-  const cardTitle = await exportCard.getAttribute("aria-label");
-  if (cardTitle?.trim() !== title.trim()) throw Error("QISHUI_EXPORT_CARD_TITLE_MISMATCH");
-  const download = exportCard.locator('button[aria-label="下载作品"]').filter({ visible: true });
-  await waitFor(guard, async () => await download.count() === 1 ? true : undefined,
-    5 * 60_000, "QISHUI_EXPORT_DOWNLOAD_UNAVAILABLE");
-  let transfer: Download;
-  try {
-    reportStep?.("export-downloading");
-    transfer = await clickAndWaitForDownload(page, download, guard, readyTimeout, exportDownloadTimeout);
-  } catch (error) {
-    guard();
-    throw error;
-  }
-  guard();
-  const temporary = path.join(os.tmpdir(), `rainfall-qishui-${randomUUID()}.${path.extname(transfer.suggestedFilename()).replace(/^\./u, "") || "mp3"}`);
-  try {
-    await transfer.saveAs(temporary);
-    guard();
-    return { file: temporary, lyrics };
-  } catch (error) {
-    await fs.rm(temporary, { force: true }).catch(() => undefined);
-    throw error;
-  }
-  } catch (error) {
-    guard();
-    const code = error instanceof Error ? error.message : "";
-    if (!retryableExportOutcomes.has(code) || retries >= 3) throw error;
-    const openDialog = page.locator('[role="dialog"][aria-modal="true"]').filter({ visible: true });
-    if (await openDialog.count() > 0) throw error;
-    retries++;
-    reportStep?.(`export-retrying-${retries}`);
-  }
-  }
+  reportStep?.("export-downloading");
+  const file = await saveQishuiEditorExportDownload(page, title, guard, {
+    click: (button, timeout) => clickExportDownload(button, guard, timeout),
+    onRetry: count => reportStep?.(`export-download-retrying-${count}`),
+  });
+  return { file, lyrics };
 }
 
 function releaseButtonPoint(locator: Locator, hoveredPoint?: PointerPoint) {
@@ -986,8 +1096,8 @@ function releaseButtonPoint(locator: Locator, hoveredPoint?: PointerPoint) {
     };
     if (hoveredPoint) return hitsButton(hoveredPoint) ? hoveredPoint : undefined;
     button.scrollIntoView({ block: "nearest", inline: "nearest" });
-    const { left, top, width, height } = button.getBoundingClientRect();
-    return [.5, .25, .75].map(ratio => ({ x: left + width * ratio, y: top + height / 2 })).find(hitsButton);
+    return [...button.getClientRects()].flatMap(({ left, top, width, height }) =>
+      [.5, .25, .75].map(ratio => ({ x: left + width * ratio, y: top + height / 2 }))).find(hitsButton);
   }, hoveredPoint);
 }
 
@@ -1177,17 +1287,62 @@ export async function openQishuiCandidateRelease(page: Page, candidate: { id: st
   await clickAt(row, point, guard, unavailable);
   guard();
   const release = candidateReleaseButton(candidateDetails(page, candidate.title));
-  const releasePoint = await waitForReleaseButton(page, release, guard, "QISHUI_RELEASE_ENTRY_UNAVAILABLE");
+  return openQishuiReleaseFromButton(page, release, candidate.title, guard, check, trackPage);
+}
+
+export async function openQishuiReleaseFromButton(page: Page, release: Locator, title: string,
+  guard: Guard, check: Guard, trackPage: (page: Page) => void, expectedUrl?: string) {
+  const expected = expectedUrl ? new URL(QishuiAiPublishUrlSchema.parse(expectedUrl)) : undefined;
+  const issuedId = expected?.searchParams.get("issuedId");
+  const unavailable = expected ? "QISHUI_AI_RELEASE_LINK_BLOCKED" : "QISHUI_RELEASE_ENTRY_UNAVAILABLE";
+  let releasePoint: PointerPoint | undefined;
+  try {
+    releasePoint = await waitForReleaseButton(page, release, guard, unavailable, expected ? 5_000 : readyTimeout);
+  } catch (error) {
+    if (!expected || !(error instanceof Error) || error.message !== unavailable) throw error;
+    guard();
+  }
   const popups = new Set<Page>();
   const collectPopup = (popup: Page) => { popups.add(popup); };
   page.on("popup", collectPopup);
   try {
     guard();
-    await clickAt(release, releasePoint, guard, "QISHUI_RELEASE_ENTRY_UNAVAILABLE");
+    if (releasePoint) {
+      try {
+        await clickAt(release, releasePoint, check, unavailable, expected ? "ai-release-link" : "release-song-button");
+      } catch (error) {
+        if (!expected || popups.size || !(error instanceof Error) || error.message !== unavailable) throw error;
+        guard();
+        releasePoint = undefined;
+      }
+    }
+    if (!releasePoint && expected) {
+      // The verified markdown link can be covered by the editor's floating panel.
+      await traceBrowserOperation("wait", "release-open-verified-ai-link", "ai-release-link", releasePageTimeout,
+        async () => {
+          guard();
+          const target = await openRelatedBrowserWindow(page);
+          markQishuiStudioPage(target);
+          try {
+            await navigatePlatformPage(target, expected.href, releasePageTimeout,
+              { platform: "ACCOUNT", origin: qishuiOrigin, guard });
+            popups.add(target);
+          } catch (error) {
+            await target.close().catch(() => undefined);
+            throw error;
+          }
+        });
+    }
     const targetPage = await waitFor(check, async () => {
       const targets: Page[] = [];
       for (const target of [page, ...popups]) {
-        if (completePublishRoute(target) && await releaseHasTitle(target, candidate.title)) targets.push(target);
+        if (!completePublishRoute(target)) continue;
+        const current = new URL(target.url());
+        const matches = !expected || (issuedId
+          ? current.pathname.replace(/\/$/u, "") === expected.pathname.replace(/\/$/u, "") &&
+            current.searchParams.get("issuedId") === issuedId
+          : current.href === expected.href);
+        if (matches && await releaseHasTitle(target, title)) targets.push(target);
       }
       if (targets.length > 1) throw Error("QISHUI_RELEASE_PAGE_AMBIGUOUS");
       return targets[0];
@@ -1224,7 +1379,7 @@ async function assertTitle(page: Page, title: string) {
   if (!await releaseHasTitle(page, title)) throw Error("QISHUI_RELEASE_SONG_MISMATCH");
 }
 
-async function assertPrefilledSongValid(page: Page) {
+async function assertPrefilledSongValid(page: Page, allowMaterialRepair = false) {
   if (!astraReleaseRoute(page) ||
     !await page.locator('[data-step-nav] button[data-nav-step="songs"][data-status="error"]').count()) return;
   // The site marks the upload step as invalid even when the audio alert is empty
@@ -1233,7 +1388,200 @@ async function assertPrefilledSongValid(page: Page) {
     '[data-step-panel="songs"] [data-song] [data-field^="songs."][data-field$=".audios"] [role="alert"]',
   );
   if (await audioAlert.count()) throw Error("QISHUI_RELEASE_PREFILLED_AUDIO_INVALID");
+  if (allowMaterialRepair && await releaseMaterialIssue(page)) return;
   throw Error("QISHUI_RELEASE_PREFILLED_SONG_INVALID");
+}
+
+const missingReleaseLyrics = "您上传的音频非纯音乐，请填写歌词";
+const releaseLyricsAlert = (page: Page) => page.getByText(missingReleaseLyrics, { exact: true }).filter({ visible: true });
+const coverField = (page: Page) => page.locator('[data-field="album.cover"]').filter({ visible: true });
+const releaseLyricsField = (page: Page) => page.locator('[data-field^="songs."][data-field$=".lyricText"] textarea')
+  .or(page.locator('xpath=//div[text()="歌词"]/..//textarea')).filter({ visible: true });
+const missingCoverAlert = (page: Page) => coverField(page).getByText("请上传专辑封面", { exact: true }).filter({ visible: true });
+
+type ReleaseMaterialIssue = "lyrics-and-cover" | "cover";
+async function releaseMaterialIssue(page: Page): Promise<ReleaseMaterialIssue | undefined> {
+  const missingLyrics = await releaseLyricsAlert(page).count() === 1;
+  if (await missingCoverAlert(page).count() === 1 || missingLyrics && await smartCoverEntry(page).count() === 1)
+    return missingLyrics ? "lyrics-and-cover" : "cover";
+}
+
+function smartCoverEntry(page: Page) {
+  return coverField(page).locator('xpath=.//span[normalize-space(text())="智能生成封面"]').filter({ visible: true });
+}
+
+function releaseTextAction(root: Page | Locator, text: string, prefix = false) {
+  const match = prefix ? `starts-with(normalize-space(text()), "${text}")` : `normalize-space(text())="${text}"`;
+  const labels = root.locator(`xpath=.//span[${match}]`).filter({ visible: true });
+  // Use the visible label even when the button has a different accessible name.
+  // Resolve to its control so the disabled state on the enclosing button is respected.
+  const controls = labels.locator('xpath=ancestor-or-self::*[self::button or @role="button"][1] | ' +
+    'self::span[not(ancestor-or-self::*[self::button or @role="button"])]');
+  return controls.or(root.getByRole("button", prefix ? { name: new RegExp(`^${text}`, "u") } : { name: text, exact: true }))
+    .filter({ visible: true });
+}
+
+const smartCoverNotice = (page: Page) => releaseTextAction(page, "我已知晓");
+
+const smartCoverPrompt = (page: Page) =>
+  page.locator('xpath=//h5[contains(normalize-space(.),"描述封面内容")]/' +
+    'ancestor::*[not(self::body or self::html) and .//textarea][1]//textarea').filter({ visible: true });
+
+async function clickSmartCoverEntry(page: Page, guard: Guard) {
+  const entry = smartCoverEntry(page);
+  const unavailable = "QISHUI_RELEASE_COVER_ENTRY_UNAVAILABLE";
+  guard();
+  await traceBrowserOperation("fill", "release-lyrics-blur", "release-lyrics-textarea", undefined,
+    () => releaseLyricsField(page).evaluateAll(nodes => {
+      const field = nodes.find(node => node === document.activeElement);
+      if (field instanceof HTMLTextAreaElement) field.blur();
+    }));
+  await waitFor(guard, async () => await entry.count() === 1 && await entry.isEnabled() ? true : undefined,
+    readyTimeout, unavailable);
+  guard();
+  if (await smartCoverNotice(page).count() || await smartCoverPrompt(page).count()) return;
+  // A pointer sequence can land on the surrounding file uploader after the lyrics field reflows.
+  await traceBrowserOperation("click", "release-ai-cover-direct-click", "smart-cover-text-span", readyTimeout,
+    () => entry.dispatchEvent("click", { bubbles: true, cancelable: true, composed: true }, { timeout: readyTimeout }))
+    .catch(error => {
+      guard();
+      if (error instanceof Error && error.name === "TimeoutError") throw Error(unavailable, { cause: error });
+      throw error;
+    });
+}
+
+async function fillReleaseMaterial(field: Locator, value: string, guard: Guard, code: string, target: string) {
+  await ready(field, guard, code);
+  guard();
+  await traceBrowserOperation("fill", target, target, readyTimeout, () => field.fill(value, { timeout: readyTimeout }));
+  await waitFor(guard, async () => {
+    if (await field.count() === 1 && await field.inputValue() === value) return true;
+  }, readyTimeout, code);
+}
+
+async function repairQishuiReleaseMaterials(page: Page, title: string, issue: ReleaseMaterialIssue, lyrics: string | undefined,
+  guard: Guard, progress?: ReleaseProgress) {
+  const lyricBox = releaseLyricsField(page);
+  let text = lyrics?.replace(/\r\n?/gu, "\n") ?? "";
+  if (issue === "lyrics-and-cover") {
+    if (!text.trim()) throw Error("QISHUI_RELEASE_LYRICS_REQUIRED");
+    const lyricUnavailable = "QISHUI_RELEASE_LYRICS_FIELD_UNAVAILABLE";
+    progress?.("filling-release-lyrics");
+    await ready(lyricBox, guard, lyricUnavailable);
+    const lyricLimit = Number(await lyricBox.getAttribute("maxlength")) || 10_000;
+    if (text.length > lyricLimit) throw Error("QISHUI_RELEASE_LYRICS_TOO_LONG");
+    await fillReleaseMaterial(lyricBox, text, guard, lyricUnavailable, "release-lyrics-textarea");
+  } else {
+    const existing = await lyricBox.count() === 1 ? await lyricBox.inputValue({ timeout: 2_500 }) : "";
+    if (existing.trim()) text = existing;
+    if (!text.trim()) text = title;
+  }
+
+  const field = coverField(page);
+  const oldPreviews = await field.locator("img").evaluateAll(nodes => nodes.map(node => (node as HTMLImageElement).currentSrc));
+  const coverEditor = smartCoverPrompt(page);
+  const notice = smartCoverNotice(page);
+  const generate = releaseTextAction(page, "一键生成封面", true);
+  const use = releaseTextAction(page, "使用封面", true);
+  const generating = page.getByText(/^封面生成中/u).filter({ visible: true });
+
+  progress?.("generating-release-cover");
+  let pickerOpened = false;
+  const observePicker = (_picker: FileChooser) => { pickerOpened = true; };
+  page.on("filechooser", observePicker);
+  let next: "notice" | "prompt";
+  try {
+    if (!await notice.count() && !await coverEditor.count()) await clickSmartCoverEntry(page, guard);
+    next = await waitFor(guard, async () => {
+      if (await notice.count() === 1) return "notice" as const;
+      if (await coverEditor.count() === 1 && await coverEditor.isEnabled()) return "prompt" as const;
+      if (pickerOpened) throw Error("QISHUI_RELEASE_COVER_FILE_PICKER_OPENED");
+    }, readyTimeout, "QISHUI_RELEASE_COVER_PROMPT_UNAVAILABLE");
+  } finally {
+    page.off("filechooser", observePicker);
+  }
+  if (next === "notice") {
+    await click(notice, guard, "QISHUI_RELEASE_COVER_NOTICE_UNAVAILABLE", readyTimeout, "release-ai-cover-notice");
+    await waitFor(guard, async () => !await notice.count() ? true : undefined,
+      readyTimeout, "QISHUI_RELEASE_COVER_NOTICE_UNAVAILABLE");
+  }
+  await ready(coverEditor, guard, "QISHUI_RELEASE_COVER_PROMPT_UNAVAILABLE");
+  const coverLimit = Number(await coverEditor.getAttribute("maxlength")) || 50;
+  const description = text.slice(0, coverLimit).replace(/[\uD800-\uDBFF]$/u, "").trimEnd();
+  await fillReleaseMaterial(coverEditor, description, guard, "QISHUI_RELEASE_COVER_PROMPT_UNAVAILABLE", "release-ai-cover-prompt");
+  await click(generate, guard, "QISHUI_RELEASE_COVER_GENERATE_UNAVAILABLE", readyTimeout, "release-ai-cover-generate");
+  await traceBrowserOperation("wait", "release-ai-cover-result", "use-cover", 5 * 60_000, () =>
+    waitFor(guard, async () => {
+      if (!await generating.count() && await use.count() === 1 && await use.isEnabled()) return true;
+    }, 5 * 60_000, "QISHUI_RELEASE_COVER_RESULT_TIMEOUT"));
+  await click(use, guard, "QISHUI_RELEASE_COVER_RESULT_TIMEOUT", readyTimeout, "release-ai-cover-use");
+
+  progress?.("waiting-release-cover");
+  await waitForReleaseCoverUpload(page, guard, oldPreviews);
+}
+
+async function waitForReleaseCoverUpload(page: Page, guard: Guard, oldPreviews: string[]) {
+  const field = coverField(page);
+  const coverEditor = smartCoverPrompt(page);
+  const confirm = releaseTextAction(page, "确定使用", true);
+  const retry = field.locator('xpath=.//div[normalize-space(text())="重试"]').filter({ visible: true });
+  const loading = field.locator('[aria-busy="true"], [role="progressbar"], .douyin-music-spin:not(.douyin-music-spin-hidden)')
+    .or(field.and(page.locator('[aria-busy="true"]'))).filter({ visible: true });
+  const coverError = missingCoverAlert(page);
+  let confirmed = false;
+  let uploadedChecks = 0;
+  let previousRetry: ElementHandle | undefined;
+  let retryCount = 0;
+  const clearPreviousRetry = async () => {
+    await previousRetry?.dispose().catch(() => undefined);
+    previousRetry = undefined;
+  };
+  try {
+    while (true) {
+      const status = await waitFor(guard, async () => {
+        const confirmationCount = await confirm.count();
+        if (!confirmed && confirmationCount === 1 && await confirm.isEnabled()) {
+          await click(confirm, guard, "QISHUI_RELEASE_COVER_CONFIRM_UNAVAILABLE", readyTimeout, "release-ai-cover-confirm");
+          confirmed = true;
+          return;
+        }
+        const uploading = await loading.count() > 0;
+        const retryCountOnPage = await retry.count();
+        const retryEnabled = retryCountOnPage === 1 && await retry.isEnabled();
+        // Wait for a change in the upload state or a new failure control before clicking again.
+        if (previousRetry && (uploading || !retryCountOnPage || retryCountOnPage === 1 && !retryEnabled))
+          await clearPreviousRetry();
+        const dialogOpen = confirmationCount > 0 || await coverEditor.count() > 0;
+        if (uploading || dialogOpen || retryCountOnPage) {
+          uploadedChecks = 0;
+          if (uploading || dialogOpen || !retryEnabled) return;
+          if (previousRetry && await retry.evaluateAll((nodes, previous) => nodes.some(node => node === previous), previousRetry)) return;
+          return "retry" as const;
+        }
+        const preview = await field.locator("img").filter({ visible: true }).evaluateAll((nodes, baseline) =>
+          nodes.some(node => {
+            const image = node as HTMLImageElement;
+            return image.complete && image.naturalWidth >= 72 && image.naturalHeight >= 72 && !baseline.includes(image.currentSrc);
+          }), oldPreviews);
+        uploadedChecks = preview && !await coverError.count() ? uploadedChecks + 1 : 0;
+        if (uploadedChecks >= 2) return "uploaded" as const;
+      }, releasePageTimeout, "QISHUI_RELEASE_COVER_UPLOAD_UNVERIFIED");
+      if (status === "uploaded") return;
+      if (retryCount >= releaseCoverRetryLimit) throw Error("QISHUI_RELEASE_COVER_UPLOAD_RETRY_EXHAUSTED");
+      await clearPreviousRetry();
+      const retryError = "QISHUI_RELEASE_COVER_UPLOAD_RETRY_UNAVAILABLE";
+      const control = await (await ready(retry, guard, retryError)).elementHandle({ timeout: readyTimeout });
+      previousRetry = control;
+      guard();
+      await traceBrowserOperation("click", `release-cover-upload-retry-${++retryCount}`, "album-cover-retry", readyTimeout,
+        () => control.click({ timeout: readyTimeout }).catch(error => {
+          guard();
+          throw Error(retryError, { cause: error });
+        }));
+    }
+  } finally {
+    await clearPreviousRetry();
+  }
 }
 
 const releaseCutoffMessage = "音频结尾有明显截断感，请调整淡出效果后重新上传";
@@ -1245,6 +1593,7 @@ async function readPublishValidation(page: Page) {
     cutoff: await visible(releaseCutoffMessage),
     lyricist: await visible("请选择作词"),
     composer: await visible("请选择作曲"),
+    materials: await releaseMaterialIssue(page),
   };
 }
 
@@ -1253,17 +1602,28 @@ async function selectSelfAsAuthor(page: Page, label: "我是词作者" | "我是
   if (await checkbox.count() !== 1) throw Error("QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE");
   const checked = async () => await checkbox.getAttribute("aria-checked") === "true";
   if (!await checked()) {
-    await click(checkbox, guard, "QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE");
+    await click(checkbox, guard, "QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE", readyTimeout,
+      label === "我是词作者" ? "self-lyricist-checkbox" : "self-composer-checkbox");
     await waitFor(guard, async () => await checked() ? true : undefined,
       readyTimeout, "QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
   }
 }
 
 async function submitReleaseAndReadAuthorization(page: Page, title: string, publish: Locator, guard: Guard,
-  progress: ReleaseProgress | undefined, retryCanvasOnCutoff: boolean) {
-  for (let authorRetry = 0; authorRetry <= 1; authorRetry++) {
+  progress: ReleaseProgress | undefined, retryCanvasOnCutoff: boolean, clipRetries: ReleaseClipRetries,
+  releaseLyrics?: string, materialsRepaired = false) {
+  let authorsRetried = false;
+  const repairMaterials = async (issue: ReleaseMaterialIssue) => {
+    if (materialsRepaired) throw Error("QISHUI_RELEASE_MATERIALS_UNVERIFIED");
+    materialsRepaired = true;
+    await repairQishuiReleaseMaterials(page, title, issue, releaseLyrics, guard, progress);
+    await waitForReleaseData(page, title, guard, clipRetries, publish);
+    await assertTitle(page, title);
+  };
+  while (true) {
     const current = await readPublishValidation(page);
     if (current.cutoff) throw Error("QISHUI_RELEASE_AUDIO_CUTOFF");
+    if (current.materials) await repairMaterials(current.materials);
     if (current.lyricist) await selectSelfAsAuthor(page, "我是词作者", guard);
     if (current.composer) await selectSelfAsAuthor(page, "我是曲作者", guard);
 
@@ -1271,7 +1631,7 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
     await assertTitle(page, title);
     guard();
     if (!await releaseButtonPoint(publish, point)) throw Error("QISHUI_RELEASE_PUBLISH_UNAVAILABLE");
-    await clickAt(publish, point, guard, "QISHUI_RELEASE_PUBLISH_UNAVAILABLE");
+    await clickAt(publish, point, guard, "QISHUI_RELEASE_PUBLISH_UNAVAILABLE", "publish-song-button");
     const clickedAt = performance.now();
     const authorizationDeadline = clickedAt + authorizationDialogTimeout;
     progress?.("waiting-authorization");
@@ -1292,16 +1652,20 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
       const terms = await readTerms(page);
       if (terms) return { kind: "authorization" as const, terms };
       const validation = await readPublishValidation(page);
-      if (validation.cutoff || validation.lyricist || validation.composer)
+      if (validation.cutoff || validation.lyricist || validation.composer || validation.materials)
         return { kind: "validation" as const, validation };
     }, Math.max(0, authorizationDeadline - performance.now()), "QISHUI_AUTHORIZATION_DIALOG_TIMEOUT");
     if (result.kind === "authorization") return result.terms;
     if (result.validation.cutoff) throw Error("QISHUI_RELEASE_AUDIO_CUTOFF");
-    if (authorRetry >= 1) throw Error("QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
+    if (result.validation.materials) {
+      await repairMaterials(result.validation.materials);
+      continue;
+    }
+    if (authorsRetried) throw Error("QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
+    authorsRetried = true;
     if (result.validation.lyricist) await selectSelfAsAuthor(page, "我是词作者", guard);
     if (result.validation.composer) await selectSelfAsAuthor(page, "我是曲作者", guard);
   }
-  throw Error("QISHUI_AUTHORIZATION_DIALOG_TIMEOUT");
 }
 
 async function readTerms(page: Page) {
@@ -1328,7 +1692,7 @@ async function assertReleaseOptions(page: Page, settings: QishuiStudioSettings) 
   } else if (settings.region === "global") throw Error("QISHUI_HOME_LINK_UNVERIFIED");
 }
 
-async function waitForReleaseData(page: Page, title: string, guard: Guard, publish?: Locator) {
+async function waitForReleaseData(page: Page, title: string, guard: Guard, clipRetries: ReleaseClipRetries, publish?: Locator) {
   const clips = page.locator('[data-settings-card="clips"] [data-clips-slot]');
   const astra = astraReleaseRoute(page);
   if (!astra && !await clips.count()) return;
@@ -1336,6 +1700,11 @@ async function waitForReleaseData(page: Page, title: string, guard: Guard, publi
   const fullAudio = page.locator('[data-step-panel="songs"] [data-audio-row="full"]').filter({ has: songTitle });
   const matchingClip = clips.locator('[data-audio-row="clips"] [data-variant="filled"]')
     .filter({ has: songTitle, visible: true });
+  const clipFailure = clips.locator('[data-audio-row="clips"] div').filter({ visible: true })
+    .and(page.getByText("上传高光片段失败", { exact: true }));
+  // The failure label sits directly below the failed card in the clip wrapper.
+  const failedClip = matchingClip.and(clipFailure.locator('xpath=../..').locator('[data-variant="filled"]'));
+  const retry = failedClip.getByRole("button").filter({ has: page.getByRole("img", { name: "refresh", exact: true }), visible: true });
   // The prefilled full track can stay collapsed. Both cards replace their
   // progress indicator with the play icon when the media is ready.
   const playIcon = ".CB0O9 > svg.yT8Of";
@@ -1345,21 +1714,50 @@ async function waitForReleaseData(page: Page, title: string, guard: Guard, publi
   const loading = page.locator('.douyin-music-spin:not(.douyin-music-spin-hidden), ' +
     '[data-step-panel="authInfo"][aria-busy="true"], [data-settings-card="clips"][aria-busy="true"], [data-clips-slot][aria-busy="true"]')
     .filter({ visible: true });
-  await waitFor(guard, async () => {
-    await dismissReleaseNotice(page, guard);
-    if (await loading.count() || !await matchingClip.count()) return;
-    if (astra && (await fullAudio.locator(playIcon).count() !== 1 || !await matchingClip.locator(playIcon).count() ||
-      await audioLoading.count())) return;
-    if (!publish) return true;
-    if (await publish.count() !== 1) return;
-    const readyState = await publish.getAttribute("data-ready");
-    if ((astra || readyState !== null) && readyState !== "true") return;
-    if (await publish.isEnabled()) return true;
-  }, releaseDataTimeout, "QISHUI_RELEASE_DATA_TIMEOUT");
+  let previousRetry: ElementHandle | undefined;
+  try {
+    await waitFor(guard, async () => {
+      await dismissReleaseNotice(page, guard);
+      const retryCount = await retry.count();
+      const retryEnabled = retryCount === 1 && await retry.isEnabled();
+      if (previousRetry && !retryEnabled) {
+        await previousRetry.dispose().catch(() => undefined);
+        previousRetry = undefined;
+      }
+      if (await failedClip.count()) {
+        const retryError = "QISHUI_RELEASE_CLIP_RETRY_UNAVAILABLE";
+        if (retryCount > 1) throw Error(retryError);
+        if (!retryEnabled) return;
+        if (previousRetry && await retry.evaluateAll((nodes, previous) => nodes.some(node => node === previous), previousRetry)) return;
+        if (clipRetries.count >= releaseClipRetryLimit) throw Error("QISHUI_RELEASE_CLIP_RETRY_EXHAUSTED");
+        await assertTitle(page, title);
+        const control = await retry.elementHandle({ timeout: readyTimeout });
+        await previousRetry?.dispose().catch(() => undefined);
+        previousRetry = control;
+        guard();
+        await traceBrowserOperation("click", `release-clip-retry-${++clipRetries.count}`, "highlight-clip-retry", readyTimeout,
+          () => control.click({ timeout: readyTimeout }).catch(error => {
+            guard();
+            throw Error(retryError, { cause: error });
+          }));
+        return;
+      }
+      if (await loading.count() || !await matchingClip.count()) return;
+      if (astra && (await fullAudio.locator(playIcon).count() !== 1 || !await matchingClip.locator(playIcon).count() ||
+        await audioLoading.count())) return;
+      if (!publish) return true;
+      if (await publish.count() !== 1) return;
+      const readyState = await publish.getAttribute("data-ready");
+      if ((astra || readyState !== null) && readyState !== "true") return;
+      if (await publish.isEnabled()) return true;
+    }, releaseDataTimeout, "QISHUI_RELEASE_DATA_TIMEOUT");
+  } finally {
+    await previousRetry?.dispose().catch(() => undefined);
+  }
 }
 
 export async function prepareQishuiAuthorization(page: Page, title: string, settings: QishuiStudioSettings,
-  check: Guard, progress?: ReleaseProgress, retryCanvasOnCutoff = false) {
+  check: Guard, progress?: ReleaseProgress, retryCanvasOnCutoff = false, releaseLyrics?: string) {
   const guard = () => {
     check();
     if (!completePublishRoute(page)) throw Error("QISHUI_RELEASE_PAGE_UNVERIFIED");
@@ -1368,17 +1766,20 @@ export async function prepareQishuiAuthorization(page: Page, title: string, sett
   await waitFor(guard, async () => {
     if (await releaseHasTitle(page, title)) return true;
   }, readyTimeout, "QISHUI_RELEASE_SONG_MISMATCH");
+  const coverStarted = await smartCoverNotice(page).count() === 1 || await smartCoverPrompt(page).count() === 1;
+  if (coverStarted) await repairQishuiReleaseMaterials(page, title, "cover", releaseLyrics, guard, progress);
   const range = regionControl(page);
   if (astraReleaseRoute(page)) {
     progress?.("opening-release-settings");
     await openReleaseSettings(page, range, guard);
   }
-  const publish = page.getByRole("button", { name: "发布歌曲", exact: true }).filter({ visible: true });
+  const publish = releaseTextAction(page, "发布歌曲");
+  const clipRetries: ReleaseClipRetries = { count: 0 };
   progress?.("waiting-release-data");
-  await waitForReleaseData(page, title, guard);
+  await waitForReleaseData(page, title, guard, clipRetries);
   await assertTitle(page, title);
   if ((await readPublishValidation(page)).cutoff) throw Error("QISHUI_RELEASE_AUDIO_CUTOFF");
-  await assertPrefilledSongValid(page);
+  await assertPrefilledSongValid(page, true);
   await ready(range, guard, "QISHUI_RELEASE_PAGE_UNVERIFIED");
   progress?.("filling-release");
   await dismissBookmarkReminder(page, guard);
@@ -1402,13 +1803,14 @@ export async function prepareQishuiAuthorization(page: Page, title: string, sett
     }
   }
 
-  await waitForReleaseData(page, title, guard, publish);
+  await waitForReleaseData(page, title, guard, clipRetries, await releaseMaterialIssue(page) ? undefined : publish);
   await assertReleaseOptions(page, settings);
   await assertTitle(page, title);
-  await assertPrefilledSongValid(page);
+  await assertPrefilledSongValid(page, true);
   const timeoutReason = "QISHUI_AUTHORIZATION_DIALOG_TIMEOUT";
   try {
-    return await submitReleaseAndReadAuthorization(page, title, publish, guard, progress, retryCanvasOnCutoff);
+    return await submitReleaseAndReadAuthorization(page, title, publish, guard, progress, retryCanvasOnCutoff, clipRetries,
+      releaseLyrics, coverStarted);
   } catch (error) {
     if (error instanceof Error && error.message === timeoutReason) {
       guard();
@@ -1445,15 +1847,16 @@ export async function authorizeQishuiRelease(page: Page, title: string, terms: s
       .filter({ has: page.getByRole("checkbox", { name: consentLabel }) })
       .locator(".douyin-music-checkbox-inner-display").filter({ visible: true });
     const control = await box.count() ? box : dialog.getByText(consentLabel).filter({ visible: true });
-    await click(control, guard, "QISHUI_AUTHORIZATION_UNVERIFIED");
+    await click(control, guard, "QISHUI_AUTHORIZATION_UNVERIFIED", readyTimeout, "authorize-consent-checkbox");
     await waitFor(guard, async () => await consent.isChecked() ? true : undefined,
       readyTimeout, "QISHUI_AUTHORIZATION_UNVERIFIED");
   }
-  const accept = await ready(dialog.getByRole("button", { name: "同意授权", exact: true }), guard);
+  const accept = await ready(releaseTextAction(dialog, "同意授权"), guard, "QISHUI_AUTHORIZATION_UNVERIFIED");
   await verify();
   await dispatched();
   await verify();
-  await accept.click({ timeout: readyTimeout });
+  await traceBrowserOperation("click", "authorize-submit", "authorize-submit-button", readyTimeout,
+    () => accept.click({ timeout: readyTimeout }));
   await waitFor(() => {
     check();
     if (!qishuiPage(page)) throw Error("QISHUI_RELEASE_RECEIPT_UNKNOWN");

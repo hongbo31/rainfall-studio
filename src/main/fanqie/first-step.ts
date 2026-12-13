@@ -1,4 +1,5 @@
 import {fanqieOrigin} from '../../shared/fanqie';
+import {traceBrowserOperation} from '../browser-step-log';
 import {probeFanqieForm} from './form';
 
 type Locator = {
@@ -146,18 +147,24 @@ export async function confirmFanqieFirstStep(page: FanqieFirstStepPage, expected
   await assertCurrentScope();
   assertFanqieFirstStepReadback(await readFanqieVisibleForm(page), expected);
   await beforeWrite('first-step:next'); await assertCurrentScope();
-  await page.playwright.getByRole('button', {name: '下一步', exact: true}).click();
+  await traceBrowserOperation('click','fanqie-first-step-next','next-button',30000,
+    ()=>page.playwright.getByRole('button', {name: '下一步', exact: true}).click());
   const dialog = page.playwright.getByRole('dialog', {name: '是否确认上传成品', exact: true});
-  await dialog.waitFor({state: 'visible', timeoutMs: 15000});
+  await traceBrowserOperation('wait','fanqie-confirm-upload-ready','confirm-upload-dialog',15000,
+    ()=>dialog.waitFor({state: 'visible', timeoutMs: 15000}));
   await assertCurrentScope();
   assertFanqieFirstStepReadback(await readFanqieVisibleForm(page), expected);
   await beforeWrite('first-step:confirm-upload'); await assertCurrentScope();
-  await dialog.getByRole('button', {name: '确认上传', exact: true}).click();
-  await page.playwright.getByRole('heading', {name: '选择签约模式', exact: true}).waitFor({state: 'visible', timeoutMs: 15000});
+  await traceBrowserOperation('click','fanqie-confirm-upload','confirm-upload-button',30000,
+    ()=>dialog.getByRole('button', {name: '确认上传', exact: true}).click());
+  await traceBrowserOperation('wait','fanqie-authorization-page-ready','authorization-heading',15000,
+    ()=>page.playwright.getByRole('heading', {name: '选择签约模式', exact: true}).waitFor({state: 'visible', timeoutMs: 15000}));
   const rights = page.playwright.getByRole('heading', {name: '授权信息·1', exact: true});
   const song = page.playwright.getByText(expected.title, {exact: true});
-  await rights.waitFor({state: 'visible', timeoutMs: 15000});
-  await song.waitFor({state: 'visible', timeoutMs: 15000});
+  await traceBrowserOperation('wait','fanqie-rights-ready','rights-heading',15000,
+    ()=>rights.waitFor({state: 'visible', timeoutMs: 15000}));
+  await traceBrowserOperation('wait','fanqie-song-readback','song-row',15000,
+    ()=>song.waitFor({state: 'visible', timeoutMs: 15000}));
   await assertCurrentScope(); assertUrl(await page.url());
   if (await rights.count() !== 1 || await song.count() !== 1) throw Error('FANQIE_SAVED_WORK_READBACK_REQUIRED');
   // A separate fresh catalog read must supply the official work ID before a durable contract_pending receipt is stored.

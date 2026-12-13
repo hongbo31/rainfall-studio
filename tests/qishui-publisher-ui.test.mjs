@@ -54,7 +54,9 @@ test("the Qishui execution drawer fills its width and stacks inputs in a narrow 
       import './src/renderer/themes.css';
       import './src/renderer/platform-management.css';
       const accounts = [{ id: 'vocal', provider: 'qishui', name: '汽水人声' },
-        { id: 'instrumental', provider: 'qishui', name: '汽水纯音乐' }];
+        { id: 'instrumental', provider: 'qishui', name: '汽水纯音乐' },
+        { id: 'miaoxiang', provider: 'miaoxiang', name: '妙响账号' },
+        { id: 'miaoxiang-2', provider: 'miaoxiang', name: '妙响调试账号' }];
       const value = { data: { mode: 'production', accounts, works: [] }, runtime: {}, call: window.fixtureCall };
       createRoot(document.getElementById('root')).render(<Context.Provider value={value}>
         <PublicationAutomationDialog platform="qishui" accounts={accounts} defaultAccountId="vocal"
@@ -63,6 +65,13 @@ test("the Qishui execution drawer fills its width and stacks inputs in a narrow 
     ` }, outdir: "build", bundle: true, write: false,
   });
   const calls = [];
+  const conversationUrl = "https://music.douyin.com/studio/agent?session_id=fixture-session";
+  const projectUrl = "https://music.douyin.com/studio/agent?locate_type=music_project&session_id=fixture-project&locate_payload=%7B%22project_id%22%3A%22123%22%7D";
+  const releaseUrl = "https://music.douyin.com/console/complete-publish-astra?enter_from=astra";
+  const releaseLyrics = "灯下的旧梦\n沿着雨声回来";
+  const editedProjectUrl = projectUrl.replace("fixture-project", "edited-project");
+  const historicalLyrics = "历史第一行\n历史第二行";
+  let manualAuthorized = false;
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -73,7 +82,34 @@ test("the Qishui execution drawer fills its width and stacks inputs in a narrow 
       promptTemplateId: "account-prompt", voice: "female", region: "global", artistLink: "none" };
     if (method === "promptLibrary.get") return { content: "安静的春雨与木吉他" };
     if (method === "works.page") return { items: [], nextCursor: null };
-    if (method === "qishui.studio.status" || method === "qishui.studio.start") return null;
+    if (method === "qishui.studio.releaseFailures") return [{ requestId: "historical", accountId: "miaoxiang-2",
+      publicationAccountId: "instrumental", writingMode: "classic", title: "灯灭了字还温", projectUrl,
+      releaseLyrics: historicalLyrics, at: "2026-12-13T02:00:00.000Z",
+      reason: "QISHUI_RELEASE_COVER_ENTRY_UNAVAILABLE", step: "opening-release", screenshotId: "failure-shot" }];
+    if (method === "qishui.studio.generated.list") return [
+      { requestId: "classic-source", title: "经典作品", writingMode: "classic", at: 0, projectUrl },
+      { requestId: "ai-source", title: "AI 作品", writingMode: "ai", at: 0, conversationUrl },
+    ];
+    if (method === "qishui.studio.status") {
+      if (input.requestId === "manual-execution") return {
+        requestId: "manual-execution", title: "灯灭了字还温", projectUrl: editedProjectUrl, releaseUrl,
+        ...(manualAuthorized ? { state: "completed", step: "in-review" }
+          : { state: "authorization", step: "reviewing-authorization", terms: "本次授权条款" }),
+      };
+      if (input.accountId === "miaoxiang-2") return { requestId: "candidate-source", step: "candidate-ready",
+        state: "candidate_ready", candidateId: "candidate", title: "旧版候选作品" };
+      if (input.requestId === "ai-source") return { requestId: "ai-source", step: "ai-conversation-ready",
+        state: "completed", conversationUrl, title: "AI 作品" };
+      return { requestId: "classic-source", step: "project-link-ready",
+        state: "completed", projectUrl, releaseUrl, title: "经典作品" };
+    }
+    if (method === "qishui.studio.releaseProject" && input.projectUrl === editedProjectUrl)
+      return { requestId: "manual-execution", state: "running", step: "opening-release" };
+    if (method === "qishui.studio.authorize") {
+      manualAuthorized = true;
+      return null;
+    }
+    if (["qishui.studio.releaseProject", "qishui.studio.releaseConversation", "qishui.studio.releaseCandidate"].includes(method)) return null;
     throw Error(`Unexpected fixture request ${method}`);
   });
   const url = "http://127.0.0.1/";
@@ -85,7 +121,72 @@ test("the Qishui execution drawer fills its width and stacks inputs in a narrow 
   const drawer = page.getByRole("dialog", { name: "汽水音乐 · 发行歌曲" });
   const account = drawer.getByLabel("发布账号", { exact: true });
   await expect(account).toBeVisible();
-  await expect(drawer.getByRole("region", { name: "汽水发行歌曲" })).toBeVisible();
+  await expect(account.locator('option[value="vocal"]')).toHaveText("汽水人声");
+  await expect(account.locator('option[value="instrumental"]')).toHaveText("汽水纯音乐");
+  const release = drawer.getByRole("region", { name: "汽水发行歌曲" });
+  await expect(release).toBeVisible();
+  const miaoxiangAccount = release.getByLabel("妙响账号");
+  await expect(miaoxiangAccount).toHaveValue("miaoxiang");
+  await expect(miaoxiangAccount.locator("option")).toHaveText(["选择妙响账号", "妙响账号", "妙响调试账号"]);
+  const engineeringLink = release.getByLabel("汽水工程跳转链接");
+  await expect(engineeringLink).toHaveValue(projectUrl);
+  await expect(release.getByLabel("汽水发布跳转链接", { exact: true })).toHaveCount(0);
+  await expect(release.getByLabel("待发行歌曲")).toHaveCount(0);
+  const lyrics = release.locator("textarea").and(release.getByRole("textbox", { name: "歌词", exact: true }));
+  await lyrics.fill(releaseLyrics);
+  const execute = release.getByRole("button", { name: "执行", exact: true });
+  const executeAndAuthorize = release.getByRole("button", { name: "同意授权并执行", exact: true });
+  await engineeringLink.fill("https://example.com/");
+  await expect(execute).toBeDisabled();
+  await engineeringLink.fill(editedProjectUrl);
+  await execute.click();
+  await expect.poll(() => calls.find(call => call.method === "qishui.studio.releaseProject")).toEqual({
+    method: "qishui.studio.releaseProject",
+    input: { accountId: "miaoxiang", publicationAccountId: "vocal", writingMode: "classic", projectUrl: editedProjectUrl, releaseLyrics },
+  });
+  const authorization = release.getByRole("region", { name: "歌曲授权确认" });
+  await expect(authorization.getByText("《灯灭了字还温》授权条款")).toBeVisible();
+  const authorize = authorization.getByRole("button", { name: "同意授权并发布" });
+  await expect(authorize).toBeDisabled();
+  assert.equal(calls.some(call => call.method === "qishui.studio.authorize"), false);
+  await authorization.getByRole("checkbox").check();
+  await authorize.click();
+  await expect.poll(() => calls.find(call => call.method === "qishui.studio.authorize")).toEqual({
+    method: "qishui.studio.authorize", input: { accountId: "miaoxiang", requestId: "manual-execution", confirmed: true },
+  });
+  await expect(release.getByRole("status").filter({ hasText: "已完成作品上传，审核中" })).toBeVisible();
+  await release.getByLabel("汽水发行写歌模式").selectOption("ai");
+  const jumpLink = release.getByLabel("跳转链接", { exact: true });
+  await expect(jumpLink.locator("option")).toContainText(["选择上游作曲对话", "AI 作品"]);
+  await jumpLink.selectOption("ai-source");
+  await executeAndAuthorize.click();
+  await expect.poll(() => calls.findLast(call => call.method === "qishui.studio.releaseConversation")).toEqual({
+    method: "qishui.studio.releaseConversation",
+    input: { accountId: "miaoxiang", requestId: "ai-source", publicationAccountId: "vocal",
+      conversationUrl, releaseLyrics, confirmAuthorization: true },
+  });
+  await release.getByText("历史失败记录", { exact: true }).click();
+  await expect(release.getByText("灯灭了字还温", { exact: false })).toBeVisible();
+  await release.getByRole("button", { name: "填入参数" }).click();
+  await expect(miaoxiangAccount).toHaveValue("miaoxiang-2");
+  await expect(account).toHaveValue("instrumental");
+  await expect(engineeringLink).toHaveValue(projectUrl);
+  await expect(lyrics).toHaveValue(historicalLyrics);
+  await expect(release.getByLabel("汽水发行写歌模式")).toHaveValue("classic");
+  assert.equal(calls.filter(call => call.method === "qishui.studio.releaseProject").length, 1);
+  await executeAndAuthorize.click();
+  await expect.poll(() => calls.filter(call => call.method === "qishui.studio.releaseProject").at(-1)).toEqual({
+    method: "qishui.studio.releaseProject",
+    input: { accountId: "miaoxiang-2", publicationAccountId: "instrumental", writingMode: "classic", projectUrl,
+      releaseLyrics: historicalLyrics, confirmAuthorization: true },
+  });
+  await engineeringLink.fill("");
+  await lyrics.fill("");
+  await execute.click();
+  await expect.poll(() => calls.find(call => call.method === "qishui.studio.releaseCandidate")).toEqual({
+    method: "qishui.studio.releaseCandidate",
+    input: { accountId: "miaoxiang-2", requestId: "candidate-source" },
+  });
   await drawer.getByText("发布已有作品", { exact: true }).click();
   const writingMode = drawer.getByRole("combobox", { name: "写歌模式", exact: true });
   await expect(writingMode).toBeVisible();

@@ -270,11 +270,11 @@ async function fixture(t, browser, options = {}) {
     mode: "custom", title: "雨夜未归人", lyrics: "雨声一阵一阵", style: "复古民谣", instrumental: false };
   const current = () => jobs.status().find(job => job.id === input.requestId);
   const diagnose = () => JSON.stringify({ job: current(), events, requests, coverRequests });
-  const wait = (status, kind, timeout = 12_000) => waitFor(() => {
+  const wait = (status, kind) => waitFor(() => {
     const job = current();
     if (job?.status === status && (!kind || job.quote?.kind === kind)) return job;
     if (job && !["running", "awaiting_confirmation"].includes(job.status)) assert.fail(diagnose());
-  }, status, timeout);
+  }, status);
   const waitDownload = () => waitFor(() => {
     if (requests.includes("/fixture-new-b.wav")) return true;
     if (current()?.status === "needs_review") assert.fail(diagnose());
@@ -1170,12 +1170,12 @@ test("谱乐 AI Playwright control and task recovery", async t => {
   });
 });
 
-test("谱乐第二版 WAV 确认框首次缺失时仅重试同一首歌一次", { timeout: 60_000 }, async t => {
+test("谱乐第二版 WAV 确认框首次缺失时仅重试同一首歌一次", async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
-  const f = await fixture(t, browser, { missingDownloadDialogOnce: "new-b", downloadTimeout: 6_000 });
+  const f = await fixture(t, browser, { missingDownloadDialogOnce: "new-b" });
   await f.jobs.start(f.input);
-  const completed = await f.wait("completed", undefined, 45_000).catch(error => {
+  const completed = await f.wait("completed").catch(error => {
     assert.fail(error.message + ": " + JSON.stringify({ job: f.jobs.status()[0], events: f.events }));
   });
   assert.deepEqual(completed.files.map(file => file.version), ["A", "B"]);

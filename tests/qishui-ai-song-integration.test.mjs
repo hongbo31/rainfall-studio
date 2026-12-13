@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
@@ -10,26 +12,87 @@ const { outputFiles } = await build({ stdin: { contents: 'export { QishuiStudio 
 const { QishuiStudio } = await import("data:text/javascript;base64," +
   Buffer.from(outputFiles[0].contents).toString("base64"));
 
+const fixtureConversationPath = "/studio/agent?enter_from=astra_home_page_new&session_id=fixture-session";
+const fixtureConversationUrl = "https://music.douyin.com" + fixtureConversationPath;
+
 const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
   <div class="agentComposer-test"><div contenteditable="true" data-testid="agent-composer-editor"></div>
   <button aria-label="发送">发送</button></div>
   <script>
     document.querySelector('[aria-label="发送"]').onclick = () => {
       document.body.dataset.sends = String(Number(document.body.dataset.sends || 0) + 1);
+      history.replaceState({}, '', '/studio/agent?session_id=fixture-session');
       const row = document.createElement('div');
       row.className = 'assistantMessageRow-test';
       row.dataset.agentMessageId = 'generated-pair';
       row.innerHTML = '<div class="songCard-test songCompletedCard-test" role="button" aria-label="生成甲">' +
-        '<button aria-label="更多操作">更多</button></div>' +
+        '<span class="assetTitle-test">生成甲</span><button aria-label="更多操作">更多</button></div>' +
         '<div class="songCard-test songCompletedCard-test" role="button" aria-label="生成乙">' +
-        '<button aria-label="更多操作">更多</button></div>';
-      document.body.append(row);
-      [...row.querySelectorAll('button')].forEach((button, index) => button.onclick = () => {
+        '<span class="assetTitle-test">生成乙</span><button aria-label="更多操作">更多</button></div>';
+      const list = window.virtualizedConversation ? document.createElement('div') : null;
+      if (list) {
+        list.dataset.testid = 'agent-message-list';
+        list.style.cssText = 'height:240px;overflow-y:auto;border:1px solid transparent';
+        list.append(row);
+        document.body.append(list);
+      } else document.body.append(row);
+      [...row.querySelectorAll('button')].forEach((button, index) => {
+        const card = button.parentElement;
+        card.querySelector('.assetTitle-test').onclick = () => {
+          document.body.dataset.details = String(Number(document.body.dataset.details || 0) + 1);
+          if (list) openedFixtureSong(card.getAttribute('aria-label'));
+          document.querySelectorAll('[data-testid="agent-song-workspace-body"], [data-testid="agent-song-workspace-footer"], [aria-label="收起面板"]').forEach(node => node.remove());
+          const detail = document.createElement('section');
+          detail.dataset.testid = 'agent-song-workspace-body';
+          detail.innerHTML = '<div class="songTitle-test"></div><div class="detailLyricsSection-test"><div class="lyricsPreview-test"></div></div>';
+          detail.querySelector('.songTitle-test').textContent = index ? '生成乙' : '生成甲';
+          detail.querySelector('.lyricsPreview-test').textContent = index ? '乙歌独立歌词' : '甲歌独立歌词';
+          const footer = document.createElement('footer');
+          footer.dataset.testid = 'agent-song-workspace-footer';
+          footer.innerHTML = '<button>编辑器</button><button>发行全曲</button>';
+          footer.querySelector('button').onclick = () => {
+            if (!list || index === 0) return openEditor();
+            setTimeout(() => {
+              const dialog = document.createElement('div');
+              dialog.setAttribute('role', 'dialog');
+              dialog.setAttribute('aria-modal', 'true');
+              dialog.setAttribute('aria-labelledby', 'semi-modal-title');
+              dialog.innerHTML = '<h5 id="semi-modal-title"><span>是否打开新的编辑器</span></h5>' +
+                '<button>取消</button><button aria-label="confirm" disabled><span>保存并打开</span></button>';
+              const save = dialog.querySelector('button[aria-label="confirm"]');
+              const decoy = document.createElement('div');
+              decoy.setAttribute('role', 'dialog');
+              decoy.innerHTML = '<h5>其他提示</h5><button>保存并打开</button>';
+              decoy.querySelector('button').onclick = () => savedFixtureEditor('wrong dialog');
+              save.onclick = () => {
+                savedFixtureEditor('生成乙');
+                save.disabled = true;
+                setTimeout(() => {
+                  dialog.remove();
+                  decoy.remove();
+                  openEditor();
+                }, 350);
+              };
+              document.body.append(dialog, decoy);
+              setTimeout(() => { save.disabled = false; }, 500);
+            }, 450);
+          };
+          footer.lastElementChild.onclick = () => location.href = '/console/complete-publish?issuedId=8100';
+          const collapse = document.createElement('button');
+          collapse.setAttribute('aria-label', '收起面板');
+          collapse.onclick = () => { detail.remove(); footer.remove(); collapse.remove(); };
+          document.body.append(detail, footer, collapse);
+        };
+        button.onclick = () => {
         const entry = document.createElement('div');
         entry.setAttribute('role', 'menuitem');
         entry.textContent = '编辑器';
-        entry.onclick = () => {
-          entry.remove();
+        entry.onclick = () => openEditor();
+        document.body.append(entry);
+        };
+        function openEditor() {
+          document.body.dataset.editors = String(Number(document.body.dataset.editors || 0) + 1);
+          document.querySelector('[role="menuitem"]')?.remove();
           document.querySelectorAll('[data-testid="track-volume-slider"], [data-testid="track-header"], canvas, .editor-publish')
             .forEach(node => node.remove());
           const header = document.createElement('div');
@@ -40,6 +103,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
           document.body.append(header);
           const slider = document.createElement('div');
           slider.dataset.testid = 'track-volume-slider';
+          slider.style.height = '12px';
           document.body.append(slider);
           const canvas = document.createElement('canvas');
           canvas.width = 100;
@@ -57,6 +121,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
                 for (let count = 0; count < 2; count++) {
                   const stem = document.createElement('div');
                   stem.dataset.testid = 'track-volume-slider';
+                  stem.style.height = '12px';
                   document.body.append(stem);
                 }
                 split.remove();
@@ -90,23 +155,70 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
                 '<div data-testid="agent-export-result-card"><span class="songTitle-test"></span></div>' +
                 '<button>下载作品</button><button>发布作品</button>';
               result.querySelector('.songTitle-test').textContent = title;
-              result.querySelectorAll('button')[0].onclick = () => result.remove();
+              result.querySelectorAll('button')[0].onclick = () => {
+                result.remove();
+                if (!list || index !== 0) return;
+                const floating = document.createElement('section');
+                floating.dataset.testid = 'editor-floating-window';
+                floating.setAttribute('aria-hidden', 'true');
+                floating.append(row.cloneNode(true));
+                document.body.append(floating);
+                const earlier = row.cloneNode(true);
+                earlier.dataset.agentMessageId = 'earlier-pair';
+                earlier.querySelectorAll('[class*="assetTitle-"]').forEach(title => {
+                  title.onclick = () => openedFixtureSong('wrong earlier song');
+                });
+                const history = document.createElement('div');
+                history.style.height = '1400px';
+                row.remove();
+                list.append(earlier, history);
+                list.scrollTop = list.scrollHeight;
+                function mountEarlierReply() {
+                  if (list.scrollTop > 300) return;
+                  list.removeEventListener('scroll', mountEarlierReply);
+                  setTimeout(() => {
+                    list.prepend(row);
+                    restoredFixtureHistory();
+                  }, 200);
+                }
+                list.addEventListener('scroll', mountEarlierReply);
+              };
               result.querySelectorAll('button')[1].onclick = () => {
                 const link = document.createElement('a');
                 link.href = '/fixture-audio.mp3';
                 link.download = title + '.mp3';
                 link.click();
               };
-              result.querySelectorAll('button')[2].onclick = () => {
-                location.href = '/console/complete-publish?title=' + encodeURIComponent(title);
+              const exported = document.createElement('div');
+              exported.className = 'assistantMessageRow-test';
+              exported.dataset.agentMessageId = 'exported-' + index;
+              const card = document.createElement('div');
+              card.className = 'projectExportCard-test';
+              card.setAttribute('aria-label', title);
+              card.innerHTML = '<button aria-label="更多操作">更多</button>';
+              card.querySelector('button').onclick = () => {
+                const action = document.createElement('button');
+                action.textContent = '发行歌曲';
+                action.onclick = () => {
+                  action.remove();
+                  const reply = document.createElement('div');
+                  reply.className = 'assistantMessageRow-test';
+                  reply.dataset.agentMessageId = 'issued-' + index;
+                  reply.innerHTML = '<span>已完成思考</span><p></p><a>发行链接</a>';
+                  reply.querySelector('p').textContent = '《' + title + '》还没发行';
+                  reply.querySelector('a').href = '/console/complete-publish-astra?enter_from=astra&issuedId=' + (8100 + index);
+                  document.body.append(reply);
+                };
+                document.body.append(action);
               };
+              exported.append(card);
+              document.body.append(exported);
               document.body.append(result);
             };
             document.body.append(dialog);
           };
           document.body.append(publish);
-        };
-        document.body.append(entry);
+        }
       });
     };
   </script></body></html>`;
@@ -117,9 +229,12 @@ const projects = `<meta charset="utf-8"><span onclick="openProjects()">工程文
     const list = document.querySelector('#projects');
     list.setAttribute('aria-busy', 'true');
     setTimeout(() => {
-      for (const [name, id] of [['新项目', 'old'], ['保留的工程', 'keep'], ['新项目', 'current']]) {
+      const items = [['新项目', 'old'], ['保留的工程', 'keep'], ['新项目', 'current']];
+      if (window.fixtureUnidentifiedProject) items.push(['新项目', 'unknown']);
+      for (const [name, id] of items) {
         const card = document.createElement('article');
         card.setAttribute('aria-label', name);
+        if (id !== 'unknown') card.dataset.projectId = id;
         card.innerHTML = '<div></div><div></div><div><div aria-label="更多操作">更多</div></div>';
         card.querySelector('[aria-label="更多操作"]').onclick = () => {
           const menu = document.createElement('div');
@@ -147,24 +262,87 @@ const projects = `<meta charset="utf-8"><span onclick="openProjects()">工程文
   }
   </script>`;
 
-const release = `<meta charset="utf-8">
-  <label>歌曲标题*<input maxlength="200" value="发布甲"></label>
+const releaseForm = `<meta charset="utf-8">
+  <input maxlength="200" value="生成甲">
   <div class="semi-form-field"><label for="authRegionType">发行范围</label><div role="combobox">全球</div></div>
   <div data-release-slot="homeLinks"><label><input type="radio" checked>不关联</label></div>
   <button onclick="document.querySelector('#agreement').hidden=false">发布歌曲</button>
   <div role="dialog" aria-label="歌曲授权确认" id="agreement" hidden>
     <h5>歌曲授权确认</h5>
-    <div id="douyin-music-modal-body">模拟授权条款</div>
+    <div id="douyin-music-modal-body">本次授权条款</div>
     <label><input type="checkbox" onchange="document.querySelector('#accept').disabled=!this.checked">我已阅读并理解<span>《汽水音乐合作平台授权协议》</span></label>
     <button id="accept" disabled onclick="location.href='/console/review'">同意授权</button>
   </div>`;
 
+for (const stopFirst of [false, true]) test(`同账号 AI 写歌并行隔离${stopFirst ? "与停止" : "与工程清理"}`,
+  { timeout: 35_000 }, async t => {
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "rainfall-qishui-concurrency-"));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const accountId = "11111111-1111-4111-8111-111111111111";
+    const settings = { accountId, promptTemplateId: null, songType: "instrumental", region: "global", artistLink: "none", voice: "female" };
+    const checkpoints = [];
+    const cleanup = [];
+    const studio = new QishuiStudio(root, async checkpoint => { checkpoints.push(checkpoint); });
+    const runs = await Promise.all(["first", "second"].map(async (name, index) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await context.route("https://music.douyin.com/**", route => {
+        const pathname = new URL(route.request().url()).pathname;
+        if (pathname === "/studio/assets") cleanup.push(name);
+        const body = pathname === "/studio/assets" ? '<div>工程文件</div>' : html
+          .replace("fixture-session", name + "-session")
+          .replace("generated-pair", name + "-pair")
+          .replace("} else document.body.append(row);", "} else window.finishFixturePair = () => document.body.append(row);");
+        return route.fulfill({ contentType: "text/html; charset=utf-8", body });
+      });
+      const requestId = `22222222-2222-4222-8222-22222222222${index + 1}`;
+      const plan = { runId: name, check: async () => {} };
+      const input = { accountId, requestId, writingMode: "ai", aiSong: { modelCategory: "auto", inspiration: name },
+        titleA: "第一首", titleB: "第二首", publication: { platform: "qishui" } };
+      studio.start(input, settings, () => {}, async () => page, plan);
+      return { input, page, plan };
+    }));
+    await Promise.all(runs.map(({ page }) => page.waitForFunction(() => document.body.dataset.sends === "1")));
+    const [first, second] = runs;
+    const status = run => studio.status(accountId, run.input.requestId);
+    async function waitState(run, expected) {
+      const deadline = Date.now() + 15_000;
+      while (status(run)?.state === "running" && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(status(run)?.state, expected, JSON.stringify(status(run)));
+    }
+    if (stopFirst) {
+      assert.equal(studio.stopPlan(first.plan.runId), true);
+      await studio.closePlanPages(first.plan.runId);
+      await waitState(first, "stopped");
+    } else {
+      await first.page.evaluate(() => window.finishFixturePair());
+      await waitState(first, "completed");
+      assert.match(status(first).conversationUrl, /session_id=first-session$/u);
+      assert.equal(first.page.isClosed(), true);
+    }
+    assert.equal(second.page.isClosed(), false);
+    assert.equal(status(second).state, "running");
+    assert.deepEqual(cleanup, []);
+
+    await second.page.evaluate(() => window.finishFixturePair());
+    await waitState(second, "completed");
+    assert.match(status(second).conversationUrl, /session_id=second-session$/u);
+    assert.deepEqual(cleanup, ["second"]);
+    assert.equal(second.page.isClosed(), true);
+    const saved = checkpoints.filter(checkpoint => checkpoint.phase === "conversation-ready");
+    assert.deepEqual(saved.map(checkpoint => checkpoint.requestId),
+      (stopFirst ? [second] : runs).map(run => run.input.requestId));
+  });
+
 for (const [scenario, title] of [
-  ["download", "AI 写歌两首归档后删除所有同名工程并关闭本次自动化页面"],
-  ["link", "AI 写歌保存汽水发布链接后清理工程文件"],
-  ["plan", "AI 写歌计划等待确认授权与审核回执后才清理工程"],
-  ["blocked", "清理遇到既有确认弹窗时保留导出结果，提示核对工程"],
-  ["no-menu", "有新项目但没有匹配的更多操作时正常关页"],
+  ["download", "AI 写歌非汽水目标在第一首下载后向上找回本轮第二首并归档两首"],
+  ["link", "AI 写歌汽水目标完成两首后返回对话地址，不进入编辑器"],
+  ["plan", "AI 写歌计划将当前对话地址写入 conversation-ready 检查点"],
+  ["publish", "AI 写歌在所选发布账号打开对应发行页并等待用户确认"],
+  ["instrumental", "AI 纯音乐返回原对话并关闭生成窗口，汽水从原对话发行第一首"],
+  ["instrumental-empty", "AI 纯音乐的工程列表无匹配项时正常关闭生成窗口"],
 ]) test(title, async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
@@ -176,27 +354,63 @@ for (const [scenario, title] of [
   const archived = [];
   const deleted = [];
   const checkpoints = [];
-  await page.exposeFunction("deletedProject", id => {
+  const releasePageRequests = [];
+  const openedSongs = [];
+  const savedEditors = [];
+  const instrumental = scenario === "instrumental" || scenario === "instrumental-empty";
+  let projectsTabOpenedAt;
+  let historyRestored = 0;
+  await context.exposeFunction("openedFixtureProjects", () => { projectsTabOpenedAt = performance.now(); });
+  await page.exposeFunction("openedFixtureSong", title => { openedSongs.push(title); });
+  await page.exposeFunction("savedFixtureEditor", title => { savedEditors.push(title); });
+  await page.exposeFunction("restoredFixtureHistory", () => { historyRestored++; });
+  await context.exposeFunction("deletedProject", id => {
     deleted.push(id);
-    assert.equal(archived.length, scenario === "download" ? 2 : 0);
-    assert.equal(checkpoints.at(-1).phase, scenario === "plan" ? "reviewing" : "exported");
+    if (scenario === "download") {
+      assert.equal(archived.length, 2);
+      assert.equal(checkpoints.at(-1).phase, "exported");
+    } else {
+      assert.equal(checkpoints.at(-1).phase, "conversation-ready");
+      assert.ok(checkpoints.at(-1).conversationUrl);
+    }
   });
   let sends = 0;
-  await page.exposeFunction("sentGeneration", () => { sends++; });
-  await page.route("https://music.douyin.com/**", route => {
+  let sentPrompt;
+  await page.exposeFunction("sentGeneration", prompt => { sends++; sentPrompt = prompt; });
+  await context.route("https://music.douyin.com/**", route => {
     const pathname = new URL(route.request().url()).pathname;
+    if (pathname.startsWith("/console/")) releasePageRequests.push(pathname);
     if (pathname === "/fixture-audio.mp3") return route.fulfill({ status: 200, contentType: "audio/mpeg",
       headers: { "Content-Disposition": 'attachment; filename="fixture.mp3"' }, body: "fixture audio" });
-    const assets = scenario === "blocked" ? projects + '<button onclick="deletedProject(\'wrong\')"><span>确定</span></button>'
-      : scenario === "no-menu" ? projects.replaceAll("更多操作", "查看操作") : projects;
-    const body = pathname === "/studio/assets" ? assets : pathname === "/console/complete-publish" ? release
-      : pathname === "/console/review" ? '<meta charset="utf-8"><h1>已完成作品上传，审核中...</h1>'
-        : html.replace("document.body.dataset.sends =", "sentGeneration(); document.body.dataset.sends =");
+    let body = pathname === "/studio/assets"
+      ? scenario === "instrumental-empty"
+        ? '<div onclick="openedFixtureProjects()">工程文件</div><article aria-label="新项目"></article>'
+        : (scenario === "publish" ? '<script>window.fixtureUnidentifiedProject = true;</script>' : "") + projects
+      : pathname === "/console/complete-publish" ? releaseForm
+      : new URL(route.request().url()).searchParams.get("session_id") === "fixture-session"
+        ? html.replace("history.replaceState({}, '', '/studio/agent?session_id=fixture-session');", "")
+          .replace("</body>", "<script>document.querySelector('[aria-label=发送]').click()</script></body>")
+        : html.replace("document.body.dataset.sends =",
+          'sentGeneration(document.querySelector(\'[data-testid="agent-composer-editor"]\').textContent); document.body.dataset.sends =');
+    if (scenario === "download" && pathname === "/studio")
+      body = body.replace("<script>", "<script>window.virtualizedConversation = true;");
+    if (scenario === "instrumental" && pathname === "/studio/agent") {
+      body = body.replace("'generated-pair'", "'reopened-reply'")
+        .replace('role="button" aria-label="生成甲"', 'role="button"')
+        .replace('role="button" aria-label="生成乙"', 'role="button"');
+    }
+    if (instrumental && pathname === "/studio") {
+      const projectPath = fixtureConversationPath + "&locate_type=music_project&locate_payload=" +
+        encodeURIComponent(JSON.stringify({ project_id: "12345" }));
+      body = body.replace("history.replaceState({}, '', '/studio/agent?session_id=fixture-session');",
+        `history.replaceState({}, '', ${JSON.stringify(projectPath)});
+        setTimeout(() => history.replaceState({}, '', ${JSON.stringify(fixtureConversationPath)}), 1500);`);
+    }
     return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body });
   });
   const accountId = "11111111-1111-4111-8111-111111111111";
   const requestId = "22222222-2222-4222-8222-222222222222";
-  const settings = { accountId, promptTemplateId: null, songType: "vocal", region: "global",
+  const settings = { accountId, promptTemplateId: null, songType: instrumental ? "instrumental" : "vocal", region: "global",
     artistLink: "none", voice: "female" };
   const input = { accountId, requestId, writingMode: "ai", aiSong: { modelCategory: "auto",
     inspiration: "创作两首歌曲", materials: { referenceImages: [], characters: [], scenes: [] } },
@@ -204,25 +418,23 @@ for (const [scenario, title] of [
   exportMode: "mixing-mastering", masteringStyle: "standard",
   publication: scenario === "download" ? { platform: "migu", accountId, templateId: "33333333-3333-4333-8333-333333333333" }
     : { platform: "qishui" } };
-  const studio = new QishuiStudio(process.cwd(), async checkpoint => { checkpoints.push(checkpoint); });
-  const plan = scenario === "plan" ? { runId: "fixture-plan", check: async () => {} } : undefined;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "rainfall-qishui-export-test-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const closedPlanIds = [];
+  const studio = new QishuiStudio(root, async checkpoint => { checkpoints.push(checkpoint); },
+    async () => scenario === "publish" ? ["old"] : [], undefined, async (_accountId, _context, runId) => {
+      closedPlanIds.push({ runId, pageClosed: page.isClosed(), phase: checkpoints.at(-1).phase });
+    });
+  const plan = scenario === "plan" || instrumental ? { runId: "fixture-plan", check: async () => {} } : undefined;
   studio.start(input, settings, () => {}, async () => page, plan, undefined, undefined,
     async (file, variant, title, lyrics) => {
       assert.ok((await fs.stat(file)).size > 0);
       archived.push({ variant, title, lyrics });
     });
   let status;
-  const deadline = Date.now() + (scenario === "no-menu" ? 12_000 : 30_000);
-  let authorized = false;
+  const deadline = Date.now() + 60_000;
   do {
     status = studio.status(accountId);
-    if (scenario === "plan" && status?.state === "authorization" && !authorized) {
-      assert.deepEqual(deleted, []);
-      assert.equal(page.isClosed(), false);
-      assert.equal(await page.getByRole("checkbox").isChecked(), false);
-      studio.authorize(accountId, requestId);
-      authorized = true;
-    }
     if (status?.state === "completed" || status?.state === "failed" || status?.state === "unknown") break;
     await new Promise(resolve => setTimeout(resolve, 100));
   } while (Date.now() < deadline);
@@ -230,11 +442,63 @@ for (const [scenario, title] of [
     body: !page.isClosed() && await page.locator("body").innerText() }));
   assert.equal(sends, 1);
   assert.deepEqual(archived.map(item => [item.variant, item.title]), scenario === "download" ? [["A", "发布甲"], ["B", "发布乙"]] : []);
-  assert.deepEqual(checkpoints.map(item => item.phase), scenario === "download" ? ["generating", "exporting", "exporting", "exported"]
-    : scenario === "plan" ? ["generating", "exporting", "releasing", "submitting", "reviewing"] : ["generating", "exporting", "exported"]);
-  if (scenario !== "download") assert.equal(new URL(status.releaseUrl).pathname, "/console/complete-publish");
-  assert.deepEqual(deleted, ["blocked", "no-menu"].includes(scenario) ? [] : ["old", "current"]);
-  assert.equal(status.warnings?.includes("QISHUI_PROJECT_CLEANUP_UNVERIFIED") ?? false, scenario === "blocked");
+  assert.deepEqual(checkpoints.map(item => item.phase), scenario === "download"
+    ? ["generating", "exporting", "exported"] : ["generating", "conversation-ready"]);
+  if (scenario === "download") {
+    assert.deepEqual(archived.map(item => item.lyrics), ["甲歌独立歌词", "乙歌独立歌词"]);
+    assert.deepEqual(openedSongs, ["生成甲", "生成乙"]);
+    assert.deepEqual(savedEditors, ["生成乙"]);
+    assert.equal(historyRestored, 1);
+  } else {
+    assert.equal(status.conversationUrl, instrumental ? fixtureConversationUrl
+      : "https://music.douyin.com/studio/agent?session_id=fixture-session");
+    assert.equal(checkpoints.at(-1).conversationUrl, status.conversationUrl);
+    assert.equal(status.releaseUrl, undefined);
+    if (instrumental) {
+      assert.match(sentPrompt, /^请创作纯音乐/u);
+    }
+    assert.deepEqual(openedSongs, []);
+  }
+  assert.deepEqual(releasePageRequests, []);
+  if (instrumental) assert.deepEqual(closedPlanIds, [{ runId: plan.runId, pageClosed: true, phase: "conversation-ready" }]);
+  if (scenario === "publish" || scenario === "instrumental") {
+    if (scenario === "publish") assert.ok(status.warnings.includes("QISHUI_PROJECT_CLEANUP_UNVERIFIED"));
+    const studioPage = await context.newPage();
+    const publisherContext = await browser.newContext();
+    await publisherContext.route("https://music.douyin.com/**", route =>
+      route.fulfill({ contentType: "text/html; charset=utf-8", body: releaseForm }));
+    const publisherPage = await publisherContext.newPage();
+    const release = studio.releaseConversation(status, status.conversationUrl, settings, () => {}, async () => studioPage,
+      async (url, guard) => {
+        guard();
+        await publisherPage.goto(url);
+        return publisherPage;
+      }, plan);
+    assert.equal(release.step, "opening-release");
+    const deadline = Date.now() + 15_000;
+    let pending;
+    while (Date.now() < deadline) {
+      pending = studio.status(accountId);
+      if (pending?.state !== "running") break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(pending?.state, "authorization", JSON.stringify(pending));
+    assert.equal(pending.terms, "本次授权条款");
+    assert.deepEqual(releasePageRequests, ["/console/complete-publish"]);
+    assert.deepEqual(checkpoints.map(item => item.phase), ["generating", "conversation-ready", "releasing"]);
+    assert.equal(studioPage.url(), status.conversationUrl);
+    assert.equal(studioPage.context().browser(), publisherPage.context().browser());
+    assert.equal(await studioPage.getByRole("dialog", { name: "歌曲授权确认" }).isVisible(), false);
+    assert.equal(await publisherPage.getByRole("dialog", { name: "歌曲授权确认" }).isVisible(), true);
+    assert.equal(await publisherPage.getByRole("checkbox").isChecked(), false);
+    assert.equal(await publisherPage.getByRole("button", { name: "同意授权" }).isEnabled(), false);
+  }
+  const expectedDeleted = scenario === "instrumental-empty" ? [] : scenario === "publish" ? ["current"] : ["old", "current"];
+  assert.deepEqual(deleted, expectedDeleted);
+  if (scenario === "instrumental-empty") {
+    assert.ok(projectsTabOpenedAt !== undefined && performance.now() - projectsTabOpenedAt >= 4_000);
+    assert.equal(status.warnings, undefined);
+  }
   assert.equal(page.isClosed(), true);
   assert.equal(otherTab.isClosed(), false);
 });

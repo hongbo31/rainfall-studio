@@ -20,6 +20,7 @@ const fixture = build({
     import { Context } from './src/renderer/context';
     import PlanWorkflowForm from './src/renderer/components/PlanWorkflowForm';
     import { QishuiStudioPlanFieldsSchema } from './src/shared/plan-center';
+    import { resolveQishuiAiSongInputs } from './src/shared/plan-workflow-fields';
     import { workflowNodesCatalog } from './src/shared/platform-directory';
     const data = { mode: 'production', accounts: [
       { id: '${miaoxiangId}', name: '妙响账号', provider: 'miaoxiang' },
@@ -35,6 +36,9 @@ const fixture = build({
       onClose={() => {}} onSave={plan => { window.savedPlan = plan; }} /></Context.Provider>);
     window.validatePlanFields = fields => QishuiStudioPlanFieldsSchema.safeParse(fields).success;
     window.planFieldIssues = fields => QishuiStudioPlanFieldsSchema.safeParse(fields).error?.issues;
+    window.resolveAiInspiration = (fields, outputs) => resolveQishuiAiSongInputs({
+      outputs, customInspiration: fields.aiSong.inspiration, sources: fields.aiInputs,
+    }).inspiration;
   ` }, bundle: true, write: false,
 });
 
@@ -47,8 +51,11 @@ const legacyPlan = {
       publication: { platform: "qishui", accountId: qishuiId, styleTemplateId: styleId } } },
   outputs: { lyrics: false, cover: false, music: true }, music: { route: "manual", consent: false },
 };
+const linkedPlan = { ...legacyPlan, workflow: { ...legacyPlan.workflow,
+  graph: { nodes: ["lyrics", "music:qishui_studio"], edges: [{ from: "lyrics", to: "music:qishui_studio" }] } },
+  outputs: { lyrics: true, cover: false, music: true } };
 
-async function setup(t, initial = legacyPlan) {
+async function setup(t, initial = legacyPlan, songType = "vocal") {
   const { outputFiles } = await fixture;
   const browser = await launchHeadlessChromium(chromium);
   const pageErrors = [];
@@ -58,7 +65,7 @@ async function setup(t, initial = legacyPlan) {
   page.on("pageerror", error => pageErrors.push(error.message));
   await page.exposeFunction("fixtureCall", async (method, input) => {
     if (method === "qishui.studio.styles.list") return [{ id: styleId, isDefault: false, name: "国风",
-      settings: { accountId: qishuiId, songType: "vocal", voice: "female", region: "global",
+      settings: { accountId: qishuiId, songType, voice: "female", region: "global",
         artistLink: "none", promptTemplateId: promptId } }];
     if (method === "migu.templates.list") return [{ id: miguTemplateId, accountId: miguId, name: "静态封面模板",
       instrumental: true, gender: "female", language: "中文", genres: ["国风"], aName: "甲", bName: "乙",
@@ -87,7 +94,8 @@ test("旧妙响计划默认经典创作，切换 AI 写歌后保存可解析配�
   await expect(page.getByRole("combobox", { name: "创作模式", exact: true })).toHaveCount(0);
   await page.getByLabel("妙响 AI 模型类别").selectOption("music");
   await page.getByLabel("妙响 AI 具体模型").selectOption("Sway v5.5");
-  await page.getByLabel("妙响 AI 灵感创作").fill("请写一首国风女声歌曲");
+  const inspiration = "请参考已添加的音频，创作一首风格相近的歌曲。";
+  await page.getByLabel("妙响 AI 灵感创作").fill(inspiration);
   await page.locator("summary").filter({ hasText: "从素材库增加" }).click();
   await page.getByRole("checkbox", { name: "参考图", exact: true }).check();
   await page.getByLabel("参考图地址 1").fill("C:/assets/photo.png");
@@ -102,7 +110,7 @@ test("旧妙响计划默认经典创作，切换 AI 写歌后保存可解析配�
   const saved = await page.evaluate(() => window.savedPlan);
   assert.equal(saved.workflow.qishuiStudio.writingMode, "ai");
   assert.deepEqual(saved.workflow.qishuiStudio.aiSong, { modelCategory: "music", model: "Sway v5.5",
-    inspiration: "请写一首国风女声歌曲", materials: {
+    inspiration, materials: {
       referenceImages: ["C:/assets/photo.png"], audio: { path: "C:/assets/song.mp3", range: "highlight3" },
       characters: [{ path: "C:/assets/singer.png", name: "歌者" }], scenes: [],
     } });
@@ -121,6 +129,57 @@ test("妙响计划 AI 素材条目限制参考图 30、角色 20、场景 30", a
   }
 });
 
+for (const writingMode of ["ai", "classic"]) test(`计划中心汽水发行能保存旧计划的跳转链接（${writingMode} 生成）`, async t => {
+  const source = { nodeId: "music:qishui_studio", field: "conversationUrl" };
+  const page = await setup(t, {
+    ...linkedPlan,
+    workflow: { ...linkedPlan.workflow,
+      graph: { nodes: ["lyrics", "music:qishui_studio", "publish:qishui"], edges: [
+        { from: "lyrics", to: "music:qishui_studio" },
+        { from: "music:qishui_studio", to: "publish:qishui" },
+      ] },
+      qishuiStudio: { ...linkedPlan.workflow.qishuiStudio, writingMode,
+        ...(writingMode === "ai" && { aiSong: {
+          modelCategory: "auto", inspiration: "写两首歌", materials: { referenceImages: [], characters: [], scenes: [] },
+        } }) },
+      qishuiRelease: writingMode === "ai" ? { writingMode: "classic" } : { writingMode: "ai", link: source },
+    },
+  });
+  await page.getByRole("button", { name: "配置汽水音乐", exact: true }).focus();
+  await page.getByRole("button", { name: "配置汽水音乐", exact: true }).press("Enter");
+  await expect(page.getByLabel("汽水发布创作模式")).toHaveValue(writingMode);
+  await expect(page.getByRole("group", { name: "发布传输字段" }).getByText("带歌词", { exact: true })).toBeVisible();
+  const link = page.getByLabel("跳转链接");
+  await expect(link).toHaveValue(writingMode === "ai" ? "" : JSON.stringify([source.nodeId, source.field]));
+  await expect(link.locator("option").filter({ hasText: "AI作词 · 歌词" })).toHaveCount(1);
+  await expect(link.locator("option").filter({ hasText: "版本标识" })).toHaveCount(0);
+  await link.selectOption(JSON.stringify([source.nodeId, source.field]));
+  const lyrics = page.getByLabel("汽水发布歌词来源");
+  await expect(lyrics.locator("option")).toHaveText(["选择上游歌词", "AI作词 · 歌词"]);
+  await lyrics.selectOption(JSON.stringify(["lyrics", "lyrics"]));
+  await page.getByRole("button", { name: "保存计划" }).click();
+  assert.deepEqual((await page.evaluate(() => window.savedPlan)).workflow.qishuiRelease,
+    { link: source, lyrics: { nodeId: "lyrics", field: "lyrics" } });
+});
+
+test("汽水发布节点从模板显示纯音乐并可切换经典模式和 AI 写歌", async t => {
+  const page = await setup(t, { ...linkedPlan, workflow: { ...linkedPlan.workflow,
+    graph: { nodes: ["lyrics", "music:qishui_studio", "publish:qishui"], edges: [
+      { from: "lyrics", to: "music:qishui_studio" }, { from: "music:qishui_studio", to: "publish:qishui" },
+    ] }, qishuiStudio: { ...linkedPlan.workflow.qishuiStudio, writingMode: "classic" },
+  } }, "instrumental");
+  await page.getByRole("button", { name: "配置汽水音乐", exact: true }).press("Enter");
+  const fields = page.getByRole("group", { name: "发布传输字段" });
+  await expect(fields.getByText("纯音乐", { exact: true })).toBeVisible();
+  const mode = fields.getByLabel("汽水发布创作模式");
+  await expect(mode).toHaveValue("classic");
+  await expect(fields.getByText("妙响作曲对话地址")).toHaveCount(0);
+  await mode.selectOption("ai");
+  await expect(fields.getByText("妙响作曲对话地址")).toBeVisible();
+  await page.getByRole("button", { name: "配置妙响 · 生成歌曲", exact: true }).press("Enter");
+  await expect(page.getByLabel("妙响写歌模式")).toHaveValue("ai");
+});
+
 test("妙响计划选择静态封面模板时不要求图像 API 凭据", async t => {
   const initial = { ...legacyPlan, workflow: { ...legacyPlan.workflow,
     qishuiStudio: { ...legacyPlan.workflow.qishuiStudio,
@@ -133,29 +192,79 @@ test("妙响计划选择静态封面模板时不要求图像 API 凭据", async 
   assert.equal((await page.evaluate(() => window.savedPlan)).workflow.qishuiStudio.coverImage, undefined);
 });
 
-test("AI 写歌有上游作词节点时跳过经典映射并保留流程图", async t => {
-  const initial = { ...legacyPlan, workflow: { ...legacyPlan.workflow,
-    graph: { nodes: ["lyrics", "music:qishui_studio"], edges: [{ from: "lyrics", to: "music:qishui_studio" }] } },
-    outputs: { lyrics: true, cover: false, music: true } };
-  const page = await setup(t, initial);
+test("妙响灵感创作可同时输入指令和下拉勾选多项上游字段", async t => {
+  const page = await setup(t, linkedPlan);
   await page.getByLabel("妙响写歌模式").selectOption("ai");
-  await expect(page.getByText("有上游作词节点时，其结果会追加到灵感。")).toBeVisible();
   await expect(page.getByRole("combobox", { name: "风格描述", exact: true })).toHaveCount(0);
-  await page.getByLabel("妙响 AI 灵感创作").fill("请写一首安静的歌");
+  for (const name of ["妙响歌名一上游结果", "妙响歌名二上游结果"]) {
+    expect(await page.getByLabel(name).locator("option").allTextContents()).toEqual(expect.arrayContaining([
+      "手动输入", "歌名一", "歌名二", "风格描述", "歌词",
+    ]));
+  }
+  const inspiration = page.getByRole("group", { name: "灵感创作", exact: true });
+  const instruction = "请根据下方的风格描述和歌词生成一首歌曲。";
+  const text = inspiration.getByLabel("妙响 AI 灵感创作");
+  await text.fill(instruction);
+  const dropdown = inspiration.locator("summary").filter({ hasText: "引用上游字段" });
+  const style = inspiration.getByRole("checkbox", { name: "风格描述", exact: true });
+  const lyrics = inspiration.getByRole("checkbox", { name: "歌词", exact: true });
+  await expect(style).toBeHidden();
+  await dropdown.focus();
+  await dropdown.press("Enter");
+  expect(await inspiration.getByRole("group", { name: "AI作词的灵感来源" }).locator("label").allTextContents())
+    .toEqual(expect.arrayContaining([
+    "歌名一", "歌名二", "风格描述", "歌词",
+    ]));
+  await expect(style).toBeChecked();
+  await expect(lyrics).toBeChecked();
+  await style.uncheck();
+  await lyrics.uncheck();
+  await style.check();
+  await lyrics.check();
+  await expect(dropdown).toContainText("风格描述、歌词");
+  await expect(text).toHaveValue(instruction);
   await expect(page.getByRole("button", { name: "保存计划" })).toBeEnabled();
   await page.getByRole("button", { name: "保存计划" }).click();
   const saved = await page.evaluate(() => window.savedPlan);
   assert.equal(saved.workflow.qishuiStudio.inputs, undefined);
-  assert.deepEqual(saved.workflow.graph, initial.workflow.graph);
+  assert.deepEqual(saved.workflow.qishuiStudio.aiInputs.inspiration, ["style", "lyrics"]);
+  assert.equal(await page.evaluate(fields => window.resolveAiInspiration(fields, {
+    style: "温柔的民谣", lyrics: "月光落在窗边\n夜色轻轻摇晃", title: "月光",
+  }), saved.workflow.qishuiStudio), `${instruction}\n\n【风格描述】\n温柔的民谣\n\n【歌词】\n月光落在窗边\n夜色轻轻摇晃`);
+  assert.deepEqual(saved.workflow.graph, linkedPlan.workflow.graph);
   assert.equal(saved.outputs.lyrics, true);
+  await page.evaluate(plan => window.renderPlan({ ...plan, id: "reopened" }), saved);
+  await expect(text).toHaveValue(instruction);
+  await dropdown.click();
+  await expect(style).toBeChecked();
+  await expect(lyrics).toBeChecked();
+});
+
+test("旧妙响经典计划编辑时需要替换已停用的歌名来源", async t => {
+  const page = await setup(t, { ...linkedPlan, workflow: { ...linkedPlan.workflow,
+    qishuiStudio: { ...linkedPlan.workflow.qishuiStudio, inputs: {
+      title: "id", alternateTitle: "alternateTitle", inspiration: "style",
+    } } } });
+  const source = page.getByRole("combobox", { name: "歌名一", exact: true });
+  const save = page.getByRole("button", { name: "保存计划" });
+  await expect(source).toHaveValue("");
+  await expect(save).toBeDisabled();
+  await source.selectOption("title");
+  await expect(save).toBeEnabled();
+  await save.click();
+  const saved = await page.evaluate(() => window.savedPlan);
+  assert.equal(saved.workflow.qishuiStudio.inputs.title, "title");
 });
 
 test("妙响 AI 节点在窄窗口中可滚动配置且不产生横向溢出", async t => {
-  const page = await setup(t);
+  const page = await setup(t, linkedPlan);
+  for (const css of ["style.css", "plan-center.css", "themes.css"])
+    await page.addStyleTag({ path: path.join(project, "src/renderer", css) });
   await page.setViewportSize({ width: 360, height: 640 });
   await page.getByLabel("妙响写歌模式").selectOption("ai");
   await page.locator("summary").filter({ hasText: "从素材库增加" }).click();
   await page.getByRole("checkbox", { name: "角色", exact: true }).check();
+  await page.locator("summary").filter({ hasText: "引用上游字段" }).click();
   const dialog = page.getByRole("dialog", { name: "编辑计划" });
   assert.ok(await dialog.evaluate(element => element.scrollWidth - element.clientWidth <= 1));
   await expect(page.getByRole("button", { name: "保存计划" })).toBeVisible();

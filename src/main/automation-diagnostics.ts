@@ -176,8 +176,9 @@ async function readRetainedFailures(root: string, calendar: ReturnType<typeof ev
   return failures.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 }
 
-export async function listAutomationFailures(root: string, runId?: string, now = Date.now()) {
-  const rows = await readRetainedFailures(root, evidenceCalendar(now));
+export async function listAutomationFailures(root: string, runId?: string, now = Date.now(), platform?: AutomationEvidencePlatform) {
+  const retained = await readRetainedFailures(root, evidenceCalendar(now));
+  const rows = platform ? retained.filter(row => row.platform === platform) : retained;
   return runId ? rows.filter(row => row.runId === runId) : rows.slice(0, 50);
 }
 

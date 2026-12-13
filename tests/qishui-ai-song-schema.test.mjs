@@ -47,3 +47,17 @@ test("AI release link is preserved in a durable Qishui checkpoint", () => {
     releaseUrl: "https://music.douyin.com/console/complete-publish?source=agent" });
   assert.match(checkpoint.releaseUrl, /complete-publish/);
 });
+
+test("publication accepts official project and conversation addresses and rejects malformed jump links", () => {
+  const schema = qishuiStudioSchemas["qishui.studio.releaseConversation"];
+  const input = { accountId: randomUUID(), requestId: randomUUID(), publicationAccountId: randomUUID() };
+  const origin = "https://music.douyin.com";
+  const conversationUrl = origin + "/studio/agent?session_id=fixture";
+  const projectUrl = conversationUrl + "&locate_type=music_project&locate_payload=" +
+    encodeURIComponent(JSON.stringify({ project_id: "7718520900253223720" }));
+  for (const url of [conversationUrl, projectUrl])
+    assert.equal(schema.parse({ ...input, conversationUrl: url }).conversationUrl, url);
+  for (const url of ["歌名", conversationUrl + "&locate_type=music_project",
+    projectUrl.replace(origin, "https://example.com")])
+    assert.equal(schema.safeParse({ ...input, conversationUrl: url }).success, false);
+});

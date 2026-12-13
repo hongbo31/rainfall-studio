@@ -15,6 +15,7 @@ import { refreshPlanArtist } from './plan-workflow';
 import { listWorkflowPublications, readWorkflowPublication } from './plan-workflow-publication';
 import { providerTextService } from './provider-plan-text';
 import { preparePublicationFileVerification } from './publication-file-verification';
+import { savedQishuiStudioConversationUrls } from './qishui-studio';
 import type { PlanArchiveCheckpoint } from './download-archive';
 import type { Studio } from './studio';
 
@@ -142,9 +143,30 @@ export function readPlanRunDetail(s: Studio, store: CenterStore, runId: string):
   const fanqieCleanup = s.mode === 'production' ? fanqieDirectoryCleanupStatus(s.root, run) : undefined;
   const fanqieDiagnostics = s.mode === 'production' && !!fanqieDirectoryDiagnostics(s.root, run);
   const catalog = execution.publication.length ? planCatalog(s.repo) : undefined;
-  const stageAttempts=store.all('stage',scope).map(attempt=>({...attempt,observations:attempt.observations?.map(observation=>({...observation,evidenceId:redactPlanEvidenceId(observation.evidenceId)}))}));
+  const attempts = store.all('stage', scope);
+  const workflow = run.snapshot.workflow;
+  const conversationUrls = workflow?.qishuiStudio?.writingMode === 'ai' && savedQishuiStudioConversationUrls(s.repo,
+    workflow.accountId, attempts.flatMap(attempt => attempt.stage === 'music_submit' && attempt.externalTaskId &&
+      !attempt.result?.conversationUrl ? [attempt.externalTaskId] : []));
+  const stageAttempts = attempts.map(attempt => {
+    const conversationUrl = conversationUrls && attempt.stage === 'music_submit' && attempt.externalTaskId
+      ? conversationUrls.get(attempt.externalTaskId) : undefined;
+    return { ...attempt,
+      ...(conversationUrl ? { result: { ...attempt.result, conversationUrl } } : {}),
+      observations: attempt.observations?.map(observation => ({
+        ...observation, evidenceId: redactPlanEvidenceId(observation.evidenceId),
+      })),
+    };
+  });
+  const publishAttempts=store.all('publish',scope);
+  const albumBindingsById=new Map(store.all('album',{field:'createdByRunId',values:[runId]}).map(binding=>[binding.id,binding]));
+  for(const attempt of publishAttempts){
+    const binding=store.get('album',attempt.bindingId);
+    if(binding)albumBindingsById.set(binding.id,binding);
+  }
   const executionNumber = run.source === 'publication_task' ? undefined : store.runExecutionNumber(runId, run);
-  return { run, executionNumber, items, execution, fanqieCleanup, fanqieDiagnostics, stageAttempts, publishAttempts: store.all('publish', scope),
+  return { run, executionNumber, items, execution, fanqieCleanup, fanqieDiagnostics, stageAttempts, publishAttempts,
+    albumBindings:[...albumBindingsById.values()],
     catalog };
 }
 

@@ -23,6 +23,7 @@ import { runSunoCnBrowser, sunoDiagnosticPage } from "./suno-cn-browser-page";
 import type { ApiCredentials } from "./api-credentials";
 import type { TaskMusicWindowOptions } from "./task-music-windows";
 import { captureAutomationFailure } from "./automation-diagnostics";
+import { markBrowserStage, withBrowserStepLog } from "./browser-step-log";
 
 type Journal = {
   requestHash: string;
@@ -686,11 +687,11 @@ export function createPuleBrowserJobs(port: Ports) {
           try {
             if (page.isClosed()) windowClosed();
             task.guard();
-            await run(page, { ...input, gender: scope.gender, timbre: scope.timbre,
+            await withBrowserStepLog(port.root, suno ? "suno_cn" : "yourmusic", id, () => run(page, { ...input, gender: scope.gender, timbre: scope.timbre,
               timbreWeight: scope.timbreWeight, styleWeight: scope.styleWeight, audioPath: audio?.file }, {
               guard: task.guard,
               validateAudio: () => { if (audio) validateAudio(audio); },
-              step: step => { task.guard(); update(task, { step }); },
+              step: step => { task.guard(); update(task, { step }); markBrowserStage(step); },
               approveCover: credits => approveCover(task, credits),
               beforeCharge: (kind, credits) => {
                 task.guard();
@@ -755,7 +756,7 @@ export function createPuleBrowserJobs(port: Ports) {
                 await generateRecordingCover(task, recording, promptFor(version, title), coverProfile, scope.coverResolution,
                   () => guardRecording(version, recording.path), peer => guardRecording(peer.version, peer.path));
               },
-            }, {}, phase);
+            }, {}, phase));
           } finally {
             page.off("close", windowClosed);
           }

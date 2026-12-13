@@ -2,7 +2,7 @@ import { apiProviders, textProviderBaseUrls } from "./api-profiles";
 import type { AccountProvider } from "./platform-accounts";
 import { PlatformTargetSchema, publicationPlatforms, type PlatformTarget } from "./platform-config";
 import { browserMusicProviders, workflowDoubaoNodeOutputs, workflowLyricNodeOutputs, type WorkflowNodeOutput } from "./plan-workflow-fields";
-import { doubaoLyricsNode, qishuiStudioNode } from "./plan-workflow-graph";
+import { doubaoLyricsNode, qishuiStudioNode, type PlanWorkflowGraph } from "./plan-workflow-graph";
 import { puleCreateUrl, puleLoginUrl } from "./pule-browser";
 import { qishuiCreateUrl, qishuiOrigin } from "./qishui";
 import { miguPortalUrl } from "./migu";
@@ -90,8 +90,29 @@ export const workflowNodesCatalog: readonly WorkflowNodeDefinition[] = [
     available: !!handler,
     ...(handler ? {} : { reason: "暂不支持工作流发布" }),
   })),
-  { id: qishuiStudioNode, label: "妙响 · 生成歌曲", kind: "music", available: true, planSettings: "qishuiStudio" },
+  { id: qishuiStudioNode, label: "妙响 · 生成歌曲", kind: "music", available: true, planSettings: "qishuiStudio",
+    outputs: [{ key: "writingMode", label: "写歌模式" }, { key: "title", label: "歌名一" },
+      { key: "alternateTitle", label: "歌名二" }, { key: "conversationUrl", label: "汽水作曲对话地址" },
+      { key: "projectUrl", label: "汽水工程跳转链接" }] },
 ];
+
+export function qishuiReleaseSources(graph?: PlanWorkflowGraph, catalog = workflowNodesCatalog) {
+  const sources: { nodeId: string; field: string; label: string }[] = [];
+  const visited = new Set(["publish:qishui"]);
+  let next = "publish:qishui";
+  while (graph) {
+    const upstream = graph.edges.find(edge => edge.to === next)?.from;
+    if (!upstream || visited.has(upstream)) break;
+    visited.add(upstream);
+    const node = catalog.find(entry => entry.id === upstream);
+    if (node) {
+      for (const output of node.outputs ?? [])
+        sources.push({ nodeId: upstream, field: output.key, label: node.label + " · " + output.label });
+    }
+    next = upstream;
+  }
+  return sources;
+}
 
 export function publicationPlatformOptions(nodes: readonly WorkflowNodeDefinition[] = workflowNodesCatalog) {
   const platforms = new Map<PlatformTarget, { id: PlatformTarget; label: string; node: WorkflowNodeDefinition }>();

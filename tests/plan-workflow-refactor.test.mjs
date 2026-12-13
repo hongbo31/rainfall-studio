@@ -20,7 +20,8 @@ const { outputFiles } = await build({
     export { saveGenerationConfig } from './src/core/generation-config';
     export { planPuleAction } from './src/core/plan-pule';
     export { planQishuiStudioAction } from './src/core/plan-qishui-studio';
-    export { saveQishuiStudioSettings, listQishuiStyles, saveQishuiStyle } from './src/core/qishui-studio';
+    export { saveQishuiStudioSettings, listQishuiStyles, saveQishuiStyle, listQishuiStudioGeneratedCandidates, readQishuiStudioRun,
+      recordQishuiStudioCheckpoint, qishuiStudioLinkedProjectIds, recordQishuiReleaseFailure, listQishuiReleaseFailures } from './src/core/qishui-studio';
     export { createPlanPuleRunner } from './src/main/plan-pule';
     export { preparePlanDownloads, setDownloadDirectory } from './src/core/download-archive';
     export { CenterStore } from './src/core/plan-center/storage';
@@ -43,7 +44,8 @@ const { Repository, PlanCenterService, LyricWritingService, saveAccountLocalArti
   CenterStore, planFanqieAction, planFanqieJobs, createPlanFanqiePublisher, readWorkflowPublication, recordWorkflowQishuiSubmission,
   syncWorkflowPublications, workflowQishuiScope, resolveFanqieWork, tickPlanLyrics, callPublicationTasks, tickPublicationTasks,
   coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox, planQishuiStudioAction, saveQishuiStudioSettings,
-  listQishuiStyles, saveQishuiStyle } = compiled.exports;
+  listQishuiStyles, saveQishuiStyle, listQishuiStudioGeneratedCandidates, readQishuiStudioRun, recordQishuiStudioCheckpoint,
+  qishuiStudioLinkedProjectIds, recordQishuiReleaseFailure, listQishuiReleaseFailures } = compiled.exports;
 
 function fixture(t, { secondSinger, instrumental = false, vocalGender = "female", configure = true, archive = true, root } = {}) {
   const repo = new Repository(":memory:");
@@ -107,7 +109,8 @@ function updateArtist(x) {
   });
 }
 
-function qishuiFixture(x, withLyrics = false, songType = "instrumental", promptOverride, studioFields = {}, configureStyles) {
+function qishuiFixture(x, withLyrics = false, songType = "instrumental", promptOverride, studioFields = {}, configureStyles, publish = false,
+  qishuiRelease) {
   const accountId = randomUUID(), promptTemplateId = randomUUID();
   x.repo.save("accounts", { id: accountId, name: "汽水账号", provider: "qishui" });
   x.repo.save("promptTemplates", { id: promptTemplateId, name: "汽水音乐提示词", revision: 1, content: "舒缓合成器与留白" });
@@ -117,19 +120,25 @@ function qishuiFixture(x, withLyrics = false, songType = "instrumental", promptO
   const style = configureStyles?.(settings);
   const { routing, ...draft } = x.draft;
   const node = "music:qishui_studio";
+  const nodes = withLyrics ? ["lyrics", node] : [node];
+  const edges = withLyrics ? [{ from: "lyrics", to: node }] : [];
+  if (publish) {
+    nodes.push("publish:qishui");
+    edges.push({ from: node, to: "publish:qishui" });
+  }
   const plan = x.rpc("save", { expectedRevision: null, plan: {
     ...draft, artistId: "", ...(withLyrics && { routing }), music: { route: "manual" },
     outputs: { lyrics: withLyrics, cover: false, music: true },
-    workflow: { accountId, platform: "qishui", graph: withLyrics
-      ? { nodes: ["lyrics", node], edges: [{ from: "lyrics", to: node }] }
-      : { nodes: [node], edges: [] },
+    workflow: { accountId, platform: "qishui", graph: { nodes, edges },
+      ...(publish ? { publications: [{ platform: "qishui", accountId }] } : {}),
+      ...(qishuiRelease ? { qishuiRelease } : {}),
       qishuiStudio: { creationMode: withLyrics ? "professional" : "inspiration",
         ...(promptOverride && { promptTemplateId: promptOverride }),
         ...(style && { styleTemplateId: style.id }),
         inspiration: withLyrics ? "" : "雨后的街巷", style: withLyrics ? "旧风格" : "", lyrics: withLyrics ? "旧歌词" : "", ...studioFields },
       mode: "musician", inspiration: "", maxRewrites: 0 },
   } });
-  const run = x.rpc("run", { ...x.startInput(plan), confirmGeneration: true });
+  const run = x.rpc("run", { ...x.startInput(plan), confirmGeneration: true, ...(publish ? { confirmPublication: true } : {}) });
   const action = (method, raw = {}) => planQishuiStudioAction(x.studio, "qishuiStudio" + method, raw);
   return { plan, run, settings, action };
 }
@@ -269,6 +278,191 @@ test("Qishui Studio plan retries polling with one request and advances only afte
   x.rpc("stop", { runId: run.id });
   assert.equal(action("Check", { runId: run.id, requestId: second.input.requestId }), false);
   assert.deepEqual(action("Jobs"), []);
+});
+
+test("Qishui AI conversation URL reaches the connected publication node for each item", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { run, action } = qishuiFixture(x, false, "instrumental", undefined, {
+    writingMode: "ai", titleA: "第一首", titleB: "第二首", aiSong: { modelCategory: "music", model: "Sodance v3.0", inspiration: "原创旋律", materials: { referenceImages: [], characters: [], scenes: [] } },
+  }, undefined, true);
+  const urls = ["https://music.douyin.com/studio/agent?session_id=first",
+    "https://music.douyin.com/studio/agent?session_id=second"];
+  for (const [index, conversationUrl] of urls.entries()) {
+    const [job] = action("Jobs");
+    assert.deepEqual(job.releaseSource, { field: "conversationUrl" });
+    const title = "成品" + (index + 1);
+    const status = { requestId: job.input.requestId, step: "ai-conversation-ready", state: "completed", title, conversationUrl };
+    action("Record", { runId: run.id, status });
+    action("Record", { runId: run.id, status });
+  }
+  const detail = x.rpc("runDetail", { runId: run.id });
+  assert.deepEqual(detail.stageAttempts.map(attempt => attempt.result?.conversationUrl).sort(), urls);
+  const publication = readWorkflowPublication(x.repo, run.id);
+  assert.equal(publication.state, "action_required");
+  assert.equal(publication.detail, "WORKFLOW_QISHUI_CONVERSATION_READY");
+  assert.deepEqual(publication.qishuiConversations.map(entry => entry.conversationUrl), urls);
+  assert.equal(new Set(publication.qishuiConversations.map(entry => entry.itemId)).size, 2);
+  assert.deepEqual(publication.qishui, []);
+});
+
+test("Qishui AI instrumental keeps the saved conversation visible before a publication receipt", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { run, action } = qishuiFixture(x, false, "instrumental", undefined, {
+    writingMode: "ai", titleA: "第一首", titleB: "第二首", aiSong: { modelCategory: "auto", inspiration: "原创旋律",
+      materials: { referenceImages: [], characters: [], scenes: [] } },
+  }, undefined, true);
+  const [{ input, settings }] = action("Jobs");
+  const { requestId, accountId, publication } = input;
+  const conversationUrl = "https://music.douyin.com/studio/agent?enter_from=astra_home_page_new&session_id=pure";
+  const checkpoint = { requestId, accountId, publication, promptTemplateId: settings.promptTemplateId, at: new Date().toISOString() };
+  recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase: "generating" });
+  recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase: "conversation-ready", title: "生成甲",
+    candidateId: "0_123456", conversationUrl });
+  const opening = { requestId, state: "running", step: "opening-release" };
+  action("Record", { runId: run.id, status: opening });
+  const readAttempt = () => x.rpc("runDetail", { runId: run.id }).stageAttempts.find(attempt => attempt.stage === "music_submit");
+  assert.equal(readAttempt().state, "waiting");
+  assert.equal(readAttempt().result.conversationUrl, conversationUrl);
+
+  action("Record", { runId: run.id, status: { ...opening, conversationUrl } });
+  action("Record", { runId: run.id, status: { ...opening, state: "failed", reason: "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED" } });
+  const persisted = new CenterStore(x.repo).get("stage", readAttempt().id);
+  assert.equal(persisted.state, "failed");
+  assert.equal(persisted.result.conversationUrl, conversationUrl);
+});
+
+test("Qishui publication reads a legacy link even when the saved publication mode differs from generation", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const link = { nodeId: "music:qishui_studio", field: "conversationUrl" };
+  const { plan, action } = qishuiFixture(x, false, "vocal", undefined, { writingMode: "classic" }, undefined, true,
+    { writingMode: "ai", link });
+  assert.deepEqual(plan.workflow.qishuiRelease, { link });
+  const [job] = action("Jobs");
+  assert.equal(job.input.writingMode, "classic");
+  assert.deepEqual(job.releaseSource, { field: "conversationUrl" });
+});
+
+test("Qishui publication passes the selected upstream lyrics for the same plan item", t => {
+  const x = fixture(t, { archive: false });
+  const { action } = qishuiFixture(x, true, "vocal", undefined, {}, undefined, true,
+    { lyrics: { nodeId: "lyrics", field: "lyrics" } });
+  const lyrics = "归来已是春\n灯火等归人";
+  finishQishuiLyrics(x, lyrics);
+  const [job] = action("Jobs");
+  assert.equal(job.releaseLyrics, lyrics);
+  assert.deepEqual(job.releaseSource, { field: "projectUrl" });
+  const at = new Date().toISOString();
+  const projectUrl = "https://music.douyin.com/studio/agent?locate_type=music_project&session_id=fixture&locate_payload=" +
+    encodeURIComponent('{"project_id":"7718520900253223720"}');
+  const checkpoint = { accountId: job.input.accountId, requestId: job.input.requestId,
+    promptTemplateId: null, candidateId: "0_1234", title: "历史工程", at };
+  for (const phase of ["generating", "exporting", "exported", "releasing"])
+    recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase, ...(["exported", "releasing"].includes(phase) && { projectUrl }) });
+  const [historical] = listQishuiReleaseFailures(x.repo, [{ requestId: job.input.requestId, at,
+    step: "generating-release-cover", reason: "QISHUI_RELEASE_COVER_ENTRY_UNAVAILABLE" }]);
+  assert.equal(historical.releaseLyrics, lyrics);
+
+  const invalid = fixture(t, { configure: false, archive: false });
+  assert.throws(() => qishuiFixture(invalid, false, "instrumental", undefined, {}, undefined, true,
+    { lyrics: { nodeId: "lyrics", field: "lyrics" } }), /QISHUI_RELEASE_SOURCE_INVALID/u);
+});
+
+test("Qishui stores the editor navigation in the checkpoint and the plan result", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { run, action } = qishuiFixture(x, false, "vocal", undefined, {}, undefined, true);
+  const [{ input, releaseSource }] = action("Jobs");
+  assert.deepEqual(releaseSource, { field: "projectUrl" });
+  const projectUrl = "https://music.douyin.com/studio/agent?locate_type=music_project&session_id=fixture&locate_payload=" +
+    encodeURIComponent(JSON.stringify({ v: 1, project_id: "7718520900253223720", request_id: "music-editor-fixture" }));
+  const checkpoint = { accountId: input.accountId, requestId: input.requestId, candidateId: "0_1234", title: "工程",
+    publication: { platform: "qishui" }, promptTemplateId: null, at: new Date().toISOString() };
+  assert.deepEqual(qishuiStudioLinkedProjectIds(x.repo, input.accountId), []);
+  for (const phase of ["generating", "exporting", "exported"]) {
+    recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase, ...(phase === "exported" && { projectUrl }) });
+  }
+  assert.deepEqual(qishuiStudioLinkedProjectIds(x.repo, input.accountId), ["7718520900253223720"]);
+  const status = readQishuiStudioRun(x.repo, input.accountId, input.requestId);
+  assert.equal(status.projectUrl, projectUrl);
+  const [resume] = action("Jobs");
+  assert.equal(resume.input.requestId, input.requestId);
+  assert.equal(resume.resume.projectUrl, projectUrl);
+  action("Record", { runId: run.id, status });
+  assert.equal(listQishuiStudioGeneratedCandidates(x.repo, input.accountId)[0].projectUrl, projectUrl);
+  assert.throws(() => recordQishuiStudioCheckpoint(x.repo, {
+    ...checkpoint, phase: "releasing", projectUrl: projectUrl.replace("session_id=fixture", "session_id=other"),
+  }), /QISHUI_STUDIO_CHECKPOINT_CHANGED/u);
+  recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase: "releasing", projectUrl });
+  const releaseUrl = "https://music.douyin.com/console/complete-publish-astra?issuedId=7718521611351034624";
+  recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase: "releasing", projectUrl, releaseUrl });
+  assert.equal(readQishuiStudioRun(x.repo, input.accountId, input.requestId).releaseUrl, releaseUrl);
+  assert.throws(() => recordQishuiStudioCheckpoint(x.repo, {
+    ...checkpoint, phase: "releasing", projectUrl, releaseUrl: releaseUrl + "0",
+  }), /QISHUI_STUDIO_CHECKPOINT_CHANGED/u);
+  assert.deepEqual(listQishuiStudioGeneratedCandidates(x.repo, input.accountId), []);
+  assert.deepEqual(qishuiStudioLinkedProjectIds(x.repo, input.accountId), ["7718520900253223720"]);
+  const detail = x.rpc("runDetail", { runId: run.id });
+  assert.equal(detail.stageAttempts[0].result.projectUrl, projectUrl);
+});
+
+test("Qishui classic instrumental plans hand off a persisted candidate without an editor URL", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { action } = qishuiFixture(x, false, "instrumental", undefined, {}, undefined, true);
+  const [{ input, releaseSource }] = action("Jobs");
+  assert.deepEqual(releaseSource, { field: "candidateId" });
+  const checkpoint = { accountId: input.accountId, requestId: input.requestId, candidateId: "0_1234", title: "本次第一首",
+    publication: { platform: "qishui" }, promptTemplateId: null, at: new Date().toISOString() };
+  recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase: "generating" });
+  recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase: "classic-instrumental-ready" });
+  const handoff = readQishuiStudioRun(x.repo, input.accountId, input.requestId);
+  assert.equal(handoff.state, "completed");
+  assert.equal(handoff.step, "classic-instrumental-ready");
+  assert.equal(handoff.candidateId, checkpoint.candidateId);
+  assert.equal(handoff.projectUrl, undefined);
+  assert.throws(() => recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase: "releasing", candidateId: "0_1235" }),
+    /QISHUI_STUDIO_CHECKPOINT_CHANGED/u);
+  for (const phase of ["releasing", "submitting", "reviewing"]) recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase });
+  assert.equal(readQishuiStudioRun(x.repo, input.accountId, input.requestId).step, "in-review");
+});
+
+test("Qishui manual project attempts preserve failure parameters and guard prior submissions", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { action } = qishuiFixture(x, false, "instrumental", undefined, {}, undefined, true);
+  const [{ input }] = action("Jobs");
+  const { accountId } = input;
+  const projectUrl = "https://music.douyin.com/studio/agent?locate_type=music_project&session_id=fixture&locate_payload=" +
+    encodeURIComponent('{"project_id":"7718520900253223720"}');
+  const checkpoint = { accountId, requestId: input.requestId, title: "工程", projectUrl,
+    publication: { platform: "qishui" }, promptTemplateId: null, at: new Date().toISOString(), manualProject: true };
+  const record = (phase, fields = {}) => recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase, ...fields });
+  record("exported");
+  assert.equal(readQishuiStudioRun(x.repo, accountId).projectUrl, projectUrl);
+  record("releasing");
+  const failure = { accountId, requestId: checkpoint.requestId, publicationAccountId: accountId, writingMode: "ai",
+    projectUrl, releaseLyrics: "第一行\n第二行", title: checkpoint.title, at: checkpoint.at,
+    step: "opening-release", reason: "QISHUI_RELEASE_COVER_ENTRY_UNAVAILABLE" };
+  const screenshot = { requestId: checkpoint.requestId, at: checkpoint.at, step: failure.step, reason: failure.reason };
+  assert.equal(listQishuiReleaseFailures(x.repo, [screenshot])[0].projectUrl, projectUrl);
+  recordQishuiReleaseFailure(x.repo, failure);
+  assert.deepEqual(listQishuiReleaseFailures(x.repo, [screenshot]), [failure]);
+  const secondId = randomUUID();
+  record("exported", { requestId: secondId });
+  record("releasing", { requestId: secondId });
+  record("submitting");
+  assert.throws(() => record("submitting", { requestId: secondId }), /QISHUI_PROJECT_ALREADY_SUBMITTED/u);
+  record("reviewing");
+  assert.throws(() => record("exported", { requestId: randomUUID(),
+    projectUrl: projectUrl.replace("session_id=fixture", "session_id=other") }), /QISHUI_PROJECT_ALREADY_SUBMITTED/u);
+});
+
+test("Qishui plan preserves the release failure alongside a cleanup warning", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { run, action } = qishuiFixture(x, false, "instrumental", undefined, {}, undefined, true);
+  const [{ input }] = action("Jobs");
+  const reason = "QISHUI_RELEASE_PAGE_UNVERIFIED";
+  action("Record", { runId: run.id, status: { requestId: input.requestId, state: "unknown",
+    step: "export-requesting-release-link", reason, warnings: ["QISHUI_PROJECT_CLEANUP_UNVERIFIED"] } });
+  const detail = x.rpc("runDetail", { runId: run.id });
+  assert.equal(detail.stageAttempts[0].reason, reason);
 });
 
 test("Qishui retries an unavailable model from the completed lyrics without starting the next song", t => {

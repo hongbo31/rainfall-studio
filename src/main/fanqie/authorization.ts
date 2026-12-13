@@ -1,4 +1,5 @@
 import type {Page} from 'playwright-core';
+import {traceBrowserOperation} from '../browser-step-log';
 import {fanqieOrigin,type FanqieAuthorizationPreference} from '../../shared/fanqie';
 import type {FanqieDirectoryTracePort} from './directory-trace';
 
@@ -26,7 +27,8 @@ export async function generateFanqieUnsignedContract(page:Page,beforeClick:()=>P
       throw Error('FANQIE_AUTHORIZATION_SYNC_PROMPT');
   };
   assertFanqieAuthorizationLocation(page);
-  await paper.or(step.locator('.contract-content-error').filter({visible:true})).first().waitFor({state:'visible',timeout:20000});
+  await traceBrowserOperation('wait','fanqie-contract-preview-ready','contract-paper',20000,
+    ()=>paper.or(step.locator('.contract-content-error').filter({visible:true})).first().waitFor({state:'visible',timeout:20000}));
   await assertReady();
   const verifiedPaper=await paper.elementHandle();
   try{
@@ -34,7 +36,8 @@ export async function generateFanqieUnsignedContract(page:Page,beforeClick:()=>P
     await assertReady();
     if(!await paper.evaluate((current,expected)=>current===expected,verifiedPaper))
       throw Error('FANQIE_CONTRACT_PREVIEW_UNVERIFIED');
-    await button.click();
+    await traceBrowserOperation('click','fanqie-confirm-signature','confirm-signature-button',30000,
+      ()=>button.click());
   }finally{await verifiedPaper.dispose();}
 }
 
@@ -156,7 +159,9 @@ export async function prepareFanqieAuthorization(page:Page, titles:readonly stri
     await guard(titles);
     const write=async(actionName:string,action:()=>Promise<void>)=>{
       await start('authorization:'+actionName);
-      await guard(titles);await beforeWrite(step);await guard(titles);await action();
+      await guard(titles);await beforeWrite(step);await guard(titles);
+      await traceBrowserOperation('click','fanqie-authorization-'+actionName,
+        'authorization-'+actionName,30000,action);
       await finish();
     };
     const modeTitle=preference.mode==='exclusive'?'独家授权':'非独家授权';

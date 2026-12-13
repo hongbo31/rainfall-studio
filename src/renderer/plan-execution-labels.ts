@@ -177,8 +177,14 @@ export function needsOutcomeCheck(state: string, reason?: string) {
 }
 export function planStageStatus(state: string, reason?: string, stage?: string) {
  if (state === 'waiting' && (reason === 'QISHUI_GENERATION_WAITING_EXISTING' ||
-     reason === 'QISHUI_GENERATION_REFRESHING')) return planExecutionMessage(reason);
+     reason === 'QISHUI_GENERATION_REFRESHING' || reason === 'QISHUI_STUDIO_WAITING_ACCOUNT' || reason === 'QISHUI_GENERATION_WAITING_IDENTITY' ||
+     reason === 'QISHUI_RELEASE_WAITING_ACCOUNT')) return planExecutionMessage(reason);
  if (reason === 'QISHUI_CANDIDATE_UNAVAILABLE') return '歌曲已生成 · 未打开全曲发行';
+ if (reason === 'QISHUI_EDITOR_ISSUE_MENU_UNAVAILABLE') return '歌曲已导出 · 发行菜单待核对';
+ if (reason === 'QISHUI_AI_EXPORT_DIALOG_UNAVAILABLE' || reason === 'QISHUI_AI_EXPORT_FORM_UNAVAILABLE' ||
+     reason === 'QISHUI_EXPORT_DIALOG_OPEN_TIMEOUT' || reason === 'QISHUI_EXPORT_DIALOG_AMBIGUOUS' ||
+     reason === 'QISHUI_EXPORT_DIALOG_CONTENT_UNAVAILABLE')
+   return '歌曲已生成 · 导出设置待核对';
  if (reason === 'QISHUI_RELEASE_PAGE_UNVERIFIED' || reason === 'QISHUI_RELEASE_ENTRY_UNAVAILABLE' ||
      reason === 'QISHUI_RELEASE_PUBLISH_UNAVAILABLE') return '歌曲已生成 · 发行待核对';
  if (reason === textProviderCreditsRequired) return '文本 API 余额或可用额度不足';
@@ -311,6 +317,7 @@ Object.assign(reasons, {
  WORKFLOW_PUBLICATION_COVER_REQUIRED:'发布前需要生成或导入封面',
  WORKFLOW_PUBLICATION_CONFIRMATION_REQUIRED:'请确认本次按连线准备平台发布',
  WORKFLOW_PUBLICATION_PENDING:'等待本批作品生成与归档，随后准备发布',
+ WORKFLOW_QISHUI_CONVERSATION_READY:'汽水发布节点已接收作曲对话地址',
  FANQIE_DOWNLOADS_EMPTY:'下载目录中没有识别到可用音频，本次已停止',
  FANQIE_DOWNLOADS_NONE_READY:'歌曲已扫描，但没有通过材料检查和官网重复投稿核对的歌曲；请查看逐首阻断原因',
  FANQIE_DOWNLOAD_ACCOUNT_REQUIRED:'请先选择番茄音乐发布账号',

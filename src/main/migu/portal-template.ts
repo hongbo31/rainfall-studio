@@ -1,5 +1,6 @@
 import type { Locator } from "playwright-core";
 import { miguCopyrightProofMode } from "../../shared/migu";
+import { traceBrowserOperation } from "../browser-step-log";
 import { clickMigu, exactText, miguControl, miguDialogTimeout, MiguPortalError, type MiguPortalPage,
   waitMigu, waitMiguDialogClosed, waitMiguDialogReady } from "./portal-page";
 
@@ -98,7 +99,8 @@ async function createMiguTemplate(portal: MiguPortalPage, template: MiguPortalTe
 
   const name = await formField(portal, form, "模版名称");
   const nameInput = await miguControl(portal, name.locator("input.el-input__inner:visible"), "找不到咪咕发布模版名称输入框");
-  await nameInput.fill(template.name, { timeout: 5_000 });
+  await traceBrowserOperation("fill", "migu-template-name", "template-name-input", 5_000,
+    () => nameInput.fill(template.name, { timeout: 5_000 }));
   if (await nameInput.inputValue({ timeout: 2_000 }) !== template.name) throw new MiguPortalError("咪咕发布模版名称未准确填写");
   await selectOptions(portal, form, "语种", [template.language]);
   await selectOptions(portal, form, "曲风流派", template.genres, true);

@@ -3,6 +3,7 @@ import type { Page } from "playwright-core";
 import type { DoubaoLyricOptions } from "../shared/doubao-lyrics";
 import { platformPageUrls } from "../shared/platform-directory";
 import { navigatePlatformPage } from "./browser-navigation";
+import { traceBrowserOperation } from "./browser-step-log";
 
 export const doubaoOrigin = new URL(platformPageUrls.doubao_web).origin;
 const composer = '[data-testid="chat_input_input"], [data-testid="chat_input"] [contenteditable="true"], textarea[placeholder*="发消息"]';
@@ -53,24 +54,31 @@ async function selectMode(page: Page, mode: Mode, signal: AbortSignal, timeout: 
   try {
     official(page);
     signal.throwIfAborted();
-    if (!await current.isVisible()) { await tool.click({ timeout }); nested = true; }
-    await current.waitFor({ timeout });
+    if (!await current.isVisible()) { await traceBrowserOperation("click", "doubao-open-mode", "mode-selector", timeout,
+      () => tool.click({ timeout })); nested = true; }
+    await traceBrowserOperation("wait", "doubao-mode-ready", "mode-value", timeout, () => current.waitFor({ timeout }));
     if (!name.test((await current.innerText()).trim())) {
-      await current.click({ timeout });
+      await traceBrowserOperation("click", "doubao-open-mode-options", "mode-value", timeout,
+        () => current.click({ timeout }));
       const option = page.locator('[role="menu"] [role="menuitem"], [role="listbox"] [role="option"]').filter({ visible: true });
       const titled = option.filter({ has: page.locator('[title="' + label + '"]') });
       const accessible = titled.or(option.filter({ hasText: name })).first();
-      if (await accessible.count()) await accessible.click({ timeout });
+      if (await accessible.count()) await traceBrowserOperation("click", "doubao-select-mode", "mode-option", timeout,
+        () => accessible.click({ timeout }));
       else {
         // Doubao's model popover is not consistently exposed with menu/listbox roles.
         // The current value differs here, so the last visible exact label is its menu option.
         const visibleLabels = page.getByText(label, { exact: true }).filter({ visible: true });
-        await visibleLabels.last().click({ timeout });
+        await traceBrowserOperation("click", "doubao-select-mode", "mode-option", timeout,
+          () => visibleLabels.last().click({ timeout }));
       }
-      if (!await current.isVisible() && await tool.isVisible()) { await tool.click({ timeout }); nested = true; }
-      await current.filter({ hasText: name }).waitFor({ timeout });
+      if (!await current.isVisible() && await tool.isVisible()) { await traceBrowserOperation("click", "doubao-reopen-mode", "mode-selector", timeout,
+        () => tool.click({ timeout })); nested = true; }
+      await traceBrowserOperation("wait", "doubao-mode-selected", "mode-value", timeout,
+        () => current.filter({ hasText: name }).waitFor({ timeout }));
     }
-    if (nested) await page.locator(composer).filter({ visible: true }).first().click({ timeout });
+    if (nested) await traceBrowserOperation("click", "doubao-close-mode-options", "chat-composer", timeout,
+      () => page.locator(composer).filter({ visible: true }).first().click({ timeout }));
     signal.throwIfAborted();
   } catch {
     signal.throwIfAborted();
@@ -161,7 +169,8 @@ async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing:
   try {
     official(page);
     signal.throwIfAborted();
-    await input.fill(prompt, { timeout: timing.controlMs });
+    await traceBrowserOperation("fill", "doubao-fill-prompt", "chat-composer", timing.controlMs,
+      () => input.fill(prompt, { timeout: timing.controlMs }));
     const typed = await input.evaluate(el => el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
       ? el.value : el instanceof HTMLElement ? el.innerText : "");
     if (typed.replace(/\r\n?/gu, "\n") !== prompt.replace(/\r\n?/gu, "\n")) throw Error("DOUBAO_PROMPT_INCOMPLETE");
@@ -175,8 +184,10 @@ async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing:
     before = (await page.evaluate(inspectTurn, { prompt, s: selectors })).snapshot;
     if (firstTurn && !before.emptyChat) throw Error("DOUBAO_REPLY_INTERRUPTED");
     signal.throwIfAborted();
-    await submit.click({ timeout: timing.controlMs });
+    await traceBrowserOperation("click", "doubao-send-prompt", "send-button", timing.controlMs,
+      () => submit.click({ timeout: timing.controlMs }));
   } finally { await submit.dispose().catch(() => undefined); }
+  return traceBrowserOperation("wait", "doubao-wait-reply", "assistant-message", timing.replyMs, async () => {
   let previous = "", stableSince = 0, observedGeneration = false;
   const deadline = Date.now() + timing.replyMs;
   while (Date.now() < deadline) {
@@ -195,6 +206,7 @@ async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing:
     await delay(timing.pollMs, undefined, { signal });
   }
   throw Error("DOUBAO_REPLY_TIMEOUT");
+  });
 }
 
 export async function prepareDoubaoChat(page: Page, mode: Mode, signal: AbortSignal, options: Partial<Timings> = {}): Promise<DoubaoChat> {
@@ -216,9 +228,12 @@ export async function prepareDoubaoChat(page: Page, mode: Mode, signal: AbortSig
   try {
     // Always start from a dedicated, empty conversation, even if the landing page
     // happened to show an already-empty chat.
-    await page.getByTestId("create_conversation_button").click({ timeout: timing.controlMs });
-    await guide.waitFor({ state: "visible", timeout: timing.controlMs });
-    await page.waitForFunction(selector => !document.querySelector(selector), history, { timeout: timing.controlMs });
+    await traceBrowserOperation("click", "doubao-new-chat", "create-conversation-button", timing.controlMs,
+      () => page.getByTestId("create_conversation_button").click({ timeout: timing.controlMs }));
+    await traceBrowserOperation("wait", "doubao-chat-ready", "chat-guidance", timing.controlMs,
+      () => guide.waitFor({ state: "visible", timeout: timing.controlMs }));
+    await traceBrowserOperation("wait", "doubao-clear-history", "chat-history", timing.controlMs,
+      () => page.waitForFunction(selector => !document.querySelector(selector), history, { timeout: timing.controlMs }));
   } catch {
     signal.throwIfAborted();
     throw Error("DOUBAO_REPLY_INTERRUPTED");

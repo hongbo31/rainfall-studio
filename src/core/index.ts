@@ -45,7 +45,7 @@ import { listFanqieWorkIdCandidates, saveFanqieWorkId } from './fanqie-work-id-b
 import { FanqieWorkIdSaveSchema, type FanqieWorkIdCandidate } from '../shared/fanqie-work-id-backfill';
 import { miguErrors, MiguPublishSelectionSchema } from '../shared/migu';
 import {resolveQishuiWork} from './qishui-work';
-import { readQishuiStudioRun, recordQishuiStudioCheckpoint } from "./qishui-studio";
+import { listQishuiReleaseFailures, qishuiStudioLinkedProjectIds, readQishuiStudioRun, recordQishuiReleaseFailure, recordQishuiStudioCheckpoint } from "./qishui-studio";
 import {recordWorkflowQishuiSubmission, workflowQishuiScope} from './plan-workflow-publication';
 import {PlanWorkflowQishuiScopeSchema} from '../shared/plan-workflow-publication';
 import {z} from 'zod';
@@ -431,6 +431,8 @@ if (!startFanqieDownloadWorker() && port) {
     if(isPlanAlbumFileAction(method))return executePlanAlbumFileAction(studio,method,input,publicationCheckpoint);
     if(method.startsWith('internal.planAlbums.'))return executeInternalPlanAlbums(studio,method.slice('internal.planAlbums.'.length),input);
     if(method==='internal.planCenter.recordModelEvidence')return recordPlanModelEvidence(studio.repo,input,studio.now().toISOString());
+    if(method==='internal.planCenter.stepLog')return studio.planCenterService().appendStepLog(input);
+    if(method==='internal.planCenter.stepLogs')return studio.planCenterService().appendStepLogs(input);
     if(method==='internal.planCenter.invalidateModelEvidence')return invalidatePlanModelEvidence(studio.repo,input);
     if(method==='internal.inboxBridge.configure')return studio.inboxController().configureBridge(input);
     if(method.startsWith(unifiedPublishPrefix)){
@@ -559,10 +561,17 @@ if (!startFanqieDownloadWorker() && port) {
       return archiveQishuiStudioExport(studio.repo, input);
     }
     if (method === 'internal.qishui.work') return resolveQishuiWork(studio,input);
-    if (method === "internal.qishui.studio.readRun" || method === "internal.qishui.studio.checkpoint") {
+    if (method === "internal.qishui.studio.releaseFailures" || method === "internal.qishui.studio.releaseFailure") {
+      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+      return method.endsWith(".releaseFailures") ? listQishuiReleaseFailures(studio.repo, input)
+        : recordQishuiReleaseFailure(studio.repo, input);
+    }
+    if (method === "internal.qishui.studio.readRun" || method === "internal.qishui.studio.checkpoint" ||
+        method === "internal.qishui.studio.linkedProjectIds") {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
       if (method.endsWith(".checkpoint")) return recordQishuiStudioCheckpoint(studio.repo, input);
       const { accountId, requestId } = z.strictObject({ accountId: z.uuid(), requestId: z.uuid().optional() }).parse(input);
+      if (method.endsWith(".linkedProjectIds")) return qishuiStudioLinkedProjectIds(studio.repo, accountId);
       return readQishuiStudioRun(studio.repo, accountId, requestId);
     }
     if (method.startsWith('internal.planWorkflow.qishuiStudio'))

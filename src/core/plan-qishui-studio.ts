@@ -1,16 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Repository } from "./database";
-import { listQishuiStyles } from "./qishui-studio";
+import { listQishuiStyles, readQishuiStudioRun } from "./qishui-studio";
 import { requireMiguTemplate } from "./migu-templates";
 import { accountSupportsTarget } from "../shared/platform-accounts";
 import { artistSongType } from "../shared/local-artist";
 import { CenterStore } from "./plan-center/storage";
+import { handoffQishuiConversation } from "./plan-workflow-publication";
 import type { Studio } from "./studio";
 import { QishuiStudioPlanSnapshotSchema, type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun, type PlanCenterStageAttempt } from "../shared/plan-center";
-import { defaultWorkflowQishuiAiInputs, defaultWorkflowQishuiInputs, resolveQishuiAiSongInputs, workflowOutputText, workflowQishuiInputsComplete, type WorkflowQishuiInputs } from "../shared/plan-workflow-fields";
-import { isQishuiStudioWorkflow, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
-import { qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioSchemas, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
+import { defaultWorkflowQishuiAiInputs, defaultWorkflowQishuiInputs, qishuiDefaultReleaseLink, resolveQishuiAiSongInputs,
+  workflowOutputText, workflowQishuiInputsComplete, type WorkflowQishuiInputs } from "../shared/plan-workflow-fields";
+import { isQishuiStudioWorkflow, qishuiStudioNode, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
+import { qishuiReleaseSources } from "../shared/platform-directory";
+import { QishuiAiConversationUrlSchema, QishuiProjectUrlSchema, qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioSchemas, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 
 function selectedQishuiInputs(inputs?: WorkflowQishuiInputs): WorkflowQishuiInputs {
   return inputs ? { title: "title", alternateTitle: "alternateTitle", ...inputs } : defaultWorkflowQishuiInputs;
@@ -19,6 +22,11 @@ function selectedQishuiInputs(inputs?: WorkflowQishuiInputs): WorkflowQishuiInpu
 export function freezeQishuiStudioPlan(repo: Repository, plan: PlanCenterPlan): PlanCenterPlan {
   const workflow = plan.workflow!;
   const draft = workflow.qishuiStudio!;
+  const releaseSources = qishuiReleaseSources(workflow.graph);
+  for (const binding of [workflow.qishuiRelease?.link, workflow.qishuiRelease?.lyrics]) {
+    if (binding && !releaseSources.some(source => source.nodeId === binding.nodeId && source.field === binding.field))
+      throw Error("QISHUI_RELEASE_SOURCE_INVALID");
+  }
   const generator = repo.maybe("accounts", workflow.accountId);
   if (!generator || generator.deleted || !["miaoxiang", "qishui"].includes(generator.provider)) throw Error("QISHUI_ACCOUNT_REQUIRED");
   const target = draft.publication;
@@ -162,6 +170,8 @@ const report = z.strictObject({ runId: z.uuid(), status: z.object({
   step: z.string().regex(/^[a-z0-9-]{1,80}$/), title: z.string().trim().max(500).optional(),
   reason: z.string().max(500).optional(), screenshotId: z.string().max(500).optional(),
   releaseUrl: z.url().optional(), alternateTitle: z.string().trim().max(200).optional(),
+  conversationUrl: QishuiAiConversationUrlSchema.optional(),
+  projectUrl: QishuiProjectUrlSchema.optional(),
   warnings: z.array(z.string().max(120)).max(10).optional(),
 }) });
 const live = new Set(["running", "waiting"]);
@@ -210,7 +220,26 @@ function listJobs(studio: Studio, store: CenterStore) {
       }
       if (!attempt.externalTaskId) service.record({ attemptId: attempt.id, externalTaskId: requestId, status: "waiting" });
       const { prompt, styleTemplateName, ...settings } = frozen;
-      return [{ runId: run.id, input, settings, ...(prompt?.name ? { promptEngine: prompt.name } : {}) }];
+      const workflow = run.snapshot.workflow!;
+      const publishQishui = input.publication.platform === "qishui" &&
+        run.snapshot.authorization.publish && workflow.graph?.edges.some(edge => edge.from === qishuiStudioNode && edge.to === "publish:qishui");
+      const defaultLink = input.writingMode === "ai" ? qishuiDefaultReleaseLink
+        : { ...qishuiDefaultReleaseLink, field: input.songType === "instrumental" ? "candidateId" : "projectUrl" };
+      const binding = input.songType === "instrumental" ? defaultLink : workflow.qishuiRelease?.link ?? defaultLink;
+      const releaseSource = publishQishui ? binding.nodeId === qishuiStudioNode
+        ? { field: binding.field }
+        : { value: workflowOutputText(item.material, binding.field) } : undefined;
+      const releaseLyrics = publishQishui && workflow.qishuiRelease?.lyrics
+        ? workflowOutputText(item.material, workflow.qishuiRelease.lyrics.field) : undefined;
+      let resume: QishuiStudioRun | undefined;
+      if (attempt.externalTaskId) {
+        try {
+          const saved = readQishuiStudioRun(studio.repo, input.accountId, requestId);
+          if (saved?.state === "completed" || saved?.state === "candidate_ready") resume = saved;
+        } catch { /* Main handles an invalid checkpoint in this job's own execution. */ }
+      }
+      return [{ runId: run.id, attemptId: attempt.id, input, settings, releaseSource, releaseLyrics, resume,
+        ...(prompt?.name ? { promptEngine: prompt.name } : {}) }];
     });
   });
 }
@@ -246,21 +275,31 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
   const state = status.state === "completed" ? "succeeded" : status.state === "unknown" ? "unknown"
     : status.state === "failed" || status.state === "stopped" ? "failed" : "waiting";
   const warning = status.warnings?.length ? qishuiStudioWarningMessage(status.warnings) : undefined;
+  const conversationUrl = status.conversationUrl ?? QishuiAiConversationUrlSchema.safeParse(attempt.result?.conversationUrl).data;
   const reason = status.state === "authorization" ? "QISHUI_STUDIO_AUTHORIZATION_REQUIRED"
     : status.state === "stopped" ? "QISHUI_STUDIO_STOPPED"
     : status.state === "running" && status.step === "waiting-existing-generation" ? "QISHUI_GENERATION_WAITING_EXISTING"
+    : status.state === "running" && status.step === "waiting-generation-identity" ? "QISHUI_GENERATION_WAITING_IDENTITY"
     : status.state === "running" && status.step === "refreshing-after-rejection" ? "QISHUI_GENERATION_REFRESHING"
-    : warning ?? status.reason;
+    : status.reason ?? warning;
   if (attempt.state === state && attempt.reason === reason && attempt.result?.step === status.step &&
-      attempt.result?.title === status.title && attempt.result?.screenshotId === status.screenshotId) return null;
+      attempt.result?.title === status.title && attempt.result?.screenshotId === status.screenshotId &&
+      attempt.result?.releaseUrl === status.releaseUrl && attempt.result?.conversationUrl === conversationUrl &&
+      attempt.result?.projectUrl === status.projectUrl &&
+      attempt.result?.alternateTitle === status.alternateTitle) return null;
   if (state === "succeeded" && status.title) {
     const item = store.get("item", attempt.itemId);
     if (item) store.put("item", { ...item, material: { ...item.material, title: status.title, source: "workflow" } });
+    if (status.conversationUrl && status.step === "ai-conversation-ready" && run.snapshot.workflow?.qishuiStudio?.writingMode === "ai" &&
+      run.snapshot.workflow.qishuiStudio.publication.platform === "qishui")
+      handoffQishuiConversation(studio.repo, run, { itemId: attempt.itemId, title: status.title, conversationUrl: status.conversationUrl });
   }
   return studio.planCenterService().record({
     attemptId: attempt.id, status: state, reason, ...(state === "succeeded" ? { evidenceId: status.requestId } : {}),
     result: { step: status.step, ...(status.title ? { title: status.title } : {}),
       ...(status.releaseUrl ? { releaseUrl: status.releaseUrl } : {}),
+      ...(status.projectUrl ? { projectUrl: status.projectUrl } : {}),
+      ...(conversationUrl ? { conversationUrl } : {}),
       ...(status.alternateTitle ? { alternateTitle: status.alternateTitle } : {}),
       ...(status.screenshotId ? { screenshotId: status.screenshotId } : {}) },
   });

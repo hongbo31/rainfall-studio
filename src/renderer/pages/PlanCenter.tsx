@@ -15,12 +15,15 @@ import { DoubaoPlanRecord } from '../components/DoubaoLyricAutomation';
 import QishuiPublisher from '../components/QishuiPublisher';
 import QishuiStudioAutomation from '../components/QishuiStudioAutomation';
 import LoadingIndicator from '../components/LoadingIndicator';
+import ExecutionStepLogs from '../components/ExecutionStepLogs';
+import {BrowserExecutionStepLogs} from '../components/AutomationStepLogHistory';
 import {MiguFailureScreenshotDetails} from '../components/MiguAutomation';
 import AutomationScreenshotButton,{AutomationFailureScreenshot,automationStageFailure,failedAutomationStage,useAutomationRunFailures} from '../components/AutomationScreenshotButton';
 import {usePlanCenterData,usePlanCenterListPreferences} from '../use-plan-center-data';
 import {usePublicationPlatforms} from '../use-publication-platforms';
 import {useWorkCatalog} from '../use-works';
 import type {PlanWorkflowPublicationStatus} from '../../shared/plan-workflow-publication';
+import {QishuiAiConversationUrlSchema,QishuiAiPublishUrlSchema,QishuiProjectUrlSchema} from '../../shared/qishui';
 import {musicAssetProgressLabel,needsOutcomeCheck,noStageReason,planExecutionMessage as message,planStageLabels as stageLabels,
  planStageStatus,showsStageDiagnostics,sunoWavFailureMessage,textProviderCreditsRequired} from '../plan-execution-labels';
 import {isLocalPublicationWorkflow,isQishuiStudioWorkflow,localPublicationPlatform,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
@@ -639,8 +642,17 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
      {currentRun.snapshot.workflow&&<p>{planWorkflowLabel(currentRun.snapshot.workflow.graph,workflowCatalog)}</p>}
      {!localRun&&currentRun.snapshot.publishTargets.some(target=>target.enabled)&&
       <PlanAlbumOperations run={currentRun} items={runItems} busy={busy} act={act}/>}
+     {runDetail?.albumBindings?.filter(binding=>binding.stepLogs?.length).map(binding=><div key={binding.id}
+      className="plan-album-execution-log">
+      <p>专辑绑定 · {names[binding.platform]??binding.platform} · {message(binding.state)}
+       {binding.reason&&` · ${message(binding.reason)}`}</p>
+      <ExecutionStepLogs logs={binding.stepLogs} title="专辑绑定步骤"/>
+     </div>)}
      {workflowPublication&&<div className="plan-workflow-publication" aria-label="发布节点状态">
       <p role="status">{currentRun.stopRequested?'已停止后续发布':message(workflowPublication.detail)}</p>
+      {workflowPublication.qishuiConversations?.map(result=><label key={result.itemId}>
+        {result.title} · 汽水作曲对话地址<input readOnly value={result.conversationUrl}
+          onFocus={event=>event.currentTarget.select()}/></label>)}
       {!!(workflowPublication.dispatch?.tmeIds.length||workflowPublication.dispatch?.fanqieIds.length)&&
        <button type="button" onClick={()=>go('publish')}>打开任务中心</button>}
      </div>}
@@ -723,6 +735,13 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
         ? `本地初始化 · ${setupPhase} · ${setupClass}${setupNativeCode?` · ${setupNativeCode}`:''}${setupSqliteKind?` · SQLite ${setupSqliteKind}`:''}${setupIssueCount!==undefined?` · 校验问题 ${setupIssueCount} 项`:''}${setupPaths.length?` · 字段 ${setupPaths.join(', ')}`:''}` : undefined;
        const diagnostics=(checkOutcome||showsStageDiagnostics(a.state,a.reason))&&
         stageDiagnostics(a.createdAt,a.updatedAt,a.externalTaskId,a.stage==='lyric_write');
+       const releaseLink=qishuiStudioRun&&a.stage==='music_submit'
+        ? QishuiAiPublishUrlSchema.safeParse(a.result?.releaseUrl) : undefined;
+       const projectLink=qishuiStudioRun&&a.stage==='music_submit'
+        ? QishuiProjectUrlSchema.safeParse(a.result?.projectUrl) : undefined;
+       const conversationLink=qishuiStudioRun&&a.stage==='music_submit'&&
+        !workflowPublication?.qishuiConversations?.some(result=>result.itemId===a.itemId)
+        ? QishuiAiConversationUrlSchema.safeParse(a.result?.conversationUrl) : undefined;
        return <React.Fragment key={a.id}>
         <div className="plan-stage-row">
          <span>{stageLabels[a.stage]??a.stage} · <span className={checkOutcome?'plan-stage-check':undefined}>{assetProgress||planStageStatus(a.state,a.reason)}</span>
@@ -756,6 +775,14 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
            : !qishuiStudioRun&&<button disabled={busy} onClick={()=>void act(()=>call('planCenter.checkMusicReceipt',{attemptId:a.id}))}>核对生成回执</button>
           : <HelpNote label="核对结果">请在原供应商账号核对是否已收到请求及该次结果。</HelpNote>)}
         </div>
+        {releaseLink?.success&&<label>汽水发布跳转链接<input readOnly value={releaseLink.data}
+          onFocus={event=>event.currentTarget.select()}/></label>}
+        {projectLink?.success&&<label>汽水工程跳转链接<input readOnly value={projectLink.data}
+          onFocus={event=>event.currentTarget.select()}/></label>}
+        {conversationLink?.success&&<label>汽水作曲对话地址<input readOnly value={conversationLink.data}
+          onFocus={event=>event.currentTarget.select()}/></label>}
+        <ExecutionStepLogs logs={a.stepLogs}/>
+        {['lyric_write','music_submit','music_assets','publication'].includes(a.stage)&&<BrowserExecutionStepLogs requestIds={[a.externalTaskId,a.runId]}/>}
         {(diagnostics||setupDiagnostic||browserError||!!a.observations?.length)&&<details className="plan-stage-diagnostics">
          <summary>阶段诊断</summary>
          {diagnostics&&<p>{diagnostics}</p>}
@@ -781,6 +808,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
         <p>{names[a.platform]??a.platform} / {a.accountId} · <span className={checkOutcome?'plan-stage-check':undefined}>{planStageStatus(a.state,a.reason,'publication')}</span>
          {a.reason&&` · ${message(a.reason)}`}</p>
         <AutomationFailureScreenshot failure={automationStageFailure(automationFailures,{...a,stage:'publication'})}/>
+        <ExecutionStepLogs logs={a.stepLogs} title="发布执行步骤"/>
         {diagnostics&&<details className="plan-stage-diagnostics"><summary>阶段诊断</summary>
          <p>{diagnostics}</p>{!a.reason&&<p>{noStageReason}</p>}
         </details>}

@@ -74,6 +74,8 @@
 .platform-automation-dialog form select { margin-top: 5px; }
 .platform-automation-dialog ul { padding-left: 20px; }
 .platform-automation-dialog :is(h2, p, li) { overflow-wrap: anywhere; }
+.automation-step-log-list { margin: 12px 0; padding-left: 22px; }
+.automation-step-log-list li { padding: 6px 0; border-bottom: 1px solid var(--line); }
 .platform-automation-dialog .simple-request-list { padding: 16px; }
 .fanqie-downloads { margin-block: 16px; }
 .fanqie-download-heading { flex-wrap: wrap; gap: 8px; }

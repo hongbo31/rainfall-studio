@@ -34,6 +34,15 @@ export const WorkflowPuleSchema = z.strictObject({
 });
 export type WorkflowPule = z.infer<typeof WorkflowPuleSchema>;
 
+// Reading a saved plan drops the former writingMode field and keeps its link.
+export const WorkflowQishuiReleaseSchema = z.object({
+  link: z.strictObject({
+    nodeId: workflowOutputKey, field: workflowOutputKey,
+  }).optional(),
+  lyrics: z.strictObject({ nodeId: workflowOutputKey, field: z.literal("lyrics") }).optional(),
+});
+export type WorkflowQishuiRelease = z.infer<typeof WorkflowQishuiReleaseSchema>;
+export const qishuiDefaultReleaseLink = { nodeId: "music:qishui_studio", field: "conversationUrl" } as const;
 export const WorkflowQishuiInputsSchema = z.strictObject({
   title: workflowOutputKey.optional(),
   alternateTitle: workflowOutputKey.optional(),
@@ -56,18 +65,24 @@ export const defaultWorkflowQishuiAiInputs = {
 } as const satisfies WorkflowQishuiAiInputs;
 
 export type WorkflowNodeOutput = { key: string; label: string };
+export const workflowLyricNodeOutputs: readonly WorkflowNodeOutput[] = Object.entries(workflowLyricFields)
+  .map(([key, label]) => ({ key, label }));
+// Saved plans can still contain references to the old catalog.
 const lyricNodeOutputLabels = {
-  id: "版本标识", title: "歌名一", alternateTitle: "歌名二", style: "风格描述", lyrics: "歌词",
+  ...workflowLyricFields,
+  id: "版本标识",
   language: "语种", referenceTheme: "参考主题", creativeSummary: "创作摘要", rewriteNumber: "改写轮次",
   review: "评分结果", reviewIssue: "评分问题",
 } satisfies Record<keyof LyricVersion, string>;
-export const workflowLyricNodeOutputs: readonly WorkflowNodeOutput[] = Object.entries(lyricNodeOutputLabels)
-  .map(([key, label]) => ({ key, label }));
 const doubaoNodeOutputLabels = {
   title: "歌名一", alternateTitle: "歌名二", style: "风格描述", lyrics: "歌词", blueprints: "参考蓝本",
 } satisfies Record<keyof DoubaoLyricResult, string>;
 export const workflowDoubaoNodeOutputs: readonly WorkflowNodeOutput[] = Object.entries(doubaoNodeOutputLabels)
   .map(([key, label]) => ({ key, label }));
+const qishuiInspirationLabels = new Map([
+  ...Object.entries(lyricNodeOutputLabels),
+  ...Object.entries(doubaoNodeOutputLabels),
+]);
 
 export function workflowOutputText(outputs: Readonly<Record<string, unknown>> | undefined, key: string | undefined): string {
   if (!outputs || !key) return "";
@@ -95,9 +110,12 @@ export function resolveQishuiAiSongInputs(input: {
   const mapped = (source: string | undefined) => workflowOutputText(outputs, source);
   const titleA = input.sources?.titleA ? mapped(input.sources.titleA) : input.manualTitleA ?? "";
   const titleB = input.sources?.titleB ? mapped(input.sources.titleB) : input.manualTitleB ?? "";
-  const inspiration = [input.customInspiration,
-    ...(input.sources?.inspiration ?? []).map(source => mapped(source))]
-    .map(value => value.trim()).filter(Boolean).join("\n\n").slice(0, 50_000);
+  const references = [...new Set(input.sources?.inspiration)].flatMap(source => {
+    const value = mapped(source).trim();
+    const label = qishuiInspirationLabels.get(source) ?? source;
+    return value ? [`【${label}】\n${value}`] : [];
+  });
+  const inspiration = [input.customInspiration.trim(), ...references].filter(Boolean).join("\n\n").slice(0, 50_000);
   return { titleA: Array.from(titleA).slice(0, 80).join(""), titleB: Array.from(titleB).slice(0, 80).join(""), inspiration };
 }
 

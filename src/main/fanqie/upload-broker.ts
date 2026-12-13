@@ -20,6 +20,7 @@ import {FanqieBatch,type BatchItem} from './batch';
 import {authorizeFanqieRecords} from './authorize-records';
 import {FanqieDirectoryTrace} from './directory-trace';
 import {scopedDirectory} from '../browser-accounts';
+import {withBrowserStepLog} from '../browser-step-log';
 import type {FanqieArtistPage} from './artist-creation';
 
 const name = z.string().trim().min(1).max(40);
@@ -124,7 +125,8 @@ export class FanqieUploadBroker {
   async withArtistCreation<T>(action: (scope: FanqieArtistPage) => Promise<T>) {
     if(this.batchBusy||this.localBusy||this.pipelineBusy||this.planDirectoryBusy.size)throw Error('FANQIE_BROWSER_BUSY');
     this.batchBusy=true;
-    try { return await this.options.session.withArtistCreationPage(action); }
+    try { return await withBrowserStepLog(this.options.root,'fanqie',randomUUID(),
+      ()=>this.options.session.withArtistCreationPage(action)); }
     finally { this.batchBusy=false;this.releaseSettledPreparedLeases(); }
   }
   constructor(private readonly options: Options) {
@@ -621,8 +623,9 @@ export class FanqieUploadBroker {
     guard:()=>void|Promise<void>,wholeBatch=false) {
     const diagnosticId=randomUUID();
     try{
-      return await authorizeFanqieRecords(this.options.root,this.options.session,accountKey,ids,preference,guard,
-        this.stateDirectory(),wholeBatch,{trace:this.trace(diagnosticId)});
+      return await withBrowserStepLog(this.options.root,'fanqie',diagnosticId,
+        ()=>authorizeFanqieRecords(this.options.root,this.options.session,accountKey,ids,preference,guard,
+          this.stateDirectory(),wholeBatch,{trace:this.trace(diagnosticId)}));
     }catch(error){
       for(const job of this.jobs())if(job.accountKey===accountKey&&job.officialRecord&&ids.includes(job.officialRecord.id))
         this.save({...job,diagnosticId});
@@ -631,6 +634,10 @@ export class FanqieUploadBroker {
   }
 
   private async runAction(action: unknown, input: unknown = {}) {
+    return withBrowserStepLog(this.options.root,'fanqie',randomUUID(),
+      ()=>this.runActionLogged(action,input));
+  }
+  private async runActionLogged(action: unknown, input: unknown = {}) {
     const name = z.enum(['status','pick','selectWork','check','prepare','upload','reconcile','recoverOpening']).parse(action), generation=this.options.generation(); this.guard(generation);
     if (name==='status') {empty.parse(input);return this.status();}
     if (this.localBusy||this.planDirectoryBusy.size) throw Error('FANQIE_BROWSER_BUSY');

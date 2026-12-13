@@ -1,7 +1,15 @@
 import type { Page } from "playwright-core";
 
 /** Opens a background tab in the same browser context as the supplied page. */
-export async function openBackgroundOfficialPage(primary: Page): Promise<Page> {
+export function openBackgroundOfficialPage(primary: Page): Promise<Page> {
+  return openRelatedChromiumPage(primary, { background: true });
+}
+
+export function openRelatedBrowserWindow(primary: Page): Promise<Page> {
+  return openRelatedChromiumPage(primary, { newWindow: true });
+}
+
+async function openRelatedChromiumPage(primary: Page, placement: { background: true } | { newWindow: true }): Promise<Page> {
   const context = primary.context();
   const browser = context.browser();
   if (!browser) throw Error("BROWSER_BACKGROUND_PAGE_REQUIRED");
@@ -14,7 +22,7 @@ export async function openBackgroundOfficialPage(primary: Page): Promise<Page> {
     browserSession = await browser.newBrowserCDPSession();
     ({ targetId } = await browserSession.send("Target.createTarget", {
       url: "about:blank",
-      background: true,
+      ...placement,
       ...(targetInfo.browserContextId ? { browserContextId: targetInfo.browserContextId } : {}),
     }));
     const deadline = Date.now() + 15_000;

@@ -34,6 +34,7 @@ export const sunoWavDiagnosticSchema = z.object({
   receiveRetries: z.number().int().nonnegative(),
   providerNotice: z.enum(["timeout", "conversion-rejected"]).optional(),
   menuReadyMs: z.number().int().nonnegative().optional(),
+  menuStage: z.enum(["identity-check", "more-found", "menu-opened", "legacy-submenu", "open-check-failed", "action-search", "action-missing", "action-found", "clicking-action", "action-clicked"]).optional(),
   firstPreparationSignalMs: z.number().int().nonnegative().optional(),
   network: z.object({
     requests: z.number().int().nonnegative(),

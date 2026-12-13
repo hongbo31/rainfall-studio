@@ -8,8 +8,8 @@ import { TextEvaluationScoreSchema } from '../../shared/text-evaluation';
 import { PairSchema } from '../quality/contracts';
 import { pairHash } from '../quality/scoring';
 import type { Repository } from '../database';
-import { PlanCenterPlanSchema, PlanCenterSaveSchema, PlanCenterDeleteSchema, PlanCenterToggleSchema, PlanCenterScheduleCreationSchema, PlanCenterIdSchema, PlanCenterRunSchema, PlanCenterStopSchema, PlanCenterClaimSchema, PlanCenterRecordSchema, PlanCenterReconcileSchema, PlanCenterManualObservationSchema, PlanCenterRetrySchema, PlanCenterMaterialsSchema, PlanCenterCapabilitySchema, PlanCenterCapabilityNames, isPublicationPlan } from '../../shared/plan-center';
-import type { CreationTaskSummary, PlanCenterPlan, PlanCenterPlanInput, PlanCenterCapabilities, PlanCenterCapabilityName, PlanCenterRun, PlanCenterItem, PlanCenterStage, PlanCenterStageAttempt, PlanCenterPublishAttempt, PlanCenterAlbumBinding, PlanCenterPublishTarget, PlanCenterList, PlanCenterMigration } from '../../shared/plan-center';
+import { PlanCenterPlanSchema, PlanCenterSaveSchema, PlanCenterDeleteSchema, PlanCenterToggleSchema, PlanCenterScheduleCreationSchema, PlanCenterIdSchema, PlanCenterRunSchema, PlanCenterStopSchema, PlanCenterClaimSchema, PlanCenterRecordSchema, PlanCenterStepLogAppendSchema, PlanCenterStepLogsAppendSchema, PlanCenterReconcileSchema, PlanCenterManualObservationSchema, PlanCenterRetrySchema, PlanCenterMaterialsSchema, PlanCenterCapabilitySchema, PlanCenterCapabilityNames, isPublicationPlan } from '../../shared/plan-center';
+import type { CreationTaskSummary, PlanCenterPlan, PlanCenterPlanInput, PlanCenterCapabilities, PlanCenterCapabilityName, PlanCenterRun, PlanCenterItem, PlanCenterStage, PlanCenterStageAttempt, PlanCenterStepLog, PlanCenterPublishAttempt, PlanCenterAlbumBinding, PlanCenterPublishTarget, PlanCenterList, PlanCenterMigration } from '../../shared/plan-center';
 import { planRunActive, planRunBlocksDeletion, planStageCancelsOnStop } from '../../shared/plan-center';
 import { CenterStore, canonical, digest, isLegacyOwned } from './storage';
 import { dueTimes } from './schedule';
@@ -40,6 +40,16 @@ const targetInput=z.strictObject({runId:safeId,platform:safeId,accountId:safeId}
 const publishInput=targetInput.extend({itemId:safeId});
 const missingTheme=(plan:PlanCenterPlanInput)=>['provider','pule_prompt'].includes(plan.material.source??'dot')&&!plan.theme?.trim()&&!plan.storyContext?.storyBeat.trim();
 const deletedPlanKey=(id:string)=>'plan-center:deleted-plan:'+id;
+
+// Keep diagnostics bounded without allowing a busy polling loop to break a real stage transition.
+function boundedStepLogs(logs:PlanCenterStepLog[]):PlanCenterStepLog[] {
+  const next=logs.sort((a,b)=>a.at.localeCompare(b.at));
+  if(next.length<=2000)return next;
+  return [next[0]!,{at:next.at(-1998)!.at,action:'日志截断',outcome:'unknown',reason:'超过 2000 条，保留阶段开始和最近的步骤'},...next.slice(-1998)];
+}
+function withStepLog(existing:PlanCenterStepLog[]|undefined,event:PlanCenterStepLog):PlanCenterStepLog[] {
+  return boundedStepLogs([...(existing??[]),event]);
+}
 
 function creationTaskState(run?: PlanCenterRun, item?: PlanCenterItem): CreationTaskSummary['state'] {
   if (!run) return 'pending';
@@ -389,7 +399,10 @@ export class PlanCenterService {
     return this.repo.transaction(()=>{
       const run=this.store.get('run',runId);if(!run)throw Error('NOT_FOUND');
       if(terminalRuns.has(run.state))return run;
-      this.store.put('run',{...run,stopRequested:true,state:'stopped',updatedAt:this.now()});
+      const stoppedAt=this.now();
+      this.store.put('run',{...run,stopRequested:true,state:'stopped',updatedAt:stoppedAt});
+      for(const attempt of this.store.all('stage',{field:'runId',values:[runId]}).filter(a=>['dispatching','waiting','unknown'].includes(a.state)))
+        this.store.put('stage',{...attempt,stepLogs:withStepLog(attempt.stepLogs,{at:stoppedAt,action:'计划停止',target:attempt.stage,outcome:'stopped',reason:'用户请求停止计划'})});
       this.refresh(runId);return this.store.get('run',runId)!;
     });
   }
@@ -516,7 +529,7 @@ export class PlanCenterService {
   }
   private newAttempt(run:PlanCenterRun,item:PlanCenterItem,stage:PlanCenterStage,ordinal:number,requestHash?:string) {
     const now=this.now(),key=`${run.id}:${item.id}:${stage}:${ordinal}`;
-    const attempt=this.store.put('stage',{id:key,runId:run.id,itemId:item.id,stage,ordinal,idempotencyKey:key,requestHash:requestHash??digest({snapshot:run.snapshot,itemId:item.id,stage,ordinal}),state:'dispatching',createdAt:now,updatedAt:now});
+    const attempt=this.store.put('stage',{id:key,runId:run.id,itemId:item.id,stage,ordinal,idempotencyKey:key,requestHash:requestHash??digest({snapshot:run.snapshot,itemId:item.id,stage,ordinal}),state:'dispatching',stepLogs:[{at:now,action:'阶段开始',target:stage,outcome:'started'}],createdAt:now,updatedAt:now});
     this.store.put('item',{...item,state:'running',reason:undefined,updatedAt:now});this.refresh(run.id);return attempt;
   }
   private sunoContentRetry(run:PlanCenterRun,attempts:PlanCenterStageAttempt[]) {
@@ -572,6 +585,29 @@ export class PlanCenterService {
     const p=PlanCenterRecordSchema.parse(input);
     return this.repo.transaction(()=>this.recordInside(p));
   }
+  appendStepLog(input:z.input<typeof PlanCenterStepLogAppendSchema>) {
+    const {attemptId,...event}=PlanCenterStepLogAppendSchema.parse(input);
+    return this.repo.transaction(()=>{
+      const attempt=this.store.get('stage',attemptId);if(!attempt)throw Error('NOT_FOUND');
+      const now=this.now();
+      const stepLogs=withStepLog(attempt.stepLogs,{...event,at:now});
+      return this.store.put('stage',{...attempt,stepLogs});
+    });
+  }
+  appendStepLogs(input:z.input<typeof PlanCenterStepLogsAppendSchema>) {
+    const {attemptId,logs}=PlanCenterStepLogsAppendSchema.parse(input);
+    return this.repo.transaction(()=>{
+      const attempt=this.store.get('stage',attemptId);if(!attempt)throw Error('NOT_FOUND');
+      const seen=new Set((attempt.stepLogs??[]).map(log=>log.sourceId).filter((id):id is string=>!!id));
+      const added:PlanCenterStepLog[]=[];
+      for(const log of logs){
+        if(log.sourceId&&seen.has(log.sourceId))continue;
+        added.push(log);
+        if(log.sourceId)seen.add(log.sourceId);
+      }
+      return !added.length?attempt:this.store.put('stage',{...attempt,stepLogs:boundedStepLogs([...(attempt.stepLogs??[]),...added])});
+    });
+  }
   private recordInside(p:z.output<typeof PlanCenterRecordSchema>) {
     const attempt=this.store.get('stage',p.attemptId);if(!attempt)throw Error('NOT_FOUND');
     if(['succeeded','failed','not_found'].includes(attempt.state)) {
@@ -606,7 +642,14 @@ export class PlanCenterService {
       }
       if(attempt.stage==='dot')this.store.put('item',{...item,material:p.result,state:'ready',updatedAt:this.now()});
     }
-    const updated=this.store.put('stage',{...attempt,state:p.status==='waiting'?'waiting':p.status,...(p.externalTaskId?{externalTaskId:p.externalTaskId}:{}),...(p.evidenceId?{evidenceId:p.evidenceId}:{}),result:p.result??attempt.result,reason:p.reason,updatedAt:this.now()});
+    const now=this.now();
+    const changed=attempt.state!==p.status||attempt.reason!==p.reason;
+    const action=p.status==='waiting'?'等待':p.status==='succeeded'?'阶段完成':p.status==='failed'?'阶段失败':'结果待核对';
+    const lastStepAt=attempt.stepLogs?.at(-1)?.at??attempt.updatedAt;
+    const durationMs=Math.max(0,Date.parse(now)-Date.parse(p.status==='waiting'?lastStepAt:attempt.createdAt));
+    const stepLogs=changed?withStepLog(attempt.stepLogs,{at:now,action,target:attempt.stage,durationMs,
+      outcome:p.status, ...(p.reason?{reason:p.reason.slice(0,1000)}:{})}):attempt.stepLogs;
+    const updated=this.store.put('stage',{...attempt,state:p.status==='waiting'?'waiting':p.status,...(p.externalTaskId?{externalTaskId:p.externalTaskId}:{}),...(p.evidenceId?{evidenceId:p.evidenceId}:{}),result:p.result??attempt.result,reason:p.reason,stepLogs,updatedAt:now});
     this.refresh(attempt.runId);return updated;
   }
   private validateDot(run:PlanCenterRun,item:PlanCenterItem,result?:Record<string,unknown>) {
@@ -674,7 +717,8 @@ export class PlanCenterService {
     return this.repo.transaction(()=>{
       const attempt=this.store.get('stage',p.attemptId);if(!attempt)throw Error('NOT_FOUND');if(!['unknown','dispatching','waiting'].includes(attempt.state))throw Error('RECONCILE_NOT_REQUIRED');
       const observedAt=this.now();
-      const observed=this.store.put('stage',{...attempt,observations:[...(attempt.observations??[]),{status:p.status,evidenceId:p.evidenceId,source:p.source,actor:p.actor,observedAt,...(p.reason?{reason:p.reason}:{})}],updatedAt:observedAt});
+      const outcome=p.status==='pending'?'waiting':p.status==='not_found'?'unknown':p.status;
+      const observed=this.store.put('stage',{...attempt,observations:[...(attempt.observations??[]),{status:p.status,evidenceId:p.evidenceId,source:p.source,actor:p.actor,observedAt,...(p.reason?{reason:p.reason}:{})}],stepLogs:withStepLog(attempt.stepLogs,{at:observedAt,action:'结果核对',target:p.source,outcome,...(p.reason?{reason:p.reason.slice(0,1000)}:{})}),updatedAt:observedAt});
       if(p.status==='pending')return this.store.put('stage',{...observed,state:'waiting',evidenceId:p.evidenceId,externalTaskId:p.externalTaskId??attempt.externalTaskId,updatedAt:observedAt});
       if(p.status==='not_found') {this.refresh(observed.runId);return observed;}
       return this.recordInside({attemptId:p.attemptId,status:p.status,evidenceId:p.evidenceId,...(p.result?{result:p.result}:{}),...(p.externalTaskId?{externalTaskId:p.externalTaskId}:{}),...(p.reason?{reason:p.reason}:{})});
@@ -688,7 +732,7 @@ export class PlanCenterService {
       if(!['unknown','dispatching','waiting'].includes(attempt.state))throw Error('RECONCILE_NOT_REQUIRED');
       const observedAt=this.now();
       const observation={status:p.status,evidenceId:`manual:${randomUUID()}`,source:'user' as const,actor:'local-user',observedAt,reason:p.reason};
-      const saved=this.store.put('stage',{...attempt,observations:[...(attempt.observations??[]),observation],updatedAt:observedAt});
+      const saved=this.store.put('stage',{...attempt,observations:[...(attempt.observations??[]),observation],stepLogs:withStepLog(attempt.stepLogs,{at:observedAt,action:'人工核对',target:p.status,outcome:p.status==='pending'?'waiting':p.status==='not_found'?'unknown':p.status,reason:p.reason.slice(0,1000)}),updatedAt:observedAt});
       this.repo.audit('planCenter.reconciliation.recorded',attempt.id,{runId:attempt.runId,status:p.status});
       return saved;
     });
@@ -799,10 +843,13 @@ export class PlanCenterService {
         const albumId=target.album.albumId;
         if(!catalog.albums.some(a=>a.id===albumId))throw Error('ALBUM_NOT_IN_CATALOG');
         if(!caps.albumAppend.available)throw Error('ALBUM_APPEND_UNSUPPORTED');
-        return this.store.put('album',{...base,state:'bound',albumId:target.album.albumId,evidenceId:catalog.evidenceId});
+        const confirmedAt=this.now();
+        return this.store.put('album',{...base,state:'bound',albumId:target.album.albumId,evidenceId:catalog.evidenceId,
+          stepLogs:[{at:now,action:'相册核对开始',target:p.platform.slice(0,200),outcome:'started'},
+            {at:confirmedAt,action:'相册核对完成',target:target.album.albumId.slice(0,200),outcome:'succeeded',durationMs:Math.max(0,Date.parse(confirmedAt)-Date.parse(now))}]});
       }
       if(!caps.albumCreate.available)throw Error('ALBUM_CREATE_UNAVAILABLE');
-      return this.store.put('album',{...base,state:'dispatching'});
+      return this.store.put('album',{...base,state:'dispatching',stepLogs:[{at:now,action:'相册创建开始',target:p.platform.slice(0,200),outcome:'started'}]});
     });
   }
   recordAlbum(input:{bindingId:string;status:'bound'|'unknown'|'failed';albumId?:string;evidenceId?:string;reason?:string}) {
@@ -811,7 +858,12 @@ export class PlanCenterService {
       const old=this.store.get('album',p.bindingId);if(!old)throw Error('NOT_FOUND');
       if(p.status==='bound'&&(!p.albumId||!p.evidenceId))throw Error('ALBUM_EVIDENCE_REQUIRED');
       if(old.state==='bound') {if(p.status==='bound'&&old.albumId===p.albumId&&old.evidenceId===p.evidenceId)return old;throw Error('TERMINAL_ALBUM_BINDING');}
-      const saved=this.store.put('album',{...old,state:p.status,albumId:p.albumId??old.albumId,evidenceId:p.evidenceId??old.evidenceId,reason:p.reason,updatedAt:this.now()});
+      const now=this.now();
+      const stepLogs=old.state===p.status&&old.reason===p.reason?old.stepLogs:withStepLog(old.stepLogs,{at:now,
+        action:p.status==='bound'?'相册绑定完成':p.status==='failed'?'相册绑定失败':'相册结果待核对',
+        target:old.platform.slice(0,200),outcome:p.status==='bound'?'succeeded':p.status==='failed'?'failed':'unknown',
+        durationMs:Math.max(0,Date.parse(now)-Date.parse(old.createdAt)),...(p.reason?{reason:p.reason.slice(0,1000)}:{})});
+      const saved=this.store.put('album',{...old,state:p.status,albumId:p.albumId??old.albumId,evidenceId:p.evidenceId??old.evidenceId,reason:p.reason,stepLogs,updatedAt:now});
       if(old.createdByRunId)this.refresh(old.createdByRunId);return saved;
     });
   }
@@ -826,7 +878,7 @@ export class PlanCenterService {
       if(!run.snapshot.authorization.publish)throw Error('PUBLICATION_GRANT_REQUIRED');
       const binding=this.claimAlbum({runId:p.runId,platform:p.platform,accountId:p.accountId});if(binding.state!=='bound'||!binding.albumId||!binding.evidenceId)throw Error('ALBUM_NOT_BOUND');
       const key=`${item.id}:${p.platform}:${p.accountId}:1`,now=this.now();
-      return this.store.put('publish',{id:key,runId:run.id,itemId:item.id,platform:p.platform,accountId:p.accountId,bindingId:binding.id,ordinal:1,idempotencyKey:key,requestHash:digest({materials:item.materials,albumId:binding.albumId,target:p}),state:'dispatching',createdAt:now,updatedAt:now});
+      return this.store.put('publish',{id:key,runId:run.id,itemId:item.id,platform:p.platform,accountId:p.accountId,bindingId:binding.id,ordinal:1,idempotencyKey:key,requestHash:digest({materials:item.materials,albumId:binding.albumId,target:p}),state:'dispatching',stepLogs:[{at:now,action:'发布开始',target:p.platform.slice(0,200),outcome:'started'}],createdAt:now,updatedAt:now});
     });
   }
   recordPublish(input:{attemptId:string;status:PlanCenterPublishAttempt['state'];externalId?:string;evidenceId?:string;reason?:string}) {
@@ -836,7 +888,12 @@ export class PlanCenterService {
       if(['published','rejected','failed'].includes(old.state)) {if(p.status===old.state&&p.evidenceId===old.evidenceId)return old;throw Error('TERMINAL_PUBLISH_ATTEMPT');}
       if(p.status!=='unknown'&&!p.evidenceId)throw Error('PUBLISH_EVIDENCE_REQUIRED');
       if(['submitted','reviewing','published'].includes(p.status)&&!p.externalId&&!old.externalId)throw Error('PUBLISH_EXTERNAL_ID_REQUIRED');
-      const saved=this.store.put('publish',{...old,state:p.status,externalId:p.externalId??old.externalId,evidenceId:p.evidenceId??old.evidenceId,reason:p.reason,updatedAt:this.now()});this.refresh(old.runId);return saved;
+      const now=this.now();
+      const stepLogs=old.state===p.status&&old.reason===p.reason?old.stepLogs:withStepLog(old.stepLogs,{at:now,
+        action:p.status==='published'?'发布完成':p.status==='failed'||p.status==='rejected'?'发布失败':p.status==='unknown'?'发布结果待核对':'发布状态更新',
+        target:old.platform.slice(0,200),outcome:p.status==='published'||p.status==='submitted'||p.status==='reviewing'?'succeeded':p.status==='unknown'?'unknown':'failed',
+        durationMs:Math.max(0,Date.parse(now)-Date.parse(old.createdAt)),...(p.reason?{reason:p.reason.slice(0,1000)}:{})});
+      const saved=this.store.put('publish',{...old,state:p.status,externalId:p.externalId??old.externalId,evidenceId:p.evidenceId??old.evidenceId,reason:p.reason,stepLogs,updatedAt:now});this.refresh(old.runId);return saved;
     });
   }
   refreshPublication(runId:string){this.refresh(runId);}
@@ -847,7 +904,8 @@ export class PlanCenterService {
     if(run.stopRequested) {
       for(const attempt of stages.filter(a=>planStageCancelsOnStop(run,a))){
         const reason=attempt.stage==='music_assets'?'WORKFLOW_DOWNLOAD_STOPPED':'WORKFLOW_STAGE_STOPPED';
-        this.store.put('stage',{...attempt,state:'failed',reason,updatedAt:now});
+        this.store.put('stage',{...attempt,state:'failed',reason,stepLogs:withStepLog(attempt.stepLogs,{at:now,
+          action:'阶段停止',target:attempt.stage,outcome:'stopped',reason}),updatedAt:now});
       }
       if(run.snapshot.workflow?.graph){
         for(const item of items.filter(item=>item.state!=='completed'&&item.state!=='stopped'))

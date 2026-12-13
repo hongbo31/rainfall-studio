@@ -137,7 +137,8 @@ test("both requested modes are verified and each turn returns only its complete 
 
 test("an option click without actual mode change sends nothing", async t => {
   const page = await withPage(t, "scenario='wrong-mode'; document.querySelector('#messages').textContent='专家';");
-  await assert.rejects(prepareDoubaoChat(page, "expert", new AbortController().signal, timing), /DOUBAO_MODE_UNAVAILABLE/);
+  const chat = await prepareDoubaoChat(page, "expert", new AbortController().signal, timing);
+  await assert.rejects(chat.send("歌曲"), /DOUBAO_MODE_UNAVAILABLE/);
   assert.equal(await page.evaluate(() => sent.length), 0);
 });
 

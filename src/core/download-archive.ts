@@ -13,18 +13,18 @@ import type { MiguTemplate } from "../shared/migu";
 import { defaultFanqieAccountId } from "../shared/platform-accounts";
 import { safeWorkFilenameStem } from "../shared/work-analysis";
 import { workVersionTitle } from "../shared/work-versions";
-import { digest as fileDigest, digestAsync as fileDigestAsync, locateAsync as locateArchiveAssetAsync } from "./assets";
+import { digest as fileDigest, digestAsync as fileDigestAsync, locateAsync as locateArchiveAssetAsync, probeAsync } from "./assets";
 import type { Repository, Row } from "./database";
 import { downloadSupportFolders, ensureDownloadSubfolder, fanqieArchiveDirectory, fanqieArchiveParts, isDownloadFolderPart,
   miguArchiveDirectory, miguArchiveParts, publicationDirectoryPart, safeDownloadLabel as safeName, snapshotDownloadFile, songDownloadCollisionStem, type DownloadFileSnapshot } from "./download-filenames";
 import { requireMiguTemplate } from "./migu-templates";
 import { resolveImageSelection } from "./platform-image";
-import { QishuiStudioCoverSchema, QishuiStudioExportArchiveSchema } from "../shared/qishui";
+import { QishuiStudioCheckpointSchema, QishuiStudioCoverSchema, QishuiStudioExportArchiveSchema } from "../shared/qishui";
 import { readQishuiStudioRun } from "./qishui-studio";
 import { COVER_API_IMAGE_MAX_BYTES } from "../shared/cover-handoff";
 import { coverResolutionSchema } from "../shared/cover-handoff";
 import sharp from "sharp";
-import { publicationCoverFile } from "./publication-cover";
+import { publicationCoverFile, verifyPublicationCover } from "./publication-cover";
 import { readMiguWorkScope } from "./migu-creation-work";
 import { listPlatformConfigurations } from "./platform-config";
 import { CenterStore } from "./plan-center/storage";
@@ -206,7 +206,8 @@ export async function saveQishuiStudioCover(repo: Repository, raw: unknown) {
 
 /** Archive the configured static cover after a Miaoxiang audio export. */
 export async function saveQishuiStudioStaticCover(studio: Studio, raw: unknown) {
-  const input = QishuiStudioCoverSchema.omit({ image: true, prompt: true }).parse(raw);
+  const input = QishuiStudioCoverSchema.omit({ image: true, prompt: true })
+    .extend({ prepareOnly: z.literal(true).optional() }).parse(raw);
   const repo = studio.repo;
   const account = publicationAccount(repo, input.target.accountId, input.target.platform);
   const template = input.target.platform === "migu"
@@ -215,7 +216,7 @@ export async function saveQishuiStudioStaticCover(studio: Studio, raw: unknown) 
     ? repo.maybe("accountLocalArtists", input.target.artistId) : undefined;
   if (input.target.platform === "fanqie" && (!artist || artist.accountId !== account.id))
     throw Error("IMAGE_ARTIST_PLATFORM_MISMATCH");
-  if ((template?.generateCover ?? artist?.defaults?.generateCover ?? true) !== false) return [];
+  if ((template?.generateCover ?? artist?.defaults?.generateCover ?? true) !== false) return input.prepareOnly ? null : [];
   const resolution = coverResolutionSchema.parse(template?.coverResolution ?? artist?.defaults?.coverResolution);
   const assetId: string | null | undefined = template?.coverAssetId ?? artist?.defaults?.coverAssetId;
   if (!assetId) throw Error("PUBLICATION_COVER_REQUIRED");
@@ -229,7 +230,7 @@ export async function saveQishuiStudioStaticCover(studio: Studio, raw: unknown) 
   if (!resolveDownloadArchiveRoot(repo)) throw Error("DOWNLOAD_ROOT_REQUIRED");
   const key = miaoxiangCoverKey(input.accountId, input.requestId, title, input.variant) + `:static:${assetId}`;
   const previous = repo.maybe("settings", key)?.value as { title?: string; paths?: string[]; sha256?: string } | undefined;
-  if (previous?.title === title && previous.paths?.length && previous.sha256 &&
+  if (!input.prepareOnly && previous?.title === title && previous.paths?.length && previous.sha256 &&
     previous.paths.every(file => fs.existsSync(file) && fileDigest(file) === previous.sha256))
     return previous.paths;
   const source = await publicationCoverFile(studio, assetId, resolution);
@@ -237,6 +238,7 @@ export async function saveQishuiStudioStaticCover(studio: Studio, raw: unknown) 
   const bytes = jpg.length <= COVER_API_IMAGE_MAX_BYTES ? jpg
     : await sharp(source, { limitInputPixels: resolution * resolution }).jpeg({ quality: 65, mozjpeg: true }).toBuffer();
   if (bytes.length > COVER_API_IMAGE_MAX_BYTES) throw Error("PUBLICATION_COVER_SIZE");
+  if (input.prepareOnly) return { base64: bytes.toString("base64") };
   let folders: string[][];
   if (template) {
     const { parents, names } = miguRecordingFolders(account.name, template);
@@ -260,31 +262,129 @@ export async function saveQishuiStudioStaticCover(studio: Studio, raw: unknown) 
   return paths;
 }
 
+function qishuiExportSource(sourceFile: string) {
+  try {
+    if (!path.isAbsolute(sourceFile)) throw Error("DOWNLOAD_SOURCE_INVALID");
+    const info = fs.lstatSync(sourceFile);
+    const source = fs.realpathSync.native(sourceFile);
+    const relative = path.relative(fs.realpathSync.native(os.tmpdir()), source);
+    const extension = path.extname(source).slice(1).toLowerCase();
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative) || !info.isFile() || info.isSymbolicLink() ||
+      info.size <= 0 || info.size > 250 * 1024 * 1024 || !Object.hasOwn(qishuiExportAudioFormats, extension))
+      throw Error("DOWNLOAD_SOURCE_INVALID");
+    return { source, extension: extension as keyof typeof qishuiExportAudioFormats, info };
+  } catch { throw Error("DOWNLOAD_SOURCE_INVALID"); }
+}
+
+const qishuiExportAudioFormats = { mp3: "mp3", wav: "wav", m4a: "m4a", flac: "flac", aac: "aac", ogg: "ogg" } as const;
+
+async function validateQishuiStudioExportAudio(source: string, extension: keyof typeof qishuiExportAudioFormats) {
+  try {
+    const metadata: { format?: { duration?: string; format_name?: string };
+      streams?: Array<{ codec_type?: string; disposition?: { attached_pic?: number } }> } = await probeAsync(source);
+    const duration = Number(metadata.format?.duration);
+    const format: string[] = (metadata.format?.format_name ?? "").split(",");
+    if (!Number.isFinite(duration) || duration <= 0 || !format.includes(qishuiExportAudioFormats[extension]) ||
+      !Array.isArray(metadata.streams) || !metadata.streams.some(stream => stream.codec_type === "audio") ||
+      metadata.streams.some(stream => stream.codec_type === "video" && !stream.disposition?.attached_pic))
+      throw Error("QISHUI_ARCHIVE_AUDIO_INVALID");
+  } catch (error) {
+    if (error instanceof Error && error.message === "FFPROBE_MISSING") throw error;
+    throw Error("QISHUI_ARCHIVE_AUDIO_INVALID");
+  }
+}
+
+async function saveQishuiExportPackage(repo: Repository, source: string, extension: string, title: string,
+  lyrics: string, cover: Buffer, folders: string[]) {
+  const audioHash = await fileDigestAsync(source);
+  const outputRoot = resolveDownloadArchiveRoot(repo);
+  if (!outputRoot) throw Error("DOWNLOAD_ROOT_REQUIRED");
+  const output = folders.reduce(ensureDownloadSubfolder, outputRoot);
+  const baseName = safeWorkFilenameStem(title);
+  const materials = [
+    { extension: "jpg", sha256: digest(cover), write: (file: string) => fs.writeFileSync(file, cover, { flag: "wx" }) },
+    { extension: "txt", sha256: digest(lyrics), write: (file: string) => fs.writeFileSync(file, lyrics, { flag: "wx" }) },
+    { extension, sha256: audioHash, write: (file: string) => fs.copyFileSync(source, file, fs.constants.COPYFILE_EXCL) },
+  ];
+  const alternatives = [...Object.keys(qishuiExportAudioFormats).filter(ext => ext !== extension), "jpeg", "png", "webp"];
+  const existing = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
+  const matches = (file: string, sha256: string) => {
+    const info = existing(file);
+    return info?.isFile() && !info.isSymbolicLink() && fileDigest(file) === sha256;
+  };
+  // Directory publishing resolves each attachment using the audio filename stem.
+  for (let suffix = 1; suffix < 10_000; suffix++) {
+    const name = suffix === 1 ? baseName : `${baseName} (${suffix})`;
+    if (alternatives.some(ext => existing(path.join(output, `${name}.${ext}`)))) continue;
+    const items = materials.map(material => ({ ...material, file: path.join(output, `${name}.${material.extension}`) }));
+    if (items.some(item => existing(item.file) && !matches(item.file, item.sha256))) continue;
+    const created: Array<{ file: string; dev: bigint; ino: bigint }> = [];
+    try {
+      for (const item of items) {
+        if (!matches(item.file, item.sha256)) {
+          item.write(item.file);
+          const { dev, ino } = fs.lstatSync(item.file, { bigint: true });
+          created.push({ file: item.file, dev, ino });
+        }
+        if (!matches(item.file, item.sha256)) throw Error("DOWNLOAD_FILE_CONFLICT");
+      }
+      const [coverFile, lyricFile, audioFile] = items;
+      return { audioPath: audioFile.file, lyricPath: lyricFile.file, coverPath: coverFile.file };
+    } catch (error) {
+      for (const { file, dev, ino } of created.reverse()) {
+        try {
+          const current = fs.lstatSync(file, { bigint: true });
+          if (current.isFile() && !current.isSymbolicLink() && current.dev === dev && current.ino === ino) fs.rmSync(file);
+        } catch { /* Keep the original archive error. */ }
+      }
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw Error(error instanceof Error && error.message === "DOWNLOAD_FILE_CONFLICT" ? error.message : "DOWNLOAD_WRITE_FAILED");
+    }
+  }
+  throw Error("DOWNLOAD_FILENAME_COLLISION_LIMIT");
+}
+
 export async function archiveQishuiStudioExport(repo: Repository, raw: unknown) {
   const input = QishuiStudioExportArchiveSchema.parse(raw);
-  const source = path.resolve(input.sourceFile);
-  const temporaryRoot = path.resolve(os.tmpdir());
-  const relative = path.relative(temporaryRoot, source);
-  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw Error("DOWNLOAD_SOURCE_INVALID");
-  const info = fs.lstatSync(source, { throwIfNoEntry: false });
-  if (!info?.isFile() || info.isSymbolicLink() || info.size <= 0 || info.size > 250 * 1024 * 1024)
-    throw Error("DOWNLOAD_SOURCE_INVALID");
-  const extension = path.extname(source).slice(1).toLowerCase();
-  if (!/^(?:mp3|wav|m4a|flac|aac|ogg)$/u.test(extension)) throw Error("DOWNLOAD_SOURCE_INVALID");
+  const { source, extension, info } = qishuiExportSource(input.sourceFile);
   const targetAccount = publicationAccount(repo, input.target.accountId, input.target.platform);
   let folders: string[];
+  let coverResolution: unknown;
   if (input.target.platform === "migu") {
     const template = requireMiguTemplate(repo, targetAccount.id, input.target.templateId);
+    coverResolution = template.coverResolution;
     const { parents, names } = miguRecordingFolders(targetAccount.name, template);
     folders = [...parents, names[input.variant]];
   } else {
     const artist = repo.maybe("accountLocalArtists", input.target.artistId);
     if (!artist || artist.accountId !== targetAccount.id) throw Error("IMAGE_ARTIST_PLATFORM_MISMATCH");
+    coverResolution = artist.defaults?.coverResolution;
     const recordings = fanqieRecordingFolders(repo, config(repo), targetAccount.id, primarySinger(artist),
       artist.secondSinger?.name?.trim() || undefined, undefined, artist.id);
     const folder = recordings.find(entry => entry.audioVersion === input.variant);
     if (!folder) throw Error("DOWNLOAD_ARTIST_REQUIRED");
     folders = downloadArchiveFolderParts(folder);
+  }
+  if (input.strictRequestId) {
+    const checkpoint = QishuiStudioCheckpointSchema.safeParse(repo.maybe("settings",
+      `qishui-studio-run:${input.accountId}:${input.strictRequestId}`)?.value);
+    if (!checkpoint.success || checkpoint.data.phase !== "exporting" || checkpoint.data.accountId !== input.accountId ||
+      checkpoint.data.requestId !== input.strictRequestId || input.variant === "A" && checkpoint.data.title !== input.title)
+      throw Error("QISHUI_STUDIO_RUN_CHANGED");
+    const target = checkpoint.data.publication;
+    if (target.platform !== input.target.platform || target.accountId !== input.target.accountId ||
+      target.platform === "migu" && input.target.platform === "migu" && target.templateId !== input.target.templateId ||
+      target.platform === "fanqie" && input.target.platform === "fanqie" && target.artistId !== input.target.artistId)
+      throw Error("QISHUI_STUDIO_RUN_CHANGED");
+    if (!input.lyrics?.trim()) throw Error("QISHUI_ARCHIVE_LYRICS_REQUIRED");
+    if (!input.coverBase64) throw Error("QISHUI_ARCHIVE_COVER_REQUIRED");
+    const cover = Buffer.from(input.coverBase64, "base64");
+    if (!cover.length || cover.length > COVER_API_IMAGE_MAX_BYTES || cover.toString("base64") !== input.coverBase64)
+      throw Error("PUBLICATION_COVER_INVALID");
+    const metadata = await verifyPublicationCover(cover, coverResolutionSchema.parse(coverResolution));
+    if (metadata.format !== "jpeg") throw Error("PUBLICATION_COVER_FORMAT");
+    await validateQishuiStudioExportAudio(source, extension);
+    return saveQishuiExportPackage(repo, source, extension, input.title, input.lyrics, cover, folders);
   }
   const filename = safeWorkFilenameStem(input.title) + "." + extension;
   const audio = await saveConfiguredDownload(repo, filename, destination => {

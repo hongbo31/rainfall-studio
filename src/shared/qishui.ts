@@ -10,6 +10,28 @@ export const qishuiModels = ["Sodance v3.0", "MiniMax v2.6", "TemPolor v4.1a", "
   "SeedMusic v1.0 preview", "TemPolor v4.0", "Sway v5.5"] as const;
 export const qishuiAiVideoModels = ["modelName-aATc2D", "Seedance 2.0 Pro", "Seedance 2.0 Mini"] as const;
 export const qishuiAiStudioUrl = qishuiOrigin + "/studio";
+const qishuiExportResultWaitMinutes = 15;
+export const qishuiExportResultTimeoutMs = qishuiExportResultWaitMinutes * 60_000;
+export const qishuiReleaseLyricsLimit = 50_000;
+export function qishuiProjectIdFromUrl(value: string) {
+  try {
+    const url = new URL(value, qishuiOrigin);
+    if (url.origin !== qishuiOrigin || url.username || url.password || !/^\/studio\/agent\/?$/u.test(url.pathname) ||
+        url.searchParams.get("locate_type") !== "music_project" || !url.searchParams.get("session_id")?.trim()) return;
+    const payload = JSON.parse(url.searchParams.get("locate_payload") ?? "");
+    if (typeof payload?.project_id === "string") return payload.project_id.trim() || undefined;
+  } catch { return; }
+}
+export const QishuiProjectUrlSchema = z.url().refine(value => !!qishuiProjectIdFromUrl(value), "QISHUI_PROJECT_URL_UNVERIFIED");
+export const QishuiAiConversationUrlSchema = z.url().refine(value => {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.origin === qishuiOrigin && !url.username && !url.password &&
+    (/^\/studio\/agent\/[^/]+\/?$/u.test(url.pathname) ||
+      /^\/studio(?:\/agent)?\/?$/u.test(url.pathname) && !!url.searchParams.get("session_id")?.trim());
+}, "QISHUI_AI_CONVERSATION_URL_UNVERIFIED");
+export const QishuiStudioJumpUrlSchema = z.union([QishuiProjectUrlSchema, QishuiAiConversationUrlSchema.refine(value =>
+  URL.canParse(value) && new URL(value).searchParams.get("locate_type") !== "music_project")]);
 export const QishuiAiPublishUrlSchema = z.url().refine(value => {
   try {
     const url = new URL(value);
@@ -117,8 +139,27 @@ export const QishuiStudioExportArchiveSchema = z.strictObject({
   variant: z.enum(["A", "B"]),
   title: z.string().trim().min(1).max(80),
   sourceFile: z.string().min(1).max(32767),
-  lyrics: z.string().max(2000).optional(),
+  lyrics: z.string().max(50_000).optional(),
+  strictRequestId: z.uuid().optional(),
+  coverBase64: z.string().min(1).max(40_000_000).optional(),
+}).refine(input => !!input.strictRequestId || (input.lyrics?.length ?? 0) <= 2000);
+const releaseRun = account.extend({ requestId: z.uuid(), releaseLyrics: z.string().max(qishuiReleaseLyricsLimit).optional() });
+const confirmAuthorization = z.literal(true).optional();
+const releaseWritingMode = z.enum(["classic", "ai"]);
+export const QishuiProjectReleaseInputSchema = account.extend({
+  publicationAccountId: z.uuid(), projectUrl: QishuiProjectUrlSchema, writingMode: releaseWritingMode,
+  releaseLyrics: releaseRun.shape.releaseLyrics, confirmAuthorization,
 });
+export type QishuiProjectReleaseInput = z.infer<typeof QishuiProjectReleaseInputSchema>;
+export const QishuiReleaseFailureSchema = account.extend({
+  requestId: z.uuid(), publicationAccountId: z.uuid().optional(), writingMode: releaseWritingMode,
+  projectUrl: QishuiProjectUrlSchema.optional(), conversationUrl: QishuiAiConversationUrlSchema.optional(),
+  releaseLyrics: releaseRun.shape.releaseLyrics,
+  at: z.iso.datetime(), title: z.string().optional(), step: z.string(), reason: z.string(),
+  screenshotId: z.uuid().optional(),
+});
+export type QishuiReleaseFailure = z.infer<typeof QishuiReleaseFailureSchema>;
+
 export const qishuiStudioSchemas = {
   "qishui.studio.settings": account,
   "qishui.studio.save": QishuiStudioSettingsSchema,
@@ -130,7 +171,12 @@ export const qishuiStudioSchemas = {
   "qishui.studio.stop": account.extend({ requestId: z.uuid() }),
   "qishui.studio.openRun": account.extend({ requestId: z.uuid() }),
   "qishui.studio.authorize": account.extend({ requestId: z.uuid(), confirmed: z.literal(true) }),
-  "qishui.studio.releaseCandidate": account.extend({ requestId: z.uuid() }),
+  "qishui.studio.releaseCandidate": releaseRun.extend({ publicationAccountId: z.uuid().optional(), confirmAuthorization }),
+  "qishui.studio.releaseConversation": releaseRun.extend({
+    publicationAccountId: z.uuid(), conversationUrl: QishuiStudioJumpUrlSchema, confirmAuthorization,
+  }),
+  "qishui.studio.releaseProject": QishuiProjectReleaseInputSchema,
+  "qishui.studio.releaseFailures": z.strictObject({}),
   "qishui.studio.cover.generate": QishuiStudioCoverSchema,
   "qishui.studio.export.archive": QishuiStudioExportArchiveSchema,
 };
@@ -145,7 +191,21 @@ export type QishuiStudioRun = {
   terms?: string;
   screenshotId?: string;
   releaseUrl?: string;
+  projectUrl?: string;
+  conversationUrl?: string;
+  sourcePromptTemplateId?: string | null;
   alternateTitle?: string;
+  releaseCanResume?: boolean;
+};
+export type QishuiStudioReleaseSource = {
+  requestId: string;
+  accountId: string;
+  title: string;
+  candidateId: string;
+  at: string;
+  writingMode: "classic" | "ai";
+  conversationUrl?: string;
+  projectUrl?: string;
 };
 const qishuiStudioWarningLabels: Record<string, string> = {
   ...credentialFailureMessages,
@@ -201,12 +261,15 @@ export function qishuiStudioWarningMessage(warnings: string[]) {
 }
 export const QishuiStudioCheckpointSchema = account.extend({
   requestId: z.uuid(),
-  phase: z.enum(["generating", "generated", "exporting", "exported", "releasing", "submitting", "reviewing"]),
+  phase: z.enum(["generating", "generated", "classic-instrumental-ready", "conversation-ready", "exporting", "exported", "releasing", "submitting", "reviewing"]),
   publication: studioInput.shape.publication.default({ platform: "qishui" }),
   title: z.string().trim().min(1).max(200).optional(),
   candidateId: z.string().regex(/^\d+_\d{1,30}$/u).optional(),
   releaseUrl: QishuiAiPublishUrlSchema.optional(),
+  projectUrl: QishuiProjectUrlSchema.optional(),
+  conversationUrl: QishuiAiConversationUrlSchema.optional(),
   alternateTitle: z.string().trim().min(1).max(200).optional(),
+  manualProject: z.literal(true).optional(),
   promptTemplateId: z.uuid().nullable(),
   promptEngine: z.string().optional(),
   at: z.iso.datetime(),
@@ -214,6 +277,46 @@ export const QishuiStudioCheckpointSchema = account.extend({
 export type QishuiStudioCheckpoint = z.infer<typeof QishuiStudioCheckpointSchema>;
 
 export const qishuiStudioCreationErrors = {
+  QISHUI_PROJECT_TAB_UNAVAILABLE: "资产页未能打开「工程文件」标签。",
+  QISHUI_PROJECT_LIST_UNAVAILABLE: "工程列表未能载入，未执行删除。",
+  QISHUI_PROJECT_MORE_UNAVAILABLE: "当前「新项目」的更多操作按钮不可点击。",
+  QISHUI_PROJECT_DELETE_MENU_UNAVAILABLE: "未从本次展开的菜单核实「删除」操作。",
+  QISHUI_PROJECT_DELETE_CONFIRM_UNAVAILABLE: "未从本次工程文件删除弹窗核实「删除」或「确定」按钮。",
+  QISHUI_PROJECT_DELETE_RECEIPT_UNKNOWN: "已确认删除，未能核实当前工程已从列表移除。",
+  QISHUI_AI_RELEASE_LINK_BLOCKED: "AI 回复中的发行链接不可点击，请核对本次发行入口。",
+  QISHUI_RELEASE_LYRICS_REQUIRED: "汽水要求补填歌词。请选择汽水发布节点的上游歌词来源，并确认本次作词结果中有歌词。",
+  QISHUI_RELEASE_LYRICS_TOO_LONG: "本次歌词超过汽水歌词输入框的字数上限。",
+  QISHUI_RELEASE_LYRICS_FIELD_UNAVAILABLE: "未能在本首歌曲的歌词框填写并核对歌词。",
+  QISHUI_RELEASE_COVER_FILE_PICKER_OPENED: "官网打开了本地选图窗口，智能封面界面未打开。",
+  QISHUI_RELEASE_COVER_ENTRY_UNAVAILABLE: "未能打开本首歌曲的智能封面入口。",
+  QISHUI_RELEASE_COVER_NOTICE_UNAVAILABLE: "未能确认汽水智能封面的使用须知。",
+  QISHUI_RELEASE_COVER_PROMPT_UNAVAILABLE: "未能填写智能封面的内容描述。",
+  QISHUI_RELEASE_COVER_GENERATE_UNAVAILABLE: "未能点击「一键生成封面」。",
+  QISHUI_RELEASE_COVER_RESULT_TIMEOUT: "等待智能封面生成超时，未出现「使用封面」。",
+  QISHUI_RELEASE_COVER_CONFIRM_UNAVAILABLE: "未能点击「确定使用」。",
+  QISHUI_RELEASE_COVER_UPLOAD_UNVERIFIED: "未确认新封面上传完成，发布流程暂停。",
+  QISHUI_RELEASE_COVER_UPLOAD_RETRY_EXHAUSTED: "专辑封面已重试上传 3 次，官网仍显示失败。",
+  QISHUI_RELEASE_COVER_UPLOAD_RETRY_UNAVAILABLE: "专辑封面的「重试」暂不可点击。",
+  QISHUI_RELEASE_CLIP_RETRY_UNAVAILABLE: "音频片段上传失败，无法确认本曲的重试按钮。",
+  QISHUI_RELEASE_CLIP_RETRY_EXHAUSTED: "音频片段重试 3 次后，官网仍显示上传高光片段失败。",
+  QISHUI_RELEASE_MATERIALS_UNVERIFIED: "补填后汽水仍提示缺少歌词或封面，请核对发布页。",
+  QISHUI_PROJECT_URL_UNVERIFIED: "作品已导出，但浏览器地址栏未出现可定位本次工程的完整地址。",
+  QISHUI_AI_CONVERSATION_URL_UNVERIFIED: "歌曲已生成，但汽水尚未给出可用于接续的对话地址。请在原页面核对本次对话。",
+  QISHUI_RELEASE_LINK_INVALID: "跳转链接须为本次任务的妙响工程或对话地址，请核对所选上游字段。",
+  QISHUI_RELEASE_BROWSER_SCOPE_CHANGED: "已无法核实本次编辑器的浏览器会话，发行窗口尚未打开。",
+  QISHUI_RELEASE_SOURCE_INVALID: "请选择汽水发行节点可用的上游结果。",
+  QISHUI_AI_CANDIDATE_IDENTITY_CHANGED: "定位到的歌曲与本次生成记录不一致，请核对妙响对话。",
+  QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE: "歌曲已生成，但未能在当前对话中定位本轮回复。请打开官网窗口核对原任务。",
+  QISHUI_AI_CANDIDATE_PAIR_CHANGED: "找到了本轮回复，但两首歌曲卡片未完整显示。请在原对话核对歌曲。",
+  QISHUI_AI_SONG_DETAIL_UNAVAILABLE: "未等到本首歌的详情和「发行全曲」按钮。",
+  QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE: "本首歌详情中的「编辑器」按钮不可用。",
+  QISHUI_AI_EDITOR_START_UNAVAILABLE: "点击「编辑器」后，未等到打开确认或音轨界面。",
+  QISHUI_EDITOR_SWITCH_CONFIRMATION_AMBIGUOUS: "无法唯一确认「保存并打开」按钮。请查看官网编辑器窗口。",
+  QISHUI_ARCHIVE_LYRICS_REQUIRED: "未取得本首歌的完整歌词，不能保存为完整的歌曲文件包。",
+  QISHUI_ARCHIVE_AUDIO_INVALID: "下载文件无法识别为有效音频。请核对本首歌的导出结果。",
+  QISHUI_ARCHIVE_COVER_REQUIRED: "本首歌没有可以保存的封面。请检查发布模板及封面配置。",
+  QISHUI_ARCHIVE_COVER_PROFILE_REQUIRED: "发布模板要求生成封面，请为本计划配置图像渠道和模型。",
+  FFPROBE_MISSING: "缺少音频校验工具，无法验证下载文件。",
   QISHUI_GENERATE_UNAVAILABLE: "汽水官网没有显示可用的生成按钮；请核对创作模式、模型、输入内容和页面提示。",
   QISHUI_GENERATE_BUTTON_OBSCURED: "汽水生成按钮滚动到视口后，按钮内部仍未找到安全点击位置；可能被页面浮层遮挡。本次未提交，请关闭遮挡内容后重试。",
   QISHUI_GENERATE_BUTTON_NOT_ACTIONABLE: "汽水生成按钮可见，但页面变化期间未能通过安全点击检查；可能有悬停动画、位置变化或浮层拦截。本次未提交，请查看失败截图后重试。",
@@ -225,6 +328,9 @@ export const qishuiStudioCreationErrors = {
   QISHUI_GENERATION_START_UNCONFIRMED: "汽水生成操作后，页面未确认出现生成中状态或失败提示。请在官网核对原任务，不要重复提交。",
   QISHUI_GENERATION_ALREADY_RUNNING: "汽水账号当时已有歌曲正在生成，本轮尚未提交。",
   QISHUI_GENERATION_WAITING_EXISTING: "正在等待汽水账号已有歌曲生成结束",
+  QISHUI_STUDIO_WAITING_ACCOUNT: "正在等待同账号的歌曲列表或工程文件可用",
+  QISHUI_GENERATION_WAITING_IDENTITY: "浏览器已打开，等待同账号共享歌曲列表或工程清理就绪",
+  QISHUI_RELEASE_WAITING_ACCOUNT: "本轮歌曲已生成，等待同账号的发布流程可用",
   QISHUI_GENERATION_EXISTING_TIMEOUT: "等待汽水账号已有歌曲生成结束超时，本轮尚未提交。请查看官网生成进度。",
   QISHUI_GENERATION_REFRESHING: "汽水明确拒绝了本轮创作，正在刷新创作页",
   QISHUI_GENERATION_RETRY_REFRESH_FAILED: "汽水明确拒绝了本轮创作。创作页刷新失败，画布重跑已暂停。",
@@ -247,9 +353,10 @@ export const qishuiStudioCreationErrors = {
   QISHUI_STUDIO_LYRICS_UNVERIFIED: "未能确认汽水官网已写入完整的歌词",
   QISHUI_STUDIO_STYLE_UNVERIFIED: "未能确认汽水官网已写入完整的风格描述",
   QISHUI_STUDIO_VOICE_UNVERIFIED: "未能确认汽水官网已选中配置的人声性别",
-  QISHUI_EXPORT_DIALOG_OPEN_TIMEOUT: "点击导出后，汽水页面没有出现弹窗；请检查页面响应并查看失败截图。",
+  QISHUI_AI_EXPORT_DIALOG_UNAVAILABLE: "歌曲已生成，但执行器未识别导出设置窗口。请查看本次官网窗口或失败截图。",
+  QISHUI_EXPORT_DIALOG_OPEN_TIMEOUT: "点击编辑器的发布按钮后，未识别到本次导出设置窗口。请查看官网窗口或失败截图。",
   QISHUI_EXPORT_DIALOG_AMBIGUOUS: "汽水页面出现多个弹窗，无法确认哪个是本次导出窗口；请关闭多余弹窗后重试。",
-  QISHUI_EXPORT_DIALOG_CONTENT_UNAVAILABLE: "弹窗已打开，但没有识别到汽水导出窗口结构；官网页面可能已更新。",
+  QISHUI_EXPORT_DIALOG_CONTENT_UNAVAILABLE: "导出窗口已打开，但设置仍未就绪。请查看步骤日志中的具体控件。",
   QISHUI_EXPORT_DIALOG_TITLE_UNAVAILABLE: "导出窗口已识别，但未找到“导出”标题；请查看失败截图确认页面变化。",
   QISHUI_EXPORT_SONG_NAME_FIELD_UNAVAILABLE: "导出窗口已打开，但没有找到歌曲名输入框；请查看失败截图确认页面变化。",
   QISHUI_EXPORT_CONFIRM_BUTTON_UNAVAILABLE: "导出设置已填写，但未找到确认导出按钮；请查看失败截图确认页面变化。",
@@ -259,58 +366,107 @@ export const qishuiStudioCreationErrors = {
   QISHUI_EXPORT_STYLE_GROUP_UNAVAILABLE: "已找到母带风格区域，但没有找到风格单选组；官网控件结构可能已变化。",
   QISHUI_EXPORT_STYLE_OPTION_UNAVAILABLE: "母带风格单选组已显示，但所选风格选项不可用；请确认该导出模式支持此风格。",
   QISHUI_EXPORT_STYLE_SELECTION_UNVERIFIED: "已点击所选母带风格，但官网没有确认其已选中；请查看失败截图后重试。",
-  QISHUI_EXPORT_PREPARATION_NOT_STARTED: "多次确认导出后，官网仍未显示导出进度或成功消息；系统已自动重试 3 次，请检查汽水窗口。",
+  QISHUI_EXPORT_PREPARATION_NOT_STARTED: "已点击导出，但官网仍未显示进度或成功回执；请在官网核对结果，勿重新生成歌曲。",
+  QISHUI_EXPORT_RESULT_TIMEOUT: `已等待导出 ${qishuiExportResultWaitMinutes} 分钟，弹窗仍未出现“下载作品”。请在官网核对本次导出结果。`,
+  QISHUI_EXPORT_CLICK_NOT_ACCEPTED: "已点击导出两次，但未观察到提交请求或页面变化；请检查汽水窗口，勿重新生成歌曲。",
   QISHUI_EXPORT_PREPARATION_TIMEOUT: "多次确认导出后，汽水仍未结束“导出准备中”；系统已自动重试 3 次，请检查汽水窗口。",
   QISHUI_EXPORT_REPLY_TIMEOUT: "汽水多次未返回导出成功消息；系统已自动重试 3 次，请检查官网窗口和执行截图。",
   QISHUI_EXPORT_CARD_UNAVAILABLE: "汽水多次返回导出消息但没有出现作品下载卡片；系统已自动重试 3 次，请检查页面。",
-  QISHUI_EXPORT_FAILED_CARD: "汽水明确返回“导出失败，请重试”；系统已重新提交导出，最多重试 3 次。",
+  QISHUI_EXPORT_RETRY_BUTTON_UNAVAILABLE: "官网显示导出失败或中断，但当前作品的重试按钮未出现、不可点击或无法唯一确认。",
+  QISHUI_EXPORT_RETRY_EXHAUSTED: "已重试导出 3 次，官网仍显示失败。请在官网检查当前作品。",
+  QISHUI_EXPORT_RETRY_UNCONFIRMED: "已点击「重试导出」，等待结束时官网仍显示原失败状态。请核对本次导出。",
+  QISHUI_EXPORT_FAILED_CARD: "汽水明确返回“导出失败，请重试”。请在官网核对本次导出。",
   QISHUI_EXPORT_CARD_TITLE_MISMATCH: "汽水返回的作品卡片歌名与本次导出歌名不一致；为避免下载错误作品，流程已停止。",
+  QISHUI_EXPORT_CARD_AMBIGUOUS: "找到多张符合本次导出的作品卡片，请在官网核对。",
+  QISHUI_EDITOR_ISSUE_CARD_UNAVAILABLE: "导出弹窗已关闭，但未找到本次导出的作品卡片。",
+  QISHUI_EDITOR_ISSUE_MENU_UNAVAILABLE: "作品已导出，但未能打开本次作品的「更多操作」菜单。请在官网核对发行入口。",
+  QISHUI_AI_RELEASE_LINK_AMBIGUOUS: "AI 回复出现多个发行链接，请在官网核对本次作品。",
+  QISHUI_AI_RELEASE_LINK_UNVERIFIED: "点击“发行歌曲”后，未从本次 AI 回复核实该作品的发行链接。",
+  QISHUI_AI_RELEASE_ENTRY_UNAVAILABLE: "未能从本次导出作品的更多菜单找到“发行歌曲”。",
   QISHUI_EXPORT_DOWNLOAD_UNAVAILABLE: "已找到本次歌曲的作品卡片，但其中没有出现 aria-label 为“下载作品”的下载按钮；汽水页面控件可能已变化。",
   QISHUI_EXPORT_CONVERSATION_UNAVAILABLE: "汽水创作页没有唯一的活动对话区域，无法安全确认本次导出消息；请检查页面布局是否变化。",
   QISHUI_EXPORT_DOWNLOAD_BUTTON_BLOCKED: "已找到工程文件导出卡片的下载按钮，但按钮被遮挡或页面布局变化，无法确认安全点击位置；请查看失败截图。",
   QISHUI_EXPORT_DOWNLOAD_CLICK_FAILED: "已找到工程文件导出卡片的下载按钮，但浏览器未能完成点击；页面可能正在变化或按钮被拦截，请查看失败截图。",
   QISHUI_EXPORT_DOWNLOAD_TIMEOUT: "已点击汽水的下载作品，但 15 分钟内浏览器没有交付音频文件。",
+  QISHUI_EXPORT_DOWNLOAD_INTERRUPTED: "官网已导出，本次浏览器下载被中断。",
+  QISHUI_EXPORT_DOWNLOAD_EMPTY: "官网已导出，但浏览器收到的文件为空。",
+  QISHUI_EXPORT_DOWNLOAD_RETRY_EXHAUSTED: "官网已导出，同一作品下载三次后仍未收到完整音频。",
+  QISHUI_EXPORT_DOWNLOAD_SAVE_FAILED: "音频已接收，但无法保存到本机临时目录。",
+  QISHUI_EXPORT_DOWNLOAD_PAGE_CLOSED: "接收音频前，官网导出窗口已关闭。",
   QISHUI_EXPORT_RETURN_TO_CREATE_FAILED: "第一首已下载，但返回汽水创作页时页面导航失败；第二首尚未开始导出，请检查窗口后再继续。",
   QISHUI_EXPORT_SECOND_CANDIDATE_UNAVAILABLE: "已返回汽水创作页，但 2 分钟内没有重新加载出第二首候选歌曲；第二首尚未导出。",
   QISHUI_EXPORT_ARCHIVE_FIRST_FAILED: "两首候选的下载流程已完成，但第一首写入本地发布目录失败；请检查下载目录和磁盘空间。",
   QISHUI_EXPORT_ARCHIVE_SECOND_FAILED: "两首候选的下载流程已完成，但第二首写入本地发布目录失败；请检查下载目录和磁盘空间。",
   QISHUI_EXPORT_CHECKPOINT_FAILED: "两首歌曲已保存；执行记录同步未完成，请刷新计划详情核对状态。",
   QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT: "已点击候选歌曲，但 5 分钟内没有出现“编辑器”入口；请检查汽水页面是否完成歌曲选择。",
+  QISHUI_CLASSIC_SPLIT_TIMEOUT: "音轨分离在刷新重试 3 次后仍未完成；已保留生成歌曲，请在官网核对编辑器状态。",
+  QISHUI_CLASSIC_SPLIT_CANDIDATE_UNAVAILABLE: "刷新后未能重新定位本次候选歌曲，已停止以避免处理其他作品。",
+  QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE: "本次歌曲的编辑器或音轨尚未就绪，已停止音轨分离；请查看失败截图。",
+  QISHUI_AI_SOURCE_TRACK_AMBIGUOUS: "编辑器中未找到唯一的原音轨，已停止音轨分离。",
+  QISHUI_AI_TRACK_CANVAS_AMBIGUOUS: "编辑器中未找到唯一可见的波形区域，已停止音轨分离。",
+  QISHUI_AI_SPLIT_MENU_UNAVAILABLE: "右键波形后未找到“音轨分离”菜单，请检查编辑器。",
+  QISHUI_AI_SPLIT_TWO_TRACKS_UNAVAILABLE: "音轨分离菜单中未找到“2轨”选项，请检查编辑器。",
+  QISHUI_AI_SPLIT_TWO_TRACKS_NOT_ACCEPTED: "已点击“2轨”，但菜单未关闭且未开始分离；请检查编辑器和失败截图。",
+  QISHUI_AI_SONG_PAIR_TIMEOUT: "已等待 AI 写歌 10 分钟，仍未确认两首歌曲生成完成。请在汽水官网核对本次对话。",
+  QISHUI_AI_SONG_REFRESH_EXHAUSTED: "汽水在 3 次重试后仍返回生成失败。请查看本次对话中的平台提示。",
+  QISHUI_AI_SONG_REFRESH_UNCONFIRMED: "旧版未确认重试是否开始。请在汽水官网核对本次对话的最新歌曲卡片。",
 };
 
 export const qishuiStudioStepLabels: Record<string, string> = {
   "ai-preparing": "正在配置 AI 写歌模型和素材",
-  "ai-generating": "AI 正在创作并生成两首歌曲",
+  "ai-conversation-ready": "两首歌已生成，汽水对话地址已准备好",
+  "ai-generating": "AI 正在创作并生成两首歌曲（最多等待 10 分钟）",
   "ai-exporting-first": "正在编辑并导出第一首歌曲",
   "ai-exporting-second": "正在编辑并导出第二首歌曲",
+  "exporting-for-release": "正在编辑作品并获取汽水发布链接",
   "ai-release-link-ready": "汽水发布入口已准备好",
+  "project-link-ready": "歌曲已导出 · 工程跳转链接已就绪",
+  "export-reading-project-link": "已确认导出完成，正在读取工程导航链接",
   "cleaning-projects": "正在清理工程文件中的「新项目」",
   "opening-studio": "正在打开汽水创作台",
+  "waiting-account": "正在等待同一妙响账号空闲",
   "filling-creation": "正在设置创作参数",
   generating: "正在等待两首候选歌曲",
   "waiting-existing-generation": "正在等待汽水账号已有歌曲生成结束",
+  "waiting-generation-identity": "浏览器已打开，等待同账号共享歌曲列表或工程清理就绪",
   "refreshing-after-rejection": "汽水明确拒绝了本轮创作，正在刷新创作页",
   "candidate-ready": "已生成候选歌曲，等待汽水发行模块继续",
+  "classic-instrumental-ready": "纯音乐已生成 · 可发行全曲",
   "exporting-first": "正在导出并下载第一首候选歌曲",
   "exporting-second": "正在导出并下载第二首候选歌曲",
   "archiving-first": "第一首已下载，正在保存到本地发布目录",
   "returning-to-create": "第一首已保存，正在返回汽水创作页准备下载第二首",
   "archiving-second": "第二首已下载，正在保存到本地发布目录",
   "export-opening-dialog": "正在打开汽水导出设置",
+  "editor-splitting-tracks": "正在分离人声与伴奏（最多等待 10 分钟）",
+  "editor-split-refresh-1": "音轨分离超时，刷新编辑器并重试 1/3",
+  "editor-split-refresh-2": "音轨分离超时，刷新编辑器并重试 2/3",
+  "editor-split-refresh-3": "音轨分离超时，刷新编辑器并重试 3/3",
+  "editor-splitting-retry-1": "正在重新分离音轨 1/3",
+  "editor-splitting-retry-2": "正在重新分离音轨 2/3",
+  "editor-splitting-retry-3": "正在重新分离音轨 3/3",
   "export-filling-settings": "正在填写歌名、导出模式和母带风格",
   "export-confirming": "正在向汽水确认导出设置",
+  "export-requesting-release-link": "已确认导出完成，正在获取汽水发行链接",
   "export-waiting-preparation": "已点击确认导出，正在等待汽水开始准备（最长等待 60 秒）",
   "export-preparing": "汽水已接收导出，正在准备音频（最长等待 5 分钟）",
   "export-waiting-reply": "导出准备结束，正在等待汽水返回下载卡片（最长等待 5 分钟）",
+  "export-waiting-result": `已点击导出，正在等待“下载作品”出现（最长等待 ${qishuiExportResultWaitMinutes} 分钟）`,
+  "export-in-progress": `汽水正在导出，等待“下载作品”出现（自点击起最长等待 ${qishuiExportResultWaitMinutes} 分钟）`,
   "export-downloading": "汽水下载卡片已出现，正在接收音频文件（最长等待 15 分钟）",
-  "export-retrying-1": "汽水导出未成功，正在重新提交（重试 1/3）",
-  "export-retrying-2": "汽水导出未成功，正在重新提交（重试 2/3）",
-  "export-retrying-3": "汽水导出未成功，正在重新提交（重试 3/3）",
+  "export-download-retrying-1": "音频传输中断，正在重新下载本次作品（第 2 次）",
+  "export-download-retrying-2": "音频传输中断，正在重新下载本次作品（第 3 次）",
+  "export-retrying-1": "汽水导出未成功，正在点击本次导出的重试按钮（1/3）",
+  "export-retrying-2": "汽水导出未成功，正在点击本次导出的重试按钮（2/3）",
+  "export-retrying-3": "汽水导出未成功，正在点击本次导出的重试按钮（3/3）",
   "export-complete": "两首候选歌曲已导出并保存到发布目录",
   "opening-release": "正在打开全曲发行",
   "waiting-release-data": "正在等待完整版音频和抖音音频片段加载",
   "opening-release-settings": "正在确认汽水发布设置已打开",
   "filling-release": "正在填写发行选项",
+  "filling-release-lyrics": "正在填写本首歌曲的歌词",
+  "generating-release-cover": "正在用歌词生成汽水封面",
+  "waiting-release-cover": "正在等待新封面上传完成",
   "waiting-authorization": "正在等待官网弹出歌曲授权确认",
   "reviewing-authorization": "等待确认歌曲授权",
   "submitting-release": "正在提交授权",

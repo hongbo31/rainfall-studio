@@ -1,0 +1,129 @@
+name: Publish Windows preview.31
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-preview31.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.12.0-preview.31
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: release-support
+
+      - name: Build and verify Windows installer and update feed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = (git rev-parse HEAD).Trim()
+          $manifest = Get-Content package.json -Raw | ConvertFrom-Json
+          if ($manifest.version -cne '0.12.0-preview.31') { throw "Unexpected app version: $($manifest.version)" }
+          git switch -c release-preview31
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to prepare a local source branch.' }
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'rainfall-studio-build'
+          $apkSource = Join-Path $env:GITHUB_WORKSPACE 'release-support/.github/release-assets'
+          $apkDirectory = Join-Path $buildRoot 'android-sms'
+          New-Item -ItemType Directory -Path $apkDirectory -Force | Out-Null
+          foreach ($name in @('Rainfall-SMS.apk', 'Rainfall-SMS.apk.sha256')) {
+            Copy-Item -LiteralPath (Join-Path $apkSource $name) -Destination (Join-Path $apkDirectory $name)
+          }
+          $apk = Join-Path $apkDirectory 'Rainfall-SMS.apk'
+          $expectedApkHash = ((Get-Content -LiteralPath "$apk.sha256" -Raw).Trim() -split '\s+')[0]
+          if ($expectedApkHash -cne '3010cb8d7a140d0beef7e60ef25a7142935979850de4787887d97e2c5cc609a2' -or
+              (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash -ine $expectedApkHash) {
+            throw 'Release-support APK checksum mismatch.'
+          }
+          $output = Join-Path $buildRoot 'release-preview31'
+          & .\Build-Latest.ps1 -Local -Installer -DeferCleanup -BuildRoot $buildRoot -OutputDirectory $output
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Build-Latest.ps1 failed: $LASTEXITCODE" }
+          $setup = @(Get-ChildItem -LiteralPath $output -File -Filter '*-Setup.exe')
+          $feedDirectory = @(Get-ChildItem -LiteralPath (Join-Path $output 'update-feed') -Directory)
+          if ($setup.Count -ne 1 -or $feedDirectory.Count -ne 1) { throw 'Expected one installer and one update feed.' }
+          $feed = $feedDirectory[0].FullName
+          $full = @(Get-ChildItem -LiteralPath $feed -File -Filter '*-full.nupkg')
+          $delta = @(Get-ChildItem -LiteralPath $feed -File -Filter '*-delta.nupkg')
+          $indexPath = Join-Path $feed 'rainfall-update-delta.json'
+          if ($full.Count -ne 1 -or $delta.Count -ne 1 -or !(Test-Path -LiteralPath $indexPath -PathType Leaf)) {
+            throw 'Expected complete and differential update packages and the delta index.'
+          }
+          $releaseEntry = (Get-Content -LiteralPath (Join-Path $feed 'RELEASES') -Raw).Trim() -split '\s+'
+          if ($releaseEntry.Count -ne 3 -or $releaseEntry[1] -cne $full[0].Name -or
+              [long]$releaseEntry[2] -ne $full[0].Length) { throw 'RELEASES does not identify the complete update package.' }
+          $index = Get-Content -LiteralPath $indexPath -Raw | ConvertFrom-Json
+          $deltaHash = (Get-FileHash -LiteralPath $delta[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($index.schemaVersion -ne 1 -or $index.baseVersion -cne '0.12.0-preview.30' -or
+              $index.targetVersion -cne '0.12.0-preview.31' -or
+              $index.full.name -cne $full[0].Name -or $index.full.size -ne $full[0].Length -or
+              $index.full.sha1 -ine $releaseEntry[0] -or
+              $index.delta.name -cne $delta[0].Name -or $index.delta.size -ne $delta[0].Length -or
+              $index.delta.sha256 -cne $deltaHash -or $delta[0].Length -ge $full[0].Length) {
+            throw 'Differential update index or package verification failed.'
+          }
+          $indexHash = (Get-FileHash -LiteralPath $indexPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$($delta[0].FullName).sha256", "$deltaHash  $($delta[0].Name)$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText("$indexPath.sha256", "$indexHash  rainfall-update-delta.json$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
+          $assets = @(
+            $setup[0].FullName, "$($setup[0].FullName).sha256",
+            $full[0].FullName, "$($full[0].FullName).sha256",
+            (Join-Path $feed 'RELEASES'), (Join-Path $feed 'RELEASES.sha256'),
+            $delta[0].FullName, "$($delta[0].FullName).sha256",
+            $indexPath, "$indexPath.sha256"
+          )
+          foreach ($asset in $assets) {
+            if (!(Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -le 0) {
+              throw "Missing release asset: $asset"
+            }
+          }
+          $assets | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'rainfall-release-assets.txt') -Encoding utf8
+
+      - name: Upload verified assets to a draft Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v0.12.0-preview.31'
+          $source = (git rev-parse HEAD).Trim()
+          $notes = Join-Path $env:RUNNER_TEMP 'rainfall-release-notes.md'
+          $notesContent = @'
+          ## 本次优化
+
+          - **妙响创作与导出**：改善 AI 写歌与经典创作的表单回读、导出和结果接续；同账号不同计划使用隔离会话；作品导出、封面和高光片段遇到明确失败时按次数限制重试，并保留已识别的作品和执行状态。
+          - **妙响与汽水发行衔接**：可从已保存的妙响对话/工程继续到汽水发行，按当前工程核对作品；完善歌词、封面、授权确认和审核回执的接续。
+          - **苏诺 WAV 下载恢复**：官网明确超时后可在同账号新标签页核对原曲，只补取缺失版本，避免重新生成歌曲。
+          - **咪咕音乐自动化**：改善登录状态、作品管理页和上传资料弹窗的页面识别与接续。
+          - **任务中心与计划中心**：统一展示工作流步骤执行记录，并改进计划排队状态和等待原因。
+          - **客户端更新**：提供 preview.30 → preview.31 的差分更新包与完整包。客户端可在「配置中心 → 客户端更新」点击「检查更新」获取新版；差分不可用时可使用完整更新包。
+
+          浏览器版与 Windows 客户端共用本次源码。源码检查、Windows 隔离打包和更新资产核验记录见仓库 `handoff/2026-12-13-preview31-release.md`。本次不执行真实平台生成/发布流程，也不启动可见客户端验证更新点击。
+
+          构建源码：__SOURCE_COMMIT__。
+          '@
+          [IO.File]::WriteAllText($notes, $notesContent.Replace('__SOURCE_COMMIT__', $source), [Text.UTF8Encoding]::new($false))
+          gh release create $tag --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title 'Rainfall Studio 0.12.0-preview.31 Windows x64' --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to create the draft Release.' }
+          $assets = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'rainfall-release-assets.txt')
+          foreach ($asset in $assets) {
+            gh release upload $tag $asset --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw "Unable to upload: $asset" }
+          }
+          $remote = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets | ConvertFrom-Json
+          $expected = @($assets | ForEach-Object { [IO.Path]::GetFileName($_) })
+          foreach ($name in $expected) {
+            if (@($remote.assets | Where-Object name -CEQ $name).Count -ne 1) { throw "Release asset missing: $name" }
+          }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the verified Release.' }

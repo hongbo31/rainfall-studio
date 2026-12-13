@@ -58,7 +58,9 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
       : node.available ? "当前工作区支持本地材料预检" : "自动上传待接入 · 可执行本地材料预检"}</p>}
     {handler === "migu" ? account && <MiguAutomation key={account.id} accountId={account.id} onBusy={setUploading} />
       : handler === "qishui" ? <>
-        <QishuiStudioAutomation mode="release" onBusy={setUploading} />
+        <QishuiStudioAutomation mode="release" releaseAccountId={account?.id}
+          onReleaseAccountChange={id => setAccountId(accounts.some(account => account.id === id) ? id : "")}
+          onBusy={setUploading} />
         {account && <details className="qishui-existing-publication"><summary>发布已有作品</summary><QishuiPublisher accountId={account.id} /></details>}
       </>
       : handler === "fanqie" ? account && <FanqieDownloadUpload key={account.id} accountId={account.id}

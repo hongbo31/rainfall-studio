@@ -76,6 +76,7 @@ import {AccountWorkWindowSchema, PlatformAccountIdSchema, type PlatformAccount} 
 import {createPlanFanqiePublisher} from './fanqie/plan-publisher';
 import {createPlanFanqieDirectoryPublisher} from './fanqie/plan-directory-publisher';
 import {createPlanPuleRunner} from './plan-pule';
+import {importPlanBrowserSteps} from './plan-browser-step-import';
 import {createUnifiedPublishBroker,createTmeAiTransportProvider} from './tme/unified-publish';
 import {externalReceiptBarrier,persistExternalReceiptBarrier,persistExternalReceiptStop} from './tme/external-receipt-barrier';
 import {installNativeDiagnostics} from './native-diagnostics';
@@ -85,6 +86,7 @@ import type {AppUpdateStatus} from '../shared/app-update';
 import {cleanupExpiredDiagnostics} from './diagnostic-retention';
 import { createAutomationBrowserSettings } from './automation-browser-settings';
 import { automationScreenshotFile, captureAutomationFailure, listAutomationFailures, readAutomationFailureHistory } from './automation-diagnostics';
+import { browserStepQuery, markBrowserStage, readBrowserStepLogs, recordBrowserStep, traceBrowserOperation, withBrowserStepLog } from './browser-step-log';
 import {cleanupExpiredCrashReports} from './runtime-artifact-retention';
 import {sweepPreparedRetention} from './fanqie/prepared-retention';
 import {schedulePreparedRetention} from './fanqie/prepared-retention-schedule';
@@ -101,12 +103,13 @@ import {platformImageFailure} from '../shared/platform-image';
 import {pathToFileURL} from 'node:url';
 import {offlineAcceptanceEnabled,offlineAcceptanceInvocationAllowed,offlineAudioSelectionScope,offlineBackupExportDestination,offlineBackupRestoreScope,offlineConfiguredExportRoot,offlineLyricPreviewWorkId,offlineMaterialsExportBatchId,offlinePlanDetailRunId,offlinePlanMaterialItemId,offlineTaskControlIds,offlineWorkAssetSelectionScope,offlineWorkAudioExportScope} from '../shared/offline-acceptance';
 import {startPublishWorkbench,type WorkbenchRequest} from './publish-workbench';
-import {qishuiPublishUrl,QishuiReleaseSchema} from '../shared/qishui';
+import {QishuiStudioJumpUrlSchema,qishuiPublishUrl,QishuiReleaseSchema} from '../shared/qishui';
 import {QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptSchema} from '../shared/qishui';
 import {PlanWorkflowQishuiSubmittedSchema,type PlanWorkflowQishuiJob} from '../shared/plan-workflow-publication';
 import {QishuiFlow} from './qishui-flow';
-import { QishuiStudio, type QishuiPlanExecution } from "./qishui-studio";
-import { qishuiStudioSchemas, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
+import { QishuiStudio, type OpenQishuiStudioRelease, type QishuiPlanExecution } from "./qishui-studio";
+import { qishuiStudioSchemas, resolveQishuiPlanStyle,
+  type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 import type { PlanCenterRun } from "../shared/plan-center";
 import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
 const offlineAcceptance=offlineAcceptanceEnabled();
@@ -310,6 +313,7 @@ const apiCredentials = new ApiCredentials({
   },
 });
 const generatePlatformImage = createPlatformImageGenerator({
+  stepLogRoot: root,
   rpc,
   credentials: apiCredentials,
   captureWorkspace: () => {
@@ -332,11 +336,13 @@ const accountIdentity=createAccountIdentityBroker({session:tmeAiCloud,rpc:(metho
 const automationBrowsers = createAutomationBrowserSettings(root);
 const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get);
 const doubaoRunner = new DoubaoLyricRunner({
+  stepLogRoot: root,
   available: () => mode === "production" && !offlineAcceptance && !switching && !closing,
   generation: () => coreGeneration, rpc,
   withChat: (accountId, mode, signal, run) => accountBrowsers.withDoubaoChat(accountId, mode, signal, run),
 });
 const miguPublication = new MiguPublication({
+  stepLogRoot: root,
   stateDirectory: path.join(root, "production", "migu-publication"),
   recordUploadHistory: async receipt => {
     const result = await rpc("internal.migu.recordUploadHistory", receipt);
@@ -440,7 +446,15 @@ const qishuiFlow = new QishuiFlow(root);
 const qishuiStudio = new QishuiStudio(root, async checkpoint => {
   const result = await rpc("internal.qishui.studio.checkpoint", checkpoint);
   if (!result.ok) throw Error(result.error.code);
-});
+}, async accountId => {
+  const result = await rpc("internal.qishui.studio.linkedProjectIds", { accountId });
+  if (!result.ok) throw Error(result.error.code);
+  return z.array(z.string()).parse(result.value);
+}, async failure => {
+  qishuiStudioWorkspaceGuard()();
+  const result = await rpc("internal.qishui.studio.releaseFailure", failure);
+  if (!result.ok) throw Error(result.error.code);
+}, (accountId, context, planRunId) => accountBrowsers.closeIdleQishuiStudio(accountId, context, planRunId));
 
 function qishuiStudioWorkspaceGuard() {
   const generation = coreGeneration;
@@ -459,12 +473,39 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
   guard();
   if (!["qishui", "miaoxiang"].includes(account.provider) || settings.accountId !== accountId) throw Error("QISHUI_ACCOUNT_REQUIRED");
   const browserMode = automationBrowsers.get();
-  const current = qishuiStudio.status(accountId);
+  const openStudio = (check: () => void) => accountBrowsers.openQishuiStudio(account, check, browserMode, undefined, plan?.runId);
+  const releaseSource = plan?.releaseSource;
+  const classicInstrumental = input.writingMode !== "ai" && settings.songType === "instrumental";
+  if (!classicInstrumental && releaseSource && "value" in releaseSource &&
+      !QishuiStudioJumpUrlSchema.safeParse(releaseSource.value.trim()).success)
+    throw Error("QISHUI_RELEASE_LINK_INVALID");
+  const continueJumpRelease = async (source: QishuiStudioRun) => {
+    if (!releaseSource || !["classic-instrumental-ready", "project-link-ready", "ai-conversation-ready"].includes(source.step) ||
+        source.state !== "completed") return;
+    if (input.publication.platform !== "qishui") throw Error("QISHUI_PUBLICATION_ACCOUNT_REQUIRED");
+    const publicationAccountId = input.publication.accountId ?? accountId;
+    const publisher = publicationAccountId === accountId ? undefined : await browserAccount(publicationAccountId);
+    guard();
+    if (publisher && publisher.provider !== "qishui") throw Error("QISHUI_PUBLICATION_ACCOUNT_REQUIRED");
+    const openRelease: OpenQishuiStudioRelease | undefined = publisher
+      ? (url, check, editor) => accountBrowsers.openQishuiStudioRelease(publisher, url, check, editor, plan?.runId) : undefined;
+    if (source.step === "classic-instrumental-ready")
+      return qishuiStudio.releaseClassicInstrumental(source, settings, guard, openStudio, openRelease, { plan, publicationAccountId });
+    const upstream = { writingMode: input.writingMode, title: source.title,
+      alternateTitle: source.alternateTitle, conversationUrl: source.conversationUrl ?? source.projectUrl,
+      projectUrl: source.projectUrl ?? source.conversationUrl };
+    const url = "value" in releaseSource ? releaseSource.value : upstream[releaseSource.field as keyof typeof upstream];
+    const parsed = QishuiStudioJumpUrlSchema.safeParse(url?.trim());
+    if (!parsed.success) throw Error("QISHUI_RELEASE_LINK_INVALID");
+    return qishuiStudio.releaseConversation(source, parsed.data, settings, guard, openStudio, openRelease,
+      plan, plan?.releaseLyrics, publicationAccountId);
+  };
+  const current = qishuiStudio.status(accountId, requestId);
   if (current?.requestId === requestId) {
     if (plan && current.state === "candidate_ready" && current.title && current.candidateId)
       return qishuiStudio.releaseCandidate(accountId, requestId, { id: current.candidateId, title: current.title },
-        settings, guard, check => accountBrowsers.openQishuiStudio(account, check, browserMode), browserMode, undefined, plan);
-    return current;
+        settings, guard, openStudio, browserMode, undefined, plan);
+    return await continueJumpRelease(current) ?? current;
   }
   const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
   guard();
@@ -473,28 +514,39 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
     if (plan && previous.value.state === "candidate_ready" && previous.value.title && previous.value.candidateId)
       return qishuiStudio.releaseCandidate(accountId, requestId,
         { id: previous.value.candidateId, title: previous.value.title }, settings, guard,
-        check => accountBrowsers.openQishuiStudio(account, check, browserMode), browserMode, undefined, plan);
-    return previous.value;
+        openStudio, browserMode, undefined, plan);
+    return await continueJumpRelease(previous.value) ?? previous.value;
   }
-  return qishuiStudio.start(input, settings, guard,
-    check => accountBrowsers.openQishuiStudio(account, check, browserMode), plan, browserMode, undefined,
+  return qishuiStudio.start(input, settings, guard, openStudio, plan, browserMode, undefined,
     async (file, variant, title, lyrics) => {
       guard();
       if (input.publication.platform === "qishui") throw Error("QISHUI_EXPORT_ARCHIVE_UNAVAILABLE");
-      const archived = await rpc("internal.qishui.studio.archiveExport", { accountId, target: input.publication,
-        variant, title, sourceFile: file, lyrics });
+      const requireCompleteArchive = input.writingMode === "ai";
+      if (requireCompleteArchive && !lyrics.trim()) throw Error("QISHUI_ARCHIVE_LYRICS_REQUIRED");
+      const archiveInput = { accountId, target: input.publication, variant, title, sourceFile: file, lyrics };
+      const archived = requireCompleteArchive ? undefined : await rpc("internal.qishui.studio.archiveExport", archiveInput);
       guard();
-      if (!archived.ok) throw Error(archived.error.code);
+      if (archived && !archived.ok) throw Error(archived.error.code);
       const staticCover = await rpc("internal.qishui.studio.saveStaticCover", {
         accountId, requestId: input.requestId, target: input.publication, variant, title,
+        ...(requireCompleteArchive ? { prepareOnly: true } : {}),
       });
       guard();
       if (!staticCover.ok) throw Error(staticCover.error.code);
-      if (input.coverImage) {
+      let coverBase64: string | undefined;
+      if (requireCompleteArchive && staticCover.value !== null) {
+        if (typeof staticCover.value?.base64 !== "string" || !staticCover.value.base64)
+          throw Error("QISHUI_ARCHIVE_COVER_REQUIRED");
+        coverBase64 = staticCover.value.base64;
+      }
+      const generateCover = requireCompleteArchive ? staticCover.value === null : Array.isArray(staticCover.value) && !staticCover.value.length;
+      if (requireCompleteArchive && generateCover && !input.coverImage) throw Error("QISHUI_ARCHIVE_COVER_PROFILE_REQUIRED");
+      if (generateCover && input.coverImage) {
         try {
+          const style = (input.aiSong?.inspiration || input.style || input.inspiration).trim().slice(0, 600);
           const coverInput = qishuiStudioSchemas["qishui.studio.cover.generate"].parse({ accountId,
             requestId: input.requestId, target: input.publication, title, variant, image: input.coverImage,
-            prompt: `生成适合${input.publication.platform === "migu" ? "咪咕音乐" : "番茄音乐"}发布的正方形封面。歌曲名：${title}。风格：${(input.style || input.inspiration).trim()}。画面不要文字、标志或水印。` });
+            prompt: `生成适合${input.publication.platform === "migu" ? "咪咕音乐" : "番茄音乐"}发布的正方形封面。歌曲名：${title}。风格：${style}。画面不要文字、标志或水印。` });
           const readScope = async () => {
             guard();
             const result = await rpc("internal.qishui.studio.coverScope", coverInput);
@@ -510,9 +562,13 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
           guard();
           const cover = await resizeCover(bytes, scope.resolution, "jpeg");
           guard();
-          const saved = await rpc("internal.qishui.studio.saveCover", { ...coverInput, base64: cover.toString("base64") });
-          guard();
-          if (!saved.ok) throw Error(saved.error?.code ?? "DOWNLOAD_WRITE_FAILED");
+          const base64 = cover.toString("base64");
+          if (requireCompleteArchive) coverBase64 = base64;
+          else {
+            const saved = await rpc("internal.qishui.studio.saveCover", { ...coverInput, base64 });
+            guard();
+            if (!saved.ok) throw Error(saved.error?.code ?? "DOWNLOAD_WRITE_FAILED");
+          }
         } catch (error) {
           // Audio and lyrics are already archived. Keep the music generation successful
           // when its optional cover fails, but still surface the cover issue to the user.
@@ -520,10 +576,16 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
           const code = error instanceof Error ? error.message.trim() : "";
           const coverWarning = error instanceof z.ZodError ? "QISHUI_COVER_CONFIGURATION_INVALID"
             : /^[A-Z][A-Z0-9_]{1,100}$/u.test(code) ? code : "QISHUI_COVER_STEP_FAILED";
-          return { archive: archived.value, coverWarning };
+          if (requireCompleteArchive) throw Error(coverWarning);
+          return { archive: archived?.value, coverWarning };
         }
       }
-      return archived.value;
+      if (!requireCompleteArchive) return archived?.value;
+      if (!coverBase64) throw Error("QISHUI_ARCHIVE_COVER_REQUIRED");
+      const completed = await rpc("internal.qishui.studio.archiveExport", { ...archiveInput, coverBase64, strictRequestId: requestId });
+      guard();
+      if (!completed.ok) throw Error(completed.error.code);
+      return completed.value;
     });
 }
 
@@ -533,6 +595,13 @@ async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResu
     method === "qishui.studio.generated.list") return rpc(method, raw);
   const guard = qishuiStudioWorkspaceGuard();
   guard();
+  if (method === "qishui.studio.releaseFailures") {
+    const evidence = (await listAutomationFailures(root, undefined, undefined, "qishui")).filter(row => row.runId && row.code)
+      .map(row => ({ requestId: row.runId, at: row.at, step: row.step, reason: row.code,
+        screenshotId: row.hasScreenshot ? row.id : undefined }));
+    guard();
+    return rpc("internal.qishui.studio.releaseFailures", evidence);
+  }
   const { accountId } = qishuiStudioSchemas["qishui.studio.status"].parse({ accountId: (raw as { accountId: string }).accountId });
   const account = await browserAccount(accountId);
   guard();
@@ -540,7 +609,7 @@ async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResu
   switch (method) {
     case "qishui.studio.status": {
       const { requestId } = qishuiStudioSchemas[method].parse(raw);
-      const current = qishuiStudio.status(accountId);
+      const current = qishuiStudio.status(accountId, requestId);
       if (current && (!requestId || current.requestId === requestId)) return { ok: true, value: current };
       const result = await rpc("internal.qishui.studio.readRun", { accountId, ...(requestId ? { requestId } : {}) });
       guard();
@@ -557,7 +626,8 @@ async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResu
         const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
         guard();
         if (!previous.ok || !previous.value) throw error;
-        const page = await accountBrowsers.openQishuiStudio(account, guard, "visible");
+        const page = await accountBrowsers.openQishuiStudio(account, guard, "visible",
+          previous.value.projectUrl ?? previous.value.conversationUrl);
         await page.bringToFront();
       }
       return { ok: true, value: null };
@@ -566,7 +636,7 @@ async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResu
       return { ok: true, value: qishuiStudio.authorize(accountId, qishuiStudioSchemas[method].parse(raw).requestId) };
     case "qishui.studio.cover.generate": {
       const input = qishuiStudioSchemas[method].parse(raw);
-      const current = qishuiStudio.status(accountId);
+      const current = qishuiStudio.status(accountId, input.requestId);
       if (!current || current.requestId !== input.requestId || !["candidate_ready", "completed"].includes(current.state))
         throw Error("QISHUI_STUDIO_RUN_CHANGED");
       const readScope = async () => {
@@ -590,9 +660,26 @@ async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResu
       return { ok: true, value: saved.value };
     }
     case "qishui.studio.releaseCandidate": {
-      const { requestId } = qishuiStudioSchemas[method].parse(raw);
+      const { requestId, releaseLyrics, publicationAccountId, confirmAuthorization } = qishuiStudioSchemas[method].parse(raw);
       const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
       guard();
+      if (previous.ok && previous.value?.step === "classic-instrumental-ready") {
+        if (!publicationAccountId) throw Error("QISHUI_PUBLICATION_ACCOUNT_REQUIRED");
+        const publisher = await browserAccount(publicationAccountId);
+        guard();
+        if (publisher.provider !== "qishui") throw Error("QISHUI_PUBLICATION_ACCOUNT_REQUIRED");
+        const stored = await rpc("qishui.studio.settings", { accountId: publicationAccountId });
+        guard();
+        if (!stored.ok) return stored;
+        if (!stored.value) throw Error("QISHUI_STUDIO_SETTINGS_REQUIRED");
+        const browserMode = automationBrowsers.get();
+        return { ok: true, value: qishuiStudio.releaseClassicInstrumental(previous.value,
+          { ...stored.value as QishuiStudioSettings, accountId }, guard,
+          check => accountBrowsers.openQishuiStudio(account, check, browserMode),
+          publisher.id === account.id ? undefined
+            : (url, check, editor) => accountBrowsers.openQishuiStudioRelease(publisher, url, check, editor),
+          { publicationAccountId, confirmAuthorization, releaseLyrics }) };
+      }
       if (!previous.ok || !previous.value || previous.value.state !== "candidate_ready" ||
         !previous.value.title || !previous.value.candidateId) throw Error("QISHUI_CANDIDATE_UNAVAILABLE");
       const result = await rpc("qishui.studio.settings", { accountId });
@@ -602,25 +689,59 @@ async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResu
       const browserMode = automationBrowsers.get();
       return { ok: true, value: await qishuiStudio.releaseCandidate(accountId, requestId,
         { id: previous.value.candidateId, title: previous.value.title }, result.value as QishuiStudioSettings,
-        guard, check => accountBrowsers.openQishuiStudio(account, check, browserMode), browserMode) };
+        guard, check => accountBrowsers.openQishuiStudio(account, check, browserMode), browserMode, undefined, undefined,
+        releaseLyrics) };
+    }
+    case "qishui.studio.releaseProject":
+    case "qishui.studio.releaseConversation": {
+      const input = qishuiStudioSchemas[method].parse(raw);
+      const { publicationAccountId } = input;
+      const publisher = await browserAccount(publicationAccountId);
+      guard();
+      if (publisher.provider !== "qishui") throw Error("QISHUI_PUBLICATION_ACCOUNT_REQUIRED");
+      const result = await rpc("qishui.studio.settings", { accountId: publicationAccountId });
+      guard();
+      if (!result.ok) return result;
+      if (!result.value) throw Error("QISHUI_STUDIO_SETTINGS_REQUIRED");
+      const browserMode = automationBrowsers.get();
+      const settings = { ...result.value as QishuiStudioSettings, accountId };
+      const openStudio = (check: () => void) => accountBrowsers.openQishuiStudio(account, check, browserMode);
+      const openRelease: OpenQishuiStudioRelease | undefined = publisher.id === account.id ? undefined : (url, check, editor) =>
+        accountBrowsers.openQishuiStudioRelease(publisher, url, check, editor);
+      if ("projectUrl" in input)
+        return { ok: true, value: qishuiStudio.releaseProject(input, settings, guard, openStudio, openRelease) };
+      const { requestId, conversationUrl, releaseLyrics, confirmAuthorization } = input;
+      const saved = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
+      guard();
+      if (!saved.ok || !saved.value) throw Error("QISHUI_CANDIDATE_UNAVAILABLE");
+      return { ok: true, value: qishuiStudio.releaseConversation(saved.value, conversationUrl, settings, guard,
+        openStudio, openRelease, undefined, releaseLyrics, publicationAccountId, confirmAuthorization) };
     }
     case "qishui.studio.start": {
       const input = qishuiStudioSchemas[method].parse(raw);
-      const result = await rpc("qishui.studio.settings", { accountId });
+      const target = input.publication;
+      const result = await rpc("qishui.studio.settings", { accountId: target.platform === "qishui" ? target.accountId ?? accountId : accountId });
       guard();
       if (!result.ok) return result;
-      const needsStoredSettings = input.publication.platform === "qishui";
-      if (!result.value && needsStoredSettings) throw Error("QISHUI_STUDIO_SETTINGS_REQUIRED");
+      let stored = result.value as QishuiStudioSettings | null;
+      if (target.platform === "qishui" && target.styleTemplateId) {
+        const styles = await rpc("qishui.studio.styles.list", { accountId: target.accountId ?? accountId });
+        guard();
+        if (!styles.ok) return styles;
+        stored = resolveQishuiPlanStyle(styles.value, { styleTemplateId: target.styleTemplateId })?.settings ?? null;
+        if (!stored) throw Error("QISHUI_STYLE_REQUIRED");
+      }
+      if (!stored && target.platform === "qishui") throw Error("QISHUI_STUDIO_SETTINGS_REQUIRED");
       const generationSettings: QishuiStudioSettings = {
-        ...(result.value ? result.value as QishuiStudioSettings : {
-          accountId,
+        ...(stored ?? {
           promptTemplateId: null,
           songType: input.songType ?? "vocal",
           region: "global",
           artistLink: "none",
           voice: input.voice ?? "female",
         }),
-        ...(input.songType ? { songType: input.songType } : {}),
+        accountId,
+        ...(input.songType && !(target.platform === "qishui" && target.styleTemplateId) ? { songType: input.songType } : {}),
         ...(input.voice ? { voice: input.voice } : {}),
       };
       return { ok: true, value: await startQishuiStudio(input, generationSettings, guard) };
@@ -645,7 +766,7 @@ async function startPlanExecution(input: unknown) {
     check();
     const account = await browserAccount(workflow.accountId);
     check();
-    return accountBrowsers.openQishuiStudio(account, check, browserMode);
+    return accountBrowsers.openQishuiStudio(account, check, browserMode, undefined, run.id);
   });
   void pumpQishuiPlans().catch(() => undefined);
   return result;
@@ -659,8 +780,18 @@ async function pumpQishuiPlans() {
     const jobs = await rpc("internal.planWorkflow.qishuiStudioJobs");
     guard();
     if (!jobs.ok) throw Error(jobs.error.code);
-    const plans: Array<Omit<QishuiPlanExecution, "check"> & { input: QishuiStudioInput; settings: QishuiStudioSettings }> = jobs.value;
-    await Promise.allSettled(plans.map(async ({ runId, input, settings, promptEngine }) => {
+    const plans: Array<Omit<QishuiPlanExecution, "check"> & {
+      attemptId: string; input: QishuiStudioInput; settings: QishuiStudioSettings; resume?: QishuiStudioRun;
+    }> = jobs.value;
+    const advance = async (job: typeof plans[number]) => {
+      const { runId, attemptId, input, settings, promptEngine, releaseSource, releaseLyrics } = job;
+      const recordWaiting = async () => {
+        guard();
+        await rpc("internal.planWorkflow.qishuiStudioRecord", { runId, status: {
+          ...job.resume, requestId: input.requestId, state: "running", step: "waiting-account",
+          reason: job.resume ? "QISHUI_RELEASE_WAITING_ACCOUNT" : "QISHUI_STUDIO_WAITING_ACCOUNT",
+        } });
+      };
       const check = async () => {
         guard();
         const result = await rpc("internal.planWorkflow.qishuiStudioCheck", { runId, requestId: input.requestId });
@@ -670,19 +801,30 @@ async function pumpQishuiPlans() {
       await check();
       let status: QishuiStudioRun;
       try {
-        status = await startQishuiStudio(input, settings, guard, { runId, check, promptEngine });
+        status = await startQishuiStudio(input, settings, guard, { runId, check, promptEngine, releaseSource, releaseLyrics });
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
-        if (["QISHUI_STUDIO_BUSY", "QISHUI_STUDIO_STOPPED", "WORKSPACE_CHANGED"].includes(reason)) return;
+        if (reason === "QISHUI_STUDIO_BUSY") return recordWaiting();
+        if (["QISHUI_STUDIO_STOPPED", "WORKSPACE_CHANGED"].includes(reason)) return;
         status = { requestId: input.requestId, state: "failed", step: "opening-studio",
           reason: /^QISHUI_[A-Z0-9_]{1,70}$/u.test(reason) ? reason : "QISHUI_STUDIO_CONTROL_CHANGED" };
       }
+      await importPlanBrowserSteps(rpc, root, attemptId, "qishui", input.requestId).catch(() => undefined);
       guard();
       const { terms: _terms, ...progress } = status;
       const recorded = await rpc("internal.planWorkflow.qishuiStudioRecord", { runId, status: progress });
       guard();
-      if (recorded.ok && recorded.value?.planCompleted === true) await qishuiStudio.closePlanPages(runId);
-    }));
+      if (recorded.ok && recorded.value?.planCompleted === true) {
+        void Promise.allSettled([
+          qishuiStudio.closePlanPages(runId),
+          accountBrowsers.closeQishuiPlanSessions(runId),
+        ]);
+      }
+    };
+    const started = plans.filter(job => job.resume || qishuiStudio.status(job.input.accountId, job.input.requestId));
+    const priority = new Set(started);
+    await Promise.allSettled(started.map(advance));
+    await Promise.allSettled(plans.filter(job => !priority.has(job)).map(advance));
   } finally {
     qishuiPlansPumping = false;
   }
@@ -717,18 +859,18 @@ async function qishuiAction(method:string,raw:unknown){
     input.composer!==scope.credits.composer||input.lyricist!==scope.credits.lyricist||!input.ai))throw Error('WORKFLOW_QISHUI_SCOPE');
   if(input.writingMode==='ai'){
    if(!input.publishUrl)throw Error('QISHUI_AI_PUBLISH_URL_REQUIRED');
-   await accountBrowsers.open(account,input.publishUrl,workspaceGuard,undefined,browserMode);
-   page=await accountBrowsers.qishuiPage(accountId);
+   await accountBrowsers.open(account,input.publishUrl,workspaceGuard,undefined,browserMode,planRunId);
+   page=await accountBrowsers.qishuiPage(accountId,planRunId);
    await guard();
    return {ok:true,value:await qishuiFlow.fillAiUrl(page,input,guard,browserMode)};
   }
   const source=await rpc('internal.qishui.work',input);await guard();
   if(!source.ok)return source;
-  await accountBrowsers.open(account,qishuiPublishUrl,workspaceGuard,source.value.artistId,browserMode);
-  page=await accountBrowsers.qishuiPage(accountId);
+  await accountBrowsers.open(account,qishuiPublishUrl,workspaceGuard,source.value.artistId,browserMode,planRunId);
+  page=await accountBrowsers.qishuiPage(accountId,planRunId);
   return {ok:true,value:await qishuiFlow.fill(page,input,source.value,guard,browserMode)};
  }
- page=await accountBrowsers.qishuiPage(accountId);
+ page=await accountBrowsers.qishuiPage(accountId,planRunId);
  await guard();
  if(browserMode==='visible')await page.bringToFront();
  await guard();
@@ -946,7 +1088,7 @@ async function stopPlanWindows(method:string,input:unknown){
     const stop=(runId:string)=>{
       planPuleRunner.stop(runId);
       planMiguDirectoryPublisher.stop(runId);
-      qishuiStudio.stopPlan(runId);
+      if (qishuiStudio.stopPlan(runId)) void accountBrowsers.closeQishuiPlanSessions(runId).catch(() => undefined);
     };
     if(method==='planCenter.stop')stop(result.value.id);
     else for(const link of result.value.linked)if(link.owned)stop(link.id);
@@ -1036,6 +1178,7 @@ const planAlbums=createPlanAlbumBroker({rpc:(method,input)=>rpc(method,input),av
 },onAppend:()=>unifiedPublish.pump(),reconcileAppend:taskId=>unifiedPublish.reconcile(taskId)});
 const providerText=createProviderTextBroker({credentials:apiCredentials,rpc,available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
 const lyricWriting=createProviderTextBroker({queue:'lyricWriting',credentials:apiCredentials,rpc,
+  stepLogRoot: root,
   available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,
   recordTiming:event=>performanceTelemetry.record('main',event)});
 const materialWorkbench=createMaterialWorkbenchBroker({stagingDirectory:path.join(root,"staging"),credentials:apiCredentials,rpc,available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration,chooseDirectory:()=>showOpenDialog({title:'选择只读素材目录',properties:['openDirectory']})});
@@ -1438,6 +1581,8 @@ function handlers() {
         updater.install();
         return { ok: true, value: null };
       }
+      if (method === "automation.stepLogs")
+        return { ok: true, value: await readBrowserStepLogs(root, browserStepQuery.parse(input)) };
       if (typeof method === "string" && method.startsWith("migu.")) {
         try { return await miguAction(method, validate(method, input)); }
         catch (error) { return { ok: false, error: miguPublicationFailure(error) }; }
@@ -1450,8 +1595,13 @@ function handlers() {
           return { ok: false, error: { code, message: code } };
         }
       }
-      if (typeof method === 'string' && isFanqieWorkIdMethod(method))
-        return fanqieWorkIdAction(method, PlatformAccountIdSchema.parse(input));
+      if (typeof method === 'string' && isFanqieWorkIdMethod(method)) {
+        const parsed = PlatformAccountIdSchema.parse(input);
+        return withBrowserStepLog(root, "fanqie", randomUUID(), async () => {
+          markBrowserStage(method);
+          return fanqieWorkIdAction(method, parsed);
+        });
+      }
       const parsed = validate(method, input);
       if (method === 'publish.history.export') {
         const generation = coreGeneration, epoch = importEpoch;
@@ -1603,6 +1753,25 @@ function handlers() {
       if(method==='planCenter.checkPuleBrowserReceipt'){
         const {attemptId}=z.strictObject({attemptId:z.string().min(1).max(500)}).parse(parsed);
         return {ok:true,value:await planPuleRunner.checkStoppedBrowserReceipt(attemptId)};
+      }
+      if (method.startsWith("lyricWriting.start")) {
+        const jobId = (parsed as { id: string }).id;
+        return withBrowserStepLog(root, "text_api", jobId, async () => {
+          markBrowserStage("text-job-create");
+          const result = await traceBrowserOperation("wait", "text-job-create", "core-lyric-job", undefined,
+            () => rpc(method, parsed));
+          if (!result.ok) await recordBrowserStep("stage", "error", "text-job-create", { code: result.error.code });
+          return result;
+        });
+      }
+      if (method === "lyricWriting.read") {
+        const started = performance.now();
+        const result = await rpc(method, parsed);
+        const jobId = (parsed as { id: string }).id;
+        await withBrowserStepLog(root, "text_api", jobId, () => recordBrowserStep("wait", result.ok ? "ok" : "error",
+          "text-job-read", { target: "core-lyric-job", elapsedMs: Math.round(performance.now() - started),
+            code: result.ok ? undefined : result.error.code }));
+        return result;
       }
       if(method==='publicationTasks.stop'||method==='planCenter.stop')return stopPlanWindows(method,parsed);
       if(method==='planCenter.run')return startPlanExecution(parsed);

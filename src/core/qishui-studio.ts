@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { QishuiStudioCheckpointSchema, QishuiStudioSettingsSchema, QishuiStyleInputSchema,
-  type QishuiStudioRun, type QishuiStyleTemplate } from "../shared/qishui";
+import { z } from "zod";
+import { PlanCenterItemSchema, PlanCenterRunRecordSchema, PlanCenterStageAttemptSchema } from "../shared/plan-center";
+import { workflowOutputText } from "../shared/plan-workflow-fields";
+import { QishuiReleaseFailureSchema, QishuiStudioCheckpointSchema, QishuiStudioSettingsSchema, QishuiStyleInputSchema, qishuiProjectIdFromUrl,
+  type QishuiReleaseFailure, type QishuiStudioRun, type QishuiStudioReleaseSource, type QishuiStyleTemplate } from "../shared/qishui";
 import type { Repository } from "./database";
 
 const settingsKey = (accountId: string) => "qishui-studio:" + accountId;
@@ -69,6 +72,58 @@ const runPrefix = "qishui-studio-run:";
 const accountRunPrefix = (accountId: string) => runPrefix + accountId + ":";
 const runKey = (accountId: string, requestId: string) => accountRunPrefix(accountId) + requestId;
 const currentRunKey = (accountId: string) => "qishui-studio-current:" + accountId;
+const releaseFailurePrefix = "qishui-studio-release-failure:";
+
+const legacyReleaseEvidence = z.array(z.strictObject({
+  requestId: z.uuid(), at: z.iso.datetime(), step: z.string(), reason: z.string(), screenshotId: z.uuid().optional(),
+})).max(50);
+
+export function recordQishuiReleaseFailure(repo: Repository, raw: unknown) {
+  const failure = QishuiReleaseFailureSchema.parse(raw);
+  requireAccount(repo, failure.accountId);
+  repo.save("settings", { id: releaseFailurePrefix + failure.requestId + ":" + failure.at, value: failure });
+}
+
+export function listQishuiReleaseFailures(repo: Repository, raw: unknown) {
+  const failures: QishuiReleaseFailure[] = [];
+  const recordedRequests = new Set<string>();
+  const evidence = new Map(legacyReleaseEvidence.parse(raw).reverse().map(row => [row.requestId, row]));
+  for (const { value } of repo.settingsByPrefix(releaseFailurePrefix)) {
+    const failure = QishuiReleaseFailureSchema.safeParse(value).data;
+    if (failure) {
+      failures.push(failure);
+      recordedRequests.add(failure.requestId);
+    }
+  }
+  const planStages = new Map(repo.settingsByPrefix("plan-center:stage:", {
+    path: "$.value.externalTaskId", values: [...evidence.keys()],
+  }).flatMap(({ value }) => {
+    const stage = PlanCenterStageAttemptSchema.safeParse(value).data;
+    return stage?.stage === "music_submit" && stage.externalTaskId ? [[stage.externalTaskId, stage] as const] : [];
+  }));
+  if (evidence.size) for (const { value } of repo.settingsByPrefix(runPrefix, {
+    path: "$.value.requestId", values: [...evidence.keys()],
+  })) {
+    const row = QishuiStudioCheckpointSchema.safeParse(value).data;
+    if (!row || recordedRequests.has(row.requestId) || row.phase === "reviewing" ||
+      row.publication.platform !== "qishui" || !(row.projectUrl || row.conversationUrl)) continue;
+    const diagnostic = evidence.get(row.requestId);
+    if (!diagnostic) continue;
+    const { accountId, title, projectUrl, conversationUrl } = row;
+    const stage = planStages.get(row.requestId);
+    const planRun = stage && PlanCenterRunRecordSchema.safeParse(repo.maybe("settings", `plan-center:run:${stage.runId}`)?.value).data;
+    const workflow = planRun?.snapshot.workflow?.accountId === accountId ? planRun.snapshot.workflow : undefined;
+    const target = workflow?.qishuiStudio?.publication;
+    const lyricsField = workflow?.qishuiRelease?.lyrics?.field;
+    const item = stage && lyricsField && PlanCenterItemSchema.safeParse(repo.maybe("settings", `plan-center:item:${stage.itemId}`)?.value).data;
+    const lyrics = item && item.runId === stage?.runId && lyricsField ? workflowOutputText(item.material, lyricsField) : undefined;
+    const releaseLyrics = QishuiReleaseFailureSchema.shape.releaseLyrics.safeParse(lyrics).data;
+    failures.push({ ...diagnostic, accountId, title, projectUrl, conversationUrl,
+      publicationAccountId: row.publication.accountId ?? (target?.platform === "qishui" ? target.accountId : undefined),
+      writingMode: workflow?.qishuiStudio?.writingMode ?? (projectUrl ? "classic" : "ai"), ...(releaseLyrics !== undefined ? { releaseLyrics } : {}) });
+  }
+  return failures.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 30);
+}
 
 export function readQishuiStudioRun(repo: Repository, accountId: string, requestId?: string): QishuiStudioRun | null {
   requireAccount(repo, accountId);
@@ -76,46 +131,90 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
   if (typeof id !== "string") return null;
   const row = repo.maybe("settings", runKey(accountId, id))?.value;
   if (!row) return null;
-  const { phase, title, releaseUrl, alternateTitle } = QishuiStudioCheckpointSchema.parse(row);
+  const { phase, title, releaseUrl, projectUrl, alternateTitle, conversationUrl, candidateId,
+    promptTemplateId } = QishuiStudioCheckpointSchema.parse(row);
+  if (phase === "conversation-ready" && conversationUrl) return { requestId: id, title, state: "completed",
+    step: "ai-conversation-ready", conversationUrl, candidateId, sourcePromptTemplateId: promptTemplateId,
+    ...(alternateTitle ? { alternateTitle } : {}) };
   if (phase === "reviewing" || phase === "exported") return { requestId: id, title, state: "completed",
-    step: phase === "reviewing" ? "in-review" : releaseUrl ? "ai-release-link-ready" : "export-complete",
-    ...(releaseUrl ? { releaseUrl } : {}), ...(alternateTitle ? { alternateTitle } : {}) };
+    step: phase === "reviewing" ? "in-review" : projectUrl ? "project-link-ready" : releaseUrl ? "ai-release-link-ready" : "export-complete",
+    ...(projectUrl ? { projectUrl, candidateId, sourcePromptTemplateId: promptTemplateId } : {}), ...(releaseUrl ? { releaseUrl } : {}), ...(alternateTitle ? { alternateTitle } : {}) };
   if (phase === "exporting") return { requestId: id, title, candidateId: row.candidateId, state: "unknown",
     step: "exporting-first", reason: "QISHUI_EXPORT_RECEIPT_UNKNOWN" };
   if (phase === "generated") return { requestId: id, title, candidateId: row.candidateId,
     state: "candidate_ready", step: "candidate-ready" };
+  if (phase === "classic-instrumental-ready") return { requestId: id, title, candidateId, alternateTitle,
+    state: "completed", step: "classic-instrumental-ready", sourcePromptTemplateId: promptTemplateId };
   const dispatched = phase === "releasing" || phase === "submitting";
   return { requestId: id, title, candidateId: row.candidateId, state: "unknown",
     step: phase === "generating" ? "generating" : dispatched ? "opening-release" : "waiting-review",
+    ...(projectUrl ? { projectUrl } : {}), ...(releaseUrl ? { releaseUrl } : {}),
+    ...(conversationUrl ? { conversationUrl, sourcePromptTemplateId: promptTemplateId,
+      ...(phase === "releasing" ? { releaseCanResume: true } : {}) } : {}),
     reason: phase === "generating" ? "QISHUI_GENERATION_RECEIPT_UNKNOWN" : "QISHUI_RELEASE_RECEIPT_UNKNOWN" };
+}
+
+export function qishuiStudioLinkedProjectIds(repo: Repository, accountId: string) {
+  requireAccount(repo, accountId);
+  const ids = repo.settingsByPrefix(accountRunPrefix(accountId)).flatMap(({ value }) => {
+    const id = typeof value?.projectUrl === "string" && qishuiProjectIdFromUrl(value.projectUrl);
+    return id ? [id] : [];
+  });
+  return [...new Set(ids)];
+}
+
+export function savedQishuiStudioConversationUrls(repo: Repository, accountId: string, requestIds: string[]) {
+  const urls = new Map<string, string>();
+  for (const { value } of repo.settingsByPrefix(accountRunPrefix(accountId), { path: "$.value.requestId", values: requestIds })) {
+    const row = QishuiStudioCheckpointSchema.safeParse(value).data;
+    if (row?.accountId === accountId && row.conversationUrl) urls.set(row.requestId, row.conversationUrl);
+  }
+  return urls;
 }
 
 export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
   const next = QishuiStudioCheckpointSchema.parse(raw);
-  if (next.phase !== "generating" && (!next.title || !next.candidateId)) throw Error("QISHUI_RELEASE_SONG_MISMATCH");
+  if (next.phase !== "generating" && (!next.title || !next.candidateId && !next.manualProject))
+    throw Error("QISHUI_RELEASE_SONG_MISMATCH");
+  if (next.manualProject && (next.publication.platform !== "qishui" || !next.projectUrl))
+    throw Error("QISHUI_PROJECT_URL_UNVERIFIED");
+  if (next.phase === "classic-instrumental-ready" && next.publication.platform !== "qishui")
+    throw Error("QISHUI_PUBLICATION_ACCOUNT_REQUIRED");
+  if (next.phase === "conversation-ready" && (next.publication.platform !== "qishui" || !next.conversationUrl))
+    throw Error("QISHUI_AI_CONVERSATION_URL_UNVERIFIED");
   return repo.transaction(() => {
     requireAccount(repo, next.accountId);
     const id = runKey(next.accountId, next.requestId);
     const row = repo.maybe("settings", id)?.value;
     const previous = row ? QishuiStudioCheckpointSchema.parse(row) : undefined;
+    if (next.projectUrl && (next.phase === "submitting" || next.manualProject && next.phase === "exported")) {
+      const project = qishuiProjectIdFromUrl(next.projectUrl);
+      const alreadySubmitted = repo.settingsByPrefix(runPrefix, { path: "$.value.phase", values: ["submitting", "reviewing"] })
+        .some(row => row.id !== id && typeof row.value?.projectUrl === "string" && qishuiProjectIdFromUrl(row.value.projectUrl) === project);
+      if (alreadySubmitted) throw Error("QISHUI_PROJECT_ALREADY_SUBMITTED");
+    }
     if (previous?.phase === "reviewing" && next.phase === "reviewing" &&
       previous.title === next.title && previous.promptTemplateId === next.promptTemplateId) return true;
     const allowed = previous
-      ? previous.phase === "generating" && (next.phase === "generated" || next.phase === "exporting") ||
+      ? previous.phase === "generating" && ["generated", "classic-instrumental-ready", "exporting", "conversation-ready"].includes(next.phase) ||
         previous.phase === "exporting" && next.phase === "exported" ||
-        previous.phase === "generated" && next.phase === "releasing" ||
+        (["generated", "classic-instrumental-ready", "conversation-ready"].includes(previous.phase) ||
+          previous.phase === "exported" && !!previous.projectUrl && previous.projectUrl === next.projectUrl) && next.phase === "releasing" ||
+        previous.phase === "releasing" && next.phase === "releasing" && !!previous.projectUrl &&
+          previous.projectUrl === next.projectUrl && !previous.releaseUrl && !!next.releaseUrl ||
         (previous.phase === "releasing" || previous.phase === "submitting") && next.phase === "submitting" ||
         previous.phase === "submitting" && next.phase === "reviewing" && previous.title === next.title
-      : next.phase === "generating";
-    const sameCandidate = !previous || !["generated", "exporting", "exported", "releasing", "submitting", "reviewing"].includes(previous.phase) ||
+      : next.manualProject ? next.phase === "exported" : next.phase === "generating";
+    const sameCandidate = !previous || previous.phase === "generating" ||
       previous.title === next.title && previous.candidateId === next.candidateId && previous.publication.platform === next.publication.platform;
     if (!allowed || !sameCandidate || previous && (previous.promptTemplateId !== next.promptTemplateId ||
-      previous.publication.platform !== next.publication.platform))
+      previous.publication.platform !== next.publication.platform || previous.manualProject !== next.manualProject ||
+      previous.manualProject && previous.projectUrl !== next.projectUrl))
       throw Error("QISHUI_STUDIO_CHECKPOINT_CHANGED");
     const promptEngine = previous ? previous.promptEngine : next.promptEngine ?? (next.promptTemplateId
       ? repo.maybe("promptTemplates", next.promptTemplateId)?.name : undefined);
     repo.save("settings", { id, value: { ...next, promptEngine } });
-    if (next.phase === "generating") {
+    if (next.phase === "generating" || next.manualProject && next.phase === "exported") {
       repo.save("settings", { id: currentRunKey(next.accountId), value: next.requestId });
     }
     if (next.phase === "reviewing") repo.invalidatePublicationHistory();
@@ -125,13 +224,19 @@ export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
 
 export function listQishuiStudioGeneratedCandidates(repo: Repository, accountId: string) {
   requireAccount(repo, accountId);
-  return repo.settingsByPrefix(accountRunPrefix(accountId), { path: "$.value.phase", values: ["generated"] })
-    .flatMap(({ value }) => {
+  return repo.settingsByPrefix(accountRunPrefix(accountId), { path: "$.value.phase", values: ["generated", "conversation-ready", "exported"] })
+    .flatMap<QishuiStudioReleaseSource>(({ value }) => {
       const parsed = QishuiStudioCheckpointSchema.safeParse(value);
-      if (!parsed.success || parsed.data.phase !== "generated" || parsed.data.publication.platform !== "qishui" ||
+      if (!parsed.success || parsed.data.publication.platform !== "qishui" ||
         !parsed.data.title || !parsed.data.candidateId) return [];
-      return [{ requestId: parsed.data.requestId, accountId, title: parsed.data.title,
-        candidateId: parsed.data.candidateId, at: parsed.data.at }];
+      const { requestId, title, candidateId, at, phase, conversationUrl, projectUrl } = parsed.data;
+      if (phase === "conversation-ready" && conversationUrl)
+        return [{ requestId, accountId, title, candidateId, at, writingMode: "ai" as const, conversationUrl }];
+      if (phase === "exported" && projectUrl)
+        return [{ requestId, accountId, title, candidateId, at, writingMode: "classic" as const, projectUrl }];
+      return phase === "generated"
+        ? [{ requestId, accountId, title, candidateId, at, writingMode: "classic" as const }]
+        : [];
     }).sort((left, right) => right.at.localeCompare(left.at));
 }
 
