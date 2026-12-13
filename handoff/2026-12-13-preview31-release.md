@@ -2,7 +2,7 @@
 
 ## 目标和改动
 
-从 GitHub `main` 的 preview.30 发布提交建立干净发布分支，把 E 盘合入后的本地源码和回归文件带入 preview.31。E 盘检出内已有的执行截图、诊断日志和无关的本地交接文件不进入公开提交或安装包；与本次纳入源码相关的汽水 15 分钟等待交接一并保留。
+从 GitHub `main` 的 preview.30 发布提交建立干净发布分支，把 E 盘合入后的本地源码和回归文件带入 preview.31。E 盘检出内已有的执行截图、诊断日志和无关的本地交接文件不进入公开提交或安装包；与本次纳入源码相关的汽水 15 分钟等待交接一并保留。源码已推送到 GitHub `main`，发布标签指向 `c97762b9ed9b5a76d80f889637e1c627fbee0bb8`。
 
 - `package.json`、`package-lock.json`：版本提升到 `0.12.0-preview.31`。
 - `.github/workflows/publish-preview31.yml`：固定从该版本标签构建 Windows x64 安装程序；核对 preview.30 → .31 完整/差分更新资产及 SHA-256，全部核验后发布为 GitHub Latest。
@@ -15,9 +15,9 @@
 
 ## 验证
 
-- 候选 TypeScript：已通过；当前源码增加 15 分钟发行就绪等待后会再次检查。
-- `Build-Latest.ps1 -Local -Installer -DeferCleanup`：首个候选构建通过（3,564 项载荷、SQLite/PowerShell/FFmpeg/Sharp/Chromium/APK 验证）；其后加入 15 分钟发行等待改动，最终候选构建仍待重跑。输出位于 `E:\WYX\wyx\rainfall-studio-build\release-preview31-20261213`。本机未用占位基础哈希生成差分包，差分由 GitHub Actions 基于 preview.30 生成。
-- GitHub Actions 差分构建、10 项 Release 资产上传及 Latest 更新：待执行。
+- TypeScript：最终源码检查通过。
+- `Build-Latest.ps1 -Local -Installer -DeferCleanup`：最终源码候选隔离构建通过，安装程序解包校验 3,564 项载荷，随包 SQLite、PowerShell 7、FFmpeg/FFprobe、Sharp、Chromium 和 APK 验证通过。成品目录：`E:\WYX\wyx\rainfall-studio-build\release-preview31-20261213\out-local-final`。本机 Setup SHA-256：`ad68f54793e686405407662488f82d02d9823d54a324b26d399ebed79a10247b`。本机为隔离完整包构建，真实差分由 GitHub Actions 生成。
+- GitHub Actions [发布构建](https://github.com/hongbo31/rainfall-studio/actions/runs/49127053762)成功；验证 preview.30 → preview.31 差分及完整包，10 项 Release 资产全部上传，Release 已设为 Latest：[v0.12.0-preview.31](https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.31)。官方 Setup SHA-256：`018cac31621c6a1fe20d05b37480de981c8e0f3cc4cbcad104a09139953014fa`；官方差分包 2,412,930 字节，SHA-256：`3121d9b00fae3281e522f2dc494d1e1c4d5ae41be2a29156428b8258e676c2bd`；完整更新包 564,677,382 字节。
 - 真实平台页面、收费生成/发布、已安装客户端点击检查更新：未执行。
 
 ## 回退

@@ -4,9 +4,9 @@
 
 发行页、完整版音频和抖音音频片段的等待上限改为 15 分钟，任务记录和平台管理共用相同提示。后台候选 `source-5d1c71cd`。[交接](2026-12-13-qishui-release-data-timeout.md)
 
-## Windows preview.31 候选（2026-12-13）
+## Windows preview.31 已发布（2026-12-13）
 
-从 GitHub preview.30 主线整合本地妙响/汽水（发行就绪等待 15 分钟）、苏诺、咪咕及工作流日志源码。隔离发布树排除了 E 盘诊断截图与执行日志。类型检查通过，最终包及更新发布待完成；[交接](2026-12-13-preview31-release.md)。
+preview.31 已推到 `main` 并成为 GitHub Latest；10 项更新资产通过 Actions 校验。浏览器与 Windows 客户端共用源码。真实官网和已安装客户端点击检查更新未验；[发布交接](2026-12-13-preview31-release.md)。
 
 ## Windows preview.30 已发布（2026-12-12）
 
