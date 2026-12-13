@@ -744,6 +744,37 @@ function qishuiExportRetryButton(scope: Page | Locator) {
     .or(scope.getByRole("button", { name: /^(?:重试导出|重试)$/u })).filter({ visible: true });
 }
 
+function observeQishuiExportRetry(dialog: Locator, timeout: number) {
+  return dialog.evaluateHandle(dialog => {
+    const stageAttribute = "data-export-stage";
+    const stage = dialog.querySelector('[data-export-stage="failure"]');
+    if (!stage) return null;
+    let changed = false;
+    // One render can return to failure before the next Playwright poll.
+    const track = (records: MutationRecord[]) => {
+      changed ||= stage.getAttribute(stageAttribute) !== "failure" ||
+        records.some(record => record.oldValue !== null && record.oldValue !== "failure");
+    };
+    const observer = new MutationObserver(track);
+    observer.observe(stage, { attributeFilter: [stageAttribute], attributeOldValue: true });
+    return {
+      advanced() {
+        track(observer.takeRecords());
+        return changed || !stage.isConnected;
+      },
+      stop: () => observer.disconnect(),
+    };
+  }, undefined, { timeout });
+}
+
+type ExportRetryObservation = Awaited<ReturnType<typeof observeQishuiExportRetry>>;
+
+async function stopQishuiExportRetryObserver(observation: ExportRetryObservation | undefined) {
+  if (!observation) return;
+  await observation.evaluate(state => state?.stop()).catch(() => undefined);
+  await observation.dispose().catch(() => undefined);
+}
+
 export function qishuiEditorExportFailureDialog(page: Page) {
   const dialogs = page.getByRole("dialog").filter({ visible: true });
   const failureState = page.locator('[data-export-stage="failure"]').filter({ visible: true })
@@ -790,7 +821,7 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
   let retryCount = 0;
   let beforeExport = options.beforeExport;
   let progressSeen = false;
-  let retryPending: { failure: Locator; modal: boolean } | undefined;
+  let retryPending: { failure: Locator; modal: boolean; observation?: ExportRetryObservation } | undefined;
   let failureObservedAt: number | undefined;
   await traceBrowserOperation("wait", "editor-await-export-download", "download-work-in-export-dialog", timeoutMs, async () => {
     try {
@@ -802,8 +833,12 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
         if (retryPending && !exporting && await retryPending.failure.count() > 0) {
           const newReply = !retryPending.modal && !modalFailure && beforeExport &&
             await hasNewQishuiExportFailure(page, beforeExport);
-          if (!newReply) return false;
+          const advanced = modalFailure && await retryPending.observation?.evaluate(state => state?.advanced());
+          if (!newReply && !advanced) return false;
+          if (advanced) await recordBrowserStep("wait", "ok", "editor-export-retry-stage-changed", {
+            target: "export-failure-dialog" });
         }
+        await stopQishuiExportRetryObserver(retryPending?.observation);
         retryPending = undefined;
         if (exporting) {
           failureObservedAt = undefined;
@@ -831,10 +866,11 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
           const clickTimeout = Math.min(10_000, deadline - Date.now());
           if (clickTimeout <= 0) return false;
           const replyIds = await qishuiEditorReplyIds(page);
+          const observation = modalFailure ? await observeQishuiExportRetry(failed, clickTimeout) : undefined;
+          retryPending = { failure: failed, modal: modalFailure, observation };
           guard();
           retryCount++;
           options.onRetry?.(retryCount);
-          retryPending = { failure: failed, modal: modalFailure };
           progressSeen = false;
           failureObservedAt = undefined;
           await recordBrowserStep("wait", "error", "editor-export-failure-observed", {
@@ -853,6 +889,8 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
         if (failureObservedAt !== undefined) throw Error("QISHUI_EXPORT_RETRY_BUTTON_UNAVAILABLE");
       }
       throw error;
+    } finally {
+      await stopQishuiExportRetryObserver(retryPending?.observation);
     }
   });
   return { dialog, download };

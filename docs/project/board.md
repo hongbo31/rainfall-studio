@@ -1,5 +1,9 @@
 # Rainfall Studio 项目台账
 
+2026-12-14，苏诺之音等待「我的歌曲」列表稳定后识别本轮前两首，新旧浏览器快照差异经无头回放核对。后台候选 `source-92226fdd`。[交接](../../handoff/2026-12-14-suno-song-list-ready.md)
+
+2026-12-14，妙响分轨导出捕获同一弹窗快速返回失败的状态变化，最多补试三次。后台候选 `source-2a895e6d`。[交接](../../handoff/2026-12-14-qishui-export-retry-stage.md)
+
 2026-12-13，preview.31 已发布并设为 GitHub Latest：集成妙响/汽水创作发行（发行等待 15 分钟）、苏诺 WAV 恢复、咪咕页面识别及任务/计划步骤记录。TypeScript 与 Windows 3,564 项隔离包检查通过；GitHub Actions 验证 preview.30 → .31 差分并上传 10 项资产。[发布记录](../../handoff/2026-12-13-preview31-release.md)。真实官网和可见客户端检查更新未验。
 
 2026-12-12，preview.30 已发布并设为 GitHub Latest：妙响上游所有返回字段可选，灵感支持多选/自定义，歌名一二可选任意字段或手动输入，旧计划沿用默认映射。TypeScript、隔离 Windows 安装包/3,564 项载荷、随包组件验证通过；GitHub Actions 验证 preview.29 → .30 差分包并成功上传 10 项资产。真实妙响网页与可见客户端更新点击未验。[交接](../../handoff/2026-12-12-preview30-release.md)

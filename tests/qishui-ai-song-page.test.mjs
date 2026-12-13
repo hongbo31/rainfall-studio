@@ -905,11 +905,11 @@ test("导出在第 12 分钟取得下载按钮仍能继续，第 15 分钟超时
   }), { message: "QISHUI_EXPORT_RESULT_TIMEOUT" });
 });
 
-async function setupExportRetry(t, successOn, retryLabel = "重试导出") {
+async function setupExportRetry(t, successOn, retryLabel = "重试导出", fastFailure = false) {
   const page = await setup(t, '<button id="unrelated">重试导出</button>' +
     '<div role="dialog" aria-modal="true"><div id="stage" data-export-stage="failure">' +
     `<h2>导出</h2><p role="alert">导出失败，请重试</p><button aria-label="${retryLabel}">重试导出</button></div></div>`);
-  await page.evaluate(successOn => {
+  await page.evaluate(({ successOn, fastFailure }) => {
     const stage = document.querySelector("#stage");
     const failed = stage.innerHTML;
     document.body.dataset.retries = "0";
@@ -919,6 +919,11 @@ async function setupExportRetry(t, successOn, retryLabel = "重试导出") {
       const attempts = Number(document.body.dataset.retries) + 1;
       document.body.dataset.retries = String(attempts);
       if (successOn === 0) return;
+      if (fastFailure && attempts !== successOn) {
+        stage.dataset.exportStage = "progress";
+        stage.dataset.exportStage = "failure";
+        return;
+      }
       // Leave the old failure visible for longer than one poll.
       setTimeout(() => {
         stage.dataset.exportStage = "progress";
@@ -931,7 +936,7 @@ async function setupExportRetry(t, successOn, retryLabel = "重试导出") {
         }, 700);
       }, 650);
     });
-  }, successOn);
+  }, { successOn, fastFailure });
   return page;
 }
 
@@ -987,6 +992,21 @@ test("导出按按钮可见文本重试，第三次恢复后等待下载作品",
   assert.equal(await result.download.count(), 1);
   assert.equal(await page.locator("body").getAttribute("data-retries"), "3");
   assert.equal(await page.locator("body").getAttribute("data-wrong-click"), null);
+});
+
+test("同一个导出弹窗快速返回失败时继续重试，第三次成功后接续", async t => {
+  const page = await setupExportRetry(t, 3, "重试导出", true);
+  const { download } = await waitForQishuiEditorExportReady(page, "重试歌曲", () => {}, { timeoutMs: 4_000 });
+  assert.equal(await download.count(), 1);
+  assert.equal(await page.locator("body").getAttribute("data-retries"), "3");
+  assert.equal(await page.locator("body").getAttribute("data-wrong-click"), null);
+});
+
+test("同一个导出弹窗快速返回失败时也最多重试三次", async t => {
+  const page = await setupExportRetry(t, -1, "重试导出", true);
+  await assert.rejects(waitForQishuiEditorExportReady(page, "重试歌曲", () => {}, { timeoutMs: 4_000 }),
+    { message: "QISHUI_EXPORT_RETRY_EXHAUSTED" });
+  assert.equal(await page.locator("body").getAttribute("data-retries"), "3");
 });
 
 test("点击重试后原失败界面一直显示时不会重复点击", async t => {

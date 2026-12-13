@@ -111,25 +111,20 @@ async function keepWorkspaceInView(model: Locator) {
   });
 }
 
-async function readyPair(page: Page, rows: Locator, baseline: ElementHandle[], title?: string) {
+async function readyPair(page: Page, rows: Locator, baseline: SunoProviderRow[], title: string | undefined,
+  isStable: (snapshot: string) => boolean) {
   const candidates = await rows.elementHandles();
   const pair = candidates.slice(0, 2);
   let ready = false;
   try {
-    if (pair.length !== 2) return;
-    ready = await page.evaluate(({ pair, baseline, title, listSelector, itemSelector, titleSelector, createdAtSelector, songsRowsXPath }) => {
-      const legacy = document.querySelector(listSelector)?.querySelectorAll(itemSelector);
-      const found = document.evaluate(songsRowsXPath, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-      const current = legacy?.length ? [...legacy] : Array.from({ length: found.snapshotLength }, (_, index) => found.snapshotItem(index));
-      return pair.every((row, index) => {
-        if (!(row instanceof Element) || row !== current?.[index] || baseline.includes(row)) return false;
-        const actualTitle = row.querySelector(titleSelector)?.textContent?.trim();
-        const hasIdentity = !!row.getAttribute("data-id")?.trim() ||
-          !!row.querySelector(createdAtSelector)?.textContent?.trim();
-        return !!actualTitle && hasIdentity && (title === undefined || actualTitle === title);
-      });
-    }, { pair, baseline, title, listSelector, itemSelector, titleSelector, createdAtSelector, songsRowsXPath });
-    if (ready) return pair;
+    const evidence = await readProviderRowEvidence(page, pair);
+    const fresh = evidence.length === 2 && evidence.every(({ row, position }, index) =>
+      position === index && !!row.title && (!!row.providerId || !!row.createdAt) &&
+      (title === undefined || row.title === title) && !baseline.some(old =>
+        old.providerId && row.providerId ? old.providerId === row.providerId :
+          !!old.createdAt && old.createdAt === row.createdAt && old.title === row.title));
+    ready = isStable(fresh ? JSON.stringify(evidence) : "") && fresh;
+    if (ready) return { handles: pair, identities: evidence.map(({ row }) => row) };
   } finally {
     await Promise.all(candidates.slice(ready ? 2 : 0).map(row => row.dispose()));
   }
@@ -144,8 +139,9 @@ async function readProviderRowEvidence(page: Page, handles?: ElementHandle[]) {
     const current = legacy.length ? legacy : Array.from({ length: found.snapshotLength }, (_, index) => found.snapshotItem(index));
     const rows = handles ?? current;
     return rows.map(node => {
-      if (!(node instanceof Element) || !node.isConnected || !current.includes(node))
-        return { title: "", hasMore: false };
+      const position = current.indexOf(node);
+      if (!(node instanceof Element) || !node.isConnected || position < 0)
+        return { title: "", hasMore: false, position: -1 };
       const providerId = node.getAttribute("data-id")?.trim();
       const title = node.querySelector(titleSelector)?.textContent?.trim() ?? "";
       const meta = node.querySelector(createdAtSelector);
@@ -156,19 +152,31 @@ async function readProviderRowEvidence(page: Page, handles?: ElementHandle[]) {
         .filter(value => value.length <= 100);
       const images = node.querySelectorAll("img");
       const image = images.length === 1 ? images[0] : undefined;
-      const hasMore = !!node.querySelector(moreSelector) || [...node.querySelectorAll("span")]
-        .some(span => span.textContent?.trim() === "更多" && !span.closest(titleSelector));
-      return { providerId, title, metaText, timeTexts, coverUrl: image?.currentSrc || image?.src, hasMore };
+      const more = node.querySelector(moreSelector) ?? [...node.querySelectorAll("span")]
+        .find(span => span.textContent?.trim() === "更多" && !span.closest(titleSelector));
+      const hasMore = !!more && more.getClientRects().length > 0 && getComputedStyle(more).visibility === "visible" &&
+        !more.closest(':disabled, [aria-disabled="true"], [inert]');
+      return { providerId, title, metaText, timeTexts, coverUrl: image?.currentSrc || image?.src, hasMore, position };
     });
   }, { handles, listSelector, itemSelector, titleSelector, createdAtSelector, moreSelector, songsRowsXPath });
-  return observed.map(({ providerId, title, metaText, timeTexts, coverUrl, hasMore }) => {
+  return observed.map(({ providerId, title, metaText, timeTexts, coverUrl, hasMore, position }) => {
     const times = new Set(timeTexts?.map(sunoCreationTime).filter(Boolean));
     const createdAt = (metaText && sunoCreationTime(metaText)) || (times.size === 1 ? [...times][0] : metaText);
     const coverKey = createdAt && sunoCoverKey(coverUrl);
     const row: SunoProviderRow = { title, ...(providerId ? { providerId } : {}),
       ...(createdAt ? { createdAt } : {}), ...(coverKey ? { coverKey } : {}) };
-    return { row, hasMore };
+    return { row, hasMore, position };
   });
+}
+
+function stableSunoSnapshot() {
+  let previous = "";
+  let reads = 0;
+  return (snapshot: string) => {
+    reads = !snapshot ? 0 : snapshot === previous ? reads + 1 : 1;
+    previous = snapshot;
+    return reads >= 3;
+  };
 }
 
 async function readProviderRows(page: Page, handles: ElementHandle[]) {
@@ -192,21 +200,23 @@ function matchesProviderRow(current: SunoProviderRow, saved: SunoProviderRow, al
 }
 
 async function waitForResumeRow(page: Page, rowInfo: PlanPuleSunoRows[number], version: PuleVersion,
-  titles: readonly string[], timeout: number, poll: number, guard: () => Promise<void>) {
+  titles: readonly string[], timeout: number, poll: number, guard: () => Promise<void>, listLoading: () => Promise<boolean>) {
   const deadline = Date.now() + timeout;
-  let previousSnapshot = "";
-  let stablePolls = 0;
+  const isStable = stableSunoSnapshot();
   let matches: number[] = [];
   do {
     await guard();
-    const snapshot = await readProviderRowEvidence(page);
-    matches = snapshot.flatMap(({ row }, index) => matchesProviderRow(row, rowInfo, titles) ? [index] : []);
-    const serialized = JSON.stringify(matches.map(index => [index, snapshot[index].hasMore]));
-    stablePolls = serialized === previousSnapshot ? stablePolls + 1 : 1;
-    previousSnapshot = serialized;
-    if (stablePolls >= 2 && matches.length === 1 && snapshot[matches[0]].hasMore) return matches[0];
-    if (stablePolls >= 2 && matches.length > 1)
-      throw Error(`SUNO_CN_WAV_RECOVERY_MATCH_COUNT_${version}_${matches.length > 99 ? "99_PLUS" : matches.length}`);
+    if (await listLoading()) {
+      isStable("");
+    } else {
+      const snapshot = await readProviderRowEvidence(page);
+      matches = snapshot.flatMap(({ row }, index) => matchesProviderRow(row, rowInfo, titles) ? [index] : []);
+      if (isStable(JSON.stringify(snapshot))) {
+        if (matches.length === 1 && snapshot[matches[0]].hasMore && !await listLoading()) return matches[0];
+        if (matches.length > 1)
+          throw Error(`SUNO_CN_WAV_RECOVERY_MATCH_COUNT_${version}_${matches.length > 99 ? "99_PLUS" : matches.length}`);
+      }
+    }
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await delay(Math.min(poll, remaining));
@@ -617,10 +627,6 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
   const form = page.locator(".c-suno");
   const listByClass = page.locator(listSelector);
   const anchoredList = page.locator(`xpath=${songsPanelXPath}`);
-  const anchoredCount = await anchoredList.count();
-  const useClassBasedList = await listByClass.locator(itemSelector).count() > 0 || anchoredCount === 0;
-  if (!useClassBasedList && anchoredCount !== 1) throw Error("SUNO_CN_LIST_AMBIGUOUS");
-  const list = useClassBasedList ? listByClass : anchoredList;
   const textMode = input.creationMode === "text";
   const usesLyricField = !textMode && !input.instrumental;
   const lyricField = visible(form.locator('[aria-labelledby="suno-custom-lyrics-heading"] textarea'));
@@ -723,9 +729,40 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     throw controlFailure(controlStep, error);
   }
 
+  await visible(listByClass.or(anchoredList)).first().waitFor({ state: "visible", timeout: controlBudget() }).catch(async error => {
+    await guard();
+    await signedIn();
+    throw Error("SUNO_CN_LIST_UNAVAILABLE", { cause: error });
+  });
+  const anchoredCount = await visible(anchoredList).count();
+  const useClassBasedList = await visible(listByClass.locator(itemSelector)).count() > 0 || anchoredCount === 0;
+  if (!useClassBasedList && anchoredCount !== 1) throw Error("SUNO_CN_LIST_AMBIGUOUS");
+  const list = visible(useClassBasedList ? listByClass : anchoredList);
   const rows = useClassBasedList ? list.locator(itemSelector) : page.locator(`xpath=${songsRowsXPath}`);
   const empty = list.getByText(/^\s*暂无作品[~～]?\s*$/u);
   const pending = visible(list.getByText(pendingSelector).and(list.locator(":not(.song-title, .song-title *)")));
+  const loadingSelector = '[aria-busy="true"], [data-loading="true"], [data-state="loading"], .el-loading-mask, .el-skeleton, [role="progressbar"]';
+  const loading = visible(list.filter({ has: page.locator(loadingSelector).filter({ visible: true }) })
+    .or(list.and(page.locator(loadingSelector))));
+  const listLoading = async () => await loading.count() > 0 || await page.evaluate(() => document.readyState !== "complete");
+  const readSettledList = async () => {
+    const deadline = Date.now() + controlBudget();
+    const isStable = stableSunoSnapshot();
+    do {
+      await guard();
+      const busy = await listLoading();
+      const snapshot = busy ? [] : await readProviderRowEvidence(page);
+      const populated = snapshot.length ? snapshot.every(({ row }) => !!row.title && !!(row.providerId || row.createdAt))
+        : await visible(empty).count() === 1;
+      if (isStable(!busy && populated ? JSON.stringify(snapshot) : "") && !await listLoading())
+        return snapshot.map(({ row }) => row);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(poll, remaining));
+    } while (Date.now() < deadline);
+    await signedIn();
+    throw Error("SUNO_CN_LIST_UNAVAILABLE");
+  };
   try {
     await visible(rows.first().locator(titleSelector).or(empty).or(pending)).first().waitFor({ state: "visible", timeout: controlBudget() });
   } catch (error) {
@@ -736,7 +773,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
   const titles = [input.title, input.alternateTitle ?? input.title];
   const pageTitles = [...titles];
   const ids = [input.requestId + ":A", input.requestId + ":B"];
-  let baseline: ElementHandle[] = [];
+  let baseline: SunoProviderRow[] = [];
   let pair: ElementHandle[] = [];
   let originalRows: Awaited<ReturnType<typeof readProviderRows>> = [];
   try {
@@ -746,7 +783,10 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         await guard();
         if (!rowInfo.providerId && !rowInfo.createdAt) throw Error("SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING");
         const allowedTitles = [rowInfo.title, titles[index], input.title];
-        const rowIndex = await waitForResumeRow(page, rowInfo, index === 0 ? "A" : "B", allowedTitles, controlBudget(), poll, guard);
+        const version = sunoVersions[index];
+        const timeout = controlBudget();
+        const rowIndex = await traceBrowserOperation("wait", `download-list-ready-${version}`, "my-songs-list", timeout,
+          () => waitForResumeRow(page, rowInfo, version, allowedTitles, timeout, poll, guard, listLoading));
         const row = rows.nth(rowIndex);
         await visible(row).waitFor({ state: "visible", timeout: controlBudget() }).catch(() => {
           throw Error(`SUNO_CN_WAV_RECOVERY_ROW_NOT_VISIBLE_${index === 0 ? "A" : "B"}`);
@@ -797,16 +837,12 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           if (await pending.count()) continue;
           throw Error("SUNO_CN_SUBMIT_UNAVAILABLE", { cause: error });
         }
-        // Include the preceding generation in the baseline before identifying new results.
-        baseline = await rows.elementHandles();
-        previousTitle = await baseline[0]?.evaluate((row, selector) =>
-          row instanceof Element ? row.querySelector(selector)?.textContent?.trim() : undefined, titleSelector);
-        if (baseline.length && !previousTitle) throw Error("SUNO_CN_LIST_UNAVAILABLE");
+        baseline = await traceBrowserOperation("wait", "generation-list-ready", "my-songs-list", control,
+          readSettledList);
+        previousTitle = baseline[0]?.title;
         await guard();
         await signedIn();
         if (!await pending.count()) break;
-        await Promise.all(baseline.map(row => row.dispose()));
-        baseline = [];
       }
       await hooks.step("generation");
       await guard();
@@ -861,6 +897,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       const lyricChecks = [".lyrics-preflight-dialog", ".pronunciation-preview-dialog"]
         .map(selector => visible(page.locator(selector)).getByRole("button", { name: "提交原歌词", exact: true }));
       const approved = new Set<Locator>();
+      const pairIsStable = stableSunoSnapshot();
       while (Date.now() - started < generation) {
         await guard();
         await rejectSensitiveContent();
@@ -876,15 +913,22 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
             });
           }
         }
-        if (!await pending.count()) {
-          pair = await readyPair(page, rows, baseline, textMode ? undefined : input.title) ?? [];
-          if (pair.length) break;
-        }
+        if (!await pending.count() && !await listLoading()) {
+          const current = await readyPair(page, rows, baseline, textMode ? undefined : input.title, pairIsStable);
+          if (current) {
+            if (!await listLoading()) {
+              pair = current.handles;
+              originalRows = current.identities;
+              break;
+            }
+            await Promise.all(current.handles.map(row => row.dispose()));
+            pairIsStable("");
+          }
+        } else pairIsStable("");
         await delay(poll);
       }
       if (!pair.length) throw Error("SUNO_CN_RESULT_UNCLEAR");
       if (!textMode && input.title === previousTitle) throw Error("SUNO_CN_FIRST_TITLE_UNCHANGED");
-      originalRows = await readProviderRows(page, pair);
       if (originalRows.some(row => !row.title)) throw Error("SUNO_CN_RESULT_UNCLEAR");
       pageTitles.splice(0, pageTitles.length, ...originalRows.map(row => row.title));
       const withoutCover = originalRows.map(({coverKey: _coverKey, ...row}) => row);
@@ -1398,6 +1442,5 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
   } finally {
     endDownloadCapture();
     await Promise.all(pair.map(row => row.dispose()));
-    await Promise.all(baseline.map(row => row.dispose()));
   }
 }

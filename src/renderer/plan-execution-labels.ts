@@ -245,6 +245,7 @@ Object.assign(reasons, {
  SUNO_CN_VOCAL_STYLE_CONFLICT:'苏诺之音提交前拦截，主唱和音乐风格的人声冲突',
  SUNO_CN_INSUFFICIENT_CREDITS:'苏诺之音提交前拦截，账号积分不足',
  SUNO_CN_SUBMIT_UNCONFIRMED:'苏诺之音网页未确认提交结果',
+ SUNO_CN_LIST_UNAVAILABLE:'苏诺之音的「我的歌曲」列表未加载完成',
  SUNO_CN_RESULT_UNCLEAR:'未能从苏诺之音确认本轮的两首作品',
  SUNO_CN_FIRST_TITLE_UNCHANGED:'苏诺之音榜首同名，无法确认本轮作品',
  SUNO_CN_BROWSER_INTERRUPTED:'苏诺之音网页操作中断',

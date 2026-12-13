@@ -32,7 +32,7 @@ const errors: Record<string, string> = {
   SUNO_CN_INSPIRATION_REQUIRED: "请填写文生音乐的创作灵感。",
   SUNO_CN_TIMBRE_UNAVAILABLE: "找不到艺人配置的自定义声音，请核对音色名称。",
   SUNO_CN_WEIGHT_UNAVAILABLE: "官网未保留设置的音色权重或风格参考度。",
-  SUNO_CN_LIST_UNAVAILABLE: "「我的创作」列表未加载完成，请在官网核对。",
+  SUNO_CN_LIST_UNAVAILABLE: "苏诺之音的「我的歌曲」列表未加载完成，请在官网核对。",
   SUNO_CN_EXISTING_GENERATION: "该账号还有歌曲在生成。本次未提交，请等已有歌曲完成后重试。",
   SUNO_CN_SUBMIT_UNAVAILABLE: "官网「创作」按钮暂不可操作，请核对表单和弹窗。",
   SUNO_CN_SUBMIT_UNCONFIRMED: "尚未确认本次创作结果，请先在「我的创作」核对。",

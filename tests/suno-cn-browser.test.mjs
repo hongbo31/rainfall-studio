@@ -27,6 +27,76 @@ const { runSunoCnBrowser, puleStartSchema, createPuleBrowserJobs, PlatformBrowse
   captureAutomationFailure, listAutomationFailures, platformPageUrls, sunoCnOrigin, cleanPuleGeneratedText } = createRequire(import.meta.url)(bundle);
 const html = await fs.readFile(new URL("./fixtures/suno-cn-browser.html", import.meta.url), "utf8");
 
+test("苏诺等我的歌曲加载完成并排除重绘的历史歌曲，只下载本轮列表前两首", { timeout: 12_000 }, async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const context = await browser.newContext({ acceptDownloads: true });
+  const body = html.replace("SCENARIO", "text-sequential").replace("</script>", `
+    const oldRows = () => [song('history-A', '旧歌一'), song('history-B', '旧歌二')];
+    list.setAttribute('aria-busy', 'true');
+    setTimeout(() => {
+      list.replaceChildren(...oldRows());
+      list.removeAttribute('aria-busy');
+      log('history-ready');
+    }, 850);
+    document.querySelector('.create-btn').onclick = () => {
+      log('submitted');
+      list.setAttribute('aria-busy', 'true');
+      list.replaceChildren(...oldRows());
+      setTimeout(() => list.removeAttribute('aria-busy'), 160);
+      setTimeout(() => {
+        list.prepend(song('A', '本轮第一首'), song('B', '本轮第二首'));
+        log('pair-ready');
+      }, 440);
+    };
+  </script>`);
+  await context.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+    ? route.fulfill({ contentType: "text/html; charset=utf-8", body }) : route.abort());
+  const page = await context.newPage(), traces = [], saved = [];
+  page.on("console", message => {
+    if (message.text().startsWith("fixture:")) traces.push(JSON.parse(message.text().slice(8)));
+  });
+  const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom", creationMode: "text",
+    title: "窗边的灯", alternateTitle: "灯外的雨", style: "五音助眠", inspiration: "五音助眠", lyrics: "", instrumental: true };
+  await runSunoCnBrowser(page, input, { guard: () => {}, step: () => {}, validateAudio: () => {}, beforeCharge: () => {},
+    identify: () => {}, approveCover: () => {}, generateCover: () => {}, saveWave: async (version, _id, file) => {
+      saved.push([version, (await fs.readFile(await file.path())).readInt16LE(44)]);
+    } }, { control: 3000, generation: 2000, lyricPreflight: 50, prepare: 1600, downloadStart: 750, poll: 25 });
+  assert.deepEqual(traces.filter(line => /ready|submitted|^download:/u.test(line)),
+    ["history-ready", "submitted", "pair-ready", "download:A", "download:B"]);
+  assert.deepEqual(saved, [["A", 100], ["B", 200]]);
+});
+
+test("苏诺续取双首等列表结束加载，再按保存的歌曲身份打开更多", { timeout: 12_000 }, async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const context = await browser.newContext({ acceptDownloads: true });
+  const body = html.replace("SCENARIO", "default").replace("</script>", `
+    const songA = song('A', '窗边的灯'), songB = song('B', '灯外的雨');
+    const pendingA = song('unready-A', '窗边的灯'), pendingB = song('unready-B', '灯外的雨');
+    pendingA.dataset.id = 'A';
+    pendingB.dataset.id = 'B';
+    list.setAttribute('aria-busy', 'true');
+    list.replaceChildren(pendingA, pendingB);
+    setTimeout(() => {
+      list.replaceChildren(songA, songB);
+      list.removeAttribute('aria-busy');
+    }, 900);
+  </script>`);
+  await context.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+    ? route.fulfill({ contentType: "text/html; charset=utf-8", body }) : route.abort());
+  const page = await context.newPage(), saved = [];
+  const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom",
+    title: "窗边的灯", alternateTitle: "灯外的雨", style: "五音助眠", lyrics: "", instrumental: true };
+  await runSunoCnBrowser(page, input, { guard: () => {}, step: () => {}, validateAudio: () => {},
+    beforeCharge: () => assert.fail("Recovery must not generate songs"), identify: () => {}, approveCover: () => {},
+    generateCover: () => {}, saveWave: async (version, _id, file) => {
+      saved.push([version, (await fs.readFile(await file.path())).readInt16LE(44)]);
+    } }, { control: 3000, prepare: 1600, downloadStart: 750, poll: 25,
+    resumeRows: [{ providerId: "A", title: input.title }, { providerId: "B", title: input.alternateTitle }] });
+  assert.deepEqual(saved, [["A", 100], ["B", 200]]);
+});
+
 for (const scenario of ["rename", "download", "still limited", "missing identity", "identity changed"]) {
   test(`苏诺操作频繁恢复 ${scenario}`, { timeout: 15_000 }, async t => {
     const browser = await launchHeadlessChromium(chromium);
@@ -925,7 +995,7 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "lat
     if (scenario.startsWith("wav-menu-")) {
       const expectedLoads = ["wav-menu-missing", "wav-menu-retry-b"].includes(scenario) ? 4
         : scenario === "wav-menu-independent-budget" ? 4 : 1;
-      assert.deepEqual(navigations, Array(expectedLoads).fill(creation));
+      assert.deepEqual(navigations, Array(expectedLoads).fill(creation), `${job.code ?? ""} ${JSON.stringify(traces)}`);
     }
     if (["latest-ui-wav-timeout", "latest-ui-wav-timeout-b"].includes(scenario))
       assert.deepEqual(navigations, [creation, creation]);
