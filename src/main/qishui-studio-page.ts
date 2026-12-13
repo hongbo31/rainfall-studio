@@ -2,7 +2,7 @@ import { randomInt } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ElementHandle, FileChooser, Locator, Page } from "playwright-core";
 import { QishuiAiPublishUrlSchema, qishuiInstrumentalStyleSuffix, qishuiOrigin, qishuiProjectIdFromUrl, qishuiPromptLimit, qishuiRegions,
-  qishuiGenerationRetryableRejection, qishuiReleaseRetryableCutoff, type QishuiStudioInput, type QishuiStudioSettings } from "../shared/qishui";
+  qishuiGenerationRetryableRejection, qishuiReleaseDataTimeoutMs, qishuiReleaseRetryableCutoff, type QishuiStudioInput, type QishuiStudioSettings } from "../shared/qishui";
 import { navigatePlatformPage } from "./browser-navigation";
 import { openRelatedBrowserWindow } from "./background-page";
 import { markQishuiStudioPage } from "./qishui-browser-window";
@@ -25,7 +25,6 @@ const releasePageTimeout = 90_000;
 const releaseCoverRetryLimit = 3;
 const releaseClipRetryLimit = 3;
 type ReleaseClipRetries = { count: number };
-const releaseDataTimeout = 10 * 60_000;
 const authorizationDialogTimeout = 90_000;
 const cards = "[data-library-material-id]";
 const modeControl = (page: Page) => page.getByTestId("create-mode-buttons").filter({ visible: true });
@@ -1750,7 +1749,7 @@ async function waitForReleaseData(page: Page, title: string, guard: Guard, clipR
       const readyState = await publish.getAttribute("data-ready");
       if ((astra || readyState !== null) && readyState !== "true") return;
       if (await publish.isEnabled()) return true;
-    }, releaseDataTimeout, "QISHUI_RELEASE_DATA_TIMEOUT");
+    }, qishuiReleaseDataTimeoutMs, "QISHUI_RELEASE_DATA_TIMEOUT");
   } finally {
     await previousRetry?.dispose().catch(() => undefined);
   }

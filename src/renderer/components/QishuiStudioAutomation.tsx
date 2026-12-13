@@ -37,7 +37,6 @@ const errors: Record<string, string> = {
   QISHUI_AUTHORIZATION_DIALOG_TIMEOUT: "点击发布歌曲后，90 秒内未收到可核对的歌曲授权确认，请查看官网窗口或失败截图。",
   QISHUI_RELEASE_SETTINGS_UNAVAILABLE: "发布设置尚未展开，且找不到可点击的设置入口，请查看官网窗口或截图。",
   QISHUI_RELEASE_SETTINGS_PANEL_UNVERIFIED: "已点击发布设置，但发行范围控件未显示，请查看官网窗口或截图。",
-  QISHUI_RELEASE_DATA_TIMEOUT: "发行页、完整版音频或抖音音频片段在 10 分钟内未就绪，请查看官网窗口。",
   QISHUI_AUTHORIZATION_CHANGED: "官网授权内容已发生变化，请打开官网窗口核对。",
   QISHUI_RELEASE_RECEIPT_UNKNOWN: "尚未确认审核回执，请查看官网作品状态。",
   QISHUI_EXPORT_ARCHIVE_UNAVAILABLE: "没有可用的发布归档配置，请检查发布账号、模板和下载目录。",

@@ -338,7 +338,6 @@ Object.assign(reasons, {
  ...qishuiStudioCreationErrors,
  QISHUI_STUDIO_AUTHORIZATION_REQUIRED:'汽水音乐等待核对本首授权协议',
  QISHUI_PLAN_AUTO_AUTHORIZATION_REQUIRED:'此执行曾被旧版自动授权设置拦截',
- QISHUI_RELEASE_DATA_TIMEOUT:'汽水发行页、完整版音频或抖音音频片段加载超时（10 分钟）',
  QISHUI_RELEASE_SETTINGS_UNAVAILABLE:'发布设置未展开，且设置入口不可点击',
  QISHUI_RELEASE_SETTINGS_PANEL_UNVERIFIED:'点击发布设置后，发行范围控件未显示',
  QISHUI_RELEASE_ENTRY_UNAVAILABLE:'本次歌曲的「发行全曲」按钮暂不可操作',

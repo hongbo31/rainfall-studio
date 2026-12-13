@@ -12,6 +12,8 @@ export const qishuiAiVideoModels = ["modelName-aATc2D", "Seedance 2.0 Pro", "See
 export const qishuiAiStudioUrl = qishuiOrigin + "/studio";
 const qishuiExportResultWaitMinutes = 15;
 export const qishuiExportResultTimeoutMs = qishuiExportResultWaitMinutes * 60_000;
+const qishuiReleaseDataWaitMinutes = 15;
+export const qishuiReleaseDataTimeoutMs = qishuiReleaseDataWaitMinutes * 60_000;
 export const qishuiReleaseLyricsLimit = 50_000;
 export function qishuiProjectIdFromUrl(value: string) {
   try {
@@ -297,6 +299,7 @@ export const qishuiStudioCreationErrors = {
   QISHUI_RELEASE_COVER_UPLOAD_UNVERIFIED: "未确认新封面上传完成，发布流程暂停。",
   QISHUI_RELEASE_COVER_UPLOAD_RETRY_EXHAUSTED: "专辑封面已重试上传 3 次，官网仍显示失败。",
   QISHUI_RELEASE_COVER_UPLOAD_RETRY_UNAVAILABLE: "专辑封面的「重试」暂不可点击。",
+  QISHUI_RELEASE_DATA_TIMEOUT: `发行页、完整版音频或抖音音频片段在 ${qishuiReleaseDataWaitMinutes} 分钟内未就绪，请查看官网窗口。`,
   QISHUI_RELEASE_CLIP_RETRY_UNAVAILABLE: "音频片段上传失败，无法确认本曲的重试按钮。",
   QISHUI_RELEASE_CLIP_RETRY_EXHAUSTED: "音频片段重试 3 次后，官网仍显示上传高光片段失败。",
   QISHUI_RELEASE_MATERIALS_UNVERIFIED: "补填后汽水仍提示缺少歌词或封面，请核对发布页。",
