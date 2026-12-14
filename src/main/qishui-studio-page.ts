@@ -8,7 +8,7 @@ import { navigatePlatformPage } from "./browser-navigation";
 import { openRelatedBrowserWindow } from "./background-page";
 import { markQishuiStudioPage } from "./qishui-browser-window";
 import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
-import { clickQishuiSongDetailAction, dismissBookmarkReminder } from "./qishui-song-detail-action";
+import { clickQishuiSongDetailAction, dismissBookmarkReminder, qishuiSongDetailEditor } from "./qishui-song-detail-action";
 import { confirmQishuiEditorSwitch, findQishuiSourceWaveform, hasNewQishuiExportFailure, readQishuiEditorProjectUrl, qishuiEditorExportFailureDialog, qishuiEditorExportProgress,
   qishuiEditorExportResult, qishuiEditorReplyIds,
   qishuiEditorTrackVolumes, saveQishuiEditorExportDownload, splitQishuiAiSongTwoTracks, waitForQishuiEditorExportReady,
@@ -996,7 +996,7 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
   }
   const rename = page.locator('[title="双击重命名"]').filter({ visible: true });
   if (!await rename.count()) {
-    const editor = details.getByRole("button", { name: /^编辑器/u }).filter({ visible: true });
+    const editor = qishuiSongDetailEditor(details);
     await clickQishuiSongDetailAction(page, editor, guard, 5 * 60_000, "QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT", "editor-button",
       { dismissSurvey: () => dismissBlockingRecommendationSurvey(page, editor) });
     await confirmQishuiEditorSwitch(page, guard, async () => await rename.count() === 1,
@@ -1034,8 +1034,7 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
         return await findCandidatePoint(sameCandidate, candidate.title);
       }, 5 * 60_000, "QISHUI_CLASSIC_SPLIT_CANDIDATE_UNAVAILABLE");
       await clickAt(sameCandidate, samePoint, guard, "QISHUI_CLASSIC_SPLIT_CANDIDATE_UNAVAILABLE", "same-candidate-card");
-      const sameEditor = candidateDetails(page, candidate.title).getByRole("button", { name: /^编辑器/u })
-        .filter({ visible: true });
+      const sameEditor = qishuiSongDetailEditor(candidateDetails(page, candidate.title));
       await clickQishuiSongDetailAction(page, sameEditor, guard, 5 * 60_000, "QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE",
         "same-candidate-editor", { dismissSurvey: () => dismissBlockingRecommendationSurvey(page, sameEditor) });
       await confirmQishuiEditorSwitch(page, guard, async () => await sliders.count() > 0,

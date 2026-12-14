@@ -5,6 +5,7 @@ import type { Repository } from "./database";
 export type TianyinLyricOwner = { runId: string; itemId: string; attemptId: string };
 export type TianyinLyricJob = {
   requestId: string;
+  accountId?: string;
   writer: string;
   prompt: string;
   title: string;
@@ -45,7 +46,8 @@ export class TianyinLyrics {
     return job;
   }
 
-  start(input: { requestId?: string; writer?: unknown; prompt?: unknown; title?: unknown; alternateTitle?: unknown; style?: unknown }, owner?: TianyinLyricOwner) {
+  start(input: { accountId?: string; requestId?: string; writer?: unknown; prompt?: unknown; title?: unknown; alternateTitle?: unknown; style?: unknown }, owner?: TianyinLyricOwner) {
+    const accountId = this.requireAccount(input.accountId);
     const writer = tianyinWriter(clean(input.writer, "WRITER", 20)).name;
     const prompt = clean(input.prompt, "PROMPT", tianyinPromptLimit);
     const title = clean(input.title, "TITLE", 200);
@@ -55,13 +57,13 @@ export class TianyinLyrics {
     return this.repo.transaction(() => {
       const existing = this.repo.maybe("settings", jobKey(requestId))?.job as TianyinLyricJob | undefined;
       if (existing) {
-        if (existing.writer !== writer || existing.prompt !== prompt || existing.owner?.attemptId !== owner?.attemptId ||
+        if (existing.accountId !== accountId || existing.writer !== writer || existing.prompt !== prompt || existing.owner?.attemptId !== owner?.attemptId ||
             existing.owner?.runId !== owner?.runId || existing.owner?.itemId !== owner?.itemId)
           throw Error("TIANYIN_REQUEST_CONFLICT");
         return existing;
       }
       const job: TianyinLyricJob = {
-        requestId, writer, prompt, title, alternateTitle, style,
+        requestId, accountId, writer, prompt, title, alternateTitle, style,
         ...(owner ? { owner } : {}),
         state: "queued",
         createdAt: new Date().toISOString(),
@@ -79,14 +81,20 @@ export class TianyinLyrics {
   ready() {
     return this.repo.settingsByPrefix(activePrefix).map(row => ({ requestId: String(row.requestId) }));
   }
+
+  private requireAccount(accountId?: string) {
+    if (!accountId || this.repo.maybe("accounts", accountId)?.provider !== "netease") throw Error("TIANYIN_ACCOUNT_REQUIRED");
+    return accountId;
+  }
   /** 浏览器轮到它时领取一次，返回词人与文案；同一任务不会并发领取。 */
   next(requestId: string) {
     return this.repo.transaction(() => {
       const job = this.get(requestId);
       if (!live(job) || job.turnId) return null;
+      const accountId = this.requireAccount(job.accountId);
       const turnId = randomUUID();
       this.save({ ...job, state: "running", turnId });
-      return { requestId, turnId, writer: job.writer, prompt: job.prompt };
+      return { requestId, turnId, accountId, writer: job.writer, prompt: job.prompt };
     });
   }
   answer(requestId: string, rawLyrics: string, turnId: string) {

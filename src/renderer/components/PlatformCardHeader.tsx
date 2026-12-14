@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import type { PlatformAccount } from "../../shared/platform-accounts";
+import { AccountProviderSchema, type PlatformAccount } from "../../shared/platform-accounts";
 import { platformPageUrls } from "../../shared/platform-directory";
 import { accountLoginText, type AccountSessionStatus } from "../account-session";
 import { Badge, useStudio } from "../context";
@@ -49,7 +49,8 @@ export function usePlatformPage(provider: string, account?: PlatformAccount, mis
     if (opening) return;
     const blocked = offline ? "离线验收期间无法打开官网。"
       : accountId && data.mode !== "production" ? "请切换到真实本地库核对账号。"
-      : !accountId && (missingAccount || (!Object.hasOwn(platformPageUrls, provider) && "请先配置平台页面。"));
+      : !accountId && (missingAccount || (AccountProviderSchema.safeParse(provider).success && "请先添加并选择平台账号。")
+        || (!Object.hasOwn(platformPageUrls, provider) && "请先配置平台页面。"));
     if (blocked) {
       setFeedback({ scope, text: blocked, error: true });
       return;

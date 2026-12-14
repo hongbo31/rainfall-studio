@@ -30,6 +30,7 @@ import { inspectMiguPortalLogin } from "./migu/portal";
 import { miguPortalLoginMarker } from "./migu/portal-page";
 import { doubaoLoginState, doubaoOrigin, prepareDoubaoChat, type DoubaoChat } from "./doubao-browser";
 import type { DoubaoLyricOptions } from "../shared/doubao-lyrics";
+import { inspectNeteaseSession, neteaseUploadUrl } from "./netease/session";
 
 export function scopedDirectory(root: string, ...parts: string[]) {
   let directory = root;
@@ -60,12 +61,12 @@ function installedBrowser() {
 
 export async function launchAccountBrowser(profile: string, provider?: PlatformAccount["provider"], headless = false) {
   fs.mkdirSync(profile, { recursive: true });
-  const pule = provider === "yourmusic";
+  const chinaLocale = provider === "yourmusic" || provider === "netease";
   const context = await chromium.launchPersistentContext(profile, {
     ...automationBrowserLaunchOptions(headless ? "background" : "visible"),
-    acceptDownloads: pule || provider === "suno_cn",
+    acceptDownloads: chinaLocale || provider === "suno_cn",
     viewport: browserViewport(headless),
-    ...(pule ? { locale: "zh-CN" } : {}),
+    ...(chinaLocale ? { locale: "zh-CN" } : {}),
     timeout: 30_000,
   });
   if (!headless) await observeVisibleBrowserWindows(context);
@@ -125,6 +126,8 @@ export class PlatformBrowserSessions {
   private readonly miguTaskPages = new WeakSet<Page>();
   private readonly doubaoTasks = new Map<string, { ownsProfile: boolean }>();
   private readonly doubaoTaskPages = new WeakSet<Page>();
+  private readonly tianyinPages = new WeakMap<BrowserContext, Page>();
+  private readonly tianyinTasks = new Set<string>();
   private readonly puleLoginPages = new WeakSet<Page>();
   private readonly sunoTaskPages = new WeakSet<Page>();
   private readonly qishuiAutomationBrowsers = new Map<AutomationBrowserMode, Promise<Browser>>();
@@ -368,6 +371,42 @@ export class PlatformBrowserSessions {
     const loginRequired = context?.pages().some(page => !page.isClosed() && isOfficialSignInRoute(page.url(), officialUrl));
     const loginState: AccountLoginState = loginRequired ? "expired" : "unknown";
     return { ...this.status(accountId), loginState };
+  }
+
+  async neteaseStatus(accountId: string) {
+    const state = await inspectNeteaseSession(await this.contexts.get(accountId));
+    return {
+      ...this.status(accountId), ...state,
+      loginState: state.loggedIn ? "valid" as const : "unknown" as const,
+      profileVerified: state.loggedIn,
+      profile: state.loginName ? { accountKey: state.loginName, maskedAccount: state.loginName, artists: [] } : null,
+    };
+  }
+
+  async readTianyinPage(accountId: string) {
+    const context = await this.contexts.get(accountId);
+    const page = context && this.tianyinPages.get(context);
+    return page && !page.isClosed() ? page : undefined;
+  }
+
+  async withTianyinPage<T>(accountId: string, guard: () => void, action: (page: Page) => Promise<T>) {
+    guard();
+    if (this.tianyinTasks.has(accountId)) throw Error("TIANYIN_ACCOUNT_BUSY");
+    this.tianyinTasks.add(accountId);
+    try {
+      const context = await this.openContext(accountId, "netease");
+      guard();
+      const current = this.tianyinPages.get(context);
+      const page = current && !current.isClosed() ? current :
+        context.pages().find(tab => !tab.isClosed() && tab.url() === "about:blank") ?? await context.newPage();
+      this.tianyinPages.set(context, page);
+      guard();
+      const result = await action(page);
+      guard();
+      return result;
+    } finally {
+      this.tianyinTasks.delete(accountId);
+    }
   }
 
   async doubaoStatus(accountId: string) {
@@ -732,12 +771,18 @@ export class PlatformBrowserSessions {
     const puleLogin = account.provider === "yourmusic" && url === puleLoginUrl;
     const sunoTask = account.provider === "suno_cn" && this.taskWindows.usesAccount(account.id);
     const pages = context.pages().filter(tab => !tab.isClosed() && !this.sunoTaskPages.has(tab) && !this.doubaoTaskPages.has(tab) &&
+      this.tianyinPages.get(context) !== tab &&
       !isQishuiStudioPage(tab));
-    const matchesQishuiRoute = (tab: Page) => account.provider !== "qishui" ||
-      tab.url().startsWith(qishuiOrigin + (url === qishuiPublishUrl ? "/console/" : "/studio/"));
+    const matchesRoute = (tab: Page) => {
+      if (account.provider === "qishui")
+        return tab.url().startsWith(qishuiOrigin + (url === qishuiPublishUrl ? "/console/" : "/studio/"));
+      if (account.provider === "netease" && url === neteaseUploadUrl)
+        return new URL(tab.url()).pathname === new URL(neteaseUploadUrl).pathname;
+      return true;
+    };
     const existing =
-      pages.find((tab) => matchesQishuiRoute(tab) && (tab.url().startsWith(origin) ||
-        account.provider === "suno_cn" && tab.url().startsWith(sunoCnOrigin + "/")) &&
+      pages.find((tab) => (tab.url().startsWith(origin) ||
+        account.provider === "suno_cn" && tab.url().startsWith(sunoCnOrigin + "/")) && matchesRoute(tab) &&
         (!puleLogin || tab.url() === url || this.puleLoginPages.has(tab))) ??
       (sunoTask ? undefined : pages.find(tab => tab.url() === "about:blank"));
     const page = existing ?? (sunoTask ? await openSunoProfileWindow(context) : await context.newPage());
@@ -758,6 +803,7 @@ export class PlatformBrowserSessions {
       ...(account.provider === "qishui" ? { qishuiState: await inspectQishuiSession(page) } : {}),
       ...(account.provider === "yourmusic" ? { puleState: await inspectPuleSession(page) } : {}),
       ...(account.provider === "migu" ? await this.miguStatus(account.id) : {}),
+      ...(account.provider === "netease" ? await this.neteaseStatus(account.id) : {}),
       ...(account.provider === "doubao_web" ? await this.doubaoStatus(account.id) : {}),
     };
   }

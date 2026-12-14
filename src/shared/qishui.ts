@@ -411,7 +411,7 @@ export const qishuiStudioCreationErrors = {
   QISHUI_EXPORT_ARCHIVE_FIRST_FAILED: "两首候选的下载流程已完成，但第一首写入本地发布目录失败；请检查下载目录和磁盘空间。",
   QISHUI_EXPORT_ARCHIVE_SECOND_FAILED: "两首候选的下载流程已完成，但第二首写入本地发布目录失败；请检查下载目录和磁盘空间。",
   QISHUI_EXPORT_CHECKPOINT_FAILED: "两首歌曲已保存；执行记录同步未完成，请刷新计划详情核对状态。",
-  QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT: "已点击候选歌曲，但 5 分钟内没有出现“编辑器”入口；请检查汽水页面是否完成歌曲选择。",
+  QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT: "已点击候选歌曲，但 5 分钟内未能确认并点击本曲的「编辑器」入口。请查看平台操作明细和失败截图。",
   QISHUI_CLASSIC_SPLIT_TIMEOUT: "音轨分离在刷新重试 3 次后仍未完成；已保留生成歌曲，请在官网核对编辑器状态。",
   QISHUI_CLASSIC_SPLIT_CANDIDATE_UNAVAILABLE: "刷新后未能重新定位本次候选歌曲，已停止以避免处理其他作品。",
   QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE: "本次歌曲的编辑器或音轨尚未就绪，已停止音轨分离；请查看失败截图。",

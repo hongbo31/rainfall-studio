@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -6,15 +8,18 @@ import test from "node:test";
 import { compileFunction } from "node:vm";
 import { buildSync } from "esbuild";
 import { chromium } from "playwright-core";
-import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
+import { headlessChromiumOptions, launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
 const { outputFiles } = buildSync({
   stdin: {
     contents: `export { PlatformBrowserSessions, accountBrowserDirectory } from './src/main/browser-accounts';
+      export { neteaseUploadUrl } from './src/main/netease/session';
       export { fanqieBrowserFailureCode } from './src/main/fanqie/browser-errors';
+      export { splitFanqieAccountInput } from './src/main/fanqie/account-sessions';
       export { fanqieCatalogError } from './src/main/fanqie/catalog-session';
       export { planExecutionMessage } from './src/renderer/plan-execution-labels';
       export { receivePuleWave } from './src/main/pule-wav-transfer';
+      export { accountProviders } from './src/shared/platform-accounts';
       export { platformAccountLoginUrl } from './src/shared/platform-directory';`,
     resolveDir: path.resolve(import.meta.dirname, ".."),
   },
@@ -25,9 +30,140 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
   compiled, compiled.exports, createRequire(import.meta.url), import.meta.dirname,
 );
 const { PlatformBrowserSessions, accountBrowserDirectory, fanqieBrowserFailureCode, fanqieCatalogError, planExecutionMessage,
-  receivePuleWave, platformAccountLoginUrl } = compiled.exports;
+  receivePuleWave, platformAccountLoginUrl, neteaseUploadUrl, accountProviders, splitFanqieAccountInput } = compiled.exports;
 const account = { id: "89cef175-b098-4dca-a6cf-a08a64e2e640", provider: "netease" };
 const officialUrl = platformAccountLoginUrl(account.provider);
+
+test("Netease accounts keep separate cookies, Tianyin tabs, upload pages, and persistent login", async t => {
+  const project = path.resolve(import.meta.dirname, "..");
+  const buildRoot = path.join(path.dirname(project), path.basename(project) + "-build");
+  await mkdir(buildRoot, { recursive: true });
+  const root = await mkdtemp(path.join(buildRoot, "netease-isolation-"));
+  const first = account;
+  const second = { ...account, id: randomUUID() };
+  const byProfile = new Map();
+  const sessions = new PlatformBrowserSessions(root, async (profile, provider) => {
+    assert.equal(provider, "netease");
+    const context = await chromium.launchPersistentContext(profile, { ...headlessChromiumOptions(chromium), serviceWorkers: "block" });
+    byProfile.set(profile, context);
+    try {
+      await context.route("**/*", route => {
+        const url = new URL(route.request().url());
+        return url.origin === new URL(officialUrl).origin
+          ? route.fulfill({ contentType: "text/html", body: '<p class="nickname">测试音乐人</p>' })
+          : route.abort();
+      });
+      return context;
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+  });
+  t.after(async () => {
+    await sessions.close();
+    assert.equal(path.dirname(root), buildRoot);
+    await rm(root, { recursive: true, force: true });
+  });
+  const guard = () => {};
+  const profile = row => accountBrowserDirectory(root, row.id);
+  const context = row => byProfile.get(profile(row));
+  const setLogin = async (row, token) => {
+    await context(row).addCookies([{ url: new URL(officialUrl).origin + "/", name: "MUSIC_U", value: token,
+      expires: Math.floor(Date.now() / 1000) + 86_400 }]);
+    await context(row).pages()[0].evaluate(value => localStorage.setItem("account", value), token);
+  };
+
+  await sessions.open(first, officialUrl, guard);
+  await setLogin(first, "fixture-first");
+  assert.equal((await sessions.neteaseStatus(first.id)).loginState, "valid");
+  assert.equal((await sessions.neteaseStatus(second.id)).opened, false);
+  assert.equal((await sessions.open(second, officialUrl, guard)).loginState, "unknown");
+  assert.equal(await context(second).pages()[0].evaluate(() => localStorage.getItem("account")), null);
+  await setLogin(second, "fixture-second");
+  const upload = await sessions.open(second, neteaseUploadUrl, guard);
+  assert.equal(upload.url, neteaseUploadUrl);
+  assert.equal(await context(second).pages().find(page => page.url() === neteaseUploadUrl)
+    .evaluate(() => localStorage.getItem("account")), "fixture-second");
+  assert.ok(context(first).pages().every(page => page.url() !== neteaseUploadUrl));
+  assert.equal(await sessions.readTianyinPage(first.id), undefined);
+  await Promise.all([[first, "fixture-first"], [second, "fixture-second"]].map(([row, token]) =>
+    sessions.withTianyinPage(row.id, guard, async page => {
+      assert.equal(page.context(), context(row));
+      await page.goto(new URL("/st/tianyin", officialUrl).href);
+      assert.equal(await page.evaluate(() => localStorage.getItem("account")), token);
+      await assert.rejects(sessions.withTianyinPage(row.id, guard, async () => assert.fail("reused a busy tab")), /TIANYIN_ACCOUNT_BUSY/);
+    })));
+  assert.notEqual(await sessions.readTianyinPage(first.id), await sessions.readTianyinPage(second.id));
+  await sessions.closeAccount(first.id);
+  assert.equal((await sessions.neteaseStatus(first.id)).opened, false);
+  assert.equal((await sessions.neteaseStatus(second.id)).loginState, "valid");
+  assert.equal((await sessions.open(first, officialUrl, guard)).loginState, "valid");
+  assert.equal(await context(first).pages()[0].evaluate(() => localStorage.getItem("account")), "fixture-first");
+  assert.equal(byProfile.size, 2);
+});
+
+test("all managed platforms allocate an independent browser profile per account", async () => {
+  const profiles = [];
+  const sessions = new PlatformBrowserSessions(os.tmpdir(), async (profile, provider) => {
+    profiles.push({ profile, provider });
+    return { on() {}, async close() {} };
+  });
+  try {
+    const accounts = accountProviders.flatMap(provider => [randomUUID(), randomUUID()].map(id => ({ id, provider })));
+    const contexts = await Promise.all(accounts.map(({ id, provider }) => sessions.openContext(id, provider)));
+    assert.equal(new Set(contexts).size, accounts.length);
+    assert.equal(new Set(profiles.map(({ profile }) => profile)).size, accounts.length);
+    for (const [index, { id, provider }] of accounts.entries()) {
+      assert.deepEqual(profiles[index], { profile: accountBrowserDirectory(os.tmpdir(), id), provider });
+      assert.equal(await sessions.openContext(id, provider), contexts[index]);
+    }
+    assert.equal(profiles.length, accounts.length);
+  } finally {
+    await sessions.close();
+  }
+});
+
+test("QQ Music and Kugou accounts keep separate storage even on the same official origin", async t => {
+  const project = path.resolve(import.meta.dirname, "..");
+  const buildRoot = path.join(path.dirname(project), path.basename(project) + "-build");
+  await mkdir(buildRoot, { recursive: true });
+  const root = await mkdtemp(path.join(buildRoot, "tme-domain-isolation-"));
+  const qq = { id: randomUUID(), provider: "qqmusic" };
+  const kugou = { id: randomUUID(), provider: "kugou" };
+  const url = platformAccountLoginUrl(qq.provider);
+  assert.equal(url, platformAccountLoginUrl(kugou.provider));
+  const pages = new Map();
+  const sessions = new PlatformBrowserSessions(root, async (profile, provider) => {
+    const context = await chromium.launchPersistentContext(profile, { ...headlessChromiumOptions(chromium), serviceWorkers: "block" });
+    await context.route("**/*", route => route.request().url() === url
+      ? route.fulfill({ contentType: "text/html", body: "<p>平台登录测试</p>" }) : route.abort());
+    pages.set(provider, context.pages()[0]);
+    return context;
+  });
+  t.after(async () => {
+    await sessions.close();
+    assert.equal(path.dirname(root), buildRoot);
+    await rm(root, { recursive: true, force: true });
+  });
+  await sessions.open(qq, url, () => {});
+  await pages.get(qq.provider).evaluate(() => {
+    localStorage.setItem("activeAccount", "qq-fixture");
+    document.cookie = "session=qq-fixture; Path=/";
+  });
+  await sessions.open(kugou, url, () => {});
+  assert.deepEqual(await pages.get(kugou.provider).evaluate(() => [localStorage.getItem("activeAccount"), document.cookie]), [null, ""]);
+  await pages.get(kugou.provider).evaluate(() => { document.cookie = "session=kugou-fixture; Path=/"; });
+  assert.equal(await pages.get(qq.provider).evaluate(() => document.cookie), "session=qq-fixture");
+});
+
+test("Fanqie browser actions require an explicit account ID", () => {
+  assert.throws(() => splitFanqieAccountInput({}), /FANQIE_DOWNLOAD_ACCOUNT_REQUIRED/);
+  assert.throws(() => splitFanqieAccountInput({ accountId: "wrong-account" }));
+  const accountId = randomUUID();
+  assert.deepEqual(splitFanqieAccountInput({ accountId, batchId: "fixture-batch" }), {
+    accountId, actionInput: { batchId: "fixture-batch" },
+  });
+});
 
 test("Migu launches the selected account profile in the configured mode", async () => {
   const accountIds = ["89cef175-b098-4dca-a6cf-a08a64e2e640", "789ef25b-84e2-4b73-bb6e-eae5e718ce82"];

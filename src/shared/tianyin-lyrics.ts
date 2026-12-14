@@ -22,6 +22,7 @@ export function tianyinWriter(name: string | undefined) {
 export const tianyinPromptLimit = 3000;
 
 export const TianyinLyricOptionsSchema = z.strictObject({
+  accountId: z.uuid().optional(),
   writer: z.string().trim().min(1).max(20),
   prompt: z.string().trim().min(1).max(tianyinPromptLimit),
 });
@@ -31,7 +32,12 @@ export const defaultTianyinLyricOptions: TianyinLyricOptions = { writer: "叶峰
 
 export const tianyinReasonLabels: Record<string, string> = {
   TIANYIN_NODE_CONFIG_REQUIRED: "请为网易天音节点选择作词人并填写作词文案",
-  TIANYIN_LOGIN_REQUIRED: "请先在「平台管理 → 作词 → 网易天音」打开窗口并完成登录",
+  TIANYIN_ACCOUNT_REQUIRED: "请为网易天音节点选择可用的网易云音乐账号",
+  TIANYIN_OFFLINE: "离线验收期间无法打开网易天音",
+  TIANYIN_ACCOUNT_BUSY: "此账号有正在运行的网易天音作词操作",
+  TIANYIN_LOGIN_REQUIRED: "请在该网易云账号的专属窗口完成登录",
+  TIANYIN_WRITER_REQUIRED: "请先选择作词人",
+  TIANYIN_PROMPT_REQUIRED: "请先填写作词文案",
   TIANYIN_PROMPT_BOX_MISSING: "没找到网易天音的作词输入框，请核对该窗口页面",
   TIANYIN_GENERATE_BUTTON_MISSING: "没找到「生成」按钮，请核对该窗口页面",
   TIANYIN_WRITER_MISSING: "没找到所选作词人，请在网易天音窗口确认下拉内容",

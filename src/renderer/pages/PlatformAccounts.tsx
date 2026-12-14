@@ -12,7 +12,7 @@ import { Badge, names, PageHead, useStudio } from "../context";
 import { isRendererQueryCancelled, rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
 import AccountBinding from "../components/AccountBinding";
 import ChoiceButtons from "../components/ChoiceButtons";
-import LocalArtistCreator, { type LocalArtist } from "../components/LocalArtistCreator";
+import LocalArtistCreator, { usesLocalStyleTemplates, type LocalArtist } from "../components/LocalArtistCreator";
 import MiguLoginCredentials from "../components/MiguLoginCredentials";
 import { miguErrorText } from "../components/MiguTemplateSelection";
 import MiguTemplates from "../components/MiguTemplates";
@@ -42,19 +42,6 @@ function AccountDetails({ account, artists, status, onStatus }: {
   const miguProduction = migu && production && !runtime.offlineAcceptance;
   const supportedTargets = platformTargets.filter((target) => accountSupportsTarget(account.provider, target));
   const configurations: PlatformConfiguration[] = data.platformConfigurations ?? [];
-
-  // 网易云：专属窗口里登录成功后自动刷新状态，不需要手动点按钮
-  useEffect(() => {
-    if (!netease || !production) return;
-    let stopped = false;
-    const timer = setInterval(() => {
-      if (stopped) return;
-      void call("accountSession.status", { accountId: account.id }, { refreshSnapshot: false })
-        .then((next) => { if (!stopped) onStatus(next); })
-        .catch(() => undefined);
-    }, 6000);
-    return () => { stopped = true; clearInterval(timer); };
-  }, [netease, production, account.id]);
 
   const act = async (run: () => Promise<unknown>, success?: string) => {
     if (busy) return;
@@ -407,7 +394,7 @@ export default function PlatformAccounts({
         }}>
           <h2>删除平台账号</h2>
           <p>删除「{deleting.name}」？{!["migu", "yourmusic", "miaoxiang", "doubao_web"].includes(deleting.provider) &&
-            (deleting.provider === "fanqie" ? "关联风格模板将转为未关联。" : "关联艺人将转为未关联。")}</p>
+            (usesLocalStyleTemplates(deleting.provider) ? "关联风格模板将转为未关联。" : "关联艺人将转为未关联。")}</p>
           {error && <p role="alert">{error}</p>}
           <div className="plan-editor-footer">
             <button type="button" autoFocus disabled={saving} onClick={() => { setDeleting(undefined); setError(""); }}>取消</button>

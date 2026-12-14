@@ -8,14 +8,14 @@ import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
 const { outputFiles } = await build({
-  stdin: { contents: 'export * from "./src/main/qishui-studio-page"; export { QishuiStudio } from "./src/main/qishui-studio"; export { clickQishuiSongDetailAction } from "./src/main/qishui-song-detail-action";', resolveDir: process.cwd() },
+  stdin: { contents: 'export * from "./src/main/qishui-studio-page"; export { QishuiStudio } from "./src/main/qishui-studio"; export { clickQishuiSongDetailAction } from "./src/main/qishui-song-detail-action"; export { readBrowserStepLogs, withBrowserStepLog } from "./src/main/browser-step-log";', resolveDir: process.cwd() },
   bundle: true, write: false, platform: "node", format: "esm",
 });
 const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
   findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, splitQishuiClassicTwoTracks,
-  deleteQishuiUntitledProjects, QishuiStudio, clickQishuiSongDetailAction,
+  deleteQishuiUntitledProjects, QishuiStudio, clickQishuiSongDetailAction, readBrowserStepLogs, withBrowserStepLog,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const origin = "https://music.douyin.com";
@@ -280,7 +280,11 @@ for (const platform of ["qishui", "fanqie"]) {
       source.textContent = "本轮经典候选";
       source.dataset.title = source.textContent;
       const details = document.querySelector("#details");
-      const editorButton = document.createElement("button");
+      const editorButton = document.createElement(retryExport ? "div" : "button");
+      if (retryExport) {
+        editorButton.setAttribute("role", "button");
+        editorButton.setAttribute("aria-label", "打开歌曲工作区");
+      }
       editorButton.textContent = "编辑器";
       details.append(editorButton);
       source.addEventListener("click", () => {
@@ -1481,15 +1485,29 @@ test("汽水详情入口在模态弹窗或禁用状态下不会自动点击", as
   const { page, guard } = await setup(t, '<button id="editor" onclick="document.body.dataset.clicked=1">编辑器</button>' +
     '<div aria-modal="true" role="dialog" style="position:fixed;inset:0;background:gray">现有提示</div>');
   const editor = page.getByRole("button", { name: "编辑器" });
-  await assert.rejects(clickQishuiSongDetailAction(page, editor, guard, 1100, "TEST_BLOCKED", "editor"),
+  const root = await studioLogRoot(t), requestId = randomUUID();
+  const click = timeout => withBrowserStepLog(root, "qishui", requestId,
+    () => clickQishuiSongDetailAction(page, editor, guard, timeout, "TEST_BLOCKED", "editor"));
+  await assert.rejects(click(1100),
     { message: "TEST_BLOCKED" });
   await page.evaluate(() => {
     document.querySelector("[aria-modal]").remove();
     document.querySelector("#editor").disabled = true;
   });
-  await assert.rejects(clickQishuiSongDetailAction(page, editor, guard, 500, "TEST_BLOCKED", "editor"),
+  await assert.rejects(click(500),
     { message: "TEST_BLOCKED" });
   assert.equal(await page.evaluate(() => document.body.dataset.clicked), undefined);
+  const logs = await readBrowserStepLogs(root, { requestId });
+  assert.deepEqual(logs.filter(row => row.step === "song-detail-action-diagnostic").reverse().map(row => row.code),
+    ["QISHUI_SONG_DETAIL_ACTION_MODAL_BLOCKED", "QISHUI_SONG_DETAIL_ACTION_NOT_READY"]);
+});
+
+test("汽水详情可以点击使用 ARIA 按钮角色的编辑器入口", async t => {
+  const { page, guard } = await setup(t, '<div role="button" tabindex="0" onclick="document.body.dataset.clicked=1">编辑器</div>');
+  const editor = page.getByRole("button", { name: "编辑器", exact: true });
+  assert.equal(await editor.isVisible(), true);
+  await clickQishuiSongDetailAction(page, editor, guard, 600, "TEST_BLOCKED", "editor");
+  assert.equal(await page.evaluate(() => document.body.dataset.clicked), "1");
 });
 
 test("汽水发行全曲入口被推荐问卷遮挡时先关闭问卷再继续", async t => {

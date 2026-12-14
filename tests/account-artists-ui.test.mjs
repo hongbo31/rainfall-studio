@@ -35,6 +35,8 @@ test("account management scopes the artist roster and edits it in a right panel"
   const first = await addAccount("素素");
   const second = await addAccount("其他账号");
   const pule = await addAccount("谱乐原账号", "yourmusic");
+  const netease = await addAccount("网易云账号甲", "netease");
+  const otherNetease = await addAccount("网易云账号乙", "netease");
   const openedAccounts = [];
   const deletedAccounts = [];
   const createdProfiles = [];
@@ -61,6 +63,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   const secondArtist = await addArtist("另一位歌手", second.id, secondPrompt.id);
   const legacy = await addArtist("未关联的旧艺人");
   const puleArtist = await addArtist("谱乐原有艺人", pule.id);
+  const neteaseArtist = await addArtist("网易云原有配置", netease.id, firstPrompt.id);
 
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
@@ -362,6 +365,116 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect((await call("platformConfig.list")).find(row => row.target === "fanqie").accountId).toBeNull();
   expect(uploadCalls).toEqual([]);
   expect((await call("downloadArchive.read")).accountId).toBeNull();
+
+  await provider.selectOption("netease");
+  await accountList.getByRole("button", { name: netease.name, exact: true }).click();
+  await expect(roster.getByText(neteaseArtist.name, { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "艺人信息", exact: true })).toHaveCount(0);
+  await roster.getByRole("button", { name: `编辑 ${neteaseArtist.name}`, exact: true }).click();
+  const neteaseForm = drawer.getByRole("form", { name: `编辑风格模板 · ${neteaseArtist.name}` });
+  await expect(neteaseForm.getByRole("button", { name: "保存风格模板", exact: true })).toBeVisible();
+  await neteaseForm.getByRole("button", { name: "关闭", exact: true }).click();
+  await login.click();
+  await accountList.getByRole("button", { name: otherNetease.name, exact: true }).click();
+  await expect(roster.getByText("此账号暂无风格模板", { exact: true })).toBeVisible();
+  await login.click();
+  expect(openedAccounts.slice(-2)).toEqual([{ accountId: netease.id }, { accountId: otherNetease.id }]);
+  expect(studio.get("accountLocalArtists", neteaseArtist.id).accountId).toBe(netease.id);
+});
+
+test("Netease publication opens and closes only the selected account session", async t => {
+  const accounts = ["网易云甲", "网易云乙"].map(name => ({ id: randomUUID(), name, provider: "netease" }));
+  const { outputFiles } = await build({
+    stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
+      import React from "react";
+      import { createRoot } from "react-dom/client";
+      import { Context } from "./src/renderer/context";
+      import PublicationAutomationDialog from "./src/renderer/components/PublicationAutomationDialog";
+      createRoot(document.body).render(<Context.Provider value={{ data: { mode: "production" }, runtime: {} }}>
+        <PublicationAutomationDialog node={{ label: "网易云音乐" }} platform="netease"
+          accounts={${JSON.stringify(accounts)}} onClose={() => {}} />
+      </Context.Provider>);
+    ` }, bundle: true, write: false,
+  });
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const actions = [], opened = new Set();
+  await page.exposeFunction("neteaseFixtureSession", (action, { accountId }) => {
+    if (action !== "status") actions.push([action, accountId]);
+    if (action === "open") opened.add(accountId);
+    if (action === "close") opened.delete(accountId);
+    return { ok: true, value: { opened: opened.has(accountId), loggedIn: opened.has(accountId), url: "" } };
+  });
+  await page.evaluate(() => { window.rainfall = { neteaseSession: window.neteaseFixtureSession }; });
+  await page.addScriptTag({ content: outputFiles[0].text });
+  const dialog = page.getByRole("dialog");
+  const select = dialog.getByRole("combobox", { name: "发布账号" });
+  const open = dialog.getByRole("button", { name: "打开音乐人窗口" });
+  const upload = dialog.getByRole("button", { name: "进入上传页" });
+  await expect(dialog.getByText("执行前请选择发布账号。")).toBeVisible();
+  await expect(open).toHaveCount(0);
+  await select.selectOption(accounts[0].id);
+  await open.click();
+  await expect(upload).toBeEnabled();
+  await select.selectOption(accounts[1].id);
+  await expect(upload).toBeDisabled();
+  await open.click();
+  await upload.click();
+  await dialog.getByRole("button", { name: "关闭窗口", exact: true }).click();
+  await expect(upload).toBeDisabled();
+  await select.selectOption(accounts[0].id);
+  await expect(upload).toBeEnabled();
+  expect(actions).toEqual([
+    ["open", accounts[0].id], ["open", accounts[1].id], ["uploadPage", accounts[1].id], ["close", accounts[1].id],
+  ]);
+});
+
+test("platform cards require a managed account and Tianyin opens the selected account only", async t => {
+  const accounts = ["网易云甲", "网易云乙"].map(name => ({ id: randomUUID(), name, provider: "netease" }));
+  const { outputFiles } = await build({
+    stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
+      import React from "react";
+      import { createRoot } from "react-dom/client";
+      import { Context } from "./src/renderer/context";
+      import Header, { usePlatformPage } from "./src/renderer/components/PlatformCardHeader";
+      import Tianyin from "./src/renderer/components/TianyinLyricAutomation";
+      function Card({ provider, title }) {
+        const page = usePlatformPage(provider);
+        return <Header id={provider} title={title} page={page} />;
+      }
+      createRoot(document.body).render(<Context.Provider value={{ data: { mode: "production" }, runtime: {} }}>
+        <Card provider="tme" title="腾讯音乐人" />
+        <Card provider="deepseek" title="DeepSeek" />
+        <Tianyin accounts={${JSON.stringify(accounts)}} />
+      </Context.Provider>);
+    ` }, bundle: true, write: false,
+  });
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const links = [], sessions = [];
+  await page.exposeFunction("openFixtureLink", provider => { links.push(provider); return { ok: true }; });
+  await page.exposeFunction("openFixtureTianyin", (action, { accountId }) => {
+    sessions.push([action, accountId]);
+    return { ok: true, value: {} };
+  });
+  await page.evaluate(() => { window.rainfall = { openOfficial: window.openFixtureLink, neteaseTianyin: window.openFixtureTianyin }; });
+  await page.addScriptTag({ content: outputFiles[0].text });
+  await page.getByRole("button", { name: "打开 腾讯音乐人 页面" }).click();
+  await expect(page.getByRole("alert")).toHaveText("请先添加并选择平台账号。");
+  const tianyin = page.getByRole("button", { name: "打开 网易天音 页面" });
+  const select = page.getByRole("combobox", { name: "网易天音账号" });
+  await expect(tianyin).toBeDisabled();
+  for (const { id } of accounts) {
+    await select.selectOption(id);
+    await tianyin.click();
+    await expect(page.getByText("已打开网易天音。", { exact: true })).toBeVisible();
+  }
+  await page.getByRole("button", { name: "打开 DeepSeek 页面" }).click();
+  await expect(page.getByText("页面已打开", { exact: true })).toBeVisible();
+  expect(links).toEqual(["deepseek"]);
+  expect(sessions).toEqual(accounts.map(account => ["open", account.id]));
 });
 
 test("Qishui lists style names and edits or creates templates in a right-side dialog without artist management", async t => {

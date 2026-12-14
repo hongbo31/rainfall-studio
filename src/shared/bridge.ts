@@ -94,8 +94,8 @@ export function createBridge(invoke: (channel: BridgeChannel, ...args: unknown[]
     exportFile: (kind, input = {}) => invoke(channels.exportFile, kind, input),
     setMode: mode => invoke(channels.setMode, mode),
     openOfficial: provider => invoke(channels.openOfficial, provider),
-    neteaseSession: (action, input = {}) => invoke(channels.neteaseSession, action, input),
-    neteaseTianyin: (action, input = {}) => invoke(channels.neteaseTianyin, action, input),
+    neteaseSession: (action, input) => invoke(channels.neteaseSession, action, input),
+    neteaseTianyin: (action, input) => invoke(channels.neteaseTianyin, action, input),
     performance: Object.freeze({
       recordTelemetry: batch => {
         flushCallMetrics();

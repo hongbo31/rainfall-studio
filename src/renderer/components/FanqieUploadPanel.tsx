@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {rendererQueryRpcKey,scheduleRendererQuery} from '../query-scheduler';
 
 /** This dedicated first-step flow does not enable the unrelated multi-platform publication queue. */
-export default function FanqieUploadPanel({mode,selectedTitles=[],works=[],artists=[]}:{mode:string;selectedTitles?:string[];works?:any[];artists?:any[]}) {
+export default function FanqieUploadPanel({mode,accountId,selectedTitles=[],works=[],artists=[]}:{mode:string;accountId:string;selectedTitles?:string[];works?:any[];artists?:any[]}) {
   const [state,setState]=useState<any>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[title,setTitle]=useState('');
   const [confirmed,setConfirmed]=useState(false),[progress,setProgress]=useState('');const scope=useRef(0),inFlight=useRef(false);
   const [workId,setWorkId]=useState(''),[variant,setVariant]=useState<'A'|'B'>('A'),[ai,setAi]=useState(true);
@@ -15,21 +15,21 @@ export default function FanqieUploadPanel({mode,selectedTitles=[],works=[],artis
   };
   useEffect(()=>{
     const epoch=++scope.current;setState(null);setError('');setConfirmed(false);setBusy(false);setProgress('');setWorkId('');inFlight.current=false;
-    if(mode==='production'&&window.rainfall?.fanqieUpload)void scheduleRendererQuery('fanqieUpload.status',()=>window.rainfall.fanqieUpload('status')).promise.then(r=>{if(epoch===scope.current&&r.ok)setState(r.value)}).catch(()=>{});
+    if(mode==='production'&&accountId&&window.rainfall?.fanqieUpload)void scheduleRendererQuery(rendererQueryRpcKey(mode,'fanqieUpload.status',{accountId}),()=>window.rainfall.fanqieUpload('status',{accountId})).promise.then(r=>{if(epoch===scope.current&&r.ok)setState(r.value)}).catch(()=>{});
     return()=>{++scope.current};
-  },[mode]);
+  },[mode,accountId]);
   useEffect(()=>{if(selectedTitles.length===1)setTitle(selectedTitles[0]);},[selectedTitles.join('\0')]);
   useEffect(()=>{
-    if(!busy)return;const epoch=scope.current;
-    const timer=setInterval(()=>{void scheduleRendererQuery(rendererQueryRpcKey('production','fanqieCatalog.status',{}),()=>window.rainfall.fanqieCatalog('status'),true).promise.then(r=>{if(epoch===scope.current&&r.ok)setProgress(r.value.progress??'')}).catch(()=>{});},1000);
+    if(!busy||!accountId)return;const epoch=scope.current;
+    const timer=setInterval(()=>{void scheduleRendererQuery(rendererQueryRpcKey(mode,'fanqieCatalog.status',{accountId}),()=>window.rainfall.fanqieCatalog('status',{accountId}),true).promise.then(r=>{if(epoch===scope.current&&r.ok)setProgress(r.value.progress??'')}).catch(()=>{});},1000);
     return()=>clearInterval(timer);
-  },[busy]);
-  if(mode!=='production')return null;
+  },[mode,busy,accountId]);
+  if(mode!=='production'||!accountId)return null;
   const run=async(action:'pick'|'selectWork'|'check'|'prepare'|'upload'|'reconcile'|'recoverOpening'|'publishWork',input:any={})=>{
     if(inFlight.current)return;inFlight.current=true;setBusy(true);setError('');setProgress('');const epoch=scope.current;
     try {
-      const result=await window.rainfall.fanqieUpload(action,input);if(epoch!==scope.current)return;
-      if(!result.ok){setError(result.error.message);const status=await window.rainfall.fanqieUpload('status');if(epoch===scope.current&&status.ok)setState(status.value);return;}
+      const result=await window.rainfall.fanqieUpload(action,{...input,accountId});if(epoch!==scope.current)return;
+      if(!result.ok){setError(result.error.message);const status=await window.rainfall.fanqieUpload('status',{accountId});if(epoch===scope.current&&status.ok)setState(status.value);return;}
       setState(result.value);if(action==='pick'||action==='selectWork'){setConfirmed(false);if(result.value.bundle)setTitle(result.value.bundle.title);}
     }catch{if(epoch===scope.current)setError('番茄操作未完成，请保留工作窗口并读取已有作品核对。');}
     finally{if(epoch===scope.current){inFlight.current=false;setBusy(false);}}

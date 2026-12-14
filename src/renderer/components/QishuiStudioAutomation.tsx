@@ -66,7 +66,6 @@ const errors: Record<string, string> = {
   QISHUI_EXPORT_ARCHIVE_FIRST_FAILED: "两首候选的下载流程已完成，但第一首保存到本地发布目录失败。",
   QISHUI_EXPORT_ARCHIVE_SECOND_FAILED: "两首候选的下载流程已完成，但第二首保存到本地发布目录失败。",
   QISHUI_EXPORT_CHECKPOINT_FAILED: "歌曲和歌词已保存，但执行记录同步未完成；请刷新计划详情核对状态。",
-  QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT: "已点击候选歌曲，但没有出现“编辑器”入口。",
   DOWNLOAD_ROOT_REQUIRED: "两首候选已下载，但未设置本地下载目录。",
   DOWNLOAD_ROOT_INVALID: "两首候选已下载，但本地下载目录无效。",
   DOWNLOAD_ROOT_UNAVAILABLE: "两首候选已下载，但找不到本地下载目录。",

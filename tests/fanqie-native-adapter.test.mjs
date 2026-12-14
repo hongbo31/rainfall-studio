@@ -226,7 +226,7 @@ test('library upload UI binds the exact version and invalidates prepared materia
  const built=await build({stdin:{contents:`import React from 'react';import{createRoot}from'react-dom/client';import Panel from './src/renderer/components/FanqieUploadPanel';
  const work={id:'00000000-0000-4000-8000-000000000003',title:'测试作品',ai:'generated',assets:{audio_A:'a',audio_B:'b'},publicationMetadata:{lyricist:'测试艺人',composer:'测试艺人',singer:'测试艺人'}};
  let bundle=null;window.calls=[];window.rainfall={fanqieCatalog:async()=>({ok:true,value:{}}),fanqieUpload:async(action,input)=>{window.calls.push({action,input});if(action==='selectWork')bundle={title:work.title,ai:input.ai,authors:input.authors,source:{workId:input.workId,variant:input.variant},files:{audio:{name:'测试.wav',bytes:123}}};return{ok:true,value:{bundle,ready:action==='prepare',token:'test',jobs:[]}};}};
- createRoot(document.getElementById('root')).render(<Panel mode="production" works={[work]}/>);`,loader:'tsx',resolveDir:process.cwd()},bundle:true,write:false,platform:'browser',format:'iife'});
+ createRoot(document.getElementById('root')).render(<Panel mode="production" accountId="ea76a486-a79d-4ee7-aa4d-c68e4577f975" works={[work]}/>);`,loader:'tsx',resolveDir:process.cwd()},bundle:true,write:false,platform:'browser',format:'iife'});
  const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
  try{
   const context=await browser.newContext({serviceWorkers:'block'});
@@ -236,6 +236,7 @@ test('library upload UI binds the exact version and invalidates prepared materia
   await page.getByLabel('歌词与所选音频一致，署名及素材使用权已确认').check();
   await page.getByRole('button',{name:'上传番茄',exact:true}).click();
   const calls=await page.evaluate(()=>window.calls);const selected=calls.find(call=>call.action==='publishWork');assert.equal(selected.input.variant,'B');assert.equal(selected.input.rightsConfirmed,true);
+  assert.ok(calls.every(call=>call.input.accountId==='ea76a486-a79d-4ee7-aa4d-c68e4577f975'));
   await page.getByLabel('番茄音频版本').selectOption('A');assert.equal(await page.getByRole('button',{name:'上传番茄',exact:true}).isEnabled(),false);
   assert.equal(calls.some(call=>['selectWork','prepare','upload','recoverOpening'].includes(call.action)),false);
  }finally{await browser.close();}

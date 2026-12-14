@@ -59,7 +59,7 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
     {!handler && <p className="muted">{migu ? "请在真实本地库执行咪咕目录发布。"
       : node.available ? "当前工作区支持本地材料预检" : "自动上传待接入 · 可执行本地材料预检"}</p>}
     {handler === "migu" ? account && <MiguAutomation key={account.id} accountId={account.id} onBusy={setUploading} />
-      : handler === "netease" ? <NeteaseInternalPublisher />
+      : handler === "netease" ? account && <NeteaseInternalPublisher key={account.id} accountId={account.id} />
       : handler === "qishui" ? <>
         <QishuiStudioAutomation mode="release" releaseAccountId={account?.id}
           onReleaseAccountChange={id => setAccountId(accounts.some(account => account.id === id) ? id : "")}
