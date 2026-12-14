@@ -10,9 +10,7 @@ export function selectCandidate(
   const input = SelectionSchema.parse(raw),
     requestHash = hashValue(input);
   return repo.transaction(() => {
-    const prior = repo
-      .all("selectionEvents")
-      .find((e) => e.requestId === input.requestId);
+    const prior = repo.selectionEventByRequestId(input.requestId);
     if (prior) {
       if (prior.requestHash !== requestHash)
         throw Error("IDEMPOTENCY_CONFLICT");
@@ -55,18 +53,15 @@ export function selectCandidate(
       };
     repo.save("selectionEvents", event);
     repo.save("candidates", { ...c, selectedAt: at, selectedWorkId: work.id });
-    for (const sibling of repo
-      .all("candidates")
-      .filter((other) => other.id !== c.id && !other.selectedAt)) {
-      const otherDraft = repo.maybe("drafts", sibling.draftId);
-      if (
-        otherDraft &&
-        (otherDraft.id === d.id ||
-          (input.seriesId &&
-            otherDraft.seriesId === input.seriesId &&
-            (otherDraft.seriesBaseRevision ?? 0) ===
-              (d.seriesBaseRevision ?? 0)))
-      )
+    const siblings = repo.candidatesForSelectionSiblings(
+      d.id,
+      input.seriesId,
+      d.seriesBaseRevision ?? 0,
+    ).filter(
+      (other) => other.id !== c.id && !other.selectedAt,
+    );
+    for (const sibling of siblings) {
+      if (sibling.draftId === d.id || input.seriesId)
         repo.save("candidates", {
           ...sibling,
           selectionDisposition: "superseded",

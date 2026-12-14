@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {z} from 'zod';
-import {LiveMusicInput} from '../shared/live-music';
+import {LiveMusicInput,liveMusicDownloadDirectoryName,liveMusicDownloadFilename} from '../shared/live-music';
 import type {ApiCredentials} from './api-credentials';
 type Options={root:string;credentials:ApiCredentials;rpc:(method:string,input?:unknown)=>Promise<any>;available:()=>boolean};
 export function createLiveMusicBroker(o:Options){
@@ -41,7 +41,7 @@ export function createLiveMusicBroker(o:Options){
   },
   async provider(message:any,assertCurrent:()=>void=()=>{}){
    const guard=()=>{assertCurrent();assertAvailable()};guard();
-   const input=z.strictObject({kind:z.literal('music-provider'),id:z.uuid(),action:z.enum(['submit','query','download']),operationId:z.uuid(),url:z.string().max(5000).optional()}).parse(message);
+   const input=z.strictObject({kind:z.literal('music-provider'),id:z.uuid(),action:z.enum(['submit','query','download']),operationId:z.uuid(),url:z.string().max(5000).optional(),downloadId:z.uuid().optional()}).parse(message);
    const c=await rpc('internal.liveMusic.context',{id:input.operationId});if(!c||c.grant.creditCap!==385||c.grant.consent!==true)throw Error('LIVE_SCOPE_MISMATCH');
    guard();
    const receipts=path.join(o.root,'production','music-receipts',c.operation.id);fs.mkdirSync(receipts,{recursive:true});
@@ -58,7 +58,33 @@ export function createLiveMusicBroker(o:Options){
     fs.writeFileSync(path.join(receipts,'latest-query.json'),JSON.stringify(result,null,2));return result;
    }
    if(!input.url||!approvedAudio.get(c.operation.id)?.has(input.url))throw Error('UNVERIFIED_AUDIO_URL');
-   return o.credentials.withMusicAdapter(identity(c),a=>a.download(input.url!),guard);
+   if(!input.downloadId)throw Error('LIVE_AUDIO_DESTINATION_REQUIRED');
+   const staging=path.join(o.root,'staging');
+   const directory=path.join(staging,liveMusicDownloadDirectoryName(input.downloadId));
+   const file=path.join(directory,liveMusicDownloadFilename);
+   const readDirectory=(where:string)=>{
+    const info=fs.lstatSync(where,{bigint:true,throwIfNoEntry:false});
+    if(!info?.isDirectory()||info.isSymbolicLink())throw Error('LIVE_AUDIO_DESTINATION_REQUIRED');
+    return [info.dev,info.ino].join(':');
+   };
+   const parentId=readDirectory(staging),directoryId=readDirectory(directory);
+   const checkDestination=()=>{
+    if(readDirectory(staging)!==parentId||readDirectory(directory)!==directoryId)throw Error('LIVE_AUDIO_DESTINATION_CHANGED');
+   };
+   const check=()=>{guard();checkDestination();};
+   let saved=false;
+   try{
+    const receipt=await o.credentials.withMusicAdapter(identity(c),async adapter=>{
+     const result=await adapter.downloadToFile(input.url!,file);
+     saved=true;
+     return result;
+    },check);
+    check();
+    return receipt;
+   }catch(error){
+    if(saved){try{checkDestination();fs.rmSync(file,{force:true});}catch{/* Retain other directory contents. */}}
+    throw error;
+   }
   },
  };
 }

@@ -103,13 +103,10 @@ export function syncInboxEvaluation(repo: Repository, run: Row) {
 
 export function inboxEvaluationStatus(repo: Repository) {
   const plans = repo
-    .all("settings")
-    .filter(
-      (r) =>
-        r.id.startsWith("production-flow:plan:") && r.value?.inboxEvaluation,
-    )
+    .settingsByPrefix("production-flow:plan:")
+    .filter((r) => r.value?.inboxEvaluation)
     .map((r) => r.value);
-  const unified=repo.all('settings').filter(r=>r.id.startsWith('plan-center:plan:')&&r.value?.authorization?.text&&r.value?.text?.consent).map(r=>({id:r.value.id,artistId:r.value.artistId,enabled:r.value.enabled,authorizationRevision:r.value.revision,revision:r.value.revision,threshold:r.value.text.threshold,maxRevisions:r.value.text.maxRewrites,maxScoreRetries:r.value.text.maxScoreRetries}));
+  const unified=repo.settingsByPrefix('plan-center:plan:').filter(r=>r.value?.authorization?.text&&r.value?.text?.consent).map(r=>({id:r.value.id,artistId:r.value.artistId,enabled:r.value.enabled,authorizationRevision:r.value.revision,revision:r.value.revision,threshold:r.value.text.threshold,maxRevisions:r.value.text.maxRewrites,maxScoreRetries:r.value.text.maxScoreRetries}));
   plans.push(...unified);
   const channelActive = !!repo.maybe("settings", "inbox-channel")?.enabled;
   return {

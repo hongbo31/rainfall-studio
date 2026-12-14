@@ -6,12 +6,16 @@ param(
   [switch]$DeferCleanup,
   [switch]$CleanupInstalled,
   [string]$UpdateFeedUrl,
+  [string]$UpdateBaseSha256,
   [string]$OutputDirectory,
   [string]$BuildRoot = $env:RAINFALL_BUILD_ROOT
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if ($UpdateBaseSha256 -and (!$Installer -or $UpdateBaseSha256 -cnotmatch '^[0-9a-f]{64}$')) {
+  throw '-UpdateBaseSha256 仅用于 -Installer，格式为 64 个小写十六进制字符。'
+}
 if ($PSVersionTable.PSVersion.Major -ne 7 -or !$IsWindows -or ![Environment]::Is64BitOperatingSystem) {
   throw '请使用 64 位 Windows 和 PowerShell 7。'
 }
@@ -145,6 +149,7 @@ $createdUpdateFeedDirectory = $false
 $updatePackageName = $null
 $updatePackageHash = $null
 $releasesHash = $null
+$deltaDelivery = $null
 $verified = $false
 $ownsRun = $false
 $originalPath = $env:Path
@@ -295,7 +300,7 @@ try {
       $setupName = "$name-$buildId-Setup.exe"
     }
     $setupOutput = @(Invoke-BuildCommand $node @((Join-Path $source 'scripts/package-windows-installer.mjs'),
-      $built.root, $scratch, $setupName, $compressionTool) '安装程序打包或验证失败')
+      $built.root, $scratch, $setupName, $compressionTool, $recordsRoot, $UpdateBaseSha256) '安装程序打包或验证失败')
     $setupOutput | Select-Object -SkipLast 1 | Out-Host
     $setup = $setupOutput[-1] | ConvertFrom-Json
     $installerTemp = Get-RainfallArtifactChild (Join-Path $scratch 'installer') $setup.setup
@@ -313,6 +318,46 @@ try {
     }
     $updatePackageName = $updatePackageTemp.Name
     $installerHash = (Get-FileHash -LiteralPath $installerTemp.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($setup.updateDelta) {
+      try {
+        $delta = $setup.updateDelta
+        $stage = Get-RainfallArtifactChild $scratch (Split-Path -Parent $delta.deltaPackage)
+        if (!$stage.PSIsContainer -or $stage.Name -notmatch '^update-delta-[0-9A-Za-z]+$') {
+          throw '差分文件不在本次构建的专用目录。'
+        }
+        $deltaPackageTemp = Get-RainfallArtifactChild $stage.FullName $delta.deltaPackage
+        $deltaIndexTemp = Get-RainfallArtifactChild $stage.FullName $delta.deltaIndex
+        $expectedDeltaName = $updatePackageName.Replace('-full.nupkg', '-delta.nupkg')
+        if ($deltaPackageTemp.Name -cne $expectedDeltaName -or $deltaIndexTemp.Name -cne 'rainfall-update-delta.json' -or
+            $deltaPackageTemp.Length -le 0 -or $deltaPackageTemp.Length -ge $updatePackageTemp.Length -or
+            $deltaPackageTemp.Length -ne $delta.deltaBytes -or $deltaIndexTemp.Length -gt 16384 -or
+            $delta.deltaVerifiedFiles -lt $setup.verifiedFiles -or
+            $delta.deltaPackageSha256 -cnotmatch '^[0-9a-f]{64}$' -or $delta.deltaIndexSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+            (Get-FileHash -LiteralPath $deltaPackageTemp.FullName -Algorithm SHA256).Hash -ine $delta.deltaPackageSha256 -or
+            (Get-FileHash -LiteralPath $deltaIndexTemp.FullName -Algorithm SHA256).Hash -ine $delta.deltaIndexSha256) {
+          throw '差分更新文件的名称、体积或哈希校验失败。'
+        }
+        $deltaIndex = Get-Content -LiteralPath $deltaIndexTemp.FullName -Raw | ConvertFrom-Json
+        $fullEntry = (Get-Content -LiteralPath $releasesTemp.FullName -Raw).Trim() -split '\s+'
+        if ($fullEntry.Count -ne 3 -or $deltaIndex.schemaVersion -ne 1 -or
+            $deltaIndex.baseVersion -cne $delta.baseVersion -or $deltaIndex.targetVersion -cne $manifest.version -or
+            $deltaIndex.full.name -cne $updatePackageName -or $deltaIndex.full.size -ne $updatePackageTemp.Length -or
+            $deltaIndex.full.sha1 -ine $fullEntry[0] -or $deltaIndex.delta.name -cne $expectedDeltaName -or
+            $deltaIndex.delta.size -ne $deltaPackageTemp.Length -or $deltaIndex.delta.sha256 -cne $delta.deltaPackageSha256) {
+          throw '差分清单与完整包的发布记录不一致。'
+        }
+        $deltaDelivery = [pscustomobject]@{
+          package = $deltaPackageTemp
+          packageHash = $delta.deltaPackageSha256
+          index = $deltaIndexTemp
+          indexHash = $delta.deltaIndexSha256
+          baseVersion = $delta.baseVersion
+          verifiedFiles = $delta.deltaVerifiedFiles
+        }
+      } catch {
+        Write-Warning "本次仅交付已经验证的完整更新包。$($_.Exception.Message)"
+      }
+    }
   }
 
   Write-Host '[6/6] 交付新包并清理已替代产物'
@@ -374,6 +419,19 @@ try {
       throw 'RELEASES 复制校验失败。'
     }
     [IO.File]::WriteAllText("$publishedReleases.sha256", "$releasesHash  RELEASES$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
+
+    if ($deltaDelivery) {
+      $publishedDelta = Join-Path $updateFeedDirectory $deltaDelivery.package.Name
+      [IO.File]::Copy($deltaDelivery.package.FullName, $publishedDelta)
+      if ((Get-FileHash -LiteralPath $publishedDelta -Algorithm SHA256).Hash -ine $deltaDelivery.packageHash) {
+        throw '差分包复制校验失败。'
+      }
+      $publishedDeltaIndex = Join-Path $updateFeedDirectory $deltaDelivery.index.Name
+      [IO.File]::Copy($deltaDelivery.index.FullName, $publishedDeltaIndex)
+      if ((Get-FileHash -LiteralPath $publishedDeltaIndex -Algorithm SHA256).Hash -ine $deltaDelivery.indexHash) {
+        throw '差分清单复制校验失败。'
+      }
+    }
   }
   $record = [pscustomobject]@{
     kind = 'rainfall-studio-verified-build'
@@ -390,6 +448,12 @@ try {
     updatePackageName = $(if ($Installer) { $updatePackageName })
     updatePackageSha256 = $(if ($Installer) { $updatePackageHash })
     updateReleasesSha256 = $(if ($Installer) { $releasesHash })
+    updateDeltaBaseVersion = $(if ($deltaDelivery) { $deltaDelivery.baseVersion })
+    updateDeltaPackageName = $(if ($deltaDelivery) { $deltaDelivery.package.Name })
+    updateDeltaPackageSha256 = $(if ($deltaDelivery) { $deltaDelivery.packageHash })
+    updateDeltaIndexName = $(if ($deltaDelivery) { $deltaDelivery.index.Name })
+    updateDeltaIndexSha256 = $(if ($deltaDelivery) { $deltaDelivery.indexHash })
+    updateDeltaVerifiedFiles = $(if ($deltaDelivery) { $deltaDelivery.verifiedFiles })
   }
   $recordTemp = Join-Path $recordsRoot "$runId.json.tmp"
   $record | ConvertTo-Json | Set-Content -LiteralPath $recordTemp -Encoding utf8

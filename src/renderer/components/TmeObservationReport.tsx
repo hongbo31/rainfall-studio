@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import HelpNote from "./HelpNote";
 import { useStudio, date } from "../context";
 import {
@@ -7,6 +7,9 @@ import {
   type TmeObservation,
   type TmeObservationInput,
 } from "../../shared/tme-observations";
+import { useWorkCatalog, useWork } from "../use-works";
+import { useAssetsByIds } from "../use-assets";
+import { useCenterQuery } from "../use-center-query";
 
 export default function TmeObservationReport({
   accountId,
@@ -14,6 +17,7 @@ export default function TmeObservationReport({
   accountId: string;
 }) {
   const { data, selected, call } = useStudio();
+  const catalog = useWorkCatalog();
   const [workId, setWorkId] = useState(selected[0] || "");
   const [visibleAccount, setVisibleAccount] = useState("");
   const [status, setStatus] =
@@ -29,13 +33,35 @@ export default function TmeObservationReport({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [saved, setSaved] = useState<TmeObservation[]>([]);
-  const work = (data.works || []).find((item: any) => item.id === workId);
-  const sourceASha = (data.assets || []).find(
-    (asset: any) => asset.id === work?.assets?.audio_A,
-  )?.sha256;
+  const [observationOffset, setObservationOffset] = useState(0);
+  const [listed, setListed] = useState<TmeObservation[]>([]);
+  const { work } = useWork(workId);
+  const sourceAudio = useAssetsByIds(work?.assets?.audio_A ? [work.assets.audio_A] : []);
+  const sourceASha = sourceAudio.value?.[0]?.sha256;
+  const loadObservations = useCallback(
+    () => call("tme.observations.list", { accountId, ...(workId ? { workId } : {}), limit: 100, offset: observationOffset }, { refreshSnapshot: false }),
+    [call, accountId, workId, observationOffset],
+  );
+  const observationsQuery = useCenterQuery(accountId ? loadObservations : null, {
+    key: `tme-observations:${accountId}:${workId || "all"}:${observationOffset}`,
+    interval: 0,
+  });
+  useEffect(() => {
+    setObservationOffset(0);
+    setListed([]);
+  }, [accountId, workId]);
+  useEffect(() => {
+    if (!observationsQuery.value) return;
+    setListed((previous) => {
+      if (observationOffset === 0) return observationsQuery.value!;
+      const merged = new Map(previous.map((item) => [item.id, item]));
+      for (const item of observationsQuery.value!) merged.set(item.id, item);
+      return [...merged.values()];
+    });
+  }, [observationsQuery.value, observationOffset]);
   const records = [
     ...new Map<string, TmeObservation>(
-      [...(data.tmeObservations || []), ...saved].map(
+      [...listed, ...saved].map(
         (item: TmeObservation) => [item.id, item] as [string, TmeObservation],
       ),
     ).values(),
@@ -45,6 +71,9 @@ export default function TmeObservationReport({
         item.accountId === accountId && (!workId || item.workId === workId),
     )
     .sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt));
+  const hasMoreObservations = observationsQuery.loading
+    ? listed.length > 0 && listed.length % 100 === 0
+    : observationsQuery.value?.length === 100;
   return (
     <section className="panel" data-testid="tme-official-observations">
       <h2>官方页面观察回执</h2>
@@ -115,13 +144,16 @@ export default function TmeObservationReport({
                 }}
               >
                 <option value="">选择对应作品</option>
-                {(data.works || []).map((item: any) => (
+                {catalog.items.map((item: any) => (
                   <option key={item.id} value={item.id}>
                     {item.title}
                   </option>
                 ))}
               </select>
             </label>
+            {catalog.hasMore && <button type="button" disabled={catalog.loadingMore} onClick={() => void catalog.loadMore()}>
+              {catalog.loadingMore ? "正在读取…" : "加载更多作品"}
+            </button>}
             <label>
               页面可见账户名称
               <input
@@ -266,6 +298,11 @@ export default function TmeObservationReport({
           <p>用户观察 · 录音未核实</p>
         </article>
       ))}
+      {hasMoreObservations && (
+        <button type="button" disabled={observationsQuery.loading} onClick={() => setObservationOffset((value) => value + 100)}>
+          {observationsQuery.loading ? "正在读取…" : "加载更多观察记录"}
+        </button>
+      )}
     </section>
   );
 }

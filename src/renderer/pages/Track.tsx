@@ -1,24 +1,37 @@
 import HelpNote from "../components/HelpNote";
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
 import { useStudio, PageHead, Cover, Badge, date, label } from "../context";
+import { useCenterQuery } from "../use-center-query";
 import {LyricsPublicationPanel} from '../components/LyricsPublicationPanel';
 import HelpHint from '../components/HelpHint';
 import { workRecordingSinger } from "../../shared/local-artist";
 import { workVersionCover, workVersionTitle, type WorkVersionSlot } from "../../shared/work-versions";
+import { useWork } from "../use-works";
+import { useAssetsByIds } from "../use-assets";
 export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot }) {
+  const { work, loading, error } = useWork(id);
+  if (!work) return <div className="panel">{loading ? "正在读取作品…" : error ? "作品读取失败，请返回后重试。" : "找不到这首作品。"}</div>;
+  return <TrackLoaded id={id} slot={slot} work={work} />;
+}
+
+function TrackLoaded({ id, slot, work }: { id: string; slot?: WorkVersionSlot; work: any }) {
   const { data, call, go, play, importAsset, exportArtifact, notify,setSelected } = useStudio();
-  const work = data.works.find((w: any) => w.id === id);
+  const assetHistory = useAssetsByIds(work.assetHistory ?? []);
+  const revisionQuery = useCenterQuery(
+    () => call("revisions.forWork", { workId: id }, { refreshSnapshot: false }),
+    { key: `track.revisions:${id}`, interval: 0 },
+  );
   const certificateId = work.assets?.certificate;
   const artist = data.artists.find((row: { id: string }) => row.id === work.artistId);
   const singerA = workRecordingSinger(work, artist, "A");
   const singerB = workRecordingSinger(work, artist, "B");
   const publicationVersion = work.selectedAudioVariant === "B" ? "B" : "A";
   const audioSlot = slot ?? (publicationVersion === "B" ? "audio_B" : "audio_A");
-  const title = slot ? workVersionTitle(work, slot) : work.title;
   const coverRole = slot === "audio_B" ? "cover_B" : "cover";
   const titleField = slot === "audio_B" ? "alternateTitle" : "title";
   const recordingLyrics = slot ? work.audioVersions?.find((version: { assetId: string }) => version.assetId === work.assets[slot])?.actualLyrics?.text?.trim() : undefined;
   const [form, setForm] = useState({ ...work });
+  const title = slot ? workVersionTitle(work, slot) : form.title;
   const expected = useRef(work.revision),
     saved = useRef(JSON.stringify(form)),
     latest = useRef(form);
@@ -76,8 +89,7 @@ export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot
   );
   const versions = [
     { ...work, id: "current", label: "当前草稿" },
-    ...data.revisions
-      .filter((r: any) => r.workId === id)
+    ...(revisionQuery.value ?? [])
       .map((r: any) => ({
         ...r,
         label: "v" + r.revision + " · " + date(r.createdAt),
@@ -85,9 +97,12 @@ export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot
   ];
   const view = (v: string) =>
     versions.find((r: any) => r.id === v) || versions[0];
-  const run = data.runs.find(
-    (r: any) => r.workId === id && r.state !== "succeeded",
+  const loadRun = useCallback(
+    () => call("run.forWork", { workId: id }, { refreshSnapshot: false, queryPriority: "automatic" }),
+    [call, id],
   );
+  const runQuery = useCenterQuery(loadRun, { key: `track.run:${id}`, interval: 2000 });
+  const run = runQuery.value;
   const prepare=async()=>{await persist();if(JSON.stringify(latest.current)!==saved.current){notify('当前编辑尚未保存，请先保存再准备发布。');return;}setSelected([id]);go('accounts','diagnostics');};
   return (
     <>
@@ -101,7 +116,7 @@ export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot
             <button
               onClick={async () => {
                 await persist();
-                await call("work.version", { id });
+                await call("work.version", { id }, { refreshSnapshot: true });
                 notify("已保存独立版本快照");
               }}
             >
@@ -159,13 +174,13 @@ export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot
                     workId: id,
                     assetId: e.target.value,
                     role: "audio_A",
-                  })
+                  }, { refreshSnapshot: true })
                 }
               >
                 <option value="" disabled>
                   尚未导入
                 </option>
-                {data.assets
+                {(assetHistory.value ?? [])
                   .filter(
                     (a: any) =>
                       work.assetHistory.includes(a.id) && a.kind === "audio",
@@ -189,7 +204,7 @@ export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot
                   <button
                     className="primary"
                     onClick={() =>
-                      call("run.confirm", { id: run.id, step: run.step })
+                      call("run.confirm", { id: run.id, step: run.step }, { refreshSnapshot: true })
                     }
                   >
                     {run.step === "candidate"
@@ -203,7 +218,7 @@ export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot
               {run.step === "lyrics" && (
                 <button
                   onClick={() =>
-                    call("run.confirm", { id: run.id, step: "lyrics" })
+                    call("run.confirm", { id: run.id, step: "lyrics" }, { refreshSnapshot: true })
                   }
                 >
                   确认歌词，继续
@@ -225,7 +240,7 @@ export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot
                   await call("goal.complete", {
                     workId: id,
                     ...(run.planId ? { planId: run.planId } : {}),
-                  });
+                  }, { refreshSnapshot: true });
                   notify("已记为独立成品");
                 }}
               >
@@ -317,7 +332,7 @@ export default function Track({ id, slot }: { id: string; slot?: WorkVersionSlot
           </div>
         </div>
       </div>
-      {!slot && <LyricsPublicationPanel workId={id} beforeAction={async()=>{await persist();if(JSON.stringify(latest.current)!==saved.current)throw Error('请先保存当前编辑内容')}} onChanged={async()=>{const snapshot=await call('snapshot');const current=snapshot.works.find((w:any)=>w.id===id);if(current){expected.current=current.revision;latest.current={...current};saved.current=JSON.stringify(current);setForm({...current});setStatus('已保存')}}}/>}
+      {!slot && <LyricsPublicationPanel workId={id} beforeAction={async()=>{await persist();if(JSON.stringify(latest.current)!==saved.current)throw Error('请先保存当前编辑内容')}} onChanged={async()=>{const current=await call('work.read',{id},{refreshSnapshot:false});if(current){expected.current=current.revision;latest.current={...current};saved.current=JSON.stringify(current);setForm({...current});setStatus('已保存')}}}/>}
       {!slot && <section className="panel">
         <h2>歌词与提示词版本对照</h2>
         <div className="compare">

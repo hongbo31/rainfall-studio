@@ -1,33 +1,17 @@
 import React, { useEffect, useRef, useState } from "react";
 import { imageApiModel, type ApiProfile } from "../../shared/api-profiles";
-import type { GenerationRouting } from "../../shared/generation-config";
 import { artistSongType, type SongType } from "../../shared/local-artist";
 import { maxPublicationWorks } from "../../shared/platform-config";
 import { workVersionCover, workVersionTitle, type WorkVersion, type WorkVersionSlot } from "../../shared/work-versions";
 import type { CreationTaskSummary } from "../../shared/plan-center";
 import { studioMediaUrl } from "../browser-studio";
+import { isRendererQueryCancelled } from "../query-scheduler";
 import { localMusicians, useStudio } from "../context";
-import { defaultRoutes } from "./GenerationRoutes";
+import { emptyCreationEditor, type CreationEditor } from "../creation-editor";
+import { useWorkCatalog } from "../use-works";
 import "../creation-workspace.css";
 
-export type CreationEditor = {
-  title: string;
-  alternateTitle?: string;
-  lyrics: string;
-  style: string;
-  artistId: string | null;
-  songType: SongType | null;
-  vocalGender: "" | "male" | "female" | null;
-  cover: boolean;
-  music: boolean;
-  routing: GenerationRouting;
-  musicConsent: string;
-};
-
-export const emptyCreationEditor: CreationEditor = {
-  title: "", lyrics: "", style: "", artistId: null, songType: null, vocalGender: null,
-  cover: true, music: true, routing: defaultRoutes, musicConsent: "",
-};
+export { emptyCreationEditor, type CreationEditor } from "../creation-editor";
 
 const creationErrors: Record<string, string> = {
   CREATION_MUSIC_LIMIT: "谱乐 AI 支持歌名最多 80 字、风格描述 1000 字、歌词 5000 字。请精简后重试。",
@@ -51,6 +35,9 @@ const taskMessages: Record<string, string> = {
   CREDENTIAL_REQUIRED: "请检查模型 API 的 Key。",
   SUBMISSION_OUTCOME_UNKNOWN: "未收到谱乐回执，正在查找原任务。",
   SUBMISSION_NOT_PROVEN_UNCHARGED: "谱乐提交结果不明，正在查找原任务。",
+  HTTP_ADDRESS_REJECTED: "服务域名未解析到可用的公网地址，请检查 DNS 或网络代理。",
+  HTTP_TLS_FAILED: "服务的 HTTPS 校验失败，请检查系统时间和网络代理。",
+  HTTP_CONNECT_TIMEOUT: "连接服务超时，请检查网络。",
   HTTP_REQUEST_FAILED: "服务连接中断，请查看任务状态。",
   MUSIC_REQUEST_FAILED: "谱乐请求失败，请检查连接。",
   MUSIC_SUBMISSION_TIMEOUT: "等待回执超时，正在查找原任务。",
@@ -110,6 +97,8 @@ export default function CreationWorkspace({ draft, update, selection, onOpenWork
   const submitting = useRef(false);
   const taskListVersion = useRef(0);
   const workList = useRef<HTMLDivElement>(null);
+  const { items: works, loading: worksLoading, loadingMore: worksLoadingMore, hasMore: hasMoreWorks,
+    loadMore: loadMoreWorks, refresh: refreshWorks } = useWorkCatalog();
   const artists = localMusicians(data);
   const artist = artists.find(item => item.id === (draft.artistId ?? artists[0]?.id));
   const preferredSongType = artistSongType(artist?.defaults);
@@ -128,16 +117,16 @@ export default function CreationWorkspace({ draft, update, selection, onOpenWork
   const musicScope = musicProfile?.providerId === "yourmusic" && musicProfile.modelId
     ? `${musicProfile.id}:${musicProfile.revision}:${musicProfile.modelId}` : "";
   const musicAuthorized = !!musicScope && draft.musicConsent === musicScope;
-  const works: CreationWork[] = data.works ?? [];
-  const worksById = new Map(works.map(work => [work.id, work]));
-  const selectedIds = (selected ?? []).filter(id => worksById.has(id));
+  const catalogWorks = works as CreationWork[];
+  const worksById = new Map(catalogWorks.map(work => [work.id, work]));
+  const selectedIds = selected ?? [];
   const selectedSet = new Set(selectedIds);
   const linkedWorkIds = new Set(tasks.map(task => task.workId));
   const query = search.trim().toLowerCase();
   const matchesSearch = (...fields: (string | null | undefined)[]) => fields.join("\n").toLowerCase().includes(query);
   const taskRows = tasks.map(task => ({ task, work: task.workId ? worksById.get(task.workId) : undefined }));
   const sources: { task?: CreationTaskSummary; work?: CreationWork }[] = [
-    ...taskRows, ...works.filter(work => !linkedWorkIds.has(work.id)).map(work => ({ work })),
+    ...taskRows, ...catalogWorks.filter(work => !linkedWorkIds.has(work.id)).map(work => ({ work })),
   ];
   const recordings = sources.flatMap(({ task, work }) => {
     if (!work) return [];
@@ -189,13 +178,12 @@ export default function CreationWorkspace({ draft, update, selection, onOpenWork
       reading = true;
       const version = taskListVersion.current;
       try {
-        const result = await window.rainfall.call("creationTasks.taskStatus");
+        const result = await call("creationTasks.taskStatus", {}, { refreshSnapshot: false, queryPriority: "automatic" });
         if (!mounted || taskListVersion.current !== version) return;
-        if (!result.ok) throw Error(result.error.code);
-        setTasks(result.value as CreationTaskSummary[]);
+        setTasks(result as CreationTaskSummary[]);
         setTaskLoadFailed(false);
-      } catch {
-        if (mounted && taskListVersion.current === version) setTaskLoadFailed(true);
+      } catch (error) {
+        if (mounted && taskListVersion.current === version && !isRendererQueryCancelled(error)) setTaskLoadFailed(true);
       } finally { reading = false; }
     };
     void syncTasks();
@@ -228,6 +216,7 @@ export default function CreationWorkspace({ draft, update, selection, onOpenWork
       request.current = null;
       taskListVersion.current++;
       setTasks(previous => previous.some(row => row.planId === task.planId) ? previous : [task, ...previous]);
+      void refreshWorks();
       setSearch("");
       if (workList.current) workList.current.scrollTop = 0;
       notify("创作任务已启动");
@@ -336,6 +325,7 @@ export default function CreationWorkspace({ draft, update, selection, onOpenWork
         <button type="button" disabled={!selectedIds.length || openingPublish} onClick={() => void openPublish()}>批量发布</button>
       </div>}
       {taskLoadFailed && <p className="muted" role="status">任务状态暂时无法刷新。</p>}
+      {worksLoading && <p className="muted" role="status">正在读取作品…</p>}
       <div className="creation-work-items" ref={workList}>
         {!!recordings.length && <ul aria-label="歌曲版本">
           {recordings.map(({ work, slot, style, task, showReceipt }) => {
@@ -388,6 +378,10 @@ export default function CreationWorkspace({ draft, update, selection, onOpenWork
         </section>}
         {!recordings.length && !waitingRows.length && <p className="muted">{query ? "没有匹配的作品或任务" : "暂无作品"}</p>}
       </div>
+      {hasMoreWorks && <div className="button-row"><button type="button" disabled={worksLoadingMore}
+        onClick={() => void loadMoreWorks().catch(() => notify("无法继续读取作品，请重试。"))}>
+        {worksLoadingMore ? "正在读取…" : "加载更多作品"}
+      </button>{query && <small>搜索当前已加载的作品；需要查找更早作品时继续加载。</small>}</div>}
     </section>
   </div>;
 }

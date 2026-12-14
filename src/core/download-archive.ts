@@ -4,21 +4,30 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   DownloadArchiveAccountSchema, DownloadArchiveDirectorySchema, DownloadArchiveFolderSchema,
-  type DownloadArchiveFolder, type DownloadArchiveSettings,
+  downloadArchiveFolderParts, FanqieArchiveAudioSchema, type DownloadArchiveFolder, type DownloadArchiveSettings,
+  type FanqieArchiveAudio, type FanqieArchiveAudioAttribution,
 } from "../shared/download-archive";
 import type { PlanCenterPlan, PlanCenterRun } from "../shared/plan-center";
+import type { MiguTemplate } from "../shared/migu";
 import { defaultFanqieAccountId } from "../shared/platform-accounts";
 import { safeWorkFilenameStem } from "../shared/work-analysis";
 import { workVersionTitle } from "../shared/work-versions";
 import { digest as fileDigest } from "./assets";
 import type { Repository, Row } from "./database";
-import { downloadSupportFolders, ensureDownloadSubfolder } from "./download-filenames";
+import { downloadSupportFolders, ensureDownloadSubfolder, fanqieArchiveDirectory, fanqieArchiveParts, isDownloadFolderPart,
+  miguArchiveDirectory, miguArchiveParts, publicationDirectoryPart, safeDownloadLabel as safeName, songDownloadCollisionStem } from "./download-filenames";
+import { requireMiguTemplate } from "./migu-templates";
 import { listPlatformConfigurations } from "./platform-config";
 import { CenterStore } from "./plan-center/storage";
 import type { Studio } from "./studio";
+import { isStructuredLyricsFormat, structuredLyricsFormat } from "../shared/pule-browser";
+import { readStructuredLyricArchives, rememberStructuredLyricArchive, snapshotArchiveFile, structuredLyricArchiveEvidence,
+  structuredLyricArchiveKey, type ArchiveFileSnapshot } from "./structured-lyric-archive";
 
 const configurationKey = "download-archive:configuration";
 const workKey = (id: string) => "download-archive:work:" + id;
+const fanqieArchiveAudioKey = (file: string) => "download-archive:fanqie-audio-v1:" + digest(comparePath(file));
+const storedFanqieArchiveAudio = FanqieArchiveAudioSchema.extend({ identity: z.string() });
 type Configuration = DownloadArchiveSettings & { rootIdentity: string | null };
 type Placement = { subfolder: string; contents: Record<string, string> };
 type WorkArchive = {
@@ -38,23 +47,41 @@ const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).di
 const config = (repo: Repository): Configuration => repo.maybe("settings", configurationKey)?.value ?? initial;
 const comparePath = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
 
-function archiveTitleForMaterials(directory: string, baseTitle: string,
-  materials: { role: ArchiveRole; file: ArchiveFile }[]) {
-  for (let suffix = 1; suffix < 10_000; suffix++) {
-    const title = suffix === 1 ? baseTitle : `${baseTitle} (${suffix})`;
-    const conflict = materials.some(({ role, file }) => {
-      const support = downloadSupportFolders[role as keyof typeof downloadSupportFolders];
-      const target = path.join(support ? path.join(directory, support) : directory, `${title}.${file.ext}`);
-      return fs.existsSync(target) && fileDigest(target) !== file.sha256;
-    });
-    if (!conflict) return title;
-  }
-  throw Error("DOWNLOAD_FILENAME_COLLISION_LIMIT");
+function archiveMaterialTarget(directory: string, title: string, role: ArchiveRole, file: ArchiveFile) {
+  const support = downloadSupportFolders[role as keyof typeof downloadSupportFolders];
+  return path.join(support ? path.join(directory, support) : directory, `${title}.${file.ext}`);
 }
 
-function safeName(value: string, fallback: string, limit = 55) {
-  const cleaned = value.normalize("NFC").trim().replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "-");
-  return cleaned.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "").replace(/[. ]+$/u, "") || fallback;
+function archiveFileState(file: ArchiveFile, target: string) {
+  return !fs.existsSync(target) ? "missing" : fileDigest(target) === file.sha256 ? "matches" : "conflict";
+}
+
+function archiveTitleForMaterials(directory: string, baseTitle: string,
+  materials: { role: ArchiveRole; file: ArchiveFile }[], protectStructuredLyrics: boolean) {
+  const recording = protectStructuredLyrics ? materials.find(({ role }) => role === "audio_A" || role === "audio_B") : undefined;
+  const lyrics = recording ? materials.find(({ role }) => role === "lyrics") : undefined;
+  let existingRecordingWithDifferentLyrics = false;
+  for (let suffix = 1; suffix < 10_000; suffix++) {
+    const title = suffix === 1 ? baseTitle : `${baseTitle} (${suffix})`;
+    const fileState = ({ role, file }: { role: ArchiveRole; file: ArchiveFile }) =>
+      archiveFileState(file, archiveMaterialTarget(directory, title, role, file));
+    const recordingState = recording && fileState(recording);
+    const lyricsState = recordingState === "matches" && lyrics ? fileState(lyrics) : undefined;
+    if (lyricsState === "conflict") {
+      existingRecordingWithDifferentLyrics = true;
+      continue;
+    }
+    const conflict = materials.some(material => {
+      if (material === recording) return recordingState === "conflict";
+      if (material === lyrics && lyricsState !== undefined) return false;
+      return fileState(material) === "conflict";
+    });
+    if (conflict) continue;
+    // A conflicting TXT beside this audio requires review. Only reuse another existing matching recording.
+    if (existingRecordingWithDifferentLyrics && recordingState !== "matches") throw Error("DOWNLOAD_FILE_CONFLICT");
+    return title;
+  }
+  throw Error("DOWNLOAD_FILENAME_COLLISION_LIMIT");
 }
 
 export const downloadAccountPart = (account: string) => safeName(account, "音乐人账号");
@@ -81,6 +108,10 @@ export function workArchivePromptEngine(repo: Repository, workId: string, accoun
   const folders = (archive?.folders ?? []).filter(folder => folder.accountId === accountId);
   const first = folders.find(folder => folder.audioVersion === "A");
   const prompts = new Set(folders.flatMap(folder => {
+    if (folder.parents) {
+      return folder.parents[0] === fanqieArchiveDirectory && folder.promptEngine &&
+        comparePath(folder.name) === comparePath(publicationDirectoryPart(singer)) ? [folder.promptEngine] : [];
+    }
     const name = folder.audioVersion === "B" && first && comparePath(folder.name) === comparePath(first.name + "_B")
       ? first.name : folder.name;
     const prompt = downloadPromptFromFolder(name, account, singer);
@@ -121,7 +152,7 @@ export function resolveDownloadArchiveRoot(repo: Repository) {
   return checkRoot(folder.root, folder.rootIdentity).root;
 }
 
-export async function saveConfiguredDownload<T extends object>(repo: Repository, filename: string, prepare: (file: string) => T | Promise<T>, folderName?: string) {
+export async function saveConfiguredDownload<T extends object>(repo: Repository, filename: string, prepare: (file: string) => T | Promise<T>, folderName?: string | readonly string[]) {
   const requireRoot = () => {
     const root = resolveDownloadArchiveRoot(repo);
     if (!root) throw Error("DOWNLOAD_ROOT_REQUIRED");
@@ -136,7 +167,8 @@ export async function saveConfiguredDownload<T extends object>(repo: Repository,
   try {
     const result = await prepare(temporary);
     const destinationRoot = requireRoot();
-    const outputRoot = folderName ? ensureDownloadSubfolder(destinationRoot, folderName) : destinationRoot;
+    const folders = typeof folderName === "string" ? [folderName].filter(Boolean) : folderName ?? [];
+    const outputRoot = folders.reduce(ensureDownloadSubfolder, destinationRoot);
     let target = path.join(outputRoot, filename);
     try { fs.copyFileSync(temporary, target, fs.constants.COPYFILE_EXCL); }
     catch (error) {
@@ -198,8 +230,7 @@ function puleArchiveArtist(repo: Repository, accountId: string, selectedArtist: 
   const singer = primarySinger(selectedArtist);
   if (!singer) return selectedArtist;
   // The archive account can have its own B singer and prompt engine for the same performer.
-  const matches = repo.all("accountLocalArtists").filter(artist =>
-    artist.accountId === accountId && primarySinger(artist) === singer);
+  const matches = repo.accountLocalArtistsByAccount(accountId).filter(artist => primarySinger(artist) === singer);
   if (matches.length < 2) return matches[0] ?? selectedArtist;
   const sameEngine = selectedArtist.promptTemplateId
     ? matches.filter(artist => artist.promptTemplateId === selectedArtist.promptTemplateId) : [];
@@ -219,15 +250,53 @@ function recordingArchiveFolders(repo: Repository, accountName: string, artist: 
   };
 }
 
-function recordingFolders(repo: Repository, settings: Configuration, accountId: string, artist: Row): DownloadArchiveFolder[] {
+function publicationAccount(repo: Repository, accountId: string, provider: "fanqie" | "migu") {
   const account = repo.maybe("accounts", accountId);
-  if (!account?.name?.trim()) throw Error("DOWNLOAD_ACCOUNT_REQUIRED");
-  const names = recordingArchiveFolders(repo, account.name, artist);
-  const base = { accountId, ...configuredRoot(settings) };
+  if (account?.provider !== provider || !account.name?.trim()) throw Error("DOWNLOAD_ACCOUNT_REQUIRED");
+  const label = comparePath(publicationDirectoryPart(account.name));
+  if (repo.all("accounts").some(other => other.id !== accountId && other.provider === provider &&
+      other.name?.trim() && comparePath(publicationDirectoryPart(other.name)) === label))
+    throw Error(provider === "migu" ? "MIGU_ACCOUNT_FOLDER_AMBIGUOUS" : "DOWNLOAD_ACCOUNT_AMBIGUOUS");
+  return account;
+}
+
+function fanqieRecordingNames(first: string, second = first) {
+  const names = { A: publicationDirectoryPart(first), B: publicationDirectoryPart(second) };
+  if (comparePath(names.A) === comparePath(names.B) && first.normalize("NFC").trim() !== second.normalize("NFC").trim())
+    throw Error("DOWNLOAD_FOLDER_INVALID");
+  return names;
+}
+
+function versionFolders(base: Omit<DownloadArchiveFolder, "name" | "audioVersion">, names: { A: string; B: string }): DownloadArchiveFolder[] {
   return [
     { ...base, name: names.A, audioVersion: "A" },
     { ...base, name: names.B, audioVersion: "B" },
   ];
+}
+
+function miguRecordingFolders(accountName: string, template: MiguTemplate) {
+  return { parents: miguArchiveParts(accountName, template.name),
+    names: { A: publicationDirectoryPart(template.aName), B: publicationDirectoryPart(template.bName) } };
+}
+
+function fanqieRecordingFolders(repo: Repository, settings: Configuration, accountId: string,
+  first: string, second?: string, promptEngine?: string, artistId?: string) {
+  const account = publicationAccount(repo, accountId, "fanqie");
+  return versionFolders({
+    accountId, ...configuredRoot(settings), parents: fanqieArchiveParts(account.name),
+    ...(promptEngine ? { promptEngine } : {}), ...(artistId ? { artistId } : {}),
+  }, fanqieRecordingNames(first, second));
+}
+
+function recordingFolders(repo: Repository, settings: Configuration, accountId: string, artist: Row): DownloadArchiveFolder[] {
+  const account = repo.maybe("accounts", accountId);
+  if (!account?.name?.trim()) throw Error("DOWNLOAD_ACCOUNT_REQUIRED");
+  if (account.provider === "fanqie") {
+    const prompt = artist.promptTemplateId ? repo.maybe("promptTemplates", artist.promptTemplateId)?.name : undefined;
+    return fanqieRecordingFolders(repo, settings, accountId, primarySinger(artist), artist.secondSinger?.name?.trim() || undefined,
+      prompt, artist.accountId === accountId ? artist.id : undefined);
+  }
+  return versionFolders({ accountId, ...configuredRoot(settings) }, recordingArchiveFolders(repo, account.name, artist));
 }
 
 export function resolveWorkDownloadFolder(repo: Repository, workId: string, version: "A" | "B" = "A") {
@@ -235,12 +304,16 @@ export function resolveWorkDownloadFolder(repo: Repository, workId: string, vers
   if (!settings.root) return undefined;
   const work = repo.maybe("works", workId);
   if (!work) return undefined;
+  const archive: WorkArchive | undefined = repo.maybe("settings", workKey(workId))?.value;
+  const saved = archive?.folders.findLast(folder => folder.audioVersion === version || !folder.audioVersion);
+  if (saved) return downloadArchiveFolderParts(saved);
   const artist = repo.maybe("accountLocalArtists", work.artistId) ?? repo.maybe("artists", work.artistId);
   if (!artist) return undefined;
   const accountId = artist.accountId && repo.maybe("accounts", artist.accountId)
     ? artist.accountId : accountFallback(repo, settings);
   if (!accountId) return undefined;
-  return recordingFolders(repo, settings, accountId, artist).find(folder => folder.audioVersion === version)?.name;
+  const folder = recordingFolders(repo, settings, accountId, artist).find(folder => folder.audioVersion === version);
+  return folder && downloadArchiveFolderParts(folder);
 }
 
 export function resolveNamedDownloadFolder(repo: Repository, musicianName: string | null, templateName: string | null) {
@@ -249,14 +322,73 @@ export function resolveNamedDownloadFolder(repo: Repository, musicianName: strin
   if (!settings.root) return undefined;
   const accountId = accountFallback(repo, settings);
   if (!accountId) return undefined;
-  const matches = repo.all("accountLocalArtists").filter(artist => {
+  const matches = repo.accountLocalArtistsByAccount(accountId).filter(artist => {
     const singer = primarySinger(artist);
     const template = artist.promptTemplateId ? repo.maybe("promptTemplates", artist.promptTemplateId) : undefined;
-    return artist.accountId === accountId && singer === musicianName.trim().normalize("NFC") && (template?.name ?? null) === templateName;
+    return singer === musicianName.trim().normalize("NFC") && (template?.name ?? null) === templateName;
   });
   if (matches.length !== 1) return undefined;
-  const artist = matches[0];
-  return recordingFolders(repo, settings, accountId, artist)[0]?.name;
+  const [folder] = recordingFolders(repo, settings, accountId, matches[0]);
+  return folder && downloadArchiveFolderParts(folder);
+}
+
+export function recordStructuredLyricArchive(studio: Pick<Studio, "mode" | "repo">, raw: unknown) {
+  if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+  const evidence = structuredLyricArchiveEvidence.parse(raw);
+  const root = resolveDownloadArchiveRoot(studio.repo);
+  if (!root) throw Error("DOWNLOAD_ROOT_REQUIRED");
+  const { audioFile, lyricsFile } = evidence;
+  const audio = path.parse(audioFile);
+  const lyrics = path.parse(lyricsFile);
+  const directory = path.relative(root, audio.dir);
+  if (!path.isAbsolute(audioFile) || !path.isAbsolute(lyricsFile) || !directory ||
+      directory === ".." || directory.startsWith(".." + path.sep) || path.isAbsolute(directory) ||
+      comparePath(audio.dir) !== comparePath(lyrics.dir) || comparePath(audio.name) !== comparePath(lyrics.name) ||
+      audio.ext.toLowerCase() !== ".wav" || lyrics.ext.toLowerCase() !== ".txt")
+    throw Error("DOWNLOAD_FOLDER_INVALID");
+  rememberStructuredLyricArchive(studio.repo, evidence);
+}
+
+function rememberFanqieArchiveAudio(repo: Repository, value: FanqieArchiveAudio) {
+  if (!value.promptEngine && !value.artistId) return;
+  const audio = snapshotArchiveFile(value.audioFile);
+  const id = fanqieArchiveAudioKey(audio.file);
+  const prior = storedFanqieArchiveAudio.safeParse(repo.maybe("settings", id)?.value).data;
+  if (prior?.identity === audio.identity && prior.accountId === value.accountId) {
+    if (prior.promptEngine || !value.promptEngine) return;
+    value = { ...prior, promptEngine: value.promptEngine };
+  }
+  repo.save("settings", { id, value: { ...value, identity: audio.identity } });
+}
+
+export function readFanqieArchiveAudio(repo: Repository, files: string[]) {
+  return new Map(repo.settingsByIds(files.map(fanqieArchiveAudioKey)).flatMap(row => {
+    const proof = storedFanqieArchiveAudio.safeParse(row.value).data;
+    return proof ? [[comparePath(proof.audioFile), proof] as const] : [];
+  }));
+}
+
+export function fanqieArchiveAudioAttribution(evidence: ReturnType<typeof readFanqieArchiveAudio>, audio: ArchiveFileSnapshot, accountId: string) {
+  const proof = evidence.get(comparePath(audio.file));
+  return proof?.accountId === accountId && proof.identity === audio.identity ? proof : undefined;
+}
+
+export function recordFanqieArchiveAudio(studio: Pick<Studio, "mode" | "repo">, raw: unknown) {
+  if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+  const evidence = FanqieArchiveAudioSchema.parse(raw);
+  const { audioFile, accountId } = evidence;
+  const root = resolveDownloadArchiveRoot(studio.repo);
+  if (!root) throw Error("DOWNLOAD_ROOT_REQUIRED");
+  const account = publicationAccount(studio.repo, accountId, "fanqie");
+  const recording = path.parse(audioFile);
+  const [platform, accountPart, singerPart, collisionPart, ...extra] = path.relative(root, recording.dir).split(path.sep);
+  if (!path.isAbsolute(audioFile) || comparePath(audioFile) !== comparePath(path.resolve(audioFile)) ||
+      comparePath(platform) !== comparePath(fanqieArchiveDirectory) ||
+      comparePath(accountPart ?? "") !== comparePath(publicationDirectoryPart(account.name)) ||
+      !singerPart || !isDownloadFolderPart(singerPart) || extra.length ||
+      (collisionPart && songDownloadCollisionStem(collisionPart) !== recording.name) || recording.ext.toLowerCase() !== ".wav")
+    throw Error("DOWNLOAD_FOLDER_INVALID");
+  rememberFanqieArchiveAudio(studio.repo, evidence);
 }
 
 export function findRecordingArchiveArtist(repo: Repository, folders: { A: string; B: string }) {
@@ -269,7 +401,8 @@ export function findRecordingArchiveArtist(repo: Repository, folders: { A: strin
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-export function resolvePuleDownloadArchive(repo: Repository, puleAccount: Row, selectedArtist: Row, publishingAccount?: Row) {
+export function resolvePuleDownloadArchive(repo: Repository, puleAccount: Row, selectedArtist: Row, publishingAccount?: Row,
+  miguTemplate?: MiguTemplate) {
   let account = publishingAccount;
   let artist = selectedArtist;
   if (!account) {
@@ -279,10 +412,25 @@ export function resolvePuleDownloadArchive(repo: Repository, puleAccount: Row, s
     artist = puleArchiveArtist(repo, account.id, selectedArtist);
   }
   const accountName = account.name?.trim() || puleAccount.name;
-  return {
+  const archive = {
     archiveRoot: resolveDownloadArchiveRoot(repo),
     archiveFolderNames: recordingArchiveFolders(repo, accountName, artist),
   };
+  if (miguTemplate) {
+    if (miguTemplate.accountId !== account.id) throw Error("MIGU_TEMPLATE_REQUIRED");
+    const { parents, names } = miguRecordingFolders(publicationAccount(repo, account.id, "migu").name, miguTemplate);
+    return { ...archive, archiveFolderParts: { A: [...parents, names.A], B: [...parents, names.B] } };
+  }
+  if (account.provider !== "fanqie") return archive;
+  const parents = fanqieArchiveParts(publicationAccount(repo, account.id, "fanqie").name);
+  const names = fanqieRecordingNames(primarySinger(artist), artist.secondSinger?.name?.trim() || undefined);
+  const prompt = artist.promptTemplateId ? repo.maybe("promptTemplates", artist.promptTemplateId)?.name : undefined;
+  const archiveAttribution: FanqieArchiveAudioAttribution = { accountId: account.id,
+    ...(artist.accountId === account.id ? { artistId: artist.id } : {}), ...(prompt ? { promptEngine: prompt } : {}),
+  };
+  return { ...archive, archiveAttribution, archiveFolderParts: {
+    A: [...parents, names.A], B: [...parents, names.B],
+  } };
 }
 
 function configuredRoot(settings: Configuration) {
@@ -303,10 +451,10 @@ function workflowFolders(settings: Configuration, accountId: string, snapshot: P
   ];
 }
 
-function ensureFolder(raw: DownloadArchiveFolder) {
+function ensureFolderRoot(raw: DownloadArchiveFolder) {
   const folder = DownloadArchiveFolderSchema.parse(raw);
   const { root } = checkRoot(folder.root, folder.rootIdentity);
-  if (folder.name === "." || folder.name === ".." || /[<>:"/\\|?*\u0000-\u001f]/u.test(folder.name))
+  if (!downloadArchiveFolderParts(folder).every(isDownloadFolderPart))
     throw Error("DOWNLOAD_FOLDER_INVALID");
   try {
     const info = fs.lstatSync(root);
@@ -320,21 +468,53 @@ function ensureFolder(raw: DownloadArchiveFolder) {
   }
 }
 
+function ensureFolder(folder: DownloadArchiveFolder) {
+  const root = ensureFolderRoot(folder);
+  try { return downloadArchiveFolderParts(folder).reduce(ensureDownloadSubfolder, root); }
+  catch (error) {
+    if (error instanceof Error && error.message === "DOWNLOAD_FOLDER_INVALID") throw error;
+    throw Error("DOWNLOAD_FOLDER_UNAVAILABLE");
+  }
+}
+
 export function preparePlanDownloads(repo: Repository, plan: PlanCenterPlan): DownloadArchiveFolder[] {
   const settings = config(repo);
   if (!settings.root) {
-    if (plan.workflow?.graph || plan.material.source === "pule_prompt" ||
+    if (plan.workflow?.downloadTarget || plan.workflow?.graph || plan.material.source === "pule_prompt" ||
         (plan.material.source === "creation" && (plan.outputs.music || plan.outputs.cover)))
       throw Error("DOWNLOAD_ROOT_REQUIRED");
     return [];
   }
-  if (plan.workflow?.graph) {
-    const folders = workflowFolders(settings, plan.workflow.accountId, plan.workflowSnapshot);
+  const workflow = plan.workflow;
+  const target = workflow?.downloadTarget;
+  if (target?.platform === "migu") {
+    const account = publicationAccount(repo, target.accountId, "migu");
+    const template = requireMiguTemplate(repo, target.accountId, target.templateId);
+    const { parents, names } = miguRecordingFolders(account.name, template);
+    const folders = versionFolders({ accountId: account.id, ...configuredRoot(settings),
+      parents }, names);
     for (const folder of folders) ensureFolder(folder);
     return folders;
   }
+  const fanqieAccountId = target?.platform === "fanqie" ? target.accountId :
+    workflow?.publications?.find(publication => publication.platform === "fanqie")?.accountId ??
+    (workflow?.graph && repo.maybe("accounts", workflow.accountId)?.provider === "fanqie" ? workflow.accountId : undefined);
+  if (fanqieAccountId) {
+    const snapshot = plan.workflowSnapshot;
+    if (!snapshot) throw Error("DOWNLOAD_ARTIST_REQUIRED");
+    const artist = repo.maybe("accountLocalArtists", plan.artistId);
+    const folders = fanqieRecordingFolders(repo, settings, fanqieAccountId, snapshot.artist.singer, snapshot.secondSinger?.name,
+      snapshot.template?.name, artist?.accountId === fanqieAccountId ? artist.id : undefined);
+    for (const folder of folders) ensureFolder(folder);
+    return folders;
+  }
+  if (workflow?.graph) {
+    const folders = workflowFolders(settings, workflow.accountId, plan.workflowSnapshot);
+    for (const folder of folders) ensureFolderRoot(folder);
+    return folders;
+  }
   const accountIds = new Set(plan.publishTargets.filter(target => target.enabled).map(target => target.accountId));
-  if (plan.workflow) accountIds.add(plan.workflow.accountId);
+  if (workflow) accountIds.add(workflow.accountId);
   if (plan.fanqie) accountIds.add(plan.fanqie.accountId ?? defaultFanqieAccountId);
   if (!accountIds.size) {
     const artistAccountId = repo.maybe("accountLocalArtists", plan.artistId)?.accountId;
@@ -348,7 +528,10 @@ export function preparePlanDownloads(repo: Repository, plan: PlanCenterPlan): Do
     if (!artist) throw Error("DOWNLOAD_ARTIST_REQUIRED");
     return recordingFolders(repo, settings, accountId, artist);
   });
-  for (const folder of folders) ensureFolder(folder);
+  for (const folder of folders) {
+    if (folder.parents) ensureFolder(folder);
+    else ensureFolderRoot(folder);
+  }
   return folders;
 }
 
@@ -371,7 +554,8 @@ function archiveFiles(s: Studio, work: Row) {
   }
   const companionText = work.parameters?.voice === "instrumental" ? work.prompt : work.lyrics;
   if (typeof companionText === "string" && companionText.trim()) {
-    const text = Buffer.from("\uFEFF" + companionText.replace(/\r\n?|\n/gu, "\r\n"), "utf8");
+    const lyrics = work.lyricsFormat === structuredLyricsFormat ? companionText : companionText.replace(/\r\n?|\n/gu, "\r\n");
+    const text = Buffer.from("\uFEFF" + lyrics, "utf8");
     files.set("lyrics", { ext: "txt", sha256: digest(text),
       write: target => fs.writeFileSync(target, text, { flag: "wx" }) });
   }
@@ -380,7 +564,12 @@ function archiveFiles(s: Studio, work: Row) {
 
 const archiveFolderKey = (folder: DownloadArchiveFolder) => digest([
   comparePath(folder.root), folder.rootIdentity, folder.accountId, folder.audioVersion ?? "",
+  ...(folder.parents ? [comparePath(downloadArchiveFolderParts(folder).join("/"))] : []),
 ].join("\0"));
+
+const archiveDestinationKey = (folder: DownloadArchiveFolder) => [
+  comparePath(downloadArchiveFolderParts(folder).join("/")), folder.accountId, folder.audioVersion ?? "",
+].join("\0");
 
 function archiveVersions(work: Row, specific: DownloadArchiveFolder["audioVersion"]): ("A" | "B")[] {
   if (specific) {
@@ -398,7 +587,7 @@ function currentFolders(settings: Configuration, folders: DownloadArchiveFolder[
   if (!settings.root) throw Error("DOWNLOAD_ROOT_REQUIRED");
   const location = configuredRoot(settings);
   return [...new Map(folders.map(folder => [
-    comparePath(folder.name) + "\0" + folder.accountId, { ...folder, ...location },
+    archiveDestinationKey(folder), { ...folder, ...location },
   ])).values()];
 }
 
@@ -424,14 +613,17 @@ export function archiveWorkDownloads(s: Studio, workId: string, folders: Downloa
   const destinations = currentFolders(config(s.repo), folders.length ? folders : previous?.folders ?? []);
   if (!destinations.length) return [];
   const associated = [...new Map(
-    [...(previous?.folders ?? []), ...destinations].map(folder => [comparePath(path.join(folder.root, folder.name)) + "\0" + folder.accountId, folder]),
+    [...(previous?.folders ?? []), ...destinations].map(folder => [
+      comparePath(folder.root) + "\0" + archiveDestinationKey(folder), folder,
+    ]),
   ).values()];
   const work = s.get("works", workId);
   const assets = archiveFiles(s, work);
+  const structuredLyrics = isStructuredLyricsFormat(work.lyricsFormat) && work.parameters?.voice !== "instrumental";
   const fingerprint = digest(JSON.stringify([destinations, work.title, work.alternateTitle,
     [...assets].map(([role, { ext, sha256 }]) => [role, ext, sha256])]));
   const directories = [...new Map(destinations.map(folder => {
-    const directory = ensureDownloadSubfolder(ensureFolder(folder), folder.name);
+    const directory = ensureFolder(folder);
     return [comparePath(directory) + "\0" + (folder.audioVersion ?? ""), { directory, folder }];
   })).values()];
   if (!verifyExisting && previous?.fingerprint === fingerprint && previous.files.every(file => fs.existsSync(file)))
@@ -444,35 +636,44 @@ export function archiveWorkDownloads(s: Studio, workId: string, folders: Downloa
   const save = (file: ArchiveFile, target: string) => {
     writeOnce(target, file.sha256, () => file.write(target));
     files.push(target);
+    return target;
   };
-  const saveFlatOrReuse = (file: ArchiveFile, target: string) => {
-    if (fs.existsSync(target) && fileDigest(target) === file.sha256) {
-      files.push(target);
-      return;
-    }
-    // A/B singer folders each need their own companion files, even when the content hash matches.
-    const targetDirectory = comparePath(path.resolve(path.dirname(target)));
-    const old = previous?.files.find(candidate =>
+  const placementKey = (folderKey: string, version: "A" | "B", title: string) =>
+    digest(JSON.stringify([folderKey, version, title]));
+  const findPreviouslyArchived = (file: ArchiveFile, directory: string, usesVersionPlacement?: (candidate: string) => boolean) => {
+    const targetDirectory = comparePath(path.resolve(directory));
+    return previous?.files.find(candidate =>
       comparePath(path.resolve(path.dirname(candidate))) === targetDirectory &&
       path.extname(candidate).slice(1).toLowerCase() === file.ext &&
-      fs.existsSync(candidate) && fileDigest(candidate) === file.sha256);
+      (!usesVersionPlacement || usesVersionPlacement(candidate)) &&
+      archiveFileState(file, candidate) === "matches");
+  };
+  const saveFlatOrReuse = (file: ArchiveFile, target: string, usesVersionPlacement?: (candidate: string) => boolean) => {
+    if (fs.existsSync(target) && fileDigest(target) === file.sha256) {
+      files.push(target);
+      return target;
+    }
+    // A/B singer folders each need their own companion files, even when the content hash matches.
+    const old = findPreviouslyArchived(file, path.dirname(target), usesVersionPlacement);
     if (old) {
       files.push(old);
-      return;
+      return old;
     }
     if (fs.existsSync(target)) {
       const parsed = path.parse(target);
       target = path.join(parsed.dir, `${parsed.name} ${file.sha256.slice(0, 8)}${parsed.ext}`);
     }
-    save(file, target);
+    return save(file, target);
   };
-  persist();
   for (const { directory, folder } of directories) {
     const folderKey = archiveFolderKey(folder);
+    // Migu's lyric intake must not treat a generation style description as the song's lyrics.
+    const archiveLyricCompanion = folder.parents?.[0] !== miguArchiveDirectory || work.parameters?.voice !== "instrumental";
     if (legacyFolders.has(folderKey)) {
       const title = safeName(work.title, "作品", 100);
       const targets: { role: ArchiveRole; file: ArchiveFile; target: string }[] = [];
       for (const [role, file] of assets) {
+        if (role === "lyrics" && !archiveLyricCompanion) continue;
         if (folder.audioVersion && (role === "audio_A" || role === "audio_B") && role !== "audio_" + folder.audioVersion) continue;
         const target = path.join(directory, title + "_" + archiveRoles[role] + "_" + file.sha256.slice(0, 12) + "." + file.ext);
         targets.push({ role, file, target });
@@ -482,35 +683,72 @@ export function archiveWorkDownloads(s: Studio, workId: string, folders: Downloa
         : targets.some(({ target }) => fs.existsSync(target));
       // Reuse the paths referenced by existing recordings. Restored downloads use their own song titles.
       if (hasLegacyFiles) {
+        persist();
         for (const { file, target } of targets) save(file, target);
         continue;
       }
       legacyFolders.delete(folderKey);
     }
     for (const version of archiveVersions(work, folder.audioVersion)) {
+      const usesVersionPlacement = folder.parents ? (candidate: string) =>
+        !!previous?.placements?.[placementKey(folderKey, version, path.parse(candidate).name)] : undefined;
       const audio: ArchiveRole = version === "A" ? "audio_A" : "audio_B";
       const cover: ArchiveRole = version === "B" && assets.has("cover_B") ? "cover_B" : "cover";
       const roles: ArchiveRole[] = [audio, cover, "certificate", "rights", "video", "lyrics"];
       const materials = roles.flatMap(role => {
+        if (role === "lyrics" && !archiveLyricCompanion) return [];
         const file = assets.get(role);
         return file ? [{ role, file }] : [];
       });
       if (!materials.length) continue;
       const baseTitle = safeWorkFilenameStem(workVersionTitle({ title: work.title, alternateTitle: work.alternateTitle }, audio));
-      const title = archiveTitleForMaterials(directory, baseTitle, materials);
-      const key = digest(JSON.stringify([folderKey, version, title]));
-      const existing = placements[key];
+      let title = archiveTitleForMaterials(directory, baseTitle, materials, structuredLyrics);
+      const recording = assets.get(audio);
+      const lyrics = assets.get("lyrics");
+      const structuredGroup = structuredLyrics && recording && lyrics;
+      if (structuredGroup) {
+        const targetAudio = archiveMaterialTarget(directory, title, audio, recording);
+        const priorAudio = !fs.existsSync(targetAudio) && findPreviouslyArchived(recording, directory, usesVersionPlacement);
+        if (priorAudio) {
+          // A work title change can reuse an existing group. Keep every companion with that recording's stem.
+          title = path.parse(priorAudio).name;
+          for (const { role, file } of materials) {
+            const state = archiveFileState(file, archiveMaterialTarget(directory, title, role, file));
+            if (state === "conflict" || (role === audio || role === "lyrics") && state === "missing")
+              throw Error("DOWNLOAD_FILE_CONFLICT");
+          }
+        }
+        const audioPath = priorAudio || targetAudio;
+        const proofKey = structuredLyricArchiveKey(audioPath);
+        const registered = readStructuredLyricArchives(s.repo, [proofKey]).get(proofKey);
+        if (registered?.audioSha256 === recording.sha256 &&
+            (registered.lyricsSha256 !== lyrics.sha256 ||
+              comparePath(registered.lyricsFile) !== comparePath(archiveMaterialTarget(directory, title, "lyrics", lyrics))))
+          throw Error("DOWNLOAD_FILE_CONFLICT");
+      }
+      const key = placementKey(folderKey, version, title);
       const contents = Object.fromEntries(materials.map(({ role, file }) => [role === cover ? "cover" : role, file.ext + ":" + file.sha256]));
-      // Each recording version and its companions share the account/singer/template directory.
+      // Each recording version and its companions share their resolved publication directory.
       // writeOnce reuses identical content and fails closed on an unexpected conflict.
       const output = directory;
       placements[key] = { subfolder: "", contents };
       persist();
+      let audioFile: string | undefined, lyricsFile: string | undefined;
       for (const { role, file } of materials) {
         const support = downloadSupportFolders[role as keyof typeof downloadSupportFolders];
         const target = support ? ensureDownloadSubfolder(output, support) : output;
-        saveFlatOrReuse(file, path.join(target, title + "." + file.ext));
+        const destination = path.join(target, title + "." + file.ext);
+        const saved = structuredGroup ? save(file, destination) : saveFlatOrReuse(file, destination, usesVersionPlacement);
+        if (role === audio) audioFile = saved;
+        if (role === "lyrics") lyricsFile = saved;
       }
+      if (structuredLyrics && audioFile && lyricsFile)
+        rememberStructuredLyricArchive(s.repo, { audioFile, lyricsFile,
+          audioSha256: assets.get(audio)!.sha256, lyricsSha256: assets.get("lyrics")!.sha256 });
+      if (audioFile && folder.parents?.[0] === fanqieArchiveDirectory)
+        rememberFanqieArchiveAudio(s.repo, { audioFile, accountId: folder.accountId,
+          ...(folder.promptEngine ? { promptEngine: folder.promptEngine } : {}),
+          ...(folder.artistId ? { artistId: folder.artistId } : {}) });
     }
   }
   persist(fingerprint);
@@ -534,6 +772,7 @@ export function archivePublicationDownloads(s: Studio, selections: { workId: str
     const singers = new Map([...known, ...current].flatMap(folder => folder.audioVersion ? [[folder.audioVersion, folder] as const] : []));
     let folders: DownloadArchiveFolder[];
     if (singers.size) folders = [...singers.values()].map(folder => ({ ...folder, ...configuredRoot(settings) }));
+    else if (known.length) folders = [(current.at(-1) ?? known.at(-1))!].map(folder => ({ ...folder, ...configuredRoot(settings) }));
     else {
       const artist = s.repo.maybe("accountLocalArtists", work.artistId) ?? s.repo.maybe("artists", work.artistId);
       if (!artist) continue;
@@ -554,9 +793,9 @@ export function archiveImportedCertificate(s: Studio, workId: string) {
   const settings = config(s.repo);
   if (!settings.root) return [];
   const previous: WorkArchive | undefined = s.repo.maybe("settings", workKey(workId))?.value;
-  const savedVersionFolders = previous?.folders.filter(folder => folder.audioVersion) ?? [];
-  if (savedVersionFolders.length) return archiveWorkDownloads(s, workId, savedVersionFolders.map(folder => ({ ...folder, ...configuredRoot(settings) })));
-  const accountId = previous?.folders[0]?.accountId ?? accountFallback(s.repo, settings);
+  const savedFolders = previous?.folders ?? [];
+  if (savedFolders.length) return archiveWorkDownloads(s, workId, savedFolders.map(folder => ({ ...folder, ...configuredRoot(settings) })));
+  const accountId = accountFallback(s.repo, settings);
   if (!accountId) return [];
   const { artistId } = s.get("works", workId);
   const artist = s.repo.maybe("accountLocalArtists", artistId) ?? s.repo.maybe("artists", artistId);

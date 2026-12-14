@@ -1,6 +1,6 @@
 // All transports and IDs here are synthetic; no browser is launched.
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os');
-const {createHash}=require('node:crypto');
+const {createHash,randomUUID}=require('node:crypto');
 const {FanqieUploadBroker,loadFanqieBundle,nativeFanqiePage}=require(path.join(path.dirname(process.env.RAINFALL_FANQIE_BUNDLE),'upload.cjs'));
 const h=x=>createHash('sha256').update(x).digest('hex');
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rainfall-fanqie-upload-'));
@@ -11,7 +11,7 @@ function uploadFixture() {
  for(const file of Object.values(raw.files))fs.writeFileSync(path.join(root,file),'synthetic file');fs.writeFileSync(manifest,JSON.stringify(raw));
  let generation=1,call=0;const marks=[],current={accountId:'12345678',report:{accountKey:h('test-account')},artists:[{name:'测试艺人',artistId:'123456789'}],catalog:{source:'browser',url:catalogUrl,observedAt:new Date().toISOString(),total:0,complete:true,rows:[]}};
  const options={root,pickBundle:async()=>manifest,available:()=>true,generation:()=>generation,verify:async()=>{},
-  session:{run:async action=>action({},()=>{}),mark:step=>marks.push(step),inspect:async()=>structuredClone(current)},
+  session:{run:async action=>action({},()=>{}),ensureOpen:async()=>{},isBackground:()=>false,mark:step=>marks.push(step),inspect:async()=>structuredClone(current)},
   execute:async(_context,input,callbacks)=>{call++;await callbacks.intent('upload:audio');const saved=JSON.parse(fs.readFileSync(path.join(root,'production/fanqie/uploads',fs.readdirSync(path.join(root,'production/fanqie/uploads'))[0]),'utf8'));assert.equal(saved.pending,'upload:audio');current.catalog={...current.catalog,total:1,rows:[{id:'9876543210987654321',title:input.title,stage:'contract_pending',officialStatus:'待授权',createdAtText:'fixture',publishedAtText:'-'}]};return{authorizationPageObserved:true,officialRecordVerified:false}}};
  return{root,manifest,raw,current,marks,options,calls:()=>call,changeGeneration:()=>generation++};
 }
@@ -76,9 +76,53 @@ test('material selection remains locked until asynchronous preparation finishes'
  const pending=broker.ui('prepare',{rightsConfirmed:true,lyricsMatchConfirmed:true});
  try{
   assert.equal(broker.status().busy,true);
+  assert.equal(broker.hasActivePreparedMaterials(),true);
   await assert.rejects(broker.ui('pick'),/FANQIE_BROWSER_BUSY/);
  }finally{release();await pending;}
  assert.equal(broker.status().busy,false);
+ assert.equal(broker.hasActivePreparedMaterials(),false);
+});
+
+test('prepared folder snapshot scans saved receipts once and expiry retains unknown job evidence',()=>{
+ const f=uploadFixture(),prepared=path.join(f.root,'prepared','fanqie','11111111-1111-4111-8111-111111111111');
+ fs.mkdirSync(prepared,{recursive:true});
+ const assets={audio:{file:path.join(prepared,'song.wav'),bytes:1,sha256:h('audio')},cover:{file:path.join(prepared,'cover.jpg'),bytes:1,sha256:h('cover')}};
+ const state=path.join(f.root,'production','fanqie','uploads');fs.mkdirSync(state,{recursive:true});
+ const job={id:h('pending'),title:'合成测试作品',phase:'unknown',accountKey:h('test-account'),recordingSha256:h('audio'),pending:'upload:audio',updatedAt:'2026-11-20T00:00:00.000Z',reason:'FANQIE_INTERRUPTED',
+  input:{assets,scope:{accountId:'12345678'}},baselineIds:[]};
+ fs.writeFileSync(path.join(state,job.id+'.json'),JSON.stringify(job));
+ const broker=new FanqieUploadBroker(f.options),snapshot=broker.preparedFolderSnapshot();
+ const reference=snapshot.folders.get(path.resolve(prepared).toLowerCase());
+ assert.equal(reference?.state,'unknown');
+ assert.deepEqual(reference?.jobIds,[job.id]);
+ assert.equal(snapshot.unreadableJobs,false);
+ assert.equal(broker.canExpirePreparedFolder(prepared,reference),true);
+ assert.equal(JSON.parse(fs.readFileSync(path.join(state,job.id+'.json'),'utf8')).preparedExpiredAt,undefined);
+ assert.equal(broker.markPreparedFolderExpired(prepared,'2026-12-03T00:00:00.000Z',reference),true);
+ assert.equal(broker.canExpirePreparedFolder(prepared,reference),true);
+ assert.equal(broker.markPreparedFolderExpired(prepared,'2026-12-03T00:00:00.000Z',reference),true);
+ const saved=JSON.parse(fs.readFileSync(path.join(state,job.id+'.json'),'utf8'));
+ assert.equal(saved.preparedExpiredAt,'2026-12-03T00:00:00.000Z');
+ assert.equal(saved.reason,'FANQIE_INTERRUPTED');assert.equal(saved.recordingSha256,h('audio'));
+ assert.equal(broker.status().jobs[0].preparedExpiredAt,'2026-12-03T00:00:00.000Z');
+});
+
+test('prepared folder expiry indexes historical jobs and refuses changed snapshots',()=>{
+ const f=uploadFixture(),prepared=path.join(f.root,'prepared','fanqie','22222222-2222-4222-8222-222222222222');
+ fs.mkdirSync(prepared,{recursive:true});
+ const history=path.join(f.root,'production','fanqie','uploads','opening-history');fs.mkdirSync(history,{recursive:true});
+ const job={id:h('history'),title:'旧歌',phase:'unknown',accountKey:h('test-account'),recordingSha256:h('audio'),pending:'upload:audio',updatedAt:'2026-11-20T00:00:00.000Z',
+  input:{assets:{audio:{file:path.join(prepared,'song.wav'),bytes:1,sha256:h('audio')}}},baselineIds:[]};
+ const file=path.join(history,job.id+'-'+randomUUID()+'.json');fs.writeFileSync(file,JSON.stringify(job));
+ const broker=new FanqieUploadBroker(f.options),reference=broker.preparedFolderSnapshot().folders.get(path.resolve(prepared).toLowerCase());
+ assert.equal(reference?.state,'archived');assert.equal(reference?.jobFiles.length,1);
+ fs.writeFileSync(file,JSON.stringify({...job,reason:'CHANGED'}));
+ assert.equal(broker.canExpirePreparedFolder(prepared,reference),false);
+ assert.equal(broker.markPreparedFolderExpired(prepared,'2026-12-03T00:00:00.000Z',reference),false);
+ assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).preparedExpiredAt,undefined);
+ const updated=broker.preparedFolderSnapshot().folders.get(path.resolve(prepared).toLowerCase());
+ assert.equal(broker.markPreparedFolderExpired(prepared,'2026-12-03T00:00:00.000Z',updated),true);
+ assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).preparedExpiredAt,'2026-12-03T00:00:00.000Z');
 });
 
 test('current library selection freezes source materials and refuses changes before upload',async()=>{

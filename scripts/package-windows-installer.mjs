@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { createWindowsInstaller } from 'electron-winstaller';
+import { buildVerifiedSquirrelDelta, fileHash } from './build-windows-update-delta.mjs';
 
-const [appDirectory, workspace, setupExe, compressionTool] = process.argv.slice(2);
+const [appDirectory, workspace, setupExe, compressionTool, recordsDirectory, expectedBaseSha256] = process.argv.slice(2);
 assert([appDirectory, workspace, compressionTool].every(file => path.isAbsolute(file)));
 assert(/^RainfallStudio-[\w.-]+-Setup\.exe$/.test(setupExe));
 const manifest = JSON.parse(fs.readFileSync(path.join(appDirectory, 'portable-manifest.json'), 'utf8'));
@@ -66,11 +66,6 @@ const releaseEntry = fs.readFileSync(releases, 'utf8').split(/\r?\n/u)
 assert(releaseEntry, 'RELEASES does not point to the full application package');
 assert.equal(Number(releaseEntry[2]), updatePackageStat.size, 'RELEASES package size differs from the full package');
 assert.equal(releaseEntry[0].toLowerCase(), await fileHash(updatePackage, 'sha1'), 'RELEASES package hash differs from the full package');
-async function fileHash(file, algorithm = 'sha256') {
-  const hash = createHash(algorithm);
-  for await (const bytes of fs.createReadStream(file)) hash.update(bytes);
-  return hash.digest('hex');
-}
 assert.equal(await fileHash(path.join(payload, packages[0])),
   await fileHash(path.join(installerFolder, packages[0])), 'Setup and build payloads differ');
 const installed = path.join(extraction, 'installed');
@@ -85,9 +80,27 @@ execFileSync(process.execPath, [path.join(import.meta.dirname, 'verify-portable-
   path.join(extraction, 'verification-data'), '--installer'], {
   windowsHide: true, stdio: 'inherit', timeout: 180_000,
 });
+const verifiedFiles = manifest.files.length + 2;
+let updateDelta;
+try {
+  updateDelta = await buildVerifiedSquirrelDelta({
+    recordsDirectory, expectedBaseSha256, targetVersion: manifest.version, targetPackage: updatePackage,
+    targetSize: updatePackageStat.size, targetSha1: releaseEntry[0].toLowerCase(), workspace, vendor, verifiedFiles,
+  });
+  if (updateDelta) {
+    console.log("Verified update delta from " + updateDelta.baseVersion + ": " + updateDelta.deltaBytes + " bytes");
+  } else if (expectedBaseSha256) {
+    console.warn("The pinned update base is unavailable or does not produce a smaller delta. The verified full update is available.");
+  } else if (recordsDirectory) {
+    console.log("No eligible smaller update delta; the release includes the verified full update.");
+  }
+} catch (error) {
+  console.warn("Update delta omitted; the release includes the verified full update. " + (error.stderr?.toString().trim() || error.message));
+}
 console.log(JSON.stringify({
   setup,
-  verifiedFiles: manifest.files.length + 2,
+  verifiedFiles,
+  updateDelta,
   updatePackage,
   updatePackageName: path.basename(updatePackage),
   updatePackageSha256: await fileHash(updatePackage),

@@ -2,24 +2,33 @@ import React, { useEffect, useState } from "react";
 import { imageApiModels, manualCoverPrices, paidCoverModelId, supportsImageApiModel, type ApiProfile } from "../../shared/api-profiles";
 import { artistSongType } from "../../shared/local-artist";
 import { accountSupportsTarget, type PlatformAccount } from "../../shared/platform-accounts";
-import { PlatformTargetSchema, publicationPlatforms, type PlatformTarget } from "../../shared/platform-config";
+import { PlatformTargetSchema, type PlatformTarget } from "../../shared/platform-config";
+import { usePublicationPlatforms } from "../use-publication-platforms";
 import type { WorkflowNodeDefinition } from "../../shared/platform-directory";
 import { imageApiProviders, type ImageApiProviderId, type ImageSelection } from "../../shared/platform-image";
-import { canRetrySunoCovers, type PuleAudioChoice, type PuleJob } from "../../shared/pule-browser";
+import { canRetrySunoCovers, puleLyricsSchema, type PuleAudioChoice, type PuleJob } from "../../shared/pule-browser";
 import { date, localMusicians, useStudio } from "../context";
 import { useImageCredential } from "../image-credential";
 import ArtistProfileFields, { ArtistPromptSelect, formatCoverResolution, profileDraft } from "./ArtistProfileFields";
 import type { LocalArtist } from "./LocalArtistCreator";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PlatformCardHeader, { usePlatformPage } from "./PlatformCardHeader";
+import { rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
+import { musicBrowserConnectionMessage, sunoControlFailureMessage } from "../plan-execution-labels";
+import { miguErrors } from "../../shared/migu";
+import { MiguTemplateSelect, useMiguTemplates } from "./MiguTemplateSelection";
 
 const errors: Record<string, string> = {
   SUNO_CN_ACCOUNT_REQUIRED: "请选择苏诺之音账号。",
   SUNO_CN_ARTIST_CHANGED: "艺人的创作类型已更新，请重新选择艺人。",
   SUNO_CN_BROWSER_UNAVAILABLE: "无法打开苏诺之音专属窗口，请检查 Chrome 或 Edge。",
+  SUNO_CN_BROWSER_MODE_CONFLICT: "账号浏览器正在用另一种模式运行。请结束原任务或关闭专属窗口后重试。",
   SUNO_CN_LOGIN_REQUIRED: "请先在苏诺之音的专属窗口登录。",
   SUNO_CN_CONTROL_UNAVAILABLE: "苏诺之音的创作控件未出现，请核对登录和页面状态。",
   SUNO_CN_FORM_VALUE_CHANGED: "官网未保留填写的内容，请核对创作表单。",
+  SUNO_CN_MODE_UNAVAILABLE: "苏诺之音创作模式不可用，请刷新专属窗口后重试。",
+  PULE_CREATION_MODE_UNAVAILABLE: "谱乐 AI 暂不支持文生音乐。",
+  SUNO_CN_INSPIRATION_REQUIRED: "请填写文生音乐的创作灵感。",
   SUNO_CN_TIMBRE_UNAVAILABLE: "找不到艺人配置的自定义声音，请核对音色名称。",
   SUNO_CN_WEIGHT_UNAVAILABLE: "官网未保留设置的音色权重或风格参考度。",
   SUNO_CN_LIST_UNAVAILABLE: "「我的创作」列表未加载完成，请在官网核对。",
@@ -32,10 +41,16 @@ const errors: Record<string, string> = {
   SUNO_CN_PROVIDER_REVIEW_REQUIRED: "官网提示积分不足或人声与风格冲突，请到专属窗口核对。",
   SUNO_CN_VOCAL_STYLE_CONFLICT: "官网在提交前拦截，请统一歌手性别和音乐风格中的主唱描述。",
   SUNO_CN_INSUFFICIENT_CREDITS: "官网在提交前拦截，请核对苏诺之音账号积分。",
-  SUNO_CN_RENAME_MENU_UNAVAILABLE: "官网未出现「修改歌曲名称」菜单，请核对第二首。",
-  SUNO_CN_RENAME_UNCONFIRMED: "未能确认第二首歌名已保存，请到官网核对。",
+  SUNO_CN_RENAME_MENU_UNAVAILABLE: "官网未出现「修改歌曲名称」菜单，请核对生成歌曲。",
+  SUNO_CN_RENAME_UNCONFIRMED: "未能确认歌曲名称已保存，请到官网核对。",
   SUNO_CN_WAV_MENU_UNAVAILABLE: "官网未出现 WAV 下载菜单，请在专属窗口核对已生成歌曲。",
   SUNO_CN_WAV_PREPARE_FAILED: "官网未完成 WAV 转换，请在「我的创作」核对原歌曲。",
+  SUNO_CN_WAV_MULTIPLE_DIALOGS_A: "苏诺之音 A 版同时出现多个 WAV 下载弹窗，请核对原歌曲。",
+  SUNO_CN_WAV_MULTIPLE_DIALOGS_B: "苏诺之音 B 版同时出现多个 WAV 下载弹窗，请核对原歌曲。",
+  SUNO_CN_WAV_DOWNLOAD_HANDOFF_MISSING_A: "苏诺之音 A 版弹窗已关闭，但未检测到下载或转换提示，请核对原歌曲。",
+  SUNO_CN_WAV_DOWNLOAD_HANDOFF_MISSING_B: "苏诺之音 B 版弹窗已关闭，但未检测到下载或转换提示，请核对原歌曲。",
+  SUNO_CN_WAV_CONVERSION_RETRIES_EXHAUSTED_A: "苏诺之音 A 版转换提示在重试后仍存在，请核对原歌曲。",
+  SUNO_CN_WAV_CONVERSION_RETRIES_EXHAUSTED_B: "苏诺之音 B 版转换提示在重试后仍存在，请核对原歌曲。",
   SUNO_CN_WAV_CONFIRM_UNAVAILABLE: "点击「下载 WAV」失败，请核对官网的下载弹窗。",
   SUNO_CN_WAV_DIALOG_STILL_OPEN: "WAV 已保存，但官网下载窗口仍开着，请核对后续文件。",
   SUNO_CN_WAV_UNAVAILABLE: "官网下载 WAV 超时，请在官网核对歌曲。",
@@ -47,6 +62,7 @@ const errors: Record<string, string> = {
   PULE_PRODUCTION_REQUIRED: "请切换到真实本地库制作歌曲。",
   PULE_ACCOUNT_BUSY: "该账号已有制作任务在运行。",
   PULE_BROWSER_UNAVAILABLE: "无法打开谱乐 AI 浏览器。请检查 Chrome 或 Edge，及该账号是否仍在使用。",
+  PULE_BROWSER_MODE_CONFLICT: "账号浏览器正在用另一种模式运行。请关闭专属窗口后重试。",
   PULE_LOGIN_REQUIRED: "该次制作在官网登录检查时中断。请确认专属窗口已登录后重新制作。",
   PULE_SESSION_UNVERIFIED: "官网登录状态待核对。请检查谱乐 AI 专属窗口后重新制作。",
   PULE_LOGIN_TIMEOUT: "等待谱乐 AI 登录超时，请重新点击「开始制作」。",
@@ -90,10 +106,13 @@ const errors: Record<string, string> = {
   PULE_WAV_LINK_REJECTED: "谱乐拒绝本次 WAV 下载，请核对账号权限。",
   PULE_WAV_IDENTITY_UNCONFIRMED: "无法确认谱乐 WAV 属于原歌曲，请核对官网中的歌名。",
   PULE_WAV_TRANSFER_FAILED: "谱乐 WAV 传输失败，请核对账号窗口的网络连接。",
+  PULE_WAV_DNS_FAILED: "谱乐 WAV 下载域名解析失败，请检查 DNS 或代理后重试原歌曲下载。",
   PULE_WAV_SIZE: "谱乐 WAV 文件过大，无法在浏览器中接收。",
+  MUSIC_DOWNLOAD_SIZE_LIMIT: "原始音频超过 250 MB 的下载上限。",
   PULE_DOWNLOAD_TIMEOUT: "WAV 传输超时，请在谱乐 AI 核对原歌曲。",
   PULE_DOWNLOAD_FAILED: "保存 WAV 失败。",
-  PULE_WAV_INVALID: "官网下载的文件不是有效的 WAV。",
+  PULE_WAV_INVALID: "官网下载的 WAV 结构不完整或缺少音频数据，请核对原歌曲后重试。",
+  PULE_WAV_INCOMPLETE: "WAV 下载未完成：文件长度小于文件头声明，请核对原歌曲后重试。",
   PULE_LYRICS_SAVE_FAILED: "保存歌词 TXT 失败。",
   PULE_COVER_DOWNLOAD_UNAVAILABLE: "未能下载谱乐 AI 的歌曲封面。",
   PULE_COVER_PROFILE_REQUIRED: "请选择已配置的图像渠道和型号。",
@@ -133,7 +152,8 @@ const steps: Record<PuleJob["step"], string> = {
 const isActive = (job: PuleJob) => job.status === "running" || job.status === "awaiting_confirmation";
 const explanation = (code?: string, platform = "谱乐 AI") => {
   const status = /^PULE_COVER_HTTP_(4\d\d)$/u.exec(code ?? "")?.[1];
-  const text = errors[code ?? ""] ?? (status ? "封面接口拒绝请求（HTTP " + status + "）。" : "谱乐 AI 操作失败，请检查账号和表单。");
+  const text = errors[code ?? ""] ?? miguErrors[code ?? ""] ?? musicBrowserConnectionMessage(code) ?? sunoControlFailureMessage(code) ??
+    (status ? "封面接口拒绝请求（HTTP " + status + "）。" : "谱乐 AI 操作失败，请检查账号和表单。");
   return platform === "谱乐 AI" ? text : text.replace(/谱乐(?: AI)?/gu, platform);
 };
 const zhipuCoverRejections: Record<string, string> = {
@@ -146,6 +166,7 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
   node: WorkflowNodeDefinition; accounts: PlatformAccount[]; provider?: "yourmusic" | "suno_cn";
 }) {
   const { call, data, go, runtime } = useStudio();
+  const publicationPlatforms = usePublicationPlatforms();
   const suno = provider === "suno_cn";
   const api = suno ? "sunoCnBrowser" : "puleBrowser";
   const accountLabel = node.label + " 账号";
@@ -155,8 +176,10 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
   const [accountId, setAccountId] = useState("");
   const [publicationPlatform, setPublicationPlatform] = useState<PlatformTarget>();
   const [publicationAccountId, setPublicationAccountId] = useState("");
+  const [miguTemplateId, setMiguTemplateId] = useState("");
   const [artistId, setArtistId] = useState("");
   const [mode, setMode] = useState<"custom" | "cover">("custom");
+  const [creationMode, setCreationMode] = useState<"custom" | "text">("custom");
   const [title, setTitle] = useState("");
   const [alternateTitle, setAlternateTitle] = useState("");
   const [lyrics, setLyrics] = useState("");
@@ -176,8 +199,13 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
   const publicationAccounts = publicationPlatform
     ? allAccounts.filter(item => accountSupportsTarget(item.provider, publicationPlatform)) : [];
   const publicationAccount = publicationAccounts.find(item => item.id === publicationAccountId);
+  const migu = publicationPlatform === "migu";
+  const miguTemplates = useMiguTemplates(panelOpen && migu ? publicationAccount?.id : undefined);
+  const miguTemplate = miguTemplates.value?.find(template => template.id === miguTemplateId);
   const allArtists: LocalArtist[] = localMusicians(data);
-  const artists = publicationPlatform
+  const fanqie = publicationPlatform === "fanqie";
+  const artistLabel = fanqie ? "风格模板" : "艺人信息";
+  const artists = publicationPlatform && !migu
     ? publicationAccount ? allArtists.filter(item => item.accountId === publicationAccount.id) : []
     : allArtists;
   const artistAccount = (item: LocalArtist) => allAccounts.find(owner => owner.id === item.accountId);
@@ -185,9 +213,9 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
     const provider = artistAccount(item)?.provider;
     return !!provider && publicationPlatforms.some(({ id }) => accountSupportsTarget(provider, id));
   }) ?? artists[0];
-  const artist = artists.find(item => item.id === artistId) ?? (publicationPlatform ? undefined : defaultArtist());
-  const songType = artistSongType(artist?.defaults);
-  const instrumental = suno ? songType === "instrumental" : instrumentalChoice ?? (songType === "instrumental");
+  const artist = artists.find(item => item.id === artistId) ?? (publicationPlatform && !migu ? undefined : defaultArtist());
+  const songType = miguTemplate ? (miguTemplate.instrumental ? "instrumental" : "vocal") : artistSongType(artist?.defaults);
+  const instrumental = miguTemplate?.instrumental ?? (suno ? songType === "instrumental" : instrumentalChoice ?? (songType === "instrumental"));
   const style = styleChoice ?? artist?.defaults?.genre ?? "";
   const imageProfiles: ApiProfile[] = data.platformWorkflow?.profiles ?? [];
   const defaultImage = imageProfiles.find(profile => profile.kind === "image" && profile.id === data.platformWorkflow?.defaults?.image);
@@ -206,8 +234,8 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
   const ready = node.available && data.mode === "production" && !runtime.offlineAcceptance && !!account && !!artist;
   const activeJobs = jobs.filter(isActive);
   const accountBusy = activeJobs.some(job => job.accountId === account?.id);
-  const canExecute = ready && !!coverImage && !action && !accountBusy && !page.opening &&
-    (mode === "custom" || !!audio && authorized);
+  const canExecute = ready && (!migu || !!miguTemplate) && !!coverImage && !action && !accountBusy && !page.opening &&
+    (mode === "custom" || !!audio && authorized) && (!suno || creationMode !== "text" || !!style.trim());
 
   function chooseArtist(id: string) {
     setArtistId(id);
@@ -221,7 +249,9 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
     let timer: ReturnType<typeof setTimeout>;
     async function refreshJobs() {
       try {
-        const result = await window.rainfall.call(`${api}.status`, {});
+        const method = `${api}.status`;
+        const result = await scheduleRendererQuery(rendererQueryRpcKey(data.mode, method, {}),
+          () => window.rainfall.call(method, {}), true).promise;
         if (!disposed && result.ok) setJobs(result.value);
       } catch {
         // The next poll can recover after the app connection is restored.
@@ -253,13 +283,26 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
   const start = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canExecute) return;
+    const lyricText = instrumental || creationMode === "text" ? "" : lyrics;
+    if (!puleLyricsSchema.safeParse(lyricText).success) {
+      setError({ view: "form", text: "歌词含无效字符或超过 5000 字符，请检查粘贴的内容。" });
+      return;
+    }
+    if (!instrumental && creationMode !== "text" && !lyricText.trim()) {
+      setError({ view: "form", text: "请输入要演唱的歌词。" });
+      return;
+    }
     void perform("form", async () => {
       const song = {
         requestId: crypto.randomUUID(), accountId: account.id, artistId: artist.id, mode, title,
+        ...(suno ? { creationMode, ...(creationMode === "text" ? { inspiration: style } : {}) } : {}),
         coverImage,
-        ...(publicationPlatform && publicationAccount
-          ? { publication: { platform: publicationPlatform, accountId: publicationAccount.id } } : {}),
-        lyrics: instrumental ? "" : lyrics, style, instrumental,
+        ...(publicationPlatform && publicationAccount ? {
+          publication: publicationPlatform === "migu" && miguTemplate
+            ? { platform: "migu", accountId: publicationAccount.id, templateId: miguTemplate.id }
+            : { platform: publicationPlatform, accountId: publicationAccount.id },
+        } : {}),
+        lyrics: lyricText, style, instrumental,
         ...(alternateTitle.trim() ? { alternateTitle } : {}),
         ...(mode === "cover" ? { uploadToken: audio?.token, uploadAuthorized: authorized } : {}),
       };
@@ -308,6 +351,7 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
             <select aria-label="发布平台" value={publicationPlatform ?? ""} disabled={!!action} onChange={event => {
               setPublicationPlatform(PlatformTargetSchema.safeParse(event.target.value).data);
               setPublicationAccountId("");
+              setMiguTemplateId("");
               chooseArtist("");
             }}>
               <option value="">不指定发布平台</option>
@@ -318,17 +362,20 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
             <select aria-label="发布账号" value={publicationAccount?.id ?? ""} disabled={!publicationAccounts.length || !!action}
               onChange={event => {
                 setPublicationAccountId(event.target.value);
+                setMiguTemplateId("");
                 chooseArtist("");
               }}>
               <option value="">{publicationAccounts.length ? "请选择发布账号" : "暂无该平台账号"}</option>
               {publicationAccounts.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           </label>}
-          <label>艺人信息
-            <select aria-label="艺人信息" value={artist?.id ?? ""} disabled={!artists.length || !!action}
+          {migu && publicationAccount && <MiguTemplateSelect query={miguTemplates} value={miguTemplateId}
+            onChange={setMiguTemplateId} disabled={!!action} onManage={() => go("platform-accounts", "migu")} />}
+          <label>{artistLabel}
+            <select aria-label={artistLabel} value={artist?.id ?? ""} disabled={!artists.length || !!action}
               onChange={event => chooseArtist(event.target.value)}>
               {(publicationPlatform || !artist) && <option value="">{publicationPlatform && !publicationAccount ? "请先选择发布账号" :
-                artists.length ? "请选择艺人" : "请先在账号管理添加艺人信息"}</option>}
+                artists.length ? (fanqie ? "请选择风格模板" : "请选择艺人") : "请先在账号管理添加" + artistLabel}</option>}
               {artists.map(item => {
                 const duplicate = artists.some(other => other.id !== item.id && other.name === item.name);
                 const label = duplicate ? `${item.name} · ${artistAccount(item)?.name ?? "本地艺人"}` : item.name;
@@ -336,16 +383,23 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
               })}
             </select>
           </label>
-          {artist && <fieldset className="pule-browser-wide pule-browser-fieldset" aria-label="艺人资料">
-            <legend>艺人资料</legend>
+          {artist && <fieldset className="pule-browser-wide pule-browser-fieldset" aria-label={fanqie ? artistLabel : "艺人资料"}>
+            <legend>{fanqie ? artistLabel : "艺人资料"}</legend>
             <div className="pule-browser-fields">
-              <ArtistPromptSelect value={artist.promptTemplateId ?? ""} />
+              <ArtistPromptSelect value={miguTemplate?.promptTemplateId ?? artist.promptTemplateId ?? ""} />
               <label>创作类型<input readOnly value={songType === "instrumental" ? "纯音乐" : "带歌词"} /></label>
               <label>风格<input readOnly value={artist.defaults?.genre ?? ""} /></label>
               <label>封面分辨率<input readOnly value={formatCoverResolution(artist.defaults?.coverResolution)} /></label>
               <ArtistProfileFields value={profileDraft(artist.profile, artist.secondSinger)} />
             </div>
           </fieldset>}
+          {suno && <label>苏诺创作模式
+            <select aria-label="苏诺创作模式" value={creationMode} disabled={!!action}
+              onChange={event => setCreationMode(event.target.value === "text" ? "text" : "custom")}>
+              <option value="custom">自定义模式</option>
+              <option value="text">文生音乐</option>
+            </select>
+          </label>}
           {!suno && <label>制作方式
             <select aria-label="制作方式" value={mode} disabled={!!action}
               onChange={event => setMode(event.target.value === "cover" ? "cover" : "custom")}>
@@ -360,13 +414,15 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
           <label>B 版歌名（可选）
             <input value={alternateTitle} onChange={event => setAlternateTitle(event.target.value)} maxLength={80} />
           </label>
-          <label className="pule-browser-wide">音乐风格
-            <textarea value={style} onChange={event => setStyleChoice(event.target.value)} maxLength={1000} required rows={2} />
+          <label className="pule-browser-wide">{suno && creationMode === "text" ? "音乐风格 / 文生灵感来源" : "音乐风格"}
+            <textarea aria-label={suno && creationMode === "text" ? "音乐风格 / 文生灵感来源" : "音乐风格"}
+              value={style} onChange={event => setStyleChoice(event.target.value)} maxLength={1000}
+              disabled={!!action} required rows={suno && creationMode === "text" ? 4 : 2} />
           </label>
           <label className="pule-browser-wide pule-browser-check">
-            <input type="checkbox" checked={instrumental} disabled={suno} onChange={event => setInstrumentalChoice(event.target.checked)} />纯音乐
+            <input type="checkbox" checked={instrumental} disabled={suno || migu} onChange={event => setInstrumentalChoice(event.target.checked)} />纯音乐
           </label>
-          {!instrumental && <label className="pule-browser-wide">歌词
+          {!instrumental && (!suno || creationMode === "custom") && <label className="pule-browser-wide">歌词
             <textarea value={lyrics} onChange={event => setLyrics(event.target.value)} maxLength={5000} required rows={6} />
           </label>}
           <fieldset className="pule-browser-wide pule-browser-fieldset">

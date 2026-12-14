@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useStudio, names } from "../context";
+import { isRendererQueryCancelled, scheduleRendererQuery } from "../query-scheduler";
 const loginNames: Record<string, string> = {
   valid: "登录有效（近期核对）",
   unchecked: "登录待核对",
@@ -46,8 +47,8 @@ export default function AccountBinding({
     BINDING_REVOKED: "此映射已撤销。",
     WORKSPACE_CHANGED: "工作区已变化，请重新连接并核对。",
   };
-  const refresh = async (epoch = scopeEpoch.current) => {
-    const value = await call("accountIdentity.list");
+  const refresh = async (epoch = scopeEpoch.current, automatic = false) => {
+    const value = await call("accountIdentity.list", {}, { refreshSnapshot: false, queryPriority: automatic ? "automatic" : "interactive" });
     if (epoch === scopeEpoch.current) setRows(value);
   };
   useEffect(() => {
@@ -62,19 +63,19 @@ export default function AccountBinding({
       .catch(() => {
         if (epoch === scopeEpoch.current) setError("身份状态读取失败");
       });
-    const status = async () => {
+    const status = async (automatic = false) => {
       try {
-        const r = await window.rainfall.tmeAiPrepare("browserStatus", {});
+        const r = await scheduleRendererQuery("tmeAiPrepare.browserStatus", () => window.rainfall.tmeAiPrepare("browserStatus", {}), automatic).promise;
         if (epoch === scopeEpoch.current)
           setConnected(r.ok && r.value.connected === true);
-        await refresh(epoch);
-      } catch {
-        if (epoch === scopeEpoch.current) setConnected(false);
+        await refresh(epoch, automatic);
+      } catch (error) {
+        if (epoch === scopeEpoch.current && !isRendererQueryCancelled(error)) setConnected(false);
       }
     };
     if (supported) void status();
     const timer = supported
-      ? setInterval(() => void status(), 5000)
+      ? setInterval(() => void status(true), 5000)
       : undefined;
     return () => {
       scopeEpoch.current++;

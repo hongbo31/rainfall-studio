@@ -1,8 +1,10 @@
 import path from 'node:path';
 import type {BrowserContext, Page, Locator} from 'playwright-core';
-import {fanqieRoles,type FanqieInput} from '../../shared/fanqie';
+import {fanqieOrigin,fanqieRoles,type FanqieInput} from '../../shared/fanqie';
 import {openBackgroundOfficialPage} from '../background-page';
+import {navigatePlatformPage} from '../browser-navigation';
 import {readFanqieAccountUid} from './identity';
+import {fanqieHomeUrl} from './directory-page';
 import {chooseFanqieFile, fanqieFileControl} from './form';
 import {readFanqieVisibleForm, selectFanqieCredit, confirmFanqieFirstStep, assertFanqieFirstStepReadback, fanqieTransferVerified, type FanqieExpectedForm} from './first-step';
 
@@ -75,7 +77,7 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
   // Keep this page on success or failure so the user can inspect the exact upload/contract boundary.
   try {
   await account(); callbacks.progress('正在打开新作品表单');
-  await page.goto('https://www.novelfm.com/creator/music/home', {waitUntil:'domcontentloaded', timeout:20000});
+  await navigatePlatformPage(page,fanqieHomeUrl,20_000,{platform:'FANQIE',origin:fanqieOrigin,guard:callbacks.guard});
   await intent('open-release');
   callbacks.diagnostic?.({stage:'home-release',controls:await page.getByText('发布作品',{exact:true}).evaluateAll(elements=>elements.map(element=>({tag:element.tagName,role:element.getAttribute('role'),className:element.getAttribute('class'),visible:!!(element as HTMLElement).offsetWidth&&!!(element as HTMLElement).offsetHeight,ancestors:[element.parentElement,element.parentElement?.parentElement].filter(Boolean).map(parent=>({tag:parent!.tagName,role:parent!.getAttribute('role'),className:parent!.getAttribute('class')}))})))});
   const release=page.locator('.sidebar-menu .publish-works .publish-works__title').filter({hasText:/^发布作品$/});
@@ -136,7 +138,7 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
             else {
               if (await failed.count()!==1) throw Error('FANQIE_COVER_RETRY_CONTROL_UNVERIFIED');
               await failed.hover();
-              control=page.locator('#songs_0_coverImage .upload-img-item-btns-replace-text').getByText('重新上传',{exact:true});
+              control=adapter.playwright.locator('#songs_0_coverImage .upload-img-item-btns-replace-text').getByText('重新上传',{exact:true});
               if (await control.count()!==1||!await control.isVisible()) throw Error('FANQIE_COVER_RETRY_CONTROL_UNVERIFIED');
             }
             retryAfterCropTimeout=false;

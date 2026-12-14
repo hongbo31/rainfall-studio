@@ -33,12 +33,16 @@ export function downloadArtifact(s: Studio, kind: ConfiguredDownloadKind, input:
       const { jobId, versionId } = lyricSelection.parse(input);
       const job = s.lyricWritingService().read(jobId);
       const result = lyricResultVersion(job);
-      if (!result || result.id !== versionId || !["complete", "rejected"].includes(job.state)) throw Error("LYRIC_DOWNLOAD_CHANGED");
+      const exportable = job.pipelineVersion === 1
+        ? job.state === "complete" && job.resultVersionId === versionId
+        : job.state === "complete" || job.state === "rejected";
+      if (!result || result.id !== versionId || !exportable) throw Error("LYRIC_DOWNLOAD_CHANGED");
       const filename = safeWorkFilenameStem(result.title) + ".txt";
+      const singerFolder = resolveNamedDownloadFolder(s.repo, job.musicianName, job.templateName);
       return saveConfiguredDownload(s.repo, filename, file => {
         fs.writeFileSync(file, "\uFEFF" + lyricResultText(result), { flag: "wx" });
         return {};
-      }, resolveNamedDownloadFolder(s.repo, job.musicianName, job.templateName));
+      }, singerFolder ? [...singerFolder, "作词原稿"] : ["作词原稿"]);
     }
     case "cover": {
       const selection = coverSelection.parse(input);

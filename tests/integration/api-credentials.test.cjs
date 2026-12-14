@@ -167,6 +167,91 @@ async function setup() {
   };
 }
 
+test("long provider operations share the read lane while credential writes remain exclusive", async () => {
+  const x = await setup();
+  try {
+    const timings = [];
+    const service = new (api().ApiCredentials)({
+      ...x.options,
+      connectionRequest: async () => ({ status: 200, body: {} }),
+      recordLockTiming: (...sample) => timings.push(sample),
+    });
+    const identity = { profileId: x.p.id, expectedRevision: 1 };
+    let releaseFirst;
+    let enteredFirst;
+    const firstEntered = new Promise(resolve => { enteredFirst = resolve; });
+    const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+    const first = service.withMusicAdapter(identity, async () => {
+      enteredFirst();
+      await firstGate;
+      return "first";
+    });
+    await firstEntered;
+
+    let secondEntered = false;
+    await service.withMusicAdapter(identity, async () => { secondEntered = true; });
+    assert.equal(secondEntered, true, "a second account operation must not wait for the first network operation");
+
+    let writeFinished = false;
+    const write = service.writeApiCredential({ ...identity, secret: "QA_LOCK_ONLY" }).then(value => {
+      writeFinished = true;
+      return value;
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(writeFinished, false, "credential replacement must wait for active provider work");
+
+    let thirdEntered = false;
+    const third = service.withMusicAdapter(identity, async () => { thirdEntered = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(thirdEntered, false, "new reads must not starve a queued credential replacement");
+
+    releaseFirst();
+    assert.equal(await first, "first");
+    assert.equal((await write).configured, true);
+    await third;
+    assert.equal(thirdEntered, true);
+    assert.ok(timings.some(([kind, waitMs, durationMs]) => kind === "music-provider-operation" && waitMs >= 0 && durationMs >= 0));
+    assert.ok(timings.some(([kind, waitMs, durationMs]) => kind === "api-credential-write" && waitMs >= 0 && durationMs >= 0));
+    assert.doesNotMatch(JSON.stringify(timings), new RegExp(x.p.id, "u"));
+  } finally {
+    x.s.close();
+  }
+});
+
+test("provider read lane is bounded and starts queued work as a slot opens", async () => {
+  const x = await setup();
+  try {
+    const service = new (api().ApiCredentials)({
+      ...x.options,
+      connectionRequest: async () => ({ status: 200, body: {} }),
+      maxConcurrentReadOperations: 2,
+    });
+    const identity = { profileId: x.p.id, expectedRevision: 1 };
+    const gates = new Map([1, 2, 3].map(id => [id, (() => {
+      let release;
+      const promise = new Promise(resolve => { release = resolve; });
+      return { promise, release };
+    })()]));
+    const started = [];
+    const jobs = [1, 2, 3].map(id => service.withMusicAdapter(identity, async () => {
+      started.push(id);
+      await gates.get(id).promise;
+      return id;
+    }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(started, [1, 2]);
+    gates.get(1).release();
+    assert.equal(await jobs[0], 1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(started, [1, 2, 3]);
+    gates.get(2).release();
+    gates.get(3).release();
+    assert.deepEqual(await Promise.all(jobs), [1, 2, 3]);
+  } finally {
+    x.s.close();
+  }
+});
+
 test('synthetic new Key saves, immediately authenticates and authenticates after a vault/service restart',async()=>{
  const x=await setup(),secret='SYNTHETIC_RESTART_ONLY_'+randomUUID(),identity={profileId:x.p.id,expectedRevision:1};let gets=0;
  try{

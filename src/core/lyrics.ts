@@ -40,8 +40,8 @@ export class LyricService {
   constructor(private s: Studio) {}
   publicationVersion(work: Row, text: string) {
     const parentId = this.forWork(work).versionId;
-    const existing = this.s
-      .all("settings")
+    const existing = this.s.repo
+      .settingsByPrefix("lyrics-version:",{path:"$.version.workId",values:[work.id]})
       .find(
         (r) =>
           r.kind === "lyrics-version" &&
@@ -127,8 +127,8 @@ export class LyricService {
       source,
       audioHash,
       alignmentConfirmed,
-      versions: this.s
-        .all("settings")
+      versions: this.s.repo
+        .settingsByPrefix("lyrics-version:",{path:"$.version.workId",values:[work.id]})
         .filter(
           (r) => r.kind === "lyrics-version" && r.version.workId === work.id,
         )

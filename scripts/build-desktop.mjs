@@ -5,7 +5,10 @@ import path from "node:path";
 import { stageRemoteAssistApk } from "../src/main/remote-assist-apk.ts";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
-const output = path.join(projectRoot, "build");
+const configuredOutput = (process.env.RAINFALL_BUILD_OUTPUT_DIR ?? "").trim();
+const output = configuredOutput
+  ? path.resolve(projectRoot, configuredOutput)
+  : path.join(projectRoot, "build");
 const updateFeedUrl = (process.env.RAINFALL_UPDATE_FEED_URL ?? "").trim();
 if (updateFeedUrl) {
   let parsed;

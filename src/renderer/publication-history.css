@@ -33,6 +33,14 @@
   margin-bottom: 12px;
 }
 
+.publication-history-summary .button-row {
+  flex-wrap: wrap;
+}
+
+.publication-history-export-message {
+  margin: 0 0 12px;
+}
+
 .publication-history .table-wrap table {
   min-width: 590px;
 }
@@ -49,13 +57,5 @@
 .publication-history-pages {
   justify-content: flex-end;
   align-items: center;
-  margin-top: 16px;
-}
-
-.insights-reports > summary {
-  cursor: pointer;
-}
-
-.insights-reports > div {
   margin-top: 16px;
 }

@@ -1,3 +1,5 @@
+import { browserConnectionFailure, chromiumNetError } from '../browser-navigation';
+
 /** Playwright emits this when a tab or browser closes while an operation is pending. */
 export function isFanqieBrowserPageClosed(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '');
@@ -21,20 +23,14 @@ export function fanqieBrowserFailureCode(error: unknown): string {
   }
   if (/strict mode violation/.test(error.message)) return 'FANQIE_CONTROL_AMBIGUOUS';
 
-  const message = error.cause instanceof Error ? `${error.message}; ${error.cause.message}` : error.message;
-  const browserCode = /\bnet::(ERR_[A-Z0-9_]+)\b/u.exec(message)?.[1];
+  const connection = browserConnectionFailure(error);
+  if (connection) return `FANQIE_BROWSER_${connection.code}`;
+  const browserCode = chromiumNetError(error);
   switch (browserCode) {
     case 'ERR_HTTP_RESPONSE_CODE_FAILURE': return 'FANQIE_BROWSER_HTTP_RESPONSE_FAILED';
     case 'ERR_NETWORK_CHANGED': return 'FANQIE_BROWSER_NETWORK_CHANGED';
     case 'ERR_INTERNET_DISCONNECTED':
     case 'ERR_NETWORK_IO_SUSPENDED': return 'FANQIE_BROWSER_NETWORK_DISCONNECTED';
-    case 'ERR_NAME_NOT_RESOLVED': return 'FANQIE_BROWSER_DNS_FAILED';
-    case 'ERR_CERT_AUTHORITY_INVALID':
-    case 'ERR_CERT_COMMON_NAME_INVALID':
-    case 'ERR_CERT_DATE_INVALID':
-    case 'ERR_SSL_PROTOCOL_ERROR': return 'FANQIE_BROWSER_CERTIFICATE_FAILED';
-    case 'ERR_PROXY_CONNECTION_FAILED':
-    case 'ERR_TUNNEL_CONNECTION_FAILED': return 'FANQIE_BROWSER_PROXY_FAILED';
     case 'ERR_ABORTED': return 'FANQIE_BROWSER_NAVIGATION_ABORTED';
     case 'ERR_CONNECTION_RESET':
     case 'ERR_CONNECTION_CLOSED':

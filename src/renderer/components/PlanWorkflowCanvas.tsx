@@ -1,7 +1,7 @@
 import React, { useId, useRef, useState } from "react";
 import type { PlanWorkflowGraph } from "../../shared/plan-center";
 import { canConnectPlanWorkflowNodes } from "../../shared/plan-workflow-graph";
-import type { WorkflowNodeDefinition } from "../../shared/platform-directory";
+import { publicationPlatformOptions, workflowCategoryLabels, type WorkflowNodeDefinition } from "../../shared/platform-directory";
 import HelpNote from "./HelpNote";
 
 type Point = NonNullable<PlanWorkflowGraph["positions"]>[string];
@@ -17,6 +17,7 @@ const columnStep = 200;
 const rowStep = 88;
 const minimumHeight = 184;
 const positionLimit = 2000;
+const miguPublicationNode = "publish:migu";
 const stageOrder = { lyrics: 0, text: 0, creation: 1, music: 2, publish: 3 };
 const kindLabels = { lyrics: "作词", text: "文本 API", creation: "创作", music: "音乐生成", publish: "发布" };
 const moveKeys: Readonly<Record<string, Point>> = {
@@ -121,7 +122,8 @@ export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSel
   const activeOutput = dragging?.kind === "link" ? dragging.id : selectedOutput;
   const surfaceWidth = Math.max(0, ...Object.values(positions).map(at => at.x + nodeWidth + 2 * gutter));
   const surfaceHeight = Math.max(minimumHeight, ...Object.values(positions).map(at => at.y + nodeHeight + 2 * gutter));
-  const canAdd = (node: WorkflowNodeDefinition) => node.available && !byId.has(node.id) && nodes.length < 24;
+  const requiresStandalone = (id: string) => id === miguPublicationNode ? nodes.length > 0 : byId.has(miguPublicationNode);
+  const canAdd = (node: WorkflowNodeDefinition) => node.available && !byId.has(node.id) && nodes.length < 24 && !requiresStandalone(node.id);
   const canLink = (from: string, to: string) => byId.get(from)?.available === true && byId.get(to)?.available === true &&
     canConnectPlanWorkflowNodes(value.edges, from, to);
 
@@ -225,13 +227,24 @@ export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSel
   }}>
     <legend>工作流程</legend>
     <div className="plan-workflow-palette" role="group" aria-label="流程模块">
-      {catalog.map(node => <button key={node.id} type="button"
-        draggable={canAdd(node)} aria-disabled={!canAdd(node)} title={node.reason ?? (byId.has(node.id) ? "已添加" : undefined)}
-        onClick={() => addNode(node)} onDragStart={event => {
-          if (canAdd(node)) startDrag(event, { kind: "add", id: node.id });
-          else event.preventDefault();
-        }} onDragEnd={endDrag}>{node.label}</button>)}
-      <HelpNote label="操作帮助">拖入模块或点击添加。点击节点打开配置。单独的番茄音乐节点读取配置中心的下载目录。可将右侧输出拖到左侧输入，也可依次点击两端。拖动节点名称或按方向键移动，点击连线旁的 × 可断开连接。</HelpNote>
+      {Object.entries(workflowCategoryLabels).map(([kind, label]) => {
+        const modules = kind === "publish" ? publicationPlatformOptions(catalog).map(({ node }) => node)
+          : catalog.filter(node => node.kind === kind || (kind === "creation" && node.kind === "lyrics"));
+        if (!modules.length) return null;
+        return <div key={kind} className="plan-workflow-palette-group" role="group" aria-label={label}>
+          <span className="plan-workflow-palette-label" aria-hidden="true">{label}</span>
+          <div className="plan-workflow-palette-actions">
+            {modules.map(node => <button key={node.id} type="button"
+              draggable={canAdd(node)} aria-disabled={!canAdd(node)} title={node.reason ?? (byId.has(node.id) ? "已添加"
+                : requiresStandalone(node.id) ? "咪咕音乐用于独立发布计划" : undefined)}
+              onClick={() => addNode(node)} onDragStart={event => {
+                if (canAdd(node)) startDrag(event, { kind: "add", id: node.id });
+                else event.preventDefault();
+              }} onDragEnd={endDrag}>{node.label}</button>)}
+          </div>
+        </div>;
+      })}
+      <HelpNote label="操作帮助">拖入模块或点击添加。点击节点打开配置。番茄独立发布使用配置中心的下载目录，咪咕独立发布可在节点中指定上传目录。可将右侧输出拖到左侧输入，也可依次点击两端。拖动节点名称或按方向键移动，点击连线旁的 × 可断开连接。</HelpNote>
     </div>
     <div className={`plan-workflow-canvas${dragging?.kind === "add" ? " is-droppable" : ""}`}
       role="group" aria-label="工作流程画布" tabIndex={0} onDrop={dropNode} onDragOver={dragOver}>

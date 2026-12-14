@@ -4,6 +4,8 @@ import {createHash,randomUUID} from 'node:crypto';
 import type {Page,Locator} from 'playwright-core';
 import {qishuiOrigin,type QishuiFillInput,type QishuiWorkSource,type QishuiJobStage} from '../shared/qishui';
 import {scopedDirectory} from './browser-accounts';
+import {openBackgroundOfficialPage} from './background-page';
+import type {AutomationBrowserMode} from '../shared/automation-browser';
 
 type Guard=()=>void|Promise<void>;
 type Job={accountId:string;workId:string;planRunId?:string;fingerprint:string;stage:QishuiJobStage;step:string;updatedAt:string;title:string;mode?:string};
@@ -47,14 +49,14 @@ export class QishuiFlow{
   if(this.busy.has(accountId))throw Error('QISHUI_BUSY');this.busy.add(accountId);
   try{return await run();}finally{this.busy.delete(accountId);}
  }
- async fill(page:Page,input:QishuiFillInput,source:QishuiWorkSource,guard:Guard){
+ async fill(page:Page,input:QishuiFillInput,source:QishuiWorkSource,guard:Guard,mode:AutomationBrowserMode='visible'){
   return this.lock(input.accountId,async()=>{
    await this.assertPage(page,guard);
    const old=this.status(input.accountId,input.workId);
    if(old){if(old.fingerprint!==source.fingerprint)throw Error('QISHUI_MATERIAL_CHANGED');throw Error('QISHUI_EXISTING_JOB_REVIEW_REQUIRED');}
    verifyQishuiFile(source.audio);verifyQishuiFile(source.cover);
    // A fresh, read-only catalog tab avoids destroying an unfinished form.
-   const catalog=await page.context().newPage();
+   const catalog=await (mode==='background'?openBackgroundOfficialPage(page):page.context().newPage());
    try{
     await catalog.goto(qishuiOrigin+'/console/songs',{waitUntil:'domcontentloaded'});
     await catalog.getByRole('heading',{name:'我的歌曲',exact:true}).waitFor({timeout:20000});

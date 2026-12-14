@@ -1,13 +1,16 @@
-import React, { useRef, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import type { PlatformAccount } from "../../shared/platform-accounts";
 import type { PlatformTarget, PublicationPreview } from "../../shared/platform-config";
 import { publicationWorkflowHandler, type WorkflowNodeDefinition } from "../../shared/platform-directory";
 import type { WorkVersion } from "../../shared/work-versions";
 import { useStudio } from "../context";
 import FanqieDownloadUpload from "./FanqieDownloadUpload";
+import MiguAutomation from "./MiguAutomation";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PublicationPipelineProgress from "./PublicationPipelineProgress";
 import QishuiPublisher from "./QishuiPublisher";
+import { useWorkCatalog } from "../use-works";
+import { useCenterQuery } from "../use-center-query";
 
 type DebugWork = WorkVersion & { id: string; selectedAudioVariant?: "A" | "B" };
 type PipelineJob = { id: string; workId: string; accountId?: string; title: string; state: string };
@@ -34,8 +37,10 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
   const [accountId, setAccountId] = useState(() => defaultAccountId ?? (accounts.length === 1 ? accounts[0].id : ""));
   const [uploading, setUploading] = useState(false);
   const account = accounts.find(row => row.id === accountId);
-  const handler = data.mode === "production" && !runtime.offlineAcceptance && node.available ? publicationWorkflowHandler(platform) : undefined;
-  return <PlatformAutomationPanel title={`${node.label} · ${handler === "fanqie" ? "目录上传" : "自动化调试"}`}
+  const migu = platform === "migu";
+  const handler = data.mode === "production" && !runtime.offlineAcceptance && (migu || node.available)
+    ? migu ? "migu" : publicationWorkflowHandler(platform) : undefined;
+  return <PlatformAutomationPanel title={`${node.label} · ${migu ? "目录发布" : handler === "fanqie" ? "目录上传" : "自动化调试"}`}
     onClose={onClose} closeDisabled={uploading}>
     <label>发布账号<select aria-label="发布账号" value={account?.id ?? ""} disabled={!accounts.length || uploading}
       onChange={event => setAccountId(event.target.value)}>
@@ -44,10 +49,12 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
     </select></label>
     {!account && handler && <p role="status">执行前请选择发布账号。</p>}
     {!accounts.length && <button type="button" onClick={() => go("platform-accounts", platform)}>管理账号</button>}
-    {!handler && <p className="muted">{node.available ? "当前工作区支持本地材料预检" : "自动上传待接入 · 可执行本地材料预检"}</p>}
-    {handler === "qishui" ? account && <QishuiPublisher accountId={account.id} />
+    {!handler && <p className="muted">{migu ? "请在真实本地库执行咪咕目录发布。"
+      : node.available ? "当前工作区支持本地材料预检" : "自动上传待接入 · 可执行本地材料预检"}</p>}
+    {handler === "migu" ? account && <MiguAutomation key={account.id} accountId={account.id} onBusy={setUploading} />
+      : handler === "qishui" ? account && <QishuiPublisher accountId={account.id} />
       : handler === "fanqie" ? account && <FanqieDownloadUpload key={account.id} accountId={account.id} onBusy={setUploading} />
-      : <PublicationAutomationForm key={`${handler}:${account?.id}`} platform={platform} account={account} kind={handler ?? "preview"} />}
+      : !migu && <PublicationAutomationForm key={`${handler}:${account?.id}`} platform={platform} account={account} kind={handler ?? "preview"} />}
   </PlatformAutomationPanel>;
 }
 
@@ -62,7 +69,8 @@ function PublicationAutomationForm({ platform, account, kind }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const flight = useRef(false);
-  const works: DebugWork[] = data.works ?? [];
+  const catalog = useWorkCatalog();
+  const works: DebugWork[] = catalog.items;
   const work = works.find(row => row.id === workId);
   const canExecute = !!work && !busy && (kind === "preview" || !!account);
 
@@ -98,7 +106,15 @@ function PublicationAutomationForm({ platform, account, kind }: {
     }
   };
 
-  const liveJobs: PipelineJob[] = data.publicationPipelineJobs ?? [];
+  const jobIds = result?.kind === "tme" ? result.jobs.map(job => job.id) : [];
+  const jobIdsKey = jobIds.join(",");
+  const loadLiveJobs = useCallback(() => jobIds.length
+    ? call("publicationPipeline.byIds", { ids: jobIds }, { refreshSnapshot: false })
+    : Promise.resolve([]), [call, jobIdsKey]);
+  const liveJobsQuery = useCenterQuery(jobIds.length ? loadLiveJobs : null, {
+    key: `publication-pipeline.jobs:${data.mode}:${jobIdsKey}`, interval: jobIds.length ? 3000 : 0,
+  });
+  const liveJobs: PipelineJob[] = liveJobsQuery.value ?? [];
   const jobs = result?.kind === "tme" ? result.jobs.map(job => liveJobs.find(row => row.id === job.id) ?? job) : [];
   return <>
     <form onSubmit={event => void execute(event)}>
@@ -106,6 +122,9 @@ function PublicationAutomationForm({ platform, account, kind }: {
         <option value="">{works.length ? "选择作品" : "作品库暂无作品"}</option>
         {works.map(row => <option key={row.id} value={row.id}>{row.title}</option>)}
       </select></label>
+      {catalog.hasMore && <button type="button" disabled={catalog.loadingMore} onClick={() => void catalog.loadMore()}>
+        {catalog.loadingMore ? "正在读取…" : "加载更多作品"}
+      </button>}
       {work && kind === "tme" && <p className="muted">录音版本 · {work.selectedAudioVariant === "B" ? "B" : "A"} 版</p>}
       <button type="submit" className="primary" disabled={!canExecute}>{busy ? "正在执行…" : actionLabel[kind]}</button>
     </form>

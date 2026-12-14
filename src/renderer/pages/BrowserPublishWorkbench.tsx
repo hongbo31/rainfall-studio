@@ -42,10 +42,11 @@ export default function BrowserPublishWorkbench(){
     if(!initialized.current){initialized.current=true;setSelection(result.value.publishSelection);}
   },[bridge]);
   useEffect(()=>{void refresh().catch(e=>setMessage(e.message));},[refresh]);
-  const call=useCallback(async(method:string,input:unknown={}, {refreshSnapshot=true}={})=>{
+  const call=useCallback(async(method:string,input:unknown={}, {refreshSnapshot=true}:{refreshSnapshot?:boolean|"background"}={})=>{
     const result=await bridge!.call(method,input);
     if(!result.ok)throw Object.assign(Error(result.error.message),{code:result.error.code});
-    if(refreshSnapshot)await refresh().catch(()=>{});
+    if(refreshSnapshot===true)await refresh().catch(()=>{});
+    else if(refreshSnapshot==="background")void refresh().catch(()=>{});
     return result.value;
   },[bridge,refresh]);
   return <main>

@@ -21,6 +21,8 @@ export type FanqieDirectorySong = FanqieInput & {
   singerArtistId?: string;
 };
 export type FanqieDirectoryFormCallbacks = Pick<FanqieDirectoryTracePort, 'trace' | 'watch'> & {
+  /** A run-owned upload page. When supplied, never infer a page from the shared account context. */
+  page?: Page;
   guard: () => void;
   checkStopped?: () => Promise<void>;
   intent: (step: string, songIndex?: number) => Promise<void>;
@@ -882,9 +884,10 @@ async function waitForTransfer(area: Locator, verify: (text: string) => boolean,
   throw Error('FANQIE_UPLOAD_READBACK_TIMEOUT');
 }
 
-function failedTransferRetryControl(area: Locator) {
-  const failedRows = visible(area.locator('[class*="upload-list-item-"]').filter({hasText: /上传失败|上传出错/u}));
-  return {failedRows, controls: visible(failedRows.locator('.serial-fm-icon-general_reload'))};
+export function failedTransferRetryControl(area: Locator) {
+  const failedRows = visible(area.locator('span:not(:has(span))').filter({hasText: /^上传失败$|^上传出错$/u}));
+  const controls = visible(area.locator('[class*="main-detail-action-"] .serial-fm-icon-general_reload.music-batch-upload-file-action'));
+  return {failedRows, controls};
 }
 
 async function waitForTransferRetryStart(area: Locator, assertScope: () => void, checkStopped?: FanqieDirectoryFormCallbacks['checkStopped']) {
@@ -989,14 +992,21 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
 
   try {
     const expected = await trace('validate-songs', async () => {
-      if (!songs.length || songs.length > fanqieDownloadBatchLimit || new Set(songs.map(song => song.title)).size !== songs.length || songs.some(song =>
+      if (!songs.length || songs.length > fanqieDownloadBatchLimit ||
+        new Set(songs.map(song => song.assets.audio.sha256)).size !== songs.length || songs.some(song =>
         !song.title.trim() || !song.rightsConfirmed || (song.assets.lyrics && !song.lyricsMatchConfirmed) ||
         !musicTypes[song.musicType] || !songAttributes[song.songAttribute] || !/^\.(wav|mp3)$/iu.test(path.extname(song.assets.audio.file)) ||
         song.scope.accountId !== songs[0].scope.accountId || song.scope.sessionId !== songs[0].scope.sessionId))
         throw Error('FANQIE_DIRECTORY_SONGS_UNVERIFIED');
       return songs.map(expectedDirectorySong);
     });
-    const tab = await trace('select-upload-tab', () => fanqieDirectoryStartTab(context));
+    const tab = await trace('select-upload-tab', async () => {
+      if (callbacks.page) {
+        if (callbacks.page.isClosed() || !context.pages().includes(callbacks.page)) throw Error('FANQIE_DIRECTORY_TAB_NOT_READY');
+        return callbacks.page;
+      }
+      return fanqieDirectoryStartTab(context);
+    });
     page = tab;
     await trace('open-home', async () => {
       tab.setDefaultTimeout(15_000);
@@ -1136,6 +1146,8 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
         if (originalSinger) await traceSong('select-original-singer', () => selectOriginalSinger(tab, card, index, originalSinger, writeSong));
         if (originalWorkId) await traceSong('select-original-work', () => selectOriginalWork(tab, card, index, originalWorkId, writeSong, traceSong));
       }
+      // Set the disclosure before long file transfers, and recheck it on every partial recovery.
+      await traceSong('declare-ai', async () => select('declare-ai', await fieldRegion(tab, card, index, 'ai_usage_type', '是否为AI作品'), song.ai ? '是' : '否', aiChoices));
 
       const uploadMaterial = async (role: DirectoryFileRole, replaceCover = false) => {
         const asset = role === 'proof' ? song.copyrightProof : song.assets[role];
@@ -1191,7 +1203,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
       if (song.assets.lyrics && needs('lyrics')) await traceSong('upload:lyrics', async () => {
         const area = await uploadMaterial('lyrics');
         let retries = 0;
-        await waitForTransfer(area, text => fanqieTransferVerified(text, spec.lyrics!), assertScope, 120_000, undefined, async () => {
+        await waitForTransfer(area, text => fanqieTransferVerified(text, spec.lyrics!), assertScope, 120_000, callbacks.checkStopped, async () => {
           if (retries >= 3) throw Error('FANQIE_UPLOAD_RETRIES_EXHAUSTED');
           retries++;
           await traceSong(`upload:lyrics:retry:${retries}`, async () => {
@@ -1199,7 +1211,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
             if (await failedRows.count() !== 1 || await controls.count() !== 1) throw Error('FANQIE_UPLOAD_RETRY_CONTROL_UNVERIFIED');
             await writeSong(`upload:lyrics:retry:${retries}`);
             await controls.click();
-            await waitForTransferRetryStart(area, assertScope);
+            await waitForTransferRetryStart(area, assertScope, callbacks.checkStopped);
           });
         });
       });
@@ -1250,7 +1262,6 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
           }
         }
       });
-      if (!fields) await traceSong('declare-ai', async () => select('declare-ai', await fieldRegion(tab, card, index, 'ai_usage_type', '是否为AI作品'), song.ai ? '是' : '否', aiChoices));
       const proof = song.copyrightProof;
       if (proof && !fields) await traceSong('upload:copyright-proof', async () => {
         const area = await uploadMaterial('proof');

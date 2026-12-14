@@ -5,3 +5,6 @@ export const LiveMusicInput=z.strictObject({
   balanceBefore:z.literal(385),creditCap:z.literal(385),consent:z.literal(true),
 });
 export const liveMusicGrantKey='live-music-once:2026-10-16:leave-a-light';
+
+export const liveMusicDownloadDirectoryName=(id:string)=>'live-music-'+z.uuid().parse(id);
+export const liveMusicDownloadFilename='original.audio';

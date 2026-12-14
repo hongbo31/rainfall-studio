@@ -9,14 +9,38 @@ import {fanqieBrowserFailureCode} from './browser-errors';
 
 type Event = 'begin'|'ok'|'error';
 const countKeys = ['configuredArtistCount','rootEntryCount','accountDirectoryCount','matchedArtistDirectoryCount',
-  'scannedArtistDirectoryCount','audioCandidateCount','candidateCount','readyCount','batchLimit','batchSize','submittedCount',
+  'unmatchedArtistDirectoryCount','scannedArtistDirectoryCount','audioCandidateCount','candidateCount','readyCount','batchLimit','batchSize','submittedCount',
   'accountIdentityChecks','submissionRejectionWaitMs','noticeCount','matchCount','retryLimit','removedCount',
-  'newRecordCount','deletedMaterialCount'] as const;
+  'newRecordCount','deletedMaterialCount','queuedBefore','addedCount','queuedAfter','matchingJobCount','eligibleJobCount',
+  'archivedJobCount','sameTitleCandidateCount','releasedCount','receiptFoundCount','unresolvedCount','queuedCount','queuedRemaining',
+  'pendingJobReferenceCount','pendingJobDownloadIdChangedCount','releasedPreFinalJobCount','receiptLookupQueryCount',
+  'authorizationDuplicateTitleCount'] as const;
 export type FanqieDirectoryTraceDetails = Partial<Record<typeof countKeys[number],number>> & {
   songTitle?:string;
-  blockedItems?:{songTitle:string;issue:string}[];
+  missingArtistName?:string;
+  pendingSongs?:string[];
+  automaticReleasePaused?:boolean;
+  pendingItemsRemainBlocked?:boolean;
+  alreadySubmitted?:boolean;
+  alreadyUploaded?:boolean;
+  localPendingJobFound?:boolean;
+  userConfirmedNoOfficialRecord?:boolean;
+  reuploadPrevented?:boolean;
+  otherSongsContinue?:boolean;
+  uncertainSongsNotRetried?:boolean;
+  catalogQueryComplete?:boolean;
+  uploadContinuesInThisRun?:boolean;
+  reuploadRequiresNewPlanRun?:boolean;
+  finalConfirmationNotSent?:boolean;
+  releaseReason?:'local-job-missing'|'complete-catalog-no-new-receipt'|'before-final-confirmation';
+  unmatchedArtistFolders?:string[];
+  blockedItems?:{songTitle:string;issue:string;missingArtistName?:string}[];
   failureStage?:'catalog-title'|'artist-selection'|'source-verification'|'material-preparation';
   failureReason?:'existing-audio-job'|'upload-editor-open'|'duplicate-audio-hash';
+  authorizationCheck?:'uploaded-id-list-invalid'|'record-id-list-mismatch'|'receipt-id-not-found'|'receipt-title-mismatch'|
+    'receipt-id-ambiguous'|'receipt-status-unverified'|'receipt-status-not-pending'|'batch-not-all-pending'|
+    'catalog-title-status-unverified'|'duplicate-pending-title';
+  authorizationDuplicateTitleCount?:number;
   issueCounts?:Record<string,number>;
   artistSelection?:{
     stage?:'candidate-search'|'candidate-readback'|'avatar-readback'|'avatar-match'|'detail-modal-open'|'detail-content'|'artist-id-response'|'artist-id-check'|'confirm-click'|'modal-close'|'selection-readback';
@@ -94,26 +118,28 @@ function traceKey(file:string){const resolved=path.resolve(file);return process.
 /** Remove expired diagnostic rows while serializing against this trace's pending writes. */
 export function pruneFanqieTraceFile(file:string,cutoff:number):Promise<boolean>{
   const resolved=path.resolve(file),key=traceKey(resolved),previous=activeWrites.get(key)??Promise.resolve();
-  const operation=previous.then(()=>{
+  const operation=previous.then(async()=>{
     let stat:fs.Stats;
-    try{stat=fs.lstatSync(resolved);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
+    try{stat=await fs.promises.lstat(resolved);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
     if(!stat.isFile()||stat.isSymbolicLink())return false;
-    const source=fs.readFileSync(resolved,'utf8');
+    const source=await fs.promises.readFile(resolved,'utf8');
     const lines=source.split(/\r?\n/u).filter(Boolean),retained:string[]=[];
-    for(const line of lines){
+    for(let index=0;index<lines.length;index++){
+      const line=lines[index];
       try{
         const row=JSON.parse(line) as {at?:unknown};
         const at=typeof row.at==='string'?Date.parse(row.at):NaN;
         if(Number.isFinite(at)&&at>=cutoff)retained.push(line);
       }catch{/* Drop malformed rows because their age cannot be established. */}
+      if(index>0&&index%512===0)await new Promise<void>(resolve=>setImmediate(resolve));
     }
     if(retained.length===lines.length)return false;
-    if(!retained.length){fs.unlinkSync(resolved);return true;}
+    if(!retained.length){await fs.promises.unlink(resolved);return true;}
     const temporary=resolved+'.retention-'+randomUUID()+'.tmp';
     try{
-      fs.writeFileSync(temporary,retained.join('\n')+'\n',{encoding:'utf8',flag:'wx',flush:true});
-      fs.renameSync(temporary,resolved);
-    }finally{try{if(fs.existsSync(temporary))fs.unlinkSync(temporary);}catch{}}
+      await fs.promises.writeFile(temporary,retained.join('\n')+'\n',{encoding:'utf8',flag:'wx',flush:true});
+      await fs.promises.rename(temporary,resolved);
+    }finally{try{await fs.promises.unlink(temporary);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}}
     return true;
   });
   const settled=operation.then(()=>undefined,()=>undefined);
@@ -154,19 +180,20 @@ const signingOperationCodes=new Set([
   'FANQIE_CONTRACT_LINK_NOT_READY','FANQIE_CONTRACT_GENERATION_FAILED','FANQIE_CONTRACT_GENERATION_TIMEOUT',
   'FANQIE_CONTRACT_VERIFICATION_REQUIRED','FANQIE_CONTRACT_VERIFICATION_AMBIGUOUS',
   'FANQIE_CONTRACT_PREVIEW_LEFT','FANQIE_EXISTING_CONTRACT_UNAVAILABLE','FANQIE_EXISTING_CONTRACT_UNVERIFIED',
-  'FANQIE_AUTHORIZATION_SCOPE_CHANGED','FANQIE_AUTHORIZATION_WORK_MISMATCH',
+  'FANQIE_AUTHORIZATION_SCOPE_CHANGED','FANQIE_AUTHORIZATION_WORK_MISMATCH','FANQIE_AUTHORIZATION_PAGE_LOADING_TIMEOUT',
 ]);
 const signingToasts='[class*="toast-error" i],[class*="message-error" i],[class*="notification-error" i],.ant-notification-notice:has(.ant-notification-notice-icon-error)';
 const signingValidation='[aria-invalid="true"],.ant-form-item-explain-error,.arco-form-item-message-error,.ds-form-error';
 const signingAlerts='[class*="alert-error" i],[class*="banner-error" i],[data-status="error"],[data-severity="error"]';
 
-function lastSequence(file:string){
-  if(!fs.existsSync(file))return 0;
-  const fd=fs.openSync(file,'r');
+async function lastSequence(file:string){
+  let handle:fs.promises.FileHandle;
+  try{handle=await fs.promises.open(file,'r');}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return 0;throw error;}
   try{
-    const size=fs.fstatSync(fd).size,length=Math.min(size,4096);
+    const size=(await handle.stat()).size,length=Math.min(size,4096);
     const tail=Buffer.alloc(length);
-    fs.readSync(fd,tail,0,length,size-length);
+    if(length)await handle.read(tail,0,length,size-length);
     for(const line of tail.toString('utf8').trimEnd().split('\n').reverse()){
       try{
         const {sequence}=JSON.parse(line) as {sequence?:number};
@@ -174,7 +201,7 @@ function lastSequence(file:string){
       }catch{}
     }
     return 0;
-  }finally{fs.closeSync(fd);}
+  }finally{await handle.close();}
 }
 
 const slot=(index:unknown)=>typeof index==='number'&&Number.isSafeInteger(index)&&index>=0&&index<Number.MAX_SAFE_INTEGER?index+1:null;
@@ -190,10 +217,41 @@ function safeDetails(details?:FanqieDirectoryTraceDetails){
     const title=details.songTitle.replace(/[\u0000-\u001f\u007f]/gu,' ').trim().slice(0,80);
     if(title)counts.songTitle=title;
   }
+  if(typeof details.missingArtistName==='string'){
+    const name=details.missingArtistName.replace(/[\u0000-\u001f\u007f]/gu,' ').trim().slice(0,80);
+    if(name)counts.missingArtistName=name;
+  }
+  for(const key of ['automaticReleasePaused','pendingItemsRemainBlocked','alreadySubmitted','alreadyUploaded','localPendingJobFound','userConfirmedNoOfficialRecord','otherSongsContinue','uncertainSongsNotRetried','reuploadPrevented',
+    'catalogQueryComplete','uploadContinuesInThisRun','reuploadRequiresNewPlanRun','finalConfirmationNotSent'] as const){
+    const value=details[key];
+    if(typeof value==='boolean')counts[key]=value;
+  }
+  if(details.releaseReason&&['local-job-missing','complete-catalog-no-new-receipt','before-final-confirmation'].includes(details.releaseReason))
+    counts.releaseReason=details.releaseReason;
+  if(Array.isArray(details.pendingSongs)){
+    const pendingSongs=details.pendingSongs.slice(0,200).flatMap(title=>{
+      if(typeof title!=='string')return [];
+      const safeTitle=title.replace(/[\u0000-\u001f\u007f]/gu,' ').trim().slice(0,80);
+      return safeTitle?[safeTitle]:[];
+    });
+    if(pendingSongs.length)counts.pendingSongs=pendingSongs;
+  }
+  if(Array.isArray(details.unmatchedArtistFolders)){
+    const folders=details.unmatchedArtistFolders.slice(0,100).flatMap(folder=>{
+      if(typeof folder!=='string')return [];
+      const name=folder.replace(/[\u0000-\u001f\u007f]/gu,' ').trim().slice(0,120);
+      return name?[name]:[];
+    });
+    if(folders.length)counts.unmatchedArtistFolders=folders;
+  }
   if(details.failureStage&&['catalog-title','artist-selection','source-verification','material-preparation'].includes(details.failureStage))
     counts.failureStage=details.failureStage;
   if(details.failureReason&&['existing-audio-job','upload-editor-open','duplicate-audio-hash'].includes(details.failureReason))
     counts.failureReason=details.failureReason;
+  if(details.authorizationCheck&&['uploaded-id-list-invalid','record-id-list-mismatch','receipt-id-not-found','receipt-title-mismatch',
+    'receipt-id-ambiguous','receipt-status-unverified','receipt-status-not-pending','batch-not-all-pending',
+    'catalog-title-status-unverified','duplicate-pending-title'].includes(details.authorizationCheck))
+    counts.authorizationCheck=details.authorizationCheck;
   if(details.issueCounts&&typeof details.issueCounts==='object'){
     const issueCounts:Record<string,number>={};
     for(const [code,value] of Object.entries(details.issueCounts).slice(0,24)){
@@ -206,7 +264,9 @@ function safeDetails(details?:FanqieDirectoryTraceDetails){
     const blockedItems=details.blockedItems.slice(0,200).flatMap(item=>{
       if(!item||typeof item.songTitle!=='string'||typeof item.issue!=='string'||!/^[A-Z0-9_]{1,80}$/u.test(item.issue))return [];
       const songTitle=item.songTitle.replace(/[\u0000-\u001f\u007f]/gu,' ').trim().slice(0,80);
-      return songTitle?[{songTitle,issue:item.issue}]:[];
+      const missingArtistName=item.issue==='FANQIE_ARTIST_NAME_NOT_FOUND'&&typeof item.missingArtistName==='string'
+        ?item.missingArtistName.replace(/[\u0000-\u001f\u007f]/gu,' ').trim().slice(0,80):'';
+      return songTitle?[{songTitle,issue:item.issue,...(missingArtistName?{missingArtistName}:{})}]:[];
     });
     if(blockedItems.length)counts.blockedItems=blockedItems;
   }
@@ -344,6 +404,8 @@ function operationError(error:unknown,signing?:SigningScope){
   if(error instanceof Error){
     const browserFailure=fanqieBrowserFailureCode(error);
     if(browserFailure!=='FANQIE_BROWSER_OPERATION_FAILED')return browserFailure;
+    if(!signing&&/^FANQIE_METADATA_READBACK_REQUIRED:(?:song-count|title|ai-usage|music-type)$/u.test(error.message))
+      return 'FANQIE_METADATA_READBACK_REQUIRED';
     if(signing?signingOperationCodes.has(error.message):/^FANQIE_[A-Z0-9_]{1,80}$/u.test(error.message))return error.message;
   }
   return 'FANQIE_BROWSER_OPERATION_FAILED';
@@ -527,7 +589,6 @@ export class FanqieDirectoryTrace {
 
   constructor(folder:string,private readonly mark:(label:string,error?:string)=>void){
     this.folder=path.resolve(folder);
-    fs.mkdirSync(this.folder,{recursive:true});
     this.file=path.join(this.folder,'trace.jsonl');
   }
 
@@ -558,8 +619,8 @@ export class FanqieDirectoryTrace {
       if(!bytes)return {screenshotReason:'signing-layout-unavailable'};
       const screenshot='screenshots/event-'+sequence+'-'+randomUUID()+'.png';
       const file=path.join(this.folder,screenshot);
-      fs.mkdirSync(path.dirname(file),{recursive:true});
-      fs.writeFileSync(file,bytes,{flush:true});
+      await fs.promises.mkdir(path.dirname(file),{recursive:true});
+      await fs.promises.writeFile(file,bytes,{flush:true});
       return signing?{screenshot,screenshotPath:file,screenshotMode:'redacted-signing-layout'}:{screenshot,screenshotPath:file};
     }catch{
       return {screenshotReason:screenshotBlock(page,signing?.scope)??'capture-unreadable'};
@@ -571,9 +632,10 @@ export class FanqieDirectoryTrace {
     const observedUrl=entry.event==='error'?page?.url():undefined;
     const key=traceKey(this.file);
     const write=(activeWrites.get(key)??Promise.resolve()).then(async()=>{
-      const sequence=lastSequence(this.file)+1;
+      await fs.promises.mkdir(this.folder,{recursive:true});
+      const sequence=await lastSequence(this.file)+1;
       const image=entry.event==='error'?await this.capture(page,sequence,observedUrl,evidence):undefined;
-      fs.appendFileSync(this.file,JSON.stringify({at,sequence,round,...entry,...(evidence?.signing?{page:'signing'}:{}),...image})+'\n',
+      await fs.promises.appendFile(this.file,JSON.stringify({at,sequence,round,...entry,...(evidence?.signing?{page:'signing'}:{}),...image})+'\n',
         {encoding:'utf8',flush:true});
     });
     const settled=write.catch(()=>{

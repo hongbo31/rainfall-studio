@@ -20,7 +20,7 @@ export function verifyPlanTmeAppendWrite(s:Studio,grant:{workId:string;publicati
  assertWorkIdentityWrite(s,grant);
  const task=grant.publicationTaskId?s.repo.maybe('settings','unified-publication:v1:'+grant.publicationTaskId)?.value:undefined;
  if(!publicationOwnerActive(s.repo,task?.publicationRunId))throw Error('STOP_REQUESTED');
- const links=s.all('settings').filter(r=>r.id.startsWith('plan-publication:v1:')).map(r=>r.value).filter(l=>l.workId===grant.workId&&(!grant.publicationTaskId||l.publicationTaskId===grant.publicationTaskId));
+ const links=s.repo.settingsByPrefix('plan-publication:v1:',{path:'$.value.workId',values:[grant.workId]}).map(r=>r.value).filter(l=>!grant.publicationTaskId||l.publicationTaskId===grant.publicationTaskId);
  if(!links.length)return; // Existing standalone/legacy queue intents have no PlanCenter owner.
  if(!grant.publicationTaskId||!grant.accountId||typeof s.planAlbumService!=='function')throw Error('ALBUM_APPEND_TASK_SCOPE');
  if(!task||task.workId!==grant.workId||task.accountId!==grant.accountId||s.repo.maybe('accounts',grant.accountId)?.remoteSubject!==grant.identity.subjectHash)throw Error('ALBUM_APPEND_TASK_SCOPE');
@@ -43,7 +43,9 @@ export function verifyPlanTmeAppendWrite(s:Studio,grant:{workId:string;publicati
 
 /** Resolve every TME target of this exact task. This overlay is never saved to Work/defaults. */
 export function resolvePlanTmeAlbumBinding(s:Studio,tasks:Row[],accountId?:string){
- const links=s.all('settings').filter(r=>r.id.startsWith('plan-publication:v1:')).map(r=>r.value);
+ const links=typeof s.repo.settingsByPrefix==='function'
+  ?s.repo.settingsByPrefix('plan-publication:v1:').map(r=>r.value)
+  :s.all('settings').filter(r=>r.id.startsWith('plan-publication:v1:')).map(r=>r.value);
  const bindings:PlanAlbumBinding[]=[];
  for(const row of tasks){
   const task=row.value,taskLinks=links.filter(l=>l.publicationTaskId===task.id);
@@ -84,7 +86,10 @@ export function resolveTmeAiPrepareScope(s:Studio,input:z.input<typeof TmeAiScop
  if(w.isCover===true||f.isCover===true)throw Error('AI_COVER_UPLOAD_NOT_ALLOWED');
  // Read stored defaults only. Never initialize settings during inspection.
  let c=s.repo.maybe('settings','simple-publishing:platform:v1:qqmusic')?.value??s.repo.maybe('settings','simple-publishing:platform:v1:kugou')?.value??{};
- let tasks=s.all('settings').filter(r=>r.id.startsWith('unified-publication:v1:')&&r.value?.workId===w.id&&r.value.targets?.some((t:string)=>['qqmusic','kugou'].includes(t))&&!['reviewing','published','rejected'].includes(r.value.state));
+ const publicationRows=typeof s.repo.unifiedPublicationRowsForWorks==='function'
+  ?s.repo.unifiedPublicationRowsForWorks([w.id])
+  :s.all('settings').filter(r=>r.id.startsWith('unified-publication:v1:')&&r.value?.workId===w.id).map(value=>({value}));
+ let tasks=publicationRows.filter(r=>r.value.targets?.some((t:string)=>['qqmusic','kugou'].includes(t))&&!['reviewing','published','rejected'].includes(r.value.state));
  if(i.publicationTaskId){
   const selected=s.repo.maybe('settings','unified-publication:v1:'+i.publicationTaskId)?.value;
   if(!selected||selected.workId!==w.id||!selected.targets?.some((t:string)=>['qqmusic','kugou'].includes(t)))throw Error('PUBLICATION_TASK_SCOPE');
@@ -114,7 +119,7 @@ export function resolveTmeAiPrepareScope(s:Studio,input:z.input<typeof TmeAiScop
  const lyrics=cleanLyricText(w.lyrics??'').cleaned;if(!lyrics.trim())throw Error('LYRICS_REQUIRED');
  const attached=new Set([...(w.assetHistory??[]),...(w.audioVersions??[]).map((v:Row)=>v.assetId)]);
  let uploadPath:string|undefined,uploadHash:string|undefined;
- for(const a of s.all('assets').filter(a=>attached.has(a.id)&&a.id!==audio.id&&a.kind==='audio'&&(a.parentId===audio.id||a.sourceAudioAssetId===audio.id||a.derivedFromSha256===audio.sha256))){
+ for(const a of s.repo.assetsByIds([...attached]).filter(a=>a.id!==audio.id&&a.kind==='audio'&&(a.parentId===audio.id||a.sourceAudioAssetId===audio.id||a.derivedFromSha256===audio.sha256))){
   const file=s.locate(a.id).file;
   if(fs.realpathSync(file)===fs.realpathSync(source))continue;
   try{inspectPcmWav(file)}catch{continue}

@@ -32,6 +32,12 @@ export function digest(file: string) {
     fs.closeSync(fd);
   }
 }
+export async function digestAsync(file: string, signal?: AbortSignal) {
+  const hash = createHash("sha256");
+  for await (const chunk of fs.createReadStream(file, { highWaterMark: 1024 * 1024, signal }))
+    hash.update(chunk);
+  return hash.digest("hex");
+}
 export function assetPath(s: Studio, a: any) {
   if (!/^[a-f0-9]{64}$/.test(a.sha256) || !/^[a-z0-9]+$/.test(a.ext))
     throw Error("PATH_INVALID");
@@ -162,7 +168,7 @@ export async function importFile(
   const sha256 = digest(real);
   const w = workId ? s.get("works", workId) : null;
   if (w && isCoverAssetRole(role)) assertVersionCover(s, w, role, sha256);
-  let asset = s.all("assets").find((a) => a.sha256 === sha256);
+  let asset = s.repo.assetBySha256(sha256) ?? undefined;
   if (!asset) {
     asset = {
       id: randomUUID(),
@@ -252,7 +258,7 @@ export async function prepareVideo(s: Studio, workId: string, recordingSlot: 'au
   const audio = locate(s, w.assets[recordingSlot]),
     cover = locate(s, w.assets.cover);
   const key = `${w.assets[recordingSlot]}:${w.assets.cover}:vertical-v1`;
-  const found = s.all("assets").find((a) => a.derivedKey === key);
+  const found = s.repo.assetByDerivedKey(key) ?? undefined;
   if (found) {
     w.assets.video = found.id;
     s.save("works", w);

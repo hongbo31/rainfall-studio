@@ -372,11 +372,11 @@ export async function restore(s: Studio, source: string) {
     fs.renameSync(filename, previous);
     try {
       fs.copyFileSync(path.join(stage, "database.sqlite"), filename);
-      s.repo = new Repository(filename);
+      s.repo = s.openRepository(filename);
     } catch (e) {
       if (fs.existsSync(filename)) fs.unlinkSync(filename);
       fs.renameSync(previous, filename);
-      s.repo = new Repository(filename);
+      s.repo = s.openRepository(filename);
       throw e;
     }
     s.repo.audit("backup.restore", "workspace", { sourceHash: digest(source) });

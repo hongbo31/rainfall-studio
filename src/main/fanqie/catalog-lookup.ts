@@ -12,7 +12,7 @@ const catalogUrl = fanqieOrigin + fanqieCatalogPath;
 const listPath = '/api/author/book/music/ugc_product_list/v0/';
 const pageSize = 10;
 const maxTitleResults = 100;
-const maxTitleLength = 40 + '(Cover )'.length + 40;
+const maxTitleLength = 50 + '(Cover )'.length + 40;
 const statuses: Record<number, string> = {
   0: '待授权', 1: '待授权', 2: '审核中', 3: '未通过', 4: '审核中', 5: '未通过',
   6: '审核中', 7: '已上架', 8: '已下架', 10: '审核中',
@@ -158,7 +158,7 @@ export async function readFanqieDirectoryCatalog(
   const rows = new Map<string, FanqieCatalogRow>();
   const titles = new Set<string>();
   const searched = new Set<string>();
-  const receiptDeadline = Date.now() + 15000;
+  const pendingReceipts:{query:FanqieCatalogQuery;index:number}[]=[];
   const searchTitle=async(query:FanqieCatalogQuery,queryIndex:number)=>{
     let diagnostic='unclassified';
     for(let attempt=1;attempt<=2;attempt++){
@@ -173,26 +173,44 @@ export async function readFanqieDirectoryCatalog(
     }
     throw unverified(`query-${queryIndex+1}-of-${queries.length}:${diagnostic}:retry-exhausted`);
   };
-  for (const [queryIndex,{title: rawTitle, id, waitForReceipt}] of queries.entries()) {
+  const hasReceipt=(query:FanqieCatalogQuery,matches:readonly FanqieCatalogRow[])=>matches.some(row=>
+    row.title===query.title.trim()&&(!query.receiptBaselineIds||!query.receiptBaselineIds.includes(row.id)));
+  const remember=(matches:readonly FanqieCatalogRow[])=>{
+    for(const row of matches){
+      const previous=rows.get(row.id);
+      if(previous&&previous.title!==row.title)throw unverified('catalog:duplicate-product-title-conflict');
+      // A product's status can advance while a receipt is being polled. Keep
+      // the latest read for that ID instead of treating progress as corruption.
+      rows.set(row.id,row);
+    }
+  };
+  for (const [queryIndex,rawQuery] of queries.entries()) {
+    const {title:rawTitle,id}=rawQuery;
     const title = rawTitle.trim();
     if (!title || title.length > maxTitleLength || (id !== undefined && !idSchema.safeParse(id).success))
       throw unverified(`query-${queryIndex+1}-of-${queries.length}:invalid-query`);
-    const key = JSON.stringify([title, id]);
+    const query={...rawQuery,title};
+    const key = JSON.stringify([title,id,query.receiptBaselineIds,query.waitForReceipt]);
     if (searched.has(key)) continue;
-    let matches = await searchTitle({title, id},queryIndex);
-    while (waitForReceipt && !matches.some(row => row.title === title) && Date.now() < receiptDeadline) {
-      await delay(750);
-      matches = await searchTitle({title, id},queryIndex);
-    }
+    const matches=await searchTitle(query,queryIndex);
+    remember(matches);
+    if(query.waitForReceipt&&!hasReceipt(query,matches))pendingReceipts.push({query,index:queryIndex});
     searched.add(key);
     if (!id) titles.add(title);
-    for (const row of matches) {
-      const previous = rows.get(row.id);
-      if (previous && (previous.title !== row.title || previous.stage !== row.stage ||
-          JSON.stringify(previous.contract) !== JSON.stringify(row.contract)))
-        throw unverified(`query-${queryIndex+1}-of-${queries.length}:duplicate-product-state-conflict`);
-      rows.set(row.id, row);
+  }
+  const receiptDeadline=Date.now()+15000;
+  while(pendingReceipts.length&&Date.now()<receiptDeadline){
+    await delay(750);
+    const remaining:{query:FanqieCatalogQuery;index:number}[]=[];
+    for(let offset=0;offset<pendingReceipts.length;offset+=4){
+      const chunk=pendingReceipts.slice(offset,offset+4);
+      const results=await Promise.all(chunk.map(async pending=>({pending,matches:await searchTitle(pending.query,pending.index)})));
+      for(const {pending,matches} of results){
+        remember(matches);
+        if(!hasReceipt(pending.query,matches))remaining.push(pending);
+      }
     }
+    pendingReceipts.splice(0,pendingReceipts.length,...remaining);
   }
   return {
     source: 'browser', url: catalogUrl, complete: true, total: rows.size, rows: [...rows.values()],

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { platformTargets, type PlatformTarget } from "./platform-config";
 
-export const accountProviders = [...platformTargets, "tme", "suno", "suno_cn", "yourmusic"] as const;
+export const accountProviders = [...platformTargets, "tme", "suno", "suno_cn", "yourmusic", "doubao_web"] as const;
 export const AccountProviderSchema = z.enum(accountProviders);
 export const PlatformAccountIdSchema = z.strictObject({ accountId: z.uuid() });
 export const AccountWorkWindowSchema = PlatformAccountIdSchema.extend({artistId:z.uuid().optional()});

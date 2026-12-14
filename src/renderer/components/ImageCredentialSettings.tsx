@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import type { ApiConnectionCheck, ApiProfile } from "../../shared/api-profiles";
 import { credentialFailureText } from "../../shared/credential-errors";
+import { httpsConnectionFailureMessage } from "../../shared/https-failure";
 import { imageApiProviders, type ImageApiProviderId } from "../../shared/platform-image";
 import { useStudio } from "../context";
 import { useImageCredential } from "../image-credential";
@@ -36,7 +37,7 @@ export default function ImageCredentialSettings() {
   else if (pending) feedback = "正在更新 Key…";
   else if (credential.checking) feedback = "正在读取 Key 状态…";
   else if (storageError) feedback = storageError;
-  else if (currentConnection) feedback = connectionMessages[currentConnection.state];
+  else if (currentConnection) feedback = httpsConnectionFailureMessage(currentConnection.failureCode) ?? connectionMessages[currentConnection.state];
 
   async function save(event: React.FormEvent) {
     event.preventDefault();

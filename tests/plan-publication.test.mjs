@@ -46,6 +46,12 @@ test('same item/account remains one stable existing queue task, two accounts sta
  assert.equal(w.unifiedPublicationService(x.s).list().length,2);assert.deepEqual(x.repo.get('settings','simple-publishing:platform:v1:qqmusic'),before);assert.deepEqual(x.repo.get('works',x.work.id),x.work);
  for(const link of first){assert.equal(link.onlineVerified,false);assert.equal(link.state,'blocked');assert.equal(link.reason,'ALBUM_CATALOG_REQUIRED');assert.equal(link.albumIntent.albumId,'fixture-album')}
 });
+test('tick-scoped publication sync does not request the full Plan Center list',t=>{
+ const x=setup(t),snapshot={runs:[x.run],items:[x.item]};
+ x.s.planCenterService=()=>({list(){throw Error('PLAN_CENTER_FULL_LIST_FORBIDDEN')}});
+ const links=w.syncPlanPublications(x.s,snapshot);
+ assert.equal(links.length,2);assert.ok(links.every(link=>link.runId===x.run.id));
+});
 test('missing work binding, stale bound material and corrupt bytes never enqueue',t=>{
  for(const change of [x=>delete x.item.workId,x=>x.item.materials.title='Changed',x=>fs.writeFileSync(x.files.get(x.audio.id),'corrupt')]){
   const x=setup(t);change(x);const links=w.syncPlanPublications(x.s);assert.ok(links.every(l=>l.state==='blocked'&&!l.publicationTaskId));assert.equal(w.unifiedPublicationService(x.s).list().length,0);

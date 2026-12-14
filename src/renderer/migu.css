@@ -1,0 +1,77 @@
+.migu-feedback {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  min-width: 0;
+}
+.migu-feedback > :is(label, section, ul),
+.migu-automation > .migu-feedback { width: 100%; }
+.migu-feedback :is(h3, p),
+.migu-feedback > label,
+.migu-fields label { margin: 0; }
+.migu-feedback code,
+.migu-templates strong { overflow-wrap: anywhere; }
+.migu-download-target { margin-block: 12px 20px; }
+.migu-automation { gap: 16px; }
+.migu-run-result { padding-top: 12px; border-top: 1px solid var(--line); }
+.migu-run-result details { width: 100%; }
+.migu-feedback summary { cursor: pointer; }
+.migu-template-list,
+.migu-title-list,
+.migu-genre-options {
+  max-height: min(32dvh, 17rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.migu-template-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.migu-template-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+.migu-title-list { margin: 0; }
+.migu-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  align-items: start;
+  gap: 12px 16px;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.migu-fields > * { min-width: 0; }
+.migu-wide { grid-column: 1 / -1; }
+.migu-instrumental { align-self: center; }
+.migu-genres {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
+.migu-genres summary > span { margin-inline-start: 6px; }
+.migu-genre-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+  gap: 8px;
+  padding-top: 10px;
+}
+
+.migu-login-dialog {
+  width: min(460px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: clamp(12px, 4vw, 24px);
+  overscroll-behavior: contain;
+}
+.migu-login-dialog::backdrop { background: var(--scrim); }
+.migu-login-dialog :is(form, strong) { min-width: 0; width: 100%; overflow-wrap: anywhere; }
+.migu-login-dialog .check { align-items: start; }

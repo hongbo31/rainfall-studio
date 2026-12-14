@@ -1,6 +1,7 @@
 const { test } = require("node:test"),
   assert = require("node:assert/strict"),
   path = require("node:path"),
+  fs = require("node:fs"), os = require("node:os"),
   crypto = require("node:crypto");
 const { MaterialWorkbenchService, createMaterialWorkbenchBroker } = require(
   process.env.RAINFALL_MATERIAL_BROKER_BUNDLE,
@@ -264,4 +265,58 @@ test("pre-dispatch preparation failure persists failure without reserving or ret
   assert.equal(job.reservedCredits, 0);
   assert.equal(prepared, 1);
   assert.equal(submitted, 0);
+});
+
+test("accepted material jobs pass generated tracks to Core as staged files", async t => {
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), "rainfall-material-download-"));
+  const downloadRoot = path.join(stage, "provider-audio-downloads");
+  t.after(() => {
+    if (fs.existsSync(downloadRoot)) fs.rmdirSync(downloadRoot);
+    fs.rmdirSync(stage);
+  });
+  const job = {
+    id: crypto.randomUUID(), profileId: crypto.randomUUID(), profileRevision: 1,
+    state: "accepted", providerSongIds: ["original-a", "original-b"],
+  };
+  const files = [], handedOff = [], final = [];
+  const broker = createMaterialWorkbenchBroker({
+    stagingDirectory: stage,
+    available: () => true,
+    generation: () => 1,
+    credentials: {
+      withMusicAdapter: async (_identity, use, guard) => {
+        guard();
+        return use({
+          query: async ids => ({ songs: ids.map(id => ({
+            id, status: "succeeded", audio_url: "https://oss.yourmusic.fun/" + id + ".wav",
+          })) }),
+          download: async () => assert.fail("Generated downloads must use files"),
+          downloadToFile: async (_url, file) => {
+            const bytes = Buffer.from("local fixture audio");
+            fs.writeFileSync(file, bytes, { flag: "wx" });
+            files.push(file);
+            return { bytes: bytes.length, sha256: crypto.createHash("sha256").update(bytes).digest("hex"), mime: "audio/wav" };
+          },
+        });
+      },
+    },
+    rpc: async (method, input) => {
+      const action = method.split(".").at(-1);
+      if (action === "list") return { ok: true, value: { paused: false, jobs: [job] } };
+      if (action === "importAudio") {
+        assert.equal(input.bytes, undefined);
+        assert.equal(input.jobId, job.id);
+        const file = files.at(-1);
+        assert.equal(path.basename(path.dirname(file)), input.stagedAudio.transferId);
+        assert.equal(fs.statSync(file).size, input.stagedAudio.bytes);
+        handedOff.push(input.providerSongId);
+      }
+      if (action === "recordFailure" || action === "completeJob") final.push(action);
+      return { ok: true, value: {} };
+    },
+  });
+  await broker.pump();
+  assert.deepEqual(handedOff, job.providerSongIds);
+  assert.deepEqual(final, ["completeJob"]);
+  assert.ok(files.every(file => !fs.existsSync(file)));
 });

@@ -63,11 +63,26 @@ async function open() {
       globalThis.__qaDraft = draft;
       const https = process.getBuiltinModule("node:https"),
         dns = process.getBuiltinModule("node:dns"),
+        tls = process.getBuiltinModule("node:tls"),
         { EventEmitter } = process.getBuiltinModule("node:events"),
         { Readable } = process.getBuiltinModule("node:stream");
       dns.promises.lookup = async (host) => {
         if (host !== "api.deepseek.com") throw Error("QA_EXTERNAL_DNS_BLOCKED");
         return [{ address: "93.184.216.34", family: 4 }];
+      };
+      tls.connect = options => {
+        if (options.host !== "93.184.216.34" || options.servername !== "api.deepseek.com" || options.rejectUnauthorized !== true)
+          throw Error("QA_EXTERNAL_TLS_BLOCKED");
+        const socket = Object.assign(new EventEmitter(), { authorized: true, destroyed: false, writable: true });
+        socket.destroy = () => {
+          if (!socket.destroyed) {
+            socket.destroyed = true;
+            socket.writable = false;
+            socket.emit("close");
+          }
+        };
+        queueMicrotask(() => socket.emit("secureConnect"));
+        return socket;
       };
       https.request = (url, options, callback) => {
         if (

@@ -246,8 +246,9 @@ test("platform cards open their configured pages and execute through the matchin
         return ok(Object.assign(job, stopping ? { status: "stopped", code: "PULE_STOPPED" }
           : { status: "running", step: "processing", quote: undefined }));
       }
-      case "publicationTasks.list": return ok({ tasks: tasks.map(row => row.task.id === input.expandedTaskId && row.run?.id === batchRun.id
-        ? { ...row, planProgress: batchProgress } : row), plans });
+      case "publicationTasks.page": return ok({ tasks: tasks.map(row => row.task.id === input.expandedTaskId && row.run?.id === batchRun.id
+        ? { ...row, planProgress: batchProgress } : row), plans, total: tasks.length, page: 1, pageSize: input.pageSize ?? 50 });
+      case "publicationTasks.plans": return ok(plans);
       case "publicationTasks.history": return ok(input.id === batchTask.id ? [{
         ...batchRun,
         logs: [...batchRun.logs, ...Array.from({ length: 12 }, (_, index) => ({
@@ -364,19 +365,21 @@ test("platform cards open their configured pages and execute through the matchin
   assert.match(labels[lyricsIndex + 3], /任务中心$/);
   const platforms = page.getByRole("region", { name: "发布平台", exact: true });
   await expect(platforms.getByRole("heading", { level: 3 })).toHaveText([
-    "网易云音乐", "汽水音乐", "QQ 音乐", "酷狗音乐", "抖音视频", "番茄音乐",
+    "网易云音乐", "汽水音乐", "QQ 音乐", "酷狗音乐", "抖音视频", "番茄音乐", "咪咕音乐",
   ]);
   await expect(platforms.getByText("支持工作流发布", { exact: true })).toHaveCount(3);
   await expect(platforms.getByText("暂不支持工作流发布", { exact: true })).toHaveCount(2);
   await expect(platforms.getByRole("article", { name: "汽水音乐", exact: true })
     .getByText("支持计划工作流发布", { exact: true })).toBeVisible();
+  await expect(platforms.getByRole("article", { name: "咪咕音乐", exact: true })
+    .getByText("支持目录发布", { exact: true })).toBeVisible();
   const qq = platforms.getByRole("article", { name: "QQ 音乐", exact: true });
   const openPage = card => card.getByRole("button", { name: /^打开 .* 页面$/u });
   const execute = card => card.getByRole("button", { name: "执行", exact: true });
   const allCards = page.locator(".platform-management-grid > article").filter({
     has: page.getByRole("button", { name: "执行", exact: true }),
   });
-  await expect(allCards).toHaveCount(15);
+  await expect(allCards).toHaveCount(16);
   for (const card of await allCards.all()) {
     const header = card.locator(":scope > .platform-management-card-header");
     await expect(openPage(header)).toBeVisible();
@@ -410,7 +413,7 @@ test("platform cards open their configured pages and execute through the matchin
   await openPage(platforms.getByRole("article", { name: "网易云音乐", exact: true })).click();
   await expect.poll(() => opened).toEqual(["netease"]);
 
-  await expect(platforms.getByRole("button", { name: "执行", exact: true })).toHaveCount(6);
+  await expect(platforms.getByRole("button", { name: "执行", exact: true })).toHaveCount(7);
   const openDebug = async title => {
     await platforms.getByRole("article", { name: title, exact: true }).getByRole("button", { name: "执行", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: title + (title === "番茄音乐" ? " · 目录上传" : " · 自动化调试") });
@@ -699,8 +702,9 @@ test("platform cards open their configured pages and execute through the matchin
   const selectedArtist = arkSettings.getByLabel("艺人", { exact: true });
   await selectedModel.selectOption("doubao-seedream-5-0-pro-260628");
   await targetPlatform.selectOption("fanqie");
-  await expect(selectedArtist.locator('option[value="artist-tme-a"]')).toHaveCount(0);
-  await selectedArtist.selectOption("artist-fanqie-b");
+  const imageStyleTemplate = arkSettings.getByLabel("风格模板", { exact: true });
+  await expect(imageStyleTemplate.locator('option[value="artist-tme-a"]')).toHaveCount(0);
+  await imageStyleTemplate.selectOption("artist-fanqie-b");
   await expect(arkSettings.getByText("1440 × 1440", { exact: true })).toBeVisible();
   await targetPlatform.selectOption("qqmusic");
   await expect(selectedArtist).toHaveValue("");
@@ -829,9 +833,11 @@ test("platform cards open their configured pages and execute through the matchin
   const publicationPlatform = automation.getByLabel("发布平台", { exact: true });
   const publicationAccount = automation.getByLabel("发布账号", { exact: true });
   const musicArtist = automation.getByLabel("艺人信息", { exact: true });
+  const musicStyleTemplate = automation.getByLabel("风格模板", { exact: true });
   const musicStyle = automation.getByRole("textbox", { name: "音乐风格", exact: true });
   const lyrics = automation.getByRole("textbox", { name: "歌词", exact: true });
   const artistDetails = automation.getByRole("group", { name: "艺人资料", exact: true });
+  const styleDetails = automation.getByRole("group", { name: "风格模板", exact: true });
   const instrumental = automation.getByRole("checkbox", { name: "纯音乐", exact: true });
   const make = automation.getByRole("button", { name: "开始制作", exact: true });
   const puleImage = automation.getByLabel("提供商 / 渠道", { exact: true });
@@ -870,10 +876,10 @@ test("platform cards open their configured pages and execute through the matchin
   assert.equal(puleStarts, 0, "opening the panel and submitting invalid song fields leave the automation untouched");
   await publicationPlatform.selectOption("fanqie");
   await expect(publicationAccount.locator("option")).toHaveText(["请选择发布账号", "番茄甲", "番茄乙"]);
-  await expect(musicArtist).toBeDisabled();
+  await expect(musicStyleTemplate).toBeDisabled();
   await publicationAccount.selectOption("fanqie-b");
-  await expect(musicArtist.locator("option")).toHaveText(["请选择艺人", "纯音乐艺人"]);
-  await musicArtist.selectOption("artist-fanqie-c");
+  await expect(musicStyleTemplate.locator("option")).toHaveText(["请选择风格模板", "纯音乐艺人"]);
+  await musicStyleTemplate.selectOption("artist-fanqie-c");
   await expect(instrumental).toBeChecked();
   await expect(lyrics).toHaveCount(0);
   await expect(musicStyle).toHaveValue("钢琴");
@@ -888,22 +894,22 @@ test("platform cards open their configured pages and execute through the matchin
 
   await publicationPlatform.selectOption("fanqie");
   await publicationAccount.selectOption("fanqie-a");
-  await expect(musicArtist.locator("option")).toHaveText(["请选择艺人", "创作艺人甲", "创作艺人乙"]);
-  await musicArtist.selectOption("artist-fanqie-b");
+  await expect(musicStyleTemplate.locator("option")).toHaveText(["请选择风格模板", "创作艺人甲", "创作艺人乙"]);
+  await musicStyleTemplate.selectOption("artist-fanqie-b");
   await expect(instrumental).not.toBeChecked();
   for (const [field, value] of Object.entries({
     创作类型: "带歌词", 风格: "苦情歌", 封面分辨率: "1440 × 1440", 默认词作者: "作者甲", 默认曲作者: "作者乙",
     "A 版歌手": "创作艺人乙", "B 版歌手": "二号歌手", 音色: "小川",
-  })) await expect(artistDetails.getByRole("textbox", { name: field, exact: true })).toHaveValue(value);
+  })) await expect(styleDetails.getByRole("textbox", { name: field, exact: true })).toHaveValue(value);
   for (const [field, value] of Object.entries({
     提示词引擎: "engine-a", 签约模式: "exclusive", 歌手数量: "2", 性别: "female",
-  })) await expect(artistDetails.getByRole("combobox", { name: field, exact: true })).toHaveValue(value);
-  await expect(artistDetails.getByRole("combobox", { name: "提示词引擎" }).locator("option:checked")).toHaveText("苦情歌引擎");
+  })) await expect(styleDetails.getByRole("combobox", { name: field, exact: true })).toHaveValue(value);
+  await expect(styleDetails.getByRole("combobox", { name: "提示词引擎" }).locator("option:checked")).toHaveText("苦情歌引擎");
   await expect(musicStyle).toHaveValue("苦情歌");
   await instrumental.check();
-  await musicArtist.selectOption("artist-fanqie-a");
+  await musicStyleTemplate.selectOption("artist-fanqie-a");
   await expect(instrumental).not.toBeChecked();
-  await musicArtist.selectOption("artist-fanqie-b");
+  await musicStyleTemplate.selectOption("artist-fanqie-b");
   await songTitle.fill("练习曲");
   await alternateTitle.fill("夜里的练习曲");
   await lyrics.fill("灯亮了");
@@ -953,7 +959,7 @@ test("platform cards open their configured pages and execute through the matchin
   await expect(make).toBeDisabled();
 
   await puleAccount.selectOption("pule-a");
-  await expect(musicArtist).toHaveValue("artist-fanqie-b");
+  await expect(musicStyleTemplate).toHaveValue("artist-fanqie-b");
   await expect(make).toBeEnabled();
   await songTitle.fill("另一首练习曲");
   await mode.selectOption("cover");

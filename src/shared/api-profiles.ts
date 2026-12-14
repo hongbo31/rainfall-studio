@@ -138,7 +138,7 @@ export type ApiConnectionCheck = {
   providerId: "yourmusic" | "deepseek" | import("./platform-image").ImageApiProviderId;
   state: "connected" | "unauthorized" | "forbidden" | "credits_required" | "rate_limited" | "unavailable" | "invalid_response";
   httpStatus: number | null;
-  failureCode: "HTTP_DNS_FAILED" | "HTTP_TLS_FAILED" | "CREDENTIAL_FORMAT_INVALID" | "HTTP_ACCESS_DENIED" | "HTTP_ADDRESS_REJECTED" | "HTTP_TIMEOUT" | "HTTP_SIZE_LIMIT" | "HTTP_REQUEST_FAILED" | null;
+  failureCode: "HTTP_DNS_FAILED" | "HTTP_TLS_FAILED" | "CREDENTIAL_FORMAT_INVALID" | "HTTP_ACCESS_DENIED" | "HTTP_ADDRESS_REJECTED" | "HTTP_CONNECT_TIMEOUT" | "HTTP_TIMEOUT" | "HTTP_SIZE_LIMIT" | "HTTP_REQUEST_FAILED" | null;
   checkedAt: string;
   scope: "authentication_only";
   paidGenerationRequested: false;

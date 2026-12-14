@@ -2,6 +2,7 @@ import React, { useCallback, useState } from "react";
 import { useStudio, useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 import LoadingIndicator from "./LoadingIndicator";
+import { useWork } from "../use-works";
 
 type Handoff = {
   planRecovery?: { locked: boolean; reason?: string };
@@ -18,14 +19,15 @@ export default function PlanCoverRecovery({ workId, busy, locked, act }: {
   const { data, call, importAsset, exportArtifact } = useStudio();
   const read = useStudioRequest();
   const load = useCallback((): Promise<Handoff> => read("cover.list", { workId }), [read, workId]);
-  const handoff = useCenterQuery(load, { interval: 0 });
+  const handoff = useCenterQuery(load, { key: `cover.list:${data.mode}:${workId}`, interval: 0 });
+  const { work } = useWork(workId);
   const [selectedRequest, setSelectedRequest] = useState("");
   const requests = handoff.value?.requests.filter(request => !request.variant && !request.manualGeneration) ?? [];
   const requestId = requests.some(request => request.id === selectedRequest) ? selectedRequest : "";
   const receipts = handoff.value?.receipts.filter(receipt => requests.some(request => request.id === receipt.requestId)) ?? [];
   const recoveryLocked = locked || handoff.value?.planRecovery?.locked;
   const disabled = busy || recoveryLocked || !handoff.value || !!handoff.error;
-  const selectedCover = data.works.find((work: { id: string }) => work.id === workId)?.assets?.cover;
+  const selectedCover = work?.assets?.cover;
   const receive = (role: "coverResultImage" | "coverResultManifest") => void act(async () => {
     await importAsset(role, workId, requestId);
     await handoff.refresh();

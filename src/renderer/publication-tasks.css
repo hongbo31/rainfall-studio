@@ -77,6 +77,14 @@
 .publication-task-execution { font-variant-numeric: tabular-nums; }
 .publication-task-plan-names { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .publication-task-row-actions .publication-task-actions { gap: 6px; }
+.publication-task-row-actions .publication-task-actions > button {
+  flex: none;
+  inline-size: calc(2em + 22px);
+  min-inline-size: 0;
+}
+.publication-task-row-actions .publication-task-actions > button:first-child {
+  inline-size: calc(4em + 22px);
+}
 .publication-task-row-actions button, .publication-plan-open {
   padding: 5px 10px;
   min-height: 34px;
@@ -154,6 +162,7 @@
 .publication-task-log { padding: 0; list-style: none; }
 .publication-task-log li { display: flex; gap: 16px; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .publication-task-log time { color: var(--muted); flex: none; }
+.publication-task-log-kind { color: var(--muted); flex: none; min-width: 34px; }
 
 @container task-list (max-width: 940px) {
   .publication-task-table :is(table, tbody, .publication-task-expanded, .publication-task-expanded > td) { display: block; width: 100%; }
@@ -202,3 +211,4 @@
 }
 .publication-plan-reason:is([data-kind="credits"], [data-kind="check"]) { color: var(--danger); font-weight: 600; }
 .publication-plan-config { align-self: flex-start; margin-top: 6px; min-height: 32px; }
+.publication-task-pagination { justify-content: flex-end; align-items: center; padding: 0 22px 18px; color: var(--muted); }

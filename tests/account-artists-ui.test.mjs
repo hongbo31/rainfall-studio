@@ -27,6 +27,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   const studio = Object.create(Studio.prototype);
   studio.repo = new Repository(":memory:");
   studio.mode = "simulation";
+  studio.now = () => new Date();
   t.after(() => studio.repo.close());
   const call = studio.call.bind(studio);
   const addAccount = (name, provider = "fanqie") => call("account.save", { name, provider, dailyLimit: 3 });
@@ -46,14 +47,17 @@ test("account management scopes the artist roster and edits it in a right panel"
   await call("platformConfig.setAccount", { target: "fanqie", accountId: second.id, expectedRevision: 0 });
   await call("downloadArchive.setAccount", { accountId: second.id, expectedRevision: 0 });
   const uploadSettings = new Map();
-  const addArtist = (singer, accountId) => call("accountLocalArtist.save", {
+  const savePrompt = name => call("promptLibrary.save", { id: randomUUID(), name, content: "测试引擎提示词", expectedRevision: null });
+  const firstPrompt = await savePrompt("国风作词引擎");
+  const secondPrompt = await savePrompt("民谣作词引擎");
+  const addArtist = (singer, accountId, promptTemplateId = null) => call("accountLocalArtist.save", {
     defaults: baseDefaults,
     profile: { lyricist: "词作者甲", composer: "曲作者乙", singer, contractMode: "non_exclusive" },
-    promptTemplateId: null,
+    promptTemplateId,
     ...(accountId ? { accountId } : {}),
   });
-  await addArtist("素素的歌手", first.id);
-  const secondArtist = await addArtist("另一位歌手", second.id);
+  await addArtist("素素的歌手", first.id, firstPrompt.id);
+  const secondArtist = await addArtist("另一位歌手", second.id, secondPrompt.id);
   const retainedCredits = { [secondArtist.id]: { lyricist: "原词作者", composer: "原曲作者", singer: "原歌手" } };
   uploadSettings.set(second.id, { version: 1, authors: retainedCredits[secondArtist.id], artistAuthors: retainedCredits,
     publicationConsent: true, useWorkMaterials: true });
@@ -118,13 +122,13 @@ test("account management scopes the artist roster and edits it in a right panel"
   await page.addScriptTag({ content: renderer.outputFiles.find(file => file.path.endsWith(".js")).text });
   await page.getByRole("button", { name: "配置中心", exact: true }).click();
   const tabs = page.getByRole("tablist", { name: "配置分类" }).getByRole("tab");
-  await expect(tabs).toHaveText(["模型 API", "提示词管理", "下载目录", "诊断与历史", "外观"]);
+  await expect(tabs).toHaveText(["模型 API", "提示词管理", "下载目录", "浏览器自动化", "诊断与历史", "外观", "客户端更新"]);
   await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
   await page.getByRole("button", { name: "账号管理", exact: true }).click();
 
-  const roster = page.getByRole("region", { name: "艺人信息", exact: true });
+  const roster = page.getByRole("region", { name: "风格模板", exact: true });
   const accountList = page.getByRole("region", { name: "平台账号列表" });
-  const drawer = page.getByRole("region", { name: "艺人编辑", exact: true });
+  const drawer = page.getByRole("region", { name: "风格模板编辑", exact: true });
   await expect(accountList.getByRole("heading", { name: "平台账号", exact: true })).toBeVisible();
   await expect(accountList.getByRole("button", { name: "＋ 添加账号", exact: true })).toBeVisible();
   const accountDot = name => accountList.getByRole("button", { name, exact: true }).locator(".account-login-dot");
@@ -133,9 +137,10 @@ test("account management scopes the artist roster and edits it in a right panel"
   const activeColor = await accountDot("素素").evaluate(dot => getComputedStyle(dot).backgroundColor);
   const expiredColor = await accountDot("其他账号").evaluate(dot => getComputedStyle(dot).backgroundColor);
   expect(activeColor).not.toEqual(expiredColor);
-  await expect(roster.getByText("素素的歌手", { exact: true })).toBeVisible({ timeout: 2000 });
-  await expect(roster.getByText("另一位歌手", { exact: true })).toHaveCount(0);
-  await expect(roster.getByText("未关联的旧艺人", { exact: true })).toHaveCount(0);
+  await expect(roster.getByText(firstPrompt.name, { exact: true })).toBeVisible({ timeout: 2000 });
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(0);
+  await expect(roster.getByText("素素的歌手", { exact: true })).toHaveCount(0);
+  await expect(roster.getByText("未关联提示词引擎", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "平台配置", exact: true })).toHaveCount(0);
   const openUploadAuthorization = () => page.getByText("番茄上传授权", { exact: true }).click();
   const saveUploadAuthorization = page.getByRole("button", { name: "保存上传授权", exact: true });
@@ -149,7 +154,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   await openUploadAuthorization();
 
   await roster.getByRole("button", { name: "编辑 素素的歌手" }).click();
-  const editor = drawer.getByRole("form", { name: /编辑艺人信息/ });
+  const editor = drawer.getByRole("form", { name: /编辑风格模板/ });
   await expect(editor).toBeVisible();
   const musicType = editor.getByRole("combobox", { name: "音乐类型", exact: true });
   await expect(musicType.locator("option")).toHaveText(["原创", "翻唱"]);
@@ -191,8 +196,10 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect(await styleWeight.evaluate(input => input.validity.rangeOverflow)).toBe(true);
   await timbreWeight.fill("0");
   await styleWeight.fill("72.5");
-  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await editor.getByRole("combobox", { name: /提示词引擎/ }).selectOption(secondPrompt.id);
+  await editor.getByRole("button", { name: "保存风格模板", exact: true }).click();
   await expect(drawer).toHaveCount(0);
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toBeVisible();
   await roster.getByRole("button", { name: "编辑 素素的歌手" }).click();
   await expect(musicType).toHaveValue("cover");
   await expect(songAttribute).toHaveValue("multi_version");
@@ -210,7 +217,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   await page.setViewportSize(viewport);
 
   await roster.getByRole("button", { name: "复制 素素的歌手", exact: true }).click();
-  await expect(roster.getByText("素素的歌手（副本）", { exact: true })).toBeVisible();
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(2);
   const copy = studio.all("accountLocalArtists").find(row => row.name === "素素的歌手（副本）");
   expect(copy.musicType).toBe("cover");
   expect(copy).toMatchObject({ songAttribute: "multi_version", isAiWork: true,
@@ -243,8 +250,8 @@ test("account management scopes the artist roster and edits it in a right panel"
     avatarImage: { profileId: avatarProfiles[1].id, expectedRevision: 3, providerId: "doubao_image",
       modelId: "doubao-seedream-5-0-pro-260628" } }]);
   await accountList.getByRole("button", { name: "其他账号", exact: true }).click();
-  await expect(roster.getByText("另一位歌手", { exact: true })).toBeVisible();
-  await expect(roster.getByText("素素的歌手（副本）", { exact: true })).toHaveCount(0);
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(1);
+
   await openUploadAuthorization();
   await expect(page.getByLabel("备用歌手")).toHaveValue("原歌手");
   await page.getByLabel("账号签约偏好").selectOption("nonexclusive");
@@ -254,13 +261,14 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect(uploadSettings.get(first.id).authors.singer).toBe("素素的歌手");
   await openUploadAuthorization();
 
-  await roster.getByRole("button", { name: "关联已有艺人", exact: true }).click();
+  await roster.getByRole("button", { name: "关联已有风格模板", exact: true }).click();
+  await expect(drawer.getByText("未关联提示词引擎", { exact: true })).toBeVisible();
   await drawer.getByRole("button", { name: "关联 未关联的旧艺人", exact: true }).click();
-  await expect(roster.getByText("未关联的旧艺人", { exact: true })).toBeVisible();
+  await expect(roster.getByText("未关联提示词引擎", { exact: true })).toBeVisible();
   expect(studio.get("accountLocalArtists", legacy.id).accountId).toBe(second.id);
 
-  await roster.getByRole("button", { name: /新增艺人/ }).click();
-  const newArtist = drawer.getByRole("form", { name: "新增艺人信息", exact: true });
+  await roster.getByRole("button", { name: /新增风格模板/ }).click();
+  const newArtist = drawer.getByRole("form", { name: "新增风格模板", exact: true });
   const newMusicType = newArtist.getByRole("combobox", { name: "音乐类型", exact: true });
   await expect(newMusicType).toHaveValue("original");
   await newMusicType.selectOption("cover");
@@ -281,15 +289,15 @@ test("account management scopes the artist roster and edits it in a right panel"
   await expect(newStyleWeight).toHaveValue("");
   await newTimbreWeight.fill("37.5");
   await newStyleWeight.fill("100");
-  await newArtist.getByRole("button", { name: "保存艺人信息", exact: true }).click();
-  await expect(roster.getByText("新增歌手", { exact: true })).toBeVisible();
+  await newArtist.getByRole("button", { name: "保存风格模板", exact: true }).click();
+  await expect(roster.getByRole("button", { name: "编辑 新增歌手", exact: true })).toBeVisible();
   const createdArtist = studio.all("accountLocalArtists").find(row => row.name === "新增歌手");
   expect(createdArtist.musicType).toBe("cover");
   expect(createdArtist).toMatchObject({ songAttribute: "original", isAiWork: false });
   expect(createdArtist.hasCopyrightProof).toBe(false);
   expect(createdArtist.profile).toMatchObject({ timbreWeight: 37.5, styleWeight: 100 });
-  await roster.getByRole("button", { name: /新增艺人/ }).click();
-  await newArtist.getByRole("button", { name: "复制上一位艺人", exact: true }).click();
+  await roster.getByRole("button", { name: /新增风格模板/ }).click();
+  await newArtist.getByRole("button", { name: "复制上一个风格模板", exact: true }).click();
   await expect(newMusicType).toHaveValue("cover");
   await expect(newSongAttribute).toHaveValue("original");
   await expect(newAiWork).toHaveValue("false");
@@ -303,14 +311,14 @@ test("account management scopes the artist roster and edits it in a right panel"
   await expect(styleWeight).toHaveValue("100");
   await timbreWeight.fill("");
   await musicType.selectOption("original");
-  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await editor.getByRole("button", { name: "保存风格模板", exact: true }).click();
   await expect(drawer).toHaveCount(0);
   const editedArtist = studio.get("accountLocalArtists", createdArtist.id);
   expect(editedArtist.musicType).toBe("original");
   expect(editedArtist.profile.timbreWeight).toBeUndefined();
   expect(editedArtist.profile.styleWeight).toBe(100);
   await accountList.getByRole("button", { name: "素素", exact: true }).click();
-  await expect(roster.getByText("新增歌手", { exact: true })).toHaveCount(0);
+  await expect(roster.getByRole("button", { name: "编辑 新增歌手", exact: true })).toHaveCount(0);
 
   const provider = page.getByRole("combobox", { name: "账号平台" });
   const session = page.getByRole("region", { name: "账号会话" });
@@ -342,7 +350,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   await accountList.getByRole("button", { name: "谱乐原账号", exact: true }).click();
   await expect(session.getByText("登录有效", { exact: true })).toBeVisible();
   await provider.selectOption("fanqie");
-  await expect(roster.getByText("素素的歌手", { exact: true })).toBeVisible();
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(2);
 
   const remove = accountList.getByRole("button", { name: "删除账号 其他账号", exact: true });
   const confirmation = page.getByRole("dialog", { name: "删除平台账号" });

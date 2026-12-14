@@ -6,6 +6,7 @@ import { downloadArchiveErrors } from "../../shared/download-archive";
 import type { WorkVersionSlot } from "../../shared/work-versions";
 import { useStudio } from "../context";
 import HelpHint from "./HelpHint";
+import { useAssetsByIds } from "../use-assets";
 
 const exportErrors: Record<string, string> = {
   NOT_FOUND: "作品或音频已变更，请重新打开作品后再试。",
@@ -17,8 +18,9 @@ const exportErrors: Record<string, string> = {
 };
 
 export default function CreationWorkShare({ work, slot }: { work: WorkForAnalysis; slot?: WorkVersionSlot }) {
-  const { data, notify } = useStudio();
-  const recordings = shareableRecordings(work, data.assets ?? []).filter(recording => !slot || `audio_${recording.version}` === slot);
+  const { notify } = useStudio();
+  const assets = useAssetsByIds([work.assets?.audio_A, work.assets?.audio_B].filter(Boolean) as string[]);
+  const recordings = shareableRecordings(work, assets.value ?? []).filter(recording => !slot || `audio_${recording.version}` === slot);
   const saving = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");

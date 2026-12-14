@@ -5,7 +5,9 @@ import type {
 } from "../shared/material-workbench";
 import type { MusicAdapter } from "../core/workflow/yourmusic";
 import type { ApiCredentials } from "./api-credentials";
+import { withProviderAudioDownload } from "./provider-audio-download";
 type Options = {
+  stagingDirectory?: string;
   rpc: (method: string, input?: any) => Promise<any>;
   credentials: Pick<ApiCredentials, "withMusicAdapter">;
   available: () => boolean;
@@ -65,15 +67,12 @@ export function createMaterialWorkbenchBroker(o: Options) {
         await rpc("recordProgress", { jobId: job.id, state: "downloading" });
         check();
         for (const song of ready) {
-          const audio = await adapter.download(song.audio_url, { retry: true });
-          check();
-          await rpc("importAudio", {
+          await withProviderAudioDownload(adapter, o.stagingDirectory, song.audio_url, check, audio => rpc("importAudio", {
             jobId: job.id,
             providerSongId: song.id,
             providerMetadata: song,
-            bytes: new Uint8Array(audio.bytes),
-            mime: audio.mime,
-          });
+            ...audio,
+          }));
           check();
         }
         // The production adapter currently supplies no verified charge evidence.

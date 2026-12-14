@@ -1,6 +1,6 @@
 import { coverResolutionSchema } from "../shared/cover-handoff";
 import {
-  FanqieArtistCreationSchema, fanqieArtistAvatarDefaultEdge, fanqieArtistAvatarVoice,
+  FanqieArtistCreationSchema, fanqieArtistAvatarDefaultEdge, fanqieArtistAvatarType,
   type FanqieArtistCreationScope, type FanqieArtistSinger,
 } from "../shared/fanqie-artist";
 import { artistProfileSchema, secondSingerSchema } from "../shared/local-artist";
@@ -23,8 +23,7 @@ export function resolveFanqieArtistCreation(studio: Pick<Studio, "repo" | "mode"
   if (secondary.data) singers.push({ version: "B", name: secondary.data.name });
   const resolution = coverResolutionSchema.safeParse(artist.defaults?.coverResolution ?? fanqieArtistAvatarDefaultEdge);
   if (!resolution.success) throw Error("FANQIE_ARTIST_AVATAR_RESOLUTION");
-  const avatarVoice = fanqieArtistAvatarVoice(artist);
-  if (!avatarVoice) throw Error("FANQIE_ARTIST_AVATAR_VOICE_REQUIRED");
+  const avatarType = fanqieArtistAvatarType(artist);
   const avatarProfile = resolveImageSelection(studio.repo, avatarImage);
-  return { singers, coverResolution: resolution.data, avatarVoice, avatarProfile };
+  return { singers, coverResolution: resolution.data, avatarType, avatarProfile };
 }

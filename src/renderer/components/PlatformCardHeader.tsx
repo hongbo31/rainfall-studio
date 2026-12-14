@@ -3,6 +3,7 @@ import type { PlatformAccount } from "../../shared/platform-accounts";
 import { platformPageUrls } from "../../shared/platform-directory";
 import { accountLoginText, type AccountSessionStatus } from "../account-session";
 import { Badge, useStudio } from "../context";
+import { rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
 
 function openedSessionText(status: AccountSessionStatus) {
   if (status.puleState || status.qishuiState || status.loginState || status.profileVerified) return accountLoginText(status);
@@ -25,7 +26,9 @@ export function usePlatformPage(provider: string, account?: PlatformAccount, mis
     let timer: ReturnType<typeof setTimeout>;
     async function refresh(accountId: string) {
       try {
-        const result = await window.rainfall.call("accountSession.status", { accountId });
+        const input = { accountId };
+        const result = await scheduleRendererQuery(rendererQueryRpcKey(data.mode, "accountSession.status", input),
+          () => window.rainfall.call("accountSession.status", input), true).promise;
         if (mounted && result.ok) {
           setFeedback({ scope: accountId, text: openedSessionText(result.value) });
           if (!result.value.opened) {
@@ -60,7 +63,7 @@ export function usePlatformPage(provider: string, account?: PlatformAccount, mis
         : await window.rainfall.openOfficial(provider);
       if (!result.ok) throw Error(result.error.message);
       setFeedback({ scope, text: accountId ? openedSessionText(result.value) : "页面已打开" });
-      if (accountId && result.value.opened && (account?.provider === "yourmusic" || account?.provider === "qishui")) {
+      if (accountId && result.value.opened && account && ["yourmusic", "qishui", "doubao_web"].includes(account.provider)) {
         setWatchAccount(accountId);
       }
     } catch (cause) {

@@ -12,7 +12,9 @@ const requestSchema=z.strictObject({
 });
 export type WorkbenchRequest=z.infer<typeof requestSchema>;
 const routes={
-  call:new Set(['snapshot','publish.selection.save','publish.simple','work.selectAudioVersion','publish.reconcile','accountSession.open','publish.qishui.prepare',
+  call:new Set(['snapshot','works.page','assets.readMany','publicationPipeline.byWorks','materials.list',
+    'publish.simple.requests.list','publish.simple.pendingTerms.list',
+    'publish.selection.save','publish.simple','work.selectAudioVersion','publish.reconcile','accountSession.open','publish.qishui.prepare',
     ...Object.keys(publicationTaskSchemas)]),
   fanqieCatalog:new Set(['status','open','read']),
   fanqieUpload:new Set(['status','configuration','publishBatch','reconcile','authorizeExisting']),

@@ -7,6 +7,7 @@ import TmeAiPrepareWorkspace from "./TmeAiPrepareWorkspace";
 import PublicationMetadataForm, {
   metadataLocked,
 } from "./PublicationMetadataForm";
+import { useWorksByIds } from "../use-works";
 
 const states: Record<string, string> = {
   needs_configuration: "待配置账号",
@@ -52,6 +53,8 @@ export default function PublicationPipelineProgress({
   onReconcile?: (id: string) => Promise<unknown>;
 }) {
   const [error, setError] = useState("");
+  const workQuery = useWorksByIds(jobs.map((job: any) => job.workId));
+  const worksById = new Map((workQuery.value ?? []).map((work: any) => [work.id, work]));
   return (
     <section className="panel simple-request-list" aria-label="发布进度">
       <div className="section-title">
@@ -101,10 +104,10 @@ export default function PublicationPipelineProgress({
             (job.targets ?? []).some((target: string) =>
               ["qqmusic", "kugou"].includes(target),
             ) &&
-            (data.works ?? []).some((work: any) => work.id === job.workId) && (
+            worksById.has(job.workId) && (
               <PublicationMetadataForm
                 key={`${job.id}:${job.workId}:${job.accountId ?? ""}`}
-                work={data.works.find((work: any) => work.id === job.workId)}
+                work={worksById.get(job.workId)}
                 data={data}
                 job={job}
               />

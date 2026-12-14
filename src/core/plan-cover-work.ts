@@ -4,16 +4,17 @@ import {hash} from './database';
 import {pairHash} from './quality/scoring';
 import {PlanCenterPrepareCoverWorkSchema} from '../shared/plan-center';
 import {providerPlanFinal} from './provider-plan-text';
+import {CenterStore} from './plan-center/storage';
 
 const bindingSchema=z.strictObject({runId:z.string(),itemId:z.string(),artistId:z.string(),workId:z.uuid(),finalDraftId:z.string(),finalPairHash:z.string(),rawLyricsHash:z.string(),titleHash:z.string(),scoreAttemptId:z.string(),sourceCandidateId:z.string(),sourceCoverSha256:z.string().optional(),createdAt:z.string(),source:z.literal('plan-final-cover')});
 const key=(itemId:string)=>'plan-cover-work:'+itemId;
 function finalScope(s:Studio,itemId:string){
- const rows=s.planCenterService().list(),item=rows.items.find(i=>i.id===itemId),run=rows.runs.find(r=>r.id===item?.runId);
+ const store=new CenterStore(s.repo),item=store.get('item',itemId),run=item&&store.get('run',item.runId);
  if(!item||!run)throw Error('NOT_FOUND');
  if(run.stopRequested)throw Error('STOP_REQUESTED');
  if(['completed','failed','stopped'].includes(run.state))throw Error('RUN_TERMINAL');
  if(!run.snapshot.outputs.cover||run.snapshot.outputs.music)throw Error('LYRICS_COVER_ROUTE_REQUIRED');
- const score=rows.stageAttempts.filter(a=>a.itemId===item.id&&a.stage==='text_score').at(-1),final=item.material?.finalRevision as any;
+ const score=store.all('stage',{field:'runId',values:[run.id]}).filter(a=>a.itemId===item.id&&a.stage==='text_score').at(-1),final=item.material?.finalRevision as any;
  if(run.snapshot.material.source==='provider'){
   const proof=providerPlanFinal(s.repo,run,item);
   if(!score||score.id!==proof.scoreAttempt.id)throw Error('FINAL_MATERIAL_CHANGED');
@@ -26,7 +27,7 @@ function finalScope(s:Studio,itemId:string){
 }
 /** Narrow guard: ordinary works are unaffected. Plan-owned recovery works remain frozen to final lyrics. */
 export function assertPlanCoverWork(s:Studio,workId:string){
- const row=s.repo.all('settings').find(r=>r.id.startsWith('plan-cover-work:')&&r.value?.workId===workId);
+ const row=s.repo.settingsByPrefix('plan-cover-work:',{path:'$.value.workId',values:[workId]})[0];
  if(!row)return null;
  const binding=bindingSchema.parse(row.value),scope=finalScope(s,binding.itemId),{run,item,score,final}=scope,work=s.get('works',workId);
  if(work.artistId!==run.snapshot.artistId)throw Error('ARTIST_MISMATCH');

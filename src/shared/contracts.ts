@@ -2,9 +2,43 @@ export type Mode = "production" | "simulation";
 export type RpcResult =
   | { ok: true; value: any }
   | { ok: false; error: { code: string; message: string; activeRunId?: string } };
+export type PerformanceTelemetryKind = "navigation" | "render" | "long-task" | "query";
+export type PerformanceTelemetryName =
+  | "response-start"
+  | "dom-interactive"
+  | "dom-content-loaded"
+  | "load"
+  | "page-commit"
+  | "long-task"
+  | "snapshot"
+  | "snapshot-revision"
+  | "center-query"
+  | "bridge-call"
+  | "scheduler-state";
+export interface PerformanceTelemetryEvent {
+  kind: PerformanceTelemetryKind;
+  name: PerformanceTelemetryName;
+  durationMs?: number;
+  queueWaitMs?: number;
+  sqlMs?: number;
+  jsonMs?: number;
+  rows?: number;
+  bytes?: number;
+  count?: number;
+  running?: number;
+  queued?: number;
+  automaticQueued?: number;
+  automaticCompleted?: number;
+  automaticSkipped?: number;
+  at?: string;
+  traceId?: string;
+}
+export interface PerformanceTelemetryBatch {
+  events: PerformanceTelemetryEvent[];
+}
 export interface Bridge {
   fanqieCatalog(action:'open'|'read'|'status'|'syncProfile',input?:unknown):Promise<RpcResult>;
-  fanqieUpload(action:'configuration'|'saveConfiguration'|'publishBatch'|'authorizeExisting'|'publishConfigured'|'publishWork'|'status'|'pick'|'selectWork'|'check'|'prepare'|'upload'|'reconcile'|'recoverOpening'|'previewDownloads'|'publishDownloads'|'reconcileDownloads'|'downloadStatus'|'openDownloadDiagnostics',input?:unknown):Promise<RpcResult>;
+  fanqieUpload(action:'configuration'|'saveConfiguration'|'publishBatch'|'authorizeExisting'|'publishConfigured'|'publishWork'|'status'|'pick'|'selectWork'|'check'|'prepare'|'upload'|'reconcile'|'recoverOpening'|'previewDownloads'|'publishDownloads'|'reconcileDownloads'|'openDownloadSigning'|'downloadStatus'|'openDownloadDiagnostics',input?:unknown):Promise<RpcResult>;
   tmeAiSubmission(action:'preflight'|'status'|'authorizeAndSubmit'|'reconcile',input?:unknown):Promise<RpcResult>;
   tmeAiPrepare(action:'inspect'|'register'|'list'|'context'|'start'|'run'|'reconcile'|'resumePicker'|'resumeCrop'|'connectBrowser'|'browserStatus'|'disconnectBrowser',input?:unknown):Promise<RpcResult>;
   productionFlow(action:'savePlan'|'enable'|'disable'|'trigger'|'list'|'context'|'next'|'approve'|'retry'|'capability'|'useManualAssets',input?:unknown):Promise<RpcResult>;
@@ -24,6 +58,9 @@ export interface Bridge {
   exportFile(kind: string, input?: unknown): Promise<RpcResult>;
   setMode(mode: Mode): Promise<RpcResult>;
   openOfficial(provider: string): Promise<RpcResult>;
+  performance: {
+    recordTelemetry(batch: PerformanceTelemetryBatch): Promise<RpcResult>;
+  };
 }
 declare global {
   interface Window {

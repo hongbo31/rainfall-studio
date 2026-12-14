@@ -1,16 +1,24 @@
 import HelpNote from "./HelpNote";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useStudio, Badge, localMusicians } from "../context";
 import MusicCandidates from "./MusicCandidates";
+import { isRendererQueryCancelled } from "../query-scheduler";
+import { useSeries } from "../use-series";
 const evaluationNames:Record<string,string>={model_pending:'等待模型评估',model_evaluating:'模型评估中',model_passed:'模型评估达标',model_failed:'未达质量阈值',model_error:'模型评估失败',model_blocked:'模型评估已阻塞',model_unknown:'结果未知，等待对账',model_stale:'素材已更新，评估失效'};
 export default function TextCandidates() {
   const { data, call, notify, go } = useStudio();
+  const seriesQuery = useSeries();
+  const series = seriesQuery.value ?? [];
   const [status, setStatus] = useState<any>({
     configured: false,
     active: false,
     revision: 0,
   });
-  const [rows, setRows] = useState<any>({ candidates: [], drafts: [] });
+  const [rows, setRows] = useState<any>({ candidates: [], musicInput: null });
+  const [pageCursor, setPageCursor] = useState<number | null>(null);
+  const [hasMoreCandidates, setHasMoreCandidates] = useState(false);
+  const [loadingCandidates, setLoadingCandidates] = useState(false);
+  const candidateRequest = useRef(0);
   const [artistId, setArtist] = useState(localMusicians(data)[0]?.id ?? "");
   const [workspaceRef, setWorkspace] = useState("rainfall-personal"),
     [artistRef, setArtistRef] = useState("creator");
@@ -20,22 +28,58 @@ export default function TextCandidates() {
     [query, setQuery] = useState("");
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
-  const refresh = async () => {
-    const [s, r] = await Promise.all([
-      call("inbox.status"),
-      call("inbox.listCandidates"),
-    ]);
-    setStatus(s);
-    setRows(r);
+  const loadCandidates = async (reset = true, automatic = false) => {
+    const request = ++candidateRequest.current;
+    setLoadingCandidates(true);
+    try {
+      const page = await call("inbox.listCandidates", {
+        currentOnly: filter === "current",
+        query: query.trim(),
+        ...(reset || pageCursor === null ? {} : { before: pageCursor }),
+        limit: 50,
+      }, {
+        refreshSnapshot: false,
+        queryPriority: automatic ? "automatic" : "interactive",
+      });
+      if (request !== candidateRequest.current) return;
+      setRows((previous: any) => ({
+        ...previous,
+        candidates: reset ? page.candidates : [...previous.candidates, ...page.candidates],
+        musicInput: page.musicInput,
+      }));
+      setPageCursor(page.nextCursor);
+      setHasMoreCandidates(page.nextCursor !== null);
+    } finally {
+      if (request === candidateRequest.current) setLoadingCandidates(false);
+    }
+  };
+  const refresh = async (automatic = false, includeCandidates = true) => {
+    const priority = automatic ? "automatic" : "interactive";
+    const includeHistory = !automatic;
+    const s = await call("inbox.status", { includeHistory }, { refreshSnapshot: false, queryPriority: priority });
+    setStatus((previous: any) => includeHistory ? s : ({
+      ...s,
+      bridge: { ...s.bridge, states: previous.bridge?.states ?? [] },
+      packageDelivery: { ...s.packageDelivery, states: previous.packageDelivery?.states ?? [] },
+    }));
+    if (includeCandidates) await loadCandidates(true, automatic);
   };
   useEffect(() => {
-    void refresh().catch(() => setError("无法读取收件状态。"));
+    void refresh(false, false).catch(() => setError("无法读取收件状态。"));
     const timer = setInterval(
-      () => void refresh().catch(() => setError("无法读取收件状态。")),
+      () => void refresh(true, false).catch(error => { if (!isRendererQueryCancelled(error)) setError("无法读取收件状态。"); }),
       5000,
     );
     return () => clearInterval(timer);
   }, []);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void loadCandidates(true).catch(error => {
+        if (!isRendererQueryCancelled(error)) setError("无法读取文本候选。");
+      });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [filter, query]);
   const setup = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -64,13 +108,7 @@ export default function TextCandidates() {
       setBusy(false);
     }
   };
-  const visible = rows.candidates.filter((c: any) => {
-    const d = rows.drafts.find((d: any) => d.id === c.draftId)?.draft;
-    return (
-      (filter === "all" || c.isCurrent) &&
-      (!query || `${d?.title ?? ""} ${c.externalItemId}`.includes(query))
-    );
-  });
+  const visible = rows.candidates;
   return (
     <section className="panel" aria-label="自动收件箱">
       <div className="section-title">
@@ -156,7 +194,7 @@ export default function TextCandidates() {
               }}
             >
               <option value="">不指定</option>
-              {data.series
+              {series
                 .filter((s: any) => s.artistId === artistId)
                 .map((s: any) => (
                   <option key={s.id} value={s.id}>
@@ -334,19 +372,32 @@ export default function TextCandidates() {
       <div className="form-grid">
         <label>
           版本筛选
-          <select value={filter} onChange={(e) => setFilter(e.target.value)}>
+          <select value={filter} onChange={(e) => {
+            candidateRequest.current++;
+            setRows((previous: any) => ({ ...previous, candidates: [] }));
+            setPageCursor(null);
+            setHasMoreCandidates(false);
+            setFilter(e.target.value);
+          }}>
             <option value="current">当前版本</option>
             <option value="all">所有版本</option>
           </select>
         </label>
         <label>
           搜索歌名 / 外部 ID
-          <input value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input value={query} onChange={(e) => {
+            candidateRequest.current++;
+            setRows((previous: any) => ({ ...previous, candidates: [] }));
+            setPageCursor(null);
+            setHasMoreCandidates(false);
+            setQuery(e.target.value);
+          }} />
         </label>
       </div>
-      {!visible.length && <p>暂无文本候选</p>}
+      {!visible.length && !loadingCandidates && <p>暂无文本候选</p>}
+      {loadingCandidates && <p role="status">正在读取文本候选…</p>}
       {visible.map((c: any) => {
-        const d = rows.drafts.find((d: any) => d.id === c.draftId)?.draft;
+        const d = c.draft;
         return (
           <details className="panel" key={c.id}>
             <summary>
@@ -419,6 +470,17 @@ export default function TextCandidates() {
           </details>
         );
       })}
+      {hasMoreCandidates && (
+        <button
+          type="button"
+          disabled={loadingCandidates}
+          onClick={() => void loadCandidates(false).catch(error => {
+            if (!isRendererQueryCancelled(error)) setError("未能继续读取文本候选。");
+          })}
+        >
+          加载更多候选
+        </button>
+      )}
       {rows.musicInput && (
         <section className="panel" aria-label="已人工选入的音乐输入">
           <h3>{rows.musicInput.draft.title} · 已人工选入</h3>

@@ -41,7 +41,7 @@ test('official audio download leaves retries to callers that already track attem
  assert.equal(attempts, 1);
 });
 
-test('official audio downloads cancel each incomplete transfer at the ten-minute limit', async t => {
+test('official audio downloads cancel each incomplete transfer at the twenty-minute limit', async t => {
  t.mock.timers.enable({ apis: ['setTimeout'] });
  const signals = [];
  const adapter = new w.YourMusicAdapter({ source: 'external', credential: async () => assert.fail('unexpected download auth'),
@@ -51,7 +51,7 @@ test('official audio downloads cancel each incomplete transfer at the ten-minute
  for (let attempt = 1; attempt <= 4; attempt++) {
   assert.equal(signals.length, attempt);
   const signal = signals[attempt - 1];
-  t.mock.timers.tick(10 * 60_000 - 1);
+  t.mock.timers.tick(20 * 60_000 - 1);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(signal?.aborted, false);
   t.mock.timers.tick(1);
@@ -63,15 +63,21 @@ test('official audio downloads cancel each incomplete transfer at the ten-minute
 });
 test('real HTTPS transport preserves HTTP status without exposing malformed response text',async()=>{
  const vm=require('node:vm'),{EventEmitter}=require('node:events'),{createRequire}=require('node:module');
+ const verifiedTls=require('../fixtures/verified-tls-socket.cjs');
  const bundle=process.env.RAINFALL_WORKFLOW_BUNDLE,load=createRequire(bundle),source=fs.readFileSync(bundle,'utf8');
  for(const code of [200,401,403,429]){
   const module={exports:{}};
-  const request=(_url,_options,onResponse)=>{
-   const req=new EventEmitter();req.setTimeout=()=>{};req.write=()=>{throw Error('GET must not write a body')};
-   req.end=()=>queueMicrotask(()=>{const res=new EventEmitter();res.statusCode=code;res.headers={'content-type':'text/html'};onResponse(res);res.emit('data',Buffer.from('<p>PRIVATE_REMOTE_BODY</p>'));res.emit('end')});
+  const request=(_url,options,onResponse)=>{
+   assert.equal(options.createConnection().authorized,true);
+   const req=new EventEmitter();
+   req.end=body=>{
+    assert.equal(body,undefined);
+    queueMicrotask(()=>{const res=new EventEmitter();res.statusCode=code;res.headers={'content-type':'text/html'};res.complete=true;onResponse(res);res.emit('data',Buffer.from('<p>PRIVATE_REMOTE_BODY</p>'));res.emit('end');res.emit('close')});
+   };
    return req;
   };
-  vm.runInNewContext(source,{module,exports:module.exports,require:id=>id==='node:https'?{request}:id==='node:dns'?{promises:{lookup:async()=>[{address:'8.8.8.8',family:4}]}}:load(id),process,Buffer,console,setTimeout,clearTimeout,URL,__dirname:path.dirname(bundle),__filename:bundle});
+  const stubs={'node:https':{request},'node:tls':verifiedTls,'node:dns':{promises:{lookup:async()=>[{address:'8.8.8.8',family:4}]}}};
+  vm.runInNewContext(source,{module,exports:module.exports,require:id=>stubs[id]??load(id),process,Buffer,console,performance,AbortSignal,setTimeout,clearTimeout,URL,__dirname:path.dirname(bundle),__filename:bundle});
   const result=await module.exports.nodeHttpsTransport({method:'GET',url:'https://api.yourmusic.fun/v1/music/generations/history?page=1&size=1'});
   assert.equal(result.status,code);assert.equal(result.body,null);assert(!JSON.stringify(result).includes('PRIVATE_REMOTE_BODY'));
  }
@@ -89,8 +95,18 @@ function setup({unknown=false,mode='simulation',downloadFail=false,actualLyrics=
  const service=new w.MusicService(repo,mode,{adapter,now:()=>now,dailyLimit:100,ingest:async()=>({id:randomUUID()})});
  const input={requestId:randomUUID(),draftId:d.id,expectedPairHash:d.pairHash,accountRef:'fixture-account',modelId:'chirp-v6',candidateLimit:2,budgetLimit:10};return{repo,service,input,root,submissions:()=>submissions,downloads:()=>downloads,advance:ms=>{now=new Date(now.getTime()+ms);}};
 }
+test('music preparation scopes evaluation and budget history instead of parsing growing tables',()=>{
+ const x=setup();try{
+  for(let i=0;i<1000;i++){
+   x.repo.save('evaluations',{id:`unrelated-evaluation-${i}`,draftId:`unrelated-draft-${i}`,pairHash:`unrelated-pair-${i}`,decision:{state:'pass'}});
+   x.repo.save('workflowLedger',{id:`unrelated-ledger-${i}`,eventKey:`unrelated-ledger-key-${i}`,operationId:`unrelated-operation-${i}`,budgetScope:`unrelated-budget-${i}`,date:'2026-10-14',unit:'other_credit',kind:'reserve',amount:1});
+  }
+  const all=x.repo.all.bind(x.repo);x.repo.all=table=>{assert.notEqual(table,'evaluations','music preparation must use draft/pair lookup');assert.notEqual(table,'workflowLedger','music preparation must use indexed budget lookups');return all(table)};
+  const prepared=x.service.prepare(x.input);assert.equal(prepared.state,'prepared');
+ }finally{x.repo.close();}
+});
 test('music persists two output identities and resumes query/download without a second submission',async()=>{
- const x=setup();try{const op=x.service.prepare(x.input);await x.service.submit(op.id);assert.equal(x.submissions(),1);await x.service.reconcile(op.id);assert.equal(x.repo.all('candidates').length,2);assert.ok(x.repo.all('candidates').every(c=>c.state==='ready'&&c.assetId));assert.equal(x.service.prepare(x.input).id,op.id);await x.service.submit(op.id);await x.service.reconcile(op.id);assert.equal(x.submissions(),1);assert.equal(x.downloads(),2);assert.equal(x.repo.all('operations')[0].state,'assets_verified');assert.equal(x.repo.all('workflowLedger').filter(e=>e.kind==='settle').reduce((n,e)=>n+e.amount,0),2);assert.throws(()=>x.service.prepare({...x.input,modelId:'different'}),/IDEMPOTENCY_CONFLICT/);}finally{x.repo.close();}
+ const x=setup();try{const originalAll=x.repo.all.bind(x.repo);x.repo.all=table=>{if(table==='candidates')throw Error('music hot path must not scan all candidates');return originalAll(table)};const op=x.service.prepare(x.input);await x.service.submit(op.id);assert.equal(x.submissions(),1);await x.service.reconcile(op.id);x.repo.all=originalAll;assert.equal(x.repo.all('candidates').length,2);assert.ok(x.repo.all('candidates').every(c=>c.state==='ready'&&c.assetId));assert.equal(x.service.prepare(x.input).id,op.id);await x.service.submit(op.id);await x.service.reconcile(op.id);assert.equal(x.submissions(),1);assert.equal(x.downloads(),2);assert.equal(x.repo.all('operations')[0].state,'assets_verified');assert.equal(x.repo.all('workflowLedger').filter(e=>e.kind==='settle').reduce((n,e)=>n+e.amount,0),2);assert.throws(()=>x.service.prepare({...x.input,modelId:'different'}),/IDEMPOTENCY_CONFLICT/);}finally{x.repo.close();}
 });
 test('unknown submit keeps reservation across restart/date; odd remaining slot and production are blocked',async()=>{
  const x=setup({unknown:true});try{const op=x.service.prepare(x.input);await x.service.submit(op.id);x.advance(86400000);const n=x.service.prepare({...x.input,requestId:randomUUID()});assert.equal(n.state,'blocked');assert.ok(n.reasons.includes('PROVIDER_RISK_FROZEN'));await x.service.submit(op.id);assert.equal(x.submissions(),1);assert.equal(x.repo.all('workflowLedger').some(e=>e.kind==='release'),false);}finally{x.repo.close();}

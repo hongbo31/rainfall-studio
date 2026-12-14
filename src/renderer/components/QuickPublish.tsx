@@ -2,19 +2,30 @@ import HelpNote from "./HelpNote";
 import React, {useState} from 'react';
 import {useStudio, names, label, Badge} from '../context';
 import {resolveQuickPublish, type RecordingSelection} from '../../shared/quick-publish';
+import { useWorkCatalog, useWorksByIds } from '../use-works';
+import { useCenterQuery } from '../use-center-query';
 const platforms = ['netease','qishui','qqmusic','kugou','douyin'];
 export default function QuickPublish({onBatch}:{onBatch:(id:string)=>void}) {
   const {data,selected,setSelected,call,go} = useStudio();
   const [targets,setTargets] = useState<string[]>([]), [query,setQuery] = useState('');
   const [scopes,setScopes] = useState<Record<string,string>>({}), [overrides,setOverrides] = useState<Record<string,string>>({});
   const [busy,setBusy] = useState(false), [message,setMessage] = useState('');
-  const works = data.works.filter((w:any) => selected.includes(w.id));
+  const catalog = useWorkCatalog({ query });
+  const selectedQuery = useWorksByIds(selected);
+  const selectedWorks = selectedQuery.value ?? [];
+  const quickPublishArtistId = selectedWorks[0]?.artistId as string | undefined;
+  const bindingQuery = useCenterQuery(
+    quickPublishArtistId ? () => call("bindings.forArtist", { artistId: quickPublishArtistId }, { refreshSnapshot: false }) : null,
+    { key: `quick-publish.bindings:${data.mode}:${quickPublishArtistId ?? ""}`, interval: 0 },
+  );
+  const selectionReady = selectedWorks.length === selected.length;
+  const works = selectedWorks;
   const recordings:RecordingSelection[] = works.flatMap((w:any) => {
     const scope = scopes[w.id];
     return (scope === 'both' ? ['audio_A','audio_B'] : scope ? [scope] : []).map(slot => ({workId:w.id,slot:slot as RecordingSelection['slot']}));
   });
   const input={workIds:works.map((w:any)=>w.id),targets,recordings,accountOverrides:overrides};
-  const resolved=resolveQuickPublish({mode:data.mode,works:data.works,accounts:data.accounts,bindings:data.bindings,localArtistIds:(data.accountLocalArtists ?? []).map((artist:{id:string})=>artist.id)},input);
+  const resolved=resolveQuickPublish({mode:data.mode,works:selectedWorks,accounts:data.accounts,bindings:bindingQuery.value ?? [],localArtistIds:(data.accountLocalArtists ?? []).map((artist:{id:string})=>artist.id)},input);
   const toggleWork=(id:string)=>{setMessage('');setSelected(selected.includes(id)?selected.filter(x=>x!==id):[...selected,id]);};
   const publish=async()=>{
     if(busy)return;setBusy(true);setMessage('');
@@ -30,12 +41,14 @@ export default function QuickPublish({onBatch}:{onBatch:(id:string)=>void}) {
         <h3>1 · 选择音乐</h3>
         <label>搜索作品<input type="search" placeholder="输入歌名" value={query} onChange={e=>setQuery(e.target.value)}/></label>
         <div className="quick-music-list">
-          {data.works.filter((w:any)=>w.title.toLocaleLowerCase().includes(query.toLocaleLowerCase())).map((w:any)=><article className={'quick-music-row '+(selected.includes(w.id)?'is-selected':'')} key={w.id}>
+          {catalog.items.map((w:any)=><article className={'quick-music-row '+(selected.includes(w.id)?'is-selected':'')} key={w.id}>
             <label className="inline-check"><input type="checkbox" checked={selected.includes(w.id)} onChange={()=>toggleWork(w.id)}/><b>{w.title}</b></label>
             <small>{data.artists.find((a:any)=>a.id===w.artistId)?.name || '艺人待确认'} · {w.assets?.audio_A?'音频 A 已有':'缺少音频'}{w.assets?.audio_B?' / B 已有':''} · {w.assets?.cover?'封面已有':'缺少封面'} · {w.lyrics?.trim()?'歌词已有':'缺少歌词'}</small>
             {selected.includes(w.id)&&w.assets?.audio_B&&<label>本次发行录音<select aria-label={w.title+'本次发行录音'} value={scopes[w.id]||''} onChange={e=>{setScopes({...scopes,[w.id]:e.target.value});setMessage('');}}><option value="">请选择 A、B 或两版</option><option value="audio_A">仅 A 版</option><option value="audio_B">仅 B 版</option><option value="both">A、B 两版分别准备</option></select></label>}
           </article>)}
-          {!data.works.length&&<p>暂无音乐。<button onClick={()=>go('chat')}>去创作</button></p>}
+          {catalog.loading&&<p role="status">正在读取作品…</p>}
+          {!catalog.loading&&!catalog.items.length&&!query&&<p>暂无音乐。<button onClick={()=>go('chat')}>去创作</button></p>}
+          {catalog.hasMore&&<button type="button" disabled={catalog.loadingMore} onClick={()=>void catalog.loadMore()}>{catalog.loadingMore?'正在读取…':'加载更多作品'}</button>}
         </div>
       </div>
       <div>
@@ -57,8 +70,9 @@ export default function QuickPublish({onBatch}:{onBatch:(id:string)=>void}) {
       </div>
     </div>
     <div className="quick-publish-footer">
+      {!selectionReady && selected.length > 0 && <p role="status">正在读取已选作品…</p>}
       {resolved.issues.length>0&&<div className="notice" aria-live="polite">{resolved.issues.map(issue=><div key={issue}>{platforms.reduce((text,p)=>text.replace(p,names[p]),issue)}</div>)}</div>}
-      <div className="button-row"><button className="primary" disabled={busy||resolved.issues.length>0} onClick={publish}>{busy?'正在预检…':data.mode==='simulation'?'发布（本地模拟）':'发布（先检查材料）'}</button><small>{data.mode==='simulation'?'仅本地演练，费用 ¥0。':'仅本地预检 · 未上传'}</small></div>
+      <div className="button-row"><button className="primary" disabled={busy||!selectionReady||resolved.issues.length>0} onClick={publish}>{busy?'正在预检…':data.mode==='simulation'?'发布（本地模拟）':'发布（先检查材料）'}</button><small>{data.mode==='simulation'?'仅本地演练，费用 ¥0。':'仅本地预检 · 未上传'}</small></div>
       {message&&<p className="notice" role="status">{message}</p>}
     </div>
   </section>;

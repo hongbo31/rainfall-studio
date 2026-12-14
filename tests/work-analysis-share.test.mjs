@@ -193,7 +193,7 @@ test("app downloads save audio, the adopted lyric, cover and publication materia
 
   setDownloadDirectory(repo, { root: secondRoot, expectedRevision: 1 });
   const txt = await downloadArtifact(studio, "lyricResult", { jobId: job.id, versionId: adopted.id });
-  assert.equal(txt.path, path.join(secondRoot, "雨夜.txt"));
+  assert.equal(txt.path, path.join(secondRoot, "作词原稿", "雨夜.txt"));
   assert.equal(fs.readFileSync(txt.path, "utf8"), "\uFEFF雨夜、等雨停\r\n民谣\r\n采用的歌词");
   assert.throws(() => downloadArtifact(studio, "lyricResult", { jobId: job.id, versionId: later.id }), /LYRIC_DOWNLOAD_CHANGED/);
 

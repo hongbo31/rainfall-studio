@@ -85,6 +85,36 @@ test("publication tasks finish linked plans in order without a separate upload",
   assert.equal(f.service.list()[0].run.state, "completed");
 });
 
+test("publication task dashboard pages definitions in Core and searches linked plan titles", t => {
+  const f = fixture(t, 2);
+  f.repo.save("settings", { id: "plan-center:plan:" + f.plans[0].id, value: { id: f.plans[0].id, title: "午夜蓝调计划" } });
+  for (let index = 0; index < 123; index++) {
+    f.service.save({ task: { ...f.task, id: randomUUID(), title: `批量任务 ${String(index).padStart(3, "0")}`,
+      steps: [{ kind: "plans", planIds: [index === 122 ? f.plans[0].id : f.plans[1].id] }] }, expectedRevision: null });
+  }
+
+  const third = f.service.listPage({ query: "", status: "", page: 3, pageSize: 50 });
+  assert.equal(third.total, 123);
+  assert.equal(third.page, 3);
+  assert.equal(third.tasks.length, 23);
+  const matching = f.service.listPage({ query: "午夜蓝调", status: "", page: 1, pageSize: 50 });
+  assert.equal(matching.total, 1);
+  assert.equal(matching.tasks[0].task.title, "批量任务 122");
+});
+
+test("publication task status filters preserve disabled state and clamp pages", t => {
+  const f = fixture(t, 1);
+  const enabled = f.service.save({ task: f.task, expectedRevision: null });
+  const disabled = f.service.save({ task: { ...f.task, id: randomUUID(), title: "停用任务" }, expectedRevision: null });
+  f.service.toggle({ id: disabled.id, expectedRevision: disabled.revision, enabled: false });
+
+  const result = f.service.listPage({ query: "", status: "disabled", page: 99, pageSize: 50 });
+  assert.equal(result.total, 1);
+  assert.equal(result.page, 1);
+  assert.equal(result.tasks[0].task.id, disabled.id);
+  assert.notEqual(result.tasks[0].task.id, enabled.id);
+});
+
 test("a failed or individually stopped plan leaves the later plans running in order", async t => {
   for (const state of ["failed", "stopped"]) {
     await t.test(state, t => {
@@ -218,6 +248,41 @@ test("stop halts only owned plans and disable and deletion retain execution reco
   assert.equal(f.service.history(task.id)[0].state, "stopped");
 });
 
+test("task center selects each task's newest history from a large mixed history set", t => {
+  const f = fixture(t, 1);
+  const taskCount = 32;
+  const runsPerTask = 200;
+  const tasks = Array.from({ length: taskCount }, (_, index) => ({
+    ...f.task,
+    id: `perf-task-${index}`,
+    title: `合成任务 ${index}`,
+    revision: 1,
+    enabled: true,
+    deleted: false,
+  }));
+  for (const task of tasks) f.repo.save("settings", { id: "publication-task:definition:" + task.id, value: task });
+  for (let ordinal = 0; ordinal < runsPerTask; ordinal++) {
+    for (let taskIndex = 0; taskIndex < taskCount; taskIndex++) {
+      const task = tasks[taskIndex];
+      const id = `perf-run-${taskIndex}-${ordinal}`;
+      const startedAt = new Date(Date.UTC(2026, 0, 1, 0, 0, ordinal)).toISOString();
+      f.repo.save("settings", { id: "publication-task:run:" + id, value: {
+        id, taskId: task.id, startedAt, updatedAt: startedAt,
+        state: taskIndex === 0 && ordinal === runsPerTask - 1 ? "running" : "completed",
+        detail: "合成历史", linked: [], logs: [], snapshot: task,
+      } });
+    }
+  }
+
+  const listed = f.service.list().filter(row => row.task.id.startsWith("perf-task-"));
+  assert.equal(listed.length, taskCount);
+  for (const row of listed) {
+    const taskIndex = Number(row.task.id.slice("perf-task-".length));
+    assert.equal(row.run.id, `perf-run-${taskIndex}-${runsPerTask - 1}`);
+    if (taskIndex === 0) assert.equal(row.run.state, "running", "active run takes priority over terminal history");
+  }
+});
+
 test("hourly, daily, weekly, and month-end schedules calculate one latest Beijing occurrence", t => {
   const before = "2026-02-01T00:00:00Z", now = "2026-02-28T06:00:00Z";
   const scheduled = options => ({ kind: "scheduled", ...options });
@@ -232,6 +297,79 @@ test("hourly, daily, weekly, and month-end schedules calculate one latest Beijin
   f.service.tick();
   assert.equal(f.service.history(task.id).length, 1);
   assert.equal(f.service.history(task.id)[0].source, "scheduled");
+});
+
+test("scheduled task ticks do not load execution logs to decide whether an occurrence is occupied", t => {
+  const f = fixture(t, 1);
+  const task = f.service.save({
+    task: { ...f.task, execution: { kind: "scheduled", unit: "hour", minute: 15 } },
+    expectedRevision: null,
+  });
+  f.clock("2026-11-19T03:15:01Z");
+  const reads = [];
+  const settingsByPrefix = f.repo.settingsByPrefix.bind(f.repo);
+  f.repo.settingsByPrefix = (prefix, filter) => {
+    reads.push({ prefix, filter });
+    return settingsByPrefix(prefix, filter);
+  };
+
+  f.service.tick();
+  const tickReadExecutionLogs = reads.some(row => row.prefix === "publication-task:execution-log:");
+  const tickReadRunHistoryPrefix = reads.some(row => row.prefix === "publication-task:run:");
+
+  assert.equal(f.service.history(task.id)[0].source, "scheduled");
+  assert.equal(tickReadExecutionLogs, false);
+  assert.equal(tickReadRunHistoryPrefix, false, "scheduled occurrence checks must use the task run index");
+});
+
+test("manual task start resolves request idempotency without scanning publication run history", t => {
+  const f = fixture(t, 1);
+  const task = f.service.save({ task: f.task, expectedRevision: null });
+  const request = { id: task.id, requestId: randomUUID(), expectedRevision: task.revision };
+  const runPrefixReads = [];
+  const settingsByPrefix = f.repo.settingsByPrefix.bind(f.repo);
+  f.repo.settingsByPrefix = (prefix, filter) => {
+    if (prefix === "publication-task:run:") runPrefixReads.push(filter);
+    return settingsByPrefix(prefix, filter);
+  };
+
+  const first = f.service.start(request);
+  const retry = f.service.start(request);
+
+  assert.equal(retry.id, first.id);
+  assert.equal(runPrefixReads.length, 0, "manual start idempotency must use the request index");
+});
+
+test("publication task ticks load only active runs from a large history", t => {
+  const f = fixture(t, 1);
+  const task = f.service.save({ task: f.task, expectedRevision: null });
+  const insert = f.repo.db.prepare("INSERT INTO settings(id,data) VALUES(?,?)");
+  let activeId;
+  f.repo.transaction(() => {
+    for (let index = 0; index < 3000; index++) {
+      const id = `terminal-${index}`;
+      const startedAt = new Date(Date.UTC(2025, 0, 1, 0, 0, index)).toISOString();
+      insert.run("publication-task:run:" + id, JSON.stringify({ id: "publication-task:run:" + id, value: {
+        id, taskId: task.id, startedAt, updatedAt: startedAt, state: "completed", linked: [], snapshot: task,
+      } }));
+    }
+    activeId = "active-run";
+    const at = new Date().toISOString();
+    insert.run("publication-task:run:" + activeId, JSON.stringify({ id: "publication-task:run:" + activeId, value: {
+      id: activeId, taskId: task.id, startedAt: at, updatedAt: at, state: "running", linked: [], snapshot: task,
+    } }));
+  });
+  const activeIds = [];
+  f.service.advance = run => activeIds.push(run.id);
+  const prefixes = [];
+  const settingsByPrefix = f.repo.settingsByPrefix.bind(f.repo);
+  f.repo.settingsByPrefix = (prefix, filter) => { prefixes.push({ prefix, filter }); return settingsByPrefix(prefix, filter); };
+
+  f.service.tick();
+
+  assert.deepEqual(activeIds, [activeId]);
+  assert.equal(prefixes.some(row => row.prefix === "publication-task:run:" && !row.filter), false,
+    "tick must use the active-run index instead of scanning full task history");
 });
 
 test("a manual task consumes the overlapping scheduled occurrence without a catch-up run", async t => {
@@ -288,6 +426,51 @@ function planLinkFixture(t) {
     steps: [{ kind: "plans", planIds }] });
   return { repo, center, store, send, plan, task, studio, tick: () => tickPublicationTasks(studio), clock: next => { time = new Date(next); } };
 }
+
+test("publication task page IPC returns only its linked plan options and searches linked plan titles", t => {
+  const f = planLinkFixture(t);
+  const plan = f.plan("Linked query target");
+  const task = f.send("save", { expectedRevision: null, task: { ...f.task([plan.id]), title: "Paged task" } });
+
+  const page = f.send("page", { query: "Linked query", status: "", page: 1, pageSize: 50 });
+  assert.equal(page.total, 1);
+  assert.equal(page.tasks[0].task.id, task.id);
+  assert.deepEqual(page.plans.map(row => row.id), [plan.id]);
+  assert.deepEqual(f.send("plans").map(row => row.id), [plan.id]);
+});
+
+test("expanded publication task progress reads only its linked plans on a large plan library", t => {
+  const f = planLinkFixture(t);
+  const targetPlan = f.plan("Target plan");
+  for (let index = 0; index < 5_000; index++) {
+    const id = randomUUID();
+    f.repo.save("settings", { id: `plan-center:plan:${id}`, value: { ...targetPlan, id, title: `Unrelated plan ${index}` } });
+  }
+  const task = f.send("save", { task: f.task([targetPlan.id]), expectedRevision: null });
+
+  let allPlanScans = 0;
+  const settingsByPrefix = f.repo.settingsByPrefix.bind(f.repo);
+  t.mock.method(f.repo, "settingsByPrefix", (...args) => {
+    if (args[0] === "plan-center:plan:") allPlanScans++;
+    return settingsByPrefix(...args);
+  });
+
+  const samples = [];
+  let value;
+  for (let sample = 0; sample < 30; sample++) {
+    const startedAt = performance.now();
+    value = f.send("progress", { id: task.id });
+    samples.push(performance.now() - startedAt);
+  }
+  const p95 = [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * 0.95) - 1];
+  assert.equal(value.length, 1);
+  assert.equal(value[0].planId, targetPlan.id);
+  assert.equal(value[0].title, targetPlan.title);
+  assert.equal(value[0].state, "pending");
+  assert.equal(allPlanScans, 0, "expanded progress must not enumerate the full plan library");
+  t.diagnostic(`synthetic 5k plans: scoped task expansion P95 ${p95.toFixed(2)}ms; full plan scans ${allPlanScans}`);
+  assert.ok(p95 <= 100, `scoped task expansion P95 ${p95.toFixed(2)}ms exceeds 100ms`);
+});
 
 function fixturePlanStage(f, run, itemId, stage, state, reason) {
   const id = randomUUID();
@@ -914,6 +1097,45 @@ test("task plan progress keeps the execution snapshot and shows which plans were
   assert.deepEqual(result.planProgress.map(({ title, state, runId }) => [title, state, runId]), [
     ["原计划甲", "stopped", linked[0].id], ["原计划乙", "skipped", undefined],
   ]);
+  assert.deepEqual(f.send("progress", { id: task.id }).map(({ title, state, runId }) => [title, state, runId]),
+    result.planProgress.map(({ title, state, runId }) => [title, state, runId]),
+    "the scoped read must keep showing the historical run snapshot after the task definition changes");
+});
+
+test("expanded task progress returns ordered indexed stage history without scanning Plan Center prefixes", t => {
+  const f = planLinkFixture(t);
+  const plans = Array.from({ length: 12 }, (_, index) => f.plan(`合成关联计划 ${String(index + 1).padStart(2, "0")}`));
+  const task = f.send("save", { task: f.task(plans.map(plan => plan.id)), expectedRevision: null });
+  const parent = f.send("start", { id: task.id, requestId: randomUUID(), expectedRevision: task.revision });
+  for (const [planIndex, plan] of plans.entries()) {
+    const current = f.send("history", { id: task.id })[0].linked.at(-1);
+    assert.equal(current.planId, plan.id);
+    const items = f.store.all("item", { field: "runId", values: [current.id] });
+    assert.equal(items.length, 1);
+    for (let stageIndex = 0; stageIndex < 4; stageIndex++) {
+      const id = `synthetic-stage-${planIndex}-${stageIndex}`;
+      f.store.put("stage", { id, runId: current.id, itemId: items[0].id, stage: "lyric_write", ordinal: stageIndex + 1,
+        idempotencyKey: id, requestHash: id, state: "succeeded", createdAt: items[0].createdAt, updatedAt: items[0].updatedAt });
+    }
+    f.store.put("run", { ...f.store.get("run", current.id), state: "completed" });
+    f.tick();
+  }
+
+  let broadReads = 0;
+  const settingsByPrefix = f.repo.settingsByPrefix.bind(f.repo);
+  t.mock.method(f.repo, "settingsByPrefix", (...args) => {
+    if (["plan-center:item:", "plan-center:stage:", "plan-center:publish:"].includes(args[0])) broadReads++;
+    return settingsByPrefix(...args);
+  });
+  const result = f.send("list", { expandedTaskId: task.id }).tasks.find(row => row.task.id === task.id);
+  assert.equal(result.run.id, parent.id);
+  assert.equal(result.planProgress.length, plans.length);
+  assert.deepEqual(result.planProgress.map(progress => progress.planId), plans.map(plan => plan.id));
+  assert.ok(result.planProgress.every(progress => progress.items[0].stages.length === 1), "attempts for the same stage retain the latest result");
+  const scoped = f.send("progress", { id: task.id });
+  assert.deepEqual(scoped.map(progress => progress.planId), result.planProgress.map(progress => progress.planId));
+  assert.ok(scoped.every(progress => progress.items[0].stages.length === 1));
+  assert.equal(broadReads, 0, "expanded progress must use run-scoped indexed reads");
 });
 
 test("an already queued legacy Fanqie dispatch keeps tracking its original platform receipt", t => {
@@ -1013,4 +1235,88 @@ test("stopping a workflow prevents its queued Tencent job from claiming a write"
   assert.equal(service.enqueue([request], nextOwner)[0].id, job.id);
   assert.equal(service.list().length, 1);
   assert.equal(service.assertWorkflowCurrent(job.id), true);
+});
+
+test("publication history retention prunes bounded pages and preserves the seven-day cutoff", t => {
+  const { repo, service } = fixture(t);
+  const cutoff = Date.parse("2026-11-12T00:00:00.000Z");
+  const old = "2026-11-11T23:59:59.999Z", boundary = new Date(cutoff).toISOString();
+  const recent = "2026-11-12T00:00:00.001Z";
+  const runIds = ["a", "b", "c"];
+  for (const [index, suffix] of runIds.entries()) {
+    const id = `publication-task:run:${suffix}`;
+    repo.save("settings", { id, value: { id: suffix, taskId: "task", state: "completed", startedAt: recent,
+      logs: index === 0 ? [{ at: old }, { at: boundary }, { at: recent }, { at: "invalid" }] : [] } });
+  }
+  repo.save("settings", { id: "publication-task:activity-cursor:a", value: { runId: "a", sources: {
+    old: { fingerprint: "old", at: old }, boundary: { fingerprint: "boundary", at: boundary },
+    invalid: { fingerprint: "invalid", at: "invalid" }, recent: { fingerprint: "recent", at: recent },
+  } } });
+  const logPrefix = "publication-task:execution-log:";
+  for (const [index, at] of [old, boundary, recent, "invalid"].entries()) {
+    repo.save("settings", { id: `${logPrefix}run:${index}`, value: { runId: "a", taskId: "task", at } });
+  }
+  const activityPrefix = "plan-center:activity:";
+  for (const [index, at] of [old, boundary, recent, "invalid"].entries()) {
+    repo.save("settings", { id: `${activityPrefix}${index}`, value: { at } });
+  }
+
+  let cursors = {};
+  let done = { runs: false, logs: false, activities: false };
+  let pages = 0;
+  while (!Object.values(done).every(Boolean)) {
+    const page = service.pruneLogsBefore(cutoff, cursors, 2);
+    assert.ok(page.scannedRuns <= 2 && page.scannedLogs <= 2 && page.scannedActivities <= 2);
+    cursors = page.cursors;
+    done = { runs: done.runs || page.runsDone, logs: done.logs || page.logsDone,
+      activities: done.activities || page.activitiesDone };
+    pages++;
+    assert.ok(pages < 10, "bounded sweep should advance its keyset cursors");
+  }
+
+  assert.deepEqual(repo.maybe("settings", "publication-task:run:a").value.logs.map(row => row.at), [boundary, recent]);
+  assert.deepEqual(Object.keys(repo.maybe("settings", "publication-task:activity-cursor:a").value.sources).sort(), ["boundary", "recent"]);
+  assert.equal(repo.maybe("settings", `${logPrefix}run:0`), undefined);
+  assert.ok(repo.maybe("settings", `${logPrefix}run:1`));
+  assert.ok(repo.maybe("settings", `${logPrefix}run:2`));
+  assert.ok(repo.maybe("settings", `${logPrefix}run:3`), "invalid execution-log timestamps retain existing behavior");
+  assert.equal(repo.maybe("settings", `${activityPrefix}0`), undefined);
+  assert.ok(repo.maybe("settings", `${activityPrefix}1`));
+  assert.ok(repo.maybe("settings", `${activityPrefix}2`));
+  assert.equal(repo.maybe("settings", `${activityPrefix}3`), undefined);
+  assert.ok(repo.maybe("settings", "publication-task:run:a"), "retention never deletes task runs");
+});
+
+test("publication task ticks continue retention with a bounded page until the sweep finishes", t => {
+  const { tickPublicationTasks } = mod.exports;
+  const repo = new Repository(":memory:");
+  t.after(() => repo.close());
+  const baseNow = Date.parse("2026-12-02T00:00:00.000Z");
+  let now = baseNow;
+  const studio = { mode: "production", repo, root: "synthetic", now: () => new Date(now) };
+  // The real Core calls this on every second tick; this fixture has no publication tasks.
+  for (let index = 0; index < 125; index++) {
+    const suffix = String(index).padStart(3, "0"), runId = `synthetic-${suffix}`;
+    repo.save("settings", { id: `publication-task:run:${runId}`, value: { id: runId, taskId: "task", state: "completed",
+      startedAt: "2026-11-20T00:00:00.000Z", logs: [{ at: "2026-11-20T00:00:00.000Z" }] } });
+    repo.save("settings", { id: `publication-task:execution-log:${runId}`, value: { at: "2026-11-20T00:00:00.000Z" } });
+    repo.save("settings", { id: `plan-center:activity:${suffix}`, value: { at: "2026-11-20T00:00:00.000Z" } });
+  }
+  const settingsByPrefix = repo.settingsByPrefix.bind(repo);
+  t.mock.method(repo, "settingsByPrefix", (prefix, ...args) => {
+    if (["publication-task:run:", "publication-task:execution-log:", "plan-center:activity:"].includes(prefix)) {
+      assert.fail(`Core retention tick must not scan all rows under ${prefix}`);
+    }
+    return settingsByPrefix(prefix, ...args);
+  });
+
+  for (let tick = 0; tick < 3; tick++) {
+    tickPublicationTasks(studio);
+    now += 1000;
+  }
+
+  const countPrefix = prefix => repo.db.prepare("SELECT count(*) AS total FROM settings WHERE id GLOB ?").get(prefix + "*").total;
+  assert.equal(countPrefix("publication-task:execution-log:"), 0);
+  assert.equal(countPrefix("plan-center:activity:"), 0);
+  assert.equal(countPrefix("publication-task:run:"), 125, "runs remain available as user history");
 });

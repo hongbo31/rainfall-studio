@@ -6,9 +6,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {Worker} from 'node:worker_threads';
 const require=createRequire(import.meta.url),w=require(process.env.RAINFALL_PLAN_DOT_BUNDLE),{draft}=require('./fixtures/workflow.cjs');
+const fixtureRoot=path.resolve(process.env.RAINFALL_TEST_ROOT??path.resolve('..','rainfall-studio-build','test-data'));
 function setup(t){
  assert.equal(typeof w.syncPlanDot,'function','persistent dot adapter exists');
- const root=path.resolve('output/test-runs/plan-dot-'+randomUUID()),repo=new w.Repository(path.join(root,'isolated.sqlite'));
+ const root=path.join(fixtureRoot,'plan-dot-'+randomUUID()),repo=new w.Repository(path.join(root,'isolated.sqlite'));
  t.after(()=>{if(repo.db.open)repo.close();});let at='2026-10-19T00:00:00.000Z';
  const service=new w.PlanCenterService(repo,{now:()=>at,recoverDispatching:false}),artistId=randomUUID();repo.save('artists',{id:artistId,name:'fixture'});
  const channel={id:'fixture-dot',workspaceId:'isolated-workspace',workspaceRef:'fixture-workspace',artistRefs:{creator:artistId},seriesRefs:{}};
@@ -20,6 +21,13 @@ function setup(t){
 function pack(x,request,{version=2,batchId=randomUUID(),echo={},externalItemId=request.expectedExternalItemId,artistRef='creator'}={}){return {schemaVersion:version,batchId,createdAt:'2026-10-19T00:00:00Z',targetWorkspaceRef:x.channel.workspaceRef,items:[{externalItemId,revision:request.revision,parentRevision:null,artistRef,seriesRef:null,draft:draft(),provenance:{producer:'offline-dot',model:null,promptVersion:null,generatedAt:'2026-10-19T00:00:00Z'},...(version===2?{requestEcho:{...request,...echo}}:{})}]};}
 function request(x){w.syncPlanDot(x.s);return w.planDotStatus(x.s).requests.at(-1);}
 function receive(x,p,channel=x.channel){return new w.InboxService(x.repo,channel).importPackage(p);}
+test('inbox receipt idempotency and revision lookup avoid global candidate scans',t=>{
+ const x=setup(t);x.start();const r=request(x);
+ for(let i=0;i<2000;i++)x.repo.save('textCandidates',{id:`unrelated-inbox-${i}`,itemKey:`unrelated-inbox-key-${i}`,externalItemId:`unrelated-item-${i}`,externalRevision:1,artistId:`unrelated-artist-${i}`,seriesId:null,source:{channelId:'unrelated-channel'},isCurrent:true,lineageState:'complete'});
+ const all=x.repo.all.bind(x.repo);x.repo.all=table=>{assert.notEqual(table,'textCandidates','inbox import must use item/channel indexes');return all(table)};
+ const p=pack(x,r),first=receive(x,p);assert.equal(first.items[0].status,'imported');
+ assert.deepEqual(receive(x,p),first);
+});
 test('emits immutable request schema, hash and private local export; restart preserves identity',t=>{const x=setup(t);x.start();const r=request(x);assert.equal(r.requestHash,w.inboxHash(Object.fromEntries(Object.entries(r).filter(([k])=>k!=='requestHash'))));assert.equal(r.workspaceRef,x.channel.workspaceRef);assert.equal(r.artistRef,'creator');assert.equal(r.brief.theme,'rain');assert.equal(w.PlanDotRequestSchema.safeParse(r).success,true);const exported=w.exportPlanDotRequests(x.s);assert.equal(exported.transport,'local-files');assert.equal(fs.existsSync(exported.file),true);assert.equal(JSON.parse(fs.readFileSync(exported.file)).requests[0].requestId,r.requestId);x.s.planCenterService=()=>new w.PlanCenterService(x.repo,{recoverDispatching:false});assert.deepEqual(request(x),r);});
 test('v2 exact echo imports and associates once; duplicate packages retain original IDs',t=>{const x=setup(t),{item}=x.start(),r=request(x),p=pack(x,r);const imported=receive(x,p);assert.equal(x.repo.get('textCandidates',imported.items[0].candidateId).artistRef,'creator');w.syncPlanDot(x.s);w.syncPlanDot(x.s);const status=w.planDotStatus(x.s);assert.equal(status.associations.length,1);assert.equal(status.associations[0].status,'attached');assert.equal(x.service.list().items.find(i=>i.id===item.id).material.candidateId,imported.items[0].candidateId);assert.deepEqual(receive(x,p),imported);assert.equal(x.service.list().stageAttempts.length,1);});
 test('v2 tamper, malformed echo and wrong scope reject transactionally without v1 fallback',t=>{const x=setup(t);x.start();const r=request(x);for(const change of [{requestHash:'f'.repeat(64)},{runId:'wrong'},{workspaceRef:'wrong'},{revision:2}])assert.throws(()=>receive(x,pack(x,r,{echo:change})),/DOT_REQUEST|INBOX/);const p=pack(x,r);delete p.items[0].requestEcho;assert.throws(()=>receive(x,p));assert.equal(x.repo.all('textCandidates').length,0);assert.equal(w.planDotStatus(x.s).associations.length,0);});
@@ -41,7 +49,7 @@ test('two restarted workers allocate same-ID revisions once under concurrent SQL
 test('same-plan second v2 run accepts newer output before stopped first run arrives late',t=>{const x=setup(t),first=x.start({expectedExternalItemIds:['late-repeat']}),r1=request(x);x.service.stop({runId:first.run.id});const view=x.service.preview({id:first.p.id}),second=x.service.run({id:first.p.id,expectedRevision:view.planRevision,summaryHash:view.summaryHash,requestId:randomUUID(),source:'manual'}),r2=request(x);assert.equal(r2.revision,2);receive(x,pack(x,r2));w.syncPlanDot(x.s);receive(x,pack(x,r1));w.syncPlanDot(x.s);const status=w.planDotStatus(x.s);assert.equal(status.associations.find(a=>a.runId===first.run.id).status,'stopped');assert.equal(status.associations.find(a=>a.runId===second.id).status,'attached');assert.equal(x.service.list().stageAttempts.filter(a=>a.runId===first.run.id).length,0);assert.deepEqual(status.requests[0],r1);});
 test('revision allocation is channel scoped and reports schema exhaustion without reusing IDs',t=>{const x=setup(t),seed={expectedExternalItemId:'channel-id',revision:12};receive(x,pack(x,seed,{version:1}),{...x.channel,id:'other-channel'});x.start({expectedExternalItemIds:['channel-id']});assert.equal(request(x).revision,1);const y=setup(t);receive(y,pack(y,{expectedExternalItemId:'exhausted-id',revision:1000000},{version:1}));y.start({expectedExternalItemIds:['exhausted-id']});w.syncPlanDot(y.s);assert.equal(w.planDotStatus(y.s).requests.length,0);assert.ok(w.planDotStatus(y.s).blockers.some(b=>b.reason==='DOT_REVISION_EXHAUSTED'));});
 function configuredBridge(x){
- const projectRoot=path.resolve('output/test-runs/plan-dot-sync-'+randomUUID());
+ const projectRoot=path.join(fixtureRoot,'plan-dot-sync-'+randomUUID());
  for(const child of ['incoming','receipts'])fs.mkdirSync(path.join(projectRoot,child),{recursive:true});
  new w.InboxController(x.repo,path.join(x.s.root,x.s.mode,'inbox-v1')).configureBridge({projectRoot,expectedRevision:0},'authorized-local-setup');
  return projectRoot;
@@ -56,7 +64,7 @@ test('bridge projection reports absent and paused configurations without touchin
 });
 test('configured bridge receives owned stable manifest, unchanged content does not rewrite and new request updates atomically',t=>{
  const x=setup(t);x.start();const r=request(x),projectRoot=configuredBridge(x),first=w.exportPlanDotBridge(x.s);
- assert.equal(first.state,'projected');assert.equal(path.dirname(first.file),path.join(projectRoot,'requests'));assert.match(path.basename(first.file),/^plan-requests-000000000001-[a-f0-9]{64}\.json$/);
+ assert.equal(first.state,'projected',JSON.stringify(first));assert.equal(path.dirname(first.file),path.join(projectRoot,'requests'));assert.match(path.basename(first.file),/^plan-requests-000000000001-[a-f0-9]{64}\.json$/);
  const bytes=fs.readFileSync(first.file),body=JSON.parse(bytes),{contentHash,...content}=body;
  assert.equal(contentHash,w.inboxHash(content));assert.deepEqual(body.requests,[r]);assert.equal(body.producer,'rainfall-plan-center');
  const stat=fs.statSync(first.file,{bigint:true});x.now('2026-10-20T00:00:00Z');const second=w.exportPlanDotBridge(x.s);
@@ -82,6 +90,20 @@ test('bridge projection persists owner across restart, scopes channel requests a
  assert.equal(w.exportPlanDotBridge(x.s).state,'unchanged');x.service.stop({runId:first.run.id});const stopped=w.exportPlanDotBridge(x.s);assert.equal(stopped.state,'projected');assert.equal(JSON.parse(fs.readFileSync(stopped.file)).requestStates[0].state,'stopped');
  x.start();request(x);x.now('2026-11-19T00:00:00Z');const expired=w.exportPlanDotBridge(x.s),lastBody=JSON.parse(fs.readFileSync(expired.file));assert.equal(lastBody.requests.length,2);assert.equal(lastBody.requestStates[1].state,'expired');
  x.repo.close();const repo=new w.Repository(x.repo.filename);t.after(()=>repo.close());const s={...x.s,repo};assert.equal(w.exportPlanDotBridge(s).state,'unchanged');assert.equal(JSON.parse(fs.readFileSync(expired.file)).ownerId,body.ownerId);
+});
+test('active bridge projection reads only request and association prefixes, not unrelated settings history',t=>{
+ const x=setup(t);x.start();request(x);configuredBridge(x);
+ for(let i=0;i<2000;i++)x.repo.save('settings',{id:`unrelated-history:${String(i).padStart(6,'0')}`,value:{payload:'x'.repeat(128)}});
+ const all=x.repo.all.bind(x.repo);x.repo.all=table=>{assert.notEqual(table,'settings','bridge projection must not parse the full settings table');return all(table)};
+ const result=w.exportPlanDotBridge(x.s);assert.equal(result.state,'projected');assert.equal(JSON.parse(fs.readFileSync(result.file)).requests.length,1);
+});
+test('active dot sync reads scoped candidate identities and scheduler rows instead of global history',t=>{
+ const x=setup(t),{run,item}=x.start(),externalItemId=item.expectedExternalItemId;
+ x.repo.save('textCandidates',{id:'prior-revision',itemKey:'prior-revision',externalItemId,externalRevision:4,artistId:run.snapshot.artistId,artistRef:'creator',source:{channelId:x.channel.id,artistRef:'creator',verification:'local_channel'}});
+ for(let i=0;i<2000;i++)x.repo.save('textCandidates',{id:`unrelated-${i}`,itemKey:`unrelated-${i}`,externalItemId:`other-item-${i}`,externalRevision:1,artistId:'other-artist',artistRef:'creator',source:{channelId:'other-channel',artistRef:'creator',verification:'local_channel'}});
+ x.service.list=()=>{throw Error('active dot sync must use the bounded scheduler snapshot')};
+ const all=x.repo.all.bind(x.repo);x.repo.all=table=>{assert.notEqual(table,'textCandidates','dot sync must not parse the global candidate table');return all(table)};
+ const status=w.syncPlanDot(x.s);assert.equal(status.requests.length,1);assert.equal(status.requests[0].revision,5);
 });
 test('bridge projection never claims a copied app manifest without its durable local owner record',t=>{
  const x=setup(t);x.start();request(x);configuredBridge(x);const initial=w.exportPlanDotBridge(x.s),bytes=fs.readFileSync(initial.file);

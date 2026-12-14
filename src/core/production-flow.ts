@@ -91,13 +91,7 @@ export class ProductionFlowService {
     readonly options: Options = {},
   ) {
     repo.transaction(() => {
-      for (const op of repo
-        .all("operations")
-        .filter(
-          (o) =>
-            o.kind === "production_flow" &&
-            ["dispatching", "unknown"].includes(o.state),
-        )) {
+      for (const op of repo.operationsByKindStates("production_flow", ["dispatching", "unknown"])) {
         const readOnly = ["music_assets", "publication_poll"].includes(
           op.taskType,
         );
@@ -144,8 +138,7 @@ export class ProductionFlowService {
   }
   private rows(kind: string) {
     return this.repo
-      .all("settings")
-      .filter((r) => r.id.startsWith(prefix + kind + ":"))
+      .settingsByPrefix(prefix + kind + ":")
       .map((r) => r.value);
   }
   private patch(run: Row, change: Row) {
@@ -177,9 +170,7 @@ export class ProductionFlowService {
       operation: run.operationId
         ? this.repo.get("operations", run.operationId)
         : null,
-      operations: this.repo
-        .all("operations")
-        .filter((o) => o.kind === "production_flow" && o.runId === id),
+      operations: this.repo.productionFlowOperationsByRun(id),
     };
   }
   private managedMusicEvaluation(id: string, artistId: string) {
@@ -621,16 +612,7 @@ export class ProductionFlowService {
     )) {
       try {
         if (plan.inboxEvaluation) {
-          for (const candidate of this.repo
-            .all("textCandidates")
-            .filter(
-              (c) =>
-                c.artistId === plan.artistId &&
-                c.isCurrent &&
-                c.lineageState === "complete" &&
-                c.localCheck?.status !== "failed" &&
-                !c.evaluation?.runId,
-            )) {
+          for (const candidate of this.repo.textCandidatesReadyForInboxEvaluation(plan.artistId)) {
             try {
               this.trigger({
                 planId: plan.id,
@@ -797,13 +779,11 @@ export class ProductionFlowService {
     return p;
   }
   private risk(profileId: string,allowUnsettledMusic=false) {
-    return this.repo
-      .all("operations")
-      .some(
-        (o) =>
-          (o.accountRef === profileId || o.profileId === profileId) &&
-          (o.state === "unknown" || (o.costState === "unknown"&&!(allowUnsettledMusic&&((o.unit==='provider_credit'&&o.state==='complete')||(o.kind==='music'&&o.state==='assets_verified'&&o.songIds?.length===2))))),
-      );
+    return this.repo.operationsForProfileRisk(profileId).some(o =>
+      o.state === "unknown" || !(allowUnsettledMusic &&
+        ((o.unit === "provider_credit" && o.state === "complete") ||
+          (o.kind === "music" && o.state === "assets_verified" && o.songIds?.length === 2))),
+    );
   }
   private musicAuthorized(run: Row) {
     return run.managedMusic
@@ -1360,13 +1340,7 @@ export class ProductionFlowService {
   }
   private budgetUsed(budgetScope: string, date: string, unit: string) {
     return this.repo
-      .all("workflowLedger")
-      .filter(
-        (e) =>
-          (e.budgetScope ?? e.planId) === budgetScope &&
-          e.date === date &&
-          e.unit === unit,
-      )
+      .workflowLedgerByBudget(budgetScope, date, unit)
       .reduce(
         (n, e) =>
           n +
@@ -1442,13 +1416,7 @@ export class ProductionFlowService {
         ["text_generate", "text_score", "music_submit"].includes(actual.type)
       ) {
         if (run.managedMusic && actual.type === "music_submit") {
-          const shared = this.repo
-            .all("operations")
-            .filter(
-              (o) =>
-                o.unit === "provider_credit" &&
-                (o.budgetScope ?? o.planId) === budgetScope,
-            );
+          const shared = this.repo.operationsByBudget("provider_credit", budgetScope);
           if (
             shared.some(
               (o) => o.state === "unknown" || (o.costState === "unknown"&&!(run.plan.music.creditPolicy?.mode==='uncapped_existing_credits'&&o.state==='complete')),
@@ -1459,16 +1427,7 @@ export class ProductionFlowService {
             throw Error("FLOW_PROVIDER_BUSY");
         }
         if (this.risk(actual.profileId,run.managedMusic&&actual.type==='music_submit'&&run.plan.music.creditPolicy?.mode==='uncapped_existing_credits')) throw Error("PROVIDER_RISK_FROZEN");
-        if (
-          this.repo
-            .all("operations")
-            .some(
-              (o) =>
-                (o.accountRef === actual.profileId ||
-                  o.profileId === actual.profileId) &&
-                o.state === "dispatching",
-            )
-        )
+        if (this.repo.hasProfileDispatchingOperation(actual.profileId))
           throw Error("FLOW_PROVIDER_BUSY");
         if (actual.type.startsWith("text")) {
           unit = "usd_micro_estimate";
@@ -1996,14 +1955,7 @@ export class ProductionFlowService {
       if (run.stage !== "music" || !["ready", "blocked"].includes(run.state))
         throw Error("MANUAL_ASSETS_SCOPE");
       if (
-        this.repo
-          .all("operations")
-          .some(
-            (op) =>
-              op.kind === "production_flow" &&
-              op.runId === run.id &&
-              op.taskType === "music_submit",
-          ) ||
+        this.repo.productionFlowOperationsByRun(run.id, "music_submit").length > 0 ||
         run.musicReservedCredits > 0 ||
         run.musicSpentCredits > 0
       )

@@ -3,17 +3,18 @@ import { PageHead, useStudio } from "../context";
 import CreationWorkspace, { type CreationEditor, type CreationWorkSelection } from "../components/CreationWorkspace";
 import CreationWorkShare from "../components/CreationWorkShare";
 import Track from "./Track";
+import { useWork } from "../use-works";
 
 export default function ChatCreation({ draft, update }: {
   draft: CreationEditor;
   update: (fields: Partial<CreationEditor>) => void;
 }) {
-  const { data, go } = useStudio();
+  const { go } = useStudio();
   const [selection, setSelection] = useState<CreationWorkSelection | null>(null);
   const detailTrigger = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const detailContent = useRef<HTMLDivElement>(null);
-  const detailWork = (data.works ?? []).find((work: { id: string }) => work.id === selection?.workId);
+  const { work: detailWork } = useWork(selection?.workId);
   const active = detailWork && selection && (!selection.slot || detailWork.assets?.[selection.slot]) ? selection : null;
 
   useEffect(() => {

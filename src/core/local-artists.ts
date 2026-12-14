@@ -15,7 +15,7 @@ export function deleteLocalArtist(repo: Repository, id: string, expected: number
       if (config.artistId === id) savePlatformConfiguration(repo, { ...config, artistId: null }, revision);
     }
 
-    const bindings = repo.all("bindings").filter(binding => binding.artistId === id);
+    const bindings = repo.bindingsForArtist(id);
     const ids = JSON.stringify([id, ...bindings.map(binding => binding.id)]);
     // Some jobs keep their artist or binding IDs in nested configuration snapshots.
     for (const table of dependentTables) {
@@ -29,6 +29,7 @@ export function deleteLocalArtist(repo: Repository, id: string, expected: number
 
     repo.db.prepare("DELETE FROM bindings WHERE artistId = ?").run(id);
     repo.db.prepare("DELETE FROM artists WHERE id = ?").run(id);
+    repo.invalidatePublicationHistory();
     repo.audit("artist.delete", id);
     return { id };
   });

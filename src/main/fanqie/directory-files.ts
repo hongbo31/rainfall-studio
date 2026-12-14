@@ -74,15 +74,16 @@ export async function chooseDirectoryFile(page: Page, area: Locator, control: Lo
 
 /** Read the uploader's row, even when its upload prompt remains visible beside it. */
 export async function directoryFileReceipt(area: Locator) {
-  const rows = area.locator('[class*="upload-list-item-"]').filter({
-    has: area.page().locator('[class*="main-detail-info-content-status-"]'), visible: true,
+  const {names, statuses} = await area.evaluate(root => {
+    const visibleText = (selector: string) => [...root.querySelectorAll(selector)]
+      .filter(node => node.getClientRects().length > 0)
+      .map(node => node.textContent?.trim() ?? '');
+    return {
+      names: visibleText('[class*="main-detail-info-content-name-"]'),
+      statuses: visibleText('[class*="main-detail-info-content-status-"]'),
+    };
   });
-  const receipts = await rows.evaluateAll(elements => elements.map(row => ({
-    names: [...row.querySelectorAll('[class*="main-detail-info-content-name-"]')].map(node => node.textContent?.trim() ?? ''),
-    statuses: [...row.querySelectorAll('[class*="main-detail-info-content-status-"]')].map(node => node.textContent?.trim() ?? ''),
-  })));
-  if (receipts.length === 0) return '';
-  const [{names, statuses}] = receipts;
-  if (receipts.length !== 1 || names.length !== 1 || statuses.length !== 1) throw Error('FANQIE_UPLOAD_READBACK_REQUIRED');
+  if (names.length === 0 && statuses.length === 0) return '';
+  if (names.length !== 1 || statuses.length !== 1) throw Error('FANQIE_UPLOAD_READBACK_REQUIRED');
   return names[0] + '\n' + statuses[0];
 }

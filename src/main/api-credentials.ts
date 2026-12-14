@@ -18,6 +18,7 @@ import type { CredentialVault } from "./credentials";
 import { COVER_API_IMAGE_MAX_BYTES as maxCoverBytes, COVER_RESOLUTION_MIN } from "../shared/cover-handoff";
 import {credentialFailureCode,credentialFailureMessages} from '../shared/credential-errors';
 import { imageCredentialCheckEndpoints } from "../shared/platform-image";
+import { httpsFailureCode } from "../shared/https-failure";
 import type { HttpTransport } from "../core/workflow/yourmusic";
 import {YourMusicAdapter} from '../core/workflow/yourmusic';
 import {DeepSeekAdapter} from '../core/workflow/deepseek';
@@ -40,6 +41,9 @@ const musicHistorySchema=z.strictObject({
 }).refine(p=>p.total>=p.data.length&&p.total_pages===Math.ceil(p.total/20));
 
 type Context = { mode: string; generation: number };
+type CredentialLockName = 'shared-operation' | 'exclusive-operation' | 'api-credential-status' |
+  'api-credential-write' | 'api-credential-clear' | 'api-connection-check' | 'music-model-evidence' |
+  'music-provider-operation' | 'text-provider-operation' | 'image-provider-operation' | 'deepseek-provider-operation';
 const imageCredentialIdentitySchema = credentialIdentitySchema.extend({ modelId: z.string().min(1).max(200).optional() });
 const connectionCheckEndpoints = {
   deepseek: "https://api.deepseek.com/models",
@@ -80,31 +84,95 @@ type Options = {
   textRequest?: HttpTransport;
   // Main-only cache owner. Await before mutating music credentials; failure blocks mutation.
   invalidateMusicModelEvidence?: (identity:{profileId:string;expectedRevision:number})=>Promise<void>;
+  // Bounded labels and durations only; never pass profile IDs, providers' payloads or errors.
+  recordLockTiming?: (name: CredentialLockName, queueWaitMs: number, durationMs: number) => void;
+  maxConcurrentReadOperations?: number;
 };
 function connectionFailure(error: unknown): NonNullable<ApiConnectionCheck["failureCode"]> {
   const e = error as { code?: unknown; message?: unknown } | null;
   const code = typeof e?.code === "string" ? e.code : "";
-  if (["ENOTFOUND", "EAI_AGAIN"].includes(code)) return "HTTP_DNS_FAILED";
-  if (["CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "SELF_SIGNED_CERT_IN_CHAIN", "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"].includes(code) || code.startsWith("ERR_TLS_") || code.startsWith("ERR_SSL_")) return "HTTP_TLS_FAILED";
+  const networkCode = httpsFailureCode(error);
+  if (networkCode) return networkCode;
   if (["ERR_INVALID_CHAR", "ERR_HTTP_INVALID_HEADER_VALUE"].includes(code)) return "CREDENTIAL_FORMAT_INVALID";
   if (["EACCES", "EPERM"].includes(code)) return "HTTP_ACCESS_DENIED";
   if (e?.message === "HTTP_ADDRESS_REJECTED") return "HTTP_ADDRESS_REJECTED";
+  if (e?.message === "HTTP_TLS_FAILED") return "HTTP_TLS_FAILED";
+  if (e?.message === "HTTP_CONNECT_TIMEOUT") return "HTTP_CONNECT_TIMEOUT";
   if (e?.message === "HTTP_TIMEOUT") return "HTTP_TIMEOUT";
   if (e?.message === "HTTP_SIZE_LIMIT") return "HTTP_SIZE_LIMIT";
   return "HTTP_REQUEST_FAILED";
 }
 export class ApiCredentials {
-  private tail: Promise<unknown> = Promise.resolve();
-  constructor(private options: Options) {}
-  // Shared with profile writes, mode changes and restore in Main.
-  runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+  private exclusiveTail: Promise<void> = Promise.resolve();
+  private pendingExclusive = 0;
+  private exclusiveActive = false;
+  private activeShared = 0;
+  private readonly lockWaiters = new Set<() => void>();
+  private readonly maxConcurrentReadOperations: number;
+  constructor(private options: Options) {
+    this.maxConcurrentReadOperations = Math.max(1, Math.min(32, Math.floor(options.maxConcurrentReadOperations ?? 8)));
+  }
+  private async waitForLock(predicate: () => boolean) {
+    while (!predicate()) await new Promise<void>(resolve => this.lockWaiters.add(resolve));
+  }
+  private async acquireShared() {
+    while (true) {
+      if (!this.exclusiveActive && this.pendingExclusive === 0 && this.activeShared < this.maxConcurrentReadOperations) {
+        this.activeShared++;
+        return;
+      }
+      await new Promise<void>(resolve => this.lockWaiters.add(resolve));
+    }
+  }
+  private wakeLockWaiters() {
+    const waiters = [...this.lockWaiters];
+    this.lockWaiters.clear();
+    for (const wake of waiters) wake();
+  }
+  // Credential mutations, profile writes, mode changes and restore use the exclusive lane.
+  // They wait for active API operations and prevent new ones from starving the mutation.
+  runExclusive<T>(fn: () => Promise<T>, name: CredentialLockName = 'exclusive-operation'): Promise<T> {
     const scope = { ...this.options.context() };
-    const result = this.tail.then(() => {
-      this.assertScope(scope);
-      return fn();
+    const enqueuedAt = performance.now();
+    const previous = this.exclusiveTail;
+    let release!: () => void;
+    const ticket = new Promise<void>(resolve => { release = resolve; });
+    this.exclusiveTail = previous.then(() => ticket, () => ticket);
+    this.pendingExclusive++;
+    return previous.then(async () => {
+      let startedAt = 0;
+      try {
+        await this.waitForLock(() => !this.exclusiveActive && this.activeShared === 0);
+        this.pendingExclusive--;
+        this.exclusiveActive = true;
+        startedAt = performance.now();
+        this.assertScope(scope);
+        return await fn();
+      } finally {
+        if (startedAt > 0) this.exclusiveActive = false;
+        release();
+        this.wakeLockWaiters();
+        try { this.options.recordLockTiming?.(name, startedAt > 0 ? startedAt - enqueuedAt : performance.now() - enqueuedAt, startedAt > 0 ? performance.now() - startedAt : 0); } catch { /* Diagnostics must not block credential work. */ }
+      }
     });
-    this.tail = result.catch(() => undefined);
-    return result;
+  }
+  // Read-only credential work can overlap; a queued exclusive operation closes the gate
+  // immediately so credential replacement and workspace transitions cannot starve.
+  private runShared<T>(fn: () => Promise<T>, name: CredentialLockName = 'shared-operation'): Promise<T> {
+    const scope = { ...this.options.context() };
+    return (async () => {
+      const waitingAt = performance.now();
+      await this.acquireShared();
+      const startedAt = performance.now();
+      try {
+        this.assertScope(scope);
+        return await fn();
+      } finally {
+        this.activeShared--;
+        this.wakeLockWaiters();
+        try { this.options.recordLockTiming?.(name, startedAt - waitingAt, performance.now() - startedAt); } catch { /* Diagnostics must not block credential work. */ }
+      }
+    })();
   }
   private assertScope(scope: Context) {
     const current = this.options.context();
@@ -152,9 +220,9 @@ export class ApiCredentials {
     const scope = { ...this.options.context() };
     if (scope.mode !== "production")
       return { profileId, state: "unavailable", configured: false };
-    return this.runExclusive(async () => {
+    return this.runShared(async () => {
       return this.status(await this.lookup(profileId, scope), includeMaskedKey);
-    });
+    }, 'api-credential-status');
   }
   async writeApiCredential(input: unknown): Promise<CredentialStatus> {
     const { profileId, expectedRevision, secret } =
@@ -179,7 +247,7 @@ export class ApiCredentials {
       const saved=this.status(profile, true);
       if(!saved.configured)throw Error(saved.failureCode??'CREDENTIAL_READBACK_FAILED');
       return saved;
-    });
+    }, 'api-credential-write');
   }
   async clearApiCredential(input: unknown): Promise<CredentialStatus> {
     const { profileId, expectedRevision } =
@@ -202,14 +270,14 @@ export class ApiCredentials {
       this.options.vault.delete(this.binding(profile));
       await this.lookup(profileId, scope, expectedRevision);
       return this.status(profile);
-    });
+    }, 'api-credential-clear');
   }
   async checkApiConnection(input: unknown): Promise<ApiConnectionCheck> {
     const { profileId, expectedRevision } = credentialIdentitySchema.parse(input);
     const scope = { ...this.options.context() };
     if (scope.mode !== "production")
       throw Error(scope.mode === "simulation" ? "SIMULATION_CREDENTIALS_DISABLED" : "WORKSPACE_CHANGED");
-    return this.runExclusive(async () => {
+    return this.runShared(async () => {
       const profile = await this.lookup(profileId, scope, expectedRevision);
       if (!Object.hasOwn(connectionCheckEndpoints, profile.providerId)) throw Error("CONNECTION_CHECK_UNSUPPORTED");
       const providerId = profile.providerId as keyof typeof connectionCheckEndpoints;
@@ -236,7 +304,7 @@ export class ApiCredentials {
       else if (status === 429) state = "rate_limited";
       return { profileId, providerId, state, httpStatus: status, failureCode,
         checkedAt: new Date().toISOString(), scope: "authentication_only", paidGenerationRequested: false };
-    });
+    }, 'api-connection-check');
   }
   async readMusicModelEvidence(input:unknown):Promise<PlanModelEvidence>{
     return this.withMusicModelEvidence(input,async evidence=>evidence);
@@ -246,7 +314,7 @@ export class ApiCredentials {
   async withMusicModelEvidence<T>(input:unknown,callback:(evidence:PlanModelEvidence)=>Promise<T>):Promise<T>{
     const {profileId,expectedRevision}=credentialIdentitySchema.parse(input),scope={...this.options.context()};
     if(scope.mode!=='production')throw Error(scope.mode==='simulation'?'SIMULATION_CREDENTIALS_DISABLED':'WORKSPACE_CHANGED');
-    return this.runExclusive(async()=>{
+    return this.runShared(async()=>{
       const profile=await this.lookup(profileId,scope,expectedRevision);
       if(profile.providerId!=='yourmusic'||profile.kind!=='music')throw Error('PROVIDER_NOT_CONFIGURED');
       const request=this.options.connectionRequest;if(!request)throw Error('CONNECTION_CHECK_UNAVAILABLE');
@@ -270,13 +338,13 @@ export class ApiCredentials {
       const result=await callback(evidence);
       await this.lookup(profileId,scope,expectedRevision);
       return result;
-    });
+    }, 'music-model-evidence');
   }
   async withMusicAdapter<T>(input:unknown,callback:(adapter:YourMusicAdapter)=>Promise<T>,assertActive:()=>void=()=>{}):Promise<T>{
     assertActive();
     const {profileId,expectedRevision}=credentialIdentitySchema.parse(input),scope={...this.options.context()};
     if(scope.mode!=='production')throw Error('PRODUCTION_REQUIRED');
-    return this.runExclusive(async()=>{
+    return this.runShared(async()=>{
       assertActive();
       const profile=await this.lookup(profileId,scope,expectedRevision);
       if(profile.providerId!=='yourmusic'||profile.kind!=='music')throw Error('PROVIDER_NOT_CONFIGURED');
@@ -284,12 +352,12 @@ export class ApiCredentials {
       const guard=()=>{assertActive();this.assertScope(scope)};
       const adapter=new YourMusicAdapter({source:'external',request:input=>{guard();return request({...input,assertActive:guard})},credential:async()=>{guard();return this.options.vault.get(this.binding(profile))}});
       const result=await callback(adapter);this.assertScope(scope);return result;
-    });
+    }, 'music-provider-operation');
   }
   async withProviderTextAdapter<T>(input:unknown,callback:(adapter:ProviderTextAdapter)=>Promise<T>,assertActive:()=>void=()=>{}):Promise<T>{
     assertActive();const {profileId,expectedRevision}=credentialIdentitySchema.parse(input),scope={...this.options.context()};
     if(scope.mode!=='production')throw Error('PRODUCTION_REQUIRED');
-    return this.runExclusive(async()=>{
+    return this.runShared(async()=>{
       const profile=await this.lookup(profileId,scope,expectedRevision);
       if(profile.kind!=='text'||!['deepseek','doubao'].includes(profile.providerId)||!profile.modelId||!profile.textPricing)throw Error('TEXT_PROFILE_OR_PRICE_REQUIRED');
       if(!this.status(profile).configured)throw Error('CREDENTIAL_REQUIRED');
@@ -298,12 +366,12 @@ export class ApiCredentials {
       const adapter=new ProviderTextAdapter({providerId:profile.providerId as 'deepseek'|'doubao',profileId,profileRevision:expectedRevision,modelId:profile.modelId,
         request:input=>{guard();return request({...input,assertActive:guard})},assertActive:guard,credential:async()=>{guard();return this.options.vault.get(this.binding(profile))}});
       const result=await callback(adapter);guard();return result;
-    });
+    }, 'text-provider-operation');
   }
   async generatePlanCover(input:unknown,prompt:string,beforeSend:()=>Promise<void>,assertActive:()=>void,coverResolution?:number) {
     const {profileId,expectedRevision,modelId}=imageCredentialIdentitySchema.parse(input),scope={...this.options.context()};
     if(scope.mode!=='production')throw Error('PRODUCTION_REQUIRED');
-    return this.runExclusive(async()=>{
+    return this.runShared(async()=>{
       assertActive();
       const profile=await this.lookup(profileId,scope,expectedRevision);
       const model=modelId??profile.modelId;
@@ -344,7 +412,10 @@ export class ApiCredentials {
       const results=response.body?.data;
       if(zhipu){
         const url=zhipuDownloadUrl(Array.isArray(results)&&results.length===1?results[0]?.url:undefined);
-        const image=await request({method:'GET',url,binary:true,assertActive:guard});
+        const image=await request({method:'GET',url,binary:true,assertActive:guard}).catch(cause=>{
+          guard();
+          throw Error('IMAGE_DOWNLOAD_FAILED',{cause});
+        });
         guard();
         if(image.status!==200)throw Error('IMAGE_DOWNLOAD_FAILED');
         const bytes=image.body;
@@ -363,20 +434,20 @@ export class ApiCredentials {
       const bytes=Buffer.from(encoded,'base64');
       if(bytes.length>maxCoverBytes||bytes[0]!==0xff||bytes[1]!==0xd8)throw Error('IMAGE_RESPONSE_INVALID');
       return bytes;
-    });
+    }, 'image-provider-operation');
   }
   async withDeepSeekAdapter<T>(input:unknown,callback:(adapter:DeepSeekAdapter)=>Promise<T>,assertActive:()=>void=()=>{}):Promise<T>{
     assertActive();
     const {profileId,expectedRevision}=credentialIdentitySchema.parse(input),scope={...this.options.context()};
     if(scope.mode!=='production')throw Error('PRODUCTION_REQUIRED');
-    return this.runExclusive(async()=>{
+    return this.runShared(async()=>{
       assertActive();const profile=await this.lookup(profileId,scope,expectedRevision);
       if(profile.providerId!=='deepseek'||profile.kind!=='text')throw Error('PROVIDER_NOT_CONFIGURED');
       const request=this.options.textRequest;if(!request)throw Error('CONNECTION_CHECK_UNAVAILABLE');
       const guard=()=>{assertActive();this.assertScope(scope)};
       const adapter=new DeepSeekAdapter({request:input=>{guard();return request({...input,assertActive:guard})},credential:async()=>{guard();return this.options.vault.get(this.binding(profile))}});
       const result=await callback(adapter);guard();return result;
-    });
+    }, 'deepseek-provider-operation');
   }
 }
 

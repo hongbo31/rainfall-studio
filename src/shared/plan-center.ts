@@ -6,9 +6,11 @@ import { FlowMusicCreditPolicySchema } from './production-flow';
 import { DownloadArchiveFolderSchema } from './download-archive';
 import { fanqieDirectoryPreferencesSchema } from './fanqie-downloads';
 import { artistProfileSchema, storedSecondSingerSchema } from './local-artist';
+import { miguBatchLimit, MiguBatchLimitSchema, MiguUploadDirectorySchema, PublicationDownloadTargetSchema } from './migu';
 import { lyricRewriteLimit, LyricScoreSchema } from './lyric-writing';
-import { platformTargets } from './platform-config';
-import { isLocalPublicationWorkflow, PlanWorkflowGraphSchema, workflowPublicationPlatforms } from './plan-workflow-graph';
+import { PlatformTargetSchema, platformTargets } from './platform-config';
+import { DoubaoLyricOptionsSchema } from "./doubao-lyrics";
+import { isDoubaoLyricWorkflow, isLocalPublicationWorkflow, localPublicationPlatform, PlanWorkflowGraphSchema, workflowPublicationPlatforms } from './plan-workflow-graph';
 import { WorkflowBrowserMusicSchema, WorkflowPuleSchema } from './plan-workflow-fields';
 export { PlanWorkflowGraphSchema, connectedPlanWorkflowGraph, type PlanWorkflowGraph } from './plan-workflow-graph';
 
@@ -32,21 +34,35 @@ const workflowPublicationSchema = z.strictObject({
   accountKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   configurationHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   fanqieBatch: fanqieDirectoryPreferencesSchema.optional(),
-}).refine(target => target.platform === 'fanqie' ? !!target.accountKey === !!target.configurationHash :
-  !target.accountKey && !target.configurationHash && !target.fanqieBatch);
+  miguTemplateId: z.uuid().optional(),
+  miguUploadDirectory: MiguUploadDirectorySchema.optional(),
+  miguBatchLimit: MiguBatchLimitSchema.optional(),
+}).refine(target => {
+  const hasMiguOptions = target.miguUploadDirectory !== undefined || target.miguBatchLimit !== undefined;
+  if (target.platform === 'migu') {
+    return !target.accountKey && !target.configurationHash && !target.fanqieBatch &&
+      (!hasMiguOptions || !!target.miguTemplateId);
+  }
+  if (target.miguTemplateId || hasMiguOptions) return false;
+  return target.platform === 'fanqie' ? !!target.accountKey === !!target.configurationHash
+    : !target.accountKey && !target.configurationHash && !target.fanqieBatch;
+});
 export type PlanWorkflowPublicationTarget = z.infer<typeof workflowPublicationSchema>;
 const PlanWorkflowSchema = z.strictObject({
   accountId: id,
   platform: z.enum(platformTargets).optional(),
   graph: PlanWorkflowGraphSchema.optional(),
+  doubaoLyrics: DoubaoLyricOptionsSchema.optional(),
   pule: WorkflowPuleSchema.optional(),
   browserMusic: WorkflowBrowserMusicSchema.optional(),
   publications: z.array(workflowPublicationSchema).max(20).optional(),
+  downloadTarget: PublicationDownloadTargetSchema.optional(),
   mode: z.enum(['inspiration', 'musician']),
   inspiration: z.string().trim().max(16_000),
   maxRewrites: z.number().int().min(0).max(lyricRewriteLimit),
   targetScore: LyricScoreSchema.optional(),
 }).refine(v => v.mode === 'inspiration' ? !!v.inspiration : !v.inspiration, 'WORKFLOW_INSPIRATION_REQUIRED')
+  .refine(v => !!v.doubaoLyrics === isDoubaoLyricWorkflow(v.graph), 'DOUBAO_LYRIC_CONFIG_REQUIRED')
   .refine(v => !!v.graph || !!v.platform, 'WORKFLOW_PLATFORM_REQUIRED')
   .refine(v => !v.pule || v.graph?.nodes.includes('music:yourmusic'), 'WORKFLOW_PULE_NODE_REQUIRED')
   .refine(v => !v.browserMusic || !v.pule && v.graph?.nodes.includes('music:' + v.browserMusic.provider), 'WORKFLOW_MUSIC_NODE_REQUIRED')
@@ -58,7 +74,9 @@ const PlanWorkflowSnapshotSchema = z.strictObject({
   accountName: z.string().min(1),
   artist: artistProfileSchema,
   secondSinger: storedSecondSingerSchema.optional(),
-  template: z.strictObject({ id: z.uuid(), name: z.string(), revision }).nullable(),
+  template: z.strictObject({ id: z.uuid(), name: z.string(), revision, content: z.string().optional() }).nullable(),
+  downloadTemplateName: z.string().optional(),
+  downloadTemplateRevision: revision.optional(),
 });
 export const planGenerationCountLimit = 100;
 export const PlanGenerationCountSchema = z.number().int().min(1).max(planGenerationCountLimit);
@@ -85,11 +103,12 @@ export const PlanCenterPlanSchema = z.strictObject({
   legacy: z.strictObject({ kind:z.enum(['plans','dailyPlans','production-flow']),id,originalEnabled:z.boolean() }).optional(),
   needsConfiguration: z.array(z.string()).default([]), createdAt: stamp.optional(), updatedAt: stamp.optional(),
 }).superRefine((p,ctx)=>{
-  const localPublication=isLocalPublicationWorkflow(p.workflow?.graph);
+  const localPublication=localPublicationPlatform(p.workflow?.graph);
   const generates=p.outputs.lyrics||p.outputs.cover||p.outputs.music;
   if(localPublication){
     if(p.material.source!=='workflow'||generates||p.artistId||p.routing||p.routeSnapshot||p.workflowSnapshot||
-      p.workflow?.platform!=='fanqie'||p.workflow.publications?.[0]?.accountId!==p.workflow.accountId||
+      p.workflow?.platform!==localPublication||p.workflow.downloadTarget||p.workflow.publications?.[0]?.accountId!==p.workflow.accountId||
+      (localPublication==='migu'&&!p.workflow.publications?.[0]?.miguTemplateId)||
       p.authorization.text||p.authorization.music||p.text.consent||p.music.consent)
       ctx.addIssue({code:'custom',message:'PLAN_WORKFLOW_INVALID',path:['workflow']});
   } else {
@@ -143,7 +162,13 @@ export const PlanCenterCapabilitySchema = z.strictObject({available:z.boolean(),
 export const PlanCenterCapabilityNames = ['dot','text','cover','music','publication','albumCatalog','albumCreate','albumAppend'] as const;
 export type PlanCenterCapabilityName = typeof PlanCenterCapabilityNames[number];
 export type PlanCenterCapabilities = Record<PlanCenterCapabilityName,z.infer<typeof PlanCenterCapabilitySchema>>;
-export const PlanCenterRunRecordSchema = z.strictObject({id,planId:id,planRevision:revision,snapshot:PlanCenterPlanSchema,summaryHash:id,requestId:id,source:z.enum(['manual','debug','scheduled','directory','publication_task']),occurrenceKey:id.optional(),prepareContract:z.boolean().optional(),state:z.enum(['running','waiting','blocked','stopping','stopped','completed','failed']),stopRequested:z.boolean(),createdAt:stamp,updatedAt:stamp,reason:z.string().optional(),lastFailureReason:z.string().optional(),lastFailureAt:stamp.optional(),downloadFolders:z.array(DownloadArchiveFolderSchema).optional()});
+export const MiguPlanPublicationResultSchema = z.strictObject({
+  detail: z.string().trim().max(1000).optional(),
+  publishedCount: z.number().int().min(0).max(miguBatchLimit).optional(),
+  failedCount: z.number().int().min(0).max(miguBatchLimit).optional(),
+  diagnosticsPath: z.string().min(1).max(32767).optional(),
+});
+export const PlanCenterRunRecordSchema = z.strictObject({id,planId:id,planRevision:revision,snapshot:PlanCenterPlanSchema,summaryHash:id,requestId:id,source:z.enum(['manual','debug','scheduled','directory','publication_task']),occurrenceKey:id.optional(),prepareContract:z.boolean().optional(),state:z.enum(['running','waiting','blocked','stopping','stopped','completed','failed']),stopRequested:z.boolean(),createdAt:stamp,updatedAt:stamp,reason:z.string().optional(),reasonDetail:z.string().max(1000).optional(),lastFailureReason:z.string().optional(),lastFailureAt:stamp.optional(),downloadFolders:z.array(DownloadArchiveFolderSchema).optional(),miguPublication:MiguPlanPublicationResultSchema.optional()});
 export type PlanCenterRun = z.infer<typeof PlanCenterRunRecordSchema>;
 export const PlanCenterItemSchema = z.strictObject({id,runId:id,planId:id,ordinal:z.number().int().positive(),expectedExternalItemId:id,state:z.string(),reason:z.string().optional(),workId:id.optional(),selectedVersion:z.enum(['A','B']).optional(),materialFingerprint:id.optional(),versions:z.array(z.strictObject({version:z.enum(['A','B']),assetId:id.optional(),externalId:id.optional(),sha256:z.string().optional()})).max(2),material:record.optional(),materials:PlanCenterMaterialsSchema.omit({itemId:true}).optional(),createdAt:stamp,updatedAt:stamp});
 export type PlanCenterItem = z.infer<typeof PlanCenterItemSchema>;
@@ -168,6 +193,32 @@ export type PlanDashboardRow = {
   active?: PlanRunSummary;
   deleteBlocked: boolean;
   stopsOnDelete: boolean;
+};
+export const planDashboardPageSize = 50;
+export const planDashboardPageSizes = [10, planDashboardPageSize, 100, 500] as const;
+const planDashboardPageSizeSchema = z.literal(planDashboardPageSizes);
+export const PlanCenterListPreferencesSchema = z.strictObject({
+  platform: PlatformTargetSchema.nullable(),
+  pageSize: planDashboardPageSizeSchema,
+});
+export type PlanCenterListPreferences = z.infer<typeof PlanCenterListPreferencesSchema>;
+export const defaultPlanCenterListPreferences: PlanCenterListPreferences = { platform: null, pageSize: planDashboardPageSize };
+export const PlanCenterListPreferencesPatchSchema = PlanCenterListPreferencesSchema.partial().refine(
+  patch => patch.platform !== undefined || patch.pageSize !== undefined,
+);
+export const PlanDashboardPageRequestSchema = z.strictObject({
+  page: z.number().int().min(1).max(1_000_000),
+  query: z.string().max(200),
+  platform: PlatformTargetSchema.optional(),
+  pageSize: planDashboardPageSizeSchema.optional(),
+});
+export type PlanDashboardPageRequest = z.infer<typeof PlanDashboardPageRequestSchema>;
+export const PlanDashboardRequestSchema = z.union([z.strictObject({}), PlanDashboardPageRequestSchema]);
+export type PlanDashboardPage = {
+  rows: PlanDashboardRow[];
+  page: number;
+  pageSize: number;
+  total: number;
 };
 export type PlanCenterHistory = {
   runs: (PlanRunSummary & { count: number; completed: number; local: boolean })[];

@@ -4,8 +4,10 @@ import TmeDraftStudio from "../components/TmeDraftStudio";
 import TmeObservationReport from "../components/TmeObservationReport";
 import TmeAiPrepareWorkspace from "../components/TmeAiPrepareWorkspace";
 import HelpNote from "../components/HelpNote";
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { useStudio, PageHead, Badge, names, label, date } from "../context";
+import { useWork } from "../use-works";
+import { useCenterQuery } from "../use-center-query";
 export default function PublicationDiagnostics() {
   const [tmeView, setTmeView] = useState(false);
   const { data, call, go, exportArtifact, notify } = useStudio();
@@ -15,14 +17,26 @@ export default function PublicationDiagnostics() {
   const [observationAccount, setObservationAccount] = useState(
     tmeAccounts.length === 1 ? tmeAccounts[0].id : "",
   );
-  const batches = data.batches.filter((b: any) => b.kind !== "tme_uia");
-  const [active, setActive] = useState(batches.at(-1)?.id || ""),
+  const [active, setActive] = useState(""),
     [approval, setApproval] = useState(false),
     [confirmed, setConfirmed] = useState(false),
     [showExceptions, setShowExceptions] = useState(false),
     [manualUnit, setManualUnit] = useState<any>(null);
+  const loadDiagnostics = useCallback(
+    () => call("publicationDiagnostics.read", active ? { batchId: active } : {}, { refreshSnapshot: false }),
+    [call, active],
+  );
+  const diagnosticsQuery = useCenterQuery(
+    loadDiagnostics,
+    { key: `publication-diagnostics:${data.mode}:${data.revisionToken ?? ""}:${active}`, interval: 5000 },
+  );
+  const diagnostics = diagnosticsQuery.value ?? { batches: [], units: [], targets: [], exceptions: [], exceptionRuns: [], exceptionCount: 0, publicationPipelineJobs: [] };
+  const batches = diagnostics.batches;
+  useEffect(() => {
+    if (!active && batches.length) setActive(batches[0].id);
+  }, [active, batches]);
   const batch = batches.find((b: any) => b.id === active);
-  const units = data.units.filter(
+  const units = diagnostics.units.filter(
     (u: any) => u.kind !== "tme_uia" && u.batchId === active,
   );
   if (tmeView)
@@ -46,7 +60,7 @@ export default function PublicationDiagnostics() {
         action={
           <button onClick={() => setShowExceptions(!showExceptions)}>
             {showExceptions ? "返回批次" : "异常与待处理"}{" "}
-            <Badge>{data.exceptions.length}</Badge>
+            <Badge>{diagnostics.exceptionCount}</Badge>
           </button>
         }
       />
@@ -57,7 +71,7 @@ export default function PublicationDiagnostics() {
         音频发行与抖音视频投稿分别准备。
       </HelpNote>
       {showExceptions ? (
-        <ExceptionList />
+        <ExceptionList diagnostics={diagnostics} />
       ) : (
         <>
           <TmeAiPrepareWorkspace data={data} notify={notify} />
@@ -94,8 +108,7 @@ export default function PublicationDiagnostics() {
                   <p>
                     批次 {batch.id.slice(0, 8)} · {units.length} 次提交单元 ·{" "}
                     {
-                      data.targets.filter((t: any) => t.batchId === batch.id)
-                        .length
+                      diagnostics.targets.length
                     }{" "}
                     个目标
                   </p>
@@ -389,10 +402,9 @@ export default function PublicationDiagnostics() {
     </>
   );
 }
-function ExceptionList() {
-  const { data, call, notify, go } = useStudio();
+function ExceptionList({ diagnostics }: { diagnostics: any }) {
   const [filter, setFilter] = useState("all");
-  const list = data.exceptions.filter(
+  const list = diagnostics.exceptions.filter(
     (e: any) =>
       filter === "all" ||
       (filter === "unknown"
@@ -409,28 +421,36 @@ function ExceptionList() {
           <option value="rejected">审核驳回</option>
         </select>
       </div>
-      {list.map((e: any) => {
-        const entity =
-          e.kind === "unit"
-            ? data.units.find((u: any) => u.id === e.entityId)
-            : data.runs.find((r: any) => r.id === e.entityId);
-        const work = data.works.find((w: any) => w.id === entity?.workId);
-        return (
-          <article className="exception-card" key={e.id}>
+      {list.map((exception: any) => (
+        <ExceptionCard key={exception.id} exception={exception} diagnostics={diagnostics} />
+      ))}
+      {!list.length && <div className="empty">暂无此类异常。</div>}
+    </section>
+  );
+}
+
+function ExceptionCard({ exception, diagnostics }: { exception: any; diagnostics: any }) {
+  const { data, call, notify, go } = useStudio();
+  const entity = exception.kind === "unit"
+    ? diagnostics.units.find((unit: any) => unit.id === exception.entityId)
+    : (diagnostics.exceptionRuns ?? []).find((run: any) => run.id === exception.entityId);
+  const { work } = useWork(entity?.workId);
+  return (
+          <article className="exception-card" key={exception.id}>
             <div>
               <h3>
-                {work?.title || "任务"} <Badge>{label(e.code)}</Badge>
+                {work?.title || "任务"} <Badge>{label(exception.code)}</Badge>
               </h3>
               <p>
-                步骤：{entity?.step || entity?.state} · {date(e.at)} · 来源{" "}
-                {e.source}
+                步骤：{entity?.step || entity?.state} · {date(exception.at)} · 来源{" "}
+                {exception.source}
               </p>
               <p>
                 远端是否已提交：
                 <b>
-                  {e.remoteOutcome === "unknown"
+                  {exception.remoteOutcome === "unknown"
                     ? "未知，必须核对"
-                    : e.remoteOutcome === "submitted"
+                    : exception.remoteOutcome === "submitted"
                       ? "已提交"
                       : "未进行真实提交"}
                 </b>
@@ -447,7 +467,7 @@ function ExceptionList() {
                 </button>
               )}
               {entity?.state === "RETRY_WAIT" && (
-                <button onClick={() => call("exception.retry", { id: e.id })}>
+                <button onClick={() => call("exception.retry", { id: exception.id })}>
                   只重试失败步骤
                 </button>
               )}
@@ -463,14 +483,10 @@ function ExceptionList() {
                   核对，不重发
                 </button>
               )}
-              {e.code === "REVIEW_REJECTED" && (
+              {exception.code === "REVIEW_REJECTED" && (
                 <Badge>修订后重新预检，不作网络重试</Badge>
               )}
             </div>
           </article>
-        );
-      })}
-      {!list.length && <div className="empty">暂无此类异常。</div>}
-    </section>
   );
 }

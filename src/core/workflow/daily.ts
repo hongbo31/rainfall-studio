@@ -177,14 +177,10 @@ export class DailyScheduler {
             /* invalid skipped local date has no valid occurrence */
           }
         }
-        const existingToday = this.repo
-          .all("occurrences")
-          .filter(
-            (o) =>
-              o.planId === plan.id &&
-              o.budgetDate === today.toISODate() &&
-              o.runId,
-          ).length;
+        const existingToday = this.repo.occurrencesWithRunsForPlanDate(
+          plan.id,
+          today.toISODate()!,
+        ).length;
         const catchUpCount =
           plan.missedPolicy === "bounded_catch_up" &&
           plan.catchUpHours &&
@@ -202,12 +198,7 @@ export class DailyScheduler {
         for (const occurrence of due) {
           const occurrenceKey =
             plan.id + ":" + occurrence.intendedLocalDate + ":daily";
-          if (
-            this.repo
-              .all("occurrences")
-              .some((o) => o.occurrenceKey === occurrenceKey)
-          )
-            continue;
+          if (this.repo.occurrenceExists(occurrenceKey)) continue;
           const elapsed = now.getTime() - from.getTime(),
             lag = now.getTime() - new Date(occurrence.utc).getTime();
           const onTime = elapsed <= 90000 && lag <= 90000;
@@ -217,36 +208,18 @@ export class DailyScheduler {
             !(catchUpCount > dispatched && catchUpAllowed.includes(occurrence))
           )
             reason = "MISSED_POLICY_SKIP";
-          const pending = this.repo
-            .all("candidates")
-            .some(
-              (c) =>
-                !c.selectedAt &&
-                c.selectionDisposition !== "superseded" &&
-                (!plan.seriesId ||
-                  !c.draftId ||
-                  (this.repo.maybe("drafts", c.draftId)?.seriesBaseRevision ??
-                    0) >=
-                    (this.repo.maybe("seriesCheckpoints", plan.seriesId)
-                      ?.revision ?? 0)) &&
-                ["ready", "pending", "downloading", "download_failed"].includes(
-                  c.state,
-                ) &&
-                (c.planId === plan.id ||
-                  (plan.seriesId && c.seriesId === plan.seriesId)),
-            );
+          const checkpointRevision = plan.seriesId
+              ? this.repo.maybe("seriesCheckpoints", plan.seriesId)?.revision ?? 0
+              : 0,
+            pending = this.repo.candidatesPendingSelection(
+              plan.id,
+              plan.seriesId ?? null,
+              checkpointRevision,
+            ).length > 0;
           if (pending) reason = "PENDING_SELECTION";
-          if (
-            this.repo
-              .all("operations")
-              .some((o) => o.state === "unknown" || o.costState === "unknown")
-          )
+          if (this.repo.operationsWithUnsettledRisk().length > 0)
             reason = "PROVIDER_RISK_FROZEN";
-          if (
-            this.repo
-              .all("occurrences")
-              .some((o) => o.planId === plan.id && o.state === "running")
-          )
+          if (this.repo.hasRunningOccurrence(plan.id))
             reason = "ACTIVE_RUN";
           const record = {
             id: randomUUID(),

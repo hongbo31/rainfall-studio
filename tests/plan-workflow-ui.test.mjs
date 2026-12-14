@@ -98,6 +98,37 @@ test("center queries isolate selections and pause hidden polling", async t => {
   await expect.poll(async () => (await reads()).length).toBe(8);
 });
 
+test("center query hooks share same-key reads across mounted components", async t => {
+  const { outputFiles } = await build({
+    stdin: { resolveDir: project, loader: "tsx", contents: `
+      import React, { useCallback } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { useCenterQuery } from './src/renderer/use-center-query';
+      window.readCount = 0;
+      window.releaseRead = undefined;
+      function Panel({ label }) {
+        const load = useCallback(() => {
+          window.readCount++;
+          return new Promise(resolve => { window.releaseRead = () => resolve('shared value'); });
+        }, []);
+        const query = useCenterQuery(load, { key: 'shared-center-dashboard', interval: 0 });
+        return <p>{label}: {query.value ?? 'loading'}</p>;
+      }
+      createRoot(document.body).render(<><Panel label="one"/><Panel label="two"/></>);
+    ` }, bundle: true, write: false,
+  });
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent("<!doctype html><body></body>");
+  await page.addScriptTag({ content: outputFiles[0].text });
+  await expect.poll(() => page.evaluate(() => window.readCount)).toBe(1);
+  await page.evaluate(() => window.releaseRead());
+  await expect(page.getByText("one: shared value")).toBeVisible();
+  await expect(page.getByText("two: shared value")).toBeVisible();
+  assert.equal(await page.evaluate(() => window.readCount), 1);
+});
+
 test("the workflow editor exposes a count and a canvas", async () => {
   const { outputFiles } = await build({
     stdin: { resolveDir: project, loader: "tsx", contents: `
@@ -257,7 +288,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
       case "planCenter.dashboard": {
         calls.overview.push(method);
         await firstLoad.promise;
-        return ok(plans.map(plan => {
+        const rows = plans.map(plan => {
           const history = runs.filter(run => run.planId === plan.id).reverse();
           const standalone = history.filter(run => run.source !== "publication_task");
           return { plan: withCurrentArtist(plan), latest: standalone[0], active: standalone.find(run => !["completed", "stopped", "failed"].includes(run.state)),
@@ -265,7 +296,12 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
               run.state === "blocked" && stageAttempts.some(attempt => attempt.runId === run.id &&
                 ["dispatching", "waiting", "unknown"].includes(attempt.state) && !["music_assets", "cover", "materials"].includes(attempt.stage))),
             stopsOnDelete: history.some(run => run.state === "blocked") };
-        }));
+        }).filter(row => row.plan.title.toLocaleLowerCase().includes(String(input.query ?? "").toLocaleLowerCase()))
+          .sort((a, b) => Date.parse(b.plan.createdAt ?? "1970-01-01") - Date.parse(a.plan.createdAt ?? "1970-01-01"));
+        const pageSize = 50;
+        const total = rows.length;
+        const page = Math.min(Math.max(1, input.page ?? 1), Math.max(1, Math.ceil(total / pageSize)));
+        return ok({ rows: rows.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total });
       }
       case "planCenter.history": return ok({ runs: runs.filter(run => run.planId === input.id && run.source !== "publication_task").reverse()
         .map(run => ({ ...run, count: run.snapshot.count, completed: items.filter(item => item.runId === run.id && item.state === "completed").length,
@@ -286,17 +322,17 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
       case "planCenter.openFanqieDiagnostics":
         assert.deepEqual(input, { runId: "task-owned-run" });
         return ok(null);
-      case "publicationTasks.list": {
+      case "publicationTasks.page": {
         const references = plans.map(row => ({ id: row.id, title: row.title, revision: row.revision,
           artistName: withCurrentArtist(row).artistSnapshot?.name }));
         const linked = runs.find(run => run.id === "task-owned-run");
-        if (!linked) return ok({ tasks: [], plans: references });
+        if (!linked) return ok({ tasks: [], plans: references, total: 0, page: 1, pageSize: input.pageSize ?? 50 });
         const plan = plans.find(row => row.id === linked.planId);
-        if (!plan) return ok({ tasks: [], plans: references });
+        if (!plan) return ok({ tasks: [], plans: references, total: 0, page: 1, pageSize: input.pageSize ?? 50 });
         const planRef = { id: plan.id, title: plan.title, revision: plan.revision };
         const task = { id: "linked-task", title: "关联任务测试", revision: 1, enabled: true,
           execution: { kind: "manual" }, steps: [{ kind: "plans", planIds: [plan.id] }] };
-        return ok({ plans: references, tasks: [{ task,
+        return ok({ plans: [planRef], tasks: [{ task,
           run: { id: "linked-task-run", state: "waiting", detail: "执行计划 " + plan.title, startedAt: createdAt, plans: [planRef],
             linked: [{ id: linked.id, planId: plan.id, owned: true }] },
           planProgress: input.expandedTaskId ? [{ title: plan.title, planId: plan.id,
@@ -304,8 +340,10 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
             items: items.filter(item => item.runId === linked.id).map(item => ({
               ...item, stages: stageAttempts.filter(stage => stage.itemId === item.id),
             })) }] : undefined,
-        }] });
+        }], total: 1, page: 1, pageSize: input.pageSize ?? 50 });
       }
+      case "publicationTasks.plans": return ok(plans.map(row => ({ id: row.id, title: row.title, revision: row.revision,
+        artistName: withCurrentArtist(row).artistSnapshot?.name })));
       case "lyricWriting.read": {
         calls.lyricRead.push(input);
         if (stageAttempts[0]?.reason === "LYRIC_REVIEW_INVALID") return ok({ id: input.id, state: "blocked",
@@ -805,20 +843,20 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(palette.getByRole("button", { name: "网易云音乐", exact: true })).toBeDisabled();
   await dialog.getByLabel("名称", { exact: true }).fill("直连发布流程");
   const publishingPlatform = dialog.getByLabel("发布平台", { exact: true });
-  const artistPicker = dialog.getByLabel("艺人信息", { exact: true });
+  const artistPicker = dialog.getByLabel("风格模板", { exact: true });
   await publishingPlatform.selectOption("fanqie");
   await expect(artistPicker).toBeDisabled();
   const publishingAccount = dialog.getByLabel("发布账号", { exact: true });
   await expect(publishingAccount.locator("option")).toHaveText(["选择账号", fanqie.name, otherFanqie.name]);
   await publishingAccount.selectOption(fanqie.id);
-  await expect(artistPicker.locator("option")).toHaveText(["选择艺人", fanqieArtist.name, instrumental.name]);
+  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", fanqieArtist.name, instrumental.name]);
   await artistPicker.selectOption(fanqieArtist.id);
   await expect(dialog.getByText("1440 × 1440", { exact: true })).toBeVisible();
   await expect(dialog.getByText("民谣引擎", { exact: true })).toBeVisible();
   await expect(dialog.getByText("独家签约", { exact: true })).toBeVisible();
   await publishingAccount.selectOption(otherFanqie.id);
   await expect(artistPicker).toHaveValue("");
-  await expect(artistPicker.locator("option")).toHaveText(["选择艺人", otherArtist.name]);
+  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", otherArtist.name]);
   await publishingAccount.selectOption(fanqie.id);
   await artistPicker.selectOption(fanqieArtist.id);
   const missingPublicationInput = dialog.getByRole("status").filter({ hasText: "发布节点需要上游作品" });
@@ -860,7 +898,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const generation = dialog.getByRole("group", { name: "谱乐 AI节点配置" });
   await expect(generation.getByLabel("音乐 API")).toHaveCount(0);
   await generation.getByLabel("谱乐 AI 账号").selectOption(account.id);
-  await expect(generation.getByText("艺人资料", { exact: true })).toBeVisible();
+  await expect(generation.getByText("风格模板", { exact: true })).toBeVisible();
   await expect(generation.getByLabel("提供商 / 渠道", { exact: true })).toHaveValue("");
   await generation.getByLabel("提供商 / 渠道", { exact: true }).selectOption("doubao_image");
   await expect(generation.getByLabel("图像模型", { exact: true })).toHaveValue("");
@@ -872,7 +910,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await generation.getByLabel("音乐风格", { exact: true }).selectOption("style");
   await generation.getByLabel("歌词", { exact: true }).selectOption("alternateTitle");
   await artistPicker.selectOption(instrumental.id);
-  await expect(generation.getByRole("group", { name: "艺人资料", exact: true })).toContainText("纯音乐");
+  await expect(generation.getByRole("group", { name: "风格模板", exact: true })).toContainText("纯音乐");
   await expect(generation.getByLabel("歌词", { exact: true })).toHaveCount(0);
   await expect(titleMapping.locator("option")).toHaveText(["选择上游字段", "歌名一", "歌名二", "风格描述"]);
   await expect(titleMapping).toHaveValue("alternateTitle");
@@ -911,11 +949,11 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(editor.getByLabel("发布账号", { exact: true })).toHaveValue(fanqie.id);
   await editor.getByRole("button", { name: "配置谱乐 AI" }).click();
   await expect(editor.getByLabel("歌名", { exact: true })).toHaveValue("alternateTitle");
-  await expect(editor.getByRole("group", { name: "艺人资料", exact: true })).toContainText("纯音乐");
+  await expect(editor.getByRole("group", { name: "风格模板", exact: true })).toContainText("纯音乐");
   await expect(editor.getByLabel("歌词", { exact: true })).toHaveCount(0);
-  await editor.getByLabel("艺人信息", { exact: true }).selectOption(fanqieArtist.id);
+  await editor.getByLabel("风格模板", { exact: true }).selectOption(fanqieArtist.id);
   await expect(editor.getByLabel("歌词", { exact: true })).toHaveValue("alternateTitle");
-  await editor.getByLabel("艺人信息", { exact: true }).selectOption(instrumental.id);
+  await editor.getByLabel("风格模板", { exact: true }).selectOption(instrumental.id);
   await expect(editor.getByLabel("提供商 / 渠道", { exact: true })).toHaveValue("doubao_image");
   await expect(editor.getByLabel("图像模型", { exact: true })).toHaveValue("doubao-seedream-5-0-pro-260628");
   await editor.getByRole("button", { name: "配置汽水音乐" }).click();
@@ -969,7 +1007,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await canvas.getByRole("button", { name: "苏诺之音输入" }).click();
   await canvas.getByRole("button", { name: "配置苏诺之音" }).click();
   const suno = dialog.getByRole("group", { name: "苏诺之音节点配置" });
-  const inherited = suno.getByRole("group", { name: "艺人资料", exact: true });
+  const inherited = suno.getByRole("group", { name: "风格模板", exact: true });
   for (const field of ["甲歌手", "乙歌手", "清亮", "民谣引擎", "1440 × 1440"]) {
     await expect(inherited.getByText(field, { exact: true })).toBeVisible();
   }
@@ -1019,10 +1057,10 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
 
   await navigation.getByRole("button", { name: "账号管理", exact: true }).click();
   await page.getByRole("button", { name: `编辑 ${instrumental.name}`, exact: true }).click();
-  const artistEditor = page.getByRole("form", { name: `编辑艺人信息 · ${instrumental.name}` });
+  const artistEditor = page.getByRole("form", { name: `编辑风格模板 · ${instrumental.name}` });
   const updatedSinger = "账号管理刚保存的艺人";
   await artistEditor.getByRole("textbox", { name: "A 版歌手", exact: true }).fill(updatedSinger);
-  await artistEditor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await artistEditor.getByRole("button", { name: "保存风格模板", exact: true }).click();
   await expect(artistEditor).toHaveCount(0);
   await planCenter.click();
   await legacyRow.getByRole("button", { name: "详情", exact: true }).click();

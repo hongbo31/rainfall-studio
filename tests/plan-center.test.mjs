@@ -32,6 +32,30 @@ test('Beijing scheduled occurrence is stable, manual/debug isolated and count me
   assert.equal(rows.items.length,4); assert.equal(rows.plans[0].enabled,true);
   assert.equal(rows.runs[1].source,'scheduled'); assert.equal(rows.runs[1].snapshot.count,2);
 });
+test('plan dashboard serves bounded searchable pages and clamps the requested page', t => {
+  assert.deepEqual(w.validate('planCenter.dashboard', { page: 1, query: '计划' }), { page: 1, query: '计划' },
+    'the Main IPC contract accepts bounded page requests');
+  assert.deepEqual(w.validate('planCenter.dashboard', {}), {}, 'legacy callers may still request the full dashboard');
+  const x = setup(t);
+  for (let index = 1; index <= 123; index++) {
+    const id = randomUUID();
+    x.service.save({ plan: { ...x.plan, id, title: `分页${index <= 60 ? '北方' : '南方'} ${String(index).padStart(3, '0')}` }, expectedRevision: null });
+  }
+  const studio = { repo: x.repo, planCenterService: () => x.service };
+  const first = w.executePlanCenter(studio, 'planCenter.dashboard', { page: 1, query: '' });
+  const third = w.executePlanCenter(studio, 'planCenter.dashboard', { page: 3, query: '' });
+  assert.equal(first.total, 123);
+  assert.equal(first.rows.length, 50);
+  assert.equal(third.rows.length, 23);
+  assert.equal(third.page, 3);
+  const searched = w.executePlanCenter(studio, 'planCenter.dashboard', { page: 2, query: '南方' });
+  assert.equal(searched.total, 63);
+  assert.equal(searched.rows.length, 13);
+  assert.ok(searched.rows.every(row => row.plan.title.includes('南方')));
+  const clamped = w.executePlanCenter(studio, 'planCenter.dashboard', { page: 999, query: '南方' });
+  assert.equal(clamped.page, 2);
+  assert.equal(clamped.rows.length, 13);
+});
 test('an independent scheduled occurrence can start while a task owns another run of the same plan', t => {
   const x = setup(t), plan = x.save({ outputs: { lyrics: true, music: true, cover: false } });
   const { summaryHash } = x.service.preview({ id: plan.id });
@@ -53,13 +77,18 @@ test('checking and recording a stage do not load rows from other plan runs', t =
   const otherItem = rows.items.find(row => row.runId === other.id);
   x.service.claim({ runId: other.id, itemId: otherItem.id, stage: 'dot' });
 
-  const loadedRuns = new Set();
-  const settingsByPrefix = x.repo.settingsByPrefix.bind(x.repo);
-  t.mock.method(x.repo, 'settingsByPrefix', (...args) => {
-    const loaded = settingsByPrefix(...args);
-    if (['plan-center:run:', 'plan-center:item:', 'plan-center:stage:'].includes(args[0]))
-      for (const row of loaded) loadedRuns.add(row.value.runId ?? row.value.id);
-    return loaded;
+  const scopedReads = [];
+  const rowsByRunIds = x.repo.planCenterRowsByRunIds.bind(x.repo);
+  t.mock.method(x.repo, 'planCenterRowsByRunIds', (kind, runIds) => {
+    const rows = rowsByRunIds(kind, runIds);
+    scopedReads.push({ kind, runIds: [...runIds], rows });
+    return rows;
+  });
+  const stagesByRunItem = x.repo.planCenterStageRowsByRunItem.bind(x.repo);
+  t.mock.method(x.repo, 'planCenterStageRowsByRunItem', (runId, itemId) => {
+    const rows = stagesByRunItem(runId, itemId);
+    scopedReads.push({ kind: 'stage-item', runIds: [runId], rows });
+    return rows;
   });
 
   const attempt = x.service.claim({ runId: run.id, itemId: item.id, stage: 'dot' });
@@ -69,7 +98,68 @@ test('checking and recording a stage do not load rows from other plan runs', t =
     reason: 'fixture-pending', attemptId: attempt.id,
   });
   assert.equal(x.service.next({ runId: run.id, itemId: otherItem.id }), null);
-  assert.deepEqual([...loadedRuns], [run.id]);
+  assert.ok(scopedReads.length > 0, 'stage operations use run-scoped indexed repository reads');
+  assert.ok(scopedReads.every(read => read.runIds.every(runId => runId === run.id)),
+    'no indexed read requests rows from another run');
+  assert.ok(scopedReads.flatMap(read => read.rows).every(row =>
+    (row.value?.runId ?? row.runId ?? row.value?.createdByRunId) === run.id),
+    'scoped queries do not return records from another run');
+});
+test('scheduler snapshots scope history reads to active plan runs', async t => {
+  const x=setup(t,{capabilities:full});
+  const active=trigger(x,x.save({id:randomUUID()}));
+  const stopped=trigger(x,x.save({id:randomUUID()}));
+  x.service.stop({runId:stopped.id});
+  const insertTerminal=x.repo.db.prepare('INSERT INTO settings(id,data) VALUES(?,?)');
+  x.repo.transaction(()=>{for(let i=0;i<2000;i++){
+    const id=`plan-center:run:terminal-${String(i).padStart(4,'0')}`;
+    insertTerminal.run(id,JSON.stringify({id,value:{id:`terminal-${i}`,planId:active.planId,state:'completed',createdAt:'2025-01-01T00:00:00.000Z'}}));
+  }insertTerminal.run('plan-center:run:malformed','not-json');});
+  const latest={...active,id:randomUUID(),state:'completed',createdAt:'2026-10-18T00:01:00.000Z'};
+  x.repo.save('settings',{id:'plan-center:run:'+latest.id,value:latest});
+  const observed=[];
+  const settingsByPrefix=x.repo.settingsByPrefix.bind(x.repo);
+  t.mock.method(x.repo,'settingsByPrefix',(...args)=>{
+    const rows=settingsByPrefix(...args);
+    if(['plan-center:run:','plan-center:item:','plan-center:stage:','plan-center:publish:','plan-center:album:'].includes(args[0]))
+      observed.push({prefix:args[0],filter:args[1],rows:rows.length});
+    return rows;
+  });
+  let activeRunReads=0;
+  const activePlanCenterRuns=x.repo.activePlanCenterRuns.bind(x.repo);
+  t.mock.method(x.repo,'activePlanCenterRuns',()=>{activeRunReads++;return activePlanCenterRuns();});
+
+  const snapshot=x.service.schedulerSnapshot();
+
+  assert.deepEqual(snapshot.runs.map(run=>run.id),[active.id]);
+  assert.equal(activeRunReads,1);
+  assert.ok(snapshot.items.every(item=>item.runId===active.id));
+  x.repo.db.exec('DROP INDEX settings_active_plan_run_plan_idx');
+  x.repo.close();
+  const reopened=new w.Repository(x.filename);
+  t.after(()=>reopened.close());
+  await reopened.waitForDeferredIndexMigration();
+  const queryPlan=reopened.db.prepare(`EXPLAIN QUERY PLAN SELECT data FROM settings INDEXED BY settings_active_plan_run_plan_idx
+    WHERE id GLOB 'plan-center:run:*'
+      AND CASE WHEN json_valid(data) THEN json_extract(data, '$.value.state') END IN ('running','waiting','blocked','stopping')`).all();
+  assert.ok(queryPlan.some(row=>row.detail.includes('settings_active_plan_run_plan_idx')),JSON.stringify(queryPlan));
+  assert.equal(reopened.activePlanCenterRuns().length,1,'opening an existing database restores the additive scheduler index');
+  const dashboardRuns=reopened.planCenterDashboardRuns([active.planId]).map(row=>row.value.id);
+  assert.deepEqual(new Set(dashboardRuns),new Set([active.id,latest.id]),'dashboard reads latest plus active run, excluding old terminal history');
+  const dashboard=w.executePlanCenter({repo:reopened,planCenterService:()=>x.service},'planCenter.dashboard',{});
+  assert.equal(dashboard.find(row=>row.plan.id===active.planId)?.latest?.id,latest.id,
+    'the Plan Center dashboard uses the indexed latest-plus-active projection');
+  const latestPlan=reopened.db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM settings INDEXED BY settings_latest_plan_run_idx
+    WHERE id GLOB 'plan-center:run:*' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.planId') END=?
+    ORDER BY CASE WHEN json_valid(data) THEN json_extract(data,'$.value.createdAt') END DESC LIMIT 1`).all(active.planId);
+  const activePlan=reopened.db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM settings INDEXED BY settings_active_plan_run_plan_idx
+    WHERE id GLOB 'plan-center:run:*'
+      AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.state') END IN ('running','waiting','blocked','stopping')
+      AND CASE WHEN json_valid(data) THEN json_extract(data,'$.value.planId') END IN (SELECT value FROM json_each(?))`).all(JSON.stringify([active.planId]));
+  assert.ok(latestPlan.some(row=>row.detail.includes('settings_latest_plan_run_idx')),JSON.stringify(latestPlan));
+  assert.ok(activePlan.some(row=>row.detail.includes('settings_active_plan_run_plan_idx')),JSON.stringify(activePlan));
+  for(const entry of observed.filter(row=>row.prefix!=='plan-center:run:'))
+    assert.deepEqual(entry.filter.values,[active.id]);
 });
 test('weekly and once schedules use local Shanghai calendar and bounded latest catchup', t=> {
   const x=setup(t); x.save({schedule:{kind:'weekly',localTime:'09:00',weekdays:[1]}});

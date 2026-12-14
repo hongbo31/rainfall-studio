@@ -21,7 +21,9 @@ async function loadDirectoryForm(clock = performance) {
   const module = {exports: {}};
   const load = new Function('require', 'module', '__dirname', 'performance', result.outputFiles[0].text);
   load(createRequire(import.meta.url), module, path.dirname(entry), clock);
-  return module.exports.executeFanqieDirectoryForm;
+  return Object.assign(module.exports.executeFanqieDirectoryForm, {
+    failedTransferRetryControl: module.exports.failedTransferRetryControl,
+  });
 }
 
 const execute = await loadDirectoryForm();
@@ -333,6 +335,32 @@ test('directory upload replaces a draft rejected before its other fields are fil
   assert.deepEqual(await page.locator('.auth-rights-list .song-name').allTextContents(), [first.title]);
   assert.deepEqual(site.events.filter(event => ['file', 'delete', 'next', 'confirm'].includes(event.kind)).map(event => event.role ?? event.kind),
     ['audio', 'delete', 'audio', 'lyrics', 'cover', 'proof', 'next', 'confirm']);
+});
+
+test('directory upload targets the retry icon beside the failed file, not delete or another file', {timeout: 15_000}, async t => {
+  const {originalPage: page} = await setup(t);
+  await page.setContent(`<div id="audio"><span>上传完成</span><svg class="serial-fm-icon-general_reload music-batch-upload-file-action"></svg></div>
+    <div id="lyrics"><span>上传失败</span><div class="main-detail-action-ZPjhYY">
+      <svg class="serial-fm-icon-general_reload music-batch-upload-file-action"></svg>
+      <svg class="serial-fm-icon-general_delete music-batch-upload-file-action"></svg></div></div>`);
+  await page.evaluate(() => {
+    window.clicked = [];
+    for (const icon of document.querySelectorAll('svg')) icon.addEventListener('click', () => window.clicked.push(icon.classList[0]));
+  });
+  const {failedRows, controls} = execute.failedTransferRetryControl(page.locator('#lyrics'));
+  assert.equal(await failedRows.count(), 1);
+  assert.equal(await controls.count(), 1);
+  await controls.click();
+  assert.deepEqual(await page.evaluate(() => window.clicked), ['serial-fm-icon-general_reload']);
+});
+
+test('directory upload stops after three failed retries without submitting', {timeout: 30_000}, async t => {
+  for (const role of ['audio', 'lyrics']) await t.test(role, async t => {
+    const {context, first, site, callbacks} = await setup(t, {transferFailureAttempts: {[role]: 4}});
+    await assert.rejects(execute(context, [first], callbacks), /FANQIE_UPLOAD_RETRIES_EXHAUSTED/u);
+    assert.equal(site.events.filter(event => event.kind === 'retry' && event.role === role).length, 3);
+    assert.equal(site.events.some(event => ['wrong-delete', 'next', 'confirm'].includes(event.kind)), false);
+  });
 });
 
 test('directory audio accepts a verified receipt after the former two-minute deadline', {timeout: 30_000}, async t => {

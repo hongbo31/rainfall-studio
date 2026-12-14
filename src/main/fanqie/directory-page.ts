@@ -18,19 +18,40 @@ function creatorDocument(raw: string) {
   return url.origin === fanqieOrigin && url.pathname.startsWith('/creator/music/') && !url.username && !url.password;
 }
 
-export function fanqieAccountTab(context: BrowserContext) {
-  const page = context.pages().find(tab => !tab.isClosed() && creatorDocument(tab.url()));
+export function fanqieAccountTab(context: BrowserContext, preferredPage?:Page) {
+  if (preferredPage && (preferredPage.isClosed() || !creatorDocument(preferredPage.url())))
+    throw Error('FANQIE_IDENTITY_PAGE_REQUIRED');
+  const page = preferredPage ?? context.pages().find(tab => !tab.isClosed() && creatorDocument(tab.url()));
   if (!page) throw Error('FANQIE_IDENTITY_PAGE_REQUIRED');
   return page;
 }
 
-/** Reuse a safe starting page and leave any unfinished editor untouched. */
+/** Reuse a known safe page; if all existing pages are in another flow, open a separate window. */
 export async function fanqieDirectoryStartTab(context: BrowserContext) {
   const pages = context.pages().filter(tab => !tab.isClosed());
   const page = pages.find(tab => tab.url() === fanqieHomeUrl) ?? pages.find(tab => startUrls.has(tab.url()));
   if (page) return page;
   if (!pages.length) return context.newPage();
-  throw Error('FANQIE_DIRECTORY_TAB_NOT_READY');
+  // Do not navigate an in-progress upload or contract page. Open a clean window
+  // in the already-authenticated context so the existing work remains untouched.
+  return openFanqieDirectoryWindow(context);
+}
+
+/** Open an independent native browser window while retaining this account's session. */
+export async function openFanqieDirectoryWindow(context: BrowserContext): Promise<Page> {
+  const anchor = context.pages().find(tab => !tab.isClosed());
+  if (!anchor) return context.newPage();
+  const marker = 'about:blank#rainfall-fanqie-' + randomUUID();
+  const session = await context.newCDPSession(anchor);
+  try {
+    const [page] = await Promise.all([
+      context.waitForEvent('page', {predicate: opened => opened.url() === marker, timeout: 5_000}),
+      session.send('Target.createTarget', {url: marker, newWindow: true}),
+    ]);
+    return page;
+  } finally {
+    await session.detach().catch(() => undefined);
+  }
 }
 
 /** Read same-origin account information without another tab or navigating the editor. */

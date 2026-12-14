@@ -2,7 +2,7 @@ import {z} from 'zod';
 import type {Studio} from './studio';
 import {PlanAlbumService,type PlanAlbumOptions} from './plan-albums';
 import {validate} from '../shared/schemas';
-import {hasPlanAlbumAdapter,PlanAlbumOperationIdSchema,PlanAlbumTargetSchema} from '../shared/plan-albums';
+import {hasPlanAlbumAdapter,PlanAlbumOperationIdSchema,PlanAlbumTargetSchema,PlanAlbumStatusSchema} from '../shared/plan-albums';
 import {planPublicationMaterialFingerprint,planPublicationStatus,syncPlanPublications,planPublicationBindingEvidence} from './plan-center-publication';
 import {unifiedPublicationService} from './unified-publication-integration';
 import {digest} from './plan-center/storage';
@@ -18,7 +18,7 @@ export function executePlanAlbums(s:Studio,action:string,input:unknown={}){
  if(s.mode!=='production')throw Error('PRODUCTION_REQUIRED');
  const p=validate('planAlbums.'+action,input) as any,service=s.planAlbumService();
  if(['select','prepareCreate','prepareAppend'].includes(action)&&!hasPlanAlbumAdapter(p.platform))throw Error('PLATFORM_ALBUM_ADAPTER_NOT_IMPLEMENTED');
- if(action==='status'){const status=service.status();return{...status,operations:status.operations.map(publicOperation)}}
+ if(action==='status'){const status=service.status(p.runId);return{...status,operations:status.operations.map(publicOperation)}}
  if(action==='catalog'){try{return service.catalog(p)}catch(error){if(error instanceof Error&&error.message==='ALBUM_ACCOUNT_IDENTITY_REQUIRED')return null;throw error}}
  if(action==='select')return service.selectBinding(p);
  if(action==='prepareCreate')return publicOperation(service.prepareCreate(p));
@@ -42,7 +42,7 @@ export function executeInternalPlanAlbums(s:Studio,action:string,input:unknown={
  const service=s.planAlbumService();
  if(action==='scope')return service.scope(PlanAlbumTargetSchema.parse(input));
  if(action==='context'){
-  const p=PlanAlbumOperationIdSchema.parse(input),operation=service.status().operations.find(o=>o.id===p.operationId);if(!operation)throw Error('ALBUM_OPERATION_NOT_FOUND');
+  const p=PlanAlbumOperationIdSchema.parse(input),operation=service.operationById(p.operationId);if(!operation)throw Error('ALBUM_OPERATION_NOT_FOUND');
   const run=s.planCenterService().list().runs.find(r=>r.id===operation.runId);if(!run)throw Error('ALBUM_RUN_NOT_FOUND');
   const artist=s.repo.maybe('artists',run.snapshot.artistId);return{operation,run,artist:artist??null,artistName:String(artist?.name??''),binding:service.bindingForRun({runId:run.id,platform:operation.scope.platform,accountId:operation.scope.accountId})};
  }
@@ -52,7 +52,7 @@ export function executeInternalPlanAlbums(s:Studio,action:string,input:unknown={
  if(action==='record')return service.record(input as any);
  if(action==='reconcile')return service.reconcile(input as any);
  if(action==='activateAppend'||action==='appendResult'){
-  const {operationId}=PlanAlbumOperationIdSchema.parse(input),operation=service.status().operations.find(o=>o.id===operationId);if(!operation||operation.kind!=='append'||!operation.publicationTaskId||!operation.itemId)throw Error('ALBUM_APPEND_OPERATION_REQUIRED');
+  const {operationId}=PlanAlbumOperationIdSchema.parse(input),operation=service.operationById(operationId);if(!operation||operation.kind!=='append'||!operation.publicationTaskId||!operation.itemId)throw Error('ALBUM_APPEND_OPERATION_REQUIRED');
   if(action==='activateAppend'&&operation.state!=='dispatching')throw Error('ALBUM_APPEND_NOT_CLAIMED');
   if(action==='appendResult'&&!['dispatching','unknown','succeeded','failed'].includes(operation.state))throw Error('ALBUM_APPEND_NOT_CLAIMED');
   const rows=s.planCenterService().list(),run=rows.runs.find(r=>r.id===operation.runId),item=rows.items.find(i=>i.id===operation.itemId&&i.runId===operation.runId);
@@ -66,7 +66,8 @@ export function executeInternalPlanAlbums(s:Studio,action:string,input:unknown={
   let binding=service.bindingForRun({runId:run.id,platform:operation.scope.platform,accountId:operation.scope.accountId});
   // Expired catalog consent prevents new writes, but cannot discard an already claimed original receipt.
   if(!binding&&action==='appendResult'){
-   const original=service.status().bindings.find(b=>b.planId===operation.planId&&b.familyKey===operation.familyKey&&b.selectionHash===operation.selectionHash&&b.albumId===operation.albumId&&b.scope.accountFingerprint===operation.scope.accountFingerprint);
+   const original=service.bindingsBySelection({planId:operation.planId,familyKey:operation.familyKey,selectionHash:operation.selectionHash})
+    .find(b=>b.albumId===operation.albumId&&b.scope.accountFingerprint===operation.scope.accountFingerprint);
    if(original)binding={...original,id:operation.bindingId!,scope:operation.scope};
   }
   const link=planPublicationStatus(s).find(l=>l.runId===run.id&&l.itemId===item.id&&l.accountId===operation.scope.accountId&&l.platform===operation.scope.platform&&l.publicationTaskId===operation.publicationTaskId&&l.workId===item.workId);if(!link||link.albumBindingId!==operation.bindingId)throw Error('ALBUM_PUBLICATION_TASK_SCOPE');
@@ -83,6 +84,6 @@ export function executeInternalPlanAlbums(s:Studio,action:string,input:unknown={
   if(task.state==='reconcile_required')return{status:'unknown' as const,source,reason:task.reason??'ALBUM_APPEND_RECONCILE_REQUIRED'};
   return{status:'pending' as const,source,reason:task.reason??undefined};
  }
- if(action==='status'){z.strictObject({}).parse(input);return service.status()}
+ if(action==='status'){const p=PlanAlbumStatusSchema.parse(input);return service.status(p.runId)}
  throw Error('METHOD_NOT_ALLOWED');
 }

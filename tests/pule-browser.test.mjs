@@ -3,7 +3,7 @@ import filesystem from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,24 +14,190 @@ import { chromium } from "playwright-core";
 import sharp from "sharp";
 import { headlessChromiumOptions, launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
-const output = path.resolve("output/pule-browser-test/automation.cjs");
+const buildRoot = process.env.RAINFALL_BUILD_DIR ?? path.join(path.dirname(process.cwd()), `${path.basename(process.cwd())}-build`);
+const output = path.join(buildRoot, "pule-browser-test", "automation.cjs");
 await build({
   stdin: { resolveDir: process.cwd(), contents: [
-    'export { createPuleBrowserJobs, readPlanPuleWave } from "./src/main/pule-browser";',
+    'export { createPuleBrowserJobs, stagePlanPuleWave } from "./src/main/pule-browser";',
     'export { runPuleBrowser, readPuleBrowserReceipt } from "./src/main/pule-browser-page";',
+    'export { dismissPuleStartupPopups } from "./src/main/pule-session";',
+    'export { receivePuleWave } from "./src/main/pule-wav-transfer";',
     'export { PlatformBrowserSessions, accountBrowserDirectory } from "./src/main/browser-accounts";',
     'export { ApiCredentials } from "./src/main/api-credentials";',
     'export { puleCreateUrl } from "./src/shared/pule-browser";',
+    'export { PuleBrowserDiagnosticSchema } from "./src/shared/pule-browser";',
     'export { platformAccountLoginUrl, platformPageUrls } from "./src/shared/platform-directory";',
   ].join("\n") },
   outfile: output, bundle: true, platform: "node", format: "cjs", packages: "external",
 });
-const { createPuleBrowserJobs, readPlanPuleWave, runPuleBrowser, readPuleBrowserReceipt, puleCreateUrl, PlatformBrowserSessions, accountBrowserDirectory,
-  ApiCredentials, platformAccountLoginUrl, platformPageUrls }
+const { createPuleBrowserJobs, stagePlanPuleWave, receivePuleWave, runPuleBrowser, readPuleBrowserReceipt, puleCreateUrl, PlatformBrowserSessions, accountBrowserDirectory,
+  ApiCredentials, platformAccountLoginUrl, platformPageUrls, dismissPuleStartupPopups, PuleBrowserDiagnosticSchema }
   = createRequire(import.meta.url)(output);
 const html = await fs.readFile(new URL("./fixtures/pule-browser.html", import.meta.url), "utf8");
 const coverA = await sharp({ create: { width: 512, height: 512, channels: 3, background: "#51209c" } }).jpeg().toBuffer();
 const coverB = await sharp({ create: { width: 768, height: 768, channels: 3, background: "#226365" } }).webp().toBuffer();
+
+test("谱乐启动只关闭无 ARIA 的被动模态层，保护普通关闭按钮和协议/付费提示", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <button id="ordinary" aria-label="关闭">×</button>
+    <div id="promo" class="promo-modal" style="position:fixed;z-index:100;inset:10%;background:white">
+      <p>系统公告：新功能上线，了解更多内容。</p><button aria-label="关闭" onclick="promo.remove()">×</button>
+    </div>
+  `);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), true);
+  assert.equal(await page.locator("#promo").count(), 0);
+  assert.equal(await page.locator("#ordinary").count(), 1);
+
+  await page.setContent(`
+    <div id="terms" class="el-dialog" style="position:fixed;z-index:100;inset:10%;background:white">
+      <p>请先同意服务条款</p><button aria-label="关闭">×</button><button>同意并继续</button>
+    </div>
+  `);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), false);
+  assert.equal(await page.locator("#terms").count(), 1);
+
+  await page.setContent(`
+    <div id="payment" class="modal" style="position:fixed;z-index:100;inset:10%;background:white">
+      <p>确认支付 20 积分</p><button aria-label="关闭">×</button><button>确认支付</button>
+    </div>
+  `);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), false);
+  assert.equal(await page.locator("#payment").count(), 1);
+
+  await page.setContent(`
+    <dialog id="waveReady" open><header>下载 WAV 音频</header><p>文件已就绪</p>
+      <button aria-label="关闭" onclick="waveReady.remove()">×</button>
+      <button onclick="waveReady.dataset.downloaded='yes'">下载文件</button>
+    </dialog>
+  `);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), false);
+  assert.equal(await page.locator("#waveReady").count(), 1);
+  assert.equal(await page.locator("#waveReady").getAttribute("data-downloaded"), null);
+});
+
+test("Radix aria-hidden 弹窗栈按命中顺序逐层关闭后才允许会话检查", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const events = [];
+  await page.setContent(`
+    <div id="credit" role="dialog" aria-hidden="true" class="credit-modal"
+      style="position:fixed;z-index:1100;inset:15%;background:white;pointer-events:none">
+      <p>新用户登录即送积分</p>
+      <button aria-label="关闭" onclick="events.push('credit');document.getElementById('credit').style.display='none'">×</button>
+    </div>
+    <div id="top" role="dialog" aria-hidden="false" class="promo-modal"
+      style="position:fixed;z-index:1200;inset:5%;background:white">
+      <p>系统公告：新功能上线</p>
+      <button aria-label="关闭" onclick="events.push('top');document.getElementById('top').style.display='none';document.getElementById('credit').setAttribute('aria-hidden','false');document.getElementById('credit').style.pointerEvents='auto'">×</button>
+    </div>
+    <script>window.events = [];</script>
+  `);
+  await page.evaluate(() => { window.events = []; });
+  await dismissPuleStartupPopups(page, () => {} , 500);
+  events.push(...await page.evaluate(() => window.events));
+  events.push("session-check");
+  assert.deepEqual(events, ["top", "credit", "session-check"]);
+  assert.equal(await page.locator("#top").isVisible(), false);
+  assert.equal(await page.locator("#credit").isVisible(), false);
+});
+
+test("复现 body 指针锁下可见 aria-hidden 积分提示：记录命中遮罩并由 DOM click 逐层关闭", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <body data-scroll-locked="3" style="pointer-events:none">
+      <script>window.closedLayers=[]</script>
+      <div id="sign-in" role="dialog" aria-hidden="true" class="invisible pointer-events-none"
+        style="position:fixed;z-index:1010;visibility:hidden;pointer-events:none">
+        <h2>继续你的音乐创作</h2><button aria-label="关闭">×</button>
+      </div>
+      <div id="leave" role="dialog" aria-hidden="true"
+        style="position:fixed;z-index:1100;inset:30%;background:#fff;pointer-events:none">
+        <h2 class="sr-only">新用户登录即送积分</h2><p class="sr-only">登录领取积分</p>
+        <img alt="新用户登录即送积分">
+        <button onclick="closedLayers.push('login')">登录领取积分</button>
+        <button onclick="closedLayers.push('leave');document.getElementById('leave').style.display='none'">关闭</button>
+      </div>
+      <div id="announcement-backdrop" aria-hidden="true"
+        style="position:fixed;z-index:50;inset:0;background:#0008;pointer-events:auto"></div>
+      <div id="announcement" role="dialog" aria-hidden="false"
+        style="position:fixed;z-index:50;inset:5%;background:#222;color:white;pointer-events:auto">
+        <h2>谱乐 AI 上线 Nano Banana 3</h2>
+        <button aria-label="关闭" onclick="closedLayers.push('announcement');document.getElementById('announcement').remove()">×</button>
+      </div>
+    </body>
+  `);
+  const trace = [];
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500, true, event => trace.push(event)), true);
+  const hiddenSignIn = trace.find(event => event.event === "popup_scan" && event.popupKind === "sign_in" &&
+    event.code === "PULE_POPUP_NOT_VISIBLE");
+  assert.equal(hiddenSignIn?.popupVisibility, "visibility_hidden");
+  const leaveScan = trace.find(event => event.event === "popup_scan" && event.popupKind === "leave_prompt" &&
+    event.code === "PULE_POPUP_CANDIDATE_READY");
+  assert.ok(leaveScan, "the visually rendered leave prompt should be eligible despite aria-hidden and pointer locks");
+  assert.equal(leaveScan.popupVisibility, "visible");
+  assert.equal(leaveScan.popupAriaHidden, true);
+  assert.equal(leaveScan.popupPointerEvents, "none");
+  assert.equal(leaveScan.bodyPointerEvents, "none");
+  assert.equal(leaveScan.popupCloseCount, 1);
+  assert.notEqual(leaveScan.popupHitTarget, "close_button");
+  assert.ok(trace.some(event => event.code === "PULE_POPUP_DOM_CLICK_DISPATCHED" && event.interaction === "dom_click"));
+  assert.deepEqual(trace.filter(event => event.code === "PULE_POPUP_DISMISSED").map(event => event.popupKind),
+    ["leave_prompt", "announcement"]);
+  for (const event of trace) {
+    const parsed = PuleBrowserDiagnosticSchema.safeParse({ at: new Date().toISOString(), step: "opening", control: "popup", ...event });
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  }
+  assert.deepEqual(await page.evaluate(() => window.closedLayers), ["leave", "announcement"]);
+});
+
+test("从已知提示文案向上识别无语义容器，并且不点击普通页面关闭符号", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <button id="ordinary" aria-label="关闭">×</button>
+    <div id="wrapper" style="position:fixed;z-index:1300;inset:0;background:#0008">
+      <div id="popup" style="position:absolute;left:15%;top:15%;width:70%;height:70%;background:white">
+        <p>你真的要离开吗？</p><button aria-label="关闭" onclick="document.getElementById('wrapper').style.display='none'">关闭</button>
+      </div>
+    </div>
+  `);
+  assert.equal(await page.getByText(/你真的要离开吗/u).count(), 1);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), true);
+  assert.equal(await page.locator("#wrapper").isVisible(), false);
+  assert.equal(await page.locator("#ordinary").isVisible(), true);
+});
+
+test("按截图中的离开挽留弹窗、HappyWan 公告顺序逐层关闭再检查登录态", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <script>window.closedLayers = [];</script>
+    <div id="happywan" style="position:fixed;z-index:1000;inset:5%;background:#111e">
+      <h1>HappyWan 上线｜单次最长 45 秒，图片、视频、音频都能一起参考</h1>
+      <button aria-label="关闭" onclick="closedLayers.push('happywan');document.getElementById('happywan').remove()">×</button>
+    </div>
+    <div id="leave" style="position:fixed;z-index:1100;inset:30%;background:#fff">
+      <strong>你真的要离开吗？</strong>
+      <button onclick="closedLayers.push('login-action')">登录领取积分</button>
+      <button onclick="closedLayers.push('leave');document.getElementById('leave').remove()">关闭</button>
+    </div>
+    <aside><button aria-haspopup="dialog" aria-label="素素 · 更多">账号</button></aside>
+  `);
+  const dismissed = await dismissPuleStartupPopups(page, () => {}, 500);
+  assert.equal(dismissed, true);
+  assert.equal(await page.locator("#leave").count(), 0);
+  assert.equal(await page.locator("#happywan").count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.closedLayers), ["leave", "happywan"]);
+  assert.equal(await page.locator('aside button[aria-haspopup="dialog"]').count(), 1);
+});
 
 test("谱乐执行记录读取最近状态窗口之外的已保存任务", async t => {
   const temp = await fs.realpath(os.tmpdir());
@@ -76,8 +242,8 @@ function wave(note) {
   return data;
 }
 
-async function waitFor(read, description) {
-  const deadline = Date.now() + 12_000;
+async function waitFor(read, description, timeout = 12_000) {
+  const deadline = Date.now() + timeout;
   do {
     const value = read();
     if (value) return value;
@@ -87,7 +253,8 @@ async function waitFor(read, description) {
 }
 
 async function fixture(t, browser, options = {}) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "rainfall-pule-"));
+  const temp = await fs.realpath(os.tmpdir());
+  const root = await fs.mkdtemp(path.join(temp, "rainfall-pule-"));
   const audioPath = path.join(root, "cover.wav");
   const downloadRoot = path.join(root, "configured-downloads");
   const singers = { A: "陈白狐", B: "小川" };
@@ -189,10 +356,13 @@ async function fixture(t, browser, options = {}) {
       return { accountName: "谱乐测试账号", gender: options.scopeGender ?? "female",
         timbre: options.missingVoice ? "未配置的音色" : "小川",
         archiveRoot: options.noDownloadDirectory ? null : downloadRoot, archiveFolderNames, singers,
+        archiveFolderParts: options.archiveFolderParts, archiveAttribution: options.archiveAttribution, songType: options.songType,
         coverProfile: options.noCoverProfile ? null : { ...coverProfile, ...(coverImage && { modelId: coverImage.modelId }) },
         coverResolution: options.coverResolution };
     },
     credentials,
+    recordStructuredLyrics: options.recordStructuredLyrics,
+    recordFanqieAudio: options.recordFanqieAudio,
     withPage: async (accountId, signal, run) => {
       opened++;
       const taskPage = await context.newPage();
@@ -227,7 +397,7 @@ async function fixture(t, browser, options = {}) {
   t.after(async () => {
     await jobs.close();
     await context.close();
-    assert.equal(path.dirname(root), path.resolve(os.tmpdir()));
+    assert.equal(path.dirname(root), temp);
     await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
   });
   const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(),
@@ -258,6 +428,116 @@ async function fixture(t, browser, options = {}) {
     changeWorkspace() { workspace++; },
   };
 }
+
+test("谱乐直启把两版纯音乐保存到番茄账号下的同一歌手目录", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const archivedAudio = [];
+  const archiveAttribution = { accountId: randomUUID(), artistId: randomUUID(), promptEngine: "运行时提示词" };
+  const parts = ["番茄音乐", "素素", "陈白狐"];
+  const f = await fixture(t, browser, { archiveFolderParts: { A: parts, B: parts }, archiveAttribution,
+    recordFanqieAudio: async recording => { archivedAudio.push(recording); } });
+  await f.jobs.start({ ...f.input, lyrics: "", alternateTitle: "夜灯", instrumental: true });
+  const completed = await f.wait("completed");
+  const directory = path.join(f.downloadRoot, ...parts);
+  assert.deepEqual(completed.files.map(file => file.path), [
+    path.join(directory, "雨夜未归人.wav"), path.join(directory, "夜灯.wav"),
+  ]);
+  assert.deepEqual(archivedAudio, completed.files.map(file => ({ ...archiveAttribution, audioFile: file.path })));
+  assert.ok(completed.files.every(file => path.dirname(file.cover.path) === directory && path.dirname(file.lyrics.path) === directory));
+});
+
+test("谱乐直启按咪咕模板分开保存两版录音，并拦截已变动的曲目类型", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const parents = ["咪咕音乐", "发布账号", "纯音乐模板"];
+  const archiveFolderParts = { A: [...parents, "第一版目录"], B: [...parents, "第二版目录"] };
+  const f = await fixture(t, browser, { songType: "instrumental", archiveFolderParts });
+  const publication = { platform: "migu", accountId: randomUUID(), templateId: randomUUID() };
+  await assert.rejects(f.jobs.start({ ...f.input, publication }), /MIGU_TEMPLATE_CHANGED/);
+  assert.equal(f.opened, 0);
+  await f.jobs.start({ ...f.input, publication, instrumental: true, lyrics: "", alternateTitle: "夜灯" });
+  const completed = await f.wait("completed");
+  assert.deepEqual(completed.files.map(file => file.path), [
+    path.join(f.downloadRoot, ...archiveFolderParts.A, "雨夜未归人.wav"),
+    path.join(f.downloadRoot, ...archiveFolderParts.B, "夜灯.wav"),
+  ]);
+  assert.ok(completed.files.every(file => path.dirname(file.cover.path) === path.dirname(file.path)));
+  for (const file of completed.files) {
+    assert.equal(file.lyrics, undefined);
+    await assert.rejects(fs.stat(file.path.replace(/\.wav$/u, ".txt")), { code: "ENOENT" });
+  }
+});
+
+for (const instrumental of [false, true]) {
+  test(`谱乐直启结构歌词 ${instrumental ? "instrumental" : "vocal"}`, async t => {
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const evidence = [];
+    const f = await fixture(t, browser, { noGenerationPrice: true, pairPromptDelay: 220,
+      recordStructuredLyrics: async row => { evidence.push(row); } });
+    const lyrics = "[Verse 1 | 慢板 | 中阮 | 弱]\n歌词~‿∧\n\n[Interlude · 过门]\n（收声）\n> 还有一行...";
+    const request = { ...f.input, title: "《雨夜未归人》", alternateTitle: "《夜灯》", style: "复古民谣，木吉他",
+      lyrics: lyrics.replaceAll("\n", "\r\n"), instrumental };
+    await f.jobs.start(request);
+    await f.jobs.start(request);
+    await waitFor(() => {
+      const job = f.jobs.status()[0];
+      assert.ok(["running", "completed"].includes(job.status), JSON.stringify({ job, events: f.events }));
+      return f.events.some(event => event.startsWith("generate:"));
+    }, "fixture generation click").catch(error => {
+      assert.fail(error.message + ": " + JSON.stringify({ job: f.jobs.status()[0], events: f.events }));
+    });
+    const sent = instrumental ? "" : lyrics;
+    assert.deepEqual(f.events.filter(event => event.startsWith("generate:")), [
+      `generate:雨夜未归人|${sent}|复古民谣 木吉他|${instrumental ? "instrumental" : "vocal"}`,
+    ]);
+    const completed = await f.wait("completed");
+    assert.equal(f.opened, 1);
+    assert.deepEqual(completed.chargeAttempts, [{ kind: "generation" }]);
+    assert.equal(f.events.filter(event => event === "make-click").length, 1);
+    assert.equal(f.events.filter(event => event === "pair-confirmed").length, 1);
+    assert.deepEqual(completed.files.map(file => file.name), ["雨夜未归人.wav", "夜灯.wav"]);
+    const archived = Buffer.from(instrumental ? "复古民谣 木吉他" : request.lyrics, "utf8");
+    assert.deepEqual(await Promise.all(completed.files.map(file => fs.readFile(file.lyrics.path))), [archived, archived]);
+    if (instrumental) assert.deepEqual(evidence, []);
+  });
+}
+
+test("谱乐直启结构歌词避开旧同名 TXT 和封面并记录两版归档", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const evidence = [];
+  const f = await fixture(t, browser, { recordStructuredLyrics: async row => { evidence.push(row); } });
+  const folder = path.join(f.downloadRoot, f.archiveFolderNames.A);
+  await fs.mkdir(folder);
+  const original = path.join(folder, f.input.title);
+  const oldLyrics = "这是旧录音遗留的歌词";
+  const oldCover = await sharp({ create: { width: 512, height: 512, channels: 3, background: "#5a1177" } }).png().toBuffer();
+  await fs.writeFile(original + ".txt", oldLyrics);
+  await fs.writeFile(original + ".png", oldCover);
+  const lyrics = "[Verse 1 | 慢板]\n为新录音保留结构";
+
+  await f.jobs.start({ ...f.input, alternateTitle: "新录音乙", lyrics });
+  const completed = await f.wait("completed");
+  assert.deepEqual(completed.files.map(file => file.version), ["A", "B"]);
+  assert.equal(path.dirname(completed.files[0].path), folder);
+  assert.notEqual(completed.files[0].path, original + ".wav");
+  await assert.rejects(fs.stat(original + ".wav"), { code: "ENOENT" });
+  assert.equal(await fs.readFile(original + ".txt", "utf8"), oldLyrics);
+  assert.deepEqual(await fs.readFile(original + ".png"), oldCover);
+
+  const sha256 = async file => createHash("sha256").update(await fs.readFile(file)).digest("hex");
+  const actualFiles = await Promise.all(completed.files.map(async file => {
+    const stem = file.path.slice(0, -".wav".length);
+    assert.equal(file.lyrics.path, stem + ".txt");
+    assert.equal(file.cover.path, stem + ".png");
+    assert.equal(await fs.readFile(file.lyrics.path, "utf8"), lyrics);
+    return { audioFile: file.path, lyricsFile: file.lyrics.path,
+      audioSha256: await sha256(file.path), lyricsSha256: await sha256(file.lyrics.path) };
+  }));
+  assert.deepEqual(evidence, actualFiles);
+});
 
 test("谱乐新版制作表单填写标题、保留正确声线并完成一轮", async t => {
   const browser = await launchHeadlessChromium(chromium);
@@ -290,6 +570,25 @@ test("谱乐第一首的下载弹窗自行关闭后继续保存第二首", async
   ]);
   assert.deepEqual(fixtureRun.requests, ["/fixture-new-a.wav", "/fixture-new-b.wav"]);
   assert.ok(fixtureRun.events.includes("download-dialog-dismissed:new-a"));
+});
+
+test("谱乐新版歌曲行嵌套更多按钮仍按身份改名并顺序下载两首 WAV", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const f = await fixture(t, browser, { currentSongControls: true, oldSameTitle: true, renameReorders: true });
+  await f.jobs.start({ ...f.input, alternateTitle: "夜灯" });
+  const result = await waitFor(() => {
+    const job = f.jobs.status()[0];
+    if (job?.status === "completed") return job;
+    if (job && !["running", "awaiting_confirmation"].includes(job.status))
+      assert.fail(JSON.stringify({ job, events: f.events }));
+  }, "current-page song flow", 45_000);
+  assert.deepEqual(result.files.map(file => [file.version, file.songId, file.name]), [
+    ["A", "new-a", "雨夜未归人.wav"], ["B", "new-b", "夜灯.wav"],
+  ]);
+  assert.deepEqual(f.requests, ["/fixture-new-a.wav", "/fixture-new-b.wav"]);
+  assert.ok(f.events.indexOf("more:new-b") < f.events.indexOf("name-applied:new-b:夜灯"));
+  assert.ok(f.events.indexOf("download-file:new-a") < f.events.indexOf("download-file:new-b"));
 });
 
 test("谱乐最多重新下载原歌曲三次并保留已保存的版本", async t => {
@@ -442,43 +741,96 @@ test("谱乐拒绝 WAV 下载额度时保留原回执并停止自动重试", asy
   assert.deepEqual(f.requests, []);
 });
 
-test("任务中心 WAV 导入使用谱乐浏览器的 80 MiB 上限", async t => {
+test("谱乐内嵌播放响应按块写入原始 WAV", async t => {
+  const parent = await fs.realpath(os.tmpdir());
+  const root = await fs.mkdtemp(path.join(parent, "rainfall-inline-wave-"));
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(async () => {
+    await browser.close();
+    assert.equal(path.dirname(await fs.realpath(root)), parent);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const context = await browser.newContext({ acceptDownloads: true });
+  const page = await context.newPage();
+  const origin = new URL(puleCreateUrl).origin;
+  const media = "https://storage.googleapis.com/fixture-original.wav";
+  const pcm = Buffer.alloc(2 * 1024 * 1024 + 48, 0x5a);
+  wave(100).copy(pcm);
+  pcm.writeUInt32LE(pcm.length - 8, 4);
+  pcm.writeUInt32LE(pcm.length - 44, 40);
+  await context.route("**/*", route => {
+    const request = route.request();
+    if (request.url() === puleCreateUrl) return route.fulfill({ contentType: "text/html", body: "<html></html>" });
+    if (request.method() === "POST" && request.url() === origin + "/api/music/v2/wav/make")
+      return route.fulfill({ json: { code: 200, data: media } });
+    if (request.url() === media) return route.fulfill({ contentType: "audio/wav", body: pcm });
+    return route.abort();
+  });
+  await page.goto(puleCreateUrl);
+  const target = path.join(root, "original.wav");
+  let proof;
+  await receivePuleWave(page, {
+    songId: "original-a", preparedSongId: "original-a", deadline: performance.now() + 10_000, poll: 20,
+    guard: () => {}, receiving: () => {},
+    click: () => page.evaluate(async () => {
+      const response = await fetch("/api/music/v2/wav/make", { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ songId: "original-a" }) });
+      const { data } = await response.json();
+      window.open(data, "_blank");
+    }),
+    async save(file) { proof = await stagePlanPuleWave(file, target, () => {}); },
+  });
+  assert.deepEqual(proof, { bytes: pcm.length, sha256: createHash("sha256").update(pcm).digest("hex") });
+  assert.deepEqual(await fs.readFile(target), pcm);
+  assert.deepEqual(await fs.readdir(root), ["original.wav"]);
+});
+
+test("任务中心原始 WAV 以文件方式接收到 250 MB", async t => {
   const parent = await fs.realpath(os.tmpdir());
   const root = await fs.mkdtemp(path.join(parent, "rainfall-plan-wave-size-"));
   t.after(async () => {
     assert.equal(path.dirname(await fs.realpath(root)), parent);
     await fs.rm(root, { recursive: true, force: true });
   });
-  const readWave = (size, guard) => readPlanPuleWave({
+  const stageWave = (size, target, guard) => stagePlanPuleWave({
     async saveAs(file) {
       const prefix = wave(100);
-      prefix.writeUInt32LE(size - 8, 4);
+      const riffEnd = size - size % 2;
+      prefix.writeUInt32LE(riffEnd - 8, 4);
       prefix.writeUInt16LE(2, 22);
       prefix.writeUInt32LE(48_000, 24);
       prefix.writeUInt32LE(192_000, 28);
       prefix.writeUInt16LE(4, 32);
-      prefix.writeUInt32LE(size - 44, 40);
+      prefix.writeUInt32LE(riffEnd - 44, 40);
       await fs.writeFile(file, prefix, { flag: "wx" });
       await fs.truncate(file, size);
     },
-  }, root, guard);
+  }, target, guard);
 
-  await t.test("接受超过 50 MiB 的 275 秒立体声 WAV", async () => {
-    const size = 44 + 275 * 192_000;
-    const bytes = await readWave(size, async () => {});
-    assert.equal(bytes.length, size);
-    assert.equal(bytes.readInt16LE(44), 100);
+  const accepted = path.join(root, "accepted.wav");
+  await t.test("接收正好 250,000,000 字节的 WAV 并核对内容哈希", async () => {
+    const size = 250_000_000;
+    const proof = await stageWave(size, accepted, async () => {});
+    assert.equal((await fs.stat(accepted)).size, size);
+    const hash = createHash("sha256");
+    for await (const chunk of filesystem.createReadStream(accepted)) hash.update(chunk);
+    assert.deepEqual(proof, { bytes: size, sha256: hash.digest("hex") });
+    const file = await fs.open(accepted, "r");
+    try {
+      const prefix = Buffer.alloc(46);
+      await file.read(prefix);
+      assert.equal(prefix.readInt16LE(44), 100);
+    } finally { await file.close(); }
   });
 
-  await t.test("拒绝超过 80 MiB 的 WAV", async () => {
-    await assert.rejects(readWave(80 * 1024 * 1024 + 4, () => assert.fail("超限 WAV 不应进入导入")), {
-      message: "PULE_AUDIO_SIZE",
-    });
+  await t.test("拒绝比 250 MB 多一字节的 WAV 并清理临时文件", async () => {
+    await assert.rejects(stageWave(250_000_001, path.join(root, "rejected.wav"),
+      () => assert.fail("超限 WAV 不应进入导入")), { message: "MUSIC_DOWNLOAD_SIZE_LIMIT" });
+    assert.deepEqual(await fs.readdir(root), ["accepted.wav"]);
   });
-  assert.deepEqual(await fs.readdir(root), []);
 });
 
-test("a stalled WAV transfer times out after ten minutes even if cancellation never settles", async t => {
+test("a stalled WAV transfer times out after twenty minutes even if cancellation never settles", async t => {
   const parent = await fs.realpath(os.tmpdir());
   const root = await fs.mkdtemp(path.join(parent, "rainfall-pule-transfer-"));
   t.after(async () => {
@@ -487,13 +839,13 @@ test("a stalled WAV transfer times out after ten minutes even if cancellation ne
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let temporary, finish, cancelled = 0;
-  const transfer = readPlanPuleWave({
+  const transfer = stagePlanPuleWave({
     saveAs: file => { temporary = file; return new Promise(resolve => { finish = resolve; }); },
     cancel: () => { cancelled++; return new Promise(() => {}); },
-  }, root, () => assert.fail("a timed out transfer cannot be imported"));
+  }, path.join(root, "expired.wav"), () => assert.fail("a timed out transfer cannot be imported"));
   const outcome = transfer.then(() => "saved", error => error.message);
   await Promise.resolve();
-  t.mock.timers.tick(10 * 60_000 - 1);
+  t.mock.timers.tick(20 * 60_000 - 1);
   await Promise.resolve();
   assert.equal(cancelled, 0);
   t.mock.timers.tick(1);
@@ -644,6 +996,7 @@ test("谱乐 AI Playwright control and task recovery", async t => {
   await t.test("retries each WAV and generates its cover before moving to the next singer directory", async t => {
     const f = await fixture(t, browser, {
       oldSameTitle: true, renameReorders: true, keepFirstDownloadDialog: true, coverResolution: 1440, strictCoverRequest: true,
+      currentSongControls: true,
       wavRetries: { "new-a": 1, "new-b": 3 },
     });
     const lyrics = "雨声一阵\n" + "窗前还亮着一盏灯，等你回来。\n".repeat(72).trimEnd();
@@ -1040,7 +1393,8 @@ test("谱乐 uses the selected publishing account and artist independently of it
   await build({
     entryPoints: ["src/core/index.ts"], outfile: coreFile, bundle: true, platform: "node", format: "cjs", packages: "external",
   });
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "rainfall-pule-scope-"));
+  const temp = await fs.realpath(os.tmpdir());
+  const root = await fs.mkdtemp(path.join(temp, "rainfall-pule-scope-"));
   const core = new Worker(`
     const { parentPort, workerData } = require("node:worker_threads");
     process.argv[2] = workerData.root;
@@ -1053,17 +1407,22 @@ test("谱乐 uses the selected publishing account and artist independently of it
   `, { eval: true, workerData: { root, coreFile } });
   t.after(async () => {
     await core.terminate();
-    assert.equal(path.dirname(root), path.resolve(os.tmpdir()));
+    assert.equal(path.dirname(root), temp);
     await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
   });
   assert.deepEqual(await once(core, "message"), [{ ready: true }]);
   async function request(method, input = {}) {
     const id = randomUUID();
-    const response = once(core, "message");
+    const response = new Promise(resolve => {
+      const receive = message => {
+        if (message.id !== id) return;
+        core.off("message", receive);
+        resolve(message.result);
+      };
+      core.on("message", receive);
+    });
     core.postMessage({ id, method, input });
-    const [message] = await response;
-    assert.equal(message.id, id);
-    return message.result;
+    return response;
   }
   const call = async (method, input) => {
     const result = await request(method, input);
@@ -1093,6 +1452,7 @@ test("谱乐 uses the selected publishing account and artist independently of it
     assert.equal(scope.coverResolution, 1440);
     assert.deepEqual(scope.singers, { A: "陈白狐", B: "陈天狐" });
     assert.deepEqual(scope.archiveFolderNames, { A: "素素_陈白狐_未关联提示词", B: "素素_陈天狐_未关联提示词" });
+    assert.deepEqual(scope.archiveFolderParts, { A: ["番茄音乐", "素素", "陈白狐"], B: ["番茄音乐", "素素", "陈天狐"] });
   }
   const defaultScope = await call("internal.puleBrowser.scope", { accountId: accounts[0].id, artistId: artist.id });
   assert.deepEqual(defaultScope.singers, { A: "陈白狐", B: "陈天狐" });
@@ -1128,6 +1488,25 @@ test("谱乐 uses the selected publishing account and artist independently of it
   assert.equal((await request("internal.puleBrowser.scope", input)).error?.code, "REVISION_CONFLICT");
   assert.deepEqual((await call("internal.sunoCnBrowser.coverScope", { coverImage: choice })).coverProfile, { ...expected, expectedRevision: 2 });
   assert.equal((await call("generationConfig.read")).roles.image, profile.id);
+  const migu = await addAccount("咪咕:账号", "migu"), otherMigu = await addAccount("另一咪咕账号", "migu");
+  const prompt = await call("promptLibrary.save", { id: randomUUID(), name: "咪咕纯音乐", content: "隔离提示词", expectedRevision: null });
+  const template = await call("migu.templates.save", { accountId: migu.id, name: "器乐", promptTemplateId: prompt.id,
+    language: "中文", instrumental: true, genres: ["流行"], copyrightScope: "全球", copyrightProofPath: null,
+    creatorDeclaration: "AI工具原创生成", aName: "一版", bName: "二版" });
+  const miguPublication = { platform: "migu", accountId: migu.id, templateId: template.id };
+  for (const [method, accountId] of [
+    ["internal.puleBrowser.scope", accounts[0].id], ["internal.sunoCnBrowser.scope", sunoAccount.id],
+  ]) {
+    const scope = await call(method, { accountId, artistId: artist.id, publication: miguPublication });
+    assert.equal(scope.songType, "instrumental");
+    assert.deepEqual(scope.singers, { A: "陈白狐", B: "陈天狐" });
+    assert.deepEqual(scope.archiveFolderParts, {
+      A: ["咪咕音乐", "咪咕-账号", "器乐", "一版"], B: ["咪咕音乐", "咪咕-账号", "器乐", "二版"],
+    });
+    assert.equal((await request(method, { accountId, artistId: artist.id,
+      publication: { ...miguPublication, accountId: otherMigu.id },
+    })).error?.code, "MIGU_TEMPLATE_REQUIRED");
+  }
   const wrongAccount = await request("internal.puleBrowser.scope", { accountId: publication.id, artistId: artist.id });
   assert.equal(wrongAccount.error?.code, "PULE_ACCOUNT_REQUIRED");
   const wrongPlatform = await request("internal.puleBrowser.scope", {

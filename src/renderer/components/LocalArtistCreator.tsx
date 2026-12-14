@@ -1,15 +1,17 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { imageApiModels, manualCoverPrices, paidCoverModelId } from "../../shared/api-profiles";
 import {
   artistSongType, baseArtistDefaults, type ArtistMusicType, type ArtistProfile, type ArtistSongAttribute,
   type SecondSinger, type SongType,
 } from "../../shared/local-artist";
 import { COVER_RESOLUTION_MIN, COVER_RESOLUTION_MAX, coverResolutionInputSchema } from "../../shared/cover-handoff";
-import { fanqieArtistAvatarVoice, type FanqieArtistCreationResult } from "../../shared/fanqie-artist";
+import { fanqieArtistAvatarType, type FanqieArtistCreationResult } from "../../shared/fanqie-artist";
 import type { AccountProvider, PlatformAccount } from "../../shared/platform-accounts";
 import { imageApiProviders, platformImageFailure, type ImageSelection } from "../../shared/platform-image";
+import type { PromptSummary } from "../../shared/prompt-library";
 import type { ArtistDefaults } from "../../shared/schemas";
 import { useStudio } from "../context";
+import { useCenterQuery } from "../use-center-query";
 import { useImageCredential } from "../image-credential";
 import ArtistProfileFields, { ArtistPromptSelect, formatCoverResolution, profileDraft, readProfile } from "./ArtistProfileFields";
 
@@ -42,7 +44,7 @@ function FanqieArtistCreationDialog({ artist, accountName, onCancel, onConfirm }
   const [modelId, setModelId] = useState("");
   const provider = avatarModelGroups.find(group => group.models.some(model => model.id === modelId));
   const { profile, status, checking, error, disabled } = useImageCredential(provider?.id);
-  const avatarVoice = fanqieArtistAvatarVoice(artist);
+  const avatarType = fanqieArtistAvatarType(artist);
   const image = provider && profile && status?.configured && !disabled
     ? { profileId: profile.id, expectedRevision: profile.revision, providerId: provider.id, modelId } : undefined;
   const price = paidCoverModelId(modelId);
@@ -54,8 +56,7 @@ function FanqieArtistCreationDialog({ artist, accountName, onCancel, onConfirm }
       <p>{accountName}</p>
       <p>A 版 · {artist.profile?.singer || "未填写歌手"}</p>
       {artist.secondSinger && <p>B 版 · {artist.secondSinger.name}</p>}
-      <p>{avatarVoice ? <>头像类型 · <strong>{avatarVoice === "male" ? "男性头像" : "女性头像"}</strong></>
-        : "请在艺人信息里设置男或女，以匹配头像。"}</p>
+      <p>头像类型 · <strong>{avatarType === "landscape" ? "风景头像" : avatarType === "male" ? "男性头像" : "女性头像"}</strong></p>
       <label>图像模型
         <select aria-label="图像模型" value={modelId} onChange={event => setModelId(event.target.value)}>
           <option value="">选择图像模型</option>
@@ -75,8 +76,8 @@ function FanqieArtistCreationDialog({ artist, accountName, onCancel, onConfirm }
       </p>
       <div className="plan-editor-footer">
         <button type="button" autoFocus onClick={onCancel}>取消</button>
-        <button type="button" className="primary" disabled={!artist.profile?.singer || !avatarVoice || !image}
-          onClick={() => { if (avatarVoice && image) onConfirm(image); }}>确认创建</button>
+        <button type="button" className="primary" disabled={!artist.profile?.singer || !image}
+          onClick={() => { if (image) onConfirm(image); }}>确认创建</button>
       </div>
     </section>
   </div>;
@@ -86,6 +87,17 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
   account: PlatformAccount; artists: LocalArtist[]; unassigned: LocalArtist[];
 }) {
   const { data, call, notify } = useStudio();
+  const fanqie = account.provider === "fanqie";
+  const configuration = fanqie ? "风格模板" : "艺人信息";
+  const loadPrompts = useCallback((): Promise<PromptSummary[]> => call("promptLibrary.list"), [call]);
+  const hasLinkedPrompts = artists.some(artist => artist.promptTemplateId) || unassigned.some(artist => artist.promptTemplateId);
+  const prompts = useCenterQuery(fanqie && hasLinkedPrompts ? loadPrompts : null, { key: "fanqie-style-prompts:" + data.mode, interval: 0 });
+  const displayName = (artist: LocalArtist) => {
+    if (!fanqie) return artist.name;
+    if (!artist.promptTemplateId) return "未关联提示词引擎";
+    return prompts.value?.find(prompt => prompt.id === artist.promptTemplateId)?.name
+      ?? (prompts.error ? "提示词引擎读取失败" : prompts.value ? "提示词引擎不可用" : "正在读取提示词引擎…");
+  };
   const drawerId = useId();
   const drawer = useRef<HTMLElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
@@ -126,8 +138,8 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
       await action();
     } catch (error) {
       const code = (error as { code?: string } | null)?.code;
-      setError(code === "REVISION_CONFLICT" ? "艺人资料已有更新，请核对后重试。"
-        : code === "ARTIST_ACCOUNT_MISMATCH" ? "该艺人已关联其他账号。"
+      setError(code === "REVISION_CONFLICT" ? configuration + "已有更新，请核对后重试。"
+        : code === "ARTIST_ACCOUNT_MISMATCH" ? (fanqie ? "该风格模板已关联其他账号。" : "该艺人已关联其他账号。")
         : reportError && error instanceof Error ? error.message : fallback);
     } finally {
       inFlight.current = false;
@@ -141,10 +153,10 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
     }
     const saved = await call("accountLocalArtist.copy", {
       id: artist.id, expected: artist.revision, accountId: account.id, requestId: copyRequest.current.requestId,
-    });
+    }, { refreshSnapshot: true });
     copyRequest.current = null;
     notify("已复制 " + saved.name);
-  }, "复制艺人失败，请重试。");
+  }, fanqie ? "复制风格模板失败，请重试。" : "复制艺人失败，请重试。");
 
   const createOnFanqie = async (artist: LocalArtist, avatarImage: ImageSelection) => {
     setCreationTarget(null);
@@ -163,31 +175,31 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
   };
 
   const assign = (artist: LocalArtist) => mutate(async () => {
-    await call("accountLocalArtist.assign", { id: artist.id, expected: artist.revision, accountId: account.id });
+    await call("accountLocalArtist.assign", { id: artist.id, expected: artist.revision, accountId: account.id }, { refreshSnapshot: true });
     setEditor(null);
     notify("已关联 " + artist.name);
-  }, "关联艺人失败，请重试。");
+  }, fanqie ? "关联风格模板失败，请重试。" : "关联艺人失败，请重试。");
 
   const remove = async (artist: LocalArtist) => {
     await mutate(async () => {
-      await call("accountLocalArtist.delete", { id: artist.id, expected: artist.revision, confirmed: true });
+      await call("accountLocalArtist.delete", { id: artist.id, expected: artist.revision, confirmed: true }, { refreshSnapshot: true });
       notify("已删除 " + artist.name);
-    }, "删除艺人失败，请重试。");
+    }, fanqie ? "删除风格模板失败，请重试。" : "删除艺人失败，请重试。");
     setDeleteTarget(null);
   };
 
   return (
     <>
-    <section className="panel local-artist-creator" aria-label="艺人信息">
+    <section className="panel local-artist-creator" aria-label={configuration}>
       <div className="section-title">
-        <h2>艺人信息</h2>
+        <h2>{configuration}</h2>
         <div className="account-actions">
           {!!unassigned.length && <button type="button" disabled={listLocked}
             aria-expanded={editor === "link"} aria-controls={editor === "link" ? drawerId : undefined}
-            onClick={event => openEditor("link", event.currentTarget)}>关联已有艺人</button>}
+            onClick={event => openEditor("link", event.currentTarget)}>{fanqie ? "关联已有风格模板" : "关联已有艺人"}</button>}
           <button type="button" disabled={listLocked}
             aria-expanded={editor === "new"} aria-controls={editor === "new" ? drawerId : undefined}
-            onClick={event => openEditor("new", event.currentTarget)}>＋ 新增艺人</button>
+            onClick={event => openEditor("new", event.currentTarget)}>{fanqie ? "＋ 新增风格模板" : "＋ 新增艺人"}</button>
         </div>
       </div>
       {editor !== "link" && error && <p role="alert">{error}</p>}
@@ -197,7 +209,7 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
           {artists.map(artist => (
             <li className="row" key={artist.id}>
               <div>
-                <strong>{artist.name}</strong>
+                <strong>{displayName(artist)}</strong>
                 {artist.secondSinger && <small>A 版 {artist.profile?.singer} · B 版 {artist.secondSinger.name}</small>}
               </div>
               {pendingDelete?.id === artist.id ? (
@@ -224,22 +236,22 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
             </li>
           ))}
         </ul>
-      ) : <p className="muted">此账号暂无艺人</p>}
+      ) : <p className="muted">{fanqie ? "此账号暂无风格模板" : "此账号暂无艺人"}</p>}
     </section>
     {creationTarget && <FanqieArtistCreationDialog artist={creationTarget} accountName={account.name}
       onCancel={() => setCreationTarget(null)} onConfirm={image => void createOnFanqie(creationTarget, image)} />}
-    {editor && <section className="artist-editor-drawer" id={drawerId} ref={drawer} tabIndex={-1} aria-label="艺人编辑">
+    {editor && <section className="artist-editor-drawer" id={drawerId} ref={drawer} tabIndex={-1} aria-label={fanqie ? "风格模板编辑" : "艺人编辑"}>
       {editor === "link" ? (
         <div onKeyDown={event => {
           if (event.key === "Escape" && !inFlight.current) setEditor(null);
         }}>
           <div className="artist-editor-heading">
-            <h3>关联已有艺人 · {account.name}</h3>
+            <h3>{fanqie ? "关联已有风格模板" : "关联已有艺人"} · {account.name}</h3>
             <button type="button" disabled={busy} onClick={() => setEditor(null)}>关闭</button>
           </div>
           <ul className="local-artist-list">
             {unassigned.map(artist => <li className="row" key={artist.id}>
-              <strong>{artist.name}</strong>
+              <strong>{displayName(artist)}</strong>
               <button type="button" aria-label={`关联 ${artist.name}`} disabled={busy} onClick={() => void assign(artist)}>关联</button>
             </li>)}
           </ul>
@@ -259,6 +271,8 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
   provider: AccountProvider; accountId?: string; accountName?: string; artist?: LocalArtist; previous?: LocalArtist; onClose: () => void;
 }) {
   const { call, notify } = useStudio();
+  const fanqie = provider === "fanqie";
+  const configuration = fanqie ? "风格模板" : "艺人信息";
   const inFlight = useRef(false);
   const [defaults, setDefaults] = useState<ArtistDefaults>(() => ({ ...baseArtistDefaults, genre: "", ...artist?.defaults }));
   const [coverResolutionText, setCoverResolutionText] = useState(() => formatCoverResolution(
@@ -324,25 +338,25 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         hasCopyrightProof,
         profile: credits, secondSinger,
         promptTemplateId: promptTemplateId || null,
-      });
+      }, { refreshSnapshot: true });
       onClose();
       notify((artist ? "已保存 " : "已新增 ") + saved.name);
     } catch (error) {
       const code = (error as { code?: string } | null)?.code;
       const messages: Record<string, string> = {
         ARTIST_PROMPT_NOT_FOUND: "所选提示词已删除，请重新选择或取消关联。",
-        ARTIST_ACCOUNT_MISMATCH: "该艺人已关联其他账号。",
-        REVISION_CONFLICT: "艺人资料已有更新，请重新打开后再编辑。",
-        NOT_FOUND: "该艺人已删除。",
+        ARTIST_ACCOUNT_MISMATCH: fanqie ? "该风格模板已关联其他账号。" : "该艺人已关联其他账号。",
+        REVISION_CONFLICT: configuration + "已有更新，请重新打开后再编辑。",
+        NOT_FOUND: fanqie ? "该风格模板已删除。" : "该艺人已删除。",
       };
-      setError(messages[code ?? ""] ?? (error instanceof Error ? error.message : "艺人信息保存失败，请重试。"));
+      setError(messages[code ?? ""] ?? (error instanceof Error ? error.message : configuration + "保存失败，请重试。"));
     } finally {
       inFlight.current = false;
       setSaving(false);
     }
   };
 
-  const title = artist ? `编辑艺人信息 · ${artist.name}` : "新增艺人信息";
+  const title = artist ? `编辑${configuration} · ${artist.name}` : "新增" + configuration;
   return (
     <form className="local-artist-form" aria-label={title} onSubmit={event => void save(event)} onKeyDown={event => {
       if (event.key === "Escape" && !inFlight.current) onClose();
@@ -351,7 +365,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         <div><h3>{title}</h3>{accountName && <small className="muted">{accountName}</small>}</div>
         <button type="button" disabled={saving} onClick={onClose}>关闭</button>
       </div>
-      {previous && <button type="button" disabled={saving} onClick={copyPrevious}>复制上一位艺人</button>}
+      {previous && <button type="button" disabled={saving} onClick={copyPrevious}>{fanqie ? "复制上一个风格模板" : "复制上一位艺人"}</button>}
       <fieldset disabled={saving} className="form-grid artist-profile-fields">
         <div className="artist-prompt-field"><ArtistPromptSelect value={promptTemplateId} onChange={setPromptTemplateId} /></div>
         <label>创作类型<select value={songType} onChange={event => setSongType(event.target.value as SongType)}>
@@ -401,7 +415,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         </select></label>
       </fieldset>
       <div className="button-row">
-        <button type="submit" className="primary" disabled={saving}>{saving ? "正在保存…" : "保存艺人信息"}</button>
+        <button type="submit" className="primary" disabled={saving}>{saving ? "正在保存…" : "保存" + configuration}</button>
         <button type="button" disabled={saving} onClick={onClose}>取消</button>
       </div>
       {error && <p role="alert">{error}</p>}

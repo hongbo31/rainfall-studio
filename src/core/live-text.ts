@@ -26,13 +26,7 @@ export class LiveTextService {
   ) {
     // A process restart cannot establish whether a dispatched HTTP request was charged.
     repo.transaction(() => {
-      for (const op of repo
-        .all("operations")
-        .filter(
-          (o) =>
-            o.kind === "live_text" &&
-            ["dispatching", "unknown"].includes(o.state),
-        )) {
+      for (const op of repo.operationsByKindStates("live_text", ["dispatching", "unknown"])) {
         repo.save("operations", {
           ...op,
           state: "unknown",
@@ -76,8 +70,7 @@ export class LiveTextService {
   }
   list() {
     return this.repo
-      .all("settings")
-      .filter((r) => r.id.startsWith(prefix))
+      .settingsByPrefix(prefix)
       .map((r) => r.job);
   }
   prepare(raw: unknown) {
@@ -164,27 +157,9 @@ export class LiveTextService {
       if (job.state === "complete" && !input.feedback)
         throw Error("REVISION_FEEDBACK_REQUIRED");
       this.profile(job.profileId, job.expectedProfileRevision);
-      if (
-        this.repo
-          .all("operations")
-          .some(
-            (o) =>
-              o.provider === "deepseek" &&
-              o.accountRef === job.profileId &&
-              (o.state === "unknown" || o.costState === "unknown"),
-          )
-      )
+      if (this.repo.hasAccountProviderRiskOperation("deepseek", job.profileId))
         throw Error("PROVIDER_RISK_FROZEN");
-      if (
-        this.repo
-          .all("operations")
-          .some(
-            (o) =>
-              o.provider === "deepseek" &&
-              o.accountRef === job.profileId &&
-              o.state === "dispatching",
-          )
-      )
+      if (this.repo.hasAccountProviderDispatchingOperation("deepseek", job.profileId))
         throw Error("TEXT_PROVIDER_BUSY");
       const parentId = job.draftId ?? job.parentDraftId;
       const parent = parentId ? this.repo.get("drafts", parentId) : null;

@@ -5,6 +5,7 @@ import {resolveFanqieWork} from './fanqie-work';
 import {syncPlanMaterials} from './plan-center-assets';
 import {publicationOwnerActive} from './publication-tasks';
 import {readWorkflowPublication,workflowFanqieAccountAction} from './plan-workflow-publication';
+import type {PlanCenterList} from '../shared/plan-center';
 const prefix='plan-fanqie:';
 export function planFanqieJobs(s:Studio,runId?:string){
  return s.repo.settingsByPrefix(prefix,runId ? {path:'$.value.runId',values:[runId]} : undefined).map(row=>row.value);
@@ -49,15 +50,18 @@ function previousBatchSettled(all:ReturnType<typeof planFanqieJobs>,job:any) {
     row.accountId===job.accountId&&row.accountKey===job.accountKey&&row.configurationHash===job.configurationHash);
   return planFanqieBatchSettled(previous,job.continueAfterContract===true);
 }
-export function syncPlanFanqie(s:Studio){
+export function syncPlanFanqie(s:Studio,snapshot?:Pick<PlanCenterList,'runs'|'items'|'stageAttempts'>){
  if(s.mode!=='production')return;
- const rows=s.planCenterService().list();
+ const rows=snapshot??s.planCenterService().list();
+ const ready=new Set(rows.stageAttempts.filter(attempt=>attempt.stage==='materials'&&attempt.state==='succeeded').map(attempt=>attempt.itemId));
+ const itemsByRun=new Map<string,typeof rows.items>();
+ for(const item of rows.items){const items=itemsByRun.get(item.runId)??[];items.push(item);itemsByRun.set(item.runId,items);}
  for(const run of rows.runs){
   if(!run.snapshot.fanqie||!run.snapshot.authorization.publish)continue;
-  for(const item of rows.items.filter(i=>i.runId===run.id)){
+  for(const item of itemsByRun.get(run.id)??[]){
    const id=prefix+item.id,old=s.repo.maybe('settings',id)?.value;
    if(old){if(run.stopRequested&&old.state==='ready')s.save('settings',{id,value:{...old,state:'stopped'}});continue;}
-   if(run.stopRequested||!item.workId||!item.materials||!rows.stageAttempts.some(a=>a.itemId===item.id&&a.stage==='materials'&&a.state==='succeeded'))continue;
+   if(run.stopRequested||!item.workId||!item.materials||!ready.has(item.id))continue;
    try {
     const source=resolveFanqieWork(s,{workId:item.workId,variant:item.materials.selectedVersion});
     s.save('settings',{id,value:{id:item.id,runId:run.id,workId:item.workId,variant:source.variant,fingerprint:source.fingerprint,

@@ -4,6 +4,7 @@ import {build} from 'esbuild';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 let createProductionFlowBroker,YourMusicAdapter;
 if(fs.existsSync('src/main/production-flow.ts')){
  await build({stdin:{contents:'export * from "./src/main/production-flow"; export {YourMusicAdapter} from "./src/core/workflow/yourmusic";',resolveDir:process.cwd()},outfile:'output/production-flow-broker-test.cjs',bundle:true,platform:'node',format:'cjs',packages:'external'});
@@ -139,4 +140,40 @@ test('a publication poll exception retains the original release identity and nev
  assert.equal(x.recorded().operationId,opId);assert.equal(x.recorded().result.type,'publication_poll');
  assert.equal(x.recorded().result.status,'failed');assert.equal(x.recorded().result.reason,'PUBLICATION_QUERY_FAILED');
  assert.equal(x.recorded().result.externalId,undefined);assert.equal(x.recorded().result.receipt,undefined);
+});
+
+test('production flow passes both original audio files by receipt without adding their sizes together', async t => {
+ const x=setup('music_assets');
+ const folder=fs.mkdtempSync(path.join(os.tmpdir(),'rainfall-provider-audio-'));
+ t.after(()=>fs.rmdirSync(folder));
+ x.o.stagingDirectory=folder;
+ const claimed=[], imports=[];
+ x.o.credentials.withMusicAdapter=async (_identity,fn,guard)=>{
+  guard();
+  return fn({
+   query:async ids=>({state:'known',songs:ids.map(id=>({id,status:'succeeded',audio_url:'https://oss.yourmusic.fun/'+id+'.wav'}))}),
+   download:async()=>assert.fail('Provider output must be streamed to disk'),
+   downloadToFile:async(url,destination)=>{
+    const fd=fs.openSync(destination,'wx');
+    try { fs.ftruncateSync(fd,250_000_000); } finally { fs.closeSync(fd); }
+    claimed.push([url,destination]);
+    return {bytes:250_000_000,sha256:'a'.repeat(64),mime:'audio/wav'};
+   },
+  });
+ };
+ const rpc=x.o.rpc;
+ x.o.rpc=async(method,input)=>{
+  if(!method.endsWith('.importAudio'))return rpc(method,input);
+  assert.equal(input.bytes,undefined);
+  const latest=claimed.at(-1)[1];
+  assert.equal(path.basename(path.dirname(latest)),input.stagedAudio.transferId);
+  assert.equal(fs.statSync(latest).size,input.stagedAudio.bytes);
+  imports.push(input);
+  return {ok:true,value:{providerSongId:input.providerSongId,ordinal:input.ordinal,assetId:id,sha256:'a'.repeat(64)}};
+ };
+ await createProductionFlowBroker(x.o).pump();
+ assert.equal(x.recorded().result.status,'complete');
+ assert.deepEqual(imports.map(row=>[row.ordinal,row.stagedAudio.bytes]),[[0,250_000_000],[1,250_000_000]]);
+ assert.ok(claimed.every(([,file])=>!fs.existsSync(file)));
+ fs.rmdirSync(path.join(folder,'provider-audio-downloads'));
 });

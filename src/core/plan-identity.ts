@@ -82,12 +82,7 @@ export function assertTaskIdentity(s: Studio, taskId: string) {
   )?.value;
   if (!task) throw Error("IDENTITY_PUBLICATION_TASK_REQUIRED");
   const links = s.repo
-    .all("settings")
-    .filter(
-      (r) =>
-        r.id.startsWith("plan-publication:v1:") &&
-        r.value?.publicationTaskId === taskId,
-    )
+    .settingsByPrefix("plan-publication:v1:",{path:"$.value.publicationTaskId",values:[taskId]})
     .map((r) => r.value);
   const owners = links
     .map((link) => ({
@@ -103,15 +98,9 @@ export function assertTaskIdentity(s: Studio, taskId: string) {
       throw Error("PLATFORM_ARTIST_MAPPING_REQUIRED");
     return;
   }
-  const submit = s.repo
-    .all("operations")
-    .some(
-      (op) =>
-        op.kind === "tme_ai_submission" &&
-        op.phase === "submit" &&
-        (op.jobId === task.submissionJobId ||
-          op.receiptScope?.workId === task.workId),
-    );
+  const submit = (task.submissionJobId &&
+    s.repo.tmeAiOperationsByJob("tme_ai_submission", task.submissionJobId, "submit").length > 0) ||
+    s.repo.hasTmeSubmissionForWork(task.workId);
   if (submit || task.state === "reconcile_required")
     throw Error("RECONCILIATION_REQUIRED");
   for (const { link, run } of owners) {
@@ -134,10 +123,7 @@ export function assertTaskIdentity(s: Studio, taskId: string) {
 
 function hasRoutedWorkOwner(s: Studio, workId: string) {
   return s.repo
-    .all("settings")
-    .filter(
-      (r) => r.id.startsWith("plan-center:item:") && r.value?.workId === workId,
-    )
+    .settingsByPrefix("plan-center:item:",{path:"$.value.workId",values:[workId]})
     .some(
       (row) =>
         !!s.repo.maybe("settings", "plan-center:run:" + row.value.runId)?.value

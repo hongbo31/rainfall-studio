@@ -56,9 +56,6 @@ export default function PlanFanqieFields({
       if (!active.current) return;
       if (!config.ok || !config.value.configurationHash)
         throw Error("请先保存该账号的番茄上传授权。");
-      const opened = await window.rainfall.fanqieCatalog("open", scope);
-      if (!active.current) return;
-      if (!opened.ok) throw Error(opened.error.message);
       const read = await window.rainfall.fanqieCatalog("read", scope);
       if (!active.current) return;
       if (!read.ok) throw Error(read.error.message);

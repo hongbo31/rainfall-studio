@@ -4,6 +4,8 @@ import { TME_ISSUES, type TmeDraft, type TmeMetadata } from "../../shared/tme";
 import { cleanLyricText } from "../../shared/tme-lyrics";
 import TmeLiveStudio from "./TmeLiveStudio";
 import HelpNote from "./HelpNote";
+import { useWork, useWorkCatalog } from "../use-works";
+import { useAssetCatalog, useAssetsByIds } from "../use-assets";
 const initial: TmeMetadata = {
   lyricist: "",
   composer: "",
@@ -47,6 +49,7 @@ const reasons: Record<string, string> = {
 };
 export default function TmeDraftStudio() {
   const { data, selected, call, notify, go, importAsset } = useStudio();
+  const catalog = useWorkCatalog();
   const [workId, setWorkId] = useState(
       selected.length === 1 ? selected[0] : "",
     ),
@@ -66,8 +69,12 @@ export default function TmeDraftStudio() {
     [port, setPort] = useState(""),
     [allowConnection, setAllowConnection] = useState(false);
   const [remoteConsent, setRemoteConsent] = useState(false);
-  const work = data.works.find((w: any) => w.id === workId),
-    clean = cleanLyricText(work?.lyrics || "");
+  const { work } = useWork(workId);
+  const proofCatalog = useAssetCatalog("document");
+  const selectedProof = useAssetsByIds(work?.assets?.rights ? [work.assets.rights] : []);
+  const proofAssets = [...new Map([...(proofCatalog.items ?? []), ...(selectedProof.value ?? [])]
+    .map((asset: any) => [asset.id, asset])).values()];
+  const clean = cleanLyricText(work?.lyrics || "");
   const invalidate = () => {
     setPreview(null);
     setConfirmed({
@@ -214,13 +221,16 @@ export default function TmeDraftStudio() {
               onChange={(e) => setWorkId(e.target.value)}
             >
               <option value="">明确选择一首作品</option>
-              {data.works.map((w: any) => (
+              {catalog.items.map((w: any) => (
                 <option key={w.id} value={w.id}>
                   {w.title}
                 </option>
               ))}
             </select>
           </label>
+          {catalog.hasMore && <button type="button" disabled={catalog.loadingMore} onClick={() => void catalog.loadMore()}>
+            {catalog.loadingMore ? "正在读取…" : "加载更多作品"}
+          </button>}
           <label>
             腾讯账号备注
             <select
@@ -347,17 +357,15 @@ export default function TmeDraftStudio() {
               onChange={(e) => update("proofAssetId", e.target.value)}
             >
               <option value="">无材料留空，不生成证明；附件需在官网核对</option>
-              {data.assets
-                .filter(
-                  (a: any) =>
-                    a.kind === "document" || a.id === work?.assets.rights,
-                )
-                .map((a: any) => (
+              {proofAssets.map((a: any) => (
                   <option key={a.id} value={a.id}>
                     {a.label || a.id.slice(0, 8)}
                   </option>
                 ))}
             </select>
+            {proofCatalog.hasMore && <button type="button" disabled={proofCatalog.loadingMore} onClick={() => void proofCatalog.loadMore()}>
+              {proofCatalog.loadingMore ? "正在读取…" : "加载更多证明文件"}
+            </button>}
           </label>
         </div>
         <label>

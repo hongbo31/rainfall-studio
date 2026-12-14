@@ -3,6 +3,7 @@ import type { ApiProfile } from "../../shared/api-profiles";
 import { credentialFailureText } from "../../shared/credential-errors";
 import { lyricResultVersion, type LyricJob } from "../../shared/lyric-writing";
 import { useStudio } from "../context";
+import { isRendererQueryCancelled, rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
 
 const jobStatuses: Record<LyricJob["state"], string> = {
   ready: "等待执行",
@@ -20,7 +21,7 @@ export default function TextAutomationDialog({ title, profiles, defaultProfileId
   defaultProfileId?: string | null;
   onClose: () => void;
 }) {
-  const { go } = useStudio();
+  const { go, data } = useStudio();
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const flight = useRef(false);
@@ -44,19 +45,21 @@ export default function TextAutomationDialog({ title, profiles, defaultProfileId
     let timer: ReturnType<typeof setTimeout>;
     async function read(id: string) {
       try {
-        const result = await window.rainfall.call("lyricWriting.read", { id });
+        const input = { id };
+        const result = await scheduleRendererQuery(rendererQueryRpcKey(data.mode, "lyricWriting.read", input),
+          () => window.rainfall.call("lyricWriting.read", input), true).promise;
         if (!result.ok) throw Error(result.error.message);
         if (!mounted) return;
         setJob(result.value);
         setError("");
-      } catch {
-        if (mounted) setError("暂时无法刷新测试进度。");
+      } catch (error) {
+        if (mounted && !isRendererQueryCancelled(error)) setError("暂时无法刷新测试进度。");
       }
       if (mounted) timer = setTimeout(() => void read(id), 1_200);
     }
     timer = setTimeout(() => void read(runningId), 1_200);
     return () => { mounted = false; clearTimeout(timer); };
-  }, [runningId]);
+  }, [data.mode, runningId]);
 
   async function start(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();

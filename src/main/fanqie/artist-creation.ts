@@ -213,10 +213,11 @@ function clearPending(file: string) {
 }
 
 async function generateArtistAvatar(scope: FanqieArtistCreationScope, options: Options, guard: () => void) {
-  const { coverResolution: resolution, avatarProfile, avatarVoice } = scope;
+  const { coverResolution: resolution, avatarProfile, avatarType } = scope;
   if (resolution < fanqieArtistAvatarMinEdge) throw Error("FANQIE_ARTIST_AVATAR_RESOLUTION");
-  const subject = avatarVoice === "male" ? "成年男性" : "成年女性";
-  const prompt = `用于音乐人资料的方形头像照片。一位${subject}的头肩肖像，人物正面、面部清晰、主体居中。背景简洁，适合圆形裁切。无文字、标志和水印。`;
+  const prompt = avatarType === "landscape"
+    ? "用于音乐人资料的方形风景头像，主体为自然山水景观，山峦、湖面与天空构成清晰而宁静的层次。仅呈现风景环境，不出现人物、人体、脸部或人物剪影；景观主体居中，关键细节远离边缘，适合方形展示及圆形裁切。无文字、标志和水印。"
+    : `用于音乐人资料的方形头像照片。一位${avatarType === "male" ? "成年男性" : "成年女性"}的头肩肖像，人物正面、面部清晰、主体居中。背景简洁，适合圆形裁切。无文字、标志和水印。`;
   await options.assertSelection();
   const credential = await options.credentials.apiCredentialStatus({ profileId: avatarProfile.profileId });
   if (!credential.configured) throw Error(credential.failureCode ?? "CREDENTIAL_NOT_CONFIGURED");

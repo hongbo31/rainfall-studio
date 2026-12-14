@@ -24,7 +24,8 @@ const run: PublicationTaskRun={
  logs:[{at:recordedAt,state:'completed',detail:'测试投稿已记录'}],
 };
 const call=async(method:string)=>{
- if(method==='publicationTasks.list')return {tasks:[{task:publicationTask,run}],plans:[plan]};
+ if(method==='publicationTasks.page')return {tasks:[{task:publicationTask,run}],plans:[plan],total:1,page:1,pageSize:50};
+ if(method==='publicationTasks.plans')return [plan];
  if(method==='publicationTasks.history')return [run];
  return {};
 };

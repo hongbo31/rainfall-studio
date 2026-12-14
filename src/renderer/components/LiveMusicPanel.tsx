@@ -4,11 +4,12 @@ import {leaveALightLyrics,leaveALightStyle} from '../../shared/leave-a-light';
 import {useStudio} from '../context';
 import HelpNote from './HelpNote';
 import MusicStylePicker from './MusicStylePicker';
+import {isRendererQueryCancelled,scheduleRendererQuery} from '../query-scheduler';
 export default function LiveMusicPanel({profile}:{profile:ApiProfile}){
  const {play,refresh,notify,go}=useStudio();
  const [lyrics,setLyrics]=useState(leaveALightLyrics),[style,setStyle]=useState(leaveALightStyle),[requestId,setRequestId]=useState(()=>crypto.randomUUID()),[state,setState]=useState<any>(null),[busy,setBusy]=useState(false),[consent,setConsent]=useState(false),[error,setError]=useState('');
- const read=async()=>{const r=await window.rainfall.liveMusic('status',{});if(r.ok){setState(r.value);if(r.value){setRequestId(r.value.grant.requestId);setLyrics(r.value.draft.pair.lyrics);setStyle(r.value.draft.pair.musicPrompt)}}};
- useEffect(()=>{void read();const t=setInterval(()=>void read(),3000);return()=>clearInterval(t)},[profile.id]);
+ const read=async(automatic=false)=>{const r=await scheduleRendererQuery('liveMusic.status',()=>window.rainfall.liveMusic('status',{}),automatic).promise;if(r.ok){setState(r.value);if(r.value){setRequestId(r.value.grant.requestId);setLyrics(r.value.draft.pair.lyrics);setStyle(r.value.draft.pair.musicPrompt)}}};
+ useEffect(()=>{void read().catch(()=>{});const t=setInterval(()=>void read(true).catch(error=>{if(!isRendererQueryCancelled(error))setError('暂时无法读取音乐状态')}),3000);return()=>clearInterval(t)},[profile.id]);
  const action=async(kind:'stage'|'submit'|'import'|'recover'|'retryDownloads')=>{setBusy(true);setError('');try{const input=kind==='stage'?{requestId,profileId:profile.id,expectedRevision:profile.revision,lyrics,style,duration:210,balanceBefore:385,creditCap:385,consent:true}:kind==='submit'?{requestId,consent:true}:{};const r=await window.rainfall.liveMusic(kind,input);if(!r.ok)throw Error(r.error.code);await read();await refresh();if(kind==='recover'&&r.value?.state==='not_established')setError('只读核对尚未建立唯一受理证据，继续禁止重发');if(kind==='import'){notify('两个真实音频已导入作品库');go('track',r.value.id)}}catch(e){setError(e instanceof Error?e.message:'操作未完成')}finally{setBusy(false)}};
  const op=state?.operation,ready=state?.candidates?.filter((x:any)=>x.state==='ready').length??0;
  return <section className="panel" aria-label="示例作品A真实生成验证">

@@ -13,13 +13,14 @@ const { outputFiles } = buildSync({ stdin: { resolveDir: import.meta.dirname + "
   export { prepareImageCredentialProfile, resolvePlatformImage, setDefaultImageProfile } from './src/core/platform-image';
   export { ApiCredentials } from './src/main/api-credentials';
   export { createPlatformImageGenerator } from './src/main/platform-image';
+  export { platformImageFailure } from './src/shared/platform-image';
 ` }, bundle: true, write: false, platform: "node", format: "cjs", packages: "external" });
 const module = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
   module, module.exports, createRequire(import.meta.url), import.meta.dirname,
 );
 const { Repository, listApiProfiles, saveApiProfile, readGenerationConfig, prepareImageCredentialProfile,
-  resolvePlatformImage, setDefaultImageProfile, ApiCredentials, createPlatformImageGenerator } = module.exports;
+  resolvePlatformImage, setDefaultImageProfile, ApiCredentials, createPlatformImageGenerator, platformImageFailure } = module.exports;
 const identity = profile => ({ profileId: profile.id, expectedRevision: profile.revision, providerId: profile.providerId, modelId: profile.modelId });
 
 test("each image provider reuses its own profile and default initialization preserves an existing workflow choice", t => {
@@ -83,4 +84,27 @@ test("platform image generation uses the selected model and artist resolution wi
   changeArtistBeforeDispatch = true;
   await assert.rejects(generate(request), /IMAGE_RESOLUTION_CHANGED/u);
   assert.equal(requests.length, 1);
+});
+
+test("platform image failures preserve safe network reasons through IPC and renderer formatting", () => {
+  const rawProviderMessage = "fixture provider response with private details";
+  const networkError = (code, message = rawProviderMessage) => Object.assign(new Error(message), { code });
+  for (const [error, code, guidance] of [
+    [new Error("HTTP_ADDRESS_REJECTED"), "HTTP_ADDRESS_REJECTED", /DNS|网络代理/u],
+    [networkError("ENOTFOUND"), "HTTP_DNS_FAILED", /域名/u],
+    [networkError("ERR_TLS_CERT_ALTNAME_INVALID", "HTTP_REQUEST_FAILED"), "HTTP_TLS_FAILED", /HTTPS/u],
+    [new Error("HTTP_TIMEOUT"), "HTTP_TIMEOUT", /核对生成结果/u],
+    [networkError("ETIMEDOUT", "HTTP_REQUEST_FAILED"), "HTTP_TIMEOUT", /核对生成结果/u],
+    [new Error("IMAGE_DOWNLOAD_FAILED"), "IMAGE_DOWNLOAD_FAILED", /图像已生成.*核对原结果/u],
+    [new Error("IMAGE_HTTP_408"), "IMAGE_HTTP_408", /超时.*核对原结果/u],
+    [new Error("IMAGE_OUTCOME_UNKNOWN"), "IMAGE_OUTCOME_UNKNOWN", /核对原结果/u],
+    [new Error("IMAGE_HTTP_401"), "IMAGE_HTTP_401", /API Key/u],
+    [networkError("UNKNOWN_PROVIDER_CODE"), "IMAGE_OPERATION_FAILED", /出图未完成/u],
+  ]) {
+    const response = platformImageFailure(error);
+    assert.equal(response.code, code);
+    assert.match(response.message, guidance);
+    assert.ok(!response.message.includes(rawProviderMessage));
+    assert.deepEqual(platformImageFailure(response.code), response);
+  }
 });

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import HelpNote from "./HelpNote";
+import { useWork, useWorkCatalog } from "../use-works";
 
 type Action =
   | "connectBrowser"
@@ -49,6 +50,9 @@ type PanelProps = {
   onSelectWork: (id: string) => void;
   onConsent: (consent: boolean) => void;
   onAction: (action: Action, id?: string) => void;
+  hasMoreWorks?: boolean;
+  loadingMoreWorks?: boolean;
+  onLoadMoreWorks?: () => void;
 };
 const stateNames: Record<string, string> = {
   ready: "准备就绪，等待继续",
@@ -179,6 +183,9 @@ export function TmeAiPreparePanel(props: PanelProps) {
           ))}
         </select>
       </label>
+      {props.hasMoreWorks && <button type="button" disabled={props.loadingMoreWorks} onClick={props.onLoadMoreWorks}>
+        {props.loadingMoreWorks ? "正在读取…" : "加载更多作品"}
+      </button>}
       {!works.length && (
         <p className="notice">当前作品库没有本次授权作品，请先核对工作区。</p>
       )}
@@ -382,9 +389,10 @@ function PrepareWorkspaceSession({
   compact = false,
   publicationScope,
 }:WorkspaceProps) {
-  const [workId, setWorkId] = useState(
-    () => initialWorkId ?? data.works?.[0]?.id ?? "",
-  );
+  const catalog = useWorkCatalog({ enabled: !publicationScope });
+  const { work: scopedWork } = useWork(initialWorkId);
+  const works = publicationScope ? (scopedWork ? [scopedWork] : []) : catalog.items;
+  const [workId, setWorkId] = useState(initialWorkId ?? "");
   const [rows, setRows] = useState<PublicRows>({ grants: [], jobs: [] });
   const [inspection, setInspection] = useState<Inspection | null>(null),
     [context, setContext] = useState<any>(null);
@@ -395,6 +403,9 @@ function PrepareWorkspaceSession({
     mounted = useRef(false),
     selectedWork = useRef(workId);
   selectedWork.current = workId;
+  useEffect(() => {
+    if (!initialWorkId && !workId && works[0]?.id) setWorkId(works[0].id);
+  }, [initialWorkId, workId, works]);
   const request = async (action: Action, input: unknown = {}) => {
     if (data.mode !== "production")
       throw Error("仅生产工作区可使用真实页面准备。");
@@ -537,7 +548,7 @@ function PrepareWorkspaceSession({
   }, [data.mode]);
   return (
     <TmeAiPreparePanel
-      data={publicationScope?{...data,works:(data.works??[]).filter((work:any)=>work.id===initialWorkId)}:data}
+      data={{...data,works}}
       publicationScope={publicationScope}
       compact={compact}
       workId={workId}
@@ -562,6 +573,9 @@ function PrepareWorkspaceSession({
       onAction={(action, id) => {
         void act(action, id);
       }}
+      hasMoreWorks={!publicationScope && catalog.hasMore}
+      loadingMoreWorks={catalog.loadingMore}
+      onLoadMoreWorks={() => void catalog.loadMore()}
     />
   );
 }

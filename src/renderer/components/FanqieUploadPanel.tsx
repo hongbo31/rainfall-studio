@@ -1,4 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
+import {rendererQueryRpcKey,scheduleRendererQuery} from '../query-scheduler';
 
 /** This dedicated first-step flow does not enable the unrelated multi-platform publication queue. */
 export default function FanqieUploadPanel({mode,selectedTitles=[],works=[],artists=[]}:{mode:string;selectedTitles?:string[];works?:any[];artists?:any[]}) {
@@ -14,13 +15,13 @@ export default function FanqieUploadPanel({mode,selectedTitles=[],works=[],artis
   };
   useEffect(()=>{
     const epoch=++scope.current;setState(null);setError('');setConfirmed(false);setBusy(false);setProgress('');setWorkId('');inFlight.current=false;
-    if(mode==='production'&&window.rainfall?.fanqieUpload)void window.rainfall.fanqieUpload('status').then(r=>{if(epoch===scope.current&&r.ok)setState(r.value)}).catch(()=>{});
+    if(mode==='production'&&window.rainfall?.fanqieUpload)void scheduleRendererQuery('fanqieUpload.status',()=>window.rainfall.fanqieUpload('status')).promise.then(r=>{if(epoch===scope.current&&r.ok)setState(r.value)}).catch(()=>{});
     return()=>{++scope.current};
   },[mode]);
   useEffect(()=>{if(selectedTitles.length===1)setTitle(selectedTitles[0]);},[selectedTitles.join('\0')]);
   useEffect(()=>{
     if(!busy)return;const epoch=scope.current;
-    const timer=setInterval(()=>{void window.rainfall.fanqieCatalog('status').then(r=>{if(epoch===scope.current&&r.ok)setProgress(r.value.progress??'')}).catch(()=>{});},1000);
+    const timer=setInterval(()=>{void scheduleRendererQuery(rendererQueryRpcKey('production','fanqieCatalog.status',{}),()=>window.rainfall.fanqieCatalog('status'),true).promise.then(r=>{if(epoch===scope.current&&r.ok)setProgress(r.value.progress??'')}).catch(()=>{});},1000);
     return()=>clearInterval(timer);
   },[busy]);
   if(mode!=='production')return null;
@@ -51,7 +52,7 @@ export default function FanqieUploadPanel({mode,selectedTitles=[],works=[],artis
     </fieldset>
     {busy&&<p role="status">{progress||'处理中…'}</p>}
     {error&&<p role="alert">{error}</p>}
-    {result&&<p role="status">{result.title}：{result.uploaded?'官网状态：'+result.officialRecord.officialStatus:result.allowed?'未发现同名作品':result.matches?.length?'已有同名作品，已阻止重复上传':'作品列表未读全，不能开始上传'}</p>}
+    {result&&<p role="status">{result.title}：{result.uploaded?'官网状态：'+result.officialRecord.officialStatus:!result.allowed?'作品列表未读全，不能开始上传':result.matches?.length?'官网已有同名作品；歌名不代表音频相同，可以继续上传':'目录读取完整，可以上传'}</p>}
     {result?.matches?.map((row:any)=><p key={row.id}>{row.officialStatus} · 作品 ID {row.id}</p>)}
     {state?.jobs?.map((job:any)=><div key={job.id}><p role="status">{job.title}：{job.officialRecord?.officialStatus??(job.phase==='unknown'?'待核对，已暂停上传':'上传中')}{job.officialRecord&&` · ${job.officialRecord.id}`}</p><button disabled={busy} onClick={()=>void run('reconcile',{id:job.id})}>更新官网状态</button></div>)}
   </section>;

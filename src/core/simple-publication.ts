@@ -68,21 +68,16 @@ function material(
   const bound = audio ? s.get("assets", audio.assetId) : null;
   // Prefer a verified WAV only when its recorded ancestry proves it belongs to A.
   if (bound && bound.ext !== "wav") {
+    const boundId = bound.id;
+    const boundSha = bound.sha256;
     const attached = new Set([
       ...(w.assetHistory ?? []),
       ...(w.audioVersions ?? []).map((v: Row) => v.assetId),
     ]);
-    for (const a of s
-      .all("assets")
-      .filter(
-        (a) =>
-          attached.has(a.id) &&
-          a.kind === "audio" &&
-          a.ext === "wav" &&
-          (a.parentId === bound.id ||
-            a.sourceAudioAssetId === bound.id ||
-            a.derivedFromSha256 === bound.sha256),
-      )) {
+    for (const a of s.repo.assetsByIds([...attached]).filter(
+      (a) => a.id !== boundId && a.kind === "audio" && a.ext === "wav" &&
+        (a.parentId === boundId || a.sourceAudioAssetId === boundId || a.derivedFromSha256 === boundSha),
+    )) {
       try {
         s.locate(a.id);
         audio = {
@@ -118,9 +113,7 @@ function material(
   let video: SimpleMaterialSnapshot["video"] = null;
   if (c.target === "douyin" && audio && payload.cover) {
     const derivedKey = `${audio.assetId}:${payload.cover.assetId}:vertical-v1`;
-    const matches = s
-      .all("assets")
-      .filter((a) => a.kind === "video" && a.derivedKey === derivedKey);
+    const matches = s.repo.assetsByDerivedKey(derivedKey).filter((a) => a.kind === "video");
     matches.sort(
       (a, b) =>
         Number(b.id === w.assets?.video) - Number(a.id === w.assets?.video),
@@ -509,7 +502,7 @@ export function listSimplePublicationRequests(
       )
       .map((r) => r.value.workId),
   );
-  for (const w of s.all("works").filter((w) => pendingWorkIds.has(w.id)))
+  for (const w of s.repo.byIds("works", [...pendingWorkIds]))
     for (const c of configs.filter((c) =>
       ["qqmusic", "kugou"].includes(c.target),
     )) {

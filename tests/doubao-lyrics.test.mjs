@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { compileFunction } from "node:vm";
+import { build } from "esbuild";
+
+const { outputFiles } = await build({
+  stdin: { contents: [
+    "export { Repository } from './src/core/database';",
+    "export { DoubaoLyrics } from './src/core/doubao-lyrics';",
+    "export { recentEngineTitles } from './src/core/doubao-lyrics-history';",
+    "export { LyricReferenceHistory } from './src/core/lyric-reference-history';",
+  ].join("\n"), resolveDir: process.cwd() },
+  bundle: true, platform: "node", packages: "external", format: "cjs", write: false,
+});
+const compiled = { exports: {} };
+compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
+  compiled, compiled.exports, createRequire(import.meta.url), process.cwd(),
+);
+const { Repository, DoubaoLyrics, recentEngineTitles, LyricReferenceHistory } = compiled.exports;
+const newAccount = (repo, provider = "doubao_web") => {
+  const id = randomUUID();
+  repo.save("accounts", { id, name: "测试账号", provider });
+  return id;
+};
+function setup(t, content = "根据灵感写歌", filename = ":memory:") {
+  const repo = new Repository(filename);
+  t.after(() => repo.close());
+  const accountId = newAccount(repo), promptTemplateId = randomUUID();
+  repo.save("promptTemplates", { id: promptTemplateId, name: "测试引擎", content });
+  const core = new DoubaoLyrics(repo);
+  const start = (input = {}, owner) => core.start({
+    accountId, promptTemplateId, mode: "expert", maxRounds: 3, targetScore: 90, requestId: randomUUID(), ...input,
+  }, owner);
+  return { repo, core, start, accountId, promptTemplateId };
+}
+const rawLyrics = " [Verse 1 | 中阮·弱]\n篱前青苔~\n\n> 你回来‿\n（收声）\n";
+const draft = (overrides = {}) => ({ kind: "vocal", style: "国风、叙事；中阮与骨笛。", lyrics: rawLyrics, ...overrides });
+function send(core, job, value) {
+  const turn = core.next(job.requestId);
+  assert.ok(turn, "应有一个可认领的网页对话轮");
+  return core.answer(job.requestId, JSON.stringify(value), turn.turnId);
+}
+function exclusions(prompt, label) {
+  return JSON.parse(prompt.split(label)[1].split("\n")[0]);
+}
+const duplicateReferences = "借鉴蓝本需要排除的歌名：";
+const duplicateTitles = "需要排除的歌名：";
+
+test("人声稿完成一次优化评分后进入命名，结果保留完整歌词符号和空行", t => {
+  const f = setup(t, "完整引擎\n原创故事；风格由用户指定");
+  const requested = f.start({ maxRounds: 1 });
+  const first = f.core.next(requested.requestId);
+  assert.equal(first.accountId, f.accountId);
+  assert.equal(first.mode, "expert");
+  assert.match(first.prompt, /完整引擎\n原创故事；风格由用户指定\s+借鉴蓝本需要排除的歌名：/u);
+  assert.equal(f.core.next(requested.requestId), null);
+  let run = f.core.answer(requested.requestId, JSON.stringify(draft()), first.turnId);
+  assert.equal(run.phase, "review");
+  const review = f.core.next(run.requestId);
+  assert.ok(review.prompt.includes("[歌词]\n" + rawLyrics));
+  const finalLyrics = rawLyrics + "窗外雪深∧ …\n";
+  run = f.core.answer(run.requestId, JSON.stringify({ analysis: "补足尾段", lyrics: finalLyrics, score: 65 }), review.turnId);
+  assert.equal(run.phase, "title");
+  const titleTurn = f.core.next(run.requestId);
+  assert.ok(titleTurn.prompt.includes(finalLyrics));
+  run = f.core.answer(run.requestId, JSON.stringify({ title: "青·苔", alternateTitle: "窗 外 雪 深" }), titleTurn.turnId);
+  assert.equal(run.state, "completed");
+  assert.deepEqual(run.reviews.map(x => [x.round, x.analysis, x.score]), [[1, "补足尾段", 65]]);
+  assert.deepEqual({ ...run.result, blueprints: run.result.blueprints ?? [] },
+    { title: "青苔", alternateTitle: "窗外雪深", style: draft().style, lyrics: finalLyrics, blueprints: [] });
+  assert.equal(f.core.ready().length, 0);
+  assert.equal(f.core.status({ accountId: f.accountId }).requestId, run.requestId);
+});
+
+test("评分格式不合规时留在评审，取得有效结果才生成歌名", t => {
+  const f = setup(t);
+  let run = send(f.core, f.start({ maxRounds: 2, targetScore: 75 }), draft());
+  run = send(f.core, run, { score: "100?", lyrics: "无效" });
+  assert.equal(run.round, 0);
+  assert.equal(run.phase, "review");
+  run = send(f.core, run, { score: 75, analysis: "保留本轮", lyrics: "有效原文~\n" });
+  assert.equal(run.round, 1);
+  assert.equal(run.phase, "title");
+  run = send(f.core, run, { title: "青石", alternateTitle: "远村" });
+  assert.equal(run.score, 75);
+  assert.equal(run.result.lyrics, "有效原文~\n");
+  assert.deepEqual(run.reviews.map(x => x.score), [75]);
+});
+
+test("豆包只用本首的蓝本题材评审，明确偏离曲风或题材的稿件不采用", t => {
+  const template = "参照一首真实歌曲，写节庆国风。";
+  const f = setup(t, template);
+  new LyricReferenceHistory(f.repo).accept(f.promptTemplateId, randomUUID(), ["历史旧蓝本"]);
+  const theme = "团圆贺岁";
+  let run = send(f.core, f.start(), draft({ referenceTitles: ["当前蓝本"], referenceTheme: theme }));
+  const review = f.core.next(run.requestId);
+  for (const text of [template, "当前蓝本", theme, rawLyrics]) assert.ok(review.prompt.includes(text), text);
+  assert.doesNotMatch(review.prompt, /历史旧蓝本/u);
+  const offTopic = { analysis: "题材偏离", lyrics: "另一首歌的唱词", score: 100, styleMatches: true, themeMatches: false };
+  run = f.core.answer(run.requestId, JSON.stringify(offTopic), review.turnId);
+  assert.equal(run.phase, "review");
+  assert.equal(run.round, 0);
+  const retry = f.core.next(run.requestId);
+  assert.ok(retry.prompt.includes(rawLyrics));
+  assert.ok(!retry.prompt.includes(offTopic.lyrics));
+  run = f.core.answer(run.requestId, JSON.stringify({ analysis: "校对主题后收尾", lyrics: rawLyrics, score: 85,
+    styleMatches: true, themeMatches: true }), retry.turnId);
+  assert.equal(run.phase, "title");
+  assert.equal(run.reviews[0].themeMatches, true);
+});
+
+test("旧配置里不同的评审轮数和目标分不会让新流程重复评分", t => {
+  const f = setup(t);
+  for (const [maxRounds, targetScore, score] of [[4, 99, 94], [2, 60, 70]]) {
+    let run = send(f.core, f.start({ reviewPolicy: "configured", maxRounds, targetScore }), draft());
+    const finalLyrics = "[Outro | 骨笛]\n终稿~\n";
+    run = send(f.core, run, { analysis: "补全尾声", lyrics: finalLyrics, score });
+    assert.equal(run.phase, "title");
+    assert.deepEqual(run.reviews.map(r => [r.round,r.score]), [[1, score]]);
+    run = send(f.core, run, { title: "东渡" + score, alternateTitle: "林间" + score });
+    assert.equal(run.result.lyrics, finalLyrics);
+  }
+});
+
+test("纯音乐、灵感跳过评审；无蓝本的引擎可省略该字段；明确禁用时不登记参考", t => {
+  const f = setup(t, "原创灵感，无需任何蓝本。");
+  new LyricReferenceHistory(f.repo).accept(f.promptTemplateId, randomUUID(), ["此引擎曾使用的旧蓝本"]);
+  for (const kind of ["instrumental", "inspiration"]) {
+    let run = f.start();
+    const generation = f.core.next(run.requestId);
+    assert.deepEqual(exclusions(generation.prompt, duplicateReferences), []);
+    run = f.core.answer(run.requestId, JSON.stringify(draft({ kind, lyrics: null, blueprints: ["不应采用"] })), generation.turnId);
+    assert.equal(run.phase, "generate");
+    run = send(f.core, run, { kind, style: "弦乐和中阮" });
+    assert.equal(run.phase, "title");
+    run = send(f.core, run, kind === "instrumental" ? { title: "南岸", alternateTitle: "翠羽" } : { title: "微风", alternateTitle: "澄明" });
+    assert.equal(Object.hasOwn(run.result, "lyrics"), false);
+    assert.equal(run.round, 0);
+    assert.equal(run.score, undefined);
+  }
+});
+
+test("蓝本按采纳曲数滚动500首，501次仍排除第一首，提交新曲后第502次释放第一首", t => {
+  const f = setup(t, "选择2首蓝本，原创纯音乐。");
+  for (let i = 0; i < 250; i++) {
+    const job = f.start();
+    let run = send(f.core, job, draft({ kind: "instrumental", lyrics: "", blueprints: ["原曲" + (2*i), "原曲" + (2*i+1)] }));
+    assert.equal(run.phase, "title");
+    f.core.stop({ accountId: f.accountId, requestId: run.requestId });
+  }
+  let run = f.start();
+  let pending = f.core.next(run.requestId);
+  const before = exclusions(pending.prompt, duplicateReferences);
+  assert.equal(before.length, 500);
+  assert.equal(before[0], "原曲0");
+  assert.equal(before.at(-1), "原曲499");
+  run = f.core.answer(run.requestId, JSON.stringify(draft({ kind: "instrumental", lyrics: "", blueprints: ["《原曲０》", "新曲"] })), pending.turnId);
+  assert.equal(run.phase, "generate");
+  run = send(f.core, run, draft({ kind: "instrumental", lyrics: "", blueprints: ["原曲500", "原曲501"] }));
+  assert.equal(run.phase, "title");
+  const following = f.start();
+  pending = f.core.next(following.requestId);
+  const after = exclusions(pending.prompt, duplicateReferences);
+  assert.deepEqual(after, [...before.slice(2), "原曲500", "原曲501"]);
+  assert.equal(f.core.answer(following.requestId, JSON.stringify(draft({ blueprints: ["原曲0", "原曲1"] })), pending.turnId).phase, "review");
+});
+
+test("并发账号同一引擎的草稿原子登记，只要求冲突任务重选；迟到和重复回执不再次入窗", t => {
+  const f = setup(t, "选择1首蓝本歌曲");
+  const a = f.start(), b = f.start({ accountId: newAccount(f.repo) });
+  const aTurn = f.core.next(a.requestId), bTurn = f.core.next(b.requestId);
+  const song = draft({ blueprints: ["星 河"] });
+  assert.equal(f.core.answer(a.requestId, JSON.stringify(song), aTurn.turnId).phase, "review");
+  assert.equal(f.core.answer(a.requestId, JSON.stringify(song), aTurn.turnId).phase, "review");
+  assert.equal(f.core.answer(b.requestId, JSON.stringify(draft({ blueprints: ["《星河》"] })), bTurn.turnId).phase, "generate");
+  const retry = f.core.next(b.requestId);
+  assert.deepEqual(exclusions(retry.prompt, duplicateReferences), ["星 河"]);
+  assert.equal(f.core.answer(b.requestId, JSON.stringify(song), bTurn.turnId).phase, "generate");
+  assert.equal(f.core.answer(b.requestId, JSON.stringify(draft({ blueprints: ["木窗"] })), retry.turnId).phase, "review");
+  const otherEngine = randomUUID();
+  f.repo.save("promptTemplates", { id: otherEngine, name: "独立引擎", content: "借鉴歌曲" });
+  assert.deepEqual(exclusions(f.core.next(f.start({ promptTemplateId: otherEngine }).requestId).prompt, duplicateReferences), []);
+});
+
+test("同引擎500首作品的双歌名提前排除，定名时并发复核；只更换冲突歌名，保留已评审稿", t => {
+  const f = setup(t);
+  f.repo.transaction(() => {
+    for (let i = 0; i < 500; i++) f.repo.save("lyricJobs", {
+      id: "classic" + i, promptEngineId: "template:" + f.promptTemplateId, createdAt: new Date(1_700_000_000_000 + i).toISOString(),
+      versions: [{ title: "历史甲" + i, alternateTitle: "历史乙" + i }],
+    });
+  });
+  let a = send(f.core, f.start(), draft());
+  let b = send(f.core, f.start({ accountId: newAccount(f.repo) }), draft());
+  a = send(f.core, a, { score: 95, analysis: "已达标", lyrics: rawLyrics });
+  b = send(f.core, b, { score: 95, analysis: "已达标", lyrics: rawLyrics });
+  const aTurn = f.core.next(a.requestId), bTurn = f.core.next(b.requestId);
+  const seen = exclusions(aTurn.prompt, duplicateTitles);
+  assert.equal(seen.length, 1000);
+  assert.ok(seen.includes("历史乙0") && seen.includes("历史甲499"));
+  a = f.core.answer(a.requestId, JSON.stringify({ title: "雨夜初晴", alternateTitle: "春山" }), aTurn.turnId);
+  assert.equal(a.state, "completed");
+  b = f.core.answer(b.requestId, JSON.stringify({ title: "雨夜 初晴", alternateTitle: "落雪" }), bTurn.turnId);
+  assert.equal(b.phase, "title");
+  const fix = f.core.next(b.requestId);
+  assert.ok(fix.prompt.includes("落雪"));
+  const latest = exclusions(fix.prompt, duplicateTitles);
+  assert.ok(latest.includes("春山") && !latest.includes("历史甲0") && !latest.includes("历史乙0"));
+  b = f.core.answer(b.requestId, JSON.stringify({ title: "长风", alternateTitle: "擅自重命名" }), fix.turnId);
+  assert.equal(b.result.title, "长风");
+  assert.equal(b.result.alternateTitle, "落雪");
+  assert.equal(b.result.lyrics, rawLyrics);
+  assert.ok(recentEngineTitles(f.repo, "template:" + f.promptTemplateId, f.promptTemplateId, null).includes("落雪"));
+});
+
+test("请求幂等，发出轮次后重启不重复提交；上轮已接收和未开始的任务可以续取", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "rainfall-doubao-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filename = path.join(dir, "test.sqlite");
+  const f = setup(t, "初始引擎", filename);
+  const queued = f.start(), pending = f.start();
+  const owner = { runId: randomUUID(), itemId: randomUUID(), attemptId: randomUUID(), kind: "vocal", templateContent: "冻结的引擎", theme: "旧巷" };
+  const plan = f.start({}, owner);
+  const first = f.core.next(plan.requestId);
+  assert.ok(first.prompt.includes("冻结的引擎") && first.prompt.includes("旧巷"));
+  f.core.answer(plan.requestId, JSON.stringify(draft()), first.turnId);
+  const inflight = f.core.next(pending.requestId);
+  assert.ok(inflight);
+  assert.equal(f.start({ requestId: pending.requestId }).requestId, pending.requestId);
+  assert.throws(() => f.start({ requestId: pending.requestId, mode: "fast" }), /DOUBAO_REQUEST_CONFLICT/u);
+  assert.equal(f.core.status({ accountId: f.accountId }).requestId, pending.requestId);
+  f.repo.close();
+  const repo = new Repository(filename), core = new DoubaoLyrics(repo);
+  try {
+    core.recover();
+    assert.equal(core.status({ accountId: f.accountId, requestId: pending.requestId }).reason, "DOUBAO_REPLY_INTERRUPTED");
+    assert.equal(core.answer(pending.requestId, JSON.stringify(draft()), inflight.turnId).state, "failed");
+    assert.equal(core.next(queued.requestId).phase, "generate");
+    assert.equal(core.next(plan.requestId).phase, "review");
+    core.stop({ accountId: f.accountId, requestId: plan.requestId });
+    assert.equal(core.status({ accountId: f.accountId, requestId: plan.requestId }).state, "stopped");
+    assert.equal(core.fail(plan.requestId, "DOUBAO_REPLY_INVALID").state, "stopped");
+    assert.equal(core.next(plan.requestId), null);
+  } finally { repo.close(); }
+});
+
+test("旧版已保存的初稿从评审续取，保留蓝本和此前的音乐材料", t => {
+  const f = setup(t, "选取1首借鉴歌曲。");
+  const initial = send(f.core, f.start(), draft({ blueprints: ["旧回执"] }));
+  const key = "doubao-lyrics:job:" + initial.requestId;
+  const row = f.repo.get("settings", key);
+  delete row.job.workflow;
+  delete row.job.referenceTitles;
+  row.job.draft.blueprints = ["旧回执"];
+  f.repo.save("settings", row);
+  f.core.recover();
+  const review = f.core.next(initial.requestId);
+  assert.equal(review.phase, "review");
+  assert.ok(review.prompt.includes(rawLyrics));
+  const named = f.core.answer(initial.requestId, JSON.stringify({ lyrics: rawLyrics, analysis: "达标", score: 90 }), review.turnId);
+  const done = send(f.core, named, { title: "书页", alternateTitle: "雪细" });
+  assert.deepEqual(done.result.blueprints, ["旧回执"]);
+  assert.equal(done.result.lyrics, rawLyrics);
+  assert.deepEqual(new LyricReferenceHistory(f.repo).recent(f.promptTemplateId), ["旧回执"]);
+});
+
+test("旧任务已有与稿件一致的评分时接续命名，不再要求评分", t => {
+  const f = setup(t);
+  const initial = send(f.core, f.start({ maxRounds: 4 }), draft());
+  const reviewed = send(f.core, initial, { score: 75, analysis: "已完成评审", lyrics: rawLyrics });
+  const key = "doubao-lyrics:job:" + initial.requestId;
+  const legacy = f.repo.get("settings", key);
+  delete legacy.job.workflow;
+  legacy.job.phase = "review";
+  f.repo.save("settings", legacy);
+  f.core.recover();
+  const naming = f.core.next(initial.requestId);
+  assert.equal(naming.phase, "title");
+  assert.ok(naming.prompt.includes(rawLyrics));
+  const final = f.core.answer(reviewed.requestId, JSON.stringify({ title: "小巷", alternateTitle: "炉火" }), naming.turnId);
+  assert.equal(final.round, 1);
+  assert.equal(final.result.lyrics, rawLyrics);
+});
+
+test("文本 API 和豆包共享近期蓝本，并兼容旧使用记录", t => {
+  const f = setup(t, "参考歌曲。");
+  const shared = new LyricReferenceHistory(f.repo);
+  f.repo.db.exec("CREATE TABLE IF NOT EXISTS lyric_blueprint_tracks(id INTEGER PRIMARY KEY, engineId TEXT);" +
+    "CREATE TABLE IF NOT EXISTS lyric_blueprint_evidence(trackId INTEGER, sourceUrl TEXT, imported INTEGER, data TEXT);" +
+    "CREATE TABLE IF NOT EXISTS lyric_blueprint_usage(sequence INTEGER PRIMARY KEY, engineId TEXT, trackId INTEGER)");
+  const legacyReceipt = (trackId, title) => f.repo.transaction(() => {
+    f.repo.db.prepare("INSERT INTO lyric_blueprint_tracks(id,engineId) VALUES (?,?)").run(trackId, f.promptTemplateId);
+    f.repo.db.prepare("INSERT INTO lyric_blueprint_evidence(trackId,sourceUrl,imported,data) VALUES (?,?,1,?)").run(trackId, "fixture", JSON.stringify({ title }));
+    f.repo.db.prepare("INSERT INTO lyric_blueprint_usage(engineId,trackId) VALUES (?,?)").run(f.promptTemplateId, trackId);
+  });
+  legacyReceipt(1, "旧曲");
+  const run = f.start(), first = f.core.next(run.requestId);
+  assert.deepEqual(exclusions(first.prompt, duplicateReferences), ["旧曲"]);
+  f.core.answer(run.requestId, JSON.stringify(draft({ blueprints: ["新曲"] })), first.turnId);
+  assert.equal(shared.accept(f.promptTemplateId, randomUUID(), ["新曲"]), false);
+  legacyReceipt(2, "旧版并发曲");
+  assert.equal(shared.accept(f.promptTemplateId, randomUUID(), ["第三首"]), true);
+  assert.deepEqual(exclusions(f.core.next(f.start().requestId).prompt, duplicateReferences), ["旧曲", "新曲", "旧版并发曲", "第三首"]);
+});

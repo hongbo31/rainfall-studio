@@ -10,6 +10,7 @@ import { listApiProfiles } from "./api-profiles";
 import { supportsImageApiModel, musicApiChannel, textProviderBaseUrls } from "../shared/api-profiles";
 import { artistRecordingSingers } from "../shared/local-artist";
 import type { PlanCenterPlan } from "../shared/plan-center";
+import { isDoubaoLyricWorkflow } from "../shared/plan-workflow-graph";
 import { browserMusicProviders, workflowBrowserMusic } from "../shared/plan-workflow-fields";
 const key = "generation-config:v1";
 export type GenerationDefaults = {
@@ -135,7 +136,10 @@ export function freezePlanRoutes(
   const browserRoute = browser && browserMusicProviders[browser.provider].route;
   const snapshot: RouteSnapshot = {
     defaultsRevision: readGenerationConfig(repo).revision,
-    text: freezeRoute(repo, "text", plan.routing.text),
+    text: isDoubaoLyricWorkflow(plan.workflow?.graph) ? {
+      role: "text", source: "default", profileId: null, profileRevision: null, providerId: "doubao_web",
+      channel: "doubao_web", modelId: null, credentialRef: null, capability: "text_browser", reason: null,
+    } : freezeRoute(repo, "text", plan.routing.text),
     image: freezePlanImage(repo, plan),
     music: browser && browserRoute ? {
       role: "music", source: "default", providerId: browser.provider, channel: browserRoute,
@@ -196,6 +200,7 @@ export function planRouteIssue(
     ...(plan.outputs.music && !workflowBrowserMusic(plan.workflow) ? ["music" as const] : []),
   ];
   for (const role of roles) {
+    if (role === "text" && isDoubaoLyricWorkflow(plan.workflow?.graph)) continue;
     const frozen = plan.routeSnapshot[role];
     if (
       frozen.source === "default" &&
@@ -287,6 +292,7 @@ export function frozenRouteIssue(
     ...(plan.outputs.music && !workflowBrowserMusic(plan.workflow) ? ["music" as const] : []),
   ];
   for (const role of roles) {
+    if (role === "text" && isDoubaoLyricWorkflow(plan.workflow?.graph)) continue;
     const f = plan.routeSnapshot[role],
       p = f.profileId
         ? listApiProfiles(repo).find((p) => p.id === f.profileId)

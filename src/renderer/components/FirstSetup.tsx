@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useStudio } from "../context";
+import { isRendererQueryCancelled } from "../query-scheduler";
 import HelpNote from "./HelpNote";
 
 export default function FirstSetup({ onModels }: { onModels: () => void }) {
@@ -11,12 +12,13 @@ export default function FirstSetup({ onModels }: { onModels: () => void }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let active = true;
-    const load = async () => {
+    const load = async (automatic = false) => {
+      const options = { refreshSnapshot: false, queryPriority: automatic ? "automatic" as const : "interactive" as const };
       try {
         const [profiles, textConfigs, { plans }] = await Promise.all([
-          call("apiProfile.list", {}),
-          call("textConfig.list", {}),
-          call("planCenter.list", {}),
+          call("apiProfile.list", {}, options),
+          call("textConfig.list", {}, options),
+          call("planCenter.list", {}, options),
         ]);
         if (active) {
           setCounts({
@@ -39,12 +41,12 @@ export default function FirstSetup({ onModels }: { onModels: () => void }) {
           });
           setFailed(false);
         }
-      } catch {
-        if (active) setFailed(true);
+      } catch (error) {
+        if (active && !isRendererQueryCancelled(error)) setFailed(true);
       }
     };
     void load();
-    const timer = setInterval(() => void load(), 5000);
+    const timer = setInterval(() => void load(true), 5000);
     return () => {
       active = false;
       clearInterval(timer);

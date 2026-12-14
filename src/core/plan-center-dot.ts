@@ -16,6 +16,13 @@ function requests(s:DotStudio,runId?:string):PlanDotRequest[]{
  return s.repo.settingsByPrefix(planDotRequestPrefix,runId ? {path:'$.request.runId',values:[runId]} : undefined)
   .map(row=>PlanDotRequestSchema.parse(row.request));
 }
+function requestsForRuns(s:DotStudio,runIds:readonly string[]):PlanDotRequest[]{
+ return runIds.length?s.repo.settingsByPrefix(planDotRequestPrefix,{path:'$.request.runId',values:runIds})
+  .map(row=>PlanDotRequestSchema.parse(row.request)):[];
+}
+function requestsForExternalItems(s:DotStudio,externalItemIds:readonly string[]):PlanDotRequest[]{
+ return s.repo.planDotRequestsByExternalItems(externalItemIds).map(row=>PlanDotRequestSchema.parse(row.request));
+}
 function associations(s:DotStudio,runId?:string):PlanDotAssociation[]{
  return s.repo.settingsByPrefix(planDotAssociationPrefix,runId ? {path:'$.association.runId',values:[runId]} : undefined)
   .map(row=>PlanDotAssociationSchema.parse(row.association));
@@ -23,10 +30,29 @@ function associations(s:DotStudio,runId?:string):PlanDotAssociation[]{
 function saveAssociation(s:DotStudio,a:PlanDotAssociation){s.repo.save('settings',{id:planDotAssociationPrefix+a.requestId,association:PlanDotAssociationSchema.parse(a)});}
 function sameIdentity(c:Row,r:PlanDotRequest){return c.source?.verification==='local_channel'&&c.source.channelId===r.channelId&&c.externalItemId===r.expectedExternalItemId&&c.artistId===r.artistId&&(c.artistRef??c.source.artistRef)===r.artistRef&&(!c.source.workspaceId||c.source.workspaceId===r.workspaceId)&&(!c.source.workspaceRef||c.source.workspaceRef===r.workspaceRef);}
 function matches(c:Row,r:PlanDotRequest){return sameIdentity(c,r)&&c.externalRevision===r.revision;}
+const requestIdentity=(channelId:string,externalItemId:string,artistId:string,artistRef:string)=>JSON.stringify([channelId,externalItemId,artistId,artistRef]);
+const candidateIdentity=(candidate:Row)=>requestIdentity(candidate.source?.channelId,candidate.externalItemId,candidate.artistId,candidate.artistRef??candidate.source?.artistRef);
 function collect(s:DotStudio,blockers:Blocker[]){
- const service=s.planCenterService(),rows=service.list(),allRequests=requests(s),allAssociations=associations(s);
+ const service=s.planCenterService(),allRequests=requests(s),allAssociations=associations(s);
+ const associationByRequest=new Map(allAssociations.map(a=>[a.requestId,a]));
+ const associatedCandidates=new Map<string,Set<string>>();
+ for(const a of allAssociations){const owners=associatedCandidates.get(a.candidateId)??new Set<string>();owners.add(a.requestId);associatedCandidates.set(a.candidateId,owners);}
+ const ownersByIdentity=new Map<string,PlanDotRequest[]>();
+ for(const r of allRequests){const key=requestIdentity(r.channelId,r.expectedExternalItemId,r.artistId,r.artistRef),owners=ownersByIdentity.get(key)??[];owners.push(r);ownersByIdentity.set(key,owners);}
+ const unresolved=allRequests.filter(r=>{const associated=associationByRequest.get(r.requestId);return !associated||associated.status==='received';});
+ const externalIdsByChannel=new Map<string,Set<string>>();
+ for(const r of unresolved){const ids=externalIdsByChannel.get(r.channelId)??new Set<string>();ids.add(r.expectedExternalItemId);externalIdsByChannel.set(r.channelId,ids);}
+ const candidatesByIdentity=new Map<string,Row[]>();
+ for(const [channelId,externalIds] of externalIdsByChannel){
+  for(const candidate of s.repo.textCandidatesByDotItems(channelId,[...externalIds])){
+   const key=candidateIdentity(candidate),rows=candidatesByIdentity.get(key)??[];rows.push(candidate);candidatesByIdentity.set(key,rows);
+  }
+ }
+ const runIds=[...new Set(unresolved.map(r=>r.runId))],itemIds=[...new Set(unresolved.map(r=>r.itemId))];
+ const runsById=new Map(s.repo.settingsByPrefix('plan-center:run:',{path:'$.value.id',values:runIds}).map(row=>[row.value.id,row.value]));
+ const itemsById=new Map(s.repo.settingsByPrefix('plan-center:item:',{path:'$.value.id',values:itemIds}).map(row=>[row.value.id,row.value]));
  for(const r of allRequests){
-  let associated=allAssociations.find(a=>a.requestId===r.requestId);
+  const associated=associationByRequest.get(r.requestId);
   if(associated&&associated.status!=='received'){
    // A text-only import may have been acknowledged before its separately verified cover arrived.
    // Preserve the original ownership/status and append only that candidate's first exact cover.
@@ -34,9 +60,10 @@ function collect(s:DotStudio,blockers:Blocker[]){
    if(c?.cover&&!associated.coverAssetId&&matches(c,r))saveAssociation(s,{...associated,coverAssetId:c.cover.assetId,coverSha256:c.cover.sha256});
    continue;
   }
-  const run=rows.runs.find(run=>run.id===r.runId),item=rows.items.find(item=>item.id===r.itemId);
+  const run=runsById.get(r.runId),item=itemsById.get(r.itemId);
   if(!run||!item){blockers.push({itemId:r.itemId,reason:'DOT_REQUEST_OWNER_MISSING'});continue;}
-  const candidates=s.repo.all('textCandidates').filter(c=>matches(c,r));
+  const identity=requestIdentity(r.channelId,r.expectedExternalItemId,r.artistId,r.artistRef);
+  const candidates=(candidatesByIdentity.get(identity)??[]).filter(c=>matches(c,r));
   const valid=candidates.filter(c=>{
    const echo=c.source.requestEcho;
    if(echo)return inboxHash(echo)===inboxHash(r);
@@ -44,10 +71,10 @@ function collect(s:DotStudio,blockers:Blocker[]){
    // Reusing a custom ID therefore never makes an old candidate the next run's material.
    // A v1 producer did not echo a request. Revisions alone cannot establish which
    // run requested a reused custom ID, even though v2 allocation now increments them.
-   const owners=allRequests.filter(other=>sameIdentity(c,other));
+   const owners=(ownersByIdentity.get(candidateIdentity(c))??[]).filter(other=>sameIdentity(c,other));
    if(owners.length!==1){blockers.push({itemId:r.itemId,candidateId:c.id,reason:'DOT_LEGACY_AMBIGUOUS'});return false;}
    return true;
-  }).filter(c=>!allAssociations.some(a=>a.candidateId===c.id&&a.requestId!==r.requestId));
+  }).filter(c=>![...(associatedCandidates.get(c.id)??[])].some(requestId=>requestId!==r.requestId));
   if(valid.length!==1){if(valid.length>1)blockers.push({itemId:r.itemId,reason:'DOT_CANDIDATE_AMBIGUOUS'});continue;}
   const c=valid[0],draft=s.repo.maybe('drafts',c.draftId);
   if(!draft||draft.artistId!==r.artistId){blockers.push({itemId:r.itemId,reason:'DOT_DRAFT_SCOPE_MISMATCH'});continue;}
@@ -65,7 +92,16 @@ function collect(s:DotStudio,blockers:Blocker[]){
 export function syncPlanDot(s:DotStudio){
  const blockers:Blocker[]=[];
  s.repo.transaction(()=>{
-  const rows=s.planCenterService().list(),existing=requests(s),configured=InboxChannelSchema.safeParse(s.repo.maybe('settings','inbox-channel')?.channel);
+  const rows=s.planCenterService().schedulerSnapshot(),dotRuns=rows.runs.filter(run=>run.snapshot.material.source==='dot'&&!run.stopRequested&&!['completed','failed','stopped'].includes(run.state));
+  const dotRunIds=dotRuns.map(run=>run.id),dotRunIdSet=new Set(dotRunIds);
+  const dotItems=rows.items.filter(item=>dotRunIdSet.has(item.runId));
+  const dotItemsByRun=new Map<string,typeof dotItems>();
+  for(const item of dotItems){const items=dotItemsByRun.get(item.runId)??[];items.push(item);dotItemsByRun.set(item.runId,items);}
+  const configured=InboxChannelSchema.safeParse(s.repo.maybe('settings','inbox-channel')?.channel);
+  const existing=requestsForRuns(s,dotRunIds);
+  const expectedExternalItemIds=[...new Set(dotItems.map(item=>item.expectedExternalItemId))];
+  const historicalRequests=requestsForExternalItems(s,expectedExternalItemIds);
+  const historicalCandidates=configured.success?s.repo.textCandidatesByDotItems(configured.data.id,expectedExternalItemIds):[];
   // Repository.transaction uses BEGIN IMMEDIATE. Read both imported and reserved
   // revisions under that writer lock, including every stopped/expired request.
   // Existing request snapshots are never rewritten on restart or re-export.
@@ -73,11 +109,10 @@ export function syncPlanDot(s:DotStudio){
   const observe=(channelId:string,externalId:string,revision:number)=>{
    if(Number.isInteger(revision)&&revision>0){const key=revisionKey(channelId,externalId);revisions.set(key,Math.max(revisions.get(key)??0,revision));}
   };
-  for(const r of existing)observe(r.channelId,r.expectedExternalItemId,r.revision);
-  for(const c of s.repo.all('textCandidates'))if(typeof c.source?.channelId==='string'&&typeof c.externalItemId==='string')observe(c.source.channelId,c.externalItemId,c.externalRevision);
-  for(const run of rows.runs){
-   if(run.stopRequested||['completed','failed','stopped'].includes(run.state)||run.snapshot.material.source!=='dot')continue;
-   for(const item of rows.items.filter(i=>i.runId===run.id)){
+  for(const r of historicalRequests)observe(r.channelId,r.expectedExternalItemId,r.revision);
+  for(const c of historicalCandidates)if(typeof c.source?.channelId==='string'&&typeof c.externalItemId==='string')observe(c.source.channelId,c.externalItemId,c.externalRevision);
+  for(const run of dotRuns){
+   for(const item of dotItemsByRun.get(run.id)??[]){
     if(existing.some(r=>r.itemId===item.id))continue;
     const material=run.snapshot.material;
     if(!configured.success||configured.data.id!==material.channel||configured.data.artistRefs[material.identity]!==run.snapshot.artistId){blockers.push({itemId:item.id,reason:'DOT_CHANNEL_IDENTITY_REQUIRED'});continue;}

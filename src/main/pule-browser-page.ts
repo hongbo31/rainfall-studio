@@ -1,29 +1,56 @@
-import type { Download, ElementHandle, Locator, Page } from "playwright-core";
+import type { ElementHandle, Locator, Page } from "playwright-core";
 import {
   puleCreateUrl, puleDownloadRetryLimit, puleDownloadTimeoutMs, puleOrigin,
-  type PuleCharge, type PuleScope, type PuleSessionState, type PuleStart, type PuleStep, type PuleVersion,
+  type PuleBrowserDiagnostic, type PuleCharge, type PuleScope, type PuleSessionState, type PuleStart, type PuleStep, type PuleVersion,
 } from "../shared/pule-browser";
-import type { PuleBrowserReceiptLookup, PuleBrowserReceiptMatch } from "../shared/plan-pule";
-import { inspectPuleSession, puleSignInControl, puleSignInDialog } from "./pule-session";
+import type { PlanPuleSunoRows, PuleBrowserReceiptLookup, PuleBrowserReceiptMatch } from "../shared/plan-pule";
+import { dismissPuleStartupPopups, inspectPuleSession, puleSignInControl, puleSignInDialog,
+  refreshPulePageForExitPrompt, waitForPulePageLoad } from "./pule-session";
 import { repairPuleCreateDisplay } from "./pule-page-recovery";
-import { preparePuleWave, receivePuleWave } from "./pule-wav-transfer";
+import { preparePuleWave, receivePuleWave, type PuleWaveDownload, type PuleWavePreparationState } from "./pule-wav-transfer";
+import { navigatePlatformPage } from "./browser-navigation";
 
 export type PulePageInput = PuleStart & Pick<PuleScope, "gender" | "timbre" | "timbreWeight" | "styleWeight"> & { audioPath?: string };
 type PuleDownloadPhase = { kind: "download"; songIds: readonly string[]; versions: readonly PuleVersion[]; includeCovers?: true };
 export type PulePagePhase = { kind: "submit" } | PuleDownloadPhase;
 type UseDownloadRetry = (version: PuleVersion) => boolean;
 
+async function clickPuleByDom(locator: Locator | ElementHandle<Node>, guard: () => void | Promise<void>, timeout: number,
+  unavailableCode = "PULE_CLICK_CONTROL_UNAVAILABLE") {
+  await guard();
+  const isLocator = "waitFor" in locator;
+  try {
+    if (isLocator) await locator.waitFor({ state: "visible", timeout });
+    else await locator.waitForElementState("visible", { timeout });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") throw Error(unavailableCode, { cause: error });
+    throw error;
+  }
+  const handle = isLocator ? await locator.elementHandle() : locator;
+  if (!handle) throw Error(unavailableCode);
+  const dispatched = await handle.evaluate(element => {
+    if (!(element instanceof HTMLElement) || element.matches(":disabled") || element.getAttribute("aria-disabled") === "true")
+      return false;
+    element.click();
+    return true;
+  });
+  if (!dispatched) throw Error(unavailableCode);
+}
+
 export type PulePageHooks = {
   guard: () => void | Promise<void>;
   validateAudio: () => void;
-  step: (step: PuleStep) => void;
+  step: (step: PuleStep) => void | Promise<void>;
   approveCover: (credits: number) => Promise<void>;
   beforeCharge: (kind: PuleCharge, credits?: number, beforeSongIds?: string[]) => void | Promise<void>;
   beforeGeneration?: () => Promise<void>;
-  identify: (ids: string[]) => void | Promise<void>;
+  identify: (ids: string[], sunoRows?: PlanPuleSunoRows) => void | Promise<void>;
   useDownloadRetry?: UseDownloadRetry;
+  /** Plan downloads may continue by verified song ID when the optional remote rename UI fails. */
+  continueOnRenameFailure?: boolean;
   audioProgress?: (phase: "preparing" | "downloading", version: PuleVersion) => Promise<void>;
-  saveWave: (version: PuleVersion, songId: string, download: Download, title: string, deadline?: number) => Promise<void>;
+  diagnostic?: (event: PuleBrowserDiagnostic) => void | Promise<void>;
+  saveWave: (version: PuleVersion, songId: string, download: PuleWaveDownload, title: string, deadline?: number) => Promise<void>;
   generateCover: (version: PuleVersion, songId: string, title: string) => Promise<void>;
 };
 type Timeouts = {
@@ -38,11 +65,21 @@ type Timeouts = {
   download: number;
   poll: number;
 };
+const wavPreparationTimeoutMs = 10 * 60_000;
 const productionTimeouts: Timeouts = {
   control: 15_000, form: 45_000, inputSettle: 600, afterSubmit: 8_000, afterWavClick: 2_000,
   login: 10 * 60_000, processing: 12 * 60_000, generation: 20 * 60_000, download: puleDownloadTimeoutMs, poll: 800,
 };
 const createPath = new URL(puleCreateUrl).pathname;
+const safePagePath = (page: Page) => {
+  try {
+    const url = new URL(page.url());
+    if (url.origin !== puleOrigin) return "/external";
+    if (url.pathname === createPath) return createPath;
+    if (/^\/(?:login|auth|signin)(?:\/|$)/u.test(url.pathname)) return "/login";
+    return "/other";
+  } catch { return "/unknown"; }
+};
 const useTimbre = "使用此音色";
 const production = /^立即制作(?:\s*[（(]\s*\d+\s*积分\s*[）)]|\s*(?:[·•]\s*)?\d+\s*积分\s*\/\s*\d+\s*首)?$/u;
 const productionButtonPath =
@@ -53,14 +90,15 @@ const more = /^更多(?:操作)?$/u;
 const generating = /^生成中(?:[.…]+)?$/u;
 const uploading = /^版权歌曲上传中(?:[.…]+)?$/u;
 const retryableDownloadErrors = new Set(["PULE_DOWNLOAD_NOT_STARTED", "PULE_DOWNLOAD_TIMEOUT", "PULE_WAV_LINK_TIMEOUT",
-  "PULE_WAV_LINK_FAILED", "PULE_WAV_TRANSFER_FAILED"]);
+  "PULE_WAV_LINK_FAILED", "PULE_WAV_TRANSFER_FAILED", "PULE_WAV_DNS_FAILED"]);
 const coverFailureCode = /^PULE_COVER_(?:GENERATION_FAILED|GENERATION_UNCONFIRMED|HTTP_4\d\d|INVALID|SAVE_FAILED)$/u;
 
 const visible = (locator: Locator) => locator.filter({ visible: true });
 const songList = (page: Page) => page.locator("#music-list");
-// Within a song li, the official title is div[1]/div[2]/div[1]/a and More is div[2]/button.
+// Keep the confirmed song ID as the row anchor; the current More label is nested in li/div[2].
 const songTitlePath = ":scope > div:nth-of-type(1) > div:nth-of-type(2) > div:nth-of-type(1) > a";
-const songMorePath = ":scope > div:nth-of-type(2) > button";
+const songMorePath = 'xpath=./div[2]//span[normalize-space(text())="更多"]';
+const legacySongMorePath = ":scope > div:nth-of-type(2) > button";
 type SongRow = { id: string | null; title: string };
 type VerifiedSong = { id: string; title: string };
 
@@ -112,7 +150,8 @@ export async function readPuleBrowserReceipt(page: Page, match: PuleBrowserRecei
   { timeout = 12_000, poll = 800 } = {}): Promise<PuleBrowserReceiptLookup> {
   guard();
   const deadline = performance.now() + timeout;
-  await page.goto(puleCreateUrl, { waitUntil: "domcontentloaded", timeout });
+  await navigatePlatformPage(page, puleCreateUrl, timeout, { platform: "PULE", origin: puleOrigin, guard });
+  await waitForPulePageLoad(page, guard, timeout);
   const results = songList(page);
   const tab = visible(page.getByRole("tab", { name: "自定义模式", exact: true }));
   const busy = visible(page.locator("span").filter({ hasText: generating }));
@@ -121,18 +160,20 @@ export async function readPuleBrowserReceipt(page: Page, match: PuleBrowserRecei
   let last: PuleBrowserReceiptLookup = { state: "unavailable" };
   do {
     guard();
+    if (new URL(page.url()).origin === puleOrigin) await dismissPuleStartupPopups(page, guard, 15_000, true);
     const state = await inspectPuleSession(page);
     if (state === "signed_in") {
       if (!opened && !await results.isVisible() && await tab.count() === 1) {
-        guard();
-        await tab.click({ timeout: Math.max(1, deadline - performance.now()) });
+        await clickPuleByDom(tab, guard, Math.max(1, deadline - performance.now()), "PULE_CREATE_TAB_UNAVAILABLE");
         opened = true;
       }
       if (await results.isVisible() && !await busy.count()) {
         const result = findBrowserReceipt(await readSongs(page), match);
         guard();
-        if (new URL(page.url()).pathname !== createPath || await inspectPuleSession(page) !== "signed_in")
+        if (new URL(page.url()).pathname !== createPath || new URL(page.url()).origin !== puleOrigin)
           return { state: "unavailable" };
+        await dismissPuleStartupPopups(page, guard, 15_000, true);
+        if (await inspectPuleSession(page) !== "signed_in") return { state: "unavailable" };
         if (result.state === "found") {
           if (lastPair?.[0] === result.songIds[0] && lastPair[1] === result.songIds[1]) return result;
           lastPair = result.songIds;
@@ -185,7 +226,7 @@ export async function withPuleDownloadRetry(
       const pending = pendingDownloads();
       const failedVersion = pending?.versions[0];
       if (!failedVersion || !useDownloadRetry(failedVersion)) throw error;
-      // Reopen with the saved song IDs after the old page and its late download events are gone.
+        // Re-enter the download phase with saved IDs; the caller keeps its task browser through retries.
       phase = pending;
     }
   }
@@ -196,10 +237,19 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   const time = { ...productionTimeouts, ...timeouts };
   page.setDefaultTimeout(time.control);
   let currentStep: PuleStep = "opening";
-  const step = (value: PuleStep) => {
-    currentStep = value;
-    hooks.step(value);
+  let lastStepAt = Date.now();
+  const diagnostic = async (event: Omit<PuleBrowserDiagnostic, "at" | "step">) => {
+    try { await hooks.diagnostic?.({ ...event, at: new Date().toISOString(), step: currentStep }); }
+    catch { /* Diagnostics must never block a provider action or cause it to be retried. */ }
   };
+  const step = async (value: PuleStep) => {
+    const now = Date.now();
+    if (currentStep !== value) await diagnostic({ event: "step", outcome: "passed", durationMs: now - lastStepAt });
+    currentStep = value;
+    lastStepAt = now;
+    await hooks.step(value);
+  };
+  if (new URL(page.url()).origin === puleOrigin) await waitForPulePageLoad(page, hooks.guard);
   const unavailableControlCode = () => `PULE_${currentStep.toUpperCase()}_CONTROL_UNAVAILABLE`;
   const button = (name: string | RegExp, scope: Page | Locator = page) =>
     visible(scope.getByRole("button", { name, exact: typeof name === "string" }));
@@ -209,31 +259,25 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   const notices = page.locator("[role=alert], [role=status], [data-sonner-toast], [data-toast]").or(dialogs);
   const notice = (pattern: RegExp) => visible(notices.filter({ hasText: pattern }).or(notices.getByText(pattern)));
   const providerFailure = notice(/^(?:歌曲)?(?:生成失败|制作失败|版权歌曲上传失败|音频处理失败|上传失败)(?:[，。:：\s].*)?$/u);
-  let preparingWav = false;
   const loginDialog = puleSignInDialog(page);
-  const rewardDialog = visible(dialogs.filter({ has: button("登录领取积分") }));
-  const atmosphereMvAdDialog = visible(dialogs.filter({
-    has: page.getByRole("heading", { name: /氛围 MV 大升级/u }),
-  }));
-  const dismiss = async (popup: Locator, closeName: string | RegExp) => {
-    if (!await popup.count()) return false;
-    await hooks.guard();
-    await button(closeName, popup).click({ timeout: time.control });
-    await popup.waitFor({ state: "hidden", timeout: time.control });
-    return true;
-  };
+  let preparingWav = false;
+  let interactiveLoginStarted = false;
+  let lastSessionState: PuleSessionState | undefined;
   const sessionState = async () => {
     await hooks.guard();
+    if (new URL(page.url()).origin === puleOrigin) {
+      await dismissPuleStartupPopups(page, hooks.guard, time.control, !interactiveLoginStarted, event => diagnostic({
+        ...event, control: "popup",
+      }));
+    }
     let state = await inspectPuleSession(page);
+    if (state !== lastSessionState) {
+      lastSessionState = state;
+      await diagnostic({ event: "session_check", outcome: state === "signed_in" ? "passed" : "not_found",
+        control: "account", session: state, urlPath: safePagePath(page) });
+    }
     if (state === "closed") throw Error("PULE_WINDOW_CLOSED");
     if (new URL(page.url()).origin !== puleOrigin) return state;
-    await dismiss(atmosphereMvAdDialog, "关闭");
-    if (await dismiss(rewardDialog, "关闭")) state = await inspectPuleSession(page);
-    if (state === "signed_in" && await dismiss(loginDialog, /^(?:close|关闭)$/iu)) {
-      await page.waitForTimeout(time.poll);
-      await dismiss(rewardDialog, "关闭");
-      state = await inspectPuleSession(page);
-    }
     return state;
   };
   const openLogin = async () => {
@@ -245,20 +289,53 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     try {
       if (!(await entry.count())) {
         if (await menuToggle.count() !== 1) return;
-        await hooks.guard();
-        await menuToggle.click({ timeout });
+        await clickPuleByDom(menuToggle, hooks.guard, timeout, "PULE_LOGIN_CONTROL_UNAVAILABLE");
       }
-      await hooks.guard();
-      if (new URL(page.url()).origin === puleOrigin && !(await loginDialog.count())) await entry.click({ timeout });
+      if (new URL(page.url()).origin === puleOrigin && !(await loginDialog.count()))
+        await clickPuleByDom(entry, hooks.guard, timeout, "PULE_LOGIN_CONTROL_UNAVAILABLE");
     } catch (error) {
       if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
     }
   };
   const openCreate = async () => {
-    await page.goto(puleCreateUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await diagnostic({ event: "navigation", outcome: "started", control: "create_page", urlPath: createPath });
+    await navigatePlatformPage(page, puleCreateUrl, 60_000, { platform: "PULE", origin: puleOrigin, guard: hooks.guard });
+    await waitForPulePageLoad(page, hooks.guard);
+    const currentUrl = new URL(page.url());
+    if (currentUrl.origin === puleOrigin && currentUrl.pathname === createPath) {
+      await hooks.guard();
+      try {
+        // Match the requested browser refresh after the create page has fully loaded.
+        await page.reload({ waitUntil: "load", timeout: 60_000 });
+      } catch (error) {
+        if (error instanceof Error && error.name === "TimeoutError")
+          throw Error("PULE_PAGE_LOAD_TIMEOUT", { cause: error });
+        throw Error("PULE_PAGE_REFRESH_FAILED", { cause: error });
+      }
+      await waitForPulePageLoad(page, hooks.guard);
+    }
+    // The Nano Banana announcement can mount after the document load event.
+    // Give this known startup popup a brief chance to appear before the first
+    // popup sweep so its explicit aria-label="关闭" control is clicked.
+    const nanoBananaAnnouncement = page.getByRole("heading", {
+      name: "谱乐 AI 上线 Nano Banana 3", exact: true,
+    }).filter({ visible: true });
+    try {
+      await nanoBananaAnnouncement.waitFor({ state: "visible", timeout: 2_000 });
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+    }
+    await hooks.guard();
+    await refreshPulePageForExitPrompt(page, hooks.guard, 60_000, event => diagnostic({
+      ...event, control: "popup",
+    }));
+    await dismissPuleStartupPopups(page, hooks.guard, time.control, !interactiveLoginStarted, event => diagnostic({
+      ...event, control: "popup",
+    }));
     await repairPuleCreateDisplay(page, hooks.guard);
+    await diagnostic({ event: "navigation", outcome: "passed", control: "create_page", urlPath: safePagePath(page) });
   };
-  const waitForCreate = async (tab: Locator) => {
+  const waitForPageSession = async (tab?: Locator) => {
     let deadline = Date.now() + time.form;
     let signingIn = false;
     let reopenedCreate = false;
@@ -266,9 +343,14 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     do {
       const current = await sessionState();
       if (current === "signed_in") {
-        const tabCount = await tab.count();
-        if (tabCount > 1) throw Error("PULE_CREATE_TAB_AMBIGUOUS");
-        if (tabCount === 1) return;
+        if (!tab) {
+          if (new URL(page.url()).pathname === createPath) return;
+          if (reopenedCreate) throw Error("PULE_CREATE_PAGE_UNAVAILABLE");
+        } else {
+          const tabCount = await tab.count();
+          if (tabCount > 1) throw Error("PULE_CREATE_TAB_AMBIGUOUS");
+          if (tabCount === 1) return;
+        }
         if (!reopenedCreate && new URL(page.url()).pathname !== createPath) {
           // The official site may send the user to another page after sign-in.
           reopenedCreate = true;
@@ -277,18 +359,21 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
         }
       } else if (current === "login_required" && state === current && !signingIn) {
         signingIn = true;
+        interactiveLoginStarted = true;
         deadline = Date.now() + time.login;
-        step("login");
+        await step("login");
         await openLogin();
       }
       state = current;
       await page.waitForTimeout(time.poll);
     } while (Date.now() < deadline);
     await hooks.guard();
-    if (state === "signed_in") throw Error("PULE_CREATE_TAB_UNAVAILABLE");
+    if (state === "signed_in" && tab) throw Error("PULE_CREATE_TAB_UNAVAILABLE");
     if (signingIn && state === "login_required") throw Error("PULE_LOGIN_TIMEOUT");
+    if (state === "login_required") throw Error("PULE_LOGIN_REQUIRED");
     throw Error("PULE_SESSION_UNVERIFIED");
   };
+  const waitForCreate = (tab: Locator) => waitForPageSession(tab);
 
   const check = async () => {
     const deadline = Date.now() + time.control;
@@ -333,59 +418,106 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     }, timeout, code);
   const click = async (locator: Locator, code?: string, timeout = time.control) => {
     const action = await one(locator, code, timeout);
+    await clickPuleByDom(action, hooks.guard, timeout, code ?? unavailableControlCode());
+  };
+  const clickWithPointer = async (locator: Locator, code?: string, timeout = time.control) => {
+    const action = await one(locator, code, timeout);
     await hooks.guard();
     await action.click({ timeout });
   };
   const fill = async (locator: Locator, value: string, changedCode = "PULE_FORM_VALUE_CHANGED",
-    unavailableCode = unavailableControlCode()) => {
+    unavailableCode = unavailableControlCode(), control: "title" | "lyrics" | "style" = "style") => {
+    const started = Date.now();
+    await diagnostic({ event: "form_fill", outcome: "started", control });
     const field = await one(visible(locator), unavailableCode, time.form);
     const expected = value.replace(/\r\n?/gu, "\n");
     await hooks.guard();
-    await field.fill(expected, { timeout: time.form });
+    await field.fill(value, { timeout: time.form });
     await page.waitForTimeout(time.inputSettle);
     await until(async () => await field.count() === 1 && await field.inputValue() === expected ? true : undefined,
       time.form, changedCode);
+    await diagnostic({ event: "form_fill", outcome: "passed", control, matchCount: 1, durationMs: Date.now() - started });
   };
 
   const submit = async (kind: PuleCharge, action: Locator, prepare: () => Promise<void | string[]>) => {
     const timeout = kind === "generation" ? time.form : time.control;
+    const control = kind === "generation" ? "generation" as const : "cover" as const;
+    const started = Date.now();
+    await diagnostic({ event: "control_check", outcome: "started", control });
     const selected = await one(action, undefined, timeout);
     const credits = kind === "processing" ? coverCredits(await selected.innerText()) : undefined;
     if (credits !== undefined) await hooks.approveCover(credits);
     await check();
-    const control = await selected.elementHandle({ timeout });
-    try {
-      await control.click({ trial: true, timeout });
-      const beforeSongIds = await prepare();
-      await check();
-      if (credits !== undefined && coverCredits(await control.innerText()) !== credits)
-        throw Error("PULE_PRICE_CHANGED");
-      await hooks.guard();
-      await hooks.beforeCharge(kind, credits, beforeSongIds || undefined);
-      await control.click({ timeout });
-    } finally {
-      await control.dispose();
-    }
+    if (!(await selected.isVisible()) || !(await selected.isEnabled())) throw Error(unavailableControlCode());
+    const beforeSongIds = await prepare();
+    await check();
+    // check()/popup cleanup may redraw the SPA. Re-resolve the live control after
+    // preparation so a detached ElementHandle cannot block a paid submission.
+    const ready = await one(action, undefined, timeout);
+    if (!(await ready.isVisible()) || !(await ready.isEnabled())) throw Error(unavailableControlCode());
+    if (credits !== undefined && coverCredits(await ready.innerText()) !== credits)
+      throw Error("PULE_PRICE_CHANGED");
+    await diagnostic({ event: "control_check", outcome: "passed", control, matchCount: 1,
+      durationMs: Date.now() - started });
+    await hooks.guard();
+    await diagnostic({ event: "charge_gate", outcome: "started", control });
+    await hooks.beforeCharge(kind, credits, beforeSongIds || undefined);
+    await diagnostic({ event: "charge_gate", outcome: "passed", control });
+    // The charge gate may await persistence/IPC. Resolve once more after it and
+    // click exactly once, while retaining the same price check for paid controls.
+    const dispatch = await one(action, undefined, timeout);
+    if (!(await dispatch.isVisible()) || !(await dispatch.isEnabled())) throw Error(unavailableControlCode());
+    if (credits !== undefined && coverCredits(await dispatch.innerText()) !== credits)
+      throw Error("PULE_PRICE_CHANGED");
+    await diagnostic({ event: "submit_click", outcome: "started", control, interaction: "dom_click" });
+    await clickPuleByDom(dispatch, hooks.guard, timeout, unavailableControlCode());
+    await diagnostic({ event: "submit_click", outcome: "passed", control, interaction: "dom_click",
+      durationMs: Date.now() - started });
   };
 
   // Open the selected account's task page, wait for the signed-in UI and enter custom mode.
   await hooks.guard();
+  await step("opening");
   await openCreate();
-  const customMode = visible(page.getByRole("tab", { name: "自定义模式", exact: true }));
-  await waitForCreate(customMode);
-  await click(customMode, "PULE_CREATE_TAB_UNAVAILABLE", time.form);
+  const enterCustomMode = async () => {
+    const code = "PULE_CREATE_TAB_UNAVAILABLE";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const customMode = visible(page.getByRole("tab", { name: "自定义模式", exact: true }));
+      try {
+        await waitForCreate(customMode);
+        if (await customMode.getAttribute("aria-selected") === "true") return;
+        await click(customMode, code, time.form);
+        return;
+      } catch (error) {
+        if (attempt > 0 || !(error instanceof Error) || error.message !== code) throw error;
+        await hooks.guard();
+        // The first render can expose the signed-in shell before the custom-mode
+        // tab is hydrated. Recheck the page and retry this non-billing action once.
+        if (new URL(page.url()).pathname !== createPath) await openCreate();
+        else await repairPuleCreateDisplay(page, hooks.guard);
+      }
+    }
+    throw Error(code);
+  };
+  if (phase?.kind === "download") {
+    // The refreshed create page already exposes the saved-song list. Download
+    // by receipt IDs directly; do not gate a paid-result recovery on composer tabs.
+    await waitForPageSession();
+  } else {
+    await enterCustomMode();
+  }
   const createSongs = async () => {
     // For covers, attach the selected file and bind the processed upload to its new cover control.
     if (input.mode === "cover") {
       if (!input.audioPath) throw Error("PULE_AUDIO_REQUIRED");
       hooks.validateAudio();
-      step("upload");
+      await step("upload");
       await click(button("上传音频"));
       await click(button(/版权歌曲上传/u, dialogs));
       const choose = await one(button("选择音频文件", dialogs));
       const [chooser] = await Promise.all([
         page.waitForEvent("filechooser", { timeout: time.control }),
-        choose.click(),
+        clickPuleByDom(choose, hooks.guard, time.control, "PULE_FILE_CHOOSER_UNAVAILABLE"),
       ]);
       await check();
       hooks.validateAudio();
@@ -393,7 +525,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       await click(button("保存", dialogs));
       const cover = button("翻唱此歌曲");
       let previousCovers: ElementHandle[] = [];
-      step("processing");
+      await step("processing");
       try {
         await submit("processing", button(processing), async () => { previousCovers = await cover.elementHandles(); });
         const readyCover = await until(async () => {
@@ -414,7 +546,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
         }, time.processing, "PULE_COVER_RESULT_UNCLEAR");
         try {
           await check();
-          await readyCover.click({ timeout: time.control });
+          await clickPuleByDom(readyCover, hooks.guard, time.control, "PULE_COVER_CONTROL_UNAVAILABLE");
         } finally {
           await readyCover.dispose();
         }
@@ -424,7 +556,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     }
 
     // Set instrumental mode or the configured voice, then verify the form retained each input.
-    step("form");
+    await step("form");
     const instrumental = await one(visible(page.getByRole("switch", { name: "纯音乐", exact: true })),
       "PULE_INSTRUMENTAL_CONTROL_UNAVAILABLE");
     if (await instrumental.isChecked() !== input.instrumental) {
@@ -448,11 +580,11 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     }
     const title = creationArea.getByRole("textbox", { name: "标题", exact: true })
       .or(creationArea.getByPlaceholder(/^输入歌曲标题(?:（必填）)?$/u));
-    await fill(title, input.title, "PULE_FORM_VALUE_CHANGED", "PULE_TITLE_CONTROL_UNAVAILABLE");
+    await fill(title, input.title, "PULE_FORM_VALUE_CHANGED", "PULE_TITLE_CONTROL_UNAVAILABLE", "title");
     if (!input.instrumental) await fill(creationArea.getByPlaceholder("输入您自己的歌词", { exact: true }), input.lyrics,
-      "PULE_FORM_VALUE_CHANGED", "PULE_LYRICS_CONTROL_UNAVAILABLE");
+      "PULE_FORM_VALUE_CHANGED", "PULE_LYRICS_CONTROL_UNAVAILABLE", "lyrics");
     await fill(creationArea.getByPlaceholder(/^例如：流行摇滚/u), input.style,
-      "PULE_FORM_VALUE_CHANGED", "PULE_STYLE_CONTROL_UNAVAILABLE");
+      "PULE_FORM_VALUE_CHANGED", "PULE_STYLE_CONTROL_UNAVAILABLE", "style");
     if (!input.instrumental) {
       const gender = input.gender === "female" ? "女声" : input.gender === "male" ? "男声" : "不限";
       const genderButton = button(gender, creationArea);
@@ -488,7 +620,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     let previousFirstTitle: string | undefined;
     let planBeforeSongIds: string[] | undefined;
     // Capture the first displayed title and existing song IDs immediately before submission.
-    step("generation");
+    await step("generation");
     await hooks.beforeGeneration?.();
     await submit("generation", makeSong, async () => {
       const snapshot = await until(async () => {
@@ -508,11 +640,12 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     }));
     let promptConfirmed = false;
     let resultsNotBefore = performance.now() + time.afterSubmit;
+    let lastResultCount = -1;
     const busy = visible(page.locator("span").filter({ hasText: generating }));
-    return until(async (): Promise<[VerifiedSong, VerifiedSong] | undefined> => {
+    const pair = await until(async (): Promise<[VerifiedSong, VerifiedSong] | undefined> => {
       if (await twoSongPrompt.count()) {
         if (!promptConfirmed) {
-          await click(button(/^(?:确定|确认)$/u, twoSongPrompt));
+          await clickWithPointer(button(/^(?:确定|确认)$/u, twoSongPrompt));
           promptConfirmed = true;
           resultsNotBefore = performance.now() + time.afterSubmit;
         }
@@ -520,6 +653,11 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       }
       if (performance.now() < resultsNotBefore || await busy.count()) return;
       const rows = await readSongs(page);
+      if (rows.length !== lastResultCount) {
+        lastResultCount = rows.length;
+        await diagnostic({ event: "result_scan", outcome: rows.length >= 2 ? "passed" : "not_found",
+          control: "song_pair", matchCount: rows.length });
+      }
       if (planBeforeSongIds) {
         if (await busy.count()) return;
         const receipt = findBrowserReceipt(rows, { title: input.title, beforeSongIds: planBeforeSongIds });
@@ -540,6 +678,9 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       if (firstRow.id === secondRow.id || newMatches.length !== 2) throw Error("PULE_RESULT_UNCLEAR");
       return [{ id: firstRow.id, title: firstRow.title }, { id: secondRow.id, title: secondRow.title }];
     }, time.generation + time.afterSubmit, "PULE_RESULT_UNCLEAR");
+    await diagnostic({ event: "result_pair", outcome: "passed", control: "song_pair", matchCount: 2,
+      songIds: [pair[0].id, pair[1].id] });
+    return pair;
   };
 
   type Take = [PuleVersion, VerifiedSong];
@@ -571,6 +712,8 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
 
   const renameAction = visible(page.getByText("修改歌名", { exact: true }).and(page.locator("span")));
   const wavAction = visible(page.getByText(waveDownload));
+  const downloadExportButton = visible(page.getByRole("button", { name: "下载导出", exact: true }));
+  const downloadExportText = visible(page.getByText("下载导出", { exact: true }));
   const menuActions = renameAction.or(wavAction);
   const openSongAction = async (song: VerifiedSong, action: Locator, code: string) => {
     if (await menuActions.count()) throw Error(code);
@@ -580,18 +723,45 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       if (matches.length > 1) throw Error("PULE_RESULT_UNCLEAR");
       const [index] = matches;
       if (index === undefined || songs[index].title !== song.title) return;
-      const control = await elements[index].$(songMorePath);
+      const control = await elements[index].$(songMorePath) ?? await elements[index].$(legacySongMorePath);
       if (!control) return;
       try {
         const label = await control.getAttribute("aria-label");
         if (!more.test(label?.trim() ?? "") && !more.test((await control.innerText()).trim())) return;
-        await hooks.guard();
-        await control.click({ timeout: time.control });
+        try {
+          await clickPuleByDom(control, hooks.guard, time.control, code);
+        } catch (error) {
+          if (error instanceof Error && error.name === "TimeoutError") throw Error(code, { cause: error });
+          throw error;
+        }
         return true;
       } finally {
         await control.dispose();
       }
     }), time.control, "PULE_RESULT_UNCLEAR");
+    if (action === wavAction) {
+      let expanded = false;
+      return until(async () => {
+        const actionCount = await wavAction.count();
+        if (actionCount > 1) throw Error(code);
+        if (actionCount === 1) return wavAction;
+        const buttonCount = await downloadExportButton.count();
+        const textCount = await downloadExportText.count();
+        if (buttonCount > 1 || textCount > 1) throw Error("PULE_DOWNLOAD_EXPORT_AMBIGUOUS");
+        const heading = buttonCount === 1 ? downloadExportButton
+          : textCount === 1 ? downloadExportText : undefined;
+        if (heading && !expanded) {
+          await hooks.guard();
+          try {
+            await heading.click({ timeout: time.control });
+          } catch (error) {
+            await check();
+            throw Error("PULE_DOWNLOAD_EXPORT_UNAVAILABLE", { cause: error });
+          }
+          expanded = true;
+        }
+      }, time.control, "PULE_DOWNLOAD_EXPORT_UNAVAILABLE");
+    }
     return one(action, code);
   };
   const closeOverlay = async (overlay: Locator, code: string, close?: Locator) => {
@@ -615,45 +785,80 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   const takeB = takes.find(([version]) => version === "B");
   if (takeB && input.alternateTitle && input.alternateTitle !== takeB[1].title) {
     const second = takeB[1];
-    // Scroll the second song's menu to Rename, then confirm the same song shows the saved title.
-    step("rename");
-    const rename = await openSongAction(second, renameAction, "PULE_RENAME_UNAVAILABLE");
-    await rename.scrollIntoViewIfNeeded({ timeout: time.control });
-    await click(rename, "PULE_RENAME_UNAVAILABLE");
     const editor = visible(dialogs.filter({ has: page.getByText("修改歌名", { exact: true }) })
       .filter({ has: page.getByRole("button", { name: "保存", exact: true }) }));
-    const newName = await one(visible(editor.getByRole("textbox")), "PULE_RENAME_UNAVAILABLE", time.form);
-    await until(async () => (await newName.inputValue()).trim() === second.title ? true : undefined,
-      time.form, "PULE_RENAME_UNAVAILABLE");
-    await fill(newName, input.alternateTitle, "PULE_RENAME_UNCONFIRMED");
-    await click(button("保存", editor), "PULE_RENAME_UNAVAILABLE", time.form);
-    takeB[1] = await until(async () => {
-      if (await editor.count()) return;
-      const matches = (await readSongs(page)).filter(row => row.id === second.id);
-      if (matches.length === 1 && matches[0].title === input.alternateTitle) return { id: second.id, title: matches[0].title };
-    }, time.form, "PULE_RENAME_UNCONFIRMED");
-    await closeOverlay(menuActions, "PULE_RENAME_UNCONFIRMED");
+    let renameControl: "song_menu" | "rename" = "song_menu";
+    // Rename is useful for the provider library, but WAV retrieval is keyed to the verified song ID.
+    // A plan download can therefore recover from this optional UI step without losing the audio.
+    await step("rename");
+    try {
+      await diagnostic({ event: "control_check", outcome: "started", control: "song_menu", version: "B", songIds: [second.id] });
+      const rename = await openSongAction(second, renameAction, "PULE_RENAME_UNAVAILABLE");
+      await diagnostic({ event: "control_check", outcome: "passed", control: "song_menu", version: "B", matchCount: 1 });
+      renameControl = "rename";
+      await diagnostic({ event: "control_check", outcome: "started", control: "rename", version: "B" });
+      await rename.scrollIntoViewIfNeeded({ timeout: time.control });
+      await click(rename, "PULE_RENAME_UNAVAILABLE");
+      const newName = await one(visible(editor.getByRole("textbox")), "PULE_RENAME_UNAVAILABLE", time.form);
+      await until(async () => (await newName.inputValue()).trim() === second.title ? true : undefined,
+        time.form, "PULE_RENAME_UNAVAILABLE");
+      await diagnostic({ event: "control_check", outcome: "passed", control: "rename", version: "B", matchCount: 1 });
+      await fill(newName, input.alternateTitle, "PULE_RENAME_UNCONFIRMED");
+      await diagnostic({ event: "control_check", outcome: "started", control: "rename", version: "B" });
+      await click(button("保存", editor), "PULE_RENAME_UNAVAILABLE", time.form);
+      takeB[1] = await until(async () => {
+        if (await editor.count()) return;
+        const matches = (await readSongs(page)).filter(row => row.id === second.id);
+        if (matches.length === 1 && matches[0].title === input.alternateTitle) return { id: second.id, title: matches[0].title };
+      }, time.form, "PULE_RENAME_UNCONFIRMED");
+      await closeOverlay(menuActions, "PULE_RENAME_UNCONFIRMED");
+      await diagnostic({ event: "control_check", outcome: "passed", control: "rename", version: "B", matchCount: 1 });
+    } catch (error) {
+      const recoverable = error instanceof Error && (error.name === "TimeoutError" ||
+        /^(?:PULE_RENAME_UNAVAILABLE|PULE_RENAME_UNCONFIRMED)$/u.test(error.message));
+      if (!hooks.continueOnRenameFailure || !recoverable) throw error;
+
+      if (await editor.count()) await closeOverlay(editor, "PULE_RENAME_UNCONFIRMED");
+      else await closeOverlay(menuActions, "PULE_RENAME_UNCONFIRMED");
+      const current = await until(async () => {
+        const matches = (await readSongs(page)).filter(row => row.id === second.id);
+        if (matches.length > 1) throw Error("PULE_RESULT_UNCLEAR");
+        const song = matches[0];
+        if (song?.id && (song.title === second.title || song.title === input.alternateTitle))
+          return { id: song.id, title: song.title };
+      }, time.form, "PULE_RENAME_STATE_UNCONFIRMED");
+      takeB[1] = current;
+      await diagnostic({ event: "control_check", outcome: "skipped", control: renameControl, version: "B",
+        code: "PULE_RENAME_SKIPPED_CONTINUING", errorName: error instanceof Error ? error.name : undefined,
+        matchCount: 1, songIds: [second.id] });
+    }
   }
 
-  const downloadButton = page.locator("button").filter({ hasText: "下载文件" });
+  const downloadButton = page.locator("button").filter({ hasText: /^下载文件$/u });
   const retryButton = page.locator("button").filter({ hasText: "重试" });
-  const downloadDialog = visible(page.locator('section[role="dialog"]').filter({ has: downloadButton.or(retryButton) }));
+  const downloadDialog = visible(page.locator('[role="dialog"], [aria-modal="true"], .el-dialog')
+    .filter({ has: downloadButton.or(retryButton) }));
   const fileAction = visible(downloadDialog.locator(downloadButton));
+  const exactDownloadButton = visible(downloadButton);
   const retryAction = visible(downloadDialog.locator(retryButton));
   const downloadClose = button(/^(?:关闭|close)$/iu, downloadDialog);
 
   const useDownloadRetry = hooks.useDownloadRetry ?? downloadRetryBudget();
-  const prepareDownload = async (selected: Locator, version: PuleVersion) => {
+  const prepareDownload = async (song: VerifiedSong, version: PuleVersion, preparation: PuleWavePreparationState) => {
     const code = "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE";
+    const preparationTimeout = timeouts.download ?? wavPreparationTimeoutMs;
+    const overallDeadline = performance.now() + preparationTimeout;
+    const retryAt = performance.now() + Math.min(60_000, Math.max(1_000, Math.floor(preparationTimeout / 2)));
     const startAttempt = async (action: Locator) => {
       await hooks.guard();
-      const deadline = performance.now() + time.download;
-      await action.click({ timeout: Math.min(time.control, time.download) });
-      return { deadline, checkAfter: performance.now() + time.afterWavClick };
+      await action.click({ timeout: Math.min(time.control, Math.max(1, overallDeadline - performance.now())) });
+      return { deadline: overallDeadline, checkAfter: performance.now() + time.afterWavClick };
     };
     preparingWav = true;
     try {
+      let selected = await openSongAction(song, wavAction, "PULE_DOWNLOAD_UNAVAILABLE");
       let attempt = await startAttempt(selected);
+      let retriedUnconfirmedAction = false;
       for (;;) {
         await check();
         const now = performance.now();
@@ -663,12 +868,32 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
           if (retries > 1) throw Error(code);
           if (retries === 1) {
             if (!useDownloadRetry(version)) throw Error("PULE_DOWNLOAD_RETRIES_EXHAUSTED");
+            await diagnostic({ event: "download_retry", outcome: "retry", control: "download_confirm", version,
+              matchCount: retries });
             attempt = await startAttempt(retryAction);
             continue;
           }
           const files = await fileAction.count();
           if (files > 1) throw Error(code);
           if (files === 1) return { confirm: fileAction, deadline: attempt.deadline };
+          const exactFiles = await exactDownloadButton.count();
+          const filename = visible(page.getByText(`${song.title}.wav`, { exact: true }));
+          if (exactFiles === 1 && await filename.count() === 1)
+            return { confirm: exactDownloadButton, deadline: attempt.deadline };
+          const preparedDownload = preparation.downloadObserved();
+          if (preparedDownload) return { deadline: attempt.deadline, preparedDownload };
+          if (preparation.responseStatus() !== undefined) return { deadline: attempt.deadline };
+          if (!retriedUnconfirmedAction && now >= retryAt) {
+            if (preparation.requestObserved()) {
+              // Let the already-started WAV request finish; never issue its POST twice.
+              retriedUnconfirmedAction = true;
+            } else {
+              selected = await openSongAction(song, wavAction, "PULE_DOWNLOAD_UNAVAILABLE");
+              retriedUnconfirmedAction = true;
+              attempt = await startAttempt(selected);
+              continue;
+            }
+          }
         }
         await page.waitForTimeout(Math.min(time.poll, attempt.deadline - now));
       }
@@ -680,44 +905,62 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   let coverFailure: Error | undefined;
   const downloadOwners = new Map<string, string>();
   for (const [index, [version, song]] of takes.entries()) {
-    step("download");
+    await step("download");
     await hooks.audioProgress?.("preparing", version);
     if (await downloadDialog.count()) throw Error("PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
-    const selected = await openSongAction(song, wavAction, "PULE_DOWNLOAD_UNAVAILABLE");
-    const { control: { confirm, deadline }, preparedSongId } = await preparePuleWave(page, () => prepareDownload(selected, version));
+    await diagnostic({ event: "download_menu", outcome: "started", control: "download_menu", version });
+    const { control, preparedSongId, preparedRequest, preparedDownload, responseStatus } = await preparePuleWave(page,
+      preparation => prepareDownload(song, version, preparation));
+    const confirm = control?.confirm;
+    const preparationDeadline = control?.deadline ?? performance.now() + time.download;
     if (preparedSongId) {
       const owner = downloadOwners.get(preparedSongId);
-      const filename = visible(downloadDialog.getByText(`${song.title}.wav`, { exact: true }));
-      if ((owner && owner !== song.id) || await filename.count() !== 1) throw Error("PULE_WAV_IDENTITY_UNCONFIRMED");
+      const filename = visible(page.getByText(`${song.title}.wav`, { exact: true }));
+      if ((owner && owner !== song.id) || (confirm && await filename.count() !== 1))
+        throw Error("PULE_WAV_IDENTITY_UNCONFIRMED");
       downloadOwners.set(preparedSongId, song.id);
     }
+    await diagnostic({ event: "download_menu", outcome: confirm ? "passed" : "skipped", control: "download_confirm",
+      code: confirm ? undefined : "PULE_DOWNLOAD_CONFIRM_SKIPPED_AFTER_LINK", matchCount: confirm ? 1 : 0,
+      responseStatus, version, ...(preparedSongId ? { songIds: [preparedSongId] } : {}) });
     await hooks.guard();
     await hooks.audioProgress?.("downloading", version);
+    // Explicit overrides keep a single budget for callers that time the whole WAV attempt.
+    const deadline = timeouts.download === undefined ? performance.now() + time.download : preparationDeadline;
+    await diagnostic({ event: "audio_transfer", outcome: "started", control: "audio_file", version });
     await receivePuleWave(page, {
       songId: song.id, preparedSongId, deadline, poll: time.poll,
+      preparedRequest, preparedDownload, requestDownloadFromLink: !confirm && !preparedDownload,
       guard: hooks.guard, receiving: () => step("receive"),
-      click: remaining => confirm.click({ timeout: Math.min(time.control, remaining) }).catch(error => {
-        if (error instanceof Error && error.name === "TimeoutError")
-          throw Error(performance.now() >= deadline ? "PULE_DOWNLOAD_TIMEOUT" : "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
-        throw error;
-      }),
+      click: remaining => confirm ? clickPuleByDom(confirm, hooks.guard, Math.min(time.control, remaining),
+        "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE") : Promise.resolve(),
       save: download => hooks.saveWave(version, song.id, download, song.title, deadline),
     }).catch(async error => {
       await hooks.guard();
       throw error;
     });
+    await diagnostic({ event: "audio_transfer", outcome: "passed", control: "audio_file", version });
+    await diagnostic({ event: "audio_saved", outcome: "passed", control: "audio_file", version });
     if (phase?.kind !== "download" || phase.includeCovers) {
-      step("cover");
+      await step("cover");
       try {
         await hooks.generateCover(version, song.id, song.title);
+        await diagnostic({ event: "cover", outcome: "passed", control: "cover", version });
       } catch (error) {
         if (!(error instanceof Error) || !coverFailureCode.test(error.message)) throw error;
+        await diagnostic({ event: "cover", outcome: "failed", control: "cover", version, code: error.message });
         // Keep downloading the other paid recording if one cover alone failed.
         coverFailure ??= error;
       }
     }
     if (index + 1 < takes.length) {
-      await closeOverlay(downloadDialog, "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE", downloadClose);
+      if (await downloadDialog.count()) await closeOverlay(downloadDialog, "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE", downloadClose);
+      else if (await exactDownloadButton.count()) {
+        await hooks.guard();
+        await page.keyboard.press("Escape");
+        await until(async () => await exactDownloadButton.count() ? undefined : true, time.control,
+          "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
+      }
       await closeOverlay(menuActions, "PULE_DOWNLOAD_UNAVAILABLE");
     }
   }

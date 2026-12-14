@@ -60,7 +60,10 @@ export const TmeObservationInputSchema = z.strictObject({
     .optional(),
 });
 export const TmeObservationListSchema = z.strictObject({
+  accountId: z.uuid().optional(),
   workId: z.uuid().optional(),
+  limit: z.number().int().min(1).max(200).default(100),
+  offset: z.number().int().min(0).max(1_000_000).default(0),
 });
 export const TmeObservationSchemas = {
   "tme.observations.record": TmeObservationInputSchema,

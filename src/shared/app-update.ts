@@ -9,9 +9,13 @@ export type AppUpdateState =
   | "up-to-date"
   | "error";
 
+export type AppUpdateFailure = "check-failed" | "check-timeout" | "download-failed" | "download-timeout";
+
 export interface AppUpdateStatus {
   supported: boolean;
   state: AppUpdateState;
   currentVersion: string;
   releaseName?: string;
+  failure?: AppUpdateFailure;
+  pending?: true;
 }

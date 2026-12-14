@@ -543,6 +543,7 @@ test('upload batch prepares one contract for verified uploads and keeps unrelate
  const authors={lyricist:'测试艺人',composer:'测试艺人',singer:'测试艺人'};
  const session={
   status:()=>({connected:true,report:{accountKey}}),
+  ui:async()=>{},ensureOpen:async()=>{},isBackground:()=>false,
   run:async fn=>fn(context,()=>{}),
   mark:()=>{},
   inspect:async()=>({

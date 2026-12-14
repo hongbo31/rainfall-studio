@@ -22,16 +22,19 @@ export class UnifiedPublicationService{
  private patch(task:Row,patch:Row){const state=patch.state??task.state;return this.put({...task,...patch,summary:summaries[state],revision:task.revision+1,updatedAt:this.stamp()})}
  private get(id:string){const task=this.repo.maybe('settings',prefix+z.uuid().parse(id))?.value;if(!task)throw Error('NOT_FOUND');return task}
  private sourceSha(r:SimplePublicationRequest){return (r.materialSnapshot.audio?.boundAssetId?this.repo.maybe('assets',r.materialSnapshot.audio.boundAssetId)?.sha256:null)??r.materialSnapshot.audio?.sha256??null}
- private priorSubmit(audioSha:string|null){return !!audioSha&&this.repo.all('operations').some(o=>o.kind==='tme_ai_submission'&&o.phase==='submit'&&o.receiptScope?.sourceAudioSha===audioSha)}
+ private priorSubmit(audioSha:string|null){return !!audioSha&&this.repo.hasTmeSubmissionForAudioSha(audioSha)}
  private source(task:Row){return task.submissionJobId?this.repo.maybe('settings','tme-ai-submission:'+task.submissionJobId)?.value:undefined}
- list(){return this.raw().map(task=>{const external=task.targets?.some((t:string)=>['qqmusic','kugou'].includes(t))?externalTmeReceipt(this.repo,task.workId,task.audioSha):null;if(external)return{...task,state:external.workId===task.workId?external.state:'blocked',summary:external.workId===task.workId?summaries[external.state]:'录音已有官网投稿',reason:'OFFICIAL_RECORD_ALREADY_EXISTS',receipt:externalTmePublicJob(external).receipt};const submission=this.source(task);
+ private publicTask(task:Row){const external=task.targets?.some((t:string)=>['qqmusic','kugou'].includes(t))?externalTmeReceipt(this.repo,task.workId,task.audioSha):null;if(external)return{...task,state:external.workId===task.workId?external.state:'blocked',summary:external.workId===task.workId?summaries[external.state]:'录音已有官网投稿',reason:'OFFICIAL_RECORD_ALREADY_EXISTS',receipt:externalTmePublicJob(external).receipt};const submission=this.source(task);
   // The Core submission service alone establishes official receipt validity.
   if(submission&&terminal.has(submission.state)&&submission.submissionByClient===true&&submission.receipt)return{...task,state:submission.state,summary:summaries[submission.state],receipt:submission.receipt,updatedAt:submission.updatedAt};
   if(submission?.state==='reconcile_required'||submission?.state==='dispatching')return{...task,state:'reconcile_required',summary:summaries.reconcile_required,reason:submission.reason??'SUBMISSION_IN_PROGRESS'};
   if(!publicationOwnerActive(this.repo,task.publicationRunId)&&['queued','awaiting_authorization','awaiting_confirmation'].includes(task.state))
    return {...task,state:'blocked',summary:'工作流已停止',reason:'PUBLICATION_TASK_STOPPED'};
   return task;
- })}
+ }
+ list(){return this.raw().map(task=>this.publicTask(task))}
+ listByWorks(workIds:readonly string[]){return this.repo.unifiedPublicationRowsForWorks(workIds).map(row=>this.publicTask(row.value))}
+ listByIds(ids:readonly string[]){return this.repo.byIds('settings',ids.map(id=>prefix+z.uuid().parse(id))).map(row=>this.publicTask(row.value))}
  enqueue(requests:SimplePublicationRequest[],publicationRunId?:string){return this.repo.transaction(()=>{
   const groups=new Map<string,SimplePublicationRequest[]>();
   for(const r of requests){const provider=['qqmusic','kugou'].includes(r.target)?'tme':r.target;const key=hash([provider,r.accountId,this.sourceSha(r)??r.workId]);groups.set(key,[...(groups.get(key)??[]),r]);}

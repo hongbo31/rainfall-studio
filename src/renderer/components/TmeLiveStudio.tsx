@@ -3,6 +3,7 @@ import { useStudio, Badge, date } from "../context";
 import type { TmeLiveUnit } from "../../shared/tme";
 import TmeObservationReport from './TmeObservationReport';
 import HelpNote from "./HelpNote";
+import { useWorksByIds } from "../use-works";
 const labels: Record<string, string> = {
   TME_READY: "等待本首上传",
   TME_BLOCKED: "资料需处理",
@@ -94,6 +95,9 @@ export default function TmeLiveStudio({
   const units: TmeLiveUnit[] = state.units.filter(
     (u: TmeLiveUnit) => u.batchId === active,
   );
+  const relevantWorksQuery = useWorksByIds([...selected, ...units.map(unit => unit.workId)]);
+  const relevantWorks = relevantWorksQuery.value ?? [];
+  const worksById = new Map<string, any>(relevantWorks.map((work: any) => [work.id, work]));
   const resetReview = () => {
     setReview(null);
     setConsent(false);
@@ -218,7 +222,7 @@ export default function TmeLiveStudio({
           每首先在上方保存资料预检。从创作中心选择作品。同一账号、同一艺人的作品串行处理。缺资料项会单独显示。追加到现有专辑时保留共享封面。
         </HelpNote>
         <div className="selected-titles">
-          {data.works
+          {relevantWorks
             .filter((w: any) => selected.includes(w.id))
             .map((w: any) => (
               <Badge key={w.id}>{w.title}</Badge>
@@ -323,7 +327,7 @@ export default function TmeLiveStudio({
           <article className="account-card" key={u.id}>
             <div className="section-title">
               <h3>
-                {data.works.find((w: any) => w.id === u.workId)?.title ||
+                {worksById.get(u.workId)?.title ||
                   "本地作品"}
               </h3>
               <Badge>{labels[u.state] || u.state}</Badge>

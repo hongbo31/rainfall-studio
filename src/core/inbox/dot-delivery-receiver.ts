@@ -74,7 +74,7 @@ export class DotDeliveryReceiver {
       updatedAt: this.now().toISOString(),
     });
   }
-  status() {
+  status(includeHistory = true) {
     return {
       root: this.options.deliveriesRoot,
       receiptsRoot: this.options.receiptsRoot,
@@ -82,8 +82,8 @@ export class DotDeliveryReceiver {
       lastError: this.lastError,
       transport: "local-files-only",
       cloudTransportVerified: false,
-      states: this.options.store.repo
-        .all("settings")
+      states: includeHistory ? this.options.store.repo
+        .settingsByPrefix(statePrefix)
         .filter(
           (r) =>
             r.id.startsWith(statePrefix) &&
@@ -105,7 +105,8 @@ export class DotDeliveryReceiver {
             nextAttemptAt,
             updatedAt,
           }),
-        ),
+        ) : [],
+      historyOmitted: !includeHistory,
     };
   }
   stop() {

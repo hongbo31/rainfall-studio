@@ -39,6 +39,11 @@ export function emptyPlatformConfiguration(
 /** Settings-only first-use migration: no legacy row or authorization is rewritten. */
 export function initializePlatformConfigurations(repo: Repository) {
   repo.transaction(() => {
+    // Migu was added after v1 migration. Its template belongs to the publishing
+    // account and does not inherit an artist from the legacy library.
+    if (!repo.maybe("settings", key("migu"))) {
+      repo.save("settings", { id: key("migu"), value: emptyPlatformConfiguration("migu") });
+    }
     if (repo.maybe("settings", marker)) return;
     const validId = z.uuid();
     const artists = repo

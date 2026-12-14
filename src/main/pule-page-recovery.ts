@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
 import { puleOrigin } from "../shared/pule-browser";
+import { waitForPulePageLoad } from "./pule-session";
 
 type Guard = () => void | Promise<void>;
 
@@ -44,6 +45,7 @@ export async function repairPuleCreateDisplay(page: Page, guard: Guard = () => u
       .then(() => true).catch(() => false);
     await session.send("Page.reload", { ignoreCache: true });
     await navigation;
+    await waitForPulePageLoad(page, guard);
     const recovered = await page.waitForFunction(puleCreatePageUsable, undefined, { timeout: 12_000 })
       .then(() => true).catch(() => false);
     await guard();

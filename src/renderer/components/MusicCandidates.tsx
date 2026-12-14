@@ -1,18 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { useStudio, Badge } from "../context";
+import { useCenterQuery } from "../use-center-query";
 import {workflowLabel} from '../workflow-labels';
 import HelpNote from "./HelpNote";
 export default function MusicCandidates({ draft }: { draft: any }) {
   const { call, data, play, notify } = useStudio();
-  const [rows, setRows] = useState<any>({ operations: [], candidates: [] }),
-    [model, setModel] = useState(data.mode === "simulation" ? "chirp-v6" : ""),
+  const load = useCallback(() => call("music.list", { draftId: draft?.id ?? null }, { refreshSnapshot: false }), [call, draft?.id]);
+  const { value: loadedRows, refresh } = useCenterQuery(load, { key: `music.list:${data.mode}:${draft?.id ?? "none"}`, interval: draft ? 2000 : 0 });
+  const rows = loadedRows ?? { operations: [], candidates: [] };
+  const [model, setModel] = useState(data.mode === "simulation" ? "chirp-v6" : ""),
     [busy, setBusy] = useState(false);
-  const refresh = async () => setRows(await call("music.list"));
-  useEffect(() => {
-    void refresh();
-    const t = setInterval(() => void refresh().catch(() => {}), 2000);
-    return () => clearInterval(t);
-  }, []);
   return (
     <section className="panel">
       <h3>音乐候选</h3>

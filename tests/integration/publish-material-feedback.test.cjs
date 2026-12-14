@@ -8,7 +8,8 @@ const { Studio } = require(
 );
 async function fixture() {
   const root = path.resolve(
-      "output/test-runs/publish-feedback-" + randomUUID(),
+      process.env.RAINFALL_TEST_ROOT || "output/test-runs",
+      "publish-feedback-" + randomUUID(),
     ),
     s = new Studio(root, "production");
   const artist = await s.call("artist.save", {
@@ -159,9 +160,7 @@ test("official account identity changes invalidate prior evidence even when loca
     const first = await f.publish();
     f.s.save("accounts", { ...f.account, remoteSubject: "subject-B" });
     assert.equal(
-      f.s
-        .snapshot()
-        .publicationRequests.find((r) => r.id === first.requests[0].id).stale,
+      (await f.s.call("publish.simple.requests.list", {})).find((r) => r.id === first.requests[0].id).stale,
       true,
     );
     const second = await f.publish();
@@ -195,15 +194,15 @@ test("history shares integrity verification per snapshot and rechecks corruption
       counts.set(id, (counts.get(id) || 0) + 1);
       return originalLocate(id);
     };
-    const snapshot = f.s.snapshot();
-    assert.equal(snapshot.publicationRequests.length, 20);
+    const requests = await f.s.call("publish.simple.requests.list", {});
+    assert.equal(requests.length, 20);
     assert.ok(
       counts.get(a.id) <= 3,
       "historical requests must not multiply full audio hashing: " +
         counts.get(a.id),
     );
     fs.writeFileSync(file, "corrupt");
-    assert.ok(f.s.snapshot().publicationRequests.every((r) => r.stale));
+    assert.ok((await f.s.call("publish.simple.requests.list", {})).every((r) => r.stale));
   } finally {
     f.s.close();
   }

@@ -10,7 +10,9 @@ export type FanqieCatalogRow = {
   createdAtText: string; publishedAtText: string;
   contract?: {state: 'not_created'} | {state: 'awaiting_signature'; id?: string};
 };
-export type FanqieCatalogQuery = {title: string; id?: string; waitForReceipt?: boolean};
+export type FanqieCatalogQuery = {
+  title: string; id?: string; waitForReceipt?: boolean; receiptBaselineIds?: readonly string[];
+};
 export type FanqieCatalog = {
   source: 'browser' | 'fixture'; url: string; observedAt: string;
   total: number; complete: boolean; rows: FanqieCatalogRow[];
@@ -85,14 +87,14 @@ export function parseFanqieCatalog(raw: CatalogReadback) {
 }
 
 export const fanqieTitleKey = (title: string) => title.normalize('NFKC').replace(/\s+/gu, '').toLocaleLowerCase('en-US');
-/** A matching title is a duplicate warning, never proof of matching audio bytes. */
+/** A matching title is advisory only; only a complete catalog read is required for upload preflight. */
 export function checkFanqieNewUpload(catalog: FanqieCatalog, title: string) {
   assertFanqieCatalogUrl(catalog.url);
   if (!title.trim()) throw Error('FANQIE_TITLE_INVALID');
   const matches = catalog.rows.filter(row => fanqieTitleKey(row.title) === fanqieTitleKey(title));
-  if (matches.length) return {allowed: false as const, reason: 'FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS', matches};
   if (!catalog.complete || catalog.rows.length !== catalog.total ||
     (catalog.searchedTitles && !catalog.searchedTitles.includes(title.trim())))
     return {allowed: false as const, reason: 'FANQIE_CATALOG_INCOMPLETE', matches};
+  // Titles are not audio identities. A different recording may legitimately reuse a title.
   return {allowed: true as const, reason: null, matches};
 }

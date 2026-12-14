@@ -56,6 +56,7 @@ export async function prepareFanqieAuthorization(page:Page, titles:readonly stri
     const assertLocation=()=>assertFanqieAuthorizationLocation(page,!!options.fromUpload);
     const anyHeading=page.getByRole('heading',{name:/^授权信息\s*[·・]\s*\d+$/u}).filter({visible:true});
     const heading=(count:number)=>page.getByRole('heading',{name:new RegExp('^授权信息\\s*[·・]\\s*'+count+'$','u')}).filter({visible:true});
+    const modeHeading=page.getByRole('heading',{name:'选择签约模式',exact:true}).filter({visible:true});
     const list=page.locator('.auth-rights-list').filter({visible:true});
     const rights=list.locator('.auth-right-item').filter({visible:true});
     const songs=rights.locator('.song-name').filter({visible:true});
@@ -159,7 +160,27 @@ export async function prepareFanqieAuthorization(page:Page, titles:readonly stri
       await finish();
     };
     const modeTitle=preference.mode==='exclusive'?'独家授权':'非独家授权';
+    const alternativeModeTitle=preference.mode==='exclusive'?'非独家授权':'独家授权';
     const modeCard=page.locator('.auth-type-card').filter({has:page.getByText(modeTitle,{exact:true})});
+    const alternativeModeCard=page.locator('.auth-type-card').filter({has:page.getByText(alternativeModeTitle,{exact:true})});
+    await start('authorization:wait-signing-mode-page');
+    const visibleModeCards=page.locator('.auth-type-card').filter({visible:true});
+    const readinessDeadline=Date.now()+20000;
+    let stableReadyChecks=0;
+    while(Date.now()<readinessDeadline){
+      assertLocation();
+      await guard(titles);
+      const documentLoaded=await page.evaluate(()=>document.readyState==='complete');
+      const cardsReady=await visibleModeCards.count()===2&&await modeCard.count()===1&&
+        await modeCard.isVisible()&&await modeCard.isEnabled()&&await alternativeModeCard.count()===1&&
+        await alternativeModeCard.isVisible();
+      if(documentLoaded&&await modeHeading.count()===1&&cardsReady){
+        stableReadyChecks++;
+        if(stableReadyChecks>=2){await finish();break;}
+      }else stableReadyChecks=0;
+      await new Promise(resolve=>setTimeout(resolve,250));
+    }
+    if(stableReadyChecks<2)throw Error('FANQIE_AUTHORIZATION_PAGE_LOADING_TIMEOUT');
     await write('mode',()=>modeCard.click());
     if(await modeCard.and(page.locator('.selected')).count()!==1)throw Error('FANQIE_AUTHORIZATION_MODE_UNVERIFIED');
     const identity=page.getByRole('combobox').and(page.locator('#sign_identity_input'));

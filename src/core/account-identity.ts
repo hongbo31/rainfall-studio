@@ -30,7 +30,7 @@ export class AccountIdentityService{
  invalidateSessions(){this.epoch++;this.logins.clear();}
  private now(){return this.options.now?.()??new Date();}
  private stamp(){return this.now().toISOString();}
- private rows():AccountIdentityBinding[]{return this.repo.all('settings').filter(r=>r.kind===kind&&r.id===prefix+r.value?.id).map(r=>AccountIdentityBindingSchema.parse(r.value));}
+ private rows():AccountIdentityBinding[]{return this.repo.settingsByPrefix(prefix).filter(r=>r.kind===kind&&r.id===prefix+r.value?.id).map(r=>AccountIdentityBindingSchema.parse(r.value));}
  private get(id:string){const row=this.repo.maybe('settings',prefix+id);if(!row||row.kind!==kind)throw Error('IDENTITY_BINDING_NOT_FOUND');const value=AccountIdentityBindingSchema.parse(row.value);if(value.id!==id)throw Error('IDENTITY_BINDING_SCOPE');return value;}
  private put(binding:AccountIdentityBinding){const value=AccountIdentityBindingSchema.parse(binding);this.repo.save('settings',{id:prefix+value.id,kind,value});return value;}
  private current(selection:AccountIdentitySelection){return this.rows().find(b=>b.artistId===selection.artistId&&b.accountId===selection.accountId&&b.provider===selection.provider);}

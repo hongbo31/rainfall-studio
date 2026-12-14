@@ -1,6 +1,7 @@
 import HelpNote from "./HelpNote";
 import React, { useEffect, useState } from "react";
 import { useStudio, Badge } from "../context";
+import { useWork } from "../use-works";
 const sources: Record<string, string> = {
   manual: "用户编辑 / 导入",
   generation_input: "生成输入 · 演唱待核对",
@@ -16,8 +17,8 @@ export function LyricsPublicationPanel({
   beforeAction: () => Promise<void>;
   onChanged: () => Promise<void>;
 }) {
-  const { data, call, importAsset, notify } = useStudio(),
-    work = data.works.find((w: any) => w.id === workId);
+  const { call, importAsset, notify } = useStudio();
+  const { work } = useWork(workId);
   const [preview, setPreview] = useState<any>(null),
     [checked, setChecked] = useState(false),
     [busy, setBusy] = useState(false);
