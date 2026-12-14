@@ -4,20 +4,28 @@ export const doubaoLyricsNode = "doubao_lyrics";
 export function isDoubaoLyricWorkflow(graph?: { nodes: readonly string[] }) {
   return !!graph?.nodes.includes(doubaoLyricsNode);
 }
-const nodeId = z.string().regex(/^(lyrics|doubao_lyrics|creation|(text|music|publish):[a-z][a-z0-9_-]{0,79})$/);
+export const tianyinLyricsNode = "tianyin_lyrics";
+export function isTianyinLyricWorkflow(graph?: { nodes: readonly string[] }) {
+  return !!graph?.nodes.includes(tianyinLyricsNode);
+}
+const nodeId = z.string().regex(/^(lyrics|doubao_lyrics|tianyin_lyrics|creation|(text|music|publish):[a-z][a-z0-9_-]{0,79})$/);
 const edge = z.strictObject({ from: nodeId, to: nodeId });
 const coordinate = z.number().int().min(0).max(2000);
 type Edge = z.infer<typeof edge>;
 
 function nodeKind(id: string) {
-  return id === "lyrics" || id === doubaoLyricsNode ? "text" : id.split(":", 1)[0];
+  if (id === "lyrics" || id === doubaoLyricsNode || id === tianyinLyricsNode) return "lyrics";
+  return id.split(":", 1)[0];
 }
 
 function isWorkflowEdgeCompatible(edges: readonly Edge[], from: string, to: string) {
   const start = nodeKind(from), end = nodeKind(to);
   if (edges.some(link => link.to === to)) return false;
   const outgoing = edges.filter(link => link.from === from);
-  if (start === "text") return outgoing.length === 0 && (end === "creation" || end === "music");
+  // 文本模型取提示词交给作词节点（网易天音 / 豆包作词），或者直接交给创作、生成节点。
+  if (start === "text") return outgoing.length === 0 && (end === "lyrics" || end === "creation" || end === "music");
+  // 作词节点把歌词交给创作中心或声音生成节点。
+  if (start === "lyrics") return outgoing.length === 0 && (end === "creation" || end === "music");
   if (start === "creation") return end === "music" ? outgoing.length === 0 : end === "publish" &&
     outgoing.every(link => nodeKind(link.to) === "publish");
   return start === "music" && end === "publish";
@@ -67,14 +75,25 @@ export const PlanWorkflowGraphSchema = z.strictObject({
       expected.every(link => graph.edges.some(edge => edge.from === link.from && edge.to === link.to));
   }
   const kinds = graph.nodes.map(nodeKind);
+  const count = (kind: string) => kinds.filter(item => item === kind).length;
   if (nodes.size !== graph.nodes.length || graph.edges.length !== nodes.size - 1 ||
-    kinds.filter(kind => kind === "text").length !== 1 || kinds.filter(kind => kind === "music").length > 1 ||
+    count("text") > 1 || count("lyrics") > 1 || count("music") > 1 ||
     (!kinds.includes("creation") && !kinds.includes("music"))) return false;
   // Keep previously saved unavailable-node drafts readable. Save and execution validate their platform support.
   const accepted: Edge[] = [];
   for (const link of graph.edges) {
     if (!nodes.has(link.from) || !nodes.has(link.to) || !isWorkflowEdgeCompatible(accepted, link.from, link.to)) return false;
     accepted.push(link);
+  }
+  // 必须是一条从起点串到终点的单链，不允许出现环或游离节点。
+  const heads = graph.nodes.filter(id => !graph.edges.some(link => link.to === id));
+  if (heads.length !== 1) return false;
+  let walked = 1, cursor = heads[0];
+  while (walked < graph.nodes.length) {
+    const next = graph.edges.find(link => link.from === cursor);
+    if (!next) return false;
+    cursor = next.to;
+    walked += 1;
   }
   return true;
 }, "WORKFLOW_CONNECTIONS_REQUIRED");

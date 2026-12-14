@@ -51,6 +51,7 @@ import {
 import { MusicService } from "./workflow/music";
 import { YourMusicAdapter } from "./workflow/yourmusic";
 import { DoubaoLyrics } from "./doubao-lyrics";
+import { TianyinLyrics } from "./tianyin-lyrics";
 import { DailyScheduler } from "./workflow/daily";
 import { selectCandidate } from "./workflow/selection";
 import { hashValue } from "./quality/scoring";
@@ -177,12 +178,20 @@ export class Studio {
   private providerText?: ProviderTextService;
   private lyricWriting?: LyricWritingService;
   private doubaoLyrics?: DoubaoLyrics;
+  private tianyinLyrics?: TianyinLyrics;
   doubaoLyricsService() {
     if (this.doubaoLyrics?.repo !== this.repo) {
       this.doubaoLyrics = new DoubaoLyrics(this.repo, this.options.onDoubaoWorkChanged);
       if (this.mode === "production") this.doubaoLyrics.recover();
     }
     return this.doubaoLyrics;
+  }
+  tianyinLyricsService() {
+    if (this.tianyinLyrics?.repo !== this.repo) {
+      this.tianyinLyrics = new TianyinLyrics(this.repo, this.options.onTianyinWorkChanged ?? this.options.onDoubaoWorkChanged);
+      if (this.mode === "production") this.tianyinLyrics.recover();
+    }
+    return this.tianyinLyrics;
   }
   lyricWritingService() {
     if (this.lyricWriting?.repo !== this.repo) {
@@ -433,7 +442,7 @@ export class Studio {
   constructor(
     public root: string,
     public mode: Mode,
-    private options: { now?: () => Date;musicAdapter?:MusicAdapter;accountIdentityAdapter?:AccountIdentityAdapter;albumServiceFactory?:(studio:Studio)=>PlanAlbumService;onLyricWorkReady?:()=>void;onDoubaoWorkChanged?:()=>void;onPlanOutcomePending?:(repo:Repository)=>void;onCorePerformance?:Studio["emitCorePerformance"];inboxCheckpoint?:InboxScanCheckpoint } = {},
+    private options: { now?: () => Date;musicAdapter?:MusicAdapter;accountIdentityAdapter?:AccountIdentityAdapter;albumServiceFactory?:(studio:Studio)=>PlanAlbumService;onLyricWorkReady?:()=>void;onDoubaoWorkChanged?:()=>void;onTianyinWorkChanged?:()=>void;onPlanOutcomePending?:(repo:Repository)=>void;onCorePerformance?:Studio["emitCorePerformance"];inboxCheckpoint?:InboxScanCheckpoint } = {},
   ) {
     const startupStartedAt = performance.now();
     const recordStartup = (name: 'repository-open' | 'recovery' | 'studio-init', startedAt: number) => {

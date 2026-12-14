@@ -9,6 +9,8 @@ import { artistProfileSchema, storedSecondSingerSchema } from './local-artist';
 import { miguBatchLimit, MiguBatchLimitSchema, MiguCreationSnapshotSchema, MiguFailureScreenshotSchema, MiguUploadDirectorySchema, PublicationDownloadTargetSchema } from './migu';
 import { lyricRewriteLimit, LyricScoreSchema } from './lyric-writing';
 import { DoubaoLyricOptionsSchema } from './doubao-lyrics';
+import { TianyinLyricOptionsSchema } from './tianyin-lyrics';
+import { isTianyinLyricWorkflow } from './plan-workflow-graph';
 import { isDoubaoLyricWorkflow } from './plan-workflow-graph';
 import { PlatformTargetSchema, platformTargets } from './platform-config';
 import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPlatform, PlanWorkflowGraphSchema, qishuiStudioUsesLyrics, workflowPublicationPlatforms } from './plan-workflow-graph';
@@ -81,6 +83,7 @@ const PlanWorkflowSchema = z.strictObject({
   platform: z.enum(platformTargets).optional(),
   graph: PlanWorkflowGraphSchema.optional(),
   doubaoLyrics: DoubaoLyricOptionsSchema.optional(),
+  tianyinLyrics: TianyinLyricOptionsSchema.optional(),
   pule: WorkflowPuleSchema.optional(),
   browserMusic: WorkflowBrowserMusicSchema.optional(),
   qishuiStudio: QishuiStudioPlanFieldsSchema.optional(),
@@ -97,6 +100,8 @@ const PlanWorkflowSchema = z.strictObject({
 }).refine(v => v.mode === 'inspiration' ? !!v.inspiration : true, 'WORKFLOW_INSPIRATION_REQUIRED')
   .refine(v => !!v.graph || !!v.platform, 'WORKFLOW_PLATFORM_REQUIRED')
   .refine(v => !!v.doubaoLyrics === isDoubaoLyricWorkflow(v.graph), 'DOUBAO_LYRIC_CONFIG_REQUIRED')
+  .refine(v => !!v.tianyinLyrics === isTianyinLyricWorkflow(v.graph), 'TIANYIN_LYRIC_CONFIG_REQUIRED')
+  .refine(v => !(v.doubaoLyrics && v.tianyinLyrics), 'WORKFLOW_LYRIC_NODE_DUPLICATED')
   .refine(v => !v.pule || v.graph?.nodes.includes('music:yourmusic'), 'WORKFLOW_PULE_NODE_REQUIRED')
   .refine(v => !v.browserMusic || !v.pule && v.graph?.nodes.includes('music:' + v.browserMusic.provider), 'WORKFLOW_MUSIC_NODE_REQUIRED')
   .refine(v => !(v.qishuiRelease?.link || v.qishuiRelease?.lyrics) || v.qishuiStudio?.publication.platform === 'qishui' &&
