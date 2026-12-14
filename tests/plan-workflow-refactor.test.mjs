@@ -3576,6 +3576,50 @@ test("rechecking a graph receipt is scoped to the unknown attempt and never subm
   assert.equal(x.calls.length, 1);
 });
 
+for (const [format, sentLyrics] of [
+  [undefined, "Verse 1 弱 \n我仍等你 \n 收声"],
+  ["structured-v1", "  [Verse 1 | 弱]\n我仍等你~\n（收声） \t"],
+  ["structured-v2", "  [Verse 1 | 弱]\r\n我仍等你~\r\n（收声） \t"],
+]) test(`API receipt lookup uses the dispatched ${format ?? "legacy"} fields`, t => {
+  const x = musicFixture(t, { count: 1 });
+  const original = "  [Verse 1 | 弱]\r\n我仍等你~\r\n（收声） \t";
+  x.tick();
+  x.writeLyrics(1, original, "国风；慢板。");
+  const [item] = x.center.list().items;
+  const scope = { runId: x.run.id, itemId: item.id, stage: "music_submit" };
+  const { id: attemptId } = x.center.claim(scope);
+  if (format) x.repo.save("settings", { id: "plan-center:music-lyrics-format:" + attemptId, value: format });
+  new CenterStore(x.repo).put("item", { ...item, material: { ...item.material, title: "《窗灯 1》", lyrics: original } });
+  x.center.record({ attemptId, status: "unknown", reason: "MUSIC_SUBMISSION_TIMEOUT" });
+  x.rpc("checkMusicReceipt", { attemptId });
+  const { match, scope: recovered } = planPuleAction(x.studio, "takeRecovery", {});
+  assert.equal(recovered.attemptId, attemptId);
+  assert.deepEqual({ title: match.title, lyrics: match.lyrics, tags: match.tags }, { title: "窗灯 1", lyrics: sentLyrics, tags: "国风 慢板" });
+  assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
+  assert.equal(x.calls.length, 0);
+});
+
+test("API receipt ownership compares each attempt's actual dispatched lyric format", t => {
+  const x = musicFixture(t, { count: 1 });
+  x.tick();
+  x.writeLyrics(1, "[Verse]\r\n我仍等你~", "国风；慢板。");
+  const [item] = x.center.list().items;
+  const scope = { runId: x.run.id, itemId: item.id, stage: "music_submit" };
+  const { attemptId } = planPuleAction(x.studio, "claim", scope);
+  const attempt = x.center.record({ attemptId, status: "unknown", reason: "MUSIC_SUBMISSION_TIMEOUT" });
+  const store = new CenterStore(x.repo);
+  const runId = randomUUID(), itemId = runId + ":item:1", oldAttemptId = itemId + ":music_submit:1";
+  store.put("run", { ...x.run, id: runId });
+  store.put("item", { ...item, id: itemId, runId });
+  store.put("stage", { ...attempt, id: oldAttemptId, idempotencyKey: oldAttemptId, runId, itemId });
+  const recovered = planPuleAction(x.studio, "recordRecovery", { ...scope, attemptId, outcome: "found",
+    songs: ["song-A", "song-B"].map(id => ({ id, createdAt: attempt.createdAt })) });
+  assert.equal(recovered.state, "succeeded");
+  assert.deepEqual(recovered.result.songIds, ["song-A", "song-B"]);
+  assert.equal(store.get("stage", oldAttemptId).state, "unknown");
+  assert.equal(x.calls.length, 0);
+});
+
 test("unordered history does not relabel the two singers when a paid receipt was lost", async t => {
   const x = musicFixture(t, { count: 1, secondSinger: { name: "歌手乙" } });
   x.loseReceipt();

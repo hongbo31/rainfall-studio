@@ -14,7 +14,8 @@ import { chromium } from "playwright-core";
 import sharp from "sharp";
 import { headlessChromiumOptions, launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
-const output = path.resolve("output/pule-browser-test/automation.cjs");
+const buildRoot = process.env.RAINFALL_BUILD_DIR ?? path.join(path.dirname(process.cwd()), `${path.basename(process.cwd())}-build`);
+const output = path.join(buildRoot, "pule-browser-test", "automation.cjs");
 await build({
   stdin: { resolveDir: process.cwd(), contents: [
     'export { createPuleBrowserJobs, stagePlanPuleWave } from "./src/main/pule-browser";',
@@ -23,6 +24,7 @@ await build({
     'export { PlatformBrowserSessions, accountBrowserDirectory } from "./src/main/browser-accounts";',
     'export { ApiCredentials } from "./src/main/api-credentials";',
     'export { puleCreateUrl } from "./src/shared/pule-browser";',
+    'export { PuleBrowserDiagnosticSchema } from "./src/shared/pule-browser";',
     'export { platformAccountLoginUrl, platformPageUrls } from "./src/shared/platform-directory";',
   ].join("\n") },
   outfile: output, bundle: true, platform: "node", format: "cjs", packages: "external",
@@ -33,6 +35,168 @@ const { createPuleBrowserJobs, stagePlanPuleWave, receivePuleWave, runPuleBrowse
 const html = await fs.readFile(new URL("./fixtures/pule-browser.html", import.meta.url), "utf8");
 const coverA = await sharp({ create: { width: 512, height: 512, channels: 3, background: "#51209c" } }).jpeg().toBuffer();
 const coverB = await sharp({ create: { width: 768, height: 768, channels: 3, background: "#226365" } }).webp().toBuffer();
+
+test("谱乐启动只关闭无 ARIA 的被动模态层，保护普通关闭按钮和协议/付费提示", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <button id="ordinary" aria-label="关闭">×</button>
+    <div id="promo" class="promo-modal" style="position:fixed;z-index:100;inset:10%;background:white">
+      <p>系统公告：新功能上线，了解更多内容。</p><button aria-label="关闭" onclick="promo.remove()">×</button>
+    </div>
+  `);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), true);
+  assert.equal(await page.locator("#promo").count(), 0);
+  assert.equal(await page.locator("#ordinary").count(), 1);
+
+  await page.setContent(`
+    <div id="terms" class="el-dialog" style="position:fixed;z-index:100;inset:10%;background:white">
+      <p>请先同意服务条款</p><button aria-label="关闭">×</button><button>同意并继续</button>
+    </div>
+  `);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), false);
+  assert.equal(await page.locator("#terms").count(), 1);
+
+  await page.setContent(`
+    <div id="payment" class="modal" style="position:fixed;z-index:100;inset:10%;background:white">
+      <p>确认支付 20 积分</p><button aria-label="关闭">×</button><button>确认支付</button>
+    </div>
+  `);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), false);
+  assert.equal(await page.locator("#payment").count(), 1);
+
+  await page.setContent(`
+    <dialog id="waveReady" open><header>下载 WAV 音频</header><p>文件已就绪</p>
+      <button aria-label="关闭" onclick="waveReady.remove()">×</button>
+      <button onclick="waveReady.dataset.downloaded='yes'">下载文件</button>
+    </dialog>
+  `);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), false);
+  assert.equal(await page.locator("#waveReady").count(), 1);
+  assert.equal(await page.locator("#waveReady").getAttribute("data-downloaded"), null);
+});
+
+test("Radix aria-hidden 弹窗栈按命中顺序逐层关闭后才允许会话检查", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const events = [];
+  await page.setContent(`
+    <div id="credit" role="dialog" aria-hidden="true" class="credit-modal"
+      style="position:fixed;z-index:1100;inset:15%;background:white;pointer-events:none">
+      <p>新用户登录即送积分</p>
+      <button aria-label="关闭" onclick="events.push('credit');document.getElementById('credit').style.display='none'">×</button>
+    </div>
+    <div id="top" role="dialog" aria-hidden="false" class="promo-modal"
+      style="position:fixed;z-index:1200;inset:5%;background:white">
+      <p>系统公告：新功能上线</p>
+      <button aria-label="关闭" onclick="events.push('top');document.getElementById('top').style.display='none';document.getElementById('credit').setAttribute('aria-hidden','false');document.getElementById('credit').style.pointerEvents='auto'">×</button>
+    </div>
+    <script>window.events = [];</script>
+  `);
+  await page.evaluate(() => { window.events = []; });
+  await dismissPuleStartupPopups(page, () => {} , 500);
+  events.push(...await page.evaluate(() => window.events));
+  events.push("session-check");
+  assert.deepEqual(events, ["top", "credit", "session-check"]);
+  assert.equal(await page.locator("#top").isVisible(), false);
+  assert.equal(await page.locator("#credit").isVisible(), false);
+});
+
+test("复现 body 指针锁下可见 aria-hidden 积分提示：记录命中遮罩并由 DOM click 逐层关闭", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <body data-scroll-locked="3" style="pointer-events:none">
+      <script>window.closedLayers=[]</script>
+      <div id="sign-in" role="dialog" aria-hidden="true" class="invisible pointer-events-none"
+        style="position:fixed;z-index:1010;visibility:hidden;pointer-events:none">
+        <h2>继续你的音乐创作</h2><button aria-label="关闭">×</button>
+      </div>
+      <div id="leave" role="dialog" aria-hidden="true"
+        style="position:fixed;z-index:1100;inset:30%;background:#fff;pointer-events:none">
+        <h2 class="sr-only">新用户登录即送积分</h2><p class="sr-only">登录领取积分</p>
+        <img alt="新用户登录即送积分">
+        <button onclick="closedLayers.push('login')">登录领取积分</button>
+        <button onclick="closedLayers.push('leave');document.getElementById('leave').style.display='none'">关闭</button>
+      </div>
+      <div id="announcement-backdrop" aria-hidden="true"
+        style="position:fixed;z-index:50;inset:0;background:#0008;pointer-events:auto"></div>
+      <div id="announcement" role="dialog" aria-hidden="false"
+        style="position:fixed;z-index:50;inset:5%;background:#222;color:white;pointer-events:auto">
+        <h2>谱乐 AI 上线 Nano Banana 3</h2>
+        <button aria-label="关闭" onclick="closedLayers.push('announcement');document.getElementById('announcement').remove()">×</button>
+      </div>
+    </body>
+  `);
+  const trace = [];
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500, true, event => trace.push(event)), true);
+  const hiddenSignIn = trace.find(event => event.event === "popup_scan" && event.popupKind === "sign_in" &&
+    event.code === "PULE_POPUP_NOT_VISIBLE");
+  assert.equal(hiddenSignIn?.popupVisibility, "visibility_hidden");
+  const leaveScan = trace.find(event => event.event === "popup_scan" && event.popupKind === "leave_prompt" &&
+    event.code === "PULE_POPUP_CANDIDATE_READY");
+  assert.ok(leaveScan, "the visually rendered leave prompt should be eligible despite aria-hidden and pointer locks");
+  assert.equal(leaveScan.popupVisibility, "visible");
+  assert.equal(leaveScan.popupAriaHidden, true);
+  assert.equal(leaveScan.popupPointerEvents, "none");
+  assert.equal(leaveScan.bodyPointerEvents, "none");
+  assert.equal(leaveScan.popupCloseCount, 1);
+  assert.notEqual(leaveScan.popupHitTarget, "close_button");
+  assert.ok(trace.some(event => event.code === "PULE_POPUP_DOM_CLICK_DISPATCHED" && event.interaction === "dom_click"));
+  assert.deepEqual(trace.filter(event => event.code === "PULE_POPUP_DISMISSED").map(event => event.popupKind),
+    ["leave_prompt", "announcement"]);
+  for (const event of trace) {
+    const parsed = PuleBrowserDiagnosticSchema.safeParse({ at: new Date().toISOString(), step: "opening", control: "popup", ...event });
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  }
+  assert.deepEqual(await page.evaluate(() => window.closedLayers), ["leave", "announcement"]);
+});
+
+test("从已知提示文案向上识别无语义容器，并且不点击普通页面关闭符号", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <button id="ordinary" aria-label="关闭">×</button>
+    <div id="wrapper" style="position:fixed;z-index:1300;inset:0;background:#0008">
+      <div id="popup" style="position:absolute;left:15%;top:15%;width:70%;height:70%;background:white">
+        <p>你真的要离开吗？</p><button aria-label="关闭" onclick="document.getElementById('wrapper').style.display='none'">关闭</button>
+      </div>
+    </div>
+  `);
+  assert.equal(await page.getByText(/你真的要离开吗/u).count(), 1);
+  assert.equal(await dismissPuleStartupPopups(page, () => {}, 500), true);
+  assert.equal(await page.locator("#wrapper").isVisible(), false);
+  assert.equal(await page.locator("#ordinary").isVisible(), true);
+});
+
+test("按截图中的离开挽留弹窗、HappyWan 公告顺序逐层关闭再检查登录态", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <script>window.closedLayers = [];</script>
+    <div id="happywan" style="position:fixed;z-index:1000;inset:5%;background:#111e">
+      <h1>HappyWan 上线｜单次最长 45 秒，图片、视频、音频都能一起参考</h1>
+      <button aria-label="关闭" onclick="closedLayers.push('happywan');document.getElementById('happywan').remove()">×</button>
+    </div>
+    <div id="leave" style="position:fixed;z-index:1100;inset:30%;background:#fff">
+      <strong>你真的要离开吗？</strong>
+      <button onclick="closedLayers.push('login-action')">登录领取积分</button>
+      <button onclick="closedLayers.push('leave');document.getElementById('leave').remove()">关闭</button>
+    </div>
+    <aside><button aria-haspopup="dialog" aria-label="素素 · 更多">账号</button></aside>
+  `);
+  const dismissed = await dismissPuleStartupPopups(page, () => {}, 500);
+  assert.equal(dismissed, true);
+  assert.equal(await page.locator("#leave").count(), 0);
+  assert.equal(await page.locator("#happywan").count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.closedLayers), ["leave", "happywan"]);
+  assert.equal(await page.locator('aside button[aria-haspopup="dialog"]').count(), 1);
+});
 
 test("谱乐执行记录读取最近状态窗口之外的已保存任务", async t => {
   const temp = await fs.realpath(os.tmpdir());
@@ -805,6 +969,7 @@ test("谱乐 AI Playwright control and task recovery", async t => {
   await t.test("retries each WAV and generates its cover before moving to the next singer directory", async t => {
     const f = await fixture(t, browser, {
       oldSameTitle: true, renameReorders: true, keepFirstDownloadDialog: true, coverResolution: 1440, strictCoverRequest: true,
+      currentSongControls: true,
       wavRetries: { "new-a": 1, "new-b": 3 },
     });
     const lyrics = "雨声一阵\n" + "窗前还亮着一盏灯，等你回来。\n".repeat(72).trimEnd();

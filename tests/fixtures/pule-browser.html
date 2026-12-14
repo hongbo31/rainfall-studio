@@ -19,7 +19,7 @@
   <button onclick="creditReward.close(); eventLog('reward-closed')">关闭</button>
 </dialog>
 <button role="tab" onclick="showForm()">自定义模式</button>
-<main id="creation-area" hidden>
+<main id="creation-area">
   <div>
     <div>
   <button onclick="upload.showModal()">上传音频</button>
@@ -360,7 +360,6 @@
     }, 100);
   }
   function showForm() {
-    document.querySelector("main").hidden = false;
     if (config.emptyHistory) emptySongs.hidden = false;
     else addSong("old", config.previousTitle ?? "之前的歌曲");
     for (const song of config.savedSongs ?? []) addSong(song.id, song.title);

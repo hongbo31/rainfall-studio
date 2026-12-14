@@ -1,5 +1,7 @@
 # Rainfall Studio 项目台账
 
+2026-12-15，准备发布 preview.32：数据看板增加北京时间日期范围和完整数据导出；AI 作词原稿与发行歌词文件分目录保存。安装包与 GitHub 更新资产待验证。[交接](../../handoff/2026-12-15-preview32-release.md)
+
 2026-12-15，谱乐识别内容审核提示后从作词重跑当前歌曲，补跑一次。Windows 后台候选 `source-ba65f653`。[交接](../../handoff/2026-12-15-pule-content-warning-canvas-retry.md)
 
 2026-12-15，妙响发行全曲与编辑器入口增加每次等待 5 秒、最多重试 3 次。发行按钮通过真实点击试点才操作。14 项定向回归和 Windows 后台构建通过，候选 `source-c40d0111`。[交接](../../handoff/2026-12-15-qishui-detail-entry-retry.md)
@@ -577,6 +579,8 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 2026-12-08 RF-032 腾讯/汽水发布历史响应：各约 122/81ms 连续整理现按 8ms 预算在阶段和大批量映射间让出 Core。2,000 条/平台专项确认其他事件循环任务可先运行，发布历史 21/21、TypeScript、隔离构建、隐藏 Electron 和无头 Browser 十倍旅程通过；后两者历史冷读约 583/653ms。完整性能套件 323 项中 322 通过、0 失败、1 项因主机 symlink 策略跳过；正式库、可视双端及托管 CI 待验。[交接](../../handoff/2026-12-08-publication-history-tencent-qishui-yield.md)
 
 ## 基线证据
+
+- 2026-12-11 苏诺之音页面元素适配：生成后结果校验补充当前 `work-more-btn`，识别新版 mega 菜单；无头双首生成、改名、WAV 下载及封面归档场景通过，真实账号和在用客户端待验收。[交接](../../handoff/2026-12-11-suno-current-page-controls.md)
 
 - 番茄目录上传会在当前上传表单搜索并确认署名，原有同名作品跳过逻辑经过模拟回归。[番茄目录上传交接](../../handoff/2026-11-23-fanqie-directory-live-credits.md)
 - 同一个计划可以在两个中心各自启动、记录结果及停止。[任务中心与计划中心并行执行](../../handoff/2026-11-22-plan-task-parallel.md)

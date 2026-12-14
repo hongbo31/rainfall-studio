@@ -89,7 +89,8 @@ function* workbookEntries(rows: readonly PublicationHistoryRow[], columns: Colum
 
 export async function exportPublicationHistory(studio: Studio, query: PublicationHistoryExportQuery): Promise<PublicationHistoryExport> {
   const repo = studio.repo;
-  const { rows, today } = await readPublicationHistoryForExport(studio, query);
+  const { scope = "filtered", ...filters } = query;
+  const { rows, today } = await readPublicationHistoryForExport(studio, scope === "all" ? {} : filters);
   if (studio.closing || studio.repo !== repo) throw Error("WORKSPACE_CHANGED");
   const chunks: Buffer[] = [];
   const output = new Writable({ write(chunk: Buffer, _encoding, done) { chunks.push(chunk); done(); } });

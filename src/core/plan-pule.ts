@@ -413,7 +413,8 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
       throw Error('PULE_SAVED_SONG_TITLE_CHANGED');
     return task;
   };
-  const {service,run,item,brief,modelId,receipt,draft,custom,retention,browser}=verify();
+  const task=verify();
+  const {service,run,item,brief,modelId,receipt,draft,custom,retention,browser,lyricsFormat}=task;
   const count=input.songs.filter(Boolean).length;
   if(retention?.kind==='pair'&&count!==2)throw Error('WORKFLOW_TWO_RECORDINGS_REQUIRED');
   if(retention?.kind==='single'&&count!==1)throw Error('WORKFLOW_RECORDING_SELECTION_INVALID');
@@ -458,7 +459,8 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
         prompt:draft?.musicPrompts.yourmusic.positiveStyle??brief.prompt,
         parameters:draft?{...run.snapshot.artistSnapshot?.defaults,genre:draft.style,voice:'instrumental',duration:draft.musicPrompts.yourmusic.durationTarget}:{},
         rights:draft?'音频由谱乐生成，按计划已保存的发行授权设置使用。':'歌词和音乐由谱乐生成，按计划已保存的发行授权设置使用。'};
-      const work=s.saveWork({...fields,ai:custom&&!custom.instrumental&&!run.snapshot.workflow?'assisted':'generated',
+      const work=s.saveWork({...fields,...(lyricsFormat&&custom?.lyrics?{lyricsFormat}:{}),
+        ai:custom&&!custom.instrumental&&!run.snapshot.workflow?'assisted':'generated',
         source:'external',provider:browser?.provider??'yourmusic',providerSongIds:retention?audio.map(version=>version.externalId):receipt!.songIds,
         model:modelId??(browser?.provider==='suno_cn'?'suno_cn_browser':'pule_browser'),
         selectedAudioVariant:selectedVersion},{kind:'generation_input'},{run,item});

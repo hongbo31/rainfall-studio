@@ -10,6 +10,7 @@ import FanqieWorkIdLookup from "./FanqieWorkIdLookup";
 import "../publication-history.css";
 
 type LoadedPage = { query: PublicationHistoryQuery; value: PublicationHistoryPage };
+type ExportScope = "all" | "filtered";
 type SearchField = "title" | "singer" | "promptEngine";
 const defaultQuery: PublicationHistoryQuery = { platform: "fanqie", page: 1 };
 
@@ -23,13 +24,14 @@ export default function PublicationHistory() {
   const headingId = useId();
   const request = useStudioRequest();
   const platforms = usePublicationPlatforms();
-  const { data: studio, notify } = useStudio();
+  const { data: studio } = useStudio();
   const [query, setQuery] = useState<PublicationHistoryQuery>(defaultQuery);
   const [loaded, setLoaded] = useState<LoadedPage | null>(null);
   const [error, setError] = useState<PublicationHistoryQuery | null>(null);
   const [revision, setRevision] = useState(0);
   const [workIdLookupOpen, setWorkIdLookupOpen] = useState(false);
-  const [exporting, setExporting] = useState(false);
+  const [exporting, setExporting] = useState<ExportScope | null>(null);
+  const [exportMessage, setExportMessage] = useState("");
   const exportInFlight = useRef(false);
   const refreshHistory = useCallback(() => setRevision(value => value + 1), []);
   const previousRevision = useRef(revision);
@@ -45,6 +47,7 @@ export default function PublicationHistory() {
   }, [data]);
   const page = query.page ?? 1;
   const totalPages = Math.max(1, data ? Math.ceil(data.total / data.pageSize) : 1);
+  const invalidRange = !!query.fromDay && !!query.toDay && query.fromDay > query.toDay;
   const migu = query.platform === "migu";
   const fanqie = query.platform === "fanqie";
   const accountChoices = ((studio.accounts ?? []) as PlatformAccount[]).filter(({ provider }) => {
@@ -53,21 +56,29 @@ export default function PublicationHistory() {
     if (platform) return accountSupportsTarget(provider, platform);
     return platforms.some(platform => accountSupportsTarget(provider, platform.id));
   });
-  const change = (filter: Partial<PublicationHistoryQuery>) => setQuery(previous => ({ ...previous, ...filter, page: 1 }));
-  const changePlatform = (platform?: PublicationHistoryPlatform) => setQuery(previous => ({
-    ...previous, platform, page: 1, accountId: undefined, officialWorkId: undefined,
-    ...(platform === "migu" && { singer: undefined, promptEngine: undefined, status: undefined }),
-  }));
+  const change = (filter: Partial<PublicationHistoryQuery>) => {
+    setExportMessage("");
+    setQuery(previous => ({ ...previous, ...filter, page: 1 }));
+  };
+  const changePlatform = (platform?: PublicationHistoryPlatform) => {
+    setExportMessage("");
+    setQuery(previous => ({
+      ...previous, platform, page: 1, accountId: undefined, officialWorkId: undefined,
+      ...(platform === "migu" && { singer: undefined, promptEngine: undefined, status: undefined }),
+    }));
+  };
 
-  async function exportResults() {
-    if (exportInFlight.current || !data?.total) return;
+  async function exportResults(scope: ExportScope) {
+    if (exportInFlight.current || (scope === "filtered" && (!data?.total || invalidRange))) return;
     exportInFlight.current = true;
-    setExporting(true);
+    setExporting(scope);
+    setExportMessage("");
     try {
       const { page: _page, fresh: _fresh, ...criteria } = query;
-      const result: PublicationHistoryExport = await request("publish.history.export", criteria);
+      const result: PublicationHistoryExport = await request("publish.history.export", scope === "all"
+        ? { scope } : { ...criteria, scope });
       if (!result.rowCount) {
-        notify("当前筛选暂无上传记录可导出");
+        setExportMessage(scope === "all" ? "暂无上传记录可导出。" : "当前筛选暂无上传记录可导出。");
         return;
       }
       const bytes = Uint8Array.from(atob(result.contentsBase64), char => char.charCodeAt(0));
@@ -77,13 +88,13 @@ export default function PublicationHistory() {
         link.href = url;
         link.download = result.fileName;
         link.click();
-        notify(`已生成 ${result.rowCount.toLocaleString("zh-CN")} 条上传记录`);
+        setExportMessage(`已生成 ${result.rowCount.toLocaleString("zh-CN")} 条记录的 XLSX 下载`);
       } finally { window.setTimeout(() => URL.revokeObjectURL(url), 1_000); }
     } catch {
-      notify("导出上传记录失败，请重试。");
+      setExportMessage("导出失败，请重试。");
     } finally {
       exportInFlight.current = false;
-      setExporting(false);
+      setExporting(null);
     }
   }
 
@@ -128,8 +139,11 @@ export default function PublicationHistory() {
       <div className="publication-history-heading">
         <h2 id={headingId}>歌曲上传记录</h2>
         <div className="button-row">
-          <button type="button" disabled={exporting || !data?.total} onClick={() => void exportResults()}>
-            {exporting ? "正在导出…" : "导出查询结果"}
+          <button type="button" disabled={!!exporting} onClick={() => void exportResults("all")}>
+            {exporting === "all" ? "正在导出…" : "导出全部数据"}
+          </button>
+          <button type="button" disabled={!!exporting || !data?.total || invalidRange} onClick={() => void exportResults("filtered")}>
+            {exporting === "filtered" ? "正在导出…" : "导出筛选结果"}
           </button>
           {fanqie && <button type="button" onClick={() => setWorkIdLookupOpen(true)}>作品ID获取</button>}
           <button type="button" onClick={refreshHistory}>刷新记录</button>
@@ -139,8 +153,12 @@ export default function PublicationHistory() {
         onClose={() => setWorkIdLookupOpen(false)} />}
       <div className="publication-history-filters">
         <label>
-          上传日期（北京时间）
-          <input type="date" value={query.day ?? ""} onChange={event => change({ day: event.target.value || undefined })} />
+          上传时间开始日期（北京时间）
+          <input type="date" value={query.fromDay ?? ""} onChange={event => change({ fromDay: event.target.value || undefined })} />
+        </label>
+        <label>
+          上传时间截至日期（北京时间）
+          <input type="date" value={query.toDay ?? ""} onChange={event => change({ toDay: event.target.value || undefined })} />
         </label>
         <label>
           <span id={headingId + "-platform"}>发布平台</span>
@@ -184,11 +202,13 @@ export default function PublicationHistory() {
         <p role="status">{data ? `共 ${data.total.toLocaleString("zh-CN")} 条上传记录` :
           error !== query ? "正在读取发布记录…" : ""}</p>
         <div className="button-row">
-          <button type="button" disabled={!loaded?.value.today || query.day === loaded?.value.today}
-            onClick={() => change({ day: loaded?.value.today })}>今天</button>
-          <button type="button" onClick={() => setQuery(defaultQuery)}>清空筛选</button>
+          <button type="button" disabled={!loaded?.value.today || query.fromDay === loaded?.value.today && query.toDay === loaded?.value.today}
+            onClick={() => change({ day: undefined, fromDay: loaded?.value.today, toDay: loaded?.value.today })}>今天</button>
+          <button type="button" onClick={() => { setExportMessage(""); setQuery(defaultQuery); }}>重置筛选</button>
         </div>
       </div>
+      {invalidRange && <p role="alert">开始日期不能晚于截至日期。</p>}
+      {exportMessage && <p className="publication-history-export-message" role="status">{exportMessage}</p>}
       {error === query && <p role="alert">读取发布记录失败，请刷新重试。</p>}
       {data && (data.total > 0 && groups.length ? (
         <div className="table-wrap">

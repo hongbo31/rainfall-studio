@@ -693,6 +693,8 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
         const page = Math.min(input.page ?? 1, Math.max(1, Math.ceil(matching.length / pageSize)));
         return ok({ plans: matching.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total: matching.length });
       }
+      case "publicationTasks.plans": return ok(plans.map(row => ({ id: row.id, title: row.title, revision: row.revision,
+        artistName: withCurrentArtist(row).artistSnapshot?.name })));
       case "lyricWriting.read": {
         calls.lyricRead.push(input);
         if (stageAttempts[0]?.reason === "LYRIC_REVIEW_INVALID") return ok({ id: input.id, state: "blocked",

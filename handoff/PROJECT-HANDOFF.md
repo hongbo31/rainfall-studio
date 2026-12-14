@@ -1,5 +1,9 @@
 # Rainfall Studio 项目交接
 
+## Windows preview.32 发布准备（2026-12-15）
+
+从 preview.31 主线安全整合本地改动，数据看板增加北京时间日期范围及全部/筛选结果 XLSX 导出；AI 作词 TXT 使用独立原稿子目录。Windows 安装包与 GitHub 更新资产待构建、校验和发布。[交接](2026-12-15-preview32-release.md)
+
 ## 谱乐内容审核提示触发画布重跑（2026-12-15）
 
 识别谱乐作曲页的「导致内容审核失败无法生成歌曲。建议使用同义词替换」，当前歌曲从作词节点补跑一次。Windows 后台候选 `source-ba65f653`。[交接](2026-12-15-pule-content-warning-canvas-retry.md)

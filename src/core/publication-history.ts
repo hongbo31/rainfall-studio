@@ -1,7 +1,7 @@
 import { DateTime } from "luxon";
 import { performance } from "node:perf_hooks";
 import { productionDefaultTimezone as zone } from "../shared/production-schedule";
-import { PlatformTargetSchema, type PlatformTarget } from "../shared/platform-config";
+import { PlatformTargetSchema, publicationPlatforms, type PlatformTarget } from "../shared/platform-config";
 import { workRecordingSinger } from "../shared/local-artist";
 import { TmeAiSubmissionReceiptSchema } from "../shared/tme-ai-submission";
 import { workVersionTitle } from "../shared/work-versions";
@@ -561,10 +561,11 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
   endPhase("user-reports", phaseStarted);
 
   phaseStarted = beginPhase();
-  const { day, platform, status, accountId, officialWorkId, page = 1 } = query;
+  const { day, fromDay, toDay, platform, status, accountId, officialWorkId, page = 1 } = query;
   const singer = normalized(query.singer), engine = normalized(query.promptEngine), title = normalized(query.title);
   const matchesOtherFilters = (row: Entry) =>
-    (!day || row.uploaded?.day === day) && (!platform || row.platform === platform ||
+    (!day || row.uploaded?.day === day) && (!fromDay || (!!row.uploaded?.day && row.uploaded.day >= fromDay)) &&
+    (!toDay || (!!row.uploaded?.day && row.uploaded.day <= toDay)) && (!platform || row.platform === platform ||
       row.destinations?.some(destination => destination === platform)) &&
     (!status || row.status === status) && (!accountId || row.accountId === accountId) &&
     (!officialWorkId || row.officialWorkId === officialWorkId) &&
@@ -601,7 +602,7 @@ async function readPublicationHistoryFresh(studio: Studio, query: PublicationHis
   return result;
 }
 
-export function readPublicationHistoryForExport(studio: Studio, query: PublicationHistoryExportQuery) {
+export function readPublicationHistoryForExport(studio: Studio, query: Omit<PublicationHistoryExportQuery, "scope">) {
   return readPublicationHistoryFresh(studio, query, false, true);
 }
 

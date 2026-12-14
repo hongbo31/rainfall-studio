@@ -39,6 +39,7 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
   coverFailure, virtualized = false, extraVirtualCards = 0, tamperAfterNext = false, duplicateForm = false,
   noSongAttributes = false, duplicateOriginalWork = false, wrongResolvedWork = false, lazyRevisitedCovers = false,
   validationFailures = [], repeatValidation = false, confirmError = false, earlyAudioFailure = false,
+  transferFailureAttempts = {},
   singerOptions = {}, tamperSingerAfterNext, audioReceiptDelay = 100}) {
   const add = '<button type="button" id="add" class="add-song-section"><span>点击添加歌曲</span></button>';
   const list = virtualized ? `<div id="viewport" style="height:420px;overflow:auto;contain:strict;overflow-anchor:none">
@@ -62,6 +63,7 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
     const cards = [];
     let nextCardId = 0;
     const validationFailures = ${JSON.stringify(validationFailures)};
+    const transferFailureAttempts = ${JSON.stringify(transferFailureAttempts)};
     const resetFields = new WeakMap();
     const validationMessages = {
       songFile: '请检查歌曲是否上传成功', lyricFile: '请上传歌词', name: '作品名称不能为空',
@@ -372,9 +374,33 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
           }
           const file = files[0];
           if (role !== 'proof') region.replaceChildren();
-          region.insertAdjacentHTML('beforeend', '<div class="upload-list-item-StKdwQ"><div class="main-detail-info-content-x7M"><span class="main-detail-info-content-name-guA"></span><span class="main-detail-info-content-status-yk0USs">上传中</span></div></div>');
+          const failureLimit = transferFailureAttempts[role] ?? 0;
+          const rowClass = failureLimit ? 'music-batch-upload-file-row' : 'upload-list-item-StKdwQ';
+          region.insertAdjacentHTML('beforeend', '<div class="' + rowClass + '"><div class="main-detail-info-content-x7M"><span class="main-detail-info-content-name-guA"></span><span class="main-detail-info-content-status-yk0USs">上传中</span></div><div class="main-detail-action-ZPjhYY" hidden><svg class="serial-fm-icon serial-fm-icon-general_reload music-batch-upload-file-action" width="20" height="20"></svg><svg class="serial-fm-icon serial-fm-icon-general_delete music-batch-upload-file-action" width="20" height="20"></svg></div></div>');
           const name = region.querySelector('[class^="main-detail-info-content-name-"]');
           const status = region.querySelector('[class^="main-detail-info-content-status-"]');
+          const actions = region.querySelector('[class^="main-detail-action-"]');
+          let failures = 0;
+          const finishTransfer = async () => {
+            const format = role === 'audio' || role === 'proof' ? file.name.split('.').pop().toUpperCase() + '｜' : '';
+            await events({kind: 'receipt', index, role});
+            if (failures < failureLimit) {
+              failures++;
+              status.innerHTML = format + '<span>上传失败</span>';
+              actions.hidden = false;
+              return;
+            }
+            status.innerHTML = format + '<span class="success-message-LvAGEz">上传完成</span>｜' + file.size.toFixed(1) + 'B';
+            actions.hidden = true;
+            clearError(region.closest('.arco-form-item'));
+          };
+          actions.querySelector('.serial-fm-icon-general_reload').onclick = async () => {
+            await events({kind: 'retry', index, role});
+            status.textContent = '上传中';
+            actions.hidden = true;
+            setTimeout(finishTransfer, 100);
+          };
+          actions.querySelector('.serial-fm-icon-general_delete').onclick = () => events({kind: 'wrong-delete', index, role});
           const filename = role === 'audio' && index === 0 ? file.name.slice(0, file.name.lastIndexOf('.')) : file.name;
           name.textContent = ${JSON.stringify(mismatchedAudio)} && role === 'audio' ? filename + '错' : filename;
           if (role === 'audio' && !${JSON.stringify(mismatchedAudio)}) {
@@ -388,6 +414,7 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
               rejectFields(index, ['songFile']);
               return;
             }
+            if (failureLimit) return finishTransfer();
             status.innerHTML = format + '<span class="success-message-LvAGEz">上传完成</span>｜' + file.size.toFixed(1) + 'B';
             clearError(region.closest('.arco-form-item'));
           }, role === 'audio' ? ${JSON.stringify(audioReceiptDelay)} : 100);
