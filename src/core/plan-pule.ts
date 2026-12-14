@@ -89,7 +89,7 @@ function readyForSunoContentRetry(next:{stage:string;state:string}|null,previous
 
 function submissionDraft(run:PlanCenterRun,item:PlanCenterItem,lyricsFormat:ReturnType<typeof readSubmissionLyricsFormat>) {
   const plan=run.snapshot,configured=workflowBrowserMusic(plan.workflow);
-  const fromDoubao=!!plan.workflow?.doubaoLyrics;
+  const fromDoubao=!!plan.workflow?.doubaoLyrics||!!plan.workflow?.tianyinLyrics;
   const fromLyricPipeline=item.material?.lyricPipelineVersion===1;
   const preserveStyle=fromDoubao||fromLyricPipeline;
   lyricsFormat ??= fromLyricPipeline ? structuredLyricsFormat : undefined;

@@ -22,6 +22,8 @@ const channels = {
   exportFile: "rainfall:export",
   setMode: "rainfall:mode",
   openOfficial: "rainfall:official",
+  neteaseSession: "rainfall:netease-session",
+  neteaseTianyin: "rainfall:netease-tianyin",
   performance: "rainfall:performance-telemetry",
 } as const satisfies Record<keyof Bridge, string>;
 
@@ -92,6 +94,8 @@ export function createBridge(invoke: (channel: BridgeChannel, ...args: unknown[]
     exportFile: (kind, input = {}) => invoke(channels.exportFile, kind, input),
     setMode: mode => invoke(channels.setMode, mode),
     openOfficial: provider => invoke(channels.openOfficial, provider),
+    neteaseSession: (action, input = {}) => invoke(channels.neteaseSession, action, input),
+    neteaseTianyin: (action, input = {}) => invoke(channels.neteaseTianyin, action, input),
     performance: Object.freeze({
       recordTelemetry: batch => {
         flushCallMetrics();
@@ -100,3 +104,5 @@ export function createBridge(invoke: (channel: BridgeChannel, ...args: unknown[]
     }),
   } satisfies Bridge);
 }
+
+

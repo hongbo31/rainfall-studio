@@ -51,6 +51,7 @@ export function accountLoginText(status?: AccountSessionStatus) {
   if (status?.puleState) return puleLabels[status.puleState];
   if (status?.qishuiState) return qishuiLabels[status.qishuiState];
   if (status?.loginState === "unknown" && !status.opened) return "专属窗口未打开";
+  if (status?.loginState === "unknown" && status.opened) return "请在窗口登录";
   if (status?.loginState) return accountLoginLabels[status.loginState];
   if (status?.profileVerified) return "登录已核对";
   return status?.savedProfile ? "登录待核对" : "待登录";

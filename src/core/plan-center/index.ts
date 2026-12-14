@@ -450,7 +450,7 @@ export class PlanCenterService {
       return {state:'ready'};
     }
     if(stage==='dot'&&run.snapshot.material.source==='manual')return {state:'waiting_materials',reason:'MANUAL_MATERIAL_REQUIRED'};
-    const cap=stage==='lyric_write'&&run.snapshot.workflow?.doubaoLyrics ? undefined : names[stage];
+    const cap=stage==='lyric_write'&&(run.snapshot.workflow?.doubaoLyrics||run.snapshot.workflow?.tianyinLyrics) ? undefined : names[stage];
     if(cap&&!this.capabilities()[cap].available)return {state:stage==='dot'?'waiting_external_dot':'blocked',reason:this.capabilities()[cap].reason};
     if(stage==='dot'&&(!run.snapshot.material.channel||!run.snapshot.material.identity))return {state:'waiting_external_dot',reason:'DOT_IDENTITY_REQUIRED'};
     if(['text_generate','text_score'].includes(stage)&&(!run.snapshot.authorization.text||!run.snapshot.text.consent||!run.snapshot.text.profileId||!run.snapshot.text.profileRevision||!run.snapshot.text.modelId||!run.snapshot.text.budgetMicros))return {state:'blocked',reason:'TEXT_GRANT_REQUIRED'};

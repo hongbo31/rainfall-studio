@@ -1,0 +1,135 @@
+import React, { useCallback, useEffect, useState } from "react";
+import PlatformAutomationPanel from "./PlatformAutomationPanel";
+import PlatformCardHeader from "./PlatformCardHeader";
+
+type Writer = { name: string; style: string };
+
+const errors: Record<string, string> = {
+  TIANYIN_LOGIN_REQUIRED: "请先在网易云窗口里登录，再重新读取作词人。",
+  TIANYIN_WRITER_REQUIRED: "请先选择作词人。",
+  TIANYIN_PROMPT_REQUIRED: "请先填写要作词的文案。",
+  TIANYIN_WRITER_MISSING: "页面上没有找到这个作词人，请重新读取作词人列表。",
+  TIANYIN_PROMPT_BOX_MISSING: "页面上没有找到输入框，请确认已经进入 AI作词 页面。",
+  TIANYIN_GENERATE_BUTTON_MISSING: "页面上没有找到“生成”按钮，请核对天音页面是否有改版。",
+  TIANYIN_RESULT_TIMEOUT: "等待生成结果超时，请在窗口里确认是否仍在生成。",
+  TIANYIN_ACTION: "不支持的操作。",
+};
+
+function message(code: string) {
+  return errors[code] ?? "操作失败，请重试。";
+}
+
+export default function TianyinLyricCard() {
+  const [open, setOpen] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [feedback, setFeedback] = useState<{ scope: string; text: string; error?: boolean }>();
+  const page = {
+    opening,
+    feedback: feedback?.scope === "netease-tianyin" ? feedback : undefined,
+    open: async () => {
+      if (opening) return;
+      setOpening(true);
+      try {
+        const result = await window.rainfall.neteaseTianyin("open");
+        if (!result.ok) throw Error(result.error.message);
+        const state = result.value as { needsLogin?: boolean };
+        setFeedback({ scope: "netease-tianyin", text: state.needsLogin ? "已打开网易天音，请先在窗口里登录。" : "已打开网易天音。" });
+      } catch (cause) {
+        setFeedback({ scope: "netease-tianyin", text: cause instanceof Error ? cause.message : "打开页面失败，请重试。", error: true });
+      } finally {
+        setOpening(false);
+      }
+    },
+  };
+  return <article className="panel platform-management-card" aria-labelledby="platform-netease-tianyin">
+    <PlatformCardHeader id="platform-netease-tianyin" title="网易天音" page={page}>
+      <button type="button" className="primary" aria-haspopup="dialog" onClick={() => setOpen(true)}>执行</button>
+    </PlatformCardHeader>
+    <p className="muted">AI作词 · 先读取作词人，选人后按文案生成歌词</p>
+    {open && <PlatformAutomationPanel title="网易天音作词" onClose={() => setOpen(false)}>
+      <TianyinPanel />
+    </PlatformAutomationPanel>}
+  </article>;
+}
+
+function TianyinPanel() {
+  const [writers, setWriters] = useState<Writer[]>([]);
+  const [writer, setWriter] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [lyrics, setLyrics] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState("");
+
+  const call = useCallback(async (action: "status" | "open" | "writers" | "generate", input?: unknown) => {
+    const result = await window.rainfall.neteaseTianyin(action, input);
+    if (!result.ok) throw Error(result.error.message);
+    return result.value as any;
+  }, []);
+
+  useEffect(() => {
+    void call("status").then(state => { if (state?.opened) setNotice("窗口已打开。"); }).catch(() => undefined);
+  }, [call]);
+
+  async function run(action: "open" | "writers" | "generate") {
+    if (busy) return;
+    setBusy(action);
+    setError("");
+    setNotice("");
+    try {
+      if (action === "open") {
+        const state = await call("open");
+        setNotice(state.needsLogin ? "已打开网易天音，请先在窗口里登录。" : "已打开网易天音。");
+      } else if (action === "writers") {
+        const state = await call("writers");
+        if (state.needsLogin) {
+          setError(message("TIANYIN_LOGIN_REQUIRED"));
+        } else if (!state.writers?.length) {
+          const probe = state.probe ? ` ｜正文：${state.probe.text} ｜iframe：${state.probe.frames.join(" , ")}` : "";
+          setError(`没有识别到作词人，请确认页面已进入 AI作词 的作词人选择区。当前页面：${state.url ?? "未知"}${probe}`);
+        } else {
+          setWriters(state.writers);
+          setWriter(current => current || state.writers[0].name);
+          setNotice(`已识别 ${state.writers.length} 位作词人。`);
+        }
+      } else {
+        if (!writer) throw Error("TIANYIN_WRITER_REQUIRED");
+        if (!prompt.trim()) throw Error("TIANYIN_PROMPT_REQUIRED");
+        setNotice("正在生成，请稍候…");
+        const result = await call("generate", { writer, prompt });
+        setLyrics(result.lyrics || "");
+        setNotice(result.lyrics ? "歌词已生成并已点复制。" : "已点复制，请到窗口核对歌词。");
+      }
+    } catch (cause) {
+      setError(message((cause as Error).message));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  const chosen = writers.find(row => row.name === writer);
+
+  return <>
+    <div className="row actions">
+      <button type="button" disabled={!!busy} onClick={() => void run("open")}>{busy === "open" ? "正在打开…" : "打开网易天音"}</button>
+      <button type="button" disabled={!!busy} onClick={() => void run("writers")}>{busy === "writers" ? "正在识别…" : "读取作词人"}</button>
+    </div>
+    <label>作词人<select aria-label="作词人" value={writer} disabled={!!busy || !writers.length}
+      onChange={event => setWriter(event.target.value)}>
+      <option value="">{writers.length ? "选择作词人" : "请先读取作词人"}</option>
+      {writers.map(row => <option key={row.name} value={row.name}>{row.name}{row.style ? ` · ${row.style}` : ""}</option>)}
+    </select></label>
+    {chosen?.style && <p className="muted">作词风格：{chosen.style}</p>}
+    <label>作词文案
+      <textarea aria-label="作词文案" rows={6} value={prompt} placeholder="粘贴第三步准备好的文案"
+        onChange={event => setPrompt(event.target.value)} />
+    </label>
+    <button type="button" className="primary" disabled={!!busy || !writer || !prompt.trim()}
+      onClick={() => void run("generate")}>{busy === "generate" ? "生成中…" : "开始生成"}</button>
+    {notice && <p className="muted" role="status">{notice}</p>}
+    {error && <p className="notice" role="alert">{error}</p>}
+    {lyrics && <label>生成结果
+      <textarea aria-label="生成结果" rows={10} readOnly value={lyrics} />
+    </label>}
+  </>;
+}

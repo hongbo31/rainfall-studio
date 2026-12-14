@@ -26,7 +26,7 @@ import {archivePlanWorkDownloads,archivePlanWorkDownloadsAsync,preparePlanDownlo
 import {PlanCenterCatalogSchema,PlanCenterSaveSchema,PlanCenterDeleteSchema,PlanCenterIdSchema,PlanCenterRunSchema,PlanCenterStopSchema,PlanCenterRetrySchema,PlanDashboardRequestSchema,PlanCenterHistoryPageRequestSchema} from '../shared/plan-center';
 import type {PlanCenterRun,PlanCenterStageAttempt} from '../shared/plan-center';
 import {planRunHasOutstandingWork} from '../shared/plan-center';
-import {isDoubaoLyricWorkflow,isLocalPublicationWorkflow,isQishuiStudioWorkflow} from '../shared/plan-workflow-graph';
+import {isDoubaoLyricWorkflow,isLocalPublicationWorkflow,isQishuiStudioWorkflow,isTianyinLyricWorkflow} from '../shared/plan-workflow-graph';
 import {hash} from './database';
 const isAttempt=(value:unknown):value is PlanCenterStageAttempt=>!!value&&typeof (value as any).id==='string';
 const idleDotCheckedAt=new WeakMap<Studio,number>();
@@ -246,7 +246,7 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
    const input=PlanCenterRunSchema.parse(raw);
    if(s.mode!=='production'){
     const graph=service.read({id:input.id}).workflow?.graph;
-    if(isLocalPublicationWorkflow(graph)||isQishuiStudioWorkflow(graph)||isDoubaoLyricWorkflow(graph))throw Error('PRODUCTION_REQUIRED');
+    if(isLocalPublicationWorkflow(graph)||isQishuiStudioWorkflow(graph)||isDoubaoLyricWorkflow(graph)||isTianyinLyricWorkflow(graph))throw Error('PRODUCTION_REQUIRED');
    }
    return service.run(input);
   }
