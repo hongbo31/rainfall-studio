@@ -1,5 +1,4 @@
 import type { Locator, Page } from "playwright-core";
-import { neteasePage } from "./session";
 
 export type TianyinWriter = { name: string; style: string; code?: string };
 
@@ -93,8 +92,8 @@ export async function readTianyinWriters(page: Page): Promise<TianyinWriter[]> {
   return deduped;
 }
 
-export async function tianyinStatus(root: string): Promise<TianyinState> {
-  const page = await neteasePage(root);
+export async function tianyinStatus(page?: Page): Promise<TianyinState> {
+  if (!page || page.isClosed()) return { opened: false, url: "", needsLogin: false, writers: [], checkedAt: new Date().toISOString() };
   const url = page.url();
   const probe = await page.evaluate(() => {
     const text = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
@@ -111,25 +110,22 @@ export async function tianyinStatus(root: string): Promise<TianyinState> {
   };
 }
 
-export async function openTianyin(root: string) {
-  const page = await neteasePage(root);
+export async function openTianyin(page: Page) {
   await gotoHome(page);
   await page.bringToFront().catch(() => undefined);
-  return { url: page.url(), needsLogin: isLoginPage(page.url()) };
+  return { url: page.url(), needsLogin: await loginVisible(page) };
 }
 
-export async function listTianyinWriters(root: string) {
-  const page = await neteasePage(root);
+export async function listTianyinWriters(page: Page) {
   await enterTianyinWriterPage(page);
   if (await loginVisible(page)) return { needsLogin: true, url: page.url(), writers: [] as TianyinWriter[] };
   const writers = await readTianyinWriters(page);
   return { needsLogin: false, url: page.url(), writers };
 }
 
-export async function writeTianyinLyrics(root: string, input: { writer: string; prompt: string }) {
-  const page = await neteasePage(root);
+export async function writeTianyinLyrics(page: Page, input: { writer: string; prompt: string }) {
   await enterTianyinWriterPage(page);
-  if (isLoginPage(page.url())) throw Error("TIANYIN_LOGIN_REQUIRED");
+  if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED");
 
   const items = await openWriterPanel(page);
   const count = await items.count();

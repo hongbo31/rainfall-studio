@@ -1,10 +1,17 @@
 import { defaultTianyinLyricOptions, tianyinPromptLimit, tianyinWriter, tianyinWriters, type TianyinLyricOptions } from "../../shared/tianyin-lyrics";
+import type { PlatformAccount } from "../../shared/platform-accounts";
 
-export function TianyinLyricFields({ value, change }: {
-  value: TianyinLyricOptions; change: (next: TianyinLyricOptions) => void;
+export function TianyinLyricFields({ value, change, accounts }: {
+  value: TianyinLyricOptions; change: (next: TianyinLyricOptions) => void; accounts: PlatformAccount[];
 }) {
   const writer = tianyinWriter(value.writer);
   return <div className="form-grid">
+    <label>网易天音账号<select required value={value.accountId ?? ""}
+      onChange={event => change({ ...value, accountId: event.target.value || undefined })}>
+      <option value="">{accounts.length ? "选择网易云音乐账号" : "暂无网易云音乐账号"}</option>
+      {value.accountId && !accounts.some(account => account.id === value.accountId) && <option value={value.accountId} disabled>原账号不可用</option>}
+      {accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
+    </select></label>
     <label>作词人<select aria-label="作词人" required value={value.writer}
       onChange={event => change({ ...value, writer: event.target.value })}>
       {tianyinWriters.map(row => <option key={row.name} value={row.name}>{row.name} · {row.style}</option>)}

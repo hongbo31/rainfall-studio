@@ -19,6 +19,8 @@ const { outputFiles } = await build({
     export { saveAccountLocalArtist } from './src/core/account-local-artists';
     export { ProviderTextAdapter } from './src/core/workflow/provider-text';
     export { saveGenerationConfig } from './src/core/generation-config';
+    export { TianyinLyrics } from './src/core/tianyin-lyrics';
+    export { tianyinPlanIssue } from './src/core/plan-tianyin-lyrics';
     export { planPuleAction } from './src/core/plan-pule';
     export { planQishuiStudioAction } from './src/core/plan-qishui-studio';
     export { saveQishuiStudioSettings, listQishuiStyles, saveQishuiStyle, listQishuiStudioGeneratedCandidates, readQishuiStudioRun,
@@ -46,7 +48,29 @@ const { Repository, PlanWorkflowGraphSchema, PlanCenterService, LyricWritingServ
   syncWorkflowPublications, workflowQishuiScope, resolveFanqieWork, tickPlanLyrics, callPublicationTasks, tickPublicationTasks,
   coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox, planQishuiStudioAction, saveQishuiStudioSettings,
   listQishuiStyles, saveQishuiStyle, listQishuiStudioGeneratedCandidates, readQishuiStudioRun, recordQishuiStudioCheckpoint,
-  qishuiStudioLinkedProjectIds, recordQishuiReleaseFailure, listQishuiReleaseFailures } = compiled.exports;
+  qishuiStudioLinkedProjectIds, recordQishuiReleaseFailure, listQishuiReleaseFailures, TianyinLyrics, tianyinPlanIssue } = compiled.exports;
+
+test("Tianyin work can be claimed only with the saved Netease account", t => {
+  const repo = new Repository(":memory:");
+  t.after(() => repo.close());
+  const accounts = ["netease", "netease", "fanqie"].map(provider =>
+    repo.save("accounts", { id: randomUUID(), provider, name: "测试账号" }).id);
+  const [first, second, invalid] = accounts;
+  const jobs = new TianyinLyrics(repo);
+  const input = { writer: "测试词人", prompt: "测试主题", title: "歌名一", alternateTitle: "歌名二", style: "测试风格" };
+  const plan = accountId => ({ workflow: { tianyinLyrics: { ...input, accountId } } });
+  assert.equal(tianyinPlanIssue(repo, plan(first)), undefined);
+  assert.equal(tianyinPlanIssue(repo, plan(invalid)), "TIANYIN_ACCOUNT_REQUIRED");
+  assert.throws(() => jobs.start(input), /TIANYIN_ACCOUNT_REQUIRED/);
+  const a = jobs.start({ ...input, accountId: first });
+  const b = jobs.start({ ...input, accountId: second });
+  assert.throws(() => jobs.start({ ...input, accountId: second, requestId: a.requestId }), /TIANYIN_REQUEST_CONFLICT/);
+  assert.equal(jobs.next(a.requestId).accountId, first);
+  assert.equal(jobs.next(b.requestId).accountId, second);
+  const legacy = randomUUID();
+  repo.save("settings", { id: "tianyin-lyrics:job:" + legacy, job: { ...input, requestId: legacy, state: "queued" } });
+  assert.throws(() => jobs.next(legacy), /TIANYIN_ACCOUNT_REQUIRED/);
+});
 
 function fixture(t, { secondSinger, instrumental = false, vocalGender = "female", configure = true, archive = true, root } = {}) {
   const repo = new Repository(":memory:");

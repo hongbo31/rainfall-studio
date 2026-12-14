@@ -7,7 +7,7 @@ import type { Download, Locator, Page } from "playwright-core";
 import type { QishuiAiSongInput, QishuiStudioInput } from "../shared/qishui";
 import { QishuiAiPublishUrlSchema, QishuiProjectUrlSchema, qishuiExportResultTimeoutMs } from "../shared/qishui";
 import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
-import { clickQishuiSongDetailAction } from "./qishui-song-detail-action";
+import { clickQishuiSongDetailAction, qishuiSongDetailEditor } from "./qishui-song-detail-action";
 import { configureQishuiExportDialog, findQishuiExportDialog,
   qishuiExportDialogTimeout as exportFormTimeout } from "./qishui-editor-export-dialog";
 
@@ -564,8 +564,7 @@ export async function openQishuiAiSongEditor(page: Page, candidate: QishuiAiSong
     };
     await verifyTarget();
     const footer = page.getByTestId("agent-song-workspace-footer").filter({ visible: true });
-    const editor = await uniqueVisible(page, footer.getByRole("button", { name: "编辑器", exact: true }),
-      "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE");
+    const editor = qishuiSongDetailEditor(footer);
     await clickQishuiSongDetailAction(page, editor, guard, editorTimeout,
       "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE", "ai-open-current-song-editor", { verifyTarget });
   } else {

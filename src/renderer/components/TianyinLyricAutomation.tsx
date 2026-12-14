@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useState } from "react";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PlatformCardHeader from "./PlatformCardHeader";
+import type { PlatformAccount } from "../../shared/platform-accounts";
+import { tianyinReasonLabels } from "../../shared/tianyin-lyrics";
+import { useStudio } from "../context";
 
 type Writer = { name: string; style: string };
 
@@ -16,43 +19,54 @@ const errors: Record<string, string> = {
 };
 
 function message(code: string) {
-  return errors[code] ?? "操作失败，请重试。";
+  return errors[code] ?? tianyinReasonLabels[code] ?? "操作失败，请重试。";
 }
 
-export default function TianyinLyricCard() {
+export default function TianyinLyricCard({ accounts }: { accounts: PlatformAccount[] }) {
+  const { go } = useStudio();
+  const [selected, setSelected] = useState("");
+  const accountId = accounts.find(account => account.id === selected)?.id ?? (accounts.length === 1 ? accounts[0].id : "");
   const [open, setOpen] = useState(false);
   const [opening, setOpening] = useState(false);
   const [feedback, setFeedback] = useState<{ scope: string; text: string; error?: boolean }>();
   const page = {
     opening,
-    feedback: feedback?.scope === "netease-tianyin" ? feedback : undefined,
+    feedback: feedback?.scope === accountId ? feedback : undefined,
     open: async () => {
-      if (opening) return;
+      if (opening || !accountId) return;
       setOpening(true);
       try {
-        const result = await window.rainfall.neteaseTianyin("open");
+        const result = await window.rainfall.neteaseTianyin("open", { accountId });
         if (!result.ok) throw Error(result.error.message);
         const state = result.value as { needsLogin?: boolean };
-        setFeedback({ scope: "netease-tianyin", text: state.needsLogin ? "已打开网易天音，请先在窗口里登录。" : "已打开网易天音。" });
+        setFeedback({ scope: accountId, text: state.needsLogin ? "已打开网易天音，请先在窗口里登录。" : "已打开网易天音。" });
       } catch (cause) {
-        setFeedback({ scope: "netease-tianyin", text: cause instanceof Error ? cause.message : "打开页面失败，请重试。", error: true });
+        setFeedback({ scope: accountId, text: cause instanceof Error ? cause.message : "打开页面失败，请重试。", error: true });
       } finally {
         setOpening(false);
       }
     },
   };
   return <article className="panel platform-management-card" aria-labelledby="platform-netease-tianyin">
-    <PlatformCardHeader id="platform-netease-tianyin" title="网易天音" page={page}>
-      <button type="button" className="primary" aria-haspopup="dialog" onClick={() => setOpen(true)}>执行</button>
+    <PlatformCardHeader id="platform-netease-tianyin" title="网易天音" page={page} openDisabled={!accountId}>
+      <button type="button" className="primary" disabled={!accountId} aria-haspopup="dialog" onClick={() => setOpen(true)}>执行</button>
     </PlatformCardHeader>
+    <label>网易天音账号<select disabled={opening} value={accountId} onChange={event => {
+      setSelected(event.target.value);
+      setOpen(false);
+    }}>
+      <option value="">{accounts.length ? "选择网易云音乐账号" : "暂无网易云音乐账号"}</option>
+      {accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
+    </select></label>
+    {!accounts.length && <button type="button" onClick={() => go("platform-accounts", "netease")}>管理账号</button>}
     <p className="muted">AI作词 · 先读取作词人，选人后按文案生成歌词</p>
-    {open && <PlatformAutomationPanel title="网易天音作词" onClose={() => setOpen(false)}>
-      <TianyinPanel />
+    {open && accountId && <PlatformAutomationPanel key={accountId} title="网易天音作词" onClose={() => setOpen(false)}>
+      <TianyinPanel accountId={accountId} />
     </PlatformAutomationPanel>}
   </article>;
 }
 
-function TianyinPanel() {
+function TianyinPanel({ accountId }: { accountId: string }) {
   const [writers, setWriters] = useState<Writer[]>([]);
   const [writer, setWriter] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -61,11 +75,11 @@ function TianyinPanel() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
 
-  const call = useCallback(async (action: "status" | "open" | "writers" | "generate", input?: unknown) => {
-    const result = await window.rainfall.neteaseTianyin(action, input);
-    if (!result.ok) throw Error(result.error.message);
+  const call = useCallback(async (action: "status" | "open" | "writers" | "generate", input?: { writer: string; prompt: string }) => {
+    const result = await window.rainfall.neteaseTianyin(action, { accountId, ...input });
+    if (!result.ok) throw Error(result.error.code);
     return result.value as any;
-  }, []);
+  }, [accountId]);
 
   useEffect(() => {
     void call("status").then(state => { if (state?.opened) setNotice("窗口已打开。"); }).catch(() => undefined);

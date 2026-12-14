@@ -303,8 +303,10 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     ...doubaoReviewOptions(initial?.workflow?.doubaoLyrics?.reviewSettings),
   }));
   const [platform, setPlatform] = useState<PlatformTarget | "">(initial?.workflow?.platform ?? "");
+  const tianyinAccounts: PlatformAccount[] = (data.accounts ?? []).filter((account: PlatformAccount) => account.provider === "netease");
   const [tianyinOptions, setTianyinOptions] = useState<TianyinLyricOptions>(() => ({
     ...defaultTianyinLyricOptions,
+    accountId: initial?.workflow?.tianyinLyrics?.accountId ?? (tianyinAccounts.length === 1 ? tianyinAccounts[0].id : undefined),
     writer: initial?.workflow?.tianyinLyrics?.writer ?? defaultTianyinLyricOptions.writer,
     prompt: initial?.workflow?.tianyinLyrics?.prompt ?? "",
   }));
@@ -407,7 +409,8 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const validDoubao = DoubaoLyricOptionsSchema.safeParse(doubaoOptions).success &&
     doubaoAccounts.some(row => row.id === doubaoOptions.accountId);
   const useTianyin = isTianyinLyricWorkflow(workflow);
-  const validTianyin = TianyinLyricOptionsSchema.safeParse(tianyinOptions).success;
+  const validTianyin = TianyinLyricOptionsSchema.safeParse(tianyinOptions).success &&
+    tianyinAccounts.some(account => account.id === tianyinOptions.accountId);
   const catalog = directory?.nodes ?? workflowNodesCatalog;
   const qishuiUpstreamNode = qishuiUpstream ? catalog.find(node => node.id === qishuiUpstream) : undefined;
   const qishuiUpstreamOutputs = qishuiUpstreamNode?.outputs ?? [];
@@ -1030,7 +1033,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
             </div>
           </>}
           {selectedNode.id === tianyinLyricsNode && <>
-            <TianyinLyricFields value={tianyinOptions} change={setTianyinOptions} />
+            <TianyinLyricFields value={tianyinOptions} change={setTianyinOptions} accounts={tianyinAccounts} />
             <p className="muted">运行时会在受控的网易云音乐窗口里打开网易天音作词，需要先在「平台管理 → 作词 → 网易天音」登录一次。</p>
             <div className="plan-workflow-outputs"><span>返回结果</span>
               {(selectedNode.id === qishuiUpstream ? qishuiUpstreamOutputs

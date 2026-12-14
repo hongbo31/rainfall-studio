@@ -1,9 +1,9 @@
 type Ticket = { requestId: string };
-type Turn = { requestId: string; turnId: string; writer: string; prompt: string };
+type Turn = { requestId: string; turnId: string; accountId: string; writer: string; prompt: string };
 type Dependencies = {
   available(): boolean;
   rpc(method: string, input?: unknown): Promise<{ ok: boolean; value?: any; error?: { code: string } }>;
-  generate(input: { writer: string; prompt: string }): Promise<{ lyrics: string }>;
+  generate(input: { accountId: string; writer: string; prompt: string }): Promise<{ lyrics: string }>;
 };
 
 /** 网易天音计划作词执行器：Core 排队 → 这里驱动受控浏览器完成 → 回报歌词。 */
@@ -46,7 +46,7 @@ export class TianyinLyricRunner {
       const turn = await this.call<Turn | null>("next", { requestId: ticket.requestId });
       if (!turn) return;
       turnId = turn.turnId;
-      const { lyrics } = await this.deps.generate({ writer: turn.writer, prompt: turn.prompt });
+      const { lyrics } = await this.deps.generate({ accountId: turn.accountId, writer: turn.writer, prompt: turn.prompt });
       await this.call("answer", { requestId: ticket.requestId, turnId, lyrics });
     } catch (error) {
       const code = error instanceof Error ? error.message : "";

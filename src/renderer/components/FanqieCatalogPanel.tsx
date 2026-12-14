@@ -5,7 +5,7 @@ import type {FanqieAuthorizationResult} from '../../shared/fanqie';
 import {fanqieScope} from '../fanqie-accounts';
 import {rendererQueryRpcKey,scheduleRendererQuery} from '../query-scheduler';
 
-export default function FanqieCatalogPanel({mode, accountId, selectedTitles = []}: {mode: string; accountId?:string; selectedTitles?: string[]}) {
+export default function FanqieCatalogPanel({mode, accountId, selectedTitles = []}: {mode: string; accountId:string; selectedTitles?: string[]}) {
   const scope = fanqieScope(accountId);
   const [connected, setConnected] = useState(false), [busy, setBusy] = useState(false);
   const [report, setReport] = useState<FanqieCatalogReport | null>(null);
@@ -15,21 +15,21 @@ export default function FanqieCatalogPanel({mode, accountId, selectedTitles = []
   const epoch = useRef(0);
   useEffect(() => {
     const current = ++epoch.current; setAuthorizationIds([]); setReport(null); setError(''); setConnected(false); setBusy(false);
-    if (mode === 'production' && window.rainfall?.fanqieCatalog) void scheduleRendererQuery(rendererQueryRpcKey('production','fanqieCatalog.status',scope),
+    if (mode === 'production' && accountId && window.rainfall?.fanqieCatalog) void scheduleRendererQuery(rendererQueryRpcKey('production','fanqieCatalog.status',scope),
       () => window.rainfall.fanqieCatalog('status',scope)).promise.then(r => {
       if (current === epoch.current && r.ok) {setConnected(r.value.connected); setReport(r.value.report);}
     }).catch(() => {});
     return () => {++epoch.current;};
   }, [mode,accountId]);
   useEffect(() => {
-    if (!busy) return; const current = epoch.current;
+    if (!busy || !accountId) return; const current = epoch.current;
     const timer = setInterval(() => {void scheduleRendererQuery(rendererQueryRpcKey('production','fanqieCatalog.status',scope),
       () => window.rainfall.fanqieCatalog('status',scope), true).promise.then(r => {
       if (current === epoch.current && r.ok) setProgress(r.value.progress ?? '');
     }).catch(() => {});}, 1000);
     return () => clearInterval(timer);
   }, [busy,accountId]);
-  if (mode !== 'production') return null;
+  if (mode !== 'production' || !accountId) return null;
   const run = async (action: 'open' | 'read') => {
     if (busy) return; setBusy(true); setError('');
     const current = epoch.current;

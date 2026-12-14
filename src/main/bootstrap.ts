@@ -37,7 +37,7 @@ import {
 } from "./api-credentials";
 import { acquireWorkspaceLease, SessionRuntime } from "./session-runtime";
 import { resolveDataRoot } from "./data-root";
-import { closeNeteaseWindow, neteaseState, openNeteaseUploadPage, openNeteaseWindow } from "./netease/session";
+import { neteaseUploadUrl } from "./netease/session";
 import { listTianyinWriters, openTianyin, tianyinStatus, writeTianyinLyrics } from "./netease/tianyin";
 import {TmeBrowserManager} from './tme/manager';
 import {registerTmeBrowserHandlers} from './tme/ipc';
@@ -75,6 +75,7 @@ import { puleAudioExtensions, pulePageErrors } from "../shared/pule-browser";
 import { platformAccountLoginUrl, platformPageUrls } from "../shared/platform-directory";
 import { DoubaoLyricRunner } from "./doubao-lyric-runner";
 import { TianyinLyricRunner } from "./tianyin-lyric-runner";
+import { tianyinReasonLabels } from "../shared/tianyin-lyrics";
 import {AccountWorkWindowSchema, PlatformAccountIdSchema, type PlatformAccount} from '../shared/platform-accounts';
 import {createPlanFanqiePublisher} from './fanqie/plan-publisher';
 import {createPlanFanqieDirectoryPublisher} from './fanqie/plan-directory-publisher';
@@ -347,7 +348,10 @@ const doubaoRunner = new DoubaoLyricRunner({
 const tianyinRunner = new TianyinLyricRunner({
   available: () => mode === "production" && !offlineAcceptance && !switching && !closing,
   rpc,
-  generate: input => writeTianyinLyrics(root, input),
+  generate: async ({ accountId, writer, prompt }) => {
+    const guard = await tianyinAccountGuard(accountId);
+    return accountBrowsers.withTianyinPage(accountId, guard, page => writeTianyinLyrics(page, { writer, prompt }));
+  },
 });
 const miguPublication = new MiguPublication({
   stepLogRoot: root,
@@ -956,7 +960,19 @@ async function browserAccount(accountId:string,artistId?:string):Promise<Platfor
   if(!result.ok)throw Error(result.error.code);
   return result.value;
 }
-async function fanqieAccount(accountId=defaultFanqieAccountId){
+async function tianyinAccountGuard(accountId: string) {
+  if (offlineAcceptance) throw Error("TIANYIN_OFFLINE");
+  const generation = coreGeneration, epoch = importEpoch;
+  const account = await browserAccount(accountId);
+  if (account.provider !== "netease") throw Error("TIANYIN_ACCOUNT_REQUIRED");
+  const guard = () => {
+    if (switching || closing || mode !== "production" || generation !== coreGeneration || epoch !== importEpoch)
+      throw Error("WORKSPACE_CHANGED");
+  };
+  guard();
+  return guard;
+}
+async function fanqieAccount(accountId: string){
   if((await browserAccount(accountId)).provider!=='fanqie')throw Error('ACCOUNT_PROVIDER_MISMATCH');
   return fanqieAccounts.get(accountId);
 }
@@ -1062,18 +1078,10 @@ async function platformSession(method:string,input:unknown){
     guard();
     return { ...status, workWindow: accountBrowsers.workWindow(account) };
   }
-  if (account.provider === "netease") {
-    const opening = method.endsWith(".open");
-    const state = opening ? await openNeteaseWindow(root) : await neteaseState(root);
+  if (account.provider === "netease" && method === "accountSession.status") {
+    const status = await accountBrowsers.neteaseStatus(accountId);
     guard();
-    return {
-      opened: state.opened,
-      savedProfile: true,
-      loginState: state.loggedIn ? "valid" as const : "unknown" as const,
-      profileVerified: state.loggedIn,
-      profile: state.loginName ? { accountKey: state.loginName, maskedAccount: state.loginName, artists: [] } : null,
-      workWindow: accountBrowsers.workWindow(account, artistId, opening),
-    };
+    return { ...status, workWindow: accountBrowsers.workWindow(account, artistId) };
   }
   if (account.provider === "migu" && method === "accountSession.status") {
     const status = await accountBrowsers.miguStatus(accountId);
@@ -1116,16 +1124,14 @@ async function stopPlanWindows(method:string,input:unknown){
   }
   return result;
 }
-async function fanqieUploadAction(action: string, accountId: string | undefined, input: Record<string, unknown>) {
-  if (['previewDownloads', 'publishDownloads', 'reconcileDownloads', 'downloadStatus', 'openDownloadDiagnostics', 'openDownloadSigning'].includes(action) && !accountId)
-    throw Error('FANQIE_DOWNLOAD_ACCOUNT_REQUIRED');
+async function fanqieUploadAction(action: string, accountId: string, input: Record<string, unknown>) {
   const session = await fanqieAccount(accountId);
   const generation = coreGeneration;
   const workIds = action === 'publishBatch' && input.resume !== true && Array.isArray(input.items)
     ? input.items.map(item => (item as {workId?: string} | null)?.workId)
     : ['publishWork','publishConfigured'].includes(action) && typeof input.workId === 'string' ? [input.workId] : [];
   if (workIds.length) {
-    const archived = await rpc('internal.downloadArchive.fanqie', {accountId:accountId ?? defaultFanqieAccountId,workIds});
+    const archived = await rpc('internal.downloadArchive.fanqie', {accountId,workIds});
     if (!archived.ok) return archived;
     if (generation !== coreGeneration || switching || closing) throw Error('WORKSPACE_CHANGED');
   }
@@ -1152,7 +1158,7 @@ async function workbenchDispatch({channel,method,input}:WorkbenchRequest){
 }
 const planFanqiePublisher=createPlanFanqiePublisher({
   rpc,upload:fanqieAccounts.get().upload,forAccount:async id=>(await fanqieAccount(id)).upload,
-  assertAccount:async id=>{await browserAccount(id);},
+  assertAccount:async id=>{await fanqieAccount(id);},
   resolveWorkflowAccount:async id=>(await fanqieAccount(id)).upload.resolveWorkflowAccount(),
   readAuthorization:async (id,queries)=>{
     const {catalog,upload}=await fanqieAccount(id);
@@ -1447,10 +1453,12 @@ async function shutdownWorkspaceForUpdate() {
   await performanceTelemetry.close();
   shutdownComplete = true;
 }
-async function safe(fn: () => any) {
+async function safe(fn: () => any, messages?: Record<string, string>) {
   try {
     return await fn();
   } catch (e: any) {
+    if (messages && Object.hasOwn(messages, e?.message))
+      return { ok: false, error: { code: e.message, message: messages[e.message] } };
     return {
       ok: false,
       error: {
@@ -1985,12 +1993,29 @@ function handlers() {
   registerHandler("rainfall:netease-session", (e, action, input) =>
     safe(async () => {
       trusted(e);
-      if (action === "status") return { ok: true, value: await neteaseState(root) };
-      if (action === "open") return { ok: true, value: await openNeteaseWindow(root) };
-      if (action === "uploadPage") return { ok: true, value: await openNeteaseUploadPage(root) };
+      const { accountId } = PlatformAccountIdSchema.parse(input);
+      const generation = coreGeneration;
+      const account = await browserAccount(accountId);
+      if (account.provider !== "netease") throw Error("ACCOUNT_PROVIDER_MISMATCH");
+      const guard = () => {
+        if (closing || switching || generation !== coreGeneration || mode !== "production") throw Error("WORKSPACE_CHANGED");
+      };
+      guard();
       if (action === "close") {
-        await closeNeteaseWindow();
+        await accountBrowsers.closeAccount(accountId);
+        guard();
         return { ok: true, value: true };
+      }
+      if (action === "status") {
+        const value = await accountBrowsers.neteaseStatus(accountId);
+        guard();
+        return { ok: true, value };
+      }
+      if (action === "open" || action === "uploadPage") {
+        const value = await accountBrowsers.open(account,
+          action === "open" ? platformAccountLoginUrl("netease") : neteaseUploadUrl, guard);
+        guard();
+        return { ok: true, value };
       }
       throw Error("NETEASE_ACTION");
     }),
@@ -1998,19 +2023,31 @@ function handlers() {
   registerHandler("rainfall:netease-tianyin", (e, action, input) =>
     safe(async () => {
       trusted(e);
-      if (action === "status") return { ok: true, value: await tianyinStatus(root) };
-      if (action === "open") return { ok: true, value: await openTianyin(root) };
-      if (action === "writers") return { ok: true, value: await listTianyinWriters(root) };
+      const payload = (input ?? {}) as { accountId?: unknown; writer?: unknown; prompt?: unknown };
+      const selection = PlatformAccountIdSchema.safeParse({ accountId: payload.accountId });
+      if (!selection.success) throw Error("TIANYIN_ACCOUNT_REQUIRED");
+      const { accountId } = selection.data;
+      const guard = await tianyinAccountGuard(accountId);
+      if (action === "status") {
+        const value = await tianyinStatus(await accountBrowsers.readTianyinPage(accountId));
+        guard();
+        return { ok: true, value };
+      }
+      if (action === "open" || action === "writers") {
+        const value = await accountBrowsers.withTianyinPage(accountId, guard,
+          page => action === "open" ? openTianyin(page) : listTianyinWriters(page));
+        return { ok: true, value };
+      }
       if (action === "generate") {
-        const payload = (input ?? {}) as { writer?: unknown; prompt?: unknown };
         const writer = typeof payload.writer === "string" ? payload.writer.trim() : "";
         const prompt = typeof payload.prompt === "string" ? payload.prompt.trim() : "";
         if (!writer) throw Error("TIANYIN_WRITER_REQUIRED");
         if (!prompt) throw Error("TIANYIN_PROMPT_REQUIRED");
-        return { ok: true, value: await writeTianyinLyrics(root, { writer, prompt }) };
+        const value = await accountBrowsers.withTianyinPage(accountId, guard, page => writeTianyinLyrics(page, { writer, prompt }));
+        return { ok: true, value };
       }
       throw Error("TIANYIN_ACTION");
-    }),
+    }, tianyinReasonLabels),
   );
 }
 

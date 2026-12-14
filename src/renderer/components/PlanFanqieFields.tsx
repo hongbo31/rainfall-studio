@@ -39,7 +39,7 @@ export default function PlanFanqieFields({
   const accountId = plan.fanqie
     ? (plan.fanqie.accountId ?? legacy)
     : selected || defaultFanqieChoice(choices, data.platformConfigurations);
-  const accountRequired = choices.length > 1 && !accountId;
+  const accountRequired = !choices.some(choice => choice.value === accountId);
   const clear = () =>
     patch({
       fanqie: undefined,
@@ -49,6 +49,7 @@ export default function PlanFanqieFields({
       },
     });
   const enable = async () => {
+    if (accountRequired) return;
     setBusy(true);
     setError("");
     const scope = fanqieScope(accountId);

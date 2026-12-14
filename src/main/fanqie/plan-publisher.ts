@@ -8,12 +8,12 @@ type Options={rpc:(method:string,input?:unknown)=>Promise<any>;available:()=>boo
  forAccount?:(accountId:string)=>Promise<Upload>;
  assertAccount?:(accountId:string)=>Promise<void>;
  resolveWorkflowAccount?:(accountId:string)=>Promise<{accountKey:string;configurationHash:string}>;
- readAuthorization?:(accountId?:string,queries?:readonly FanqieCatalogQuery[])=>Promise<FanqieCatalogReport|undefined>};
+ readAuthorization?:(accountId:string,queries?:readonly FanqieCatalogQuery[])=>Promise<FanqieCatalogReport|undefined>};
 /** Each occurrence reaches the shared batch uploader after all its materials are ready. */
 export function createPlanFanqiePublisher(o:Options){
  let scanning=false;
  const activeAccounts=new Set<string>();
- const authorizationChecks=new Map<string|undefined,number>();
+ const authorizationChecks=new Map<string,number>();
  const workflowAccountChecks=new Map<string,number>();
  const rpc=async(action:string,input:unknown={})=>{const r=await o.rpc('internal.planFanqie.'+action,input);if(!r.ok)throw Error(r.error?.code??'FANQIE_PLAN_RPC');return r.value;};
  const accountUpload=async(accountId=defaultFanqieAccountId)=>{

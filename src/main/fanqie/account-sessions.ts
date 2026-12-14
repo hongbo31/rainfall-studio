@@ -18,11 +18,10 @@ export function splitFanqieAccountInput(input: unknown = {}) {
   const { accountId, ...actionInput } = z
     .record(z.string(), z.unknown())
     .parse(input);
+  const selection = PlatformAccountIdSchema.safeParse({ accountId });
+  if (!selection.success) throw Error("FANQIE_DOWNLOAD_ACCOUNT_REQUIRED");
   return {
-    accountId:
-      accountId === undefined
-        ? undefined
-        : PlatformAccountIdSchema.parse({ accountId }).accountId,
+    accountId: selection.data.accountId,
     actionInput,
   };
 }

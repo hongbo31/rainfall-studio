@@ -15,13 +15,15 @@ function songTitle(plan: PlanCenterPlan, item: PlanCenterItem, suffix = "") {
 export function tianyinPlanIssue(repo: Repository, plan: PlanCenterPlan) {
   const options = plan.workflow?.tianyinLyrics;
   if (!options) return "TIANYIN_NODE_CONFIG_REQUIRED";
+  if (!options.accountId || repo.maybe("accounts", options.accountId)?.provider !== "netease") return "TIANYIN_ACCOUNT_REQUIRED";
   if (!options.writer.trim() || !options.prompt.trim()) return "TIANYIN_NODE_CONFIG_REQUIRED";
   if (!tianyinWriter(options.writer).name) return "TIANYIN_NODE_CONFIG_REQUIRED";
 }
 
 export function tianyinPlanMaterial(repo: Repository, attemptId: string, jobId: string, plan: PlanCenterPlan) {
   const job = new TianyinLyrics(repo).status({ requestId: jobId });
-  if (!job || job.state !== "completed" || job.owner?.attemptId !== attemptId || !job.result?.lyrics.trim())
+  if (!job || job.state !== "completed" || job.owner?.attemptId !== attemptId || !job.result?.lyrics.trim() ||
+      (plan.workflow?.tianyinLyrics?.accountId && job.accountId !== plan.workflow.tianyinLyrics.accountId))
     throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
   const lyrics = job.result.lyrics.trim();
   if (workflowLyricComposition(plan.songType, plan.workflow) === "instrumental") {
@@ -90,10 +92,11 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
     const attempt = existing ?? center.claim({ runId: run.id, itemId: item.id, stage: "lyric_write" });
     if (!("id" in attempt) || typeof attempt.id !== "string" || attempt.state !== "dispatching") return;
     try {
-      if (tianyinPlanIssue(s.repo, run.snapshot)) throw Error("TIANYIN_NODE_CONFIG_REQUIRED");
+      const issue = tianyinPlanIssue(s.repo, run.snapshot);
+      if (issue) throw Error(issue);
       const writer = tianyinWriter(options.writer);
       const job = jobs.start({
-        requestId: randomUUID(), writer: writer.name, prompt: options.prompt,
+        requestId: randomUUID(), accountId: options.accountId, writer: writer.name, prompt: options.prompt,
         title: songTitle(run.snapshot, item), alternateTitle: songTitle(run.snapshot, item, "B"),
         style: writer.musicStyle,
       }, { runId: run.id, itemId: item.id, attemptId: attempt.id });

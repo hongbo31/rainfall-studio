@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 
 type SessionState = {
-  profileDir: string;
   opened: boolean;
   url: string;
   loggedIn: boolean;
@@ -14,7 +13,7 @@ const steps = [
   { key: "upload", label: "进入上传页", hint: "打开网易音乐人「上传作品」页面" },
 ];
 
-export default function NeteaseInternalPublisher() {
+export default function NeteaseInternalPublisher({ accountId }: { accountId: string }) {
   const [state, setState] = useState<SessionState>();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -22,13 +21,13 @@ export default function NeteaseInternalPublisher() {
 
   const read = useCallback(async () => {
     try {
-      const result = await window.rainfall.neteaseSession("status");
+      const result = await window.rainfall.neteaseSession("status", { accountId });
       if (!result.ok) throw Error(result.error.message);
       setState(result.value as SessionState);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "读取网易云状态失败。");
     }
-  }, []);
+  }, [accountId]);
 
   useEffect(() => {
     void read();
@@ -42,7 +41,7 @@ export default function NeteaseInternalPublisher() {
     setError("");
     setNotice("");
     try {
-      const result = await window.rainfall.neteaseSession(action);
+      const result = await window.rainfall.neteaseSession(action, { accountId });
       if (!result.ok) throw Error(result.error.message);
       if (action === "close") {
         setNotice("已关闭网易云窗口。");

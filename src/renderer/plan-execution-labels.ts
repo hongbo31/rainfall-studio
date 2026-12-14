@@ -1,5 +1,6 @@
 import {fanqieDownloadIssues} from '../shared/fanqie-downloads';
 import {doubaoReasonLabels} from '../shared/doubao-lyrics';
+import {tianyinReasonLabels} from '../shared/tianyin-lyrics';
 import {miguErrors} from '../shared/migu';
 import {qishuiStudioCreationErrors} from '../shared/qishui';
 import {pulePageErrors} from '../shared/pule-browser';
@@ -229,6 +230,7 @@ Object.assign(reasons, {
  WORKFLOW_CONFIRMATION_REQUIRED:'请确认本次生成费用',
  WORKFLOW_NODE_UNAVAILABLE:'流程中有不可执行的节点，请编辑计划',
  ...doubaoReasonLabels,
+ ...tianyinReasonLabels,
  WORKFLOW_TEXT_PROVIDER_REQUIRED:'请选择该文本节点对应的模型 API',
  WORKFLOW_MUSIC_PROVIDER_REQUIRED:'请选择该歌曲生成节点对应的模型 API',
  WORKFLOW_PUBLICATION_ACCOUNT_REQUIRED:'请在计划的节点配置中选择发布账号',

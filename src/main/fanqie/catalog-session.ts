@@ -513,6 +513,7 @@ export function fanqieCatalogError(error: unknown) {
     ACCOUNT_BROWSER_CERTIFICATE_FAILED: '平台官网的 HTTPS 校验失败，请检查系统时间和浏览器证书。',
     FANQIE_CHROME_NOT_FOUND: '未找到已安装的 Google Chrome，请检查浏览器安装位置。',
     FANQIE_BATCH_SCOPE_CHANGED: '账号或批次选择已变化，已停止操作，请重新核对。',
+    FANQIE_DOWNLOAD_ACCOUNT_REQUIRED: '请先选择番茄音乐账号。',
     FANQIE_PENDING_RECEIPT_NOT_FOUND: '当前计划没有可释放的未决回执。',
     FANQIE_RELEASE_SCOPE_CHANGED: '歌曲、账号或原上传任务已变化，未释放回执；请刷新计划详情后重新核对。',
     FANQIE_AUTHORIZATION_RECONCILIATION_REQUIRED: '已有待确认合同，请先在官网完成或核对签约，再更新状态；不会重新上传。',
