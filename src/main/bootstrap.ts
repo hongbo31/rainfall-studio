@@ -37,6 +37,8 @@ import {
 } from "./api-credentials";
 import { acquireWorkspaceLease, SessionRuntime } from "./session-runtime";
 import { resolveDataRoot } from "./data-root";
+import { closeNeteaseWindow, neteaseState, openNeteaseUploadPage, openNeteaseWindow } from "./netease/session";
+import { listTianyinWriters, openTianyin, tianyinStatus, writeTianyinLyrics } from "./netease/tianyin";
 import {TmeBrowserManager} from './tme/manager';
 import {registerTmeBrowserHandlers} from './tme/ipc';
 import {TmeLiveManager} from './tme/live';
@@ -72,6 +74,7 @@ import { createPuleBrowserJobs } from "./pule-browser";
 import { puleAudioExtensions, pulePageErrors } from "../shared/pule-browser";
 import { platformAccountLoginUrl, platformPageUrls } from "../shared/platform-directory";
 import { DoubaoLyricRunner } from "./doubao-lyric-runner";
+import { TianyinLyricRunner } from "./tianyin-lyric-runner";
 import {AccountWorkWindowSchema, PlatformAccountIdSchema, type PlatformAccount} from '../shared/platform-accounts';
 import {createPlanFanqiePublisher} from './fanqie/plan-publisher';
 import {createPlanFanqieDirectoryPublisher} from './fanqie/plan-directory-publisher';
@@ -340,6 +343,11 @@ const doubaoRunner = new DoubaoLyricRunner({
   available: () => mode === "production" && !offlineAcceptance && !switching && !closing,
   generation: () => coreGeneration, rpc,
   withChat: (accountId, mode, signal, run) => accountBrowsers.withDoubaoChat(accountId, mode, signal, run),
+});
+const tianyinRunner = new TianyinLyricRunner({
+  available: () => mode === "production" && !offlineAcceptance && !switching && !closing,
+  rpc,
+  generate: input => writeTianyinLyrics(root, input),
 });
 const miguPublication = new MiguPublication({
   stepLogRoot: root,
@@ -1054,6 +1062,19 @@ async function platformSession(method:string,input:unknown){
     guard();
     return { ...status, workWindow: accountBrowsers.workWindow(account) };
   }
+  if (account.provider === "netease") {
+    const opening = method.endsWith(".open");
+    const state = opening ? await openNeteaseWindow(root) : await neteaseState(root);
+    guard();
+    return {
+      opened: state.opened,
+      savedProfile: true,
+      loginState: state.loggedIn ? "valid" as const : "unknown" as const,
+      profileVerified: state.loggedIn,
+      profile: state.loginName ? { accountKey: state.loginName, maskedAccount: state.loginName, artists: [] } : null,
+      workWindow: accountBrowsers.workWindow(account, artistId, opening),
+    };
+  }
   if (account.provider === "migu" && method === "accountSession.status") {
     const status = await accountBrowsers.miguStatus(accountId);
     guard();
@@ -1185,7 +1206,9 @@ const materialWorkbench=createMaterialWorkbenchBroker({stagingDirectory:path.joi
 app.on('before-quit',()=>providerText.stop());
 app.on('before-quit',()=>lyricWriting.stop());
 app.on('before-quit',()=>doubaoRunner.close());
+app.on('before-quit',()=>tianyinRunner.close());
 setInterval(()=>doubaoRunner.wake(),15_000).unref();
+setInterval(()=>tianyinRunner.wake(),15_000).unref();
 setInterval(()=>{if(!offlineAcceptance)void lyricWriting.pump().catch(()=>undefined);},2000).unref();
 setInterval(()=>{if(offlineAcceptance)return;void productionFlow.pump();void unifiedPublish.pump();void providerText.pump().catch(()=>undefined);void materialWorkbench.pump().catch(()=>undefined);void planPuleRunner.pump().catch(()=>undefined);void planCoverImageRunner.pump().catch(()=>undefined);void planFanqiePublisher.pump().catch(()=>undefined);},2000).unref();
 setInterval(()=>{if(!offlineAcceptance)void planFanqieDirectoryPublisher.pump().catch(()=>undefined);},2000).unref();
@@ -1226,6 +1249,10 @@ function startCore() {
       }
       if (m?.kind === "doubao-work-changed") {
         if (child === worker) doubaoRunner.wake();
+        return;
+      }
+      if (m?.kind === "tianyin-work-changed") {
+        if (child === worker) tianyinRunner.wake();
         return;
       }
       if (m?.kind === "lyric-work-ready") {
@@ -1955,7 +1982,38 @@ function handlers() {
       return { ok: true, value: true };
     }),
   );
+  registerHandler("rainfall:netease-session", (e, action, input) =>
+    safe(async () => {
+      trusted(e);
+      if (action === "status") return { ok: true, value: await neteaseState(root) };
+      if (action === "open") return { ok: true, value: await openNeteaseWindow(root) };
+      if (action === "uploadPage") return { ok: true, value: await openNeteaseUploadPage(root) };
+      if (action === "close") {
+        await closeNeteaseWindow();
+        return { ok: true, value: true };
+      }
+      throw Error("NETEASE_ACTION");
+    }),
+  );
+  registerHandler("rainfall:netease-tianyin", (e, action, input) =>
+    safe(async () => {
+      trusted(e);
+      if (action === "status") return { ok: true, value: await tianyinStatus(root) };
+      if (action === "open") return { ok: true, value: await openTianyin(root) };
+      if (action === "writers") return { ok: true, value: await listTianyinWriters(root) };
+      if (action === "generate") {
+        const payload = (input ?? {}) as { writer?: unknown; prompt?: unknown };
+        const writer = typeof payload.writer === "string" ? payload.writer.trim() : "";
+        const prompt = typeof payload.prompt === "string" ? payload.prompt.trim() : "";
+        if (!writer) throw Error("TIANYIN_WRITER_REQUIRED");
+        if (!prompt) throw Error("TIANYIN_PROMPT_REQUIRED");
+        return { ok: true, value: await writeTianyinLyrics(root, { writer, prompt }) };
+      }
+      throw Error("TIANYIN_ACTION");
+    }),
+  );
 }
+
 async function readMaterialCover(request: Request): Promise<Response> {
       try{
         const url=new URL(request.url),generation=coreGeneration,parts=url.pathname.slice(1).split('/'),uuid=/^[a-f0-9-]{36}$/;

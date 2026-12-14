@@ -2,7 +2,7 @@ import { apiProviders, textProviderBaseUrls } from "./api-profiles";
 import type { AccountProvider } from "./platform-accounts";
 import { PlatformTargetSchema, publicationPlatforms, type PlatformTarget } from "./platform-config";
 import { browserMusicProviders, workflowDoubaoNodeOutputs, workflowLyricNodeOutputs, type WorkflowNodeOutput } from "./plan-workflow-fields";
-import { doubaoLyricsNode, qishuiStudioNode, type PlanWorkflowGraph } from "./plan-workflow-graph";
+import { doubaoLyricsNode, qishuiStudioNode, tianyinLyricsNode, type PlanWorkflowGraph } from "./plan-workflow-graph";
 import { puleCreateUrl, puleLoginUrl } from "./pule-browser";
 import { qishuiCreateUrl, qishuiOrigin } from "./qishui";
 import { miguPortalUrl } from "./migu";
@@ -80,6 +80,7 @@ const providerNodes = apiProviders.flatMap<WorkflowNodeDefinition>(provider => {
 export const workflowNodesCatalog: readonly WorkflowNodeDefinition[] = [
   { id: "lyrics", label: "AI作词", kind: "lyrics", available: true, outputs: workflowLyricNodeOutputs },
   { id: doubaoLyricsNode, label: "豆包网页版", kind: "lyrics", available: true, outputs: workflowDoubaoNodeOutputs },
+  { id: tianyinLyricsNode, label: "网易天音", kind: "lyrics", available: true, outputs: workflowLyricNodeOutputs },
   { id: "creation", label: "创作中心", kind: "creation", available: true },
   ...providerNodes,
   { id: "music:suno_cn", label: browserMusicProviders.suno_cn.label, kind: "music", available: true },

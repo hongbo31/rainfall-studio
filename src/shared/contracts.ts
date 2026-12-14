@@ -58,6 +58,8 @@ export interface Bridge {
   exportFile(kind: string, input?: unknown): Promise<RpcResult>;
   setMode(mode: Mode): Promise<RpcResult>;
   openOfficial(provider: string): Promise<RpcResult>;
+  neteaseSession(action:'status'|'open'|'uploadPage'|'close',input?:unknown):Promise<RpcResult>;
+  neteaseTianyin(action:'status'|'open'|'writers'|'generate',input?:unknown):Promise<RpcResult>;
   performance: {
     recordTelemetry(batch: PerformanceTelemetryBatch): Promise<RpcResult>;
   };
@@ -67,3 +69,4 @@ declare global {
     rainfall: Bridge;
   }
 }
+

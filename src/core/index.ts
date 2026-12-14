@@ -262,6 +262,7 @@ if (!startFanqieDownloadWorker() && port) {
     {musicAdapter:liveAdapter,accountIdentityAdapter:identityBridge.adapter,
       onLyricWorkReady:()=>port.postMessage({kind:'lyric-work-ready'}),
       onDoubaoWorkChanged:()=>port.postMessage({kind:'doubao-work-changed'}),
+      onTianyinWorkChanged:()=>port.postMessage({kind:'tianyin-work-changed'}),
       onPlanOutcomePending:notifyPlanOutcomePending,
       inboxCheckpoint:step=>queue.enqueue(step, 'inbox.checkpoint'),
       onCorePerformance:event=>port.postMessage({kind:'core-performance',event})},
@@ -407,6 +408,20 @@ if (!startFanqieDownloadWorker() && port) {
         case "internal.doubaoLyrics.next": return doubaoLyrics.next(input.requestId);
         case "internal.doubaoLyrics.answer": return doubaoLyrics.answer(input.requestId, input.reply, input.turnId);
         case "internal.doubaoLyrics.fail": return doubaoLyrics.fail(input.requestId, input.reason, input.turnId);
+        default: throw Error("METHOD_NOT_ALLOWED");
+      }
+    }
+    if (method.startsWith("tianyinLyrics.") || method.startsWith("internal.tianyinLyrics.")) {
+      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+      const tianyinLyrics = studio.tianyinLyricsService();
+      switch (method) {
+        case "tianyinLyrics.status": return tianyinLyrics.status({ requestId: typeof input?.requestId === "string" ? input.requestId : undefined });
+        case "tianyinLyrics.stop": return tianyinLyrics.stop(String(input?.requestId ?? ""));
+        case "internal.tianyinLyrics.ready": return tianyinLyrics.ready();
+        case "internal.tianyinLyrics.next": return tianyinLyrics.next(String(input?.requestId ?? ""));
+        case "internal.tianyinLyrics.answer": return tianyinLyrics.answer(String(input?.requestId ?? ""), String(input?.lyrics ?? ""), String(input?.turnId ?? ""));
+        case "internal.tianyinLyrics.fail": return tianyinLyrics.fail(String(input?.requestId ?? ""), String(input?.reason ?? "TIANYIN_BROWSER_ACTION_FAILED"),
+          typeof input?.turnId === "string" ? input.turnId : undefined);
         default: throw Error("METHOD_NOT_ALLOWED");
       }
     }

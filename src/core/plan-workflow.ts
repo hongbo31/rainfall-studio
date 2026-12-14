@@ -8,6 +8,7 @@ import { publicationWorkflowHandler, workflowNodesCatalog } from "../shared/plat
 import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPlatform, qishuiStudioUsesLyrics, workflowProvider, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
 import { freezeQishuiStudioPlan, qishuiStudioPlanIssue } from "./plan-qishui-studio";
 import { doubaoPlanIssue, doubaoPlanMaterial, tickDoubaoPlanLyrics } from "./plan-doubao-lyrics";
+import { tickTianyinPlanLyrics, tianyinPlanIssue, tianyinPlanMaterial } from "./plan-tianyin-lyrics";
 import { withoutWorkflowLyrics, workflowBrowserMusic, workflowLyricComposition, workflowPuleInputsComplete } from "../shared/plan-workflow-fields";
 import { puleCustomLyricsLimit } from "../shared/plan-pule";
 import { cleanPuleGeneratedText, puleSongFields } from "../shared/pule-browser";
@@ -265,6 +266,10 @@ export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source
     const issue = doubaoPlanIssue(repo, plan);
     if (issue) return issue;
   }
+  if (plan.workflow.tianyinLyrics) {
+    const issue = tianyinPlanIssue(repo, plan);
+    if (issue) return issue;
+  }
   if (isQishuiStudioWorkflow(plan.workflow.graph)) return qishuiStudioPlanIssue(repo, plan);
   if (isLocalPublicationWorkflow(plan.workflow.graph)) return planWorkflowPublicationIssue(repo, plan);
   if (source === "definition") {
@@ -330,6 +335,12 @@ export function planWorkflowPublicationIssue(repo: Repository, plan: PlanCenterP
 }
 
 export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: string, plan: PlanCenterPlan) {
+  if (plan.workflow?.tianyinLyrics) {
+    const material = tianyinPlanMaterial(repo, attemptId, jobId, plan);
+    const music = workflowBrowserMusic(plan.workflow);
+    if (music && material.lyrics) mappedMusicDraft(plan, music.inputs, material, music.creationMode !== "text");
+    return material;
+  }
   if (plan.workflow?.doubaoLyrics) {
     const material = doubaoPlanMaterial(repo, attemptId, jobId, plan);
     const music = workflowBrowserMusic(plan.workflow);
@@ -390,7 +401,7 @@ function mappedMusicDraft(plan: PlanCenterPlan, inputs: NonNullable<ReturnType<t
   if (!workflowPuleInputsComplete(effectiveInputs, instrumental, requireLyrics))
     throw Error(plan.workflow?.pule ? "WORKFLOW_PULE_INPUTS_REQUIRED" : "WORKFLOW_MUSIC_INPUTS_REQUIRED");
   const fields = { title: material.title, alternateTitle: material.alternateTitle, style: material.musicPrompt, lyrics: material.lyrics };
-  const preserveStyle = !!plan.workflow?.doubaoLyrics || material.lyricPipelineVersion === 1;
+  const preserveStyle = !!plan.workflow?.doubaoLyrics || !!plan.workflow?.tianyinLyrics || material.lyricPipelineVersion === 1;
   const schema = preserveStyle ? originalStyleDraft : structuredLyrics ? puleDraftSchema : legacyPuleDraftSchema;
   const draft = schema.safeParse({
     title: fields[effectiveInputs.title!],
@@ -423,7 +434,7 @@ export function workflowCreationDraft(run: PlanCenterRun, item: PlanCenterItem, 
   const gender = run.snapshot.workflowSnapshot?.artist?.gender ??
     (run.snapshot.workflow?.graph ? run.snapshot.artistSnapshot?.defaults.voice : undefined);
   const music = workflowBrowserMusic(run.snapshot.workflow);
-  const preserveStyle = !!run.snapshot.workflow?.doubaoLyrics || material.lyricPipelineVersion === 1;
+  const preserveStyle = !!run.snapshot.workflow?.doubaoLyrics || !!run.snapshot.workflow?.tianyinLyrics || material.lyricPipelineVersion === 1;
   const useOriginalLyrics = structuredLyrics || preserveStyle;
   const fields = music ? mappedMusicDraft(run.snapshot, music.inputs, material, music.creationMode !== "text", useOriginalLyrics) : {
     title: material.title, lyrics: run.snapshot.songType === "instrumental" ? "" : material.lyrics, style: material.musicPrompt,
@@ -482,6 +493,7 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
     if (rejected?.state === "failed" && rejected.reason === qishuiGenerationRetryableRejection && lyricIndex > rejectedIndex)
       compositionGuidance = "汽水音乐刚刚拒绝了上一版歌曲描述。请重新构思本首歌词与风格描述，保留提示词引擎、主题和借鉴蓝本方向，但彻底重写表达；避免引用或复现参考歌曲原句，使用清晰、简洁且适合汽水生成的原创内容。";
   }
+  if (run.snapshot.workflow?.tianyinLyrics) return tickTianyinPlanLyrics(s, run, item, next);
   if (run.snapshot.workflow?.doubaoLyrics) return tickDoubaoPlanLyrics(s, run, item, next, compositionGuidance);
   const center = s.planCenterService();
   if (run.stopRequested && existing && !existing.externalTaskId) {

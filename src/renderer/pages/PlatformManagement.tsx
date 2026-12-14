@@ -17,6 +17,7 @@ import PublicationAutomationDialog from "../components/PublicationAutomationDial
 import QishuiStudioAutomation from "../components/QishuiStudioAutomation";
 import TextAutomationDialog from "../components/TextAutomationDialog";
 import { DoubaoLyricCard } from "../components/DoubaoLyricAutomation";
+import TianyinLyricCard from "../components/TianyinLyricAutomation";
 import "../platform-management.css";
 
 const musicAutomationCards = new Map<string, React.ComponentType<{ node: WorkflowNodeDefinition; accounts: PlatformAccount[] }>>([
@@ -45,8 +46,8 @@ function PublicationPlatformCard({ node, platform, accounts, configuration }: {
   const accountProvider = defaultAccount?.provider ?? accounts[0]?.provider ?? platform;
   const title = node.label;
   const titleId = "platform-management-" + platform;
-  const supportedStatus = platform === "migu" ? "支持目录发布" : publicationWorkflowHandler(platform) === "qishui"
-    ? "支持歌曲发行" : "支持工作流发布";
+  const supportedStatus = platform === "migu" ? "支持目录发布" : platform === "netease" ? "支持内部上传"
+    : publicationWorkflowHandler(platform) === "qishui" ? "支持歌曲发行" : "支持工作流发布";
 
   const saveDefault = async (next: string) => {
     if (saving) return;
@@ -74,7 +75,7 @@ function PublicationPlatformCard({ node, platform, accounts, configuration }: {
   return (
     <article className="panel platform-management-card" aria-labelledby={titleId}>
       <PlatformCardHeader id={titleId} title={title} page={page} openDisabled={saving}
-        status={platform === "migu" || node.available ? supportedStatus : node.reason ?? "暂不支持工作流发布"}>
+        status={platform === "migu" || platform === "netease" || node.available ? supportedStatus : node.reason ?? "暂不支持工作流发布"}>
         <button type="button" className="primary" aria-haspopup="dialog" disabled={saving}
           onClick={() => setDebugging(true)}>执行</button>
       </PlatformCardHeader>
@@ -236,7 +237,7 @@ export default function PlatformManagement() {
       </section>
       <section aria-labelledby="lyric-platforms-title">
         <h2 id="lyric-platforms-title">作词</h2>
-        <div className="platform-management-grid"><DoubaoLyricCard accounts={accounts.filter(account => account.provider === "doubao_web")} /></div>
+        <div className="platform-management-grid"><DoubaoLyricCard accounts={accounts.filter(account => account.provider === "doubao_web")} /><TianyinLyricCard /></div>
       </section>
       <section aria-labelledby="text-platforms-title">
         <div className="section-title platform-management-section-title">
@@ -272,3 +273,5 @@ export default function PlatformManagement() {
     </div>
   );
 }
+
+

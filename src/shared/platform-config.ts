@@ -2,7 +2,7 @@ import {TmeAiPrepareMetadataSchema} from "./tme-ai-metadata";
 import { z } from "zod";
 
 export const publicationPlatforms = [
-  { id: "netease", label: "网易云音乐", handler: undefined },
+  { id: "netease", label: "网易云音乐", handler: "netease" },
   { id: "qishui", label: "汽水音乐", handler: "qishui" },
   { id: "qqmusic", label: "QQ 音乐", handler: "tme" },
   { id: "kugou", label: "酷狗音乐", handler: "tme" },

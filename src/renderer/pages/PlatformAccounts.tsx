@@ -37,10 +37,24 @@ function AccountDetails({ account, artists, status, onStatus }: {
   const fanqie = account.provider === "fanqie";
   const migu = account.provider === "migu";
   const qishui = account.provider === "qishui";
+  const netease = account.provider === "netease";
   const production = data.mode === "production";
   const miguProduction = migu && production && !runtime.offlineAcceptance;
   const supportedTargets = platformTargets.filter((target) => accountSupportsTarget(account.provider, target));
   const configurations: PlatformConfiguration[] = data.platformConfigurations ?? [];
+
+  // 网易云：专属窗口里登录成功后自动刷新状态，不需要手动点按钮
+  useEffect(() => {
+    if (!netease || !production) return;
+    let stopped = false;
+    const timer = setInterval(() => {
+      if (stopped) return;
+      void call("accountSession.status", { accountId: account.id }, { refreshSnapshot: false })
+        .then((next) => { if (!stopped) onStatus(next); })
+        .catch(() => undefined);
+    }, 6000);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [netease, production, account.id]);
 
   const act = async (run: () => Promise<unknown>, success?: string) => {
     if (busy) return;
@@ -129,8 +143,8 @@ function AccountDetails({ account, artists, status, onStatus }: {
               同步官网资料
             </button>
           )}
-          {(qishui || migu) && <button type="button" disabled={!production || busy}
-            onClick={() => void checkPublishingSession()}>核对发布后台</button>}
+          {(qishui || migu || netease) && <button type="button" disabled={!production || busy}
+            onClick={() => void checkPublishingSession()}>{netease ? "刷新登录状态" : "核对发布后台"}</button>}
         </div>
         {miguProduction && loginCredentialsOpen && <MiguLoginCredentials accountId={account.id} accountName={account.name}
           onClose={() => {

@@ -13,11 +13,11 @@ const nodeWidth = 136;
 const nodeHeight = 72;
 const portRadius = 12;
 const gutter = 40;
-const columnStep = 200;
+const columnStep = 168;
 const rowStep = 88;
 const minimumHeight = 184;
 const positionLimit = 2000;
-const stageOrder = { lyrics: 0, text: 0, creation: 1, music: 2, publish: 3 };
+const stageOrder = { text: 0, lyrics: 1, creation: 2, music: 3, publish: 4 } as const;
 const kindLabels = { lyrics: "作词", text: "文本 API", creation: "创作", music: "音乐生成", publish: "发布" };
 const moveKeys: Readonly<Record<string, Point>> = {
   ArrowLeft: { x: -1, y: 0 }, ArrowRight: { x: 1, y: 0 },
@@ -61,7 +61,7 @@ function layoutNodes(nodes: readonly WorkflowNodeDefinition[], saved: PlanWorkfl
   for (const { id } of nodes) {
     if (saved?.[id]) positions[id] = clampPosition(saved[id]);
   }
-  const columns = [0, 1, 2, 3].map(stage => nodes.filter(node => stageOrder[node.kind] === stage))
+  const columns = [0, 1, 2, 3, 4].map(stage => nodes.filter(node => stageOrder[node.kind] === stage))
     .filter(column => column.length);
   const rows = Math.max(1, ...columns.map(column => column.length));
   const firstRow = Math.max(0, (minimumHeight - 2 * gutter - nodeHeight - (rows - 1) * rowStep) / 2);
@@ -295,7 +295,7 @@ export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSel
                 event.stopPropagation();
                 connect(dragging.id, id);
               }} />}
-            {stageOrder[kind] < 3 && <button type="button"
+            {stageOrder[kind] < 4 && <button type="button"
               className={`plan-workflow-port is-output${linkedOutput ? " is-linked" : ""}`}
               aria-label={`${label}输出`} title={`${label}输出`} aria-pressed={activeOutput === id} disabled={!canStart}
               draggable={canStart} onClick={() => setSelectedOutput(selectedOutput === id ? null : id)}

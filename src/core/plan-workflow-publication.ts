@@ -104,7 +104,7 @@ function publicationInputs(s: Studio, run: PlanCenterRun, items: PlanCenterItem[
   fanqieAccount?: PlanWorkflowPublicationStatus["fanqieAccount"]) {
   const issue = planWorkflowPublicationIssue(s.repo, run.snapshot);
   if (issue) throw Error(issue);
-  const targets = run.snapshot.workflow!.publications!.filter(target => target.platform !== "migu").map(target =>
+  const targets = run.snapshot.workflow!.publications!.filter(target => target.platform !== "migu" && target.platform !== "netease").map(target =>
     target.platform === "fanqie" && target.accountId === fanqieAccount?.accountId ? { ...target, ...fanqieAccount } : target);
   const workIds = items.map(item => {
     const work = s.repo.get("works", item.workId!);
@@ -122,6 +122,10 @@ function publicationInputs(s: Studio, run: PlanCenterRun, items: PlanCenterItem[
 function enqueue(s: Studio, run: PlanCenterRun, items: PlanCenterItem[],
   fanqieAccount?: PlanWorkflowPublicationStatus["fanqieAccount"]): PlanWorkflowPublicationStatus {
   const { step, workIds, qishuiQueue } = publicationInputs(s, run, items, fanqieAccount);
+  if (!step.targets.length) {
+    // 网易云音乐由独立的主进程发布器接管，不进入统一投递队列。
+    return { runId: run.id, state: "running", detail: "WORKFLOW_PUBLICATION_PENDING", qishui: qishuiQueue };
+  }
   if (qishuiQueue.length) archivePublicationDownloads(s, qishuiQueue.map(({ accountId, workId }) => ({ accountId, workId })));
   const dispatch = queuePublications(s, step, workIds, run.id);
   return { runId: run.id, state: "running", detail: "WORKFLOW_PUBLICATION_PENDING", dispatch, qishui: qishuiQueue };
@@ -134,7 +138,10 @@ function observe(s: Studio, queued: PlanWorkflowPublicationStatus, run: PlanCent
     const state = migu?.state === "failed" ? "failed" : migu?.state === "blocked" || migu?.state === "stopped" ? "action_required" : "running";
     return { ...queued, state, detail: migu?.detail ?? "正在等待咪咕发布回执" };
   }
-  const dispatch = queued.dispatch!;
+  const dispatch = queued.dispatch;
+  if (run.snapshot.workflow?.publications?.some(target => target.platform === "netease"))
+    return { ...queued, state: "action_required", detail: "网易云音乐自动发布正在接入：请先在网易云音乐窗口手动发布，接入完成后自动执行" };
+  if (!dispatch) return { ...queued, state: "action_required", detail: "发布投递队列尚未建立" };
   let uploadedOnly = "";
   if (dispatch.tmeIds.length || dispatch.fanqieIds.length) {
     const fanqie = run.snapshot.workflow?.publications?.find(target => target.platform === "fanqie");
@@ -259,7 +266,8 @@ export function syncWorkflowPublications(s: Studio, snapshot?: Pick<PlanCenterLi
           center.refreshPublication(run.id);
           return;
         }
-        if (!next.dispatch && checkpoint) {
+        if (!next.dispatch && checkpoint &&
+          (run.snapshot.workflow?.publications ?? []).some(target => target.platform !== "migu" && target.platform !== "netease")) {
           launchPublicationPreparation(s, run.id, checkpoint);
           return;
         }
