@@ -304,6 +304,7 @@ Object.assign(reasons, {
  PULE_POPUP_POINTER_TARGET_BLOCKED:'谱乐弹窗的关闭按钮仍不可操作，可重试下载原曲',
  PULE_BROWSER_INTERRUPTED:'谱乐网页操作中断',
  PULE_RESULT_UNCLEAR:'谱乐网页未能确认本次生成的两首歌曲',
+ PULE_CONTENT_REJECTED:'谱乐提示内容审核失败，无法生成歌曲',
  PULE_RESULT_BASELINE_UNAVAILABLE:'提交前未能读取谱乐歌曲列表',
  PULE_SAVED_SONGS_UNAVAILABLE:'当前谱乐歌曲列表未找到原回执的歌曲，待核对后重试下载',
  PULE_SAVED_SONG_TITLE_CHANGED:'谱乐原歌曲的名称已经变化，请核对后重试下载',

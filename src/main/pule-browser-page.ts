@@ -419,6 +419,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
         throw Error("PULE_PRICE_CHANGED");
       await hooks.guard();
       await hooks.beforeCharge(kind, credits, beforeSongIds || undefined);
+      await checkSongContent();
       await traceBrowserOperation("click", "submit", target, timeout,
         () => control.click({ timeout }));
     } catch (error) {

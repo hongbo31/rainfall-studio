@@ -87,6 +87,17 @@ async function waitFor(read, description, timeout = 12_000) {
   assert.fail("timed out waiting for " + description);
 }
 
+for (const contentWarning of ["before", "after"]) test(`谱乐识别制作按钮前后的内容审核提示（${contentWarning}）`, async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const f = await fixture(t, browser, { readyCreationShell: true, noGenerationPrice: true, contentWarning });
+  await f.jobs.start(f.input);
+  const job = await waitFor(() => f.jobs.status().find(job => job.code === "PULE_CONTENT_REJECTED"), "谱乐内容审核提示");
+  assert.equal(f.events.filter(event => event === "make-click").length, contentWarning === "before" ? 0 : 1);
+  assert.equal(job.files.length, 0);
+  assert.deepEqual(f.requests, []);
+});
+
 for (const instrumental of [false, true]) {
   test(`谱乐直启结构歌词 ${instrumental ? "instrumental" : "vocal"}`, async t => {
     const browser = await launchHeadlessChromium(chromium);

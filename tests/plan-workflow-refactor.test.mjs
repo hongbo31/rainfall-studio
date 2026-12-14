@@ -2844,6 +2844,39 @@ test("Suno explicitly rejected content retries once with the original theme and 
   assert.match(retry.messages[1].content, /保留当前引擎的曲风、本首主题和选定蓝本的主题方向/u);
 });
 
+test("Pule content warning reruns the canvas once from lyric writing", async t => {
+  const received = [];
+  const x = musicFixture(t, { count: 1, browser: root => ({
+    stagingDirectory: path.join(root, "staging"),
+    async withTaskPage(_scope, _signal, run) { return run({}); },
+    async run(_page, input, hooks, _timeouts, phase) {
+      assert.equal(phase.kind, "submit");
+      await hooks.beforeGeneration();
+      received.push(input);
+      if (received.length === 2) await hooks.beforeCharge("generation", undefined, ["prior-song"]);
+      throw Error("PULE_CONTENT_REJECTED");
+    },
+  }) });
+  x.tick();
+  const first = x.writeLyrics(1, "原稿内容", "民谣与木吉他");
+  await x.pump();
+  x.tick();
+  const retry = x.writeLyrics(2, "新稿内容", "抒情民谣与钢琴");
+  assert.notEqual(retry.jobId, first.jobId);
+  await x.pump();
+  x.tick();
+  await x.pump();
+  assert.deepEqual(received.map(input => [input.lyrics, input.style]), [
+    ["原稿内容", "民谣与木吉他"], ["新稿内容", "抒情民谣与钢琴"],
+  ]);
+  const attempts = x.center.list().stageAttempts.filter(row => row.stage === "music_submit");
+  assert.deepEqual(attempts.map(row => [row.ordinal, row.state, row.reason]), [
+    [1, "failed", "PULE_CONTENT_REJECTED"], [2, "failed", "PULE_CONTENT_REJECTED"],
+  ]);
+  assert.notEqual(attempts[0].requestHash, attempts[1].requestHash);
+  assert.deepEqual(x.lyrics.ready(), []);
+});
+
 test("a Suno submission with an unknown result keeps the original lyric attempt", t => {
   const x = musicFixture(t, { count: 1, sunoCn: true, cover: true, browser: () => ({}) });
   x.tick();

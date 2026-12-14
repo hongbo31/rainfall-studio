@@ -15,7 +15,7 @@ import { CenterStore, canonical, digest, isLegacyOwned } from './storage';
 import { dueTimes } from './schedule';
 import {providerPlanProof} from '../provider-plan-text';
 import {ProviderTextJobSchema} from '../../shared/provider-text';
-import {authorizeGraphPlanExecution,freezePlanWorkflow,freezeWorkflowPromptForRun,planMusicLyricsFormatKey,planMusicUsesLyricInput,planWorkflowIssue,planWorkflowMusicIssue,refreshPlanArtist,sunoSensitiveContentRejected,verifiedPlanLyrics,withWorkflowMusicInputs} from '../plan-workflow';
+import {authorizeGraphPlanExecution,freezePlanWorkflow,freezeWorkflowPromptForRun,planMusicLyricsFormatKey,planMusicUsesLyricInput,planWorkflowIssue,planWorkflowMusicIssue,refreshPlanArtist,verifiedPlanLyrics,withWorkflowMusicInputs,workflowBrowserContentRejection} from '../plan-workflow';
 import {isLocalPublicationWorkflow,isQishuiStudioWorkflow,qishuiStudioUsesLyrics,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
 import {workflowBrowserMusic} from '../../shared/plan-workflow-fields';
 import {readSunoBrowserReceipt} from '../../shared/plan-pule';
@@ -508,7 +508,7 @@ export class PlanCenterService {
       if(run.stopRequested)throw Error('STOP_REQUESTED');if(terminalRuns.has(run.state))throw Error('RUN_TERMINAL');
       const itemAttempts=this.store.stagesForRunItem(run.id,item.id);
       const attempts=itemAttempts.filter(a=>a.stage===p.stage),success=attempts.find(a=>a.state==='succeeded');
-      const contentRetry=this.qishuiGenerationRetry(run,itemAttempts)??this.sunoContentRetry(run,itemAttempts);
+      const contentRetry=this.qishuiGenerationRetry(run,itemAttempts)??this.browserContentRetry(run,itemAttempts);
       const newContentAttempt=contentRetry?.stage===p.stage&&contentRetry.state==='ready';
       if(p.requestHash&&attempts.length&&!newContentAttempt&&p.requestHash!==attempts.at(-1)!.requestHash)
         throw Error('REQUEST_HASH_CONFLICT');
@@ -533,10 +533,11 @@ export class PlanCenterService {
     const attempt=this.store.put('stage',{id:key,runId:run.id,itemId:item.id,stage,ordinal,idempotencyKey:key,requestHash:requestHash??digest({snapshot:run.snapshot,itemId:item.id,stage,ordinal}),state:'dispatching',stepLogs:[{at:now,action:'阶段开始',target:stage,outcome:'started'}],createdAt:now,updatedAt:now});
     this.store.put('item',{...item,state:'running',reason:undefined,updatedAt:now});this.refresh(run.id);return attempt;
   }
-  private sunoContentRetry(run:PlanCenterRun,attempts:PlanCenterStageAttempt[]) {
-    if(workflowBrowserMusic(run.snapshot.workflow)?.provider!=='suno_cn')return;
+  private browserContentRetry(run:PlanCenterRun,attempts:PlanCenterStageAttempt[]) {
+    const rejection=workflowBrowserContentRejection(run.snapshot.workflow);
+    if(!rejection)return;
     const submissions=attempts.filter(a=>a.stage==='music_submit');
-    const rejected=submissions.filter(a=>a.state==='failed'&&a.reason===sunoSensitiveContentRejected);
+    const rejected=submissions.filter(a=>a.state==='failed'&&a.reason===rejection);
     if(rejected.length!==1||rejected[0]!.externalTaskId||rejected[0]!.evidenceId)return;
     const lastSubmission=submissions.at(-1),lastLyrics=attempts.filter(a=>a.stage==='lyric_write').at(-1);
     if(lastSubmission!==rejected[0]||!lastLyrics)return;
@@ -572,7 +573,7 @@ export class PlanCenterService {
       const next={...qishuiRetry,runId:run.id,itemId:item.id};
       return qishuiRetry.state==='ready'?{...next,...this.stageGate(run,item,qishuiRetry.stage)}:next;
     }
-    const retry=this.sunoContentRetry(run,attempts);
+    const retry=this.browserContentRetry(run,attempts);
     if(retry) {
       const next={...retry,runId:run.id,itemId:item.id};
       return retry.state==='ready'?{...next,...this.stageGate(run,item,retry.stage)}:next;

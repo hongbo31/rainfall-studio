@@ -16,7 +16,7 @@ import type {PuleStep,PuleVersion} from '../shared/pule-browser';
 import {PuleStepSchema,sunoWavIdentityMissing} from '../shared/pule-browser';
 import {workVersionTitle} from '../shared/work-versions';
 import {creationWorkFields} from './creation-tasks';
-import {planMusicLyricsFormatKey,planMusicUsesLyricInput,sunoSensitiveContentRejected,workflowCreationDraft,workflowKeepsBothRecordings} from './plan-workflow';
+import {planMusicLyricsFormatKey,planMusicUsesLyricInput,workflowBrowserContentRejection,workflowCreationDraft,workflowKeepsBothRecordings} from './plan-workflow';
 import {browserMusicProviders,workflowBrowserMusic} from '../shared/plan-workflow-fields';
 
 const scenes=[
@@ -82,9 +82,9 @@ function readSubmissionLyricsFormat(repo:Studio['repo'],attemptId:string) {
   return isStructuredLyricsFormat(format)?format:undefined;
 }
 
-function readyForSunoContentRetry(next:{stage:string;state:string}|null,previous?:PlanCenterStageAttempt) {
-  return next?.stage==='music_submit'&&next.state==='ready'&&previous?.stage==='music_submit'&&
-    previous.state==='failed'&&previous.reason===sunoSensitiveContentRejected;
+function readyForBrowserContentRetry(next:{stage:string;state:string}|null,previous:PlanCenterStageAttempt|undefined,rejection:string|undefined) {
+  return !!rejection&&next?.stage==='music_submit'&&next.state==='ready'&&previous?.stage==='music_submit'&&
+    previous.state==='failed'&&previous.reason===rejection;
 }
 
 function submissionDraft(run:PlanCenterRun,item:PlanCenterItem,lyricsFormat:ReturnType<typeof readSubmissionLyricsFormat>) {
@@ -293,7 +293,7 @@ function planTask(s:Studio,scope:PlanPuleTask) {
   const next=service.next({runId:run.id,itemId:item.id});
   const stages=store.stagesForRunItem(run.id,item.id);
   const latest=stages.findLast(row=>row.stage===scope.stage);
-  const attempt=readyForSunoContentRetry(next,latest)?undefined:latest;
+  const attempt=readyForBrowserContentRetry(next,latest,workflowBrowserContentRejection(plan.workflow))?undefined:latest;
   const original=stages.find(row=>row.stage==='music_submit'&&row.state==='succeeded');
   const instrumental=plan.songType==='instrumental';
   const defaults=plan.artistSnapshot?.defaults;
@@ -506,12 +506,13 @@ export function planPuleAction(s:Studio,action:string,raw:unknown) {
     }
     for(const run of runs){
       const submits=submitsByRun.get(run.id);
+      const rejection=workflowBrowserContentRejection(run.snapshot.workflow);
       const unresolved=submits?[...submits.values()].filter(row=>['unknown','failed'].includes(row.state)).length:0;
       for(const item of itemsByRun.get(run.id)??[]){
         const next=service.next({runId:run.id,itemId:item.id});
         if(!next)continue;
         const submit=submits?.get(item.id);
-        const canSubmit=next.state==='ready'&&(!unresolved||unresolved===1&&readyForSunoContentRetry(next,submit));
+        const canSubmit=next.state==='ready'&&(!unresolved||unresolved===1&&readyForBrowserContentRetry(next,submit,rejection));
         if(next.stage==='music_submit'&&(canSubmit||
           next.state==='dispatching'&&submit?.state==='dispatching'&&submit.ordinal>1))
           tasks.push({runId:run.id,itemId:item.id,stage:'music_submit'});

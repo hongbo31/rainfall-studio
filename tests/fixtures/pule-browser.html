@@ -390,6 +390,7 @@
       document.querySelector("main").append(promo);
     }
     if (config.agreement) agreement.showModal();
+    if (config.contentWarning === "before") style.addEventListener("input", showContentWarning, { once: true });
     if (config.lowCredits) {
       const message = document.createElement("p");
       message.setAttribute("role", "alert");
@@ -397,7 +398,17 @@
       document.querySelector("main").append(message);
     }
   }
+  function showContentWarning() {
+    const warning = document.createElement("span");
+    warning.textContent = "检测到文本中含有特殊读音的汉字，导致内容审核失败无法生成歌曲。建议使用同义词替换，如：使用其他词语。";
+    style.after(warning);
+  }
   function requestGeneration() {
+    if (config.contentWarning === "after") {
+      eventLog("make-click");
+      setTimeout(showContentWarning, 80);
+      return;
+    }
     if (config.unrelatedPrompt) {
       unrelatedPrompt.showModal();
       return;

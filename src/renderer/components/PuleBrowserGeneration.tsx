@@ -72,6 +72,7 @@ const errors: Record<string, string> = {
   PULE_WINDOW_CLOSED: "谱乐 AI 制作页已关闭。",
   PULE_AGREEMENT_REQUIRED: "谱乐 AI 请求确认协议。请打开专属窗口查看。",
   PULE_INSUFFICIENT_CREDITS: "谱乐 AI 积分不足。",
+  PULE_CONTENT_REJECTED: "谱乐 AI 提示内容审核失败，无法生成歌曲。",
   PULE_AUDIO_SIZE: "请选择 80 MB 以内的音频。",
   PULE_AUDIO_FORMAT: "请选择 MP3、WAV、AAC、OGG 或 M4A 音频。",
   PULE_AUDIO_REQUIRED: "请重新选择翻唱音频。",

@@ -7,7 +7,7 @@ import {generatedAudioMaxBytes,generatedAudioSizeError,type GeneratedAudioFile} 
 import {planPuleAudioParts,planPuleReceipt,planPuleReleaseIndex,readSunoBrowserReceipt,verifyPlanPuleAudioFile,type PlanPuleCustomDraft,type PlanPuleReceipt,
   type PlanPuleAssetProgress,type PlanPuleRetention,type PlanPuleTask,type PuleBrowserReceiptLookup,type PuleBrowserReceiptMatch} from '../shared/plan-pule';
 import type {BrowserMusicProvider} from '../shared/plan-workflow-fields';
-import {cleanPuleGeneratedText,sunoCnPreflightBlocked,sunoWavIdentityMissing,type PuleStep,type PuleVersion} from '../shared/pule-browser';
+import {cleanPuleGeneratedText,puleContentRejected,sunoCnPreflightBlocked,sunoWavIdentityMissing,type PuleStep,type PuleVersion} from '../shared/pule-browser';
 import {workVersionTitle} from '../shared/work-versions';
 import type { YourMusicAdapter } from '../core/workflow/yourmusic';
 import type {CreativeDraft} from '../shared/creation';
@@ -576,6 +576,10 @@ export function createPlanPuleRunner(options:Options){
         }
         const uncertain=paid&&!sunoCnPreflightBlocked(reason);
         await record(uncertain?'unknown':'failed',reason==='PLAN_MUSIC_FAILED'?'SUNO_CN_BROWSER_INTERRUPTED':reason);
+        return;
+      }
+      if(task.browser&&task.stage==='music_submit'&&reason===puleContentRejected){
+        await record('failed',reason);
         return;
       }
       const failure=paid?(task.browser?'WORKFLOW_PULE_BROWSER_RECEIPT_UNKNOWN':'MUSIC_OUTCOME_UNKNOWN'):reason;

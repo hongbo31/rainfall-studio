@@ -1,5 +1,7 @@
 # Rainfall Studio 项目台账
 
+2026-12-15，谱乐识别内容审核提示后从作词重跑当前歌曲，补跑一次。Windows 后台候选 `source-ba65f653`。[交接](../../handoff/2026-12-15-pule-content-warning-canvas-retry.md)
+
 2026-12-15，妙响发行全曲与编辑器入口增加每次等待 5 秒、最多重试 3 次。发行按钮通过真实点击试点才操作。14 项定向回归和 Windows 后台构建通过，候选 `source-c40d0111`。[交接](../../handoff/2026-12-15-qishui-detail-entry-retry.md)
 
 2026-12-14，妙响 AI 写歌补齐失败提示、重试入口延迟和候选就绪判断。独立 QA 复验异常，11 项整链路通过，最终候选 `source-c35f66cf`。真实账号待验。[验收记录](../../handoff/2026-12-14-qishui-ai-exception-acceptance.md)
