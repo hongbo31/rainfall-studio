@@ -169,6 +169,7 @@ const report = z.strictObject({ runId: z.uuid(), status: z.object({
   requestId: z.uuid(), state: z.enum(["running", "candidate_ready", "authorization", "completed", "failed", "stopped", "unknown"]),
   step: z.string().regex(/^[a-z0-9-]{1,80}$/), title: z.string().trim().max(500).optional(),
   reason: z.string().max(500).optional(), screenshotId: z.string().max(500).optional(),
+  screenshotReason: z.string().max(48).optional(),
   releaseUrl: z.url().optional(), alternateTitle: z.string().trim().max(200).optional(),
   conversationUrl: QishuiAiConversationUrlSchema.optional(),
   projectUrl: QishuiProjectUrlSchema.optional(),
@@ -281,9 +282,11 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
     : status.state === "running" && status.step === "waiting-existing-generation" ? "QISHUI_GENERATION_WAITING_EXISTING"
     : status.state === "running" && status.step === "waiting-generation-identity" ? "QISHUI_GENERATION_WAITING_IDENTITY"
     : status.state === "running" && status.step === "refreshing-after-rejection" ? "QISHUI_GENERATION_REFRESHING"
+    : status.state === "running" && status.step === "rechecking-generation-timeout" ? "QISHUI_GENERATION_RECHECKING"
     : status.reason ?? warning;
   if (attempt.state === state && attempt.reason === reason && attempt.result?.step === status.step &&
       attempt.result?.title === status.title && attempt.result?.screenshotId === status.screenshotId &&
+      attempt.result?.screenshotReason === status.screenshotReason &&
       attempt.result?.releaseUrl === status.releaseUrl && attempt.result?.conversationUrl === conversationUrl &&
       attempt.result?.projectUrl === status.projectUrl &&
       attempt.result?.alternateTitle === status.alternateTitle) return null;
@@ -301,6 +304,7 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
       ...(status.projectUrl ? { projectUrl: status.projectUrl } : {}),
       ...(conversationUrl ? { conversationUrl } : {}),
       ...(status.alternateTitle ? { alternateTitle: status.alternateTitle } : {}),
-      ...(status.screenshotId ? { screenshotId: status.screenshotId } : {}) },
+      ...(status.screenshotId ? { screenshotId: status.screenshotId } : {}),
+      ...(status.screenshotReason ? { screenshotReason: status.screenshotReason } : {}) },
   });
 }

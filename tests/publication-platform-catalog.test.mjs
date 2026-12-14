@@ -144,7 +144,7 @@ test("the plan's main Migu selection uses its account and template without an ar
   await expect(form.getByRole("combobox", { name: "发布账号", exact: true })).toHaveValue("migu");
   const save = form.getByRole("button", { name: "保存计划" });
   await expect(save).toBeDisabled();
-  await form.getByLabel("发布模板").selectOption("template");
+  await form.getByLabel("风格模板").selectOption("template");
   await save.click();
   const plan = await page.evaluate(() => window.saved);
   assert.equal(plan.workflow.platform, "migu");
@@ -161,26 +161,23 @@ test("a Migu publishing plan selects the account and template without requiring 
   const form = page.getByRole("dialog", { name: "新建计划" });
   const platform = form.getByRole("combobox", { name: "发布平台", exact: true });
   const account = form.getByRole("combobox", { name: "发布账号", exact: true });
-  const artist = form.getByRole("combobox", { name: "艺人信息", exact: true });
-  const template = form.getByRole("combobox", { name: "发布模板", exact: true });
+  const template = form.getByRole("combobox", { name: "风格模板", exact: true });
   const save = form.getByRole("button", { name: "保存计划" });
 
   await platform.selectOption("fanqie");
   await expect(account).toHaveValue("fanqie");
-  await expect(artist.locator("option")).toHaveText(["选择艺人", "创作艺人"]);
-  await expect(template).toHaveCount(0);
+  await expect(template.locator("option")).toHaveText(["选择风格模板", "创作艺人"]);
 
   await platform.selectOption("migu");
   await form.getByRole("textbox", { name: "名称" }).fill("咪咕目录发布");
   await expect(account).toHaveValue("");
-  await expect(artist).toHaveCount(0);
   await expect(form.getByRole("spinbutton", { name: "歌曲生成次数" })).toHaveCount(0);
   await expect(template).toHaveCount(0);
   await account.selectOption("migu");
   await template.selectOption("template");
   await expect(save).toBeDisabled();
   await account.selectOption("migu-second");
-  await expect(template.locator("option")).toHaveText(["选择发布模板", "另一个咪咕模板"]);
+  await expect(template.locator("option")).toHaveText(["选择风格模板", "另一个咪咕模板"]);
   await expect(template).toHaveValue("");
   await template.selectOption("second-template");
   const miguNode = form.getByRole("button", { name: "咪咕音乐", exact: true });
@@ -209,7 +206,7 @@ test("a Migu publishing plan selects the account and template without requiring 
   await page.evaluate(saved => window.show("publicationPlan", false, saved), plan);
   const editor = page.getByRole("dialog", { name: "编辑计划" });
   await expect(editor.getByRole("combobox", { name: "发布账号", exact: true })).toHaveValue("migu-second");
-  await expect(editor.getByRole("combobox", { name: "发布模板", exact: true })).toHaveValue("second-template");
+  await expect(editor.getByRole("combobox", { name: "风格模板", exact: true })).toHaveValue("second-template");
   await expect(editor.getByRole("combobox", { name: /艺人/ })).toHaveCount(0);
   await expect(editor.getByRole("spinbutton", { name: "每批上传上限" })).toHaveValue("9");
   await expect(editor.getByRole("button", { name: "保存计划" })).toBeEnabled();
@@ -270,7 +267,7 @@ test("a Migu node saves a validated batch limit and directory without manual sca
   await page.evaluate(plan => window.show("publicationPlan", false, plan), saved);
   await expect(input).toHaveValue(nextPath);
   await form.getByRole("combobox", { name: "发布账号", exact: true }).selectOption("migu-second");
-  await form.getByRole("combobox", { name: "发布模板", exact: true }).selectOption("second-template");
+  await form.getByRole("combobox", { name: "风格模板", exact: true }).selectOption("second-template");
   await expect(input).toHaveValue("");
   await expect(batchLimit).toHaveValue("1");
   await expect(save).toBeEnabled();
@@ -286,7 +283,7 @@ test("an existing generation plan keeps its Migu account and selected template o
   const form = page.getByRole("dialog", { name: "编辑计划" });
   await expect(form.getByRole("combobox", { name: "创作艺人", exact: true })).toHaveCount(0);
   await expect(form.getByRole("combobox", { name: "发布账号", exact: true })).toHaveValue("migu");
-  await expect(form.getByRole("combobox", { name: "发布模板", exact: true })).toHaveValue("template");
+  await expect(form.getByRole("combobox", { name: "风格模板", exact: true })).toHaveValue("template");
   await form.getByRole("button", { name: "保存计划" }).click();
   const plan = await page.evaluate(() => window.saved);
   assert.equal(plan.workflow.accountId, "migu");

@@ -65,7 +65,10 @@ export async function captureAutomationFailure(root: string, platform: Automatio
       timeout.unref();
     });
     const snapshot = platform === "qishui" && (step === "contract" || step === "accept") ? { reason: "private-page" }
-      : await Promise.race([capturePage(page, platform).catch(() => ({ reason: "capture-unreadable" })), deadline]);
+      : await Promise.race([capturePage(page, platform).catch(error => ({
+        reason: page?.isClosed() ? "no-page" : error instanceof Error && error.name === "TimeoutError"
+          ? "capture-timeout" : "capture-unreadable",
+      })), deadline]);
     const sunoWav = platform === "suno_cn" && error instanceof Error && "wav" in error
       ? sunoWavDiagnosticSchema.safeParse(error.wav).data : undefined;
     return await recordAutomationFailure(root, platform, step, snapshot, code, runId, sunoWav, attemptId);

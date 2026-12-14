@@ -11,7 +11,7 @@ import { formatCoverResolution } from "./ArtistProfileFields";
 import HelpNote from "./HelpNote";
 import { MiguBatchLimitSelect, miguErrorCode, miguErrorText, MiguTemplateReadError, useMiguTemplates } from "./MiguTemplateSelection";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
-import { PublicationCoverPicker, uploadPublicationCover } from "./PublicationCoverPicker";
+import { PublicationCoverName, PublicationCoverPicker, uploadPublicationCover } from "./PublicationCoverPicker";
 import "../platform-management.css";
 
 type TemplateFields = Omit<MiguTemplate, "id" | "accountId" | "revision" | "copyrightProofMode" | "copyrightProofPath">;
@@ -88,6 +88,8 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
     setDraft(previous => ({ ...previous, [key]: value }));
   }
 
+  const clearCoverIssue = () => setIssue(previous => previous?.code === "REVISION_CONFLICT" ? previous : undefined);
+
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!valid || flight.current || issue?.code === "REVISION_CONFLICT") return;
@@ -101,19 +103,26 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
         name: draft.name.trim(), aName: draft.aName.trim(), bName: draft.bName.trim(),
         ...(template && { templateId: template.id, expectedRevision: template.revision }),
       });
-      onChanged("发布模板已保存");
+      onChanged("风格模板已保存");
     } catch (cause) {
       setIssue({ code: miguErrorCode(cause), message: miguErrorText(cause,
-        cause instanceof Error ? cause.message : "保存发布模板失败，请重试。") });
+        cause instanceof Error ? cause.message : "保存风格模板失败，请重试。") });
     } finally {
       flight.current = false;
       setSaving(false);
     }
   };
 
-  return <PlatformAutomationPanel title={template ? "编辑咪咕发布模板" : "新增咪咕发布模板"}
+  return <PlatformAutomationPanel title={template ? "编辑咪咕风格模板" : "新增咪咕风格模板"}
     className="migu-template-editor" onClose={onClose} closeDisabled={saving}>
     <form className="migu-feedback" onSubmit={event => void save(event)}>
+      <PublicationCoverPicker file={coverFile} assetId={draft.coverAssetId} disabled={saving}
+        onChange={file => { setCoverFile(file); clearCoverIssue(); }}
+        onRemove={() => {
+          setCoverFile(null);
+          setDraft(previous => ({ ...previous, coverAssetId: null, generateCover: true }));
+          clearCoverIssue();
+        }} />
       <fieldset className="migu-fields" aria-label="模板设置" disabled={saving}>
         <div>
           <label>模板名称<input ref={nameInput} required value={draft.name} maxLength={30}
@@ -163,8 +172,6 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
           patch("generateCover", event.target.value === "true")}>
           <option value="true">是</option><option value="false">否</option>
         </select></label>
-        <div className="migu-wide"><PublicationCoverPicker file={coverFile} onChange={setCoverFile} disabled={saving} />
-          {draft.coverAssetId && !coverFile && <small>已上传静态封面</small>}</div>
       </fieldset>
       {badName && <p className="notice" role="alert">模板名称、A名称和B名称须能用作文件夹名称。</p>}
       {!distinctNames && draft.aName.trim() && draft.bName.trim() && <p className="notice" role="alert">A名称和B名称须不同。</p>}
@@ -217,12 +224,12 @@ export default function MiguTemplates({ accountId }: { accountId: string }) {
     try {
       await request("migu.templates.delete", { accountId, templateId: template.id, expectedRevision: template.revision });
       setDeleting(undefined);
-      setMessage("发布模板已删除");
+      setMessage("风格模板已删除");
       await query.refresh();
       addButton.current?.focus();
     } catch (cause) {
       const code = miguErrorCode(cause);
-      setDeleteIssue({ code, message: miguErrorText(cause, "删除发布模板失败，请重试。") });
+      setDeleteIssue({ code, message: miguErrorText(cause, "删除风格模板失败，请重试。") });
       if (code === "REVISION_CONFLICT") void query.refresh();
     } finally {
       flight.current = false;
@@ -230,19 +237,19 @@ export default function MiguTemplates({ accountId }: { accountId: string }) {
     }
   };
 
-  return <section className="panel migu-templates" aria-label="咪咕发布模板">
+  return <section className="panel migu-templates" aria-label="咪咕风格模板">
     <div className="section-title">
-      <h2>咪咕发布模板</h2>
+      <h2>咪咕风格模板</h2>
       <button type="button" ref={addButton} aria-haspopup="dialog" onClick={() => { setMessage(""); setEditor("new"); }}>
         新增模板
       </button>
     </div>
-    {query.loading && <p className="muted" role="status">正在读取发布模板…</p>}
+    {query.loading && <p className="muted" role="status">正在读取风格模板…</p>}
     {!!query.error && <MiguTemplateReadError error={query.error} retry={() => void query.refresh()} />}
-    {query.value?.length === 0 && !query.error && <p className="muted">暂无发布模板</p>}
-    {!!query.value?.length && <ul className="migu-template-list" aria-label="发布模板列表" tabIndex={0}>
+    {query.value?.length === 0 && !query.error && <p className="muted">暂无风格模板</p>}
+    {!!query.value?.length && <ul className="migu-template-list" aria-label="风格模板列表" tabIndex={0}>
       {query.value.map(template => <li key={template.id}>
-        <strong>{template.name}</strong>
+        <PublicationCoverName name={template.name} assetId={template.coverAssetId} />
         <div className="button-row">
           <button type="button" aria-label={`编辑模板 ${template.name}`} aria-haspopup="dialog"
             onClick={() => { setMessage(""); setEditor(template); }}>编辑</button>
@@ -254,7 +261,7 @@ export default function MiguTemplates({ accountId }: { accountId: string }) {
     {message && <p role="status">{message}</p>}
     {editor && <TemplateEditor accountId={accountId} template={editor === "new" ? undefined : editor}
       onClose={() => setEditor(undefined)} onChanged={changed} />}
-    {deleting && <PlatformAutomationPanel title="删除发布模板" onClose={() => setDeleting(undefined)} closeDisabled={removing}>
+    {deleting && <PlatformAutomationPanel title="删除风格模板" onClose={() => setDeleting(undefined)} closeDisabled={removing}>
       <p>删除「{deleting.name}」？</p>
       {deleteIssue && <p className="notice" role="alert">{deleteIssue.message}</p>}
       <div className="button-row">

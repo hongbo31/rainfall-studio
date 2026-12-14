@@ -637,8 +637,10 @@ export class Studio {
       case "accountLocalArtist.list": return listAccountLocalArtists(this.repo, v.accountId);
       case "accountLocalArtist.read": return this.repo.maybe("accountLocalArtists", v.id) ?? null;
       case "accountLocalArtist.save": {
-        if (v.defaults.generateCover === false)
+        if (v.defaults.generateCover === false || v.defaults.coverAssetId) {
+          if (v.defaults.coverResolution === undefined && v.defaults.coverAssetId) throw Error("PUBLICATION_COVER_RESOLUTION");
           assertPublicationCoverAsset(this.repo, v.defaults.coverAssetId, v.defaults.coverResolution);
+        }
         return saveAccountLocalArtist(this.repo, v);
       }
       case "publicationCover.uploadChunk": return uploadPublicationCoverChunk(this, v);

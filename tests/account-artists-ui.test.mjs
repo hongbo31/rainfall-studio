@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { compileFunction } from "node:vm";
 import { build } from "esbuild";
+import sharp from "sharp";
 import { chromium, expect } from "@playwright/test";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 import { scrollWithPinnedClose } from "./fixtures/pinned-close.mjs";
@@ -27,6 +28,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   const studio = Object.create(Studio.prototype);
   studio.repo = new Repository(":memory:");
   studio.mode = "simulation";
+  studio.now = () => new Date();
   t.after(() => studio.repo.close());
   const call = studio.call.bind(studio);
   const addAccount = (name, provider = "fanqie") => call("account.save", { name, provider, dailyLimit: 3 });
@@ -46,14 +48,17 @@ test("account management scopes the artist roster and edits it in a right panel"
   await call("platformConfig.setAccount", { target: "fanqie", accountId: second.id, expectedRevision: 0 });
   await call("downloadArchive.setAccount", { accountId: second.id, expectedRevision: 0 });
   const uploadCalls = [];
-  const addArtist = (singer, accountId) => call("accountLocalArtist.save", {
+  const savePrompt = name => call("promptLibrary.save", { id: randomUUID(), name, content: "测试引擎提示词", expectedRevision: null });
+  const firstPrompt = await savePrompt("国风作词引擎");
+  const secondPrompt = await savePrompt("民谣作词引擎");
+  const addArtist = (singer, accountId, promptTemplateId = null) => call("accountLocalArtist.save", {
     defaults: baseDefaults,
     profile: { lyricist: "词作者甲", composer: "曲作者乙", singer, contractMode: "non_exclusive" },
-    promptTemplateId: null,
+    promptTemplateId,
     ...(accountId ? { accountId } : {}),
   });
-  await addArtist("素素的歌手", first.id);
-  const secondArtist = await addArtist("另一位歌手", second.id);
+  await addArtist("素素的歌手", first.id, firstPrompt.id);
+  const secondArtist = await addArtist("另一位歌手", second.id, secondPrompt.id);
   const legacy = await addArtist("未关联的旧艺人");
   const puleArtist = await addArtist("谱乐原有艺人", pule.id);
 
@@ -119,9 +124,9 @@ test("account management scopes the artist roster and edits it in a right panel"
   await expect(tabs.first()).toHaveAttribute("aria-selected", "true");
   await page.getByRole("button", { name: "账号管理", exact: true }).click();
 
-  const roster = page.getByRole("region", { name: "艺人信息", exact: true });
+  const roster = page.getByRole("region", { name: "风格模板", exact: true });
   const accountList = page.getByRole("region", { name: "平台账号列表" });
-  const drawer = page.getByRole("region", { name: "艺人编辑", exact: true });
+  const drawer = page.getByRole("region", { name: "风格模板编辑", exact: true });
   await expect(accountList.getByRole("heading", { name: "平台账号", exact: true })).toBeVisible();
   await expect(accountList.getByRole("button", { name: "＋ 添加账号", exact: true })).toBeVisible();
   const accountDot = name => accountList.getByRole("button", { name, exact: true }).locator(".account-login-dot");
@@ -130,24 +135,25 @@ test("account management scopes the artist roster and edits it in a right panel"
   const activeColor = await accountDot("素素").evaluate(dot => getComputedStyle(dot).backgroundColor);
   const expiredColor = await accountDot("其他账号").evaluate(dot => getComputedStyle(dot).backgroundColor);
   expect(activeColor).not.toEqual(expiredColor);
-  await expect(roster.getByText("素素的歌手", { exact: true })).toBeVisible({ timeout: 2000 });
-  await expect(roster.getByText("另一位歌手", { exact: true })).toHaveCount(0);
-  await expect(roster.getByText("未关联的旧艺人", { exact: true })).toHaveCount(0);
+  await expect(roster.getByText(firstPrompt.name, { exact: true })).toBeVisible({ timeout: 2000 });
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(0);
+  await expect(roster.getByText("素素的歌手", { exact: true })).toHaveCount(0);
+  await expect(roster.getByText("未关联提示词引擎", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "平台配置", exact: true })).toHaveCount(0);
   await expect(page.getByText("番茄上传授权", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "同步官网资料", exact: true })).toBeVisible();
 
   await roster.getByRole("button", { name: "编辑 素素的歌手" }).click();
-  const editor = drawer.getByRole("form", { name: /编辑艺人信息/ });
+  const editor = drawer.getByRole("form", { name: /编辑风格模板/ });
   await expect(editor).toBeVisible();
   const generateCover = editor.getByRole("combobox", { name: "是否生成封面" });
   await expect(generateCover).toHaveValue("true");
   await expect(editor.locator('input[type="file"]')).toHaveCount(1);
   await generateCover.selectOption("false");
-  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await editor.getByRole("button", { name: "保存风格模板", exact: true }).click();
   await expect(editor.getByRole("alert")).toContainText("请先填写封面分辨率");
   await editor.getByRole("textbox", { name: "封面分辨率", exact: true }).fill("1024 × 1024");
-  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await editor.getByRole("button", { name: "保存风格模板", exact: true }).click();
   await expect(editor.getByRole("alert")).toContainText("请选择与封面分辨率一致的静态封面");
   await generateCover.selectOption("true");
   const musicType = editor.getByRole("combobox", { name: "音乐类型", exact: true });
@@ -190,8 +196,10 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect(await styleWeight.evaluate(input => input.validity.rangeOverflow)).toBe(true);
   await timbreWeight.fill("0");
   await styleWeight.fill("72.5");
-  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await editor.getByRole("combobox", { name: /提示词引擎/ }).selectOption(secondPrompt.id);
+  await editor.getByRole("button", { name: "保存风格模板", exact: true }).click();
   await expect(drawer).toHaveCount(0);
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toBeVisible();
   await roster.getByRole("button", { name: "编辑 素素的歌手" }).click();
   await expect(musicType).toHaveValue("cover");
   await expect(songAttribute).toHaveValue("multi_version");
@@ -209,7 +217,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   await page.setViewportSize(viewport);
 
   await roster.getByRole("button", { name: "复制 素素的歌手", exact: true }).click();
-  await expect(roster.getByText("素素的歌手（副本）", { exact: true })).toBeVisible();
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(2);
   const copy = studio.all("accountLocalArtists").find(row => row.name === "素素的歌手（副本）");
   expect(copy.musicType).toBe("cover");
   expect(copy).toMatchObject({ songAttribute: "multi_version", isAiWork: true,
@@ -242,17 +250,18 @@ test("account management scopes the artist roster and edits it in a right panel"
     avatarImage: { profileId: avatarProfiles[1].id, expectedRevision: 3, providerId: "doubao_image",
       modelId: "doubao-seedream-5-0-pro-260628" } }]);
   await accountList.getByRole("button", { name: "其他账号", exact: true }).click();
-  await expect(roster.getByText("另一位歌手", { exact: true })).toBeVisible();
-  await expect(roster.getByText("素素的歌手（副本）", { exact: true })).toHaveCount(0);
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(1);
+
   await expect(page.getByText("番茄上传授权", { exact: true })).toHaveCount(0);
 
-  await roster.getByRole("button", { name: "关联已有艺人", exact: true }).click();
+  await roster.getByRole("button", { name: "关联已有风格模板", exact: true }).click();
+  await expect(drawer.getByText("未关联提示词引擎", { exact: true })).toBeVisible();
   await drawer.getByRole("button", { name: "关联 未关联的旧艺人", exact: true }).click();
-  await expect(roster.getByText("未关联的旧艺人", { exact: true })).toBeVisible();
+  await expect(roster.getByText("未关联提示词引擎", { exact: true })).toBeVisible();
   expect(studio.get("accountLocalArtists", legacy.id).accountId).toBe(second.id);
 
-  await roster.getByRole("button", { name: /新增艺人/ }).click();
-  const newArtist = drawer.getByRole("form", { name: "新增艺人信息", exact: true });
+  await roster.getByRole("button", { name: /新增风格模板/ }).click();
+  const newArtist = drawer.getByRole("form", { name: "新增风格模板", exact: true });
   const newMusicType = newArtist.getByRole("combobox", { name: "音乐类型", exact: true });
   await expect(newMusicType).toHaveValue("original");
   await newMusicType.selectOption("cover");
@@ -273,15 +282,15 @@ test("account management scopes the artist roster and edits it in a right panel"
   await expect(newStyleWeight).toHaveValue("");
   await newTimbreWeight.fill("37.5");
   await newStyleWeight.fill("100");
-  await newArtist.getByRole("button", { name: "保存艺人信息", exact: true }).click();
-  await expect(roster.getByText("新增歌手", { exact: true })).toBeVisible();
+  await newArtist.getByRole("button", { name: "保存风格模板", exact: true }).click();
+  await expect(roster.getByRole("button", { name: "编辑 新增歌手", exact: true })).toBeVisible();
   const createdArtist = studio.all("accountLocalArtists").find(row => row.name === "新增歌手");
   expect(createdArtist.musicType).toBe("cover");
   expect(createdArtist).toMatchObject({ songAttribute: "original", isAiWork: false });
   expect(createdArtist.hasCopyrightProof).toBe(false);
   expect(createdArtist.profile).toMatchObject({ timbreWeight: 37.5, styleWeight: 100 });
-  await roster.getByRole("button", { name: /新增艺人/ }).click();
-  await newArtist.getByRole("button", { name: "复制上一位艺人", exact: true }).click();
+  await roster.getByRole("button", { name: /新增风格模板/ }).click();
+  await newArtist.getByRole("button", { name: "复制上一个风格模板", exact: true }).click();
   await expect(newMusicType).toHaveValue("cover");
   await expect(newSongAttribute).toHaveValue("original");
   await expect(newAiWork).toHaveValue("false");
@@ -295,14 +304,14 @@ test("account management scopes the artist roster and edits it in a right panel"
   await expect(styleWeight).toHaveValue("100");
   await timbreWeight.fill("");
   await musicType.selectOption("original");
-  await editor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await editor.getByRole("button", { name: "保存风格模板", exact: true }).click();
   await expect(drawer).toHaveCount(0);
   const editedArtist = studio.get("accountLocalArtists", createdArtist.id);
   expect(editedArtist.musicType).toBe("original");
   expect(editedArtist.profile.timbreWeight).toBeUndefined();
   expect(editedArtist.profile.styleWeight).toBe(100);
   await accountList.getByRole("button", { name: "素素", exact: true }).click();
-  await expect(roster.getByText("新增歌手", { exact: true })).toHaveCount(0);
+  await expect(roster.getByRole("button", { name: "编辑 新增歌手", exact: true })).toHaveCount(0);
 
   const provider = page.getByRole("combobox", { name: "账号平台" });
   const session = page.getByRole("region", { name: "账号会话" });
@@ -334,7 +343,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   await accountList.getByRole("button", { name: "谱乐原账号", exact: true }).click();
   await expect(session.getByText("登录有效", { exact: true })).toBeVisible();
   await provider.selectOption("fanqie");
-  await expect(roster.getByText("素素的歌手", { exact: true })).toBeVisible();
+  await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(2);
 
   const remove = accountList.getByRole("button", { name: "删除账号 其他账号", exact: true });
   const confirmation = page.getByRole("dialog", { name: "删除平台账号" });
@@ -361,20 +370,28 @@ test("Qishui lists style names and edits or creates templates in a right-side di
   const miaoxiang = { id: randomUUID(), name: "妙响账号", provider: "miaoxiang" };
   const sunoCn = { id: randomUUID(), name: "苏诺之音账号", provider: "suno_cn" };
   const suno = { id: randomUUID(), name: "Suno 账号", provider: "suno" };
+  const fanqie = { id: randomUUID(), name: "番茄封面测试账号", provider: "fanqie" };
+  const assetId = randomUUID();
+  const uploadedId = randomUUID();
+  const cover = (height) => sharp({ create: { width: 512, height, channels: 3, background: "#76539a" } }).png().toBuffer();
+  const [square, landscape] = await Promise.all([cover(512), cover(256)]);
   const styleRequests = [];
+  const artistSaves = [];
+  let failCoverUpload = true;
   const templates = new Map([[qishui.id, [{ id: qishui.id, name: "原有模版", isDefault: true, settings: {
     accountId: qishui.id, promptTemplateId: null, songType: "instrumental", region: "china", artistLink: "none", voice: "male",
-  } }]]]);
+  }, cover: { assetId, resolution: 512 } }]]]);
   const { outputFiles } = await build({
     stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
       import React from "react";
       import { createRoot } from "react-dom/client";
       import { Context } from "./src/renderer/context";
+      import { connectBrowserStudio } from "./src/renderer/browser-studio";
       import PlatformAccounts from "./src/renderer/pages/PlatformAccounts";
       import "./src/renderer/account-style.css";
       window.renderAccounts = (accounts, artists) => {
         const call = window.fixtureCall;
-        window.rainfall = { call: async (method, input) => ({ ok: true, value: await call(method, input) }) };
+        connectBrowserStudio();
         createRoot(document.body).render(<Context.Provider value={{
           data: { accounts, accountLocalArtists: artists, mode: "production" }, runtime: {}, call, notify: () => {}
         }}><PlatformAccounts initialProvider="qishui" /></Context.Provider>);
@@ -390,30 +407,55 @@ test("Qishui lists style names and edits or creates templates in a right-side di
       return templates.get(input.accountId) ?? [];
     }
     if (method === "qishui.studio.styles.save") {
-      const { accountId, templateId, name, ...settings } = input;
+      const { accountId, templateId, name, cover, ...settings } = input;
       const previous = templates.get(accountId) ?? [];
       const index = previous.findIndex(row => row.id === templateId);
       const saved = { id: templateId ?? randomUUID(), name, isDefault: index === 0 || !previous.length,
-        settings: { accountId, ...settings } };
+        settings: { accountId, ...settings }, cover: cover === null ? undefined : cover ?? previous[index]?.cover };
       templates.set(accountId, index < 0 ? [...previous, saved] : previous.map((row, i) => i === index ? saved : row));
       return saved;
+    }
+    if (method === "publicationCover.uploadChunk") {
+      expect(input.resolution).toBe(512);
+      if (failCoverUpload) {
+        failCoverUpload = false;
+        throw Error("封面上传未完成，请重试。");
+      }
+      return { assetId: uploadedId };
+    }
+    if (method === "accountLocalArtist.save") {
+      artistSaves.push(input);
+      return { name: "番茄封面艺人" };
     }
     if (method === "accountSession.status") return { opened: false };
     if (method === "promptLibrary.list") return [];
     throw Error(method);
   });
+  const origin = "http://127.0.0.1/";
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: "<!doctype html><html><body></body></html>" });
+    if (url.pathname.endsWith(`/media/asset/${assetId}`) || url.pathname.endsWith(`/media/asset/${uploadedId}`))
+      return route.fulfill({ contentType: "image/png", body: square });
+    return route.abort();
+  });
+  await page.goto(`${origin}#${"1".repeat(64)}.${"2".repeat(64)}`);
   await page.addStyleTag({ content: outputFiles.find(file => file.path.endsWith(".css")).text });
   await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js")).text });
   await page.evaluate(({ accounts, artists }) => window.renderAccounts(accounts, artists), {
-    accounts: [qishui, otherQishui, miaoxiang, sunoCn, suno],
+    accounts: [qishui, otherQishui, miaoxiang, sunoCn, suno, fanqie],
     artists: [
       { id: randomUUID(), name: "汽水原有艺人", accountId: qishui.id },
       { id: randomUUID(), name: "苏诺之音原有艺人", accountId: sunoCn.id },
+      { id: randomUUID(), name: "番茄封面艺人", revision: 1, accountId: fanqie.id,
+        defaults: { coverAssetId: assetId, coverResolution: 512, generateCover: false },
+        profile: { singer: "番茄封面艺人", lyricist: "词", composer: "曲", contractMode: "non_exclusive" } },
     ],
   });
   const accountList = page.getByRole("region", { name: "平台账号列表" });
   const promptPanel = page.getByRole("region", { name: "风格模版", exact: true });
   const artistPanel = page.getByRole("region", { name: "艺人信息", exact: true });
+  const fanqieTemplates = page.getByRole("region", { name: "风格模板", exact: true });
   const platform = page.getByRole("combobox", { name: "账号平台" });
   const session = page.getByRole("region", { name: "账号会话" });
   for (const account of [miaoxiang, sunoCn]) {
@@ -425,6 +467,21 @@ test("Qishui lists style names and edits or creates templates in a right-side di
   }
   await platform.selectOption(suno.provider);
   await expect(artistPanel).toBeVisible();
+  await platform.selectOption(fanqie.provider);
+  const artistRow = fanqieTemplates.getByRole("listitem").filter({ has: page.getByRole("button", { name: "编辑 番茄封面艺人", exact: true }) });
+  await expect.poll(() => artistRow.locator(".publication-cover-avatar img").evaluate(image => image.naturalWidth)).toBe(512);
+  await artistRow.getByRole("button", { name: "编辑 番茄封面艺人" }).click();
+  const artistEditor = page.getByRole("region", { name: "风格模板编辑" });
+  const artistCover = artistEditor.getByRole("button", { name: "更换静态封面" });
+  await expect(artistCover.getByRole("img", { name: "静态封面预览" })).toBeVisible();
+  expect((await artistCover.boundingBox()).y).toBeLessThan((await artistEditor.getByLabel("创作类型").boundingBox()).y);
+  await artistEditor.getByRole("button", { name: "删除静态封面" }).click();
+  await expect(artistEditor.getByRole("button", { name: "上传静态封面" })).toBeFocused();
+  await expect(artistEditor.getByLabel("是否生成封面")).toHaveValue("true");
+  await artistEditor.getByRole("button", { name: "保存风格模板" }).click();
+  await expect(artistEditor).toHaveCount(0);
+  expect(artistSaves[0].defaults.coverAssetId).toBeUndefined();
+  expect(artistSaves[0].defaults.generateCover).toBe(true);
   await platform.selectOption(qishui.provider);
   await accountList.getByRole("button", { name: qishui.name, exact: true }).click();
   await expect(page.getByRole("region", { name: "艺人信息", exact: true })).toHaveCount(0);
@@ -432,6 +489,7 @@ test("Qishui lists style names and edits or creates templates in a right-side di
   await expect(page.getByText("汽水原有艺人", { exact: true })).toHaveCount(0);
   await expect(promptPanel.getByRole("heading", { name: "风格模版", exact: true })).toBeVisible();
   await expect(promptPanel.getByRole("combobox")).toHaveCount(0);
+  await expect.poll(() => promptPanel.locator(".publication-cover-avatar img").evaluate(image => image.naturalWidth)).toBe(512);
   const edit = promptPanel.getByRole("button", { name: "编辑 原有模版", exact: true });
   await edit.click();
   const editor = page.getByRole("dialog", { name: "编辑风格模版" });
@@ -440,6 +498,7 @@ test("Qishui lists style names and edits or creates templates in a right-side di
   expect(bounds.x).toBeGreaterThan(0);
   expect(Math.abs(bounds.x + bounds.width - page.viewportSize().width)).toBeLessThanOrEqual(1);
   const region = editor.getByRole("combobox", { name: "发行范围", exact: true });
+  await expect(editor.getByRole("img", { name: "静态封面预览" })).toBeVisible();
   await region.selectOption("mainland");
   await editor.getByRole("button", { name: "保存模版" }).click();
   await expect(editor).toHaveCount(0);
@@ -447,14 +506,46 @@ test("Qishui lists style names and edits or creates templates in a right-side di
   const add = promptPanel.getByRole("button", { name: "新增模版", exact: true });
   await add.click();
   const creator = page.getByRole("dialog", { name: "新增风格模版" });
+  const pickCover = async (label, name, buffer) => {
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), creator.getByRole("button", { name: label }).click()]);
+    await chooser.setFiles({ name, mimeType: "image/png", buffer });
+  };
+  expect((await creator.getByRole("button", { name: "上传静态封面" }).boundingBox()).y)
+    .toBeLessThan((await creator.getByLabel("模版名称").boundingBox()).y);
   await creator.getByLabel("模版名称").fill("新的风格");
+  await creator.getByLabel("封面分辨率").fill("512 × 512");
+  await pickCover("上传静态封面", "横幅.png", landscape);
+  const preview = creator.getByRole("img", { name: "静态封面预览" });
+  await expect.poll(async () => {
+    const bounds = await preview.boundingBox();
+    return bounds.width / bounds.height;
+  }).toBeCloseTo(2, 1);
+  await creator.getByRole("button", { name: "保存模版" }).click();
+  await expect(creator.getByRole("alert")).toContainText("封面须为 512 × 512");
+  await creator.getByRole("button", { name: "删除静态封面" }).click();
+  await expect(preview).toHaveCount(0);
+  await pickCover("上传静态封面", "方形封面.png", square);
+  await creator.getByRole("button", { name: "保存模版" }).click();
+  await expect(creator.getByRole("alert")).toContainText("封面上传未完成");
+  await expect(creator.getByRole("button", { name: "删除静态封面" })).toBeEnabled();
+  await pickCover("更换静态封面", "方形封面.png", square);
   await creator.getByRole("button", { name: "保存模版" }).click();
   await expect(creator).toHaveCount(0);
   await expect(promptPanel.getByText("新的风格", { exact: true })).toBeVisible();
+  const newRow = promptPanel.getByRole("listitem").filter({ hasText: "新的风格" });
+  await expect.poll(() => newRow.locator(".publication-cover-avatar img").evaluate(image => image.naturalWidth)).toBe(512);
+  expect(templates.get(qishui.id)[1].cover).toEqual({ assetId: uploadedId, resolution: 512 });
   await accountList.getByRole("button", { name: otherQishui.name, exact: true }).click();
   await expect(promptPanel.getByText("暂无风格模版")).toBeVisible();
   await accountList.getByRole("button", { name: qishui.name, exact: true }).click();
   await edit.click();
   await expect(region).toHaveValue("mainland");
+  await editor.getByRole("button", { name: "删除静态封面" }).click();
+  await editor.getByRole("button", { name: "保存模版" }).click();
+  await expect(editor).toHaveCount(0);
+  expect(templates.get(qishui.id)[0].cover).toBeUndefined();
+  await edit.click();
+  await expect(editor.getByRole("button", { name: "上传静态封面" })).toBeVisible();
+  await expect(editor.getByRole("img", { name: "静态封面预览" })).toHaveCount(0);
   expect(styleRequests).not.toContain(miaoxiang.id);
 });

@@ -10,6 +10,7 @@ const screenshotReasons: Record<string, string> = {
   "page-navigated": "截图期间页面切换",
   "capture-timeout": "截图超时",
   "capture-unreadable": "页面截图不可读取",
+  "diagnostics-unavailable": "失败截图保存失败",
 };
 
 export default function AutomationScreenshotButton({ screenshotId, screenshotReason }: {
@@ -65,4 +66,19 @@ export function automationStageFailure(failures: AutomationFailure[] | undefined
 export function AutomationFailureScreenshot({ failure }: { failure?: AutomationFailure }) {
   return failure ? <AutomationScreenshotButton key={failure.id} screenshotId={failure.hasScreenshot ? failure.id : undefined}
     screenshotReason={failure.screenshotReason} /> : null;
+}
+
+export function AutomationStageScreenshot({ stage, result, failure }: {
+  stage: Pick<StageEvidence, "state">;
+  result?: { screenshotId?: unknown; screenshotReason?: unknown };
+  failure?: AutomationFailure;
+}) {
+  if (!failedAutomationStage(stage)) return null;
+  if (typeof result?.screenshotId === "string" && result.screenshotId)
+    return <AutomationScreenshotButton key={result.screenshotId} screenshotId={result.screenshotId} />;
+  if (failure?.hasScreenshot) return <AutomationFailureScreenshot failure={failure} />;
+  if (typeof result?.screenshotReason === "string")
+    return <AutomationScreenshotButton screenshotReason={result.screenshotReason} />;
+  if (failure) return <AutomationFailureScreenshot failure={failure} />;
+  return <small className="muted">未记录失败截图</small>;
 }

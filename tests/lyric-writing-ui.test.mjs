@@ -211,21 +211,23 @@ test("inspiration mode follows platform, account and artist, then shows names an
   const account = page.getByLabel("发布账号", { exact: true });
   const artist = page.getByLabel("艺人信息", { exact: true });
   const details = page.getByRole("region", { name: "艺人资料", exact: true });
+  const styleTemplate = page.getByLabel("风格模板", { exact: true });
+  const styleDetails = page.getByRole("region", { name: "风格模板", exact: true });
   await expect(account).toBeDisabled();
   await expect(artist).toBeDisabled();
   await platform.selectOption("fanqie");
   await expect(account.getByRole("option", { name: "腾讯账号", exact: true })).toHaveCount(0);
   await account.selectOption("susu");
-  await expect(artist.getByRole("option", { name: "别人的艺人", exact: true })).toHaveCount(0);
-  await artist.selectOption("susu-artist");
+  await expect(styleTemplate.getByRole("option", { name: "别人的艺人", exact: true })).toHaveCount(0);
+  await styleTemplate.selectOption("susu-artist");
   for (const value of ["从晚班回家的人", "轻民谣", "叙事模板", "词作者", "独家签约"])
-    await expect(details.getByText(value, { exact: true })).toBeVisible();
+    await expect(styleDetails.getByText(value, { exact: true })).toBeVisible();
   const consent = page.getByRole("checkbox", { name: /同意发送创作资料/ });
   await consent.check();
   await account.selectOption("other");
-  await expect(artist).toHaveValue("");
-  await expect(artist.getByRole("option", { name: "檐音", exact: true })).toHaveCount(0);
-  await expect(details).toHaveCount(0);
+  await expect(styleTemplate).toHaveValue("");
+  await expect(styleTemplate.getByRole("option", { name: "檐音", exact: true })).toHaveCount(0);
+  await expect(styleDetails).toHaveCount(0);
   await expect(consent).not.toBeChecked();
 
   await platform.selectOption("qqmusic");
@@ -237,7 +239,7 @@ test("inspiration mode follows platform, account and artist, then shows names an
     await expect(details.getByText(value, { exact: true })).toBeVisible();
   await platform.selectOption("fanqie");
   await account.selectOption("susu");
-  await artist.selectOption("susu-artist");
+  await styleTemplate.selectOption("susu-artist");
   const generate = page.getByRole("button", { name: "开始创作", exact: true });
   await expect(generate).toBeDisabled();
   await consent.check();

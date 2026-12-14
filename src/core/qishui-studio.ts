@@ -5,10 +5,11 @@ import { workflowOutputText } from "../shared/plan-workflow-fields";
 import { QishuiReleaseFailureSchema, QishuiStudioCheckpointSchema, QishuiStudioSettingsSchema, QishuiStyleInputSchema, qishuiProjectIdFromUrl,
   type QishuiReleaseFailure, type QishuiStudioRun, type QishuiStudioReleaseSource, type QishuiStyleTemplate } from "../shared/qishui";
 import type { Repository } from "./database";
+import { assertPublicationCoverAsset } from "./publication-cover";
 
 const settingsKey = (accountId: string) => "qishui-studio:" + accountId;
 const stylesKey = (accountId: string) => "qishui-studio-styles:" + accountId;
-type StoredStyles = { defaultName?: string; templates: QishuiStyleTemplate[] };
+type StoredStyles = { defaultName?: string; defaultCover?: QishuiStyleTemplate["cover"]; templates: QishuiStyleTemplate[] };
 
 function requireAccount(repo: Repository, accountId: string) {
   const account = repo.maybe("accounts", accountId);
@@ -38,14 +39,15 @@ function readStyles(repo: Repository, accountId: string): StoredStyles {
 
 export function listQishuiStyles(repo: Repository, accountId: string): QishuiStyleTemplate[] {
   const settings = qishuiStudioSettings(repo, accountId);
-  const { defaultName, templates } = readStyles(repo, accountId);
+  const { defaultName, defaultCover, templates } = readStyles(repo, accountId);
   if (!settings) return templates;
   const name = defaultName ?? (settings.promptTemplateId && repo.maybe("promptTemplates", settings.promptTemplateId)?.name);
-  return [{ id: accountId, name: name || "默认风格模版", isDefault: true, settings }, ...templates];
+  return [{ id: accountId, name: name || "默认风格模版", isDefault: true, settings,
+    ...(defaultCover ? { cover: defaultCover } : {}) }, ...templates];
 }
 
 export function saveQishuiStyle(repo: Repository, raw: unknown): QishuiStyleTemplate {
-  const { name, templateId, ...settings } = QishuiStyleInputSchema.parse(raw);
+  const { name, templateId, cover, ...settings } = QishuiStyleInputSchema.parse(raw);
   const { accountId, promptTemplateId } = settings;
   return repo.transaction(() => {
     const styles = listQishuiStyles(repo, accountId);
@@ -55,11 +57,15 @@ export function saveQishuiStyle(repo: Repository, raw: unknown): QishuiStyleTemp
       throw Error("QISHUI_STYLE_NAME_DUPLICATE");
     if (promptTemplateId && !repo.maybe("promptTemplates", promptTemplateId)) throw Error("QISHUI_PROMPT_REQUIRED");
     const isDefault = previous?.isDefault ?? styles.length === 0;
-    const saved = { id: previous?.id ?? (isDefault ? accountId : randomUUID()), name, isDefault, settings };
+    if (cover) assertPublicationCoverAsset(repo, cover.assetId, cover.resolution);
+    const savedCover = cover === null ? undefined : cover ?? previous?.cover;
+    const saved = { id: previous?.id ?? (isDefault ? accountId : randomUUID()), name, isDefault, settings,
+      ...(savedCover ? { cover: savedCover } : {}) };
     const stored = readStyles(repo, accountId);
     if (isDefault) {
       saveQishuiStudioSettings(repo, settings);
       stored.defaultName = name;
+      stored.defaultCover = savedCover;
     } else {
       stored.templates = previous ? stored.templates.map(style => style.id === saved.id ? saved : style) : [...stored.templates, saved];
     }

@@ -8,7 +8,7 @@ import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 const origin = "http://127.0.0.1/";
 const accountA = { id: "945b2b6b-7e79-4089-bac7-50b4c976f703", name: "咪咕甲", provider: "migu" };
 const accountB = { id: "a0c2707a-8176-4d3a-98ad-f2ca832560aa", name: "咪咕乙", provider: "migu" };
-const template = { id: "template-b", name: "乙发布模板", accountId: accountB.id, batchLimit: 10 };
+const template = { id: "template-b", name: "乙风格模板", accountId: accountB.id, batchLimit: 10 };
 const folder = "E:\\fixture\\migu";
 const project = path.resolve(import.meta.dirname, "..");
 const bundle = build({
@@ -201,7 +201,7 @@ test("Migu publication confirms the existing batch and opens the failed account 
     }
     return fail("UNEXPECTED");
   });
-  const select = page.getByRole("combobox", { name: /发布模板/ });
+  const select = page.getByRole("combobox", { name: /风格模板/ });
   const scan = page.getByRole("button", { name: "扫描上传目录" });
   const confirm = page.getByRole("button", { name: "确认发布账号" });
   const stop = page.getByRole("button", { name: "停止发布" });

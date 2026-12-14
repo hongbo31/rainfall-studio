@@ -3,7 +3,7 @@ import type { PublicationPlanProgress, PublicationPlanStage } from "../../shared
 import { names, useStudio } from "../context";
 import { musicAssetProgressLabel, needsOutcomeCheck, noStageReason, planExecutionMessage, planStageLabels, planStageStatus,
   showsStageDiagnostics, textProviderCreditsRequired } from "../plan-execution-labels";
-import { AutomationFailureScreenshot, automationStageFailure, failedAutomationStage, useAutomationRunFailures } from "./AutomationScreenshotButton";
+import { AutomationStageScreenshot, automationStageFailure, failedAutomationStage, useAutomationRunFailures } from "./AutomationScreenshotButton";
 
 const planStates: Record<PublicationPlanProgress["state"], string> = {
   pending: "未执行", queued: "排队中", running: "执行中", waiting: "等待中", blocked: "待处理",
@@ -101,7 +101,7 @@ function PublicationTaskPlanCard({ plan, formatIssue, openPlan, action }: Omit<P
                   <small>本地记录更新 {step.updatedAt && Number.isFinite(Date.parse(step.updatedAt))
                     ? <time dateTime={step.updatedAt} title="北京时间">{stageTime.format(new Date(step.updatedAt))}</time> : "未记录"}</small>
                   <small>{step.stage === "publication" ? "投稿 ID" : "外部任务 ID"} {step.externalIdHint ?? "未记录"}</small>
-                  <AutomationFailureScreenshot failure={failure} />
+                  <AutomationStageScreenshot stage={step} result={step} failure={failure} />
                 </li>;
               })}
             </ul>}

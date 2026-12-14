@@ -19,6 +19,7 @@ const { outputFiles } = await build({
     export { ffprobe } from './src/core/assets';
     export { uploadPublicationCoverChunk, publicationCoverFile, verifyPublicationCover } from './src/core/publication-cover';
     export { saveMiguTemplate, listMiguTemplates } from './src/core/migu-templates';
+    export { saveQishuiStyle, listQishuiStyles, qishuiStudioSettings } from './src/core/qishui-studio';
     export { archiveQishuiStudioExport, saveQishuiStudioStaticCover, setDownloadDirectory } from './src/core/download-archive';
   ` },
   bundle: true, write: false, platform: "node", packages: "external", format: "cjs",
@@ -27,7 +28,8 @@ const mod = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(mod, mod.exports,
   createRequire(import.meta.url), path.join(toolRoot, "build"));
 const { Repository, ffprobe, archiveQishuiStudioExport, uploadPublicationCoverChunk, publicationCoverFile, verifyPublicationCover,
-  saveMiguTemplate, listMiguTemplates, saveQishuiStudioStaticCover, setDownloadDirectory } = mod.exports;
+  saveMiguTemplate, listMiguTemplates, saveQishuiStyle, listQishuiStyles, qishuiStudioSettings,
+  saveQishuiStudioStaticCover, setDownloadDirectory } = mod.exports;
 
 function fixture(t) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "rainfall-static-cover-")));
@@ -62,6 +64,18 @@ test("static cover upload stores a verified image asset across multiple browser-
   assert.equal(template.generateCover, false);
   const qishuiId = randomUUID(), requestId = randomUUID();
   repo.save("accounts", { id: qishuiId, provider: "qishui", name: "汽水账号" });
+  const settings = { accountId: qishuiId, promptTemplateId: null, songType: "instrumental", region: "global",
+    artistLink: "none", voice: "female" };
+  const styleCover = { assetId: result.assetId, resolution: 512 };
+  const defaultStyle = saveQishuiStyle(repo, { ...settings, name: "带封面风格", cover: styleCover });
+  assert.equal(defaultStyle.isDefault, true);
+  saveQishuiStyle(repo, { ...settings, name: "已改名", templateId: defaultStyle.id });
+  const namedStyle = saveQishuiStyle(repo, { ...settings, name: "第二个风格", cover: styleCover });
+  assert.equal(namedStyle.isDefault, false);
+  assert.deepEqual(listQishuiStyles(repo, qishuiId).map(style => style.cover), [styleCover, styleCover]);
+  assert.deepEqual(qishuiStudioSettings(repo, qishuiId), settings);
+  assert.throws(() => saveQishuiStyle(repo, { ...settings, name: "尺寸不匹配", cover: { ...styleCover, resolution: 1024 } }),
+    /PUBLICATION_COVER_RESOLUTION/u);
   repo.save("settings", { id: `qishui-studio-run:${qishuiId}:${requestId}`, value: {
     accountId: qishuiId, requestId, phase: "generated", title: "静态封面测试", candidateId: "123_1",
     publication: { platform: "migu", accountId, templateId: template.id }, promptTemplateId: null,
@@ -81,6 +95,14 @@ test("static cover upload stores a verified image asset across multiple browser-
   assert.deepEqual(await saveQishuiStudioStaticCover(studio, input), covers);
   assert.throws(() => saveMiguTemplate(repo, { ...fields, templateId: template.id, expectedRevision: template.revision,
     coverResolution: 1024 }), /PUBLICATION_COVER_RESOLUTION/u);
+  for (const style of listQishuiStyles(repo, qishuiId)) {
+    saveQishuiStyle(repo, { ...settings, name: style.name, templateId: style.id, cover: null });
+  }
+  assert.deepEqual(listQishuiStyles(repo, qishuiId).map(style => style.cover), [undefined, undefined]);
+  saveMiguTemplate(repo, { ...fields, templateId: template.id, expectedRevision: template.revision,
+    coverAssetId: null, generateCover: true });
+  assert.equal(listMiguTemplates(repo, { accountId })[0].coverAssetId, null);
+  assert.deepEqual(await publicationCoverFile(studio, result.assetId, 512), bytes);
 });
 
 test("legacy templates keep image generation and malformed static covers are rejected", async t => {

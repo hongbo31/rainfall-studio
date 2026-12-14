@@ -15,6 +15,7 @@ import { useQishuiStyles } from "../use-qishui-styles";
 import type { LocalArtist } from "./LocalArtistCreator";
 import { useImageCredential } from "../image-credential";
 import { downloadArchiveErrors } from "../../shared/download-archive";
+import { AutomationStageScreenshot } from "./AutomationScreenshotButton";
 
 const errors: Record<string, string> = {
   ...qishuiStudioCreationErrors,
@@ -119,13 +120,14 @@ function AiNamedEntries({ label, entries, max, onChange }: {
 }
 
 export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode = "generate", requestScope,
-  releaseAccountId, onReleaseAccountChange, savedFailure, onBusy }: {
+  releaseAccountId, onReleaseAccountChange, savedFailure, showFailureScreenshot = true, onBusy }: {
   accountId?: string;
   mode?: "generate" | "release";
   requestScope?: string;
   releaseAccountId?: string;
   onReleaseAccountChange?: (accountId: string) => void;
-  savedFailure?: Pick<QishuiStudioRun, "step" | "reason" | "title" | "screenshotId">;
+  savedFailure?: Pick<QishuiStudioRun, "step" | "reason" | "title" | "screenshotId" | "screenshotReason">;
+  showFailureScreenshot?: boolean;
   onBusy: (busy: boolean) => void;
 }) {
   const request = useStudioRequest();
@@ -501,8 +503,7 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
             <p>{steps[failure.step] ?? failure.step} · {errors[failure.reason] ?? failure.reason}</p>
             <div className="button-row">
               <button type="button" disabled={busy || active} onClick={() => fillReleaseFailure(failure)}>填入参数</button>
-              {failure.screenshotId && <button type="button" disabled={busy}
-                onClick={() => void invoke(() => request("automation.screenshot.open", { id: failure.screenshotId }))}>查看失败截图</button>}
+              <AutomationStageScreenshot stage={{ state: "failed" }} result={failure} />
             </div>
           </li>)}
         </ul>}
@@ -533,10 +534,10 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
             <option value="">{!publicationPlatform ? "请先选择发布平台" : publicationAccounts.length ? "选择发布账号" : "暂无该平台账号"}</option>
             {publicationAccounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
           </select></label>
-          {publicationPlatform === "migu" && publicationAccountId && <label>咪咕发布模板<select aria-label="咪咕发布模板"
+          {publicationPlatform === "migu" && publicationAccountId && <label>咪咕风格模板<select aria-label="咪咕风格模板"
             value={miguTemplate?.id ?? ""} disabled={miguTemplates.loading || !!miguTemplates.error}
             onChange={event => setTemplateChoice(event.target.value)}>
-            <option value="">{miguTemplates.loading ? "正在读取模板…" : "选择发布模板"}</option>
+            <option value="">{miguTemplates.loading ? "正在读取模板…" : "选择风格模板"}</option>
             {(miguTemplates.value ?? []).map(template => <option key={template.id} value={template.id}>{template.name}</option>)}
           </select></label>}
           {publicationPlatform === "qishui" && publicationAccountId && <label>汽水风格模板<select aria-label="汽水风格模板"
@@ -545,14 +546,14 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
             <option value="">{qishuiStyles.loading ? "正在读取模板…" : "选择风格模板"}</option>
             {(qishuiStyles.value ?? []).map(template => <option key={template.id} value={template.id}>{template.name}</option>)}
           </select></label>}
-          {publicationPlatform === "fanqie" && publicationAccountId && <label>番茄艺人配置<select aria-label="番茄艺人配置"
+          {publicationPlatform === "fanqie" && publicationAccountId && <label>番茄风格模板<select aria-label="番茄风格模板"
             value={fanqieArtist?.id ?? ""} onChange={event => setTemplateChoice(event.target.value)}>
-            <option value="">{artists.length ? "选择艺人配置" : "该账号暂无艺人配置"}</option>
+            <option value="">{artists.length ? "选择风格模板" : "该账号暂无风格模板"}</option>
             {artists.map(artist => <option key={artist.id} value={artist.id}>{artist.profile?.singer || artist.name}</option>)}
           </select></label>}
           {["migu", "fanqie"].includes(publicationPlatform) && !generatesCover && !!platformTemplateReady &&
-            (staticCoverAssetId ? <p role="status">使用发布模板中的封面</p>
-              : <p role="alert">请先在发布模板中上传封面。</p>)}
+            (staticCoverAssetId ? <p role="status">使用风格模板中的封面</p>
+              : <p role="alert">请先在风格模板中上传封面。</p>)}
           {["migu", "fanqie"].includes(publicationPlatform) && generatesCover && <>
             <label>封面图像服务<select aria-label="封面图像服务" value={imageProviderId} onChange={event => {
               setImageProviderChoice(event.target.value); setImageChannelChoice(""); setImageModelChoice("");
@@ -573,9 +574,9 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
               {imageCredential.error ?? "请先在配置中心保存所选图像服务的 API Key。"}
             </p>}
           </>}
-          {publicationPlatform === "migu" && !!miguTemplates.error && <p role="alert">读取咪咕发布模板失败，请重试或检查账号配置。</p>}
+          {publicationPlatform === "migu" && !!miguTemplates.error && <p role="alert">读取咪咕风格模板失败，请重试或检查账号配置。</p>}
           {publicationPlatform === "qishui" && !!qishuiStyles.error && <p role="alert">读取汽水风格模板失败，请重试或检查账号配置。</p>}
-          {publicationPlatform === "migu" && !!miguTemplates.error && <button type="button" onClick={() => void miguTemplates.refresh()}>重试读取咪咕模板</button>}
+          {publicationPlatform === "migu" && !!miguTemplates.error && <button type="button" onClick={() => void miguTemplates.refresh()}>重试读取咪咕风格模板</button>}
           {publicationPlatform === "qishui" && !!qishuiStyles.error && <button type="button" onClick={() => void qishuiStyles.refresh()}>重试读取汽水模板</button>}
         </fieldset>
         {!!platformTemplateReady && <details className="qishui-studio-template" open>
@@ -734,8 +735,7 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
         <button type="button" disabled={busy} onClick={() => runCommand("qishui.studio.openRun")}>查看官网窗口</button>
         {!requestScope && active && !["submitting-release", "waiting-review"].includes(run.step) &&
           <button type="button" disabled={busy} onClick={() => runCommand("qishui.studio.stop")}>停止后续操作</button>}
-        {run.screenshotId && <button type="button" disabled={busy}
-          onClick={() => void invoke(() => request("automation.screenshot.open", { id: run.screenshotId }))}>查看失败截图</button>}
+        {showFailureScreenshot && <AutomationStageScreenshot stage={run} result={run} />}
       </div>
     </section>}
     {error && <p role="alert">{error}</p>}

@@ -9,7 +9,7 @@ import { markBrowserStage, recordBrowserStep, traceBrowserOperation, withBrowser
 import { navigatePlatformPage } from "./browser-navigation";
 import { openRelatedBrowserWindow } from "./background-page";
 import { markQishuiStudioPage, setQishuiWindowMode } from "./qishui-browser-window";
-import { QishuiAiConversationUrlSchema, QishuiProjectUrlSchema, QishuiStudioJumpUrlSchema, qishuiAiStudioUrl, qishuiCanvasRetryReasons, qishuiCreateUrl, qishuiGenerationRetryableRejection,
+import { QishuiAiConversationUrlSchema, QishuiProjectUrlSchema, QishuiStudioJumpUrlSchema, qishuiAiStudioUrl, qishuiCreateUrl, qishuiGenerationRetryableRejection, qishuiGenerationRetryableTimeout,
   qishuiOrigin, qishuiProjectIdFromUrl, qishuiReleaseRetryableCutoff } from "../shared/qishui";
 import { exportQishuiAiSong, generateQishuiAiSongs, openQishuiAiReleaseEntry, openQishuiProjectReleaseLink,
   type QishuiAiSongCandidate } from "./qishui-ai-song-page";
@@ -27,6 +27,7 @@ type Task = {
   dispatched: boolean;
   authorizing: boolean;
   generationMode?: QishuiStudioInput["writingMode"];
+  timeoutScreenshot?: Awaited<ReturnType<typeof captureAutomationFailure>>;
   finishedWithEditor?: true;
   planRunId?: string;
   windowMode?: AutomationBrowserMode;
@@ -123,7 +124,8 @@ export class QishuiStudio {
         task.guard();
         if (!task.page || task.page.isClosed()) throw Error("QISHUI_RELEASE_PAGE_UNVERIFIED");
       } catch {
-        task.view = { ...task.view, state: "unknown", terms: undefined, reason: "QISHUI_RELEASE_PAGE_UNVERIFIED" };
+        task.view = { ...task.view, state: "unknown", terms: undefined, reason: "QISHUI_RELEASE_PAGE_UNVERIFIED",
+          screenshotReason: !task.page || task.page.isClosed() ? "no-page" : undefined };
       }
     }
     return task.view;
@@ -294,7 +296,19 @@ export class QishuiStudio {
           // An earlier batch completing can rerender and reset the shared composer.
           await prepareQishuiCreation(page, input, settings, task.guard);
           this.progress(task, "generating");
-        }, classicInstrumental, () => { task.generationMode = undefined; });
+        }, classicInstrumental, () => { task.generationMode = undefined; }, {
+          refreshAfterTimeout: task.planRunId ? async () => {
+            task.timeoutScreenshot = await captureAutomationFailure(this.root, "qishui", task.view.step,
+              page, "QISHUI_GENERATION_TIMEOUT", task.view.requestId);
+            try {
+              await this.refreshGenerationPage(task, "rechecking-generation-timeout");
+            } catch (error) {
+              task.guard();
+              if (error instanceof Error && error.message === "QISHUI_STUDIO_STOPPED") throw error;
+              throw Error("QISHUI_GENERATION_TIMEOUT_RECHECK_FAILED", { cause: error });
+            }
+          } : undefined,
+        });
       studioGuard();
       if (!Array.isArray(generated)) throw Error("QISHUI_GENERATION_AMBIGUOUS");
       task.generationMode = undefined;
@@ -624,7 +638,7 @@ export class QishuiStudio {
           } else if (!entry.isClosed()) await entry.close();
         }
         const terms = await prepareQishuiAuthorization(release, title, task.settings, task.guard,
-          step => this.progress(task, step), false, task.releaseLyrics);
+          step => this.progress(task, step), !!task.planRunId, task.releaseLyrics);
         task.view = { ...task.view, state: "authorization", step: "reviewing-authorization", terms };
         if (plan?.releaseSource || options.confirmAuthorization === true) this.authorize(task.settings.accountId, requestId);
       } catch (error) {
@@ -834,6 +848,21 @@ export class QishuiStudio {
     task.view = { ...task.view, state: "stopped", terms: undefined };
   }
 
+  private async refreshGenerationPage(task: Task, step: string) {
+    await task.checkPlan?.();
+    this.progress(task, step);
+    const page = task.pages.studio;
+    if (!page || page.isClosed()) throw Error("QISHUI_WINDOW_REQUIRED");
+    const original = new URL(page.url());
+    if (original.origin !== qishuiOrigin || !/^\/studio(?:\/|$)/u.test(original.pathname))
+      throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+    const response = await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
+    task.guard();
+    const current = new URL(page.url());
+    if (!response?.ok() || current.origin !== original.origin || current.pathname !== original.pathname)
+      throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+  }
+
   private async fail(task: Task, error: unknown) {
     if (task.stopped) {
       this.stopped(task);
@@ -845,24 +874,15 @@ export class QishuiStudio {
       : task.view.step === "archiving-first" ? "QISHUI_EXPORT_ARCHIVE_FIRST_FAILED"
         : task.view.step === "archiving-second" ? "QISHUI_EXPORT_ARCHIVE_SECOND_FAILED"
           : "QISHUI_STUDIO_CONTROL_CHANGED";
-    const { screenshotId } = await captureAutomationFailure(this.root, "qishui", task.authorizing ? "accept" : task.view.step,
-      task.page, reason, task.view.requestId);
+    const originalTimeout = reason === qishuiGenerationRetryableTimeout || reason === "QISHUI_GENERATION_TIMEOUT_RECHECK_FAILED";
+    const { screenshotId, screenshotReason } = (originalTimeout ? task.timeoutScreenshot : undefined) ??
+      await captureAutomationFailure(this.root, "qishui", task.authorizing ? "accept" : task.view.step,
+        task.page, reason, task.view.requestId);
     let retryReason = reason;
     let refreshed = false;
     if (task.planRunId && reason === qishuiGenerationRetryableRejection) {
       try {
-        await task.checkPlan?.();
-        this.progress(task, "refreshing-after-rejection");
-        const page = task.pages.studio;
-        if (!page || page.isClosed()) throw Error("QISHUI_WINDOW_REQUIRED");
-        const original = new URL(page.url());
-        if (original.origin !== qishuiOrigin || !/^\/studio(?:\/|$)/u.test(original.pathname))
-          throw Error("QISHUI_STUDIO_PAGE_CHANGED");
-        const response = await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
-        task.guard();
-        const current = new URL(page.url());
-        if (!response?.ok() || current.origin !== original.origin || current.pathname !== original.pathname)
-          throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+        await this.refreshGenerationPage(task, "refreshing-after-rejection");
         refreshed = true;
       } catch {
         retryReason = "QISHUI_GENERATION_RETRY_REFRESH_FAILED";
@@ -874,19 +894,19 @@ export class QishuiStudio {
     }
     // Keep the original studio tab for the next canvas attempt. The release
     // page is left available for diagnostics until the run's pages are closed.
-    if (!refreshed && reason !== qishuiReleaseRetryableCutoff) task.pages.studio = undefined;
-    const definitiveRejection = qishuiCanvasRetryReasons.has(reason) ||
+    if (!refreshed && reason !== qishuiReleaseRetryableCutoff && reason !== qishuiGenerationRetryableTimeout) task.pages.studio = undefined;
+    const definitiveRejection = reason === qishuiGenerationRetryableRejection || reason === qishuiReleaseRetryableCutoff ||
       reason === "QISHUI_GENERATION_DESCRIPTION_UNSUPPORTED" || reason === "QISHUI_GENERATION_REJECTED" ||
       reason === "QISHUI_EXPORT_RETRY_EXHAUSTED";
     const archiveFailed = ["archiving-first", "archiving-second"].includes(task.view.step) || reason === "QISHUI_ARCHIVE_LYRICS_REQUIRED";
     const downloadFailed = reason.startsWith("QISHUI_EXPORT_DOWNLOAD_");
     task.view = { ...task.view, state: task.dispatched && !definitiveRejection && !archiveFailed && !downloadFailed ? "unknown" : "failed",
-      terms: undefined, reason: retryReason, screenshotId };
+      terms: undefined, reason: retryReason, screenshotId, screenshotReason };
     if (task.releaseParameters) try {
       task.guard();
       const { requestId, title, step, projectUrl, conversationUrl } = task.view;
       await this.saveReleaseFailure({ ...task.releaseParameters, requestId, title, step, projectUrl, conversationUrl,
-        accountId: task.settings.accountId, releaseLyrics: task.releaseLyrics, reason: retryReason, screenshotId,
+        accountId: task.settings.accountId, releaseLyrics: task.releaseLyrics, reason: retryReason, screenshotId, screenshotReason,
         at: new Date().toISOString() });
     } catch { /* The original run and diagnostic remain visible if history cannot be saved. */ }
   }

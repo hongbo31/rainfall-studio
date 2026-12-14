@@ -65,11 +65,13 @@ export const PlanWorkflowGraphSchema = z.strictObject({
   if (isLocalPublicationWorkflow(graph)) return true;
   if (isQishuiStudioWorkflow(graph)) {
     if (nodes.size !== graph.nodes.length) return false;
-    const textNodes = graph.nodes.filter(id => nodeKind(id) === "text");
+    // Qishui accepts either a text-model node or a dedicated lyric node. Keep
+    // legacy `lyrics` graphs readable after lyric nodes gained their own kind.
+    const upstreamNodes = graph.nodes.filter(id => ["text", "lyrics"].includes(nodeKind(id)));
     const publicationNodes = graph.nodes.filter(id => nodeKind(id) === "publish");
-    if (textNodes.length > 1 || publicationNodes.length > 1 || graph.nodes.length > 3) return false;
+    if (upstreamNodes.length > 1 || publicationNodes.length > 1 || graph.nodes.length > 3) return false;
     const expected: Edge[] = [];
-    if (textNodes[0]) expected.push({ from: textNodes[0], to: qishuiStudioNode });
+    if (upstreamNodes[0]) expected.push({ from: upstreamNodes[0], to: qishuiStudioNode });
     if (publicationNodes[0]) expected.push({ from: qishuiStudioNode, to: publicationNodes[0] });
     return graph.nodes.length === expected.length + 1 && graph.edges.length === expected.length &&
       expected.every(link => graph.edges.some(edge => edge.from === link.from && edge.to === link.to));

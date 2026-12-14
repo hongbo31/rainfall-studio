@@ -406,7 +406,8 @@ export default function PlatformAccounts({
           if (event.key === "Escape" && !saving) setDeleting(undefined);
         }}>
           <h2>删除平台账号</h2>
-          <p>删除「{deleting.name}」？{!["migu", "yourmusic", "miaoxiang", "doubao_web"].includes(deleting.provider) && "关联艺人将转为未关联。"}</p>
+          <p>删除「{deleting.name}」？{!["migu", "yourmusic", "miaoxiang", "doubao_web"].includes(deleting.provider) &&
+            (deleting.provider === "fanqie" ? "关联风格模板将转为未关联。" : "关联艺人将转为未关联。")}</p>
           {error && <p role="alert">{error}</p>}
           <div className="plan-editor-footer">
             <button type="button" autoFocus disabled={saving} onClick={() => { setDeleting(undefined); setError(""); }}>取消</button>

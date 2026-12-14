@@ -1,5 +1,7 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { publicationCoverChunkBytes, publicationCoverMaxBytes } from "../../shared/publication-cover";
+import { studioMediaUrl } from "../browser-studio";
+import "../publication-cover.css";
 
 type Call = (method: string, input: unknown) => Promise<any>;
 
@@ -33,11 +35,64 @@ export async function uploadPublicationCover(call: Call, file: File, resolution:
   return assetId;
 }
 
-export function PublicationCoverPicker({ file, onChange, disabled }: {
-  file: File | null; onChange: (file: File | null) => void; disabled: boolean;
+const coverUrl = (assetId?: string | null) => assetId ? studioMediaUrl(`media://asset/${assetId}`) : undefined;
+
+function CoverImage({ src, alt, fallback, lazy = false }: {
+  src?: string; alt: string; fallback: React.ReactNode; lazy?: boolean;
 }) {
-  return <label>静态封面<input type="file" accept="image/png,image/jpeg,image/webp" disabled={disabled}
-    onChange={event => onChange(event.target.files?.[0] ?? null)} />
-    {file && <small>{file.name}</small>}
-  </label>;
+  const [failedSrc, setFailedSrc] = useState<string>();
+  if (!src || src === failedSrc) return fallback;
+  return <img src={src} alt={alt} loading={lazy ? "lazy" : undefined} onError={() => setFailedSrc(src)} />;
+}
+
+export function PublicationCoverName({ name, assetId, children }: {
+  name: string; assetId?: string | null; children?: React.ReactNode;
+}) {
+  return <div className="publication-cover-name">
+    <span className="publication-cover-avatar" aria-hidden="true">
+      <CoverImage src={coverUrl(assetId)} alt="" lazy fallback={Array.from(name.trim())[0] ?? "♪"} />
+    </span>
+    <div><strong>{name}</strong>{children}</div>
+  </div>;
+}
+
+export function PublicationCoverPicker({ file, assetId, onChange, onRemove, disabled }: {
+  file: File | null; assetId?: string | null; onChange: (file: File) => void; onRemove: () => void; disabled: boolean;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const coverButton = useRef<HTMLButtonElement>(null);
+  const [localPreview, setLocalPreview] = useState<{ file: File; url: string }>();
+  useEffect(() => {
+    if (!file) {
+      setLocalPreview(undefined);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setLocalPreview({ file, url });
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+  const src = file ? localPreview?.file === file ? localPreview.url : undefined : coverUrl(assetId);
+  const hasCover = !!(file || assetId);
+  const uploadLabel = hasCover ? "更换静态封面" : "上传静态封面";
+  return <div className="publication-cover-picker" role="group" aria-label="静态封面">
+    <input ref={input} type="file" aria-label="静态封面" accept="image/png,image/jpeg,image/webp" hidden disabled={disabled}
+      onChange={event => {
+        const selected = event.currentTarget.files?.[0];
+        event.currentTarget.value = "";
+        if (selected) onChange(selected);
+      }} />
+    <button ref={coverButton} type="button" className="publication-cover-preview" aria-label={uploadLabel} title={uploadLabel}
+      disabled={disabled} onClick={() => input.current?.click()}>
+      <CoverImage key={src} src={src} alt="静态封面预览"
+        fallback={<span aria-hidden="true">{hasCover && src ? "预览失败" : "+"}</span>} />
+    </button>
+    <div className="publication-cover-actions">
+      <span>静态封面</span>
+      {file && <small>{file.name}</small>}
+      {hasCover && <button type="button" aria-label="删除静态封面" disabled={disabled} onClick={() => {
+        onRemove();
+        coverButton.current?.focus();
+      }}>删除</button>}
+    </div>
+  </div>;
 }

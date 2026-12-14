@@ -295,8 +295,12 @@ function planProgress(store: CenterStore, { task, run }: PublicationTaskList["ta
       result.reason = localPublicationPlatform(child.snapshot.workflow?.graph) === "migu" ? miguRunDetail(child) : child.reason;
       result.items = (itemsByRun.get(child.id) ?? []).map(item => {
         const stages = new Map<string, PublicationPlanStage>();
-        for (const { id, stage, state, reason, updatedAt, externalTaskId } of attemptsByItem.get(item.id) ?? [])
-          stages.set(stage, { id, stage, state, reason, updatedAt, externalIdHint: maskExternalId(externalTaskId) });
+        for (const { id, stage, state, reason, updatedAt, externalTaskId, result } of attemptsByItem.get(item.id) ?? [])
+          stages.set(stage, {
+            id, stage, state, reason, updatedAt, externalIdHint: maskExternalId(externalTaskId),
+            screenshotId: typeof result?.screenshotId === "string" ? result.screenshotId : undefined,
+            screenshotReason: typeof result?.screenshotReason === "string" ? result.screenshotReason : undefined,
+          });
         for (const { id, platform, accountId, state, reason, updatedAt, externalId } of publicationsByItem.get(item.id) ?? [])
           stages.set(`publish:${platform}:${accountId}`, {
             id, stage: "publication", platform, state, reason, updatedAt, externalIdHint: maskExternalId(externalId),
@@ -387,12 +391,27 @@ function taskService(s: Studio) {
       return run && taskObservedPlanState(run);
     },
     observePlan(id, includeActivities = true) {
-      const run = store.get("run", id);
+      let run = store.get("run", id);
       if (!run) return;
       const local = localPublicationPlatform(run.snapshot.workflow?.graph);
-      const state = taskObservedPlanState(run, local);
-      const items = includeActivities || (!local && (run.state === "blocked" || state !== "completed" && !run.reason))
-        ? store.all("item", { field: "runId", values: [id] }) : [];
+      const qishuiStudio = isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
+      let state = taskObservedPlanState(run, local);
+      const itemScope = { field: "runId" as const, values: [id] };
+      const readItems = includeActivities || (!local && (state === "blocked" || state !== "completed" && !run.reason)) ||
+        (qishuiStudio && state === "waiting");
+      let items = readItems ? store.all("item", itemScope) : [];
+      if (qishuiStudio && state === "waiting" && items.some(item => item.state === "unknown" &&
+          item.reason === "QISHUI_EXPORT_RETRY_UNCONFIRMED")) {
+        const center = s.planCenterService();
+        const next = center.next({ runId: id });
+        if (next?.stage === "music_submit" && next.state === "unknown" && next.reason === "QISHUI_EXPORT_RETRY_UNCONFIRMED") {
+          // Recompute older waiting summaries from the terminal browser attempt before dispatching another plan.
+          center.refreshPublication(id);
+          run = store.get("run", id) ?? run;
+          state = taskObservedPlanState(run, local);
+          items = store.all("item", itemScope);
+        }
+      }
       const activities = includeActivities ? planActivities(store, run, items) : undefined;
       if (local) {
         const detail = local === "migu" ? miguRunDetail(run) : run.reason && (fanqieDownloadIssues[run.reason] ?? run.reason);
@@ -401,7 +420,6 @@ function taskService(s: Studio) {
           activities,
         };
       }
-      const qishuiStudio = isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
       if (qishuiStudio && state === "waiting" && items.some(item => item.reason === "QISHUI_STUDIO_AUTHORIZATION_REQUIRED"))
         return { state: "action_required", detail: "请在本次汽水计划详情确认歌曲授权", activities };
       const publication = state === "blocked" ? readWorkflowPublication(s.repo, id) : undefined;

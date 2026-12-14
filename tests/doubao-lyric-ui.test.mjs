@@ -202,7 +202,7 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
     await editor.getByLabel("名称",{exact:true}).fill("豆包到谱乐");
     await editor.getByRole("combobox",{name:"发布平台",exact:true}).selectOption("fanqie");
     await editor.getByLabel("发布账号",{exact:true}).selectOption(publication);
-    await editor.getByLabel("艺人信息",{exact:true}).selectOption({label:"创作艺人"});
+    await editor.getByLabel("风格模板",{exact:true}).selectOption({label:"创作艺人"});
     const palette=editor.getByRole("group",{name:"流程模块"});
     await palette.getByRole("button",{name:"豆包网页版",exact:true}).click();
     const config=editor.getByRole("group",{name:"豆包网页版节点配置"});
@@ -305,7 +305,7 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
     await fresh.getByLabel("名称",{exact:true}).fill("新建多轮作词");
     await fresh.getByRole("combobox",{name:"发布平台",exact:true}).selectOption("fanqie");
     await fresh.getByLabel("发布账号",{exact:true}).selectOption(publication);
-    await fresh.getByLabel("艺人信息",{exact:true}).selectOption({label:"创作艺人"});
+    await fresh.getByLabel("风格模板",{exact:true}).selectOption({label:"创作艺人"});
     const palette=fresh.getByRole("group",{name:"流程模块"});
     await palette.getByRole("button",{name:"豆包网页版",exact:true}).click();
     await fresh.getByLabel("豆包账号").selectOption(second);

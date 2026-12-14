@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import test from "node:test";
 import { chromium, expect } from "@playwright/test";
@@ -129,12 +130,14 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
   await expect(page.getByLabel("账号平台")).toHaveValue("migu");
   await page.getByRole("button", { name: "打开专属登录窗口" }).click();
   await expect.poll(() => calls.find(row => row.method === "accountSession.open")?.input).toEqual({ accountId: primary.id });
-  await expect(page.getByRole("heading", { name: "咪咕发布模板" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "咪咕风格模板" })).toBeVisible();
   await expect(page.getByRole("heading", { name: /艺人/ })).toHaveCount(0);
 
   await page.getByRole("button", { name: "新增模板" }).click();
-  const editor = page.getByRole("dialog", { name: "新增咪咕发布模板" });
+  const editor = page.getByRole("dialog", { name: "新增咪咕风格模板" });
   await expect(editor.getByLabel("模板名称")).toBeFocused();
+  assert.ok((await editor.getByRole("button", { name: "上传静态封面" }).boundingBox()).y <
+    (await editor.getByLabel("模板名称").boundingBox()).y);
   await page.setViewportSize({ width: 360, height: 640 });
   assert.equal(await editor.evaluate(dialog => dialog.scrollWidth), await editor.evaluate(dialog => dialog.clientWidth));
   await editor.getByLabel("模板名称").fill(draft.name);
@@ -182,16 +185,19 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
 
   const legacyPath = "C:\\fixture\\old-proof.pdf";
   const { copyrightProofMode, coverResolution, ...legacy } = saved;
-  saved = { ...legacy, copyrightProofPath: legacyPath };
+  saved = { ...legacy, copyrightProofPath: legacyPath, coverAssetId: randomUUID(), generateCover: false };
   await page.getByRole("button", { name: secondary.name, exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("读取发布模板失败");
+  await expect(page.getByRole("alert")).toContainText("读取风格模板失败");
   await page.getByRole("button", { name: "重试读取模板" }).click();
-  await expect(page.getByText("暂无发布模板", { exact: true })).toBeVisible();
+  await expect(page.getByText("暂无风格模板", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "编辑模板 国风模板" })).toHaveCount(0);
   await page.getByRole("button", { name: primary.name, exact: true }).click();
   await page.getByRole("button", { name: "编辑模板 国风模板" }).click();
-  const editing = page.getByRole("dialog", { name: "编辑咪咕发布模板" });
+  const editing = page.getByRole("dialog", { name: "编辑咪咕风格模板" });
   await expect(editing.getByLabel("模板名称")).toHaveValue(draft.name);
+  await expect(editing.getByRole("button", { name: "更换静态封面" })).toBeEnabled();
+  await editing.getByRole("button", { name: "删除静态封面" }).click();
+  await expect(editing.getByLabel("是否生成封面")).toHaveValue("true");
   const resolution = editing.getByLabel("封面分辨率");
   await expect(resolution).toHaveValue("1440 × 1440");
   await resolution.fill("1800 × 1600");
@@ -206,16 +212,18 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
   assert.equal(edit.input.copyrightProofMode, "统一发布协议");
   assert.equal(edit.input.batchLimit, 2);
   assert.equal(edit.input.coverResolution, 1800);
+  assert.equal(edit.input.coverAssetId, null);
+  assert.equal(edit.input.generateCover, true);
   assert.equal(Object.hasOwn(edit.input, "copyrightProofPath"), false);
   assert.equal(calls.some(row => row.method === "migu.chooseProof"), false);
   await page.getByRole("button", { name: "编辑模板 国风模板" }).click();
   await expect(editing.getByLabel("封面分辨率")).toHaveValue("1800 × 1800");
   await editing.getByRole("button", { name: "关闭", exact: true }).click();
   await page.getByRole("button", { name: "删除模板 国风模板" }).click();
-  const confirmation = page.getByRole("dialog", { name: "删除发布模板" });
+  const confirmation = page.getByRole("dialog", { name: "删除风格模板" });
   await confirmation.getByRole("button", { name: "确认删除" }).click();
   await expect(confirmation).toBeHidden();
-  await expect(page.getByText("暂无发布模板", { exact: true })).toBeVisible();
+  await expect(page.getByText("暂无风格模板", { exact: true })).toBeVisible();
 });
 
 test("Migu platform management scopes the folder and batch, polls without refreshing the workspace and displays its outcome", async t => {
@@ -253,7 +261,7 @@ test("Migu platform management scopes the folder and batch, polls without refres
   await card.getByRole("button", { name: "执行", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "咪咕音乐 · 目录发布" });
   await expect(dialog.getByLabel("发布账号")).toHaveValue(primary.id);
-  await dialog.getByLabel("发布模板").selectOption(template.id);
+  await dialog.getByLabel("风格模板").selectOption(template.id);
   const limit = dialog.getByLabel("本次上传上限");
   await expect(limit).toHaveValue("9");
   const directory = dialog.getByRole("textbox", { name: "上传目录" });
@@ -364,7 +372,7 @@ test("the plan editor hides the directory platform and preserves saved destinati
   await editor.getByRole("button", { name: "配置咪咕音乐", exact: true }).click();
   const migu = editor.getByRole("group", { name: "咪咕音乐节点配置" });
   await migu.getByLabel("咪咕发布账号").selectOption(primary.id);
-  await migu.getByLabel("发布模板").selectOption(template.id);
+  await migu.getByLabel("风格模板").selectOption(template.id);
   await migu.getByLabel("每批上传上限").fill("2");
   await expect(save).toBeEnabled();
   await save.click();
@@ -392,7 +400,7 @@ test("a new Migu plan connects AI lyrics to Suno and Migu publishing by keyboard
   await editor.getByRole("textbox", { name: "名称", exact: true }).fill("新建苏诺咪咕计划");
   await editor.getByRole("combobox", { name: "发布平台", exact: true }).selectOption("migu");
   await editor.getByRole("combobox", { name: "发布账号", exact: true }).selectOption(primary.id);
-  await editor.getByRole("combobox", { name: "发布模板", exact: true }).selectOption(template.id);
+  await editor.getByRole("combobox", { name: "风格模板", exact: true }).selectOption(template.id);
   const palette = editor.getByRole("group", { name: "流程模块" });
   await palette.getByRole("button", { name: "AI作词", exact: true }).press("Enter");
   await palette.getByRole("button", { name: "苏诺之音", exact: true }).press("Enter");
@@ -432,7 +440,7 @@ test("a primary Migu generation plan uses its publishing account and template wi
   const editor = page.getByRole("dialog", { name: "编辑计划" });
   const save = editor.getByRole("button", { name: "保存计划" });
   const account = editor.getByLabel("发布账号", { exact: true });
-  const select = editor.getByRole("combobox", { name: "发布模板", exact: true });
+  const select = editor.getByRole("combobox", { name: "风格模板", exact: true });
   await expect(select).toHaveValue(template.id);
   await expect(editor.getByLabel("创作艺人", { exact: true })).toHaveCount(0);
   await editor.getByRole("button", { name: "配置AI作词", exact: true }).press("Enter");
@@ -467,7 +475,7 @@ test("a primary Migu generation plan uses its publishing account and template wi
   assert.equal(vocal.outputs.lyrics, true);
 
   await editor.getByRole("combobox", { name: "发布平台", exact: true }).selectOption("fanqie");
-  await expect(editor.getByLabel("艺人信息", { exact: true })).toBeVisible();
+  await expect(editor.getByLabel("风格模板", { exact: true })).toBeVisible();
   await expect(save).toBeDisabled();
 });
 
@@ -503,7 +511,7 @@ for (const mode of ["inspiration", "musician"]) {
     if (mode === "musician") await page.getByRole("button", { name: "按艺人信息", exact: true }).click();
     await page.getByLabel("发布平台", { exact: true }).selectOption("migu");
     const account = page.getByLabel("发布账号", { exact: true });
-    const select = page.getByRole("combobox", { name: "发布模板", exact: true });
+    const select = page.getByRole("combobox", { name: "风格模板", exact: true });
     const consent = page.getByRole("checkbox", { name: /同意发送创作资料/ });
     await account.selectOption(primary.id);
     await select.selectOption(template.id);
@@ -525,7 +533,7 @@ for (const mode of ["inspiration", "musician"]) {
     await expect(submit).toBeDisabled();
     await consent.check();
     await submit.press("Enter");
-    await expect(page.getByRole("alert")).toContainText("发布模板已更新");
+    await expect(page.getByRole("alert")).toContainText("风格模板已更新");
     await expect(consent).not.toBeChecked();
     await expect(submit).toBeDisabled();
     await consent.check();

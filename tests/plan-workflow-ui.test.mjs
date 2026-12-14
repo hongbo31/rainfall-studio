@@ -1248,20 +1248,20 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(palette.getByRole("button", { name: "网易云音乐", exact: true })).toBeDisabled();
   await dialog.getByLabel("名称", { exact: true }).fill("直连发布流程");
   const publishingPlatform = dialog.getByRole("combobox", { name: "发布平台", exact: true });
-  const artistPicker = dialog.getByLabel("艺人信息", { exact: true });
+  const artistPicker = dialog.getByLabel("风格模板", { exact: true });
   await publishingPlatform.selectOption("fanqie");
   await expect(artistPicker).toBeDisabled();
   const publishingAccount = dialog.getByLabel("发布账号", { exact: true });
   await expect(publishingAccount.locator("option")).toHaveText(["选择账号", fanqie.name, otherFanqie.name]);
   await publishingAccount.selectOption(fanqie.id);
-  await expect(artistPicker.locator("option")).toHaveText(["选择艺人", fanqieArtist.name, instrumental.name]);
+  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", fanqieArtist.name, instrumental.name]);
   await artistPicker.selectOption(fanqieArtist.id);
   await expect(dialog.getByText("1440 × 1440", { exact: true })).toBeVisible();
   await expect(dialog.getByText("民谣引擎", { exact: true })).toBeVisible();
   await expect(dialog.getByText("独家签约", { exact: true })).toBeVisible();
   await publishingAccount.selectOption(otherFanqie.id);
   await expect(artistPicker).toHaveValue("");
-  await expect(artistPicker.locator("option")).toHaveText(["选择艺人", otherArtist.name]);
+  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", otherArtist.name]);
   await publishingAccount.selectOption(fanqie.id);
   await artistPicker.selectOption(fanqieArtist.id);
   const missingPublicationInput = dialog.getByRole("status").filter({ hasText: "发布节点需要上游作品" });
@@ -1303,7 +1303,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const generation = dialog.getByRole("group", { name: "谱乐 AI节点配置" });
   await expect(generation.getByLabel("音乐 API")).toHaveCount(0);
   await generation.getByLabel("谱乐 AI 账号").selectOption(account.id);
-  await expect(generation.getByText("艺人资料", { exact: true })).toBeVisible();
+  await expect(generation.getByText("风格模板", { exact: true })).toBeVisible();
   await expect(generation.getByLabel("提供商 / 渠道", { exact: true })).toHaveValue("");
   await generation.getByLabel("提供商 / 渠道", { exact: true }).selectOption("doubao_image");
   await expect(generation.getByLabel("图像模型", { exact: true })).toHaveValue("");
@@ -1315,7 +1315,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await generation.getByLabel("音乐风格", { exact: true }).selectOption("style");
   await generation.getByLabel("歌词", { exact: true }).selectOption("alternateTitle");
   await artistPicker.selectOption(instrumental.id);
-  await expect(generation.getByRole("group", { name: "艺人资料", exact: true })).toContainText("纯音乐");
+  await expect(generation.getByRole("group", { name: "风格模板", exact: true })).toContainText("纯音乐");
   await expect(generation.getByLabel("歌词", { exact: true })).toHaveCount(0);
   await expect(titleMapping.locator("option")).toHaveText(["选择上游字段", "歌名一", "歌名二", "风格描述"]);
   await expect(titleMapping).toHaveValue("alternateTitle");
@@ -1353,16 +1353,16 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(editor.getByRole("combobox", { name: "发布平台", exact: true })).toHaveValue("fanqie");
   await expect(editor.getByLabel("发布账号", { exact: true })).toHaveValue(fanqie.id);
   await expect.poll(() => calls.artistList.at(-1)).toEqual({ accountId: fanqie.id });
-  await expect(editor.getByLabel("艺人信息", { exact: true }).locator("option"))
-    .toHaveText(["选择艺人", fanqieArtist.name, instrumental.name]);
+  await expect(editor.getByLabel("风格模板", { exact: true }).locator("option"))
+    .toHaveText(["选择风格模板", fanqieArtist.name, instrumental.name]);
   await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
   await editor.getByRole("button", { name: "配置谱乐 AI" }).click();
   await expect(editor.getByLabel("歌名", { exact: true })).toHaveValue("alternateTitle");
-  await expect(editor.getByRole("group", { name: "艺人资料", exact: true })).toContainText("纯音乐");
+  await expect(editor.getByRole("group", { name: "风格模板", exact: true })).toContainText("纯音乐");
   await expect(editor.getByLabel("歌词", { exact: true })).toHaveCount(0);
-  await editor.getByLabel("艺人信息", { exact: true }).selectOption(fanqieArtist.id);
+  await editor.getByLabel("风格模板", { exact: true }).selectOption(fanqieArtist.id);
   await expect(editor.getByLabel("歌词", { exact: true })).toHaveValue("alternateTitle");
-  await editor.getByLabel("艺人信息", { exact: true }).selectOption(instrumental.id);
+  await editor.getByLabel("风格模板", { exact: true }).selectOption(instrumental.id);
   await expect(editor.getByLabel("提供商 / 渠道", { exact: true })).toHaveValue("doubao_image");
   await expect(editor.getByLabel("图像模型", { exact: true })).toHaveValue("doubao-seedream-5-0-pro-260628");
   await editor.getByRole("button", { name: "配置汽水音乐" }).click();
@@ -1419,7 +1419,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await canvas.getByRole("button", { name: "苏诺之音输入" }).click();
   await canvas.getByRole("button", { name: "配置苏诺之音" }).click();
   const suno = dialog.getByRole("group", { name: "苏诺之音节点配置" });
-  const inherited = suno.getByRole("group", { name: "艺人资料", exact: true });
+  const inherited = suno.getByRole("group", { name: "风格模板", exact: true });
   for (const field of ["甲歌手", "乙歌手", "清亮", "民谣引擎", "1440 × 1440"]) {
     await expect(inherited.getByText(field, { exact: true })).toBeVisible();
   }
@@ -1469,10 +1469,10 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
 
   await navigation.getByRole("button", { name: "账号管理", exact: true }).click();
   await page.getByRole("button", { name: `编辑 ${instrumental.name}`, exact: true }).click();
-  const artistEditor = page.getByRole("form", { name: `编辑艺人信息 · ${instrumental.name}` });
+  const artistEditor = page.getByRole("form", { name: `编辑风格模板 · ${instrumental.name}` });
   const updatedSinger = "账号管理刚保存的艺人";
   await artistEditor.getByRole("textbox", { name: "A 版歌手", exact: true }).fill(updatedSinger);
-  await artistEditor.getByRole("button", { name: "保存艺人信息", exact: true }).click();
+  await artistEditor.getByRole("button", { name: "保存风格模板", exact: true }).click();
   await expect(artistEditor).toHaveCount(0);
   await planCenter.click();
   await legacyRow.getByRole("button", { name: "详情", exact: true }).click();

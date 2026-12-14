@@ -73,7 +73,7 @@ test("adding Miaoxiang music keeps the selected publication platform and account
   await expect(dialog.getByLabel("妙响发布账号", { exact: true })).toHaveValue("fanqie-selected");
 
   await dialog.getByLabel("名称", { exact: true }).fill("保留番茄发布目标");
-  await dialog.getByLabel("番茄音乐艺人配置", { exact: true }).selectOption(fanqieArtist.id);
+  await dialog.getByLabel("番茄音乐风格模板", { exact: true }).selectOption(fanqieArtist.id);
   await dialog.getByLabel("妙响写歌模式").selectOption("ai");
   await dialog.getByLabel("妙响 AI 灵感创作").fill("测试静态封面的温柔器乐");
   await dialog.getByLabel("歌名一", { exact: true }).fill("第一首");
@@ -88,7 +88,7 @@ test("adding Miaoxiang music keeps the selected publication platform and account
   const editor = page.getByRole("dialog", { name: "编辑计划", exact: true });
   await expect(editor.getByRole("combobox", { name: "发布平台", exact: true })).toHaveValue("fanqie");
   await expect(editor.getByLabel("妙响发布账号", { exact: true })).toHaveValue("fanqie-selected");
-  await expect(editor.getByLabel("番茄音乐艺人配置", { exact: true })).toHaveValue(fanqieArtist.id);
+  await expect(editor.getByLabel("番茄音乐风格模板", { exact: true })).toHaveValue(fanqieArtist.id);
 
   await editor.getByRole("combobox", { name: "发布平台", exact: true }).selectOption("qishui");
   await expect(editor.getByRole("combobox", { name: "发布平台", exact: true })).toHaveValue("qishui");

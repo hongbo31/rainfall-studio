@@ -48,8 +48,8 @@ const errors: Record<string, string> = {
   LYRIC_ARTIST_CHANGED: "所选艺人资料已更新，请核对资料后重新确认。",
   ARTIST_ACCOUNT_MISMATCH: "艺人已不在所选账号下，请重新选择。",
   ACCOUNT_PROVIDER_MISMATCH: "账号已不适用于所选发布平台，请重新选择。",
-  MIGU_TEMPLATE_CHANGED: "咪咕发布模板已更新，请核对模板内容后重新确认。",
-  MIGU_PROMPT_CHANGED: "咪咕模板的提示词引擎已更新，请核对后重新确认。",
+  MIGU_TEMPLATE_CHANGED: "咪咕风格模板已更新，请核对模板内容后重新确认。",
+  MIGU_PROMPT_CHANGED: "咪咕风格模板的提示词引擎已更新，请核对后重新确认。",
   REVISION_CONFLICT: "文本模型配置已更新，请重新选择配置并开始作词。",
   TEXT_PROFILE_OR_PRICE_REQUIRED: "请配置文本模型和计价信息。",
   SQLITE_ERROR: "本地作词任务准备失败，未调用文本 API。请保留执行记录。",
@@ -158,6 +158,8 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
   const scope = inspirationMode ? inspirationScope : musicianScope;
   const { platform, accountId, artistId, templateId } = scope;
   const miguCreation = platform === "migu";
+  const fanqieCreation = platform === "fanqie";
+  const artistLabel = fanqieCreation ? "风格模板" : "艺人信息";
   const qishuiCreation = platform === "qishui";
   const accountCreation = miguCreation || qishuiCreation;
   const accounts: PlatformAccount[] = (data.accounts ?? []).filter((account: PlatformAccount) => platform && accountSupportsTarget(account.provider, platform));
@@ -397,7 +399,7 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
           <form onSubmit={start}>
             <ChoiceButtons label="作词方式" value={mode} onChange={value => { setMode(value as typeof mode); setConsent(false); }}
               choices={[{ value: "inspiration", label: "灵感模式" },
-                { value: "musician", label: musicianScope.platform === "migu" ? "按发布模板"
+                { value: "musician", label: ["migu", "fanqie"].includes(musicianScope.platform) ? "按风格模板"
                   : musicianScope.platform === "qishui" ? "按汽水账号" : "按艺人信息" }]} />
             <div className={inspirationMode || accountCreation ? "lyric-inspiration-selects" : "form-grid"}>
               <label>发布平台<select aria-label="发布平台" value={platform} required={inspirationMode} onChange={event => {
@@ -414,13 +416,14 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
               </select></label>}
               {qishuiCreation ? null : miguCreation ? account && <MiguTemplateSelect query={miguTemplates} value={templateId} disabled={busy}
                 onChange={id => changeScope({ ...scope, templateId: id })} onManage={() => go("platform-accounts", "migu")} />
-                : inspirationMode ? <label>艺人信息<select aria-label="艺人信息" value={artist?.id ?? ""} required disabled={!roster.length}
+                : inspirationMode ? <label>{artistLabel}<select aria-label={artistLabel} value={artist?.id ?? ""} required disabled={!roster.length}
                   onChange={event => changeScope({ ...scope, artistId: event.target.value })}>
-                  <option value="">{!account ? "先选择发布账号" : roster.length ? "选择艺人" : "该账号暂无艺人"}</option>
+                  <option value="">{!account ? "先选择发布账号" : roster.length ? (fanqieCreation ? "选择风格模板" : "选择艺人")
+                    : fanqieCreation ? "该账号暂无风格模板" : "该账号暂无艺人"}</option>
                   {roster.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
                 </select></label>
-                : <label>艺人信息<select aria-label="艺人信息" value={artistId} required onChange={event => changeScope({ ...scope, artistId: event.target.value })}>
-                  <option value="">{artists.length ? "选择默认歌手" : "请先添加艺人信息"}</option>
+                : <label>{artistLabel}<select aria-label={artistLabel} value={artistId} required onChange={event => changeScope({ ...scope, artistId: event.target.value })}>
+                  <option value="">{artists.length ? (fanqieCreation ? "选择风格模板" : "选择默认歌手") : "请先添加" + artistLabel}</option>
                   {artists.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
                 </select></label>}
             </div>
@@ -441,7 +444,7 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
                 </div>}
             </>}
             {miguTemplate && <>
-              <dl className="plan-workflow-fields" aria-label="发布模板资料">
+              <dl className="plan-workflow-fields" aria-label="风格模板资料">
                 {Object.entries(miguCreationFields(miguTemplate, linkedTemplate?.name)).map(([label, value]) =>
                   value && <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
               </dl>
@@ -452,10 +455,10 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
               </div>}
               {promptLibrary.value && !promptLibrary.error && !linkedTemplate && <div className="migu-feedback">
                 <p className="notice" role="alert">模板的提示词引擎已不可用，请更新模板。</p>
-                <button type="button" onClick={() => go("platform-accounts", "migu")}>管理发布模板</button>
+                <button type="button" onClick={() => go("platform-accounts", "migu")}>管理风格模板</button>
               </div>}
             </>}
-            {artist && (inspirationMode ? <LyricInspirationArtist artist={artist} templateName={linkedTemplate?.name} />
+            {artist && (inspirationMode ? <LyricInspirationArtist artist={artist} templateName={linkedTemplate?.name} configurationLabel={fanqieCreation ? artistLabel : undefined} />
               : <div className="form-grid">
                 <label>提示词模板<input readOnly value={linkedTemplate?.name ?? "内置作词提示词"} /></label>
                 <label>创作类型<input readOnly value={instrumental ? "纯音乐" : "带歌词"} /></label>

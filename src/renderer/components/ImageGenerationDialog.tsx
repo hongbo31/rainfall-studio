@@ -96,10 +96,11 @@ export default function ImageGenerationDialog({ provider, onClose }: {
           {publicationPlatforms.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select>
       </label>
-      <label>艺人
-        <select aria-label="艺人" value={artist?.id ?? ""} disabled={!!busy || !artists.length}
+      <label>{platform === "fanqie" ? "风格模板" : "艺人"}
+        <select aria-label={platform === "fanqie" ? "风格模板" : "艺人"} value={artist?.id ?? ""} disabled={!!busy || !artists.length}
           onChange={event => edit(() => setArtistId(event.target.value))}>
-          <option value="">{!platform ? "请先选择发布平台" : artists.length ? "选择艺人" : "该平台暂无已关联艺人"}</option>
+          <option value="">{!platform ? "请先选择发布平台" : artists.length ? (platform === "fanqie" ? "选择风格模板" : "选择艺人")
+            : platform === "fanqie" ? "该平台暂无风格模板" : "该平台暂无已关联艺人"}</option>
           {artists.map(artist => <option key={artist.id} value={artist.id}>
             {artist.name} · {platformAccounts.get(artist.accountId)}
           </option>)}

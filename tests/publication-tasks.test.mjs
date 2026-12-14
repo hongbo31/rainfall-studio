@@ -2074,7 +2074,9 @@ for (const hasReceipt of [true, false]) test(`Suno CN ${hasReceipt ? "with missi
   assert.equal(f.store.all("stage", { field: "runId", values: [run.id] }).length, 1);
 });
 
-test("Qishui Studio task waits for release consent and advances after an unknown receipt", t => {
+for (const preserveWaitingSummary of [false, true]) test(preserveWaitingSummary
+  ? "Qishui Studio task advances after an unknown export retry even with an old waiting summary"
+  : "Qishui Studio task waits for release consent and advances after an unknown receipt", t => {
   const f = planLinkFixture(t);
   const accountId = randomUUID();
   f.repo.save("accounts", { id: accountId, provider: "qishui", name: "汽水账号" });
@@ -2099,14 +2101,21 @@ test("Qishui Studio task waits for release consent and advances after an unknown
   const current = () => f.send("history", { id: task.id })[0];
   assert.equal(current().state, "action_required");
   assert.deepEqual(current().linked.map(link => link.planId), [music.id]);
+  const reason = preserveWaitingSummary ? "QISHUI_EXPORT_RETRY_UNCONFIRMED" : "QISHUI_RELEASE_RECEIPT_UNKNOWN";
+  const screenshotId = randomUUID();
   action("Record", { runId: job.runId, status: {
-    ...status, step: "waiting-review", state: "unknown", reason: "QISHUI_RELEASE_RECEIPT_UNKNOWN",
+    ...status, step: preserveWaitingSummary ? "export-retrying-1" : "waiting-review", state: "unknown", reason, screenshotId,
   } });
+  const attempt = f.store.get("stage", job.attemptId);
+  if (preserveWaitingSummary) f.store.put("run", { ...f.store.get("run", job.runId), state: "waiting" });
   assert.deepEqual(action("Jobs"), []);
   f.tick();
   assert.deepEqual(current().linked.map(link => link.planId), [music.id, next.id]);
-  assert.deepEqual(current().planFailures, [{ planId: music.id, reason: "QISHUI_RELEASE_RECEIPT_UNKNOWN" }]);
-  assert.equal(f.store.all("stage", { field: "runId", values: [job.runId] })[0].externalTaskId, job.input.requestId);
+  assert.deepEqual(current().planFailures, [{ planId: music.id, reason }]);
+  assert.equal(f.store.get("run", job.runId).state, "failed");
+  assert.equal(attempt.externalTaskId, job.input.requestId);
+  assert.equal(attempt.result.screenshotId, screenshotId);
+  assert.deepEqual(f.store.get("stage", job.attemptId), attempt);
 });
 
 test("an exhausted Pule receipt check lets the next plan run while preserving the unknown paid attempt", t => {

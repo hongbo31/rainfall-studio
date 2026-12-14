@@ -1,5 +1,19 @@
 # Rainfall Studio 项目台账
 
+2026-12-14，修复远程合并后妙响旧歌词节点分类变化导致计划/任务中心 `OPERATION_FAILED` 的兼容回归。只读复核 39 个计划和 1,408 条执行记录全部通过，定向 schema 回归 1/1；运行中的 Browser 仍是旧 runtime snapshot，尚未重启或发布。[交接](../../handoff/2026-12-14-plan-qishui-legacy-graph-compatibility.md)
+
+2026-12-14，妙响经典模式和 AI 写歌分轨后增加 10 秒加载等待，再点击编辑器「发布」。E 后台候选 `source-98ade411`。[交接](../../handoff/2026-12-14-qishui-post-split-load-wait.md)
+
+2026-12-14，账号管理将静态封面移至新增与编辑表单顶部，支持点击图标上传、更换或删除并保存。E 后台候选 `source-f841e814`。[交接](../../handoff/2026-12-14-account-cover-editor-controls.md)
+
+2026-12-14，妙响歌曲详情的编辑器和全曲发行入口兼容收藏提示和普通浮层全遮挡。E TypeScript 和后台构建通过，候选 `source-d6ff9c63`。[交接](../../handoff/2026-12-14-qishui-obscured-song-actions.md)
+
+2026-12-14，番茄音乐风格模板列表按关联提示词引擎显示名称，未配置时显示关联状态。C/E 账号管理回归和类型检查通过，Windows 后台候选 `source-17981b04`。[交接](../../handoff/2026-12-14-fanqie-style-template-engine-name.md)
+
+2026-12-14，咪咕发布模板与番茄账号艺人信息统一显示「风格模板」，覆盖账号管理、计划中心及关联入口。C/E TypeScript 和 E 后台构建通过，候选 `source-ef1c6558`。可见客户端验收待做。[交接](../../handoff/2026-12-14-migu-fanqie-style-template-labels.md)
+
+2026-12-14，汽水在等待授权期间识别截断提示，工程、对话和候选入口按计划重跑当前歌曲最多三次。后台候选 `source-98613027`。[交接](../../handoff/2026-12-14-qishui-cutoff-plan-retry.md)
+
 2026-12-14，苏诺之音等待「我的歌曲」列表稳定后识别本轮前两首，新旧浏览器快照差异经无头回放核对。后台候选 `source-92226fdd`。[交接](../../handoff/2026-12-14-suno-song-list-ready.md)
 
 2026-12-14，妙响分轨导出捕获同一弹窗快速返回失败的状态变化，最多补试三次。后台候选 `source-2a895e6d`。[交接](../../handoff/2026-12-14-qishui-export-retry-stage.md)

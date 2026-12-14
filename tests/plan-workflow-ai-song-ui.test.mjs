@@ -186,7 +186,7 @@ test("妙响计划选择静态封面模板时不要求图像 API 凭据", async 
       publication: { platform: "migu", accountId: miguId, templateId: miguTemplateId } } } };
   const page = await setup(t, initial);
   await expect(page.getByLabel("妙响封面图像服务")).toHaveCount(0);
-  await expect(page.getByText("使用发布模板中的封面")).toBeVisible();
+  await expect(page.getByText("使用风格模板中的封面")).toBeVisible();
   await expect(page.getByRole("button", { name: "保存计划" })).toBeEnabled();
   await page.getByRole("button", { name: "保存计划" }).click();
   assert.equal((await page.evaluate(() => window.savedPlan)).workflow.qishuiStudio.coverImage, undefined);

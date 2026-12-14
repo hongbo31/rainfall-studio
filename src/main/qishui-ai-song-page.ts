@@ -7,6 +7,7 @@ import type { Download, Locator, Page } from "playwright-core";
 import type { QishuiAiSongInput, QishuiStudioInput } from "../shared/qishui";
 import { QishuiAiPublishUrlSchema, QishuiProjectUrlSchema, qishuiExportResultTimeoutMs } from "../shared/qishui";
 import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
+import { clickQishuiSongDetailAction } from "./qishui-song-detail-action";
 import { configureQishuiExportDialog, findQishuiExportDialog,
   qishuiExportDialogTimeout as exportFormTimeout } from "./qishui-editor-export-dialog";
 
@@ -33,11 +34,13 @@ type Message = {
 const messageRows = "[data-agent-message-id][class*='assistantMessageRow-']";
 const songCards = "[class*='songCard-']";
 const songCardTitle = "[class*='assetTitle-']";
+const fullSongReleaseName = /^(?:发行|发布)全曲$/u;
 const lyricsCards = "[class*='lyricsCard-']";
 const generationTimeout = 10 * 60_000;
 const editorTimeout = 5 * 60_000;
 const editorControlTimeout = 30_000;
 const splitTimeout = 10 * 60_000;
+const postSplitLoadMs = 10_000;
 
 async function waitUntil(guard: Guard, check: () => Promise<boolean>, timeout: number, error: string) {
   const end = Date.now() + timeout;
@@ -493,7 +496,7 @@ async function openQishuiAiSongDetail(page: Page, candidate: QishuiAiSongCandida
     () => waitUntil(guard, async () => {
       if (await body.count() !== 1 || await footer.count() !== 1) { stable = 0; return false; }
       const detailTitle = body.locator('[class*="songTitle-"]').filter({ visible: true });
-      const release = footer.getByRole("button", { name: "发行全曲", exact: true }).filter({ visible: true });
+      const release = footer.getByRole("button", { name: fullSongReleaseName }).filter({ visible: true });
       const editor = footer.getByRole("button", { name: "编辑器", exact: true }).filter({ visible: true });
       const ready = await detailTitle.count() === 1 && (await detailTitle.innerText()).trim() === candidate.title &&
         await release.count() === 1 && await release.isEnabled() &&
@@ -547,7 +550,7 @@ export async function openQishuiAiReleaseEntry(page: Page, matches: (candidate: 
   if (!selected || !await openQishuiAiSongDetail(page, selected, guard, false, selectedByPair ? savedPair : undefined))
     throw Error("QISHUI_AI_SONG_DETAIL_UNAVAILABLE");
   return page.getByTestId("agent-song-workspace-footer").filter({ visible: true })
-    .getByRole("button", { name: "发行全曲", exact: true }).filter({ visible: true });
+    .getByRole("button", { name: fullSongReleaseName }).filter({ visible: true });
 }
 
 export async function openQishuiAiSongEditor(page: Page, candidate: QishuiAiSongCandidate, guard: Guard,
@@ -555,14 +558,16 @@ export async function openQishuiAiSongEditor(page: Page, candidate: QishuiAiSong
   if (fromDetail) {
     const title = page.getByTestId("agent-song-workspace-body").filter({ visible: true })
       .locator('[class*="songTitle-"]').filter({ visible: true });
-    if (await title.count() !== 1 || (await title.innerText()).trim() !== candidate.title)
-      throw Error("QISHUI_AI_CANDIDATE_IDENTITY_CHANGED");
+    const verifyTarget = async () => {
+      if (await title.count() !== 1 || (await title.innerText()).trim() !== candidate.title)
+        throw Error("QISHUI_AI_CANDIDATE_IDENTITY_CHANGED");
+    };
+    await verifyTarget();
     const footer = page.getByTestId("agent-song-workspace-footer").filter({ visible: true });
     const editor = await uniqueVisible(page, footer.getByRole("button", { name: "编辑器", exact: true }),
       "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE");
-    guard();
-    await traceBrowserOperation("click", "ai-open-current-song-editor", "song-detail-editor", editorTimeout,
-      () => editor.click({ timeout: editorTimeout }));
+    await clickQishuiSongDetailAction(page, editor, guard, editorTimeout,
+      "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE", "ai-open-current-song-editor", { verifyTarget });
   } else {
     const card = await locateQishuiAiSongCard(page, candidate, guard);
     const more = await uniqueVisible(page, card.getByRole("button", { name: "更多操作", exact: true }),
@@ -706,6 +711,17 @@ export async function splitQishuiAiSongTwoTracks(page: Page, guard: Guard, timeo
 }
 
 export async function waitForQishuiEditorPublishButton(page: Page, guard: Guard, code: string) {
+  // The split controls can appear before the generated audio finishes loading.
+  await traceBrowserOperation("wait", "editor-wait-split-audio-load", "split-track-audio", postSplitLoadMs, async () => {
+    const readyAt = performance.now() + postSplitLoadMs;
+    let remaining = postSplitLoadMs;
+    while (remaining > 0) {
+      guard();
+      await delay(Math.min(remaining, 400));
+      remaining = readyAt - performance.now();
+    }
+    guard();
+  });
   const exportButton = page.locator('button[data-audio-control-bar-button-type="export"]').filter({ visible: true });
   const legacy = page.getByRole("button", { name: "发布", exact: true }).filter({ visible: true });
   let readyButton: Locator | undefined;
@@ -738,10 +754,31 @@ export function qishuiEditorExportResult(page: Page) {
 }
 
 const qishuiEditorExportRetryLimit = 3;
+const exportRetryButtonSettleMs = 800;
+const exportRetryResponseTimeoutMs = 30_000;
 
 function qishuiExportRetryButton(scope: Page | Locator) {
   return scope.locator("button").filter({ hasText: /^\s*重试导出\s*$/u })
     .or(scope.getByRole("button", { name: /^(?:重试导出|重试)$/u })).filter({ visible: true });
+}
+
+async function activateQishuiExportRetry(retry: Locator) {
+  const received = await retry.evaluateAll(nodes => {
+    const [button] = nodes;
+    if (nodes.length !== 1 || !(button instanceof HTMLButtonElement) ||
+      button.closest(':disabled, [aria-disabled="true"], [aria-hidden="true"], [inert]')) return false;
+    button.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const { x, y, width, height } = button.getBoundingClientRect();
+    if (!width || !height || !button.contains(document.elementFromPoint(x + width / 2, y + height / 2)))
+      return false;
+    // Activate the verified button itself. A repaint during pointer input can replace it before click is delivered.
+    let clicked = false;
+    const markClick = () => { clicked = true; };
+    button.addEventListener("click", markClick, { capture: true, once: true });
+    try { button.click(); } finally { button.removeEventListener("click", markClick, true); }
+    return clicked;
+  });
+  if (!received) throw Error("QISHUI_EXPORT_RETRY_BUTTON_UNAVAILABLE");
 }
 
 function observeQishuiExportRetry(dialog: Locator, timeout: number) {
@@ -809,7 +846,7 @@ function cssAttribute(value: string) {
 
 export async function waitForQishuiEditorExportReady(page: Page, title: string, guard: Guard,
   options: { submittedAt?: number; beforeExport?: ReadonlySet<string | null>; onProgress?: () => void;
-    timeoutMs?: number; onRetry?: (count: number) => void } = {}) {
+    timeoutMs?: number; retryResponseTimeoutMs?: number; onRetry?: (count: number) => void } = {}) {
   const dialog = qishuiEditorExportResult(page);
   const download = dialog.getByRole("button", { name: "下载作品", exact: true }).filter({ visible: true });
   const titleInResult = dialog.getByTestId("agent-export-result-card").getByText(title.trim(), { exact: true })
@@ -821,7 +858,7 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
   let retryCount = 0;
   let beforeExport = options.beforeExport;
   let progressSeen = false;
-  let retryPending: { failure: Locator; modal: boolean; observation?: ExportRetryObservation } | undefined;
+  let retryPending: { failure: Locator; modal: boolean; responseBy: number; observation?: ExportRetryObservation } | undefined;
   let failureObservedAt: number | undefined;
   await traceBrowserOperation("wait", "editor-await-export-download", "download-work-in-export-dialog", timeoutMs, async () => {
     try {
@@ -834,7 +871,10 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
           const newReply = !retryPending.modal && !modalFailure && beforeExport &&
             await hasNewQishuiExportFailure(page, beforeExport);
           const advanced = modalFailure && await retryPending.observation?.evaluate(state => state?.advanced());
-          if (!newReply && !advanced) return false;
+          if (!newReply && !advanced) {
+            if (Date.now() >= retryPending.responseBy) throw Error("QISHUI_EXPORT_RETRY_UNCONFIRMED");
+            return false;
+          }
           if (advanced) await recordBrowserStep("wait", "ok", "editor-export-retry-stage-changed", {
             target: "export-failure-dialog" });
         }
@@ -863,22 +903,31 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
           .filter({ visible: true });
         if (count === 1 && await retry.count() === 1 && await retry.isEnabled()) {
           if (retryCount >= qishuiEditorExportRetryLimit) throw Error("QISHUI_EXPORT_RETRY_EXHAUSTED");
+          if (retryCount === 0 && Date.now() - failureObservedAt < exportRetryButtonSettleMs) return false;
           const clickTimeout = Math.min(10_000, deadline - Date.now());
           if (clickTimeout <= 0) return false;
           const replyIds = await qishuiEditorReplyIds(page);
           const observation = modalFailure ? await observeQishuiExportRetry(failed, clickTimeout) : undefined;
-          retryPending = { failure: failed, modal: modalFailure, observation };
-          guard();
+          await recordBrowserStep("wait", "error", "editor-export-failure-observed", {
+            target: modalFailure ? "export-failure-dialog" : "current-export-failure-card", code: "QISHUI_EXPORT_FAILED_CARD" });
+          try {
+            guard();
+            await traceBrowserOperation("click", `editor-click-retry-export-${retryCount + 1}`, "retry-export-button",
+              clickTimeout, () => activateQishuiExportRetry(retry));
+          } catch (error) {
+            await stopQishuiExportRetryObserver(observation);
+            if (error instanceof Error && error.message === "QISHUI_EXPORT_RETRY_BUTTON_UNAVAILABLE" &&
+              Date.now() - failureObservedAt < exportRetryResponseTimeoutMs) return false;
+            throw error;
+          }
           retryCount++;
           options.onRetry?.(retryCount);
           progressSeen = false;
           failureObservedAt = undefined;
-          await recordBrowserStep("wait", "error", "editor-export-failure-observed", {
-            target: modalFailure ? "export-failure-dialog" : "current-export-failure-card", code: "QISHUI_EXPORT_FAILED_CARD" });
-          await traceBrowserOperation("click", `editor-click-retry-export-${retryCount}`, "retry-export-button",
-            clickTimeout, () => retry.click({ timeout: clickTimeout }));
+          retryPending = { failure: failed, modal: modalFailure, observation,
+            responseBy: Date.now() + (options.retryResponseTimeoutMs ?? exportRetryResponseTimeoutMs) };
           beforeExport = replyIds;
-        } else if (Date.now() - failureObservedAt >= 30_000) {
+        } else if (Date.now() - failureObservedAt >= exportRetryResponseTimeoutMs) {
           throw Error("QISHUI_EXPORT_RETRY_BUTTON_UNAVAILABLE");
         }
         return false;

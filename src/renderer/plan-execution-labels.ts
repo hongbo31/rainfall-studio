@@ -177,10 +177,12 @@ export function needsOutcomeCheck(state: string, reason?: string) {
 }
 export function planStageStatus(state: string, reason?: string, stage?: string) {
  if (state === 'waiting' && (reason === 'QISHUI_GENERATION_WAITING_EXISTING' ||
-     reason === 'QISHUI_GENERATION_REFRESHING' || reason === 'QISHUI_STUDIO_WAITING_ACCOUNT' || reason === 'QISHUI_GENERATION_WAITING_IDENTITY' ||
+     reason === 'QISHUI_GENERATION_REFRESHING' || reason === 'QISHUI_GENERATION_RECHECKING' ||
+     reason === 'QISHUI_STUDIO_WAITING_ACCOUNT' || reason === 'QISHUI_GENERATION_WAITING_IDENTITY' ||
      reason === 'QISHUI_RELEASE_WAITING_ACCOUNT')) return planExecutionMessage(reason);
  if (reason === 'QISHUI_CANDIDATE_UNAVAILABLE') return '歌曲已生成 · 未打开全曲发行';
  if (reason === 'QISHUI_EDITOR_ISSUE_MENU_UNAVAILABLE') return '歌曲已导出 · 发行菜单待核对';
+ if (reason === 'QISHUI_EXPORT_RETRY_UNCONFIRMED') return '导出重试待核对';
  if (reason === 'QISHUI_AI_EXPORT_DIALOG_UNAVAILABLE' || reason === 'QISHUI_AI_EXPORT_FORM_UNAVAILABLE' ||
      reason === 'QISHUI_EXPORT_DIALOG_OPEN_TIMEOUT' || reason === 'QISHUI_EXPORT_DIALOG_AMBIGUOUS' ||
      reason === 'QISHUI_EXPORT_DIALOG_CONTENT_UNAVAILABLE')

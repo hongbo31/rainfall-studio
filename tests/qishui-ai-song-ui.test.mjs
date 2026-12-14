@@ -129,7 +129,7 @@ test("妙响 AI 写歌提交结构化模型、灵感和素材，不要求经典�
 test("咪咕模板使用静态封面时无需图像服务配置即可开始妙响创作", async t => {
   const { page, calls } = await setup(t);
   await page.getByLabel("发布平台", { exact: true }).selectOption("migu");
-  await page.getByLabel("咪咕发布模板").selectOption("migu-template");
+  await page.getByLabel("咪咕风格模板").selectOption("migu-template");
   await page.getByLabel("歌名一").fill("甲曲");
   await page.getByLabel("歌名二").fill("乙曲");
   await page.getByLabel("风格描述").fill("国风纯音乐");

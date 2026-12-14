@@ -215,6 +215,8 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
   const miguTemplates = useMiguTemplates(panelOpen && migu ? publicationAccount?.id : undefined);
   const miguTemplate = miguTemplates.value?.find(template => template.id === miguTemplateId);
   const allArtists: LocalArtist[] = localMusicians(data);
+  const fanqie = publicationPlatform === "fanqie";
+  const artistLabel = fanqie ? "风格模板" : "艺人信息";
   const artists = publicationPlatform && !migu
     ? publicationAccount ? allArtists.filter(item => item.accountId === publicationAccount.id) : []
     : allArtists;
@@ -408,11 +410,11 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
           </label>}
           {migu && publicationAccount && <MiguTemplateSelect query={miguTemplates} value={miguTemplateId}
             onChange={setMiguTemplateId} disabled={!!action} onManage={() => go("platform-accounts", "migu")} />}
-          <label>艺人信息
-            <select aria-label="艺人信息" value={artist?.id ?? ""} disabled={!artists.length || !!action}
+          <label>{artistLabel}
+            <select aria-label={artistLabel} value={artist?.id ?? ""} disabled={!artists.length || !!action}
               onChange={event => chooseArtist(event.target.value)}>
               {(publicationPlatform || !artist) && <option value="">{publicationPlatform && !publicationAccount ? "请先选择发布账号" :
-                artists.length ? "请选择艺人" : "请先在账号管理添加艺人信息"}</option>}
+                artists.length ? (fanqie ? "请选择风格模板" : "请选择艺人") : "请先在账号管理添加" + artistLabel}</option>}
               {artists.map(item => {
                 const duplicate = artists.some(other => other.id !== item.id && other.name === item.name);
                 const label = duplicate ? `${item.name} · ${artistAccount(item)?.name ?? "本地艺人"}` : item.name;
@@ -420,8 +422,8 @@ export default function PuleBrowserGeneration({ node, accounts, provider = "your
               })}
             </select>
           </label>
-          {artist && <fieldset className="pule-browser-wide pule-browser-fieldset" aria-label="艺人资料">
-            <legend>艺人资料</legend>
+          {artist && <fieldset className="pule-browser-wide pule-browser-fieldset" aria-label={fanqie ? artistLabel : "艺人资料"}>
+            <legend>{fanqie ? artistLabel : "艺人资料"}</legend>
             <div className="pule-browser-fields">
               <ArtistPromptSelect value={miguTemplate?.promptTemplateId ?? artist.promptTemplateId ?? ""} />
               <label>创作类型<input readOnly value={songType === "instrumental" ? "纯音乐" : "带歌词"} /></label>

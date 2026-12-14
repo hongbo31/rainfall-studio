@@ -107,6 +107,8 @@ export type PublicationPlanStage = (
   (Pick<PlanCenterPublishAttempt, "id" | "platform" | "state" | "reason"> & { stage: "publication" })
 ) & {
   updatedAt?: string;
+  screenshotId?: string;
+  screenshotReason?: string;
   /** Already masked by Core for use in the task summary. */
   externalIdHint?: string;
 };

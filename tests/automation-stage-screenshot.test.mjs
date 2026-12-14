@@ -17,14 +17,20 @@ test("task stages open their own screenshot and match a historical capture by co
   const first = { ...screenshot, id: randomUUID() };
   const second = { ...screenshot, id: randomUUID(), at: later, attemptId: "second-download" };
   const third = { ...screenshot, id: randomUUID(), attemptId: "third-download", hasScreenshot: false, screenshotReason: "no-page" };
+  const qishuiScreenshot = randomUUID();
   const unrelated = [{ ...screenshot, id: randomUUID(), attemptId: "other-attempt" },
     { ...screenshot, id: randomUUID(), step: "rename" }, { ...screenshot, id: randomUUID(), at: "2026-12-04T08:30:00.000Z" }];
-  const item = (id, number, state, updatedAt) => ({ id, ordinal: number, state, stages: [{
-    id, stage: "music_assets", state, updatedAt, reason: state === "failed" ? code : undefined,
+  const item = (id, number, state, updatedAt, fields) => ({ id, ordinal: number, state, stages: [{
+    id, stage: "music_assets", state, updatedAt, reason: state === "failed" ? code : undefined, ...fields,
   }] });
   const plans = [{ planId: "test-plan", title: "苏诺计划", runId, updatedAt: later, state: "failed", reason: code, items: [
     item("first-download", 1, "failed", at), item("second-download", 2, "failed", later),
     item("third-download", 3, "failed", later), item("successful-download", 4, "succeeded", later),
+    item("qishui-submit", 5, "unknown", later,
+      { stage: "music_submit", reason: "QISHUI_RELEASE_DATA_TIMEOUT", screenshotId: qishuiScreenshot }),
+    item("qishui-private", 6, "unknown", later,
+      { stage: "music_submit", reason: "QISHUI_AUTHORIZATION_UNVERIFIED", screenshotReason: "private-page" }),
+    item("local-failure", 7, "failed", later, { stage: "lyric_write", reason: "TEXT_API_KEY_REQUIRED" }),
   ] }];
   const bundle = await build({ stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
     import React from 'react';
@@ -53,9 +59,12 @@ test("task stages open their own screenshot and match a historical capture by co
   const stages = page.locator(".publication-plan-stage-list li");
   await stages.nth(0).getByRole("button", { name: "查看失败截图" }).click({ timeout: 2500 });
   await stages.nth(1).getByRole("button", { name: "查看失败截图" }).click();
-  await expect.poll(() => opened).toEqual([first.id, second.id]);
+  await stages.nth(4).getByRole("button", { name: "查看失败截图" }).click();
+  await expect.poll(() => opened).toEqual([first.id, second.id, qishuiScreenshot]);
   await expect(stages.nth(2).getByText("报错时没有可截图的页面")).toBeVisible();
   await expect(stages.nth(3).getByRole("button")).toHaveCount(0);
+  await expect(stages.nth(5).getByText("页面含登录或验证信息")).toBeVisible();
+  await expect(stages.nth(6).getByText("未记录失败截图")).toBeVisible();
 });
 
 test("run-scoped screenshot reads include older retained records and persist attempt identity", async t => {

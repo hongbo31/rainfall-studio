@@ -48,6 +48,12 @@ test("records a screenshot for an official failure, and a reason for unavailable
   assert.equal(image.step, "uploading-audio");
   assert.equal(await automationScreenshotFile(root, image.id), captured.screenshotPath);
   await assert.rejects(() => automationScreenshotFile(root, "../outside"));
+  const stalledPage = { ...makePage("https://poke.migu.cn/#/home/publishAudio"), async screenshot() {
+    throw Object.assign(new Error("screenshot timed out"), { name: "TimeoutError" });
+  } };
+  const stalled = await captureAutomationFailure(root, "migu", "uploading-audio", stalledPage, "UPLOAD_FAILED");
+  assert.equal(stalled.screenshotReason, "capture-timeout");
+  assert.equal(stalled.screenshotId, undefined);
 });
 
 test("captures a real headless official-page error and masks protected inputs", async t => {
