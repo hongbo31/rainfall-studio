@@ -22,9 +22,10 @@
 - `node --test --test-concurrency=1 tests/publication-history-export-ui.test.mjs`：数据看板日期范围、筛选导出/全部导出及 XLSX 下载界面通过。
 - `tests/publication-history.test.mjs` 共 11 项中 9 项通过、2 项失败：汽水派发夹具出现 `QISHUI_RELEASE_SONG_MISMATCH`，咪咕历史夹具返回空列表而用例预期 `计划投稿`。本轮未改对应实现，不能据此宣称该套件全绿。
 - 先前组合回归中另有 1 项平台图像错误码断言不匹配（合成 `ENOTFOUND` 输入实际返回 `HTTP_DNS_FAILED`）；其余更新器差分/完整包校验断言通过。完整测试套件未完成，不作为发布通过证据。
-- 完整 Windows 候选构建：待执行。
-- GitHub Actions 发布、公开 Release 资产/哈希/Latest 更新索引：待执行。
-- 本机可见客户端检查更新与桌面原生验收：未执行。
+- 完整 Windows 候选构建：通过。`Build-Latest.ps1 -Local -Installer -DeferCleanup` 基于提交 `835445107c4d3dd05a01f92b6a145af5882f319b` 构建；安装程序包内载荷匹配 3,565 个文件，SQLite、PowerShell 7、FFmpeg/FFprobe、Sharp、Chromium、Android APK 布局隔离校验通过；preview.31→.32 差分包 2,405,587 字节。隔离产物位于 `E:\WYX\wyx\rainfall-studio-build\release-preview32-20261215\out-final`，本机安装程序 SHA-256：`0912d2df6c5f255b4c8d8e0b18cdbe2c5284ebed16335fde576467c7035062b6`。
+- GitHub Actions 发布运行 `49376826044` 成功。`v0.12.0-preview.32` 已公开且 `releases/latest` 指向该版本；远端安装程序 `RainfallStudio-0.12.0-preview.32-835445107c4d-win-x64-Setup.exe`（563,476,480 字节，SHA-256 `0f3d4b347d3293d86046b074bc6aa8727c59356d4f3517369ff9d94cc2e78248`）、完整更新包（564,712,498 字节，SHA-256 `7b9179f0021c8cf2f9d01443aba055afdd87daeac031a5fc842d3a31bcaabc7e`）、差分包（2,405,590 字节，SHA-256 `1f7c4ef772b0a9c5b44897058edd74c9d09e6db8367ccc75f383bd35363327dd`）及各自校验文件、`RELEASES`、差分索引共 10 项资产均已上传。Release 说明了本轮改动与更新入口。
+- 性能回归运行 `49376826113` 失败，聚焦性能测试 63 项中 61 通过、2 失败：workspace restore 后 stop 校验实际为 `EPERM`，以及 workflow publication fixture 因 `WORKFLOW_CONNECTIONS_REQUIRED` 缺少连接边；测试报告上传另因路径包含 `..` 被 Actions 拒绝。失败未阻止发布构建，但尚未修复。
+- 本机可见客户端检查更新与桌面原生验收未执行；未改桌面入口、生产数据根或快捷方式。公开 Release 资产与 Latest 指向已由 GitHub API 核验，但没有声称本机按钮实测通过。
 
 ## 后续与回退
 

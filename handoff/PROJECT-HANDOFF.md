@@ -1,8 +1,8 @@
 # Rainfall Studio 项目交接
 
-## Windows preview.32 发布准备（2026-12-15）
+## Windows preview.32 发布（2026-12-15）
 
-从 preview.31 主线安全整合本地改动，数据看板增加北京时间日期范围及全部/筛选结果 XLSX 导出；AI 作词 TXT 使用独立原稿子目录。Windows 安装包与 GitHub 更新资产待构建、校验和发布。[交接](2026-12-15-preview32-release.md)
+从 preview.31 主线安全整合本地改动，数据看板增加北京时间日期范围及全部/筛选结果 XLSX 导出；AI 作词 TXT 使用独立原稿子目录。`v0.12.0-preview.32` 已发布并设为 GitHub Latest，10 项更新资产已核验；客户端按钮与本机桌面入口未做可见验收。[交接](2026-12-15-preview32-release.md)
 
 ## 谱乐内容审核提示触发画布重跑（2026-12-15）
 

@@ -1,6 +1,6 @@
 # Rainfall Studio 项目台账
 
-2026-12-15，准备发布 preview.32：数据看板增加北京时间日期范围和完整数据导出；AI 作词原稿与发行歌词文件分目录保存。安装包与 GitHub 更新资产待验证。[交接](../../handoff/2026-12-15-preview32-release.md)
+2026-12-15，preview.32 已发布并设为 GitHub Latest：数据看板增加北京时间日期范围和完整/筛选 XLSX 导出；AI 作词 TXT 使用独立「作词原稿」子目录；preview.31→.32 差分包 2,405,590 字节。安装载荷 3,565 项与随包组件核验通过；性能回归 2 项既有用例失败，客户端可见按钮未实测。[交接](../../handoff/2026-12-15-preview32-release.md)
 
 2026-12-15，谱乐识别内容审核提示后从作词重跑当前歌曲，补跑一次。Windows 后台候选 `source-ba65f653`。[交接](../../handoff/2026-12-15-pule-content-warning-canvas-retry.md)
 
