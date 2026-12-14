@@ -1,6 +1,6 @@
 import type { ElementHandle, Locator, Page } from "playwright-core";
 import {
-  puleCreateUrl, puleDownloadRetryLimit, puleDownloadTimeoutMs, puleOrigin,
+  puleContentRejected, puleCreateUrl, puleDownloadRetryLimit, puleDownloadTimeoutMs, puleOrigin,
   type PuleCharge, type PuleScope, type PuleSessionState, type PuleStart, type PuleStep, type PuleVersion,
 } from "../shared/pule-browser";
 import type { PlanPuleSunoRows, PuleBrowserReceiptLookup, PuleBrowserReceiptMatch } from "../shared/plan-pule";
@@ -324,6 +324,14 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   };
   const waitForCreate = (tab: Locator) => waitForPageSession(tab);
 
+  const contentWarning = visible(page.getByText(/导致内容审核失败无法生成歌曲。\s*建议使用同义词替换/u));
+  let checkingSongContent = false;
+  const checkSongContent = async () => {
+    if (checkingSongContent && await contentWarning.count()) {
+      await hooks.guard();
+      throw Error(puleContentRejected);
+    }
+  };
   const check = async () => {
     const deadline = Date.now() + time.control;
     let state = await sessionState();
@@ -335,6 +343,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     await hooks.guard();
     if (state === "login_required") throw Error("PULE_LOGIN_REQUIRED");
     if (state !== "signed_in") throw Error("PULE_SESSION_UNVERIFIED");
+    await checkSongContent();
     if (await notice(/我已阅读.{0,20}(?:协议|条款)|请先同意.{0,15}(?:协议|条款)|同意并继续/u).count())
       throw Error("PULE_AGREEMENT_REQUIRED");
     if (await notice(/^(?:当前)?(?:积分不足|余额不足|剩余积分不足).{0,60}$/u).count())
@@ -412,6 +421,9 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       await hooks.beforeCharge(kind, credits, beforeSongIds || undefined);
       await traceBrowserOperation("click", "submit", target, timeout,
         () => control.click({ timeout }));
+    } catch (error) {
+      await checkSongContent();
+      throw error;
     } finally {
       await control.dispose();
     }
@@ -523,6 +535,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     }
     const title = creationArea.getByRole("textbox", { name: "标题", exact: true })
       .or(creationArea.getByPlaceholder(/^输入歌曲标题(?:（必填）)?$/u));
+    checkingSongContent = true;
     await fill(title, input.title, "PULE_TITLE_VALUE_CHANGED", "PULE_TITLE_CONTROL_UNAVAILABLE");
     if (!input.instrumental) await fill(creationArea.getByPlaceholder("输入您自己的歌词", { exact: true }), input.lyrics,
       "PULE_LYRICS_VALUE_CHANGED", "PULE_LYRICS_CONTROL_UNAVAILABLE");
@@ -638,7 +651,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   if (phase?.kind === "download") {
     takes = await readKnownSongs(phase);
   } else {
-    const [first, second] = await createSongs();
+    const [first, second] = await createSongs().finally(() => { checkingSongContent = false; });
     await hooks.identify([first.id, second.id]);
     if (phase?.kind === "submit") return;
     takes = [["A", first], ["B", second]];

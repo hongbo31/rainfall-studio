@@ -8,6 +8,7 @@ import type { CredentialIdentity } from "./api-profiles";
 import { imageSelectionSchema, type ImageChoice } from "./platform-image";
 
 export const puleOrigin = "https://app.yourmusic.fun";
+export const puleContentRejected = "PULE_CONTENT_REJECTED";
 export const sunoWavIdentityMissing = "SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING";
 export const puleCreateUrl = puleOrigin + "/create";
 export const puleLoginUrl = puleOrigin + "/?inviteCode=FJVMEINAXD";
