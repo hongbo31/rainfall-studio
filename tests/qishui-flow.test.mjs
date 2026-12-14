@@ -6,6 +6,7 @@ import {randomUUID,createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {build} from 'esbuild';
 import {chromium} from 'playwright-core';
+import {launchHeadlessChromium} from '../scripts/lib/headless-chromium.mjs';
 
 const root=path.resolve('output/qishui-tests');
 await fs.mkdir(root,{recursive:true});
@@ -31,17 +32,26 @@ ${['曲作者*','词作者*'].map(label=>`<section><div>${label}</div><div role=
 <button onclick="document.body.dataset.saved='yes'">保存</button>
 <button onclick="document.body.innerHTML='<h5>签约模式</h5><button>独家代理发行（3年）</button><button>接受合同</button>'">下一步</button>`;
 
-async function setup(t,{duplicate=false}={}){
+async function setup(t,{duplicate=false,startOnPublish=false}={}){
  const dir=await fs.mkdtemp(path.join(root,'run-'));
- const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+ const browser=await launchHeadlessChromium(chromium);t.after(()=>browser.close());
  const context=await browser.newContext();
  await context.route('**/*',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:route.request().url().includes('/console/songs')?'<h1>我的歌曲</h1>'+(duplicate?'<a href=/console/songs/detail/123>测试新歌 测试艺人 审核通过</a>':'')+'<button disabled>Next</button>':form}));
- const page=await context.newPage();await page.goto(origin+'/console/complete-publish');
+ if(startOnPublish) await context.route('**/console/publish',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:`
+   <main><div id="loading" class="semi-spin-spinning">加载中</div>
+   <button onclick="if(document.getElementById('loading')) sessionStorage.setItem('premature','1'); location.href='/console/complete-publish';">发布全曲</button></main>
+   <script>setTimeout(()=>document.getElementById('loading').remove(),1400);</script>`}));
+ const page=await context.newPage();await page.goto(origin+(startOnPublish?'/console/publish':'/console/complete-publish'));
  const material={file:path.join(dir,'audio.mp3'),sha256:createHash('sha256').update('fixture').digest('hex'),bytes:7};await fs.writeFile(material.file,'fixture');
  const input={accountId:randomUUID(),workId:randomUUID(),variant:'A',performer:'测试艺人',composer:'测试艺人',lyricist:'测试艺人',ai:true,aiTool:'Suno'};
  const source={workId:input.workId,artistId:randomUUID(),title:'测试新歌',lyrics:'测试歌词',instrumental:false,audio:material,cover:material,fingerprint:'fixture'};
  return {page,input,source,flow:new QishuiFlow(dir),dir};
 }
+test('repository upload waits for the visible full-song release entry to finish loading',async t=>{
+ const {page,input,source,flow}=await setup(t,{startOnPublish:true});
+ assert.equal((await flow.fill(page,input,source,()=>{})).stage,'form_ready');
+ assert.equal(await page.evaluate(()=>sessionStorage.getItem('premature')),null);
+});
 test('fill uploads both materials, reads fields, stops before next; authorization requires a separate action',async t=>{
  const {page,input,source,flow}=await setup(t);
  const job=await flow.fill(page,input,source,()=>{});

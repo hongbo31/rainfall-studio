@@ -4,6 +4,72 @@ import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
 
 type Guard = () => void;
 const detailActionControl = 'button, a[href], [role="button"], [role="link"]';
+export const qishuiFullSongReleaseName = /^(?:发行|发布)全曲(?:\s+chevron_right)?$/u;
+const releaseEntryReadyTimeout = 60_000;
+const releaseEntryStableMs = 2_000;
+export const qishuiDetailRetryDelayMs = 5_000;
+
+export async function retryQishuiDetailAction<T>(guard: Guard, target: string, retryable: readonly string[],
+  action: (retry: number) => Promise<T>): Promise<T> {
+  for (let retry = 0; ; retry++) {
+    guard();
+    if (retry) {
+      await traceBrowserOperation("wait", `song-detail-action-retry-${retry}`, target, qishuiDetailRetryDelayMs, async () => {
+        const readyAt = performance.now() + qishuiDetailRetryDelayMs;
+        while (performance.now() < readyAt) {
+          guard();
+          await delay(Math.min(400, Math.max(1, readyAt - performance.now())));
+        }
+        guard();
+      });
+    }
+    try {
+      return await action(retry);
+    } catch (error) {
+      guard();
+      if (retry === 3 || !(error instanceof Error) || !retryable.includes(error.message)) throw error;
+    }
+  }
+}
+
+export async function waitForQishuiReleaseAction(action: Locator, guard: () => void | Promise<void>, target: string,
+  timeout = releaseEntryReadyTimeout) {
+  let readySince: number | undefined;
+  const isReady = async () => {
+    const ready = await action.evaluateAll(nodes => {
+      if (nodes.length !== 1 || document.readyState !== "complete") return false;
+      const [element] = nodes;
+      const blocked = ':disabled, [aria-disabled="true"], [aria-busy="true"], [inert], [aria-hidden="true"], [data-ready="false"]';
+      const visible = (node: Element) => node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
+        node.getClientRects().length > 0;
+      if (element.closest(blocked) || !visible(element)) return false;
+      const scope = element.closest('[data-testid="agent-right-workspace"], [class*="detailPanel-"], [role="menu"], .semi-dropdown-menu') ??
+        element.closest('[data-testid="agent-song-workspace-footer"]')?.parentElement ??
+        element.closest('main, [role="main"]') ?? document.body;
+      const loading = '[aria-busy="true"], .semi-spin-spinning, .douyin-music-spin-spinning, .semi-skeleton-active, [data-testid$="-loading"]';
+      return ![...scope.querySelectorAll(loading)].some(visible);
+    });
+    if (!ready) {
+      readySince = undefined;
+      return false;
+    }
+    readySince ??= performance.now();
+    return performance.now() - readySince >= releaseEntryStableMs;
+  };
+  await traceBrowserOperation("wait", "release-wait-action-ready", target, timeout, async () => {
+    const deadline = performance.now() + timeout;
+    do {
+      await guard();
+      if (await isReady()) {
+        await guard();
+        return;
+      }
+      await delay(400);
+    } while (performance.now() < deadline);
+    throw Error("QISHUI_RELEASE_ENTRY_LOADING_TIMEOUT");
+  });
+  return isReady;
+}
 
 export function qishuiSongDetailEditor(details: Locator) {
   const name = /^(?:打开\s*)?编辑器/u;
@@ -29,7 +95,10 @@ export async function dismissBookmarkReminder(page: Page, guard: Guard) {
 
 export async function clickQishuiSongDetailAction(page: Page, button: Locator, guard: Guard, timeout: number,
   unavailable: string, target: string,
-  { dismissSurvey, verifyTarget }: { dismissSurvey?: () => Promise<void>; verifyTarget?: () => Promise<void> } = {}) {
+  { dismissSurvey, verifyTarget, isReady, beforeReleaseClick }: {
+    dismissSurvey?: () => Promise<void>; verifyTarget?: () => Promise<void>; isReady?: () => Promise<boolean>;
+    beforeReleaseClick?: () => Promise<void>;
+  } = {}) {
   await traceBrowserOperation("click", target, target, timeout, async () => {
     const deadline = performance.now() + timeout;
     let blockedSince: number | undefined;
@@ -39,11 +108,11 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
       try {
         await dismissBookmarkReminder(page, guard);
         const count = await button.count();
-        if (count === 1 && await button.isVisible() && await button.isEnabled()) {
+        if (count === 1 && await button.isVisible() && await button.isEnabled() && (!isReady || await isReady())) {
           await dismissSurvey?.();
           await verifyTarget?.();
           guard();
-          const action = await button.evaluateAll((nodes, { activateCovered, control }) => {
+          const action = await button.evaluateAll((nodes, { activateCovered, requirePointer, control }) => {
             const [element] = nodes;
             if (nodes.length > 1) return { state: "AMBIGUOUS" } as const;
             if (!element) return { state: "NOT_FOUND" } as const;
@@ -57,23 +126,49 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
               ({ x: width * horizontal, y: height * vertical })));
             const hitAt = (point: { x: number; y: number }) => document.elementFromPoint(x + point.x, y + point.y);
             const point = points.find(position => element.contains(hitAt(position)));
-            if (point) return { state: "POINTER", point } as const;
+            if (point && !requirePointer) return { state: "POINTER", point } as const;
             // A floating panel can cover the entire button. Never activate through a modal.
             const hasModal = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], .semi-modal-mask')]
               .some(dialog => dialog.checkVisibility({ visibilityProperty: true }) && dialog.getClientRects().length > 0);
             if (hasModal) return { state: "MODAL_BLOCKED" } as const;
+            if (point) return { state: "POINTER", point } as const;
             if (!points.some(position => !!hitAt(position))) return { state: "POINTER_BLOCKED" } as const;
             if (activateCovered) {
               element.click();
               return { state: "ACTIVATED" } as const;
             }
             return { state: "COVERED_BLOCKED" } as const;
-          }, { activateCovered: blockedSince !== undefined && performance.now() - blockedSince >= 800, control: detailActionControl });
+          }, { activateCovered: !beforeReleaseClick && blockedSince !== undefined && performance.now() - blockedSince >= 800,
+            requirePointer: !!beforeReleaseClick, control: detailActionControl });
           if (action.state === "ACTIVATED") return;
           if (action.state === "POINTER") {
             await verifyTarget?.();
+            if (isReady && !await isReady()) {
+              await delay(200);
+              continue;
+            }
             guard();
             reason = "QISHUI_SONG_DETAIL_ACTION_POINTER_BLOCKED";
+            if (beforeReleaseClick) {
+              await button.click({ trial: true, position: action.point, timeout: 800 });
+              if (isReady && !await isReady()) {
+                await delay(200);
+                continue;
+              }
+              await verifyTarget?.();
+              guard();
+              await beforeReleaseClick();
+              guard();
+              try {
+                await button.click({ position: action.point, timeout: 800, noWaitAfter: true });
+              } catch (error) {
+                // After a real click is attempted, let the caller check the destination before any repeat.
+                if (error instanceof Error && error.name === "TimeoutError")
+                  throw Error("QISHUI_RELEASE_CLICK_UNCONFIRMED", { cause: error });
+                throw error;
+              }
+              return;
+            }
             await button.click({ position: action.point, timeout: 800, noWaitAfter: true });
             return;
           }

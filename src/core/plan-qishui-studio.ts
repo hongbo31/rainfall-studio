@@ -13,7 +13,7 @@ import { defaultWorkflowQishuiAiInputs, defaultWorkflowQishuiInputs, qishuiDefau
   workflowOutputText, workflowQishuiInputsComplete, type WorkflowQishuiInputs } from "../shared/plan-workflow-fields";
 import { isQishuiStudioWorkflow, qishuiStudioNode, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
 import { qishuiReleaseSources } from "../shared/platform-directory";
-import { QishuiAiConversationUrlSchema, QishuiProjectUrlSchema, qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioSchemas, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
+import { QishuiAiConversationUrlSchema, QishuiProjectUrlSchema, qishuiAiOriginalReleaseRetry, qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioProgressPrefix, qishuiStudioSchemas, qishuiStudioStepLabels, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 
 function selectedQishuiInputs(inputs?: WorkflowQishuiInputs): WorkflowQishuiInputs {
   return inputs ? { title: "title", alternateTitle: "alternateTitle", ...inputs } : defaultWorkflowQishuiInputs;
@@ -240,6 +240,7 @@ function listJobs(studio: Studio, store: CenterStore) {
         } catch { /* Main handles an invalid checkpoint in this job's own execution. */ }
       }
       return [{ runId: run.id, attemptId: attempt.id, input, settings, releaseSource, releaseLyrics, resume,
+        ...(attempt.reason === qishuiAiOriginalReleaseRetry ? { retryOriginalRelease: true as const } : {}),
         ...(prompt?.name ? { promptEngine: prompt.name } : {}) }];
     });
   });
@@ -283,7 +284,8 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
     : status.state === "running" && status.step === "waiting-generation-identity" ? "QISHUI_GENERATION_WAITING_IDENTITY"
     : status.state === "running" && status.step === "refreshing-after-rejection" ? "QISHUI_GENERATION_REFRESHING"
     : status.state === "running" && status.step === "rechecking-generation-timeout" ? "QISHUI_GENERATION_RECHECKING"
-    : status.reason ?? warning;
+    : status.reason ?? (status.state === "running" && Object.hasOwn(qishuiStudioStepLabels, status.step)
+      ? qishuiStudioProgressPrefix + status.step : warning);
   if (attempt.state === state && attempt.reason === reason && attempt.result?.step === status.step &&
       attempt.result?.title === status.title && attempt.result?.screenshotId === status.screenshotId &&
       attempt.result?.screenshotReason === status.screenshotReason &&

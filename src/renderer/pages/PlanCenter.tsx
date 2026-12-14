@@ -23,9 +23,9 @@ import {usePlanCenterData,usePlanCenterListPreferences} from '../use-plan-center
 import {usePublicationPlatforms} from '../use-publication-platforms';
 import {useWorkCatalog} from '../use-works';
 import type {PlanWorkflowPublicationStatus} from '../../shared/plan-workflow-publication';
-import {QishuiAiConversationUrlSchema,QishuiAiPublishUrlSchema,QishuiProjectUrlSchema} from '../../shared/qishui';
+import {canRetryQishuiAiRelease,QishuiAiConversationUrlSchema,QishuiAiPublishUrlSchema,QishuiProjectUrlSchema} from '../../shared/qishui';
 import {musicAssetProgressLabel,needsOutcomeCheck,noStageReason,planExecutionMessage as message,planStageLabels as stageLabels,
- planStageStatus,showsStageDiagnostics,sunoWavFailureMessage,textProviderCreditsRequired} from '../plan-execution-labels';
+ planStageStatus,qishuiStudioProgressLabel,showsStageDiagnostics,sunoWavFailureMessage,textProviderCreditsRequired} from '../plan-execution-labels';
 import {isLocalPublicationWorkflow,isQishuiStudioWorkflow,localPublicationPlatform,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
 import {browserMusicProviders,workflowBrowserMusic} from '../../shared/plan-workflow-fields';
 import {planDashboardPageSizes,planGenerationCountLimit,planHistoryPageSize,planRunActive} from '../../shared/plan-center';
@@ -166,6 +166,7 @@ const lyricReviewFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyri
 const lyricTitleFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&lyricTitleRetryReasons.has(attempt.reason??'');
 const lyricResponseFailure=(attempt:PlanCenterStageAttempt)=>attempt.stage==='lyric_write'&&!lyricReviewFailure(attempt)&&!lyricTitleFailure(attempt)&&!!attempt.externalTaskId&&canResumeLyricResponse(attempt.reason);
 function retryStageLabel(run:PlanCenterRun,attempt:PlanCenterStageAttempt){
+ if(attempt.stage==='music_submit'&&canRetryQishuiAiRelease(attempt.reason,attempt.result?.step))return '继续发行原歌曲';
  if(attempt.stage==='music_assets'&&workflowBrowserMusic(run.snapshot.workflow))return '重试下载原曲';
  const newLyricPipeline=attempt.result?.lyricPipelineVersion===1;
  if(lyricReviewFailure(attempt))return newLyricPipeline?'重试歌词优化和评分':'重试作词阶段';
@@ -745,7 +746,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
        return <React.Fragment key={a.id}>
         <div className="plan-stage-row">
          <span>{stageLabels[a.stage]??a.stage} · <span className={checkOutcome?'plan-stage-check':undefined}>{assetProgress||planStageStatus(a.state,a.reason)}</span>
-          {!assetProgress&&!creditsRequired&&a.reason&&` · ${assetFailure||message(a.reason)}`}
+          {!assetProgress&&!creditsRequired&&a.reason&&!(a.state==='waiting'&&qishuiStudioProgressLabel(a.reason))&&` · ${assetFailure||message(a.reason)}`}
           {!!verifiedWavs.length&&` · ${verifiedWavs.join('、')} 版原 WAV 已校验`}
           {!diagnostics&&a.externalTaskId&&` · ${a.stage==='lyric_write'?'作词任务':'外部任务'} ${a.externalTaskId}`}</span>
           {lyricSimilarity&&<LyricSimilarityDetails evidence={lyricSimilarity}/>}

@@ -1,5 +1,21 @@
 # Rainfall Studio 项目台账
 
+2026-12-15，妙响发行全曲与编辑器入口增加每次等待 5 秒、最多重试 3 次。发行按钮通过真实点击试点才操作。14 项定向回归和 Windows 后台构建通过，候选 `source-c40d0111`。[交接](../../handoff/2026-12-15-qishui-detail-entry-retry.md)
+
+2026-12-14，妙响 AI 写歌补齐失败提示、重试入口延迟和候选就绪判断。独立 QA 复验异常，11 项整链路通过，最终候选 `source-c35f66cf`。真实账号待验。[验收记录](../../handoff/2026-12-14-qishui-ai-exception-acceptance.md)
+
+2026-12-14，妙响 AI 写歌通过独立 QA 和整链路回归。补齐作词进度、点击后追问及自然问句，到本轮双候选完成才结束生成。Windows 候选 `source-bde98060`，官网真实账号待验。[验收记录](../../handoff/2026-12-14-qishui-ai-song-acceptance.md)
+
+2026-12-14，DeepSeek 作词初稿和修订请求明确规定非演唱内容使用半角方括号。定向回归与 Windows 后台构建通过，候选 `source-02c802fc`。[交接](../../handoff/2026-12-14-deepseek-lyric-square-brackets.md)
+
+2026-12-14，「创意AI写歌_汽水」所走的妙响 AI 写歌流程按文本回执保留歌词，风格单独返回时也可接续。39 项定向回归通过，Windows 后台候选 `source-3a3ec058`。[交接](../../handoff/2026-12-14-qishui-ai-lyrics-follow-response.md)
+
+2026-12-14，汽水跳转链接下拉框移除四项妙响输出，旧绑定编辑时回到自动选择。15 项回归通过，后台候选 `source-7119e9d5`。[交接](../../handoff/2026-12-14-qishui-release-link-options.md)
+
+2026-12-14，AI 作词按 12 月 13 日合并前 `21a68f5` 恢复，撤回此前的可选歌词候选。9 项定向回归与 Windows 后台构建通过，候选 `source-8f085e82`。[交接](../../handoff/2026-12-14-lyric-writing-pre-merge-rollback.md)
+
+2026-12-14（候选已撤回），妙响 AI 写歌的带歌词计划由提示词引擎决定是否返回歌词，并按实际回执传递到下游。定向回归和 Windows 后台构建通过，候选 `source-4519ee07`。[交接](../../handoff/2026-12-14-qishui-ai-optional-upstream-lyrics.md)
+
 2026-12-14，修复远程合并后妙响旧歌词节点分类变化导致计划/任务中心 `OPERATION_FAILED` 的兼容回归。只读复核 39 个计划和 1,408 条执行记录全部通过，定向 schema 回归 1/1；运行中的 Browser 仍是旧 runtime snapshot，尚未重启或发布。[交接](../../handoff/2026-12-14-plan-qishui-legacy-graph-compatibility.md)
 
 2026-12-14，妙响经典模式和 AI 写歌分轨后增加 10 秒加载等待，再点击编辑器「发布」。E 后台候选 `source-98ade411`。[交接](../../handoff/2026-12-14-qishui-post-split-load-wait.md)
@@ -578,3 +594,5 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 2026-12-08，AI 作词歌名优化：补齐发行歌名命名规则和正向命名形态参照，取名输入增加本轮蓝本题材与引擎命名规则；生成后过滤过长、宣传标签和明显句式化标题，失败候选不再重复采用。未运行测试，真实模型与客户端待验收。[交接](../../handoff/2026-12-08-lyric-title-quality.md)
 
 2026-12-08 豆包网页版作词错误诊断：最近两条记录在初稿阶段失败、未生成草稿。修复 Main runner 将“领取 turnId”误作“已提交提示词”的错误分类，新增浏览器操作超时/失败分类和核对原对话提示；TypeScript 通过，无真实请求/可见验收。[交接](../../handoff/2026-12-08-doubao-interruption-diagnostics.md)
+
+2026-12-14 汽水发行字段改称“描述”：计划节点支持选择上游歌词/风格描述，平台管理手动输入保持文本框；复用既有保存键以兼容旧计划。未运行测试或客户端验收。[交接](../../handoff/2026-12-14-qishui-description-field.md)

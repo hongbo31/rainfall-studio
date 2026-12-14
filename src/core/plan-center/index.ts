@@ -21,7 +21,8 @@ import {workflowBrowserMusic} from '../../shared/plan-workflow-fields';
 import {readSunoBrowserReceipt} from '../../shared/plan-pule';
 import {structuredLyricsFormat,sunoWavIdentityMissing} from '../../shared/pule-browser';
 import {readWorkflowPublication} from '../plan-workflow-publication';
-import {qishuiCanvasRetryReasons,qishuiGenerationRetryableTimeout,qishuiReleaseRetryableCutoff} from '../../shared/qishui';
+import {canRetryQishuiAiRelease,qishuiAiOriginalReleaseRetry,qishuiCanvasRetryReasons,qishuiGenerationRetryableRejection,qishuiGenerationRetryableTimeout} from '../../shared/qishui';
+import {readQishuiStudioRun} from '../qishui-studio';
 export { isLegacyOwned } from './storage';
 
 export type PlanCenterOptions = {
@@ -555,7 +556,7 @@ export class PlanCenterService {
       : attempt.state==='failed'&&!!attempt.reason&&qishuiCanvasRetryReasons.has(attempt.reason);
     if(!lastSubmission||!canRestart(lastSubmission)||submissions.filter(canRestart).length>3)return;
     if(!qishuiStudioUsesLyrics(run.snapshot.workflow?.graph))
-      return lastSubmission.reason===qishuiReleaseRetryableCutoff||lastSubmission.reason===qishuiGenerationRetryableTimeout
+      return lastSubmission.reason!==qishuiGenerationRetryableRejection
         ?{stage:'music_submit' as const,state:'ready'}:undefined;
     const lastLyrics=attempts.filter(a=>a.stage==='lyric_write').at(-1);
     if(!lastLyrics)return;
@@ -785,13 +786,24 @@ export class PlanCenterService {
         const resumed=this.store.put('stage',{...attempt,state:'dispatching',reason:undefined,updatedAt:this.now()});this.refresh(run.id);return resumed;
       }
       const limit=attempt.stage==='text_score'?run.snapshot.text.maxScoreRetries+1:3;
-      if(attempt.ordinal>=limit&&!(withSunoWavEvidence&&attempt.stage==='music_assets'&&attempt.reason===sunoWavIdentityMissing))
+      const retryOriginalRelease=attempt.stage==='music_submit'&&canRetryQishuiAiRelease(attempt.reason,attempt.result?.step)&&
+        isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
+      if(attempt.ordinal>=limit&&!retryOriginalRelease&&!(withSunoWavEvidence&&attempt.stage==='music_assets'&&attempt.reason===sunoWavIdentityMissing))
         throw Error('RETRY_LIMIT');
       if(run.state==='failed'&&isQishuiStudioWorkflow(run.snapshot.workflow?.graph)){
         if(run.source==='publication_task')throw Error('PLAN_TASK_OWNED_RUN');
         if(item.state!=='failed')throw Error('RUN_TERMINAL');
         if(this.hasActiveRun(run.planId))throw Error('ACTIVE_RUN');
         this.store.put('run',{...run,state:'running',reason:undefined,updatedAt:this.now()});
+      }
+      if(retryOriginalRelease){
+        const accountId=run.snapshot.workflow?.accountId;
+        const original=accountId&&attempt.externalTaskId&&readQishuiStudioRun(this.repo,accountId,attempt.externalTaskId);
+        if(!original||original.state!=='completed'||original.step!=='ai-conversation-ready'||
+            !original.candidateId||!original.conversationUrl)throw Error('QISHUI_AI_ORIGINAL_RELEASE_MISSING');
+        const resumed=this.store.put('stage',{...attempt,state:'waiting',reason:qishuiAiOriginalReleaseRetry,updatedAt:this.now()});
+        this.refresh(run.id);
+        return resumed;
       }
       const next=this.newAttempt(run,item,attempt.stage,attempt.ordinal+1);
       if(attempt.stage==='music_submit'&&planMusicUsesLyricInput(run,item))

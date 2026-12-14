@@ -2,7 +2,7 @@ import {fanqieDownloadIssues} from '../shared/fanqie-downloads';
 import {doubaoReasonLabels} from '../shared/doubao-lyrics';
 import {tianyinReasonLabels} from '../shared/tianyin-lyrics';
 import {miguErrors} from '../shared/migu';
-import {qishuiStudioCreationErrors} from '../shared/qishui';
+import {qishuiStudioCreationErrors,qishuiStudioProgressPrefix,qishuiStudioStepLabels} from '../shared/qishui';
 import {pulePageErrors} from '../shared/pule-browser';
 
 const states:Record<string,string>={running:'执行中',waiting:'等待素材或外部结果',blocked:'已阻塞',stopping:'正在停止后续步骤',stopped:'已停止本次',completed:'本次已完成',failed:'失败',dispatching:'已发送请求',submitted:'已提交',reviewing:'审核中',published:'已上架',rejected:'已驳回',unknown:'结果未知，待对账',succeeded:'阶段完成',waiting_external_dot:'等待 dot 素材',model_pending:'等待模型评估',model_blocked:'评估已阻塞',model_passed:'模型评估达标',model_failed:'未达质量阈值',not_found:'未找到结果'};
@@ -141,7 +141,12 @@ export function sunoWavFailureMessage(code?:string,titleA?:string,titleB?:string
  return `苏诺之音 ${version} 版${title?`《${title}》`:''} · ${sunoWavFailures[match[1]]}`;
 }
 reasons.WORKFLOW_FANQIE_DOWNLOAD_SINGER_REQUIRED = '所选番茄发布账号缺少对应歌手，请在账号管理关联歌手后重试';
-export const planExecutionMessage=(s?:string)=>s?(musicAssetProgressLabel(s)??musicBrowserConnectionMessage(s)??sunoControlFailureMessage(s)??sunoWavFailureMessage(s)??sunoWavRecoveryMessage(s)??reasons[s]??fanqieDownloadIssues[s]??miguErrors[s]??states[s]??s):'';
+export const qishuiStudioProgressLabel=(reason?:string)=>{
+ if(!reason?.startsWith(qishuiStudioProgressPrefix))return;
+ const step=reason.slice(qishuiStudioProgressPrefix.length);
+ return Object.hasOwn(qishuiStudioStepLabels,step)?qishuiStudioStepLabels[step]:undefined;
+};
+export const planExecutionMessage=(s?:string)=>s?(qishuiStudioProgressLabel(s)??musicAssetProgressLabel(s)??musicBrowserConnectionMessage(s)??sunoControlFailureMessage(s)??sunoWavFailureMessage(s)??sunoWavRecoveryMessage(s)??reasons[s]??fanqieDownloadIssues[s]??miguErrors[s]??states[s]??s):'';
 export const planStageLabels:Record<string,string>={dot:'获取素材',text_generate:'生成文本',text_score:'文本评分',lyric_write:'AI作词',music_submit:'提交音乐生成',music_assets:'下载歌曲',cover:'封面图片',materials:'归档作品'};
 
 const beforeDispatch = new Set([
@@ -177,6 +182,8 @@ export function needsOutcomeCheck(state: string, reason?: string) {
  return state === 'unknown' || state === 'not_found' || !!reason && uncertainOutcome.has(reason);
 }
 export function planStageStatus(state: string, reason?: string, stage?: string) {
+ const qishuiProgress=state==='waiting'&&qishuiStudioProgressLabel(reason);
+ if(qishuiProgress)return qishuiProgress;
  if (state === 'waiting' && (reason === 'QISHUI_GENERATION_WAITING_EXISTING' ||
      reason === 'QISHUI_GENERATION_REFRESHING' || reason === 'QISHUI_GENERATION_RECHECKING' ||
      reason === 'QISHUI_STUDIO_WAITING_ACCOUNT' || reason === 'QISHUI_GENERATION_WAITING_IDENTITY' ||

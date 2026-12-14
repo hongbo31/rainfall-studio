@@ -1,21 +1,21 @@
 import { randomUUID } from "node:crypto";
-import { doubaoLyricSchemas, type DoubaoKind, type DoubaoLyricStart, type DoubaoLyricRun } from "../shared/doubao-lyrics";
+import { doubaoLyricSchemas, type DoubaoLyricStart, type DoubaoLyricRun } from "../shared/doubao-lyrics";
 import type { LyricBlueprintCount } from "../shared/lyric-blueprints";
 import { recordDoubaoTitles, recentEngineTitles } from "./doubao-lyrics-history";
 import {
   lyricGenerationMessages, lyricNamingMessages, lyricReviewMessages, lyricReviewScopeCorrection,
-  readLyricGeneration, readLyricNames, readLyricReview, type LyricNamePair, type LyricPipelineDraft,
+  readLyricGeneration, readLyricNames, readLyricReview, type LyricCompositionMode, type LyricNamePair, type LyricPipelineDraft,
 } from "./lyric-pipeline";
 import { requestedLyricReferenceCount } from "./lyric-blueprints";
 import { LyricReferenceHistory } from "./lyric-reference-history";
 import { retainUniqueLyricTitles } from "./lyric-title-repair";
 import type { Repository } from "./database";
 
-type Owner = NonNullable<DoubaoLyricRun["owner"]> & { templateContent?: string; kind?: DoubaoKind; theme?: string; guidance?: string };
+type Owner = NonNullable<DoubaoLyricRun["owner"]> & { templateContent?: string; kind?: LyricCompositionMode; theme?: string; guidance?: string };
 type Job = DoubaoLyricRun & {
   workflow?: "compose-review-name";
   template: string;
-  kind?: DoubaoKind;
+  kind?: LyricCompositionMode;
   theme?: string;
   guidance?: string;
   requiredCount?: LyricBlueprintCount;

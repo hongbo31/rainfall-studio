@@ -45,6 +45,9 @@ const modeLabels = { inspiration: "输入灵感", musician: "按艺人信息" };
 const defaultSchedule = { kind: "daily", localTime: "09:00" } as const;
 const musicInputLabels = { title: "歌名", alternateTitle: "B 版歌名（可选）", style: "音乐风格", lyrics: "歌词" } as const;
 const qishuiInputLabels = { title: "歌名一", alternateTitle: "歌名二", inspiration: "灵感", style: "风格描述", lyrics: "歌词" } as const;
+const excludedStudioReleaseLinkFields = new Set(["writingMode", "title", "alternateTitle", "conversationUrl"]);
+const isSelectableQishuiReleaseLink = ({ nodeId, field }: { nodeId: string; field: string }) =>
+  nodeId !== qishuiStudioNode || !excludedStudioReleaseLinkFields.has(field);
 type AiNamedMaterial = QishuiAiSongInput["materials"]["characters"][number];
 const emptyAiNamedMaterial = (): AiNamedMaterial => ({ path: "", name: "" });
 const emptyAiSong = (): QishuiAiSongInput => ({ modelCategory: "auto", inspiration: "",
@@ -433,13 +436,17 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     ? qishuiDraft.publication.accountId ?? "" : "";
   const qishuiGraphPublications = publicationNodeTargets;
   const qishuiReleaseLinked = workflow.edges.some(edge => edge.from === qishuiStudioNode && edge.to === "publish:qishui");
-  const qishuiLinkOptions = qishuiReleaseLinked ? qishuiReleaseSources(workflow) : [];
+  const qishuiReleaseOptions = qishuiReleaseLinked ? qishuiReleaseSources(workflow) : [];
+  const qishuiLinkOptions = qishuiReleaseOptions.filter(isSelectableQishuiReleaseLink);
   const releaseLinkKey = (source: { nodeId: string; field: string }) => JSON.stringify([source.nodeId, source.field]);
-  const releaseLink = qishuiRelease.link;
+  const releaseLink = qishuiRelease.link && isSelectableQishuiReleaseLink(qishuiRelease.link) ? qishuiRelease.link : undefined;
   const releaseLinkValue = releaseLink ? releaseLinkKey(releaseLink) : "";
   const releaseLyrics = qishuiRelease.lyrics;
   const lyricSourceValue = releaseLyrics ? releaseLinkKey(releaseLyrics) : "";
-  const lyricSources = qishuiLinkOptions.filter(source => source.field === "lyrics");
+  const lyricSources = qishuiReleaseOptions.filter(
+    (source): source is typeof source & NonNullable<WorkflowQishuiRelease["lyrics"]> =>
+      source.field === "lyrics" || source.field === "style",
+  );
   const releaseLinkReady = !releaseLink || qishuiLinkOptions.some(option => releaseLinkKey(option) === releaseLinkValue);
   const releaseLyricsReady = !releaseLyrics || lyricSources.some(option => releaseLinkKey(option) === lyricSourceValue);
   const qishuiPublicationGraphMatches = qishuiGraphPublications.length === 0 ||
@@ -651,9 +658,10 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     ...aiSong,
     inspiration: aiSong.inspiration.trim() || (qishuiAiInspirationSources.length ? "使用上游返回结果" : ""),
   }).success;
-  const writesLyrics = workflowLyricComposition(instrumental ? "instrumental" : "vocal", qishuiSetup
-    ? { qishuiStudio: { creationMode: qishuiDraft.creationMode, inputs: availableQishuiInputs } }
-    : { browserMusic: browser }) === "vocal";
+  const composition = workflowLyricComposition(instrumental ? "instrumental" : "vocal", qishuiSetup
+    ? { qishuiStudio: { writingMode: qishuiWritingMode, creationMode: qishuiDraft.creationMode, inputs: availableQishuiInputs } }
+    : { browserMusic: browser });
+  const writesLyrics = composition === "vocal" || composition === "auto";
   const qishuiInputReady = qishuiWritingMode === "ai"
     ? qishuiAiInputValid && (!!qishuiAiTitleASource || !!qishuiDraft.titleA?.trim()) &&
       (!!qishuiAiTitleBSource || !!qishuiDraft.titleB?.trim())
@@ -1353,13 +1361,13 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               {!releaseLinkReady && <option value={releaseLinkValue} disabled>原链接来源不可用</option>}
               {qishuiLinkOptions.map(source => <option key={releaseLinkKey(source)} value={releaseLinkKey(source)}>{source.label}</option>)}
             </select></label>}
-            {qishuiReleaseLinked && <label>歌词<select aria-label="汽水发布歌词来源" value={lyricSourceValue}
+            {qishuiReleaseLinked && <label>描述<select aria-label="汽水发布描述来源" value={lyricSourceValue}
               aria-invalid={!releaseLyricsReady} onChange={event => {
                 const source = lyricSources.find(option => releaseLinkKey(option) === event.target.value);
-                setQishuiRelease(previous => ({ ...previous, lyrics: source ? { nodeId: source.nodeId, field: "lyrics" } : undefined }));
+                setQishuiRelease(previous => ({ ...previous, lyrics: source ? { nodeId: source.nodeId, field: source.field } : undefined }));
               }}>
-              <option value="">选择上游歌词</option>
-              {!releaseLyricsReady && <option value={lyricSourceValue} disabled>原歌词来源不可用</option>}
+              <option value="">选择上游描述</option>
+              {!releaseLyricsReady && <option value={lyricSourceValue} disabled>原描述来源不可用</option>}
               {lyricSources.map(source => <option key={releaseLinkKey(source)} value={releaseLinkKey(source)}>{source.label}</option>)}
             </select></label>}
             {!qishuiReleaseLinked && <p className="muted">连接妙响生成节点后可选择上游结果。</p>}

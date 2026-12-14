@@ -25,7 +25,7 @@ import { readGenerationConfig } from "./generation-config";
 import { requestedLyricReferenceCount } from "./lyric-blueprints";
 import {
   lyricGenerationMessages, lyricNamingMessages, lyricPipelineLyricsLimit, lyricReviewMessages, lyricReviewScopeCorrection,
-  readLyricGeneration, readLyricNames, readLyricReview, lyricTitleQualityIssue, type LyricNamePair, type LyricPipelineKind,
+  readLyricGeneration, readLyricNames, readLyricReview, lyricTitleQualityIssue, type LyricNamePair, type LyricCompositionMode,
 } from "./lyric-pipeline";
 import { LyricReferenceHistory } from "./lyric-reference-history";
 import { retainUniqueLyricTitles } from "./lyric-title-repair";
@@ -53,7 +53,7 @@ type Job = LyricJob & {
   titleRecordedAt?: string;
   claimedOutputTokens?: number;
   referenceCount?: 0 | 1 | 2;
-  compositionKind?: LyricPipelineKind;
+  compositionKind?: LyricCompositionMode;
   draftId?: string;
   attempts?: Partial<Record<Phase, number>>;
   titleRegenerations?: number;
@@ -67,7 +67,7 @@ type Job = LyricJob & {
 };
 
 const PlanStart = LyricStartFieldsSchema.extend({
-  compositionKind: z.enum(["vocal", "instrumental", "inspiration"]).optional(),
+  compositionKind: z.enum(["vocal", "instrumental", "inspiration", "auto"]).optional(),
 });
 type StartInput = z.output<typeof PlanStart> | z.output<typeof LyricInspirationStartSchema>
   | z.output<typeof LyricMiguStartSchema> | z.output<typeof LyricQishuiStartSchema>;
@@ -317,7 +317,7 @@ export class LyricWritingService {
       const template = typeof templateRow?.content === "string" ? templateRow.content : null;
       const promptTemplateId = typeof templateRow?.id === "string" ? templateRow.id : null;
       const manualInspiration = "platform" in input || ("mode" in input && input.mode === "inspiration");
-      const compositionKind: LyricPipelineKind = plan && "compositionKind" in input && input.compositionKind
+      const compositionKind: LyricCompositionMode = plan && "compositionKind" in input && input.compositionKind
         ? input.compositionKind : !plan && manualInspiration ? "inspiration" : songType;
       const miguCreation = migu && { accountId: migu.accountId, templateId: migu.templateId, templateName: migu.templateName,
         templateRevision: migu.templateRevision, language: migu.language, genres: migu.genres, instrumental: migu.instrumental };
@@ -360,13 +360,17 @@ export class LyricWritingService {
       throw Error("LYRIC_RETRY_DRAFT_UNAVAILABLE");
     // An explicit retry can start the new pipeline for an old terminal record.
     if (prior.pipelineVersion !== 1) return {};
+    const upgradedQishuiMode = !!job.qishuiCreation && job.compositionKind === "auto" &&
+      (prior.compositionKind === "inspiration" || prior.compositionKind === "vocal");
     if (prior.profileId !== job.profileId || prior.profileRevision !== job.profileRevision ||
         prior.promptEngineId !== job.promptEngineId || prior.template !== job.template ||
-        prior.compositionKind !== job.compositionKind || prior.artistId !== job.artistId || prior.inspiration !== job.inspiration ||
+        (prior.compositionKind !== job.compositionKind && !upgradedQishuiMode) ||
+        prior.artistId !== job.artistId || prior.inspiration !== job.inspiration ||
         (job.compositionGuidance !== undefined && prior.compositionGuidance !== job.compositionGuidance) ||
         hash(prior.miguCreation ?? null) !== hash(job.miguCreation ?? null) ||
         hash(prior.qishuiCreation ?? null) !== hash(job.qishuiCreation ?? null))
       throw Error("LYRIC_RETRY_DRAFT_UNAVAILABLE");
+    if (upgradedQishuiMode) return {};
     return {
       phase: compositionPhase(prior), draft: prior.draft, draftId: prior.draftId, referenceTitles: prior.referenceTitles,
       compositionGuidance: prior.compositionGuidance,
@@ -395,13 +399,14 @@ export class LyricWritingService {
     const referenceBytes = job.referenceCount === 0 ? 0 : 500 * (180 * 6 + 3);
     const reviewedReferenceBytes = job.referenceCount === 0 ? 0 : (job.referenceCount ?? 20) * (180 * 6 + 3) + lyricStyleLimit * 6;
     const engineBytes = bound(job.template) + bound(job.compositionGuidance ?? "");
-    const lyricBytes = job.compositionKind === "vocal" ? this.lyricLimit(job) * 6 : 0;
+    const canReturnLyrics = job.compositionKind === "vocal" || job.compositionKind === "auto";
+    const lyricBytes = canReturnLyrics ? this.lyricLimit(job) * 6 : 0;
     const bounds: Record<Phase, number> = {
       generate: engineBytes + bound(source) + referenceBytes + 8192,
       score: lyricBytes + engineBytes + bound(job.inspiration) + reviewedReferenceBytes + 12_000,
       title: lyricBytes + 500 * (2 * 40 * 6 + 6) + 40_000,
     };
-    const phases: Phase[] = job.compositionKind === "vocal" ? ["generate", "score", "title"] : ["generate", "title"];
+    const phases: Phase[] = canReturnLyrics ? ["generate", "score", "title"] : ["generate", "title"];
     const estimate = phases.reduce((total, phase) => {
       const initialRequests = lyricPhaseRequestLimit[phase];
       const retryRequests = lyricTitleRegenerationLimit * (phase === "generate" ? 1 : initialRequests);
@@ -541,8 +546,9 @@ export class LyricWritingService {
 
   private acceptGeneration(job: Job, content: string): Partial<Job> {
     const generated = readLyricGeneration(content, job.compositionKind);
-    if (!generated) return this.retryResponse(job, "generate", "LYRIC_RESULT_INVALID",
-      "请返回完整风格描述、指定的创作类型及其需要的内容。");
+    if (!generated) return this.retryResponse(job, "generate", "LYRIC_RESULT_INVALID", job.compositionKind === "auto"
+      ? "请按提示词引擎完成创作并返回有效 JSON，包含风格描述，有唱词时一并返回歌词。"
+      : "请返回完整风格描述、指定的创作类型及其需要的内容。");
     if (job.referenceCount !== undefined && generated.referenceTitles.length !== job.referenceCount)
       return this.retryResponse(job, "generate", "LYRIC_BLUEPRINT_INVALID", "请按本引擎要求返回实际借鉴曲目数。");
     if (this.exceedsLyricLimit(job, generated.draft.lyrics)) return this.retryResponse(job, "generate", "WORKFLOW_LYRICS_TOO_LONG",

@@ -8,14 +8,14 @@ import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
 const { outputFiles } = await build({
-  stdin: { contents: 'export * from "./src/main/qishui-studio-page"; export { QishuiStudio } from "./src/main/qishui-studio"; export { clickQishuiSongDetailAction } from "./src/main/qishui-song-detail-action"; export { readBrowserStepLogs, withBrowserStepLog } from "./src/main/browser-step-log";', resolveDir: process.cwd() },
+  stdin: { contents: 'export * from "./src/main/qishui-studio-page"; export { QishuiStudio } from "./src/main/qishui-studio"; export { clickQishuiSongDetailAction, retryQishuiDetailAction } from "./src/main/qishui-song-detail-action"; export { readBrowserStepLogs, withBrowserStepLog } from "./src/main/browser-step-log";', resolveDir: process.cwd() },
   bundle: true, write: false, platform: "node", format: "esm",
 });
 const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
   findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, splitQishuiClassicTwoTracks,
-  deleteQishuiUntitledProjects, QishuiStudio, clickQishuiSongDetailAction, readBrowserStepLogs, withBrowserStepLog,
+  deleteQishuiUntitledProjects, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction, readBrowserStepLogs, withBrowserStepLog,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const origin = "https://music.douyin.com";
@@ -1350,7 +1350,9 @@ test("汽水开始生成前已显示每日次数上限时不标记请求已提�
 });
 
 test("汽水灵感创作只发行本次候选，授权内容被修改时停止提交", async t => {
-  const { page, input, settings, guard } = await setup(t);
+  const readyStudio = studio.replace('<button data-testid="create-song-button"',
+    '<button class="createBtnEnabled-test" style="background:green" data-testid="create-song-button"');
+  const { page, input, settings, guard } = await setup(t, readyStudio);
   const creation = await prepareQishuiCreation(page, input, settings, guard);
   assert.equal(await page.getByRole("switch").filter({ visible: true }).isChecked(), true);
   assert.equal(await page.getByTestId("model-select").innerText(), "自动");
@@ -1425,6 +1427,33 @@ test("汽水计划接续历史候选遇到发布截断时报告明确拒绝", as
   await automation.closePlanPages(runId);
 });
 
+const releaseWorkInfoDialog = `<div role="dialog" aria-modal="true" id="work-info-error">
+  <h5><span>作品信息获取失败</span></h5>
+  <div>作品信息获取失败，请刷新页面重试</div>
+  <button>返回创作实验室</button><button>刷新</button>
+</div>`;
+
+test("汽水新发布窗口未载入歌名就提示作品信息获取失败时记录截图并结束本次尝试", { timeout: 20_000 }, async t => {
+  const { page, input, settings, guard } = await setup(t,
+    studio.replace('<a id="release">', '<a id="release" target="_blank">'), () => releaseWorkInfoDialog);
+  const phases = [];
+  const automation = new QishuiStudio(await studioLogRoot(t), async record => { phases.push(record.phase); });
+  const runId = randomUUID();
+  await automation.releaseCandidate(input.accountId, input.requestId, { id: "301_302", title: "历史作品" },
+    settings, guard, async () => page, undefined, undefined, { runId, check: async () => {} });
+  await waitForRound(automation, input.accountId);
+  const result = automation.status(input.accountId);
+  assert.equal(result.state, "failed");
+  assert.equal(result.reason, "QISHUI_RELEASE_WORK_INFO_FAILED");
+  assert.ok(result.screenshotId);
+  assert.deepEqual(phases, ["releasing"]);
+  const popup = page.context().pages().find(tab => tab !== page);
+  assert.ok(popup);
+  assert.equal(await popup.locator("#work-info-error").isVisible(), true);
+  await automation.closePlanPages(runId);
+  assert.equal(popup.isClosed(), true);
+});
+
 test("汽水发行关闭遮挡按钮的收藏提示，只点击本曲详情中的入口", async t => {
   const { page, settings, guard } = await setup(t);
   const candidate = { id: "301_302", title: "历史作品" };
@@ -1456,7 +1485,7 @@ test("汽水发行关闭遮挡按钮的收藏提示，只点击本曲详情中�
   assert.equal(await target.getByRole("checkbox").isChecked(), false);
 });
 
-test("汽水发行按钮被无关闭入口的浮层完全遮挡时只打开本曲发布页一次", { timeout: 15_000 }, async t => {
+test("汽水发行按钮被完全遮挡时等浮层消失后用真实点击打开一次", { timeout: 15_000 }, async t => {
   const { page, guard } = await setup(t, studio.replace('<a id="release">', '<a id="release" target="_blank">'));
   const candidate = { id: "301_302", title: "历史作品" };
   await page.evaluate(() => {
@@ -1468,9 +1497,13 @@ test("汽水发行按钮被无关闭入口的浮层完全遮挡时只打开本�
     const overlay = document.createElement("div");
     overlay.style.cssText = "position:fixed;right:24px;bottom:24px;width:300px;height:180px;z-index:999;background:gray";
     overlay.onclick = () => { document.body.dataset.overlayClicked = "true"; };
-    document.querySelector("#assets button").addEventListener("click", () => document.body.append(overlay));
-    document.querySelector("#release").onclick = () => {
+    document.querySelector("#assets button").addEventListener("click", () => {
+      document.body.append(overlay);
+      setTimeout(() => overlay.remove(), 3500);
+    });
+    document.querySelector("#release").onclick = event => {
       document.body.dataset.releaseClicks = String(Number(document.body.dataset.releaseClicks ?? "0") + 1);
+      document.body.dataset.trustedRelease = String(event.isTrusted);
     };
   });
   const tracked = [];
@@ -1478,7 +1511,18 @@ test("汽水发行按钮被无关闭入口的浮层完全遮挡时只打开本�
   assert.deepEqual(tracked, [target]);
   assert.equal(new URL(target.url()).searchParams.get("title"), candidate.title);
   assert.deepEqual(await page.evaluate(() => [document.body.dataset.releaseClicks, document.body.dataset.wrongRelease,
-    document.body.dataset.overlayClicked]), ["1", undefined, undefined]);
+    document.body.dataset.overlayClicked, document.body.dataset.trustedRelease]), ["1", undefined, undefined, "true"]);
+});
+
+test("汽水歌曲详情按钮不可用时恰好重试三次，每次间隔至少五秒", { timeout: 22_000 }, async () => {
+  const attempts = [];
+  await assert.rejects(retryQishuiDetailAction(() => {}, "release-song-button", ["UNAVAILABLE"], async retry => {
+    assert.equal(retry, attempts.length);
+    attempts.push(performance.now());
+    throw Error("UNAVAILABLE");
+  }), { message: "UNAVAILABLE" });
+  assert.equal(attempts.length, 4);
+  assert.ok(attempts.slice(1).every((time, index) => time - attempts[index] >= 5000));
 });
 
 test("汽水详情入口在模态弹窗或禁用状态下不会自动点击", async t => {
@@ -1825,8 +1869,11 @@ for (const mode of ["点击链接", "链接被遮挡", "手填工程链接", "�
             document.body.dataset.more = "yes";
             const item = document.createElement("button");
             item.textContent = "发行歌曲";
+            item.setAttribute("aria-busy", "true");
+            setTimeout(() => item.removeAttribute("aria-busy"), 850);
             document.body.append(item);
             item.onclick = () => {
+              if (item.hasAttribute("aria-busy")) return;
               item.remove();
               const reply = document.createElement("div");
               reply.className = "assistantMessageRow-fixture";
@@ -2216,7 +2263,8 @@ test("汽水从上半页直达发布设置，只操作发布设置入口", async
     .replace('<a id="release">', '<a id="release" target="_blank">');
   const releasePage = title => astraRelease(title)
     .replace('<section data-step-panel="songs">', '<section data-step-panel="songs" style="min-height:150vh">')
-    .replace('<section data-step-panel="authInfo">', '<section data-step-panel="authInfo" hidden>');
+    .replace('<section data-step-panel="authInfo">', '<section data-step-panel="authInfo" hidden>') +
+    releaseWorkInfoDialog.replace('id="work-info-error"', 'id="work-info-error" hidden');
   const { page, settings, guard } = await setup(t, studioPage, releasePage);
   const candidate = { id: "301_302", title: "历史作品" };
   const target = await openQishuiCandidateRelease(page, candidate, guard, guard, guard);
@@ -2227,6 +2275,42 @@ test("汽水从上半页直达发布设置，只操作发布设置入口", async
   assert.equal(await body.getAttribute("data-upload-opened"), null);
   assert.equal(await target.locator('[data-field="songs.0.title"] input').inputValue(), candidate.title);
   assert.equal(await target.getByRole("checkbox").isChecked(), false);
+});
+
+test("汽水等待发行音频时出现作品信息获取失败，终止等待且不点击发布", { timeout: 15_000 }, async t => {
+  const { page, settings, guard } = await setup(t, studio, astraRelease);
+  const title = "历史作品";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  await page.evaluate(() => {
+    document.querySelector('[data-clips-slot]').setAttribute('aria-busy', 'true');
+    document.querySelector('button[data-ready]').addEventListener('click', () => { document.body.dataset.publishClicked = '1'; });
+  });
+  const steps = [];
+  let showFailure;
+  await assert.rejects(prepareQishuiAuthorization(page, title, settings, guard, step => {
+    steps.push(step);
+    if (step === "waiting-release-data") showFailure = page.evaluate(dialog => {
+      setTimeout(() => document.body.insertAdjacentHTML('beforeend', dialog), 500);
+    }, releaseWorkInfoDialog);
+  }),
+    { message: "QISHUI_RELEASE_WORK_INFO_FAILED" });
+  await showFailure;
+  assert.ok(steps.includes("waiting-release-data"));
+  assert.equal(await page.locator("body").getAttribute("data-publish-clicked"), null);
+});
+
+test("汽水等待授权弹窗时报告作品信息获取失败", { timeout: 15_000 }, async t => {
+  const { page, settings, guard } = await setup(t, studio, title => release(title).replace(
+    '<button onclick="document.querySelector(\'#agreement\').hidden=false">',
+    '<button onclick="document.querySelector(\'#work-info-error\').hidden=false">') +
+    releaseWorkInfoDialog.replace('id="work-info-error"', 'id="work-info-error" hidden'));
+  const title = "历史作品";
+  await page.goto(origin + "/console/complete-publish?title=" + encodeURIComponent(title));
+  const steps = [];
+  await assert.rejects(prepareQishuiAuthorization(page, title, settings, guard, step => steps.push(step)),
+    { message: "QISHUI_RELEASE_WORK_INFO_FAILED" });
+  assert.equal(steps.at(-1), "waiting-authorization");
+  assert.equal(await page.getByRole("dialog", { name: "歌曲授权确认" }).count(), 0);
 });
 
 for (const settingsOpen of [true, false]) {

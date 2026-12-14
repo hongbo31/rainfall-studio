@@ -14,7 +14,7 @@ const rowSchema = z.strictObject({
   step: label, phase: z.enum(["begin", "ok", "error"]), operation: z.enum(["stage", "click", "wait", "fill"]),
   target: label.optional(), timeoutMs: z.number().int().min(0).max(3_600_000).optional(),
   elapsedMs: z.number().int().min(0).max(86_400_000).optional(), code: label.optional(),
-  reason: z.enum(["等待超时", "目标元素不存在或未就绪", "目标元素不可点击", "页面已改变或加载失败", "平台拒绝或返回错误", "操作已停止", "凭据未配置或失效", "模型或参数不支持", "额度不足或请求受限", "请求结果未确认", "原因未知"]).optional(),
+  reason: z.enum(["等待超时", "目标元素不存在或未就绪", "目标元素不可点击", "页面已改变或加载失败", "本轮歌曲身份未核对通过", "平台拒绝或返回错误", "操作已停止", "凭据未配置或失效", "模型或参数不支持", "额度不足或请求受限", "请求结果未确认", "原因未知"]).optional(),
 });
 export type BrowserStepRow = z.infer<typeof rowSchema>;
 type Context = { root: string; platform: BrowserStepRow["platform"]; requestId: string;
@@ -27,6 +27,7 @@ const errorCode = (value: string | undefined) => safe(value) ?? "ERROR_UNCLASSIF
 const errorName = (error: unknown) => error instanceof Error && error.name === "TimeoutError"
   ? "ERROR_TIMEOUT" : error instanceof Error ? error.message : undefined;
 function reasonFor(code: string) {
+  if (code === "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED" || code === "QISHUI_AI_SONG_DETAIL_MISMATCH") return "本轮歌曲身份未核对通过";
   if (/TIMEOUT|TIMED_OUT/iu.test(code)) return "等待超时";
   if (/CREDENTIAL|SECURE_STORAGE|HTTP_401|API_KEY/iu.test(code)) return "凭据未配置或失效";
   if (/MODEL|PROFILE|CONFIGURATION|HTTP_400/iu.test(code)) return "模型或参数不支持";

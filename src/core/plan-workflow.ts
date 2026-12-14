@@ -11,7 +11,7 @@ import { doubaoPlanIssue, doubaoPlanMaterial, tickDoubaoPlanLyrics } from "./pla
 import { tickTianyinPlanLyrics, tianyinPlanIssue, tianyinPlanMaterial } from "./plan-tianyin-lyrics";
 import { withoutWorkflowLyrics, workflowBrowserMusic, workflowLyricComposition, workflowPuleInputsComplete } from "../shared/plan-workflow-fields";
 import { puleCustomLyricsLimit } from "../shared/plan-pule";
-import { cleanPuleGeneratedText, puleSongFields } from "../shared/pule-browser";
+import { cleanPuleGeneratedText, puleContentRejected, puleSongFields } from "../shared/pule-browser";
 import { z } from "zod";
 import { isPlanCenterDefinition, type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun } from "../shared/plan-center";
 import type { Repository, Row } from "./database";
@@ -28,6 +28,12 @@ const workflowArtistDetails = z.object({ profile: artistProfileSchema, secondSin
 // Keep format metadata separate from the strict stage and provider receipt schemas.
 export const planMusicLyricsFormatKey = (attemptId: string) => "plan-center:music-lyrics-format:" + attemptId;
 export const sunoSensitiveContentRejected = "SUNO_CN_CONTENT_REJECTED";
+
+export function workflowBrowserContentRejection(workflow: PlanCenterPlan["workflow"]) {
+  const provider = workflowBrowserMusic(workflow)?.provider;
+  if (provider === "suno_cn") return sunoSensitiveContentRejected;
+  if (provider === "yourmusic") return puleContentRejected;
+}
 
 export function planMusicUsesLyricInput(run: PlanCenterRun, item: PlanCenterItem) {
   if (run.snapshot.songType === "instrumental") return false;
@@ -360,12 +366,13 @@ export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: s
     throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
   const hasLyrics = typeof version.lyrics === "string" && !!version.lyrics.trim();
   if (job.pipelineVersion === 1) {
-    const needsLyrics = workflowLyricComposition(plan.songType, plan.workflow) === "vocal";
+    const composition = workflowLyricComposition(plan.songType, plan.workflow);
     const review = job.draft?.review;
     const scored = review && typeof review.analysis === "string" &&
       Number.isInteger(review.score) && review.score >= 0 && review.score <= 100;
     if (!job.resultVersionId || !job.draft || job.draft.style !== version.style ||
-        job.draft.lyrics !== version.lyrics || hasLyrics !== needsLyrics || (needsLyrics && !scored))
+        job.draft.lyrics !== version.lyrics || (composition !== "auto" && hasLyrics !== (composition === "vocal")) ||
+        (hasLyrics && !scored))
       throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
   } else {
     // Validate saved evidence from executions that finished before the pipeline changed.

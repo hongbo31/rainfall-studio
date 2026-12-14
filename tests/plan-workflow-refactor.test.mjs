@@ -23,6 +23,7 @@ const { outputFiles } = await build({
     export { tianyinPlanIssue } from './src/core/plan-tianyin-lyrics';
     export { planPuleAction } from './src/core/plan-pule';
     export { planQishuiStudioAction } from './src/core/plan-qishui-studio';
+    export { planStageStatus } from './src/renderer/plan-execution-labels';
     export { saveQishuiStudioSettings, listQishuiStyles, saveQishuiStyle, listQishuiStudioGeneratedCandidates, readQishuiStudioRun,
       recordQishuiStudioCheckpoint, qishuiStudioLinkedProjectIds, recordQishuiReleaseFailure, listQishuiReleaseFailures } from './src/core/qishui-studio';
     export { createPlanPuleRunner } from './src/main/plan-pule';
@@ -48,7 +49,7 @@ const { Repository, PlanWorkflowGraphSchema, PlanCenterService, LyricWritingServ
   syncWorkflowPublications, workflowQishuiScope, resolveFanqieWork, tickPlanLyrics, callPublicationTasks, tickPublicationTasks,
   coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox, planQishuiStudioAction, saveQishuiStudioSettings,
   listQishuiStyles, saveQishuiStyle, listQishuiStudioGeneratedCandidates, readQishuiStudioRun, recordQishuiStudioCheckpoint,
-  qishuiStudioLinkedProjectIds, recordQishuiReleaseFailure, listQishuiReleaseFailures, TianyinLyrics, tianyinPlanIssue } = compiled.exports;
+  qishuiStudioLinkedProjectIds, recordQishuiReleaseFailure, listQishuiReleaseFailures, TianyinLyrics, tianyinPlanIssue, planStageStatus } = compiled.exports;
 
 test("Tianyin work can be claimed only with the saved Netease account", t => {
   const repo = new Repository(":memory:");
@@ -191,36 +192,42 @@ test("Qishui plans with old authorization settings can start without edits", t =
   assert.ok(action("Jobs").some(job => job.runId === legacyRun.id));
 });
 
-test("Qishui release cutoff reruns the canvas at most three times with fresh request IDs", t => {
+for (const [failure, reason] of [["cutoff", "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE"],
+  ["work info failure", "QISHUI_RELEASE_WORK_INFO_FAILED"]])
+test(`Qishui release ${failure} reruns the canvas at most three times with fresh request IDs`, t => {
   const x = fixture(t, { configure: false, archive: false });
   const { run, action } = qishuiFixture(x);
-  const requests = new Set();
+  const [completed] = action("Jobs");
+  action("Record", { runId: run.id, status: { requestId: completed.input.requestId,
+    state: "completed", step: "classic-instrumental-ready", title: "已完成的作品" } });
+  const requests = new Set([completed.input.requestId]);
   for (let ordinal = 1; ordinal <= 4; ordinal++) {
     const [job] = action("Jobs");
     assert.equal(job?.runId, run.id);
     assert.equal(requests.has(job.input.requestId), false);
     requests.add(job.input.requestId);
     action("Record", { runId: run.id, status: { requestId: job.input.requestId,
-      state: "failed", step: "waiting-authorization", reason: "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE" } });
+      state: "failed", step: "opening-release", reason } });
     const detail = x.rpc("runDetail", { runId: run.id });
-    assert.equal(detail.stageAttempts.filter(attempt => attempt.stage === "music_submit").length, ordinal);
+    assert.equal(detail.stageAttempts.filter(attempt => attempt.stage === "music_submit").length, ordinal + 1);
   }
-  assert.equal(x.rpc("runDetail", { runId: run.id }).run.state, "failed");
+  const detail = x.rpc("runDetail", { runId: run.id });
+  assert.equal(detail.run.state, "failed");
+  assert.deepEqual(detail.items.map(item => item.state), ["completed", "failed"]);
   assert.deepEqual(action("Jobs"), []);
 });
 
-for (const generationTimedOut of [false, true]) test(generationTimedOut
-  ? "Qishui confirmed generation timeout restarts a lyric-linked canvas from lyric writing"
-  : "Qishui release cutoff restarts a lyric-linked canvas from lyric writing", t => {
+for (const [failure, state, step, reason] of [
+  ["release cutoff", "failed", "waiting-authorization", "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE"],
+  ["confirmed generation timeout", "unknown", "rechecking-generation-timeout", "QISHUI_GENERATION_RETRYABLE_TIMEOUT"],
+  ["release work info failure", "failed", "opening-release", "QISHUI_RELEASE_WORK_INFO_FAILED"],
+]) test(`Qishui ${failure} restarts a lyric-linked canvas from lyric writing`, t => {
   const x = fixture(t, { archive: false });
   const { run, action } = qishuiFixture(x, true);
   tickPlanCenter(x.studio);
   finishQishuiLyrics(x, "");
   const [job] = action("Jobs");
-  action("Record", { runId: run.id, status: { requestId: job.input.requestId,
-    state: generationTimedOut ? "unknown" : "failed",
-    step: generationTimedOut ? "rechecking-generation-timeout" : "waiting-authorization",
-    reason: generationTimedOut ? "QISHUI_GENERATION_RETRYABLE_TIMEOUT" : "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE" } });
+  action("Record", { runId: run.id, status: { requestId: job.input.requestId, state, step, reason } });
   assert.deepEqual(action("Jobs"), []);
   const next = x.center.next({ runId: run.id });
   assert.equal(next?.stage, "lyric_write");
@@ -299,11 +306,12 @@ function recordLyricReply(service, request, content) {
 }
 
 function finishQishuiLyrics(x, lyrics, prompt = "舒缓合成器与留白", optimizedLyrics = lyrics,
-  names = { title: "晨雾微光", alternateTitle: "远处空庭" }) {
+  names = { title: "晨雾微光", alternateTitle: "远处空庭" }, inspectDraftRequest = () => {}) {
   tickPlanCenter(x.studio);
   const { id } = x.lyrics.ready()[0];
   const request = x.lyrics.claim(id);
   assert.ok(request.messages[1].content.startsWith(prompt));
+  inspectDraftRequest(request);
   const drafted = recordLyricReply(x.lyrics, request, { style: "柔和的合成器",
     ...(lyrics ? { language: "中文", lyrics } : {}) });
   assert.equal(drafted.phase, lyrics ? "score" : "title");
@@ -372,7 +380,11 @@ test("Qishui AI conversation URL reaches the connected publication node for each
   assert.deepEqual(publication.qishui, []);
 });
 
-test("Qishui AI instrumental keeps the saved conversation visible before a publication receipt", t => {
+for (const [step, failure] of [
+  ["opening-release", "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED"],
+  ["ai-locating-release-song", "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED"],
+  ["ai-waiting-release-detail", "QISHUI_AI_DETAIL_RELEASE_UNAVAILABLE"],
+]) test(`Qishui AI keeps the conversation visible and resumes the original song after ${step}`, t => {
   const x = fixture(t, { configure: false, archive: false });
   const { run, action } = qishuiFixture(x, false, "instrumental", undefined, {
     writingMode: "ai", titleA: "第一首", titleB: "第二首", aiSong: { modelCategory: "auto", inspiration: "原创旋律",
@@ -384,18 +396,32 @@ test("Qishui AI instrumental keeps the saved conversation visible before a publi
   const checkpoint = { requestId, accountId, publication, promptTemplateId: settings.promptTemplateId, at: new Date().toISOString() };
   recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase: "generating" });
   recordQishuiStudioCheckpoint(x.repo, { ...checkpoint, phase: "conversation-ready", title: "生成甲",
-    candidateId: "0_123456", conversationUrl });
-  const opening = { requestId, state: "running", step: "opening-release" };
+    alternateTitle: "生成甲", aiCandidateDurations: ["3:23", "3:24"], candidateId: "0_123456", conversationUrl });
+  const opening = { requestId, state: "running", step };
   action("Record", { runId: run.id, status: opening });
   const readAttempt = () => x.rpc("runDetail", { runId: run.id }).stageAttempts.find(attempt => attempt.stage === "music_submit");
   assert.equal(readAttempt().state, "waiting");
   assert.equal(readAttempt().result.conversationUrl, conversationUrl);
+  assert.match(planStageStatus(readAttempt().state, readAttempt().reason), /核对本轮候选|发行全曲|全曲发行/u);
 
   action("Record", { runId: run.id, status: { ...opening, conversationUrl } });
-  action("Record", { runId: run.id, status: { ...opening, state: "failed", reason: "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED" } });
+  action("Record", { runId: run.id, status: { ...opening, state: "failed", reason: failure } });
   const persisted = new CenterStore(x.repo).get("stage", readAttempt().id);
   assert.equal(persisted.state, "failed");
   assert.equal(persisted.result.conversationUrl, conversationUrl);
+
+  const resumed = x.rpc("retry", { attemptId: persisted.id });
+  assert.equal(resumed.id, persisted.id);
+  assert.equal(resumed.externalTaskId, requestId);
+  const [retry] = action("Jobs");
+  assert.equal(retry.retryOriginalRelease, true);
+  assert.equal(retry.input.requestId, requestId);
+  assert.equal(retry.resume?.conversationUrl, conversationUrl);
+  assert.deepEqual(retry.resume?.aiCandidateDurations, ["3:23", "3:24"]);
+  assert.equal(retry.resume?.candidateId, "0_123456");
+  action("Record", { runId: run.id, status: opening });
+  const [checking] = action("Jobs");
+  assert.equal(checking.retryOriginalRelease, undefined);
 });
 
 test("Qishui publication reads a legacy link even when the saved publication mode differs from generation", t => {
@@ -706,6 +732,31 @@ test("Qishui inspiration can explicitly use a reviewed lyric as its prompt", t =
   assert.equal(job.input.inspiration, optimized);
   assert.equal(job.input.lyrics, "");
 });
+
+for (const lyrics of ["[主歌]\n晨雾散去，你走过空庭~", ""]) {
+  test(`Qishui AI writing passes through returned style ${lyrics ? "and lyrics" : "without lyrics"}`, t => {
+    const x = fixture(t, { archive: false });
+    const { run, action } = qishuiFixture(x, true, "vocal", undefined, {
+      writingMode: "ai", creationMode: "inspiration",
+      aiSong: { modelCategory: "auto", inspiration: "暮色里的院落",
+        materials: { referenceImages: [], characters: [], scenes: [] } },
+      aiInputs: { titleA: "title", titleB: "alternateTitle", inspiration: ["style", "lyrics"] },
+    }, undefined, true, { lyrics: { nodeId: "lyrics", field: "lyrics" } });
+    const result = finishQishuiLyrics(x, lyrics, undefined, lyrics, undefined, request => {
+      const prompt = request.messages.map(message => message.content).join("\n");
+      assert.doesNotMatch(prompt, /只需要风格描述|省略歌词|省略 lyrics/u);
+      assert.match(prompt, /按提示词引擎决定创作内容/u);
+    });
+    assert.equal(result.versions[0].lyrics, lyrics || undefined);
+    const [job] = action("Jobs");
+    assert.equal(job.runId, run.id);
+    assert.ok(job.input.aiSong.inspiration.includes("柔和的合成器"));
+    assert.equal(job.input.aiSong.inspiration.includes("【歌词】"), !!lyrics);
+    if (lyrics) assert.ok(job.input.aiSong.inspiration.includes(lyrics));
+    const [item] = new CenterStore(x.repo).all("item", { field: "runId", values: [run.id] });
+    assert.equal(item.material.lyrics, lyrics || undefined);
+  });
+}
 
 test("Qishui Studio plan uses its selected instrumental style and reserves room for the suffix", t => {
   const x = fixture(t, { archive: false });

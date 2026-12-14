@@ -137,11 +137,11 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
   if (typeof id !== "string") return null;
   const row = repo.maybe("settings", runKey(accountId, id))?.value;
   if (!row) return null;
-  const { phase, title, releaseUrl, projectUrl, alternateTitle, conversationUrl, candidateId,
+  const { phase, title, releaseUrl, projectUrl, alternateTitle, conversationUrl, candidateId, aiCandidateDurations,
     promptTemplateId } = QishuiStudioCheckpointSchema.parse(row);
   if (phase === "conversation-ready" && conversationUrl) return { requestId: id, title, state: "completed",
     step: "ai-conversation-ready", conversationUrl, candidateId, sourcePromptTemplateId: promptTemplateId,
-    ...(alternateTitle ? { alternateTitle } : {}) };
+    ...(alternateTitle ? { alternateTitle } : {}), ...(aiCandidateDurations ? { aiCandidateDurations } : {}) };
   if (phase === "reviewing" || phase === "exported") return { requestId: id, title, state: "completed",
     step: phase === "reviewing" ? "in-review" : projectUrl ? "project-link-ready" : releaseUrl ? "ai-release-link-ready" : "export-complete",
     ...(projectUrl ? { projectUrl, candidateId, sourcePromptTemplateId: promptTemplateId } : {}), ...(releaseUrl ? { releaseUrl } : {}), ...(alternateTitle ? { alternateTitle } : {}) };
@@ -156,6 +156,7 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
     step: phase === "generating" ? "generating" : dispatched ? "opening-release" : "waiting-review",
     ...(projectUrl ? { projectUrl } : {}), ...(releaseUrl ? { releaseUrl } : {}),
     ...(conversationUrl ? { conversationUrl, sourcePromptTemplateId: promptTemplateId,
+      ...(aiCandidateDurations ? { aiCandidateDurations } : {}),
       ...(phase === "releasing" ? { releaseCanResume: true } : {}) } : {}),
     reason: phase === "generating" ? "QISHUI_GENERATION_RECEIPT_UNKNOWN" : "QISHUI_RELEASE_RECEIPT_UNKNOWN" };
 }

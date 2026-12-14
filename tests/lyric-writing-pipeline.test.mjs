@@ -67,6 +67,8 @@ test("人声统一经过初稿、优化评分、命名，分数低也只评审�
   f.service.start(input);
   const generate = f.service.claim(input.id);
   assert.equal(generate.phase, "generate");
+  assert.ok(generate.messages[0].content.includes("所有不应被唱出的内容都必须用半角方括号 [] 完整包住"));
+  assert.ok(generate.messages[0].content.includes("[间奏：古琴独奏]"));
   assert.ok(generate.messages[1].content.startsWith(f.template + "\n\n"));
   assert.deepEqual(exclusions(generate, referenceHeading), ["先前蓝本"]);
   const draft = f.record(generate, { style, lyrics: initial, language: "中文", referenceTitles: ["原曲甲"], title: "旧一次取名应忽略" });
@@ -75,6 +77,8 @@ test("人声统一经过初稿、优化评分、命名，分数低也只评审�
   assert.equal(draft.versions.length, 0);
   const review = f.service.claim(input.id);
   assert.equal(review.phase, "score");
+  assert.ok(review.messages[0].content.includes("所有不应被唱出的内容都必须用半角方括号 [] 完整包住"));
+  assert.ok(review.messages[0].content.includes("提交前检查并补齐遗漏的方括号"));
   assert.ok(review.messages[1].content.includes("[歌词]\n" + initial));
   const reviewed = f.record(review, { analysis: "保留段落，精简第一句。", lyrics: optimized, score: 67 });
   assert.equal(reviewed.phase, "title");
@@ -196,6 +200,8 @@ test("无词回复兼容缺省类型和占位，带词回复仍必须提供有�
   assert.equal(readLyricGeneration(JSON.stringify({ title: "只有标题" }), "instrumental"), null);
   assert.equal(readLyricGeneration(JSON.stringify({ style, lyrics: initial }), "instrumental"), null);
   assert.equal(readLyricGeneration(JSON.stringify({ style, lyrics: initial })).draft.lyrics, initial);
+  assert.equal(readLyricGeneration(JSON.stringify({ kind: "inspiration", style, lyrics: initial }), "auto").draft.lyrics, initial);
+  assert.deepEqual(readLyricGeneration(JSON.stringify({ kind: "vocal", style }), "auto").draft, { style });
 });
 
 test("并行生成时事务复核蓝本，重复回复重做初稿并发送最新窗口", t => {

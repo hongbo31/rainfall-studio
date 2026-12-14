@@ -11,6 +11,20 @@ export const qishuiModels = ["Sodance v3.0", "MiniMax v2.6", "TemPolor v4.1a", "
   "SeedMusic v1.0 preview", "TemPolor v4.0", "Sway v5.5"] as const;
 export const qishuiAiVideoModels = ["modelName-aATc2D", "Seedance 2.0 Pro", "Seedance 2.0 Mini"] as const;
 export const qishuiAiStudioUrl = qishuiOrigin + "/studio";
+export const qishuiAiReleaseIdentityFailure = "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED";
+export const qishuiAiOriginalReleaseRetry = "QISHUI_AI_ORIGINAL_RELEASE_RETRY";
+export const qishuiStudioProgressPrefix = "QISHUI_STUDIO_PROGRESS:";
+export function canRetryQishuiAiRelease(reason: string | undefined, step: unknown) {
+  if (reason === qishuiAiReleaseIdentityFailure && step === "opening-release") return true;
+  if (step === "ai-locating-release-song")
+    return reason === qishuiAiReleaseIdentityFailure || reason === "QISHUI_CANDIDATE_UNAVAILABLE";
+  return step === "ai-waiting-release-detail" && (reason === qishuiAiReleaseIdentityFailure ||
+    reason === "QISHUI_AI_SONG_DETAIL_UNAVAILABLE" || reason === "QISHUI_AI_SONG_DETAIL_MISMATCH" ||
+    reason === "QISHUI_AI_DETAIL_RELEASE_UNAVAILABLE" || reason === "QISHUI_RELEASE_ENTRY_LOADING_TIMEOUT" ||
+    reason === "QISHUI_RELEASE_ENTRY_UNAVAILABLE" ||
+    reason === "QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE" ||
+    reason === "QISHUI_AI_CANDIDATE_PAIR_CHANGED" || reason === "QISHUI_AI_CANDIDATE_TITLE_AMBIGUOUS");
+}
 const qishuiExportResultWaitMinutes = 15;
 export const qishuiExportResultTimeoutMs = qishuiExportResultWaitMinutes * 60_000;
 const qishuiReleaseDataWaitMinutes = 15;
@@ -48,8 +62,9 @@ export const qishuiInstrumentalStyleSuffix = "\n纯音乐，无人声、无歌�
 export const qishuiGenerationRetryableRejection = "QISHUI_GENERATION_RETRYABLE_REJECTION";
 export const qishuiGenerationRetryableTimeout = "QISHUI_GENERATION_RETRYABLE_TIMEOUT";
 export const qishuiReleaseRetryableCutoff = "QISHUI_RELEASE_AUDIO_CUTOFF_RETRYABLE";
+export const qishuiReleaseWorkInfoFailed = "QISHUI_RELEASE_WORK_INFO_FAILED";
 export const qishuiCanvasRetryReasons: ReadonlySet<string> = new Set([
-  qishuiGenerationRetryableRejection, qishuiGenerationRetryableTimeout, qishuiReleaseRetryableCutoff,
+  qishuiGenerationRetryableRejection, qishuiGenerationRetryableTimeout, qishuiReleaseRetryableCutoff, qishuiReleaseWorkInfoFailed,
 ]);
 const account = z.strictObject({ accountId: z.uuid() });
 export const QishuiStudioSettingsSchema = account.extend({
@@ -204,6 +219,7 @@ export type QishuiStudioRun = {
   conversationUrl?: string;
   sourcePromptTemplateId?: string | null;
   alternateTitle?: string;
+  aiCandidateDurations?: readonly [string, string];
   releaseCanResume?: boolean;
 };
 export type QishuiStudioReleaseSource = {
@@ -278,6 +294,7 @@ export const QishuiStudioCheckpointSchema = account.extend({
   projectUrl: QishuiProjectUrlSchema.optional(),
   conversationUrl: QishuiAiConversationUrlSchema.optional(),
   alternateTitle: z.string().trim().min(1).max(200).optional(),
+  aiCandidateDurations: z.tuple([z.string().regex(/^(?:\d+:)?\d+:\d{2}$/u), z.string().regex(/^(?:\d+:)?\d+:\d{2}$/u)]).optional(),
   manualProject: z.literal(true).optional(),
   promptTemplateId: z.uuid().nullable(),
   promptEngine: z.string().optional(),
@@ -316,9 +333,14 @@ export const qishuiStudioCreationErrors = {
   QISHUI_RELEASE_BROWSER_SCOPE_CHANGED: "已无法核实本次编辑器的浏览器会话，发行窗口尚未打开。",
   QISHUI_RELEASE_SOURCE_INVALID: "请选择汽水发行节点可用的上游结果。",
   QISHUI_AI_CANDIDATE_IDENTITY_CHANGED: "定位到的歌曲与本次生成记录不一致，请核对妙响对话。",
+  QISHUI_AI_ORIGINAL_RELEASE_RETRY: "正在从原妙响对话核对歌曲并继续发行。",
+  QISHUI_AI_ORIGINAL_RELEASE_MISSING: "找不到本次已生成歌曲的核对记录，请打开原妙响对话查看。",
   QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE: "歌曲已生成，但未能在当前对话中定位本轮回复。请打开官网窗口核对原任务。",
   QISHUI_AI_CANDIDATE_PAIR_CHANGED: "找到了本轮回复，但两首歌曲卡片未完整显示。请在原对话核对歌曲。",
-  QISHUI_AI_SONG_DETAIL_UNAVAILABLE: "未等到本首歌的详情和「发行全曲」按钮。",
+  QISHUI_AI_SONG_DETAIL_UNAVAILABLE: "歌曲已生成，但未等到本首歌的详情面板。",
+  QISHUI_AI_SONG_DETAIL_MISMATCH: "歌曲已生成，但右侧详情仍未显示本次选中的版本。",
+  QISHUI_AI_DETAIL_RELEASE_UNAVAILABLE: "已确认本次歌曲详情，但底部「发行全曲」暂不可操作。",
+  QISHUI_RELEASE_ENTRY_LOADING_TIMEOUT: "歌曲详情或「发行全曲」按钮在 60 秒内未加载就绪，尚未点击发行。",
   QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE: "本首歌详情中的「编辑器」按钮不可用。",
   QISHUI_AI_EDITOR_START_UNAVAILABLE: "点击「编辑器」后，未等到打开确认或音轨界面。",
   QISHUI_EDITOR_SWITCH_CONFIRMATION_AMBIGUOUS: "无法唯一确认「保存并打开」按钮。请查看官网编辑器窗口。",
@@ -333,6 +355,7 @@ export const qishuiStudioCreationErrors = {
   [qishuiGenerationRetryableRejection]: "妙响明确提示本次歌曲生成失败。系统会从画布作词节点重新生成，再提交妙响；最多自动重试 3 次。",
   [qishuiGenerationRetryableTimeout]: "妙响生成超时，复查后仍未确认候选歌曲。当前歌曲按画布规则最多补跑 3 次。",
   [qishuiReleaseRetryableCutoff]: "汽水拒绝发布，提示音频结尾有明显截断感。当前歌曲的画布最多自动重跑 3 次。",
+  [qishuiReleaseWorkInfoFailed]: "汽水发布页提示作品信息获取失败。计划中的当前歌曲最多自动重跑 3 次。",
   QISHUI_GENERATION_DESCRIPTION_UNSUPPORTED: "汽水官网拒绝了本次创作描述：描述暂不支持生成。请调整风格描述或歌词后再执行。",
   QISHUI_GENERATION_REJECTED: "汽水官网提示歌曲生成失败；请查看失败截图中的官网提示，调整内容后再执行。",
   QISHUI_GENERATION_AMBIGUOUS: "汽水已收到生成操作，但页面候选无法确认本次生成的两首歌曲。请在官网核对结果，不要重复提交。",
@@ -421,14 +444,27 @@ export const qishuiStudioCreationErrors = {
   QISHUI_AI_SPLIT_TWO_TRACKS_UNAVAILABLE: "音轨分离菜单中未找到“2轨”选项，请检查编辑器。",
   QISHUI_AI_SPLIT_TWO_TRACKS_NOT_ACCEPTED: "已点击“2轨”，但菜单未关闭且未开始分离；请检查编辑器和失败截图。",
   QISHUI_AI_SONG_PAIR_TIMEOUT: "已等待 AI 写歌 10 分钟，仍未确认两首歌曲生成完成。请在汽水官网核对本次对话。",
+  QISHUI_AI_CONVERSATION_CONFIRMATION_EXHAUSTED: "已在本次对话自动回复 4 次，官网仍要求确认。请打开原对话查看。",
+  QISHUI_AI_REPLY_ACTION_UNAVAILABLE: "AI 回复后的操作按钮一直未就绪。请打开本次对话核对。",
+  QISHUI_AI_REPLY_ACTION_UNCONFIRMED: "已尝试点击 AI 回复中的按钮，官网未确认操作结果。请在原对话核对。",
+  QISHUI_AI_CONVERSATION_CHANGED: "汽水官网已切换对话，流程已暂停。请打开原对话核对歌曲。",
+  QISHUI_AI_CONVERSATION_PAGE_CLOSED: "汽水创作窗口已关闭。请查看本次保存的对话地址，核对生成结果。",
+  QISHUI_AI_CONVERSATION_LOGIN_EXPIRED: "汽水在本次创作中要求重新登录。请登录后核对原对话中的生成结果。",
+  QISHUI_AI_CONVERSATION_QUOTA_REACHED: "汽水 AI 提示创作额度或次数已用完，请打开原对话查看。",
+  QISHUI_AI_CONVERSATION_QUOTA_AFTER_SUBMISSION: "汽水开始处理歌曲后提示额度或次数已用完。请先核对原对话中的歌曲。",
+  QISHUI_AI_SONG_REJECTION_AFTER_SUBMISSION: "汽水开始处理歌曲后提示生成失败。请先在原对话核对已处理的歌曲。",
   QISHUI_AI_SONG_REFRESH_EXHAUSTED: "汽水在 3 次重试后仍返回生成失败。请查看本次对话中的平台提示。",
-  QISHUI_AI_SONG_REFRESH_UNCONFIRMED: "旧版未确认重试是否开始。请在汽水官网核对本次对话的最新歌曲卡片。",
+  QISHUI_AI_SONG_REFRESH_UNAVAILABLE: "官网显示本轮歌曲生成失败，但重试按钮尚未就绪或无法唯一确认。请在原对话核对失败歌曲。",
+  QISHUI_AI_SONG_PAIR_AMBIGUOUS: "同一回复出现超过两张歌曲卡，无法确认哪两首属于本轮。请在原对话核对。",
+  QISHUI_AI_SONG_REFRESH_UNCONFIRMED: "无法确认本次歌曲重试是否开始。请在汽水官网核对原对话的最新歌曲卡片。",
 };
 
 export const qishuiStudioStepLabels: Record<string, string> = {
   "ai-preparing": "正在配置 AI 写歌模型和素材",
   "ai-conversation-ready": "两首歌已生成，汽水对话地址已准备好",
   "ai-generating": "AI 正在创作并生成两首歌曲（最多等待 10 分钟）",
+  "ai-locating-release-song": "歌曲已生成，正在核对本轮候选（最多 30 秒）",
+  "ai-waiting-release-detail": "正在确认本首歌曲详情和底部「发行全曲」",
   "ai-exporting-first": "正在编辑并导出第一首歌曲",
   "ai-exporting-second": "正在编辑并导出第二首歌曲",
   "exporting-for-release": "正在编辑作品并获取汽水发布链接",

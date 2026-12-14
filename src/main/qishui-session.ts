@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
 import { qishuiOrigin, type QishuiSessionState } from "../shared/qishui";
+import { qishuiFullSongReleaseName } from "./qishui-song-detail-action";
 
 export async function isQishuiLoginPage(page: Page): Promise<boolean> {
   try {
@@ -38,7 +39,7 @@ export async function inspectQishuiSession(page: Page): Promise<QishuiSessionSta
   if (url.pathname.replace(/\/$/, "") !== "/console/publish") return "unverified";
 
   // The route may render before authentication redirects complete. Require visible release UI.
-  const release = page.getByRole("button", { name: /^发布全曲(?:\s+chevron_right)?$/ });
+  const release = page.getByRole("button", { name: qishuiFullSongReleaseName });
   if (await release.count() !== 1 || !(await release.isVisible())) return "unverified";
   return page.url() === url.href ? "release_page" : "unverified";
   } catch {

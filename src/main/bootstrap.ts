@@ -112,7 +112,7 @@ import {QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptS
 import {PlanWorkflowQishuiSubmittedSchema,type PlanWorkflowQishuiJob} from '../shared/plan-workflow-publication';
 import {QishuiFlow} from './qishui-flow';
 import { QishuiStudio, type OpenQishuiStudioRelease, type QishuiPlanExecution } from "./qishui-studio";
-import { qishuiStudioSchemas, resolveQishuiPlanStyle,
+import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiStudioSchemas, resolveQishuiPlanStyle,
   type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 import type { PlanCenterRun } from "../shared/plan-center";
 import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
@@ -513,6 +513,18 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
       plan, plan?.releaseLyrics, publicationAccountId);
   };
   const current = qishuiStudio.status(accountId, requestId);
+  if (plan?.retryOriginalRelease) {
+    if (current && (current.state !== "failed" || !canRetryQishuiAiRelease(current.reason, current.step))) return current;
+    const original = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
+    guard();
+    if (!original.ok) throw Error(original.error.code);
+    const source = original.value as QishuiStudioRun | null;
+    if (source?.state !== "completed" || source.step !== "ai-conversation-ready")
+      throw Error("QISHUI_AI_ORIGINAL_RELEASE_MISSING");
+    const resumed = await continueJumpRelease(source);
+    if (!resumed) throw Error("QISHUI_AI_ORIGINAL_RELEASE_MISSING");
+    return resumed;
+  }
   if (current?.requestId === requestId) {
     if (plan && current.state === "candidate_ready" && current.title && current.candidateId)
       return qishuiStudio.releaseCandidate(accountId, requestId, { id: current.candidateId, title: current.title },
@@ -796,12 +808,12 @@ async function pumpQishuiPlans() {
       attemptId: string; input: QishuiStudioInput; settings: QishuiStudioSettings; resume?: QishuiStudioRun;
     }> = jobs.value;
     const advance = async (job: typeof plans[number]) => {
-      const { runId, attemptId, input, settings, promptEngine, releaseSource, releaseLyrics } = job;
+      const { runId, attemptId, input, settings, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease } = job;
       const recordWaiting = async () => {
         guard();
         await rpc("internal.planWorkflow.qishuiStudioRecord", { runId, status: {
           ...job.resume, requestId: input.requestId, state: "running", step: "waiting-account",
-          reason: job.resume ? "QISHUI_RELEASE_WAITING_ACCOUNT" : "QISHUI_STUDIO_WAITING_ACCOUNT",
+          reason: retryOriginalRelease ? qishuiAiOriginalReleaseRetry : job.resume ? "QISHUI_RELEASE_WAITING_ACCOUNT" : "QISHUI_STUDIO_WAITING_ACCOUNT",
         } });
       };
       const check = async () => {
@@ -813,7 +825,7 @@ async function pumpQishuiPlans() {
       await check();
       let status: QishuiStudioRun;
       try {
-        status = await startQishuiStudio(input, settings, guard, { runId, check, promptEngine, releaseSource, releaseLyrics });
+        status = await startQishuiStudio(input, settings, guard, { runId, check, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease });
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
         if (reason === "QISHUI_STUDIO_BUSY") return recordWaiting();

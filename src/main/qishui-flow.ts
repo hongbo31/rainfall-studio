@@ -5,6 +5,7 @@ import type {Page,Locator} from 'playwright-core';
 import {qishuiOrigin,type QishuiFillInput,type QishuiWorkSource,type QishuiJobStage} from '../shared/qishui';
 import {scopedDirectory} from './browser-accounts';
 import {openBackgroundOfficialPage} from './background-page';
+import {qishuiFullSongReleaseName,waitForQishuiReleaseAction} from './qishui-song-detail-action';
 import type {AutomationBrowserMode} from '../shared/automation-browser';
 
 type Guard=()=>void|Promise<void>;
@@ -67,7 +68,12 @@ export class QishuiFlow{
    }finally{await catalog.close();}
    await this.assertPage(page,guard);
    if(new URL(page.url()).pathname==='/console/publish'){
-    await(await uniqueVisible(page.getByRole('button',{name:/^发布全曲(?: chevron_right)?$/}))).click();
+    const release=page.getByRole('button',{name:qishuiFullSongReleaseName}).filter({visible:true});
+    await waitForQishuiReleaseAction(release,async()=>{
+     await this.assertPage(page,guard);
+     if(new URL(page.url()).pathname!=='/console/publish')throw Error('QISHUI_PAGE_CHANGED');
+    },'publisher-full-song-ready');
+    await release.click({timeout:20_000});
    }
    await page.getByRole('textbox',{name:'歌曲标题*',exact:true}).waitFor({timeout:20000});
    await this.assertPage(page,guard);

@@ -62,3 +62,13 @@ test("errors retain a safe cause category without storing private content", asyn
   assert.equal(rows.some(row => row.operation === "stage" && row.phase === "ok"), false);
   assert.deepEqual(await readBrowserStepLogs(root, { requestId: randomUUID() }), []);
 });
+
+test("Qishui candidate identity failure records the reason before opening the action", async t => {
+  const root = await fixture(t), requestId = randomUUID();
+  await assert.rejects(withBrowserStepLog(root, "qishui", requestId, () =>
+    traceBrowserOperation("wait", "ai-locate-release-candidate", "saved-conversation-song", 30_000, async () => {
+      throw Error("QISHUI_AI_CANDIDATE_IDENTITY_CHANGED");
+    })), /QISHUI_AI_CANDIDATE_IDENTITY_CHANGED/u);
+  const rows = await readBrowserStepLogs(root, { requestId, platform: "qishui" });
+  assert.equal(rows.find(row => row.phase === "error").reason, "本轮歌曲身份未核对通过");
+});

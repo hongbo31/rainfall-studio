@@ -1,7 +1,7 @@
 import React from "react";
 import type { PublicationPlanProgress, PublicationPlanStage } from "../../shared/publication-tasks";
 import { names, useStudio } from "../context";
-import { musicAssetProgressLabel, needsOutcomeCheck, noStageReason, planExecutionMessage, planStageLabels, planStageStatus,
+import { musicAssetProgressLabel, needsOutcomeCheck, noStageReason, planExecutionMessage, planStageLabels, planStageStatus, qishuiStudioProgressLabel,
   showsStageDiagnostics, textProviderCreditsRequired } from "../plan-execution-labels";
 import { AutomationStageScreenshot, automationStageFailure, failedAutomationStage, useAutomationRunFailures } from "./AutomationScreenshotButton";
 
@@ -85,7 +85,8 @@ function PublicationTaskPlanCard({ plan, formatIssue, openPlan, action }: Omit<P
           {plan.items.map(item => <div className="publication-plan-item" key={item.id}>
             <div className="publication-plan-item-head">
               <strong>{item.title || `第 ${item.ordinal} 轮`}</strong>
-              <span>{item.reason === textProviderCreditsRequired ? planStageStatus(item.state, item.reason) : planExecutionMessage(item.state)}</span>
+              <span>{(item.state === "waiting" && qishuiStudioProgressLabel(item.reason)) ||
+                (item.reason === textProviderCreditsRequired ? planStageStatus(item.state, item.reason) : planExecutionMessage(item.state))}</span>
             </div>
             {item.reason && item.reason !== plan.reason && !item.stages.some(step => step.reason === item.reason) &&
               <p>{formatIssue(item.reason)}</p>}
@@ -95,7 +96,8 @@ function PublicationTaskPlanCard({ plan, formatIssue, openPlan, action }: Omit<P
                 const failure = automationStageFailure(failures, step);
                 return <li key={step.id} data-state={step.state}>
                   <span>{stageLabel(step)}</span><span>{progress || planStageStatus(step.state, step.reason, step.stage)}</span>
-                  {!progress && step.reason && (step.reason !== plan.reason || checkPlan || showStageStatus && !creditsRequired) &&
+                  {!progress && step.reason && !(step.state === "waiting" && qishuiStudioProgressLabel(step.reason)) &&
+                    (step.reason !== plan.reason || checkPlan || showStageStatus && !creditsRequired) &&
                     <small>{formatIssue(step.reason)}</small>}
                   {!step.reason && showsStageDiagnostics(step.state) && <small>{noStageReason}</small>}
                   <small>本地记录更新 {step.updatedAt && Number.isFinite(Date.parse(step.updatedAt))

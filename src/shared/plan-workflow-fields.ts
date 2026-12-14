@@ -15,7 +15,6 @@ export function browserMusicProvider(value: string | undefined): BrowserMusicPro
 }
 
 const lyricField = z.enum(["title", "alternateTitle", "style", "lyrics"]);
-const workflowOutputKey = z.string().trim().min(1).max(200);
 export const workflowLyricFields: Record<z.infer<typeof lyricField>, string> = {
   title: "歌名一",
   alternateTitle: "歌名二",
@@ -34,12 +33,15 @@ export const WorkflowPuleSchema = z.strictObject({
 });
 export type WorkflowPule = z.infer<typeof WorkflowPuleSchema>;
 
+const workflowOutputKey = z.string().trim().min(1).max(200);
 // Reading a saved plan drops the former writingMode field and keeps its link.
 export const WorkflowQishuiReleaseSchema = z.object({
   link: z.strictObject({
     nodeId: workflowOutputKey, field: workflowOutputKey,
   }).optional(),
-  lyrics: z.strictObject({ nodeId: workflowOutputKey, field: z.literal("lyrics") }).optional(),
+  // The publisher accepts a text description; older plans used lyrics only.
+  // Keep the persisted property name for compatibility while allowing style text.
+  lyrics: z.strictObject({ nodeId: workflowOutputKey, field: z.enum(["lyrics", "style"]) }).optional(),
 });
 export type WorkflowQishuiRelease = z.infer<typeof WorkflowQishuiReleaseSchema>;
 export const qishuiDefaultReleaseLink = { nodeId: "music:qishui_studio", field: "conversationUrl" } as const;
@@ -156,10 +158,11 @@ export function workflowBrowserMusic(workflow?: { browserMusic?: WorkflowBrowser
 export function workflowLyricComposition(songType?: SongType, workflow?: {
   browserMusic?: WorkflowBrowserMusic;
   pule?: WorkflowPule;
-  qishuiStudio?: { creationMode: QishuiStudioInput["creationMode"]; inputs?: WorkflowQishuiInputs };
-}): "vocal" | "instrumental" | "inspiration" {
+  qishuiStudio?: Pick<QishuiStudioInput, "creationMode" | "writingMode"> & { inputs?: WorkflowQishuiInputs };
+}): "vocal" | "instrumental" | "inspiration" | "auto" {
   if (songType === "instrumental") return "instrumental";
   const qishui = workflow?.qishuiStudio;
+  if (qishui?.writingMode === "ai") return "auto";
   if (qishui?.creationMode === "inspiration") {
     const inputs = qishui.inputs ?? defaultWorkflowQishuiInputs;
     return inputs.inspiration === "lyrics" ? "vocal" : "inspiration";

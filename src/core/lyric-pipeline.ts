@@ -3,6 +3,7 @@ import { lyricStyleLimit, lyricTitleLimit, lyricTitleSchema, type LyricWritingDr
 import type { ProviderTextRequest } from "../shared/provider-text";
 
 export type LyricPipelineKind = "vocal" | "instrumental" | "inspiration";
+export type LyricCompositionMode = LyricPipelineKind | "auto";
 export type LyricPipelineDraft = LyricWritingDraft;
 export type LyricNamePair = { title: string; alternateTitle: string };
 type Messages = ProviderTextRequest["messages"];
@@ -10,7 +11,7 @@ type ReferenceCount = 0 | 1 | 2;
 
 export const lyricPipelineLyricsLimit = 20_000;
 const types = { vocal: "带歌词歌曲", instrumental: "纯音乐", inspiration: "创作灵感" };
-const structure = "歌词字段只写唱词和必要的结构、演唱指示。使用方括号标记段落和非演唱内容，保留空行、标点和演唱记号。";
+const structure = "歌词字段中，所有不应被唱出的内容都必须用半角方括号 [] 完整包住，包括段落名、编曲和演唱提示、行内注释，例如 [主歌]、[间奏：古琴独奏]、[轻声演唱]。只有实际唱词放在方括号外，保留唱词的换行、标点和演唱记号。提交前检查并补齐遗漏的方括号。";
 const songStyle = "风格描述写曲风、节奏、编曲和演唱等音乐特征。";
 const lyric = z.string().max(lyricPipelineLyricsLimit).refine(value => !!value.trim());
 const style = z.string().trim().min(1).max(lyricStyleLimit);
@@ -50,7 +51,7 @@ export function lyricReferenceCount(template: string | null): ReferenceCount | u
 
 export function lyricGenerationMessages(input: {
   template: string | null;
-  kind?: LyricPipelineKind;
+  kind?: LyricCompositionMode;
   referenceCount?: ReferenceCount;
   excludedReferences: readonly string[];
   context?: Record<string, unknown>;
@@ -58,8 +59,10 @@ export function lyricGenerationMessages(input: {
   feedback?: string;
   lyricsLimit?: number;
 }): Messages {
-  const category = input.kind ? `本次创作类型为${types[input.kind]}（${input.kind}）。` :
-    "按引擎明确要求选择创作类型。带词歌曲用 vocal，纯音乐用 instrumental，只构思灵感用 inspiration。";
+  const kind = input.kind === "auto" ? undefined : input.kind;
+  const category = input.kind === "auto" ? "按提示词引擎决定创作内容。" :
+    kind ? `本次创作类型为${types[kind]}（${kind}）。` :
+      "按引擎明确要求选择创作类型。带词歌曲用 vocal，纯音乐用 instrumental，只构思灵感用 inspiration。";
   const referenceRule = input.referenceCount === 0
     ? "本次直接创作，省略 referenceTitles。"
     : input.referenceCount === undefined
@@ -68,7 +71,9 @@ export function lyricGenerationMessages(input: {
   const system = [
     "根据完整提示词引擎与本次创作资料写一首原创作品。只输出一个 JSON 对象。第一步只提供风格与按需歌词，歌名稍后单独生成。",
     category, songStyle, structure,
-    "kind 为创作类型，style 是必填的风格描述。带词歌返回 lyrics 和 language。纯音乐或灵感省略 lyrics。",
+    input.kind === "auto"
+      ? "style 是必填的风格描述。按提示词引擎完成创作，有歌词时将唱词放在 lyrics，可附带 language。"
+      : "kind 为创作类型，style 是必填的风格描述。带词歌返回 lyrics 和 language。纯音乐或灵感省略 lyrics。",
     `style 最长 ${lyricStyleLimit} 字，lyrics 最长 ${input.lyricsLimit ?? lyricPipelineLyricsLimit} 字。`,
     referenceRule,
     "referenceTitles 只填写实际参考的歌曲名称。候选须为你能确认的真实曲名，并排除清单里和本次已选的曲名，固定示例也适用。",
@@ -82,7 +87,7 @@ export function lyricGenerationMessages(input: {
   if (input.context) sections.push("本次创作资料：" + JSON.stringify(input.context));
   sections.push("优先遵循本次主题和当前引擎明确的创作要求。艺人默认的曲风、情绪、口吻、系列故事及唱法只补充引擎未指定的内容。");
   sections.push("以当前引擎和本次创作资料为准。随机选蓝本时跳过仅用于演示的曲名。格式或技法示例只用于理解标记、结构和技法。");
-  if (input.kind && input.kind !== "vocal") {
+  if (kind && kind !== "vocal") {
     sections.push('本次只需要风格描述。请用 JSON 键 "style" 返回风格，按需附带蓝本曲名，省略歌词。');
   } else {
     sections.push(
@@ -95,13 +100,14 @@ export function lyricGenerationMessages(input: {
   return [{ role: "system", content: system }, { role: "user", content: sections.join("\n\n") }];
 }
 
-export function readLyricGeneration(content: string, expectedKind?: LyricPipelineKind, requiredReferences?: ReferenceCount) {
+export function readLyricGeneration(content: string, expectedKind?: LyricCompositionMode, requiredReferences?: ReferenceCount) {
   const object = parseObject(content);
   if (!object) return null;
   const styleText = [object.style, object.styleDescription, object.style_description, object["风格描述"]]
     .find(value => typeof value === "string" && !!value.trim());
-  // A frozen plan supplies the composition type. The model cannot change it with a label.
-  const result = generated.safeParse({ ...object, ...(expectedKind ? { kind: expectedKind } : {}), style: styleText });
+  // A fixed mode controls the output. Auto mode derives the result kind from the lyrics themselves.
+  const kindOverride = expectedKind === "auto" ? { kind: undefined } : expectedKind ? { kind: expectedKind } : {};
+  const result = generated.safeParse({ ...object, ...kindOverride, style: styleText });
   if (!result.success) return null;
   const { kind, lyrics, style, language } = result.data;
   const referenceTitles = result.data.referenceTitles ?? result.data.blueprints ?? [];

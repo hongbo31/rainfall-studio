@@ -474,7 +474,7 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
       {!!generated.error && <button type="button" onClick={() => void generated.refresh()}>重试读取跳转链接</button>}
     </>}
     {mode === "release" && <>
-      <label>歌词<textarea rows={4} maxLength={qishuiReleaseLyricsLimit} value={lyrics}
+      <label>描述<textarea rows={4} maxLength={qishuiReleaseLyricsLimit} value={lyrics}
         disabled={busy || active} onChange={event => setLyrics(event.target.value)} /></label>
       <label>汽水工程跳转链接<input value={projectField} disabled={busy || active} aria-invalid={invalidProject}
         onChange={event => {

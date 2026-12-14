@@ -129,8 +129,12 @@ test("妙响计划 AI 素材条目限制参考图 30、角色 20、场景 30", a
   }
 });
 
-for (const writingMode of ["ai", "classic"]) test(`计划中心汽水发行能保存旧计划的跳转链接（${writingMode} 生成）`, async t => {
-  const source = { nodeId: "music:qishui_studio", field: "conversationUrl" };
+for (const [writingMode, savedField, selectProject] of [
+  ["ai", "conversationUrl", true], ["classic", "writingMode", false], ["classic", "title", false],
+  ["classic", "alternateTitle", false], ["classic", "projectUrl", true],
+]) test(`计划中心汽水跳转链接保留工程链接并兼容旧字段（${savedField}）`, async t => {
+  const source = { nodeId: "music:qishui_studio", field: "projectUrl" };
+  const projectValue = JSON.stringify([source.nodeId, source.field]);
   const page = await setup(t, {
     ...linkedPlan,
     workflow: { ...linkedPlan.workflow,
@@ -142,7 +146,7 @@ for (const writingMode of ["ai", "classic"]) test(`计划中心汽水发行能�
         ...(writingMode === "ai" && { aiSong: {
           modelCategory: "auto", inspiration: "写两首歌", materials: { referenceImages: [], characters: [], scenes: [] },
         } }) },
-      qishuiRelease: writingMode === "ai" ? { writingMode: "classic" } : { writingMode: "ai", link: source },
+      qishuiRelease: { writingMode: writingMode === "ai" ? "classic" : "ai", link: { ...source, field: savedField } },
     },
   });
   await page.getByRole("button", { name: "配置汽水音乐", exact: true }).focus();
@@ -150,16 +154,19 @@ for (const writingMode of ["ai", "classic"]) test(`计划中心汽水发行能�
   await expect(page.getByLabel("汽水发布创作模式")).toHaveValue(writingMode);
   await expect(page.getByRole("group", { name: "发布传输字段" }).getByText("带歌词", { exact: true })).toBeVisible();
   const link = page.getByLabel("跳转链接");
-  await expect(link).toHaveValue(writingMode === "ai" ? "" : JSON.stringify([source.nodeId, source.field]));
+  await expect(link).toHaveValue(savedField === "projectUrl" ? projectValue : "");
+  await expect(link.locator("option").filter({ hasText: /^妙响 · 生成歌曲 · /u }))
+    .toHaveText(["妙响 · 生成歌曲 · 汽水工程跳转链接"]);
   await expect(link.locator("option").filter({ hasText: "AI作词 · 歌词" })).toHaveCount(1);
   await expect(link.locator("option").filter({ hasText: "版本标识" })).toHaveCount(0);
-  await link.selectOption(JSON.stringify([source.nodeId, source.field]));
-  const lyrics = page.getByLabel("汽水发布歌词来源");
-  await expect(lyrics.locator("option")).toHaveText(["选择上游歌词", "AI作词 · 歌词"]);
-  await lyrics.selectOption(JSON.stringify(["lyrics", "lyrics"]));
+  if (selectProject) await link.selectOption(projectValue);
+  const description = page.getByLabel("汽水发布描述来源");
+  await expect(description.locator("option")).toHaveText(["选择上游描述", "AI作词 · 风格描述", "AI作词 · 歌词"]);
+  const descriptionField = savedField === "projectUrl" ? "style" : "lyrics";
+  await description.selectOption(JSON.stringify(["lyrics", descriptionField]));
   await page.getByRole("button", { name: "保存计划" }).click();
   assert.deepEqual((await page.evaluate(() => window.savedPlan)).workflow.qishuiRelease,
-    { link: source, lyrics: { nodeId: "lyrics", field: "lyrics" } });
+    { ...(selectProject ? { link: source } : {}), lyrics: { nodeId: "lyrics", field: descriptionField } });
 });
 
 test("汽水发布节点从模板显示纯音乐并可切换经典模式和 AI 写歌", async t => {

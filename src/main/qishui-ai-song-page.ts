@@ -3,15 +3,19 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomInt, randomUUID } from "node:crypto";
-import type { Download, Locator, Page } from "playwright-core";
+import type { Download, ElementHandle, Locator, Page } from "playwright-core";
 import type { QishuiAiSongInput, QishuiStudioInput } from "../shared/qishui";
-import { QishuiAiPublishUrlSchema, QishuiProjectUrlSchema, qishuiExportResultTimeoutMs } from "../shared/qishui";
+import { QishuiAiConversationUrlSchema, QishuiAiPublishUrlSchema, QishuiProjectUrlSchema, qishuiExportResultTimeoutMs,
+  qishuiOrigin } from "../shared/qishui";
 import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
-import { clickQishuiSongDetailAction, qishuiSongDetailEditor } from "./qishui-song-detail-action";
+import { clickQishuiSongDetailAction, qishuiFullSongReleaseName, qishuiSongDetailEditor,
+  qishuiDetailRetryDelayMs, retryQishuiDetailAction, waitForQishuiReleaseAction } from "./qishui-song-detail-action";
+import { isQishuiLoginPage } from "./qishui-session";
+import { qishuiGenerationFailureNotices } from "./qishui-generation-notices";
 import { configureQishuiExportDialog, findQishuiExportDialog,
   qishuiExportDialogTimeout as exportFormTimeout } from "./qishui-editor-export-dialog";
 
-export type QishuiAiSongCandidate = { messageId: string; ordinal: 0 | 1; title: string; lyricsMessageId?: string };
+export type QishuiAiSongCandidate = { messageId: string; ordinal: 0 | 1; title: string; duration?: string; lyricsMessageId?: string };
 export type QishuiAiSongRequest = Pick<QishuiAiSongInput, "inspiration" | "modelCategory" | "model"> &
   Partial<Pick<QishuiAiSongInput, "materials">>;
 type AiInput = QishuiStudioInput | QishuiAiSongRequest;
@@ -25,20 +29,28 @@ function aiRequest(input: AiInput): QishuiAiSongRequest {
 type Guard = () => void;
 type Message = {
   id: string;
+  aliases: string[];
+  text: string;
+  parameters: boolean;
+  replyBusy: boolean;
+  hasDraftLyrics: boolean;
   lyrics: boolean;
-  completed: { title: string }[];
+  completed: { title: string; duration?: string }[];
   pending: number;
   failedOrdinals: number[];
 };
 
 const messageRows = "[data-agent-message-id][class*='assistantMessageRow-']";
-const songCards = "[class*='songCard-']";
+const songCards = "[class*='songCard-']:not([class*='projectExportCard-'])";
 const songCardTitle = "[class*='assetTitle-']";
-const fullSongReleaseName = /^(?:发行|发布)全曲$/u;
 const lyricsCards = "[class*='lyricsCard-']";
+const aiReplyStreaming = '[aria-busy="true"], [data-streaming="true"], [data-testid="agent-reply-loading"], .semi-spin-spinning';
+const aiReplyStableMs = 1_200;
 const generationTimeout = 10 * 60_000;
+const songRetryControlTimeout = 10_000;
 const editorTimeout = 5 * 60_000;
 const editorControlTimeout = 30_000;
+const songDetailTimeout = 60_000;
 const splitTimeout = 10 * 60_000;
 const postSplitLoadMs = 10_000;
 
@@ -53,22 +65,51 @@ async function waitUntil(guard: Guard, check: () => Promise<boolean>, timeout: n
 }
 
 async function readSongReplies(replies: Locator): Promise<Message[]> {
-  return replies.evaluateAll((nodes, titleSelector) => nodes.map(node => {
-    const cards = [...node.querySelectorAll("[class*='songCard-']:not([class*='projectExportCard-'])")];
+  return replies.evaluateAll((nodes, { songSelector, titleSelector, lyricsSelector, streaming }) => nodes.map(node => {
+    const cards = [...node.querySelectorAll(songSelector)];
+    const durationLabel = (card: Element) => card.querySelector('[class*="duration-" i], [data-testid="song-duration"]')?.textContent?.trim();
+    const lyricContent = `${lyricsSelector} .ql-editor, ${lyricsSelector} [class*="lyricsBody-"], .ql-editor[aria-label="编辑歌词"]`;
+    const hasWords = (element: Element) => Boolean(element.textContent?.replace(/\[[^\]]*\]/gu, "").trim());
+    const isFailed = (card: Element) => card.classList.toString().includes("songFailedCard-");
+    const isReady = (card: Element) => {
+      if (isFailed(card) || !card.classList.toString().includes("songCompletedCard-") || card.getAttribute("aria-busy") === "true") return false;
+      const duration = card.getAttribute("data-duration");
+      return !(duration?.trim() && Number(duration) === 0) && !/^(?:0+:)?0+:0+$/u.test(durationLabel(card) ?? "");
+    };
     return {
       id: node.getAttribute("data-agent-message-id") ?? "",
-      lyrics: !!node.querySelector("[class*='lyricsCard-']"),
-      completed: cards.filter(card => card.className.includes("songCompletedCard-"))
-        .map(card => ({ title: card.getAttribute("aria-label")?.trim() ||
-          (card.querySelectorAll(titleSelector).length === 1 ? card.querySelector(titleSelector)?.textContent?.trim() : "") || "" })),
-      pending: cards.filter(card => !card.className.includes("songCompletedCard-") &&
-        !card.className.includes("songFailedCard-")).length,
-      failedOrdinals: cards.flatMap((card, index) => card.className.includes("songFailedCard-") ? [index] : []),
+      aliases: (node.getAttribute("data-agent-message-ids") ?? "").split(",").map(id => id.trim()).filter(Boolean),
+      text: [...node.querySelectorAll('[class*="textContent-"] [class*="markdownContent-"]')]
+        .filter(block => !block.closest('[class*="reasoning"], [class*="lyricsCard-"], [class*="songCard-"]'))
+        .map(block => block.textContent?.trim() ?? "").join("\n"),
+      parameters: [...node.querySelectorAll("div,span,p,h2,h3,h4,strong")].some(block => block.textContent?.trim() === "歌曲参数"),
+      replyBusy: node.matches(streaming) || [...node.querySelectorAll(streaming)].some(element =>
+        !element.closest(songSelector) && element.checkVisibility({ visibilityProperty: true, opacityProperty: true })) ||
+        [...node.querySelectorAll('[class*="reasoningToggleText-"]')].some(element =>
+          /^(?:正在思考|思考中|正在回复|正在生成回复)/u.test(element.textContent?.trim() ?? "") &&
+          element.checkVisibility({ visibilityProperty: true, opacityProperty: true })),
+      hasDraftLyrics: [...node.querySelectorAll(`${lyricContent}, [class*="lyrics" i]`)].some(block =>
+        block.matches(lyricContent) ? hasWords(block) : /\[(?:verse|chorus|主歌|副歌)[^\]]*\]\s*[^\s[]/iu.test(block.textContent ?? "")),
+      lyrics: [...node.querySelectorAll(`${lyricsSelector} .ql-editor, ${lyricsSelector} [class*="lyricsBody-"]`)].some(hasWords),
+      completed: cards.filter(isReady)
+        .map(card => ({ title: (card.querySelectorAll(titleSelector).length === 1 ? card.querySelector(titleSelector)?.textContent?.trim() : "") ||
+          card.getAttribute("aria-label")?.trim() || "", duration: durationLabel(card) })),
+      pending: cards.filter(card => !isReady(card) && !isFailed(card)).length,
+      failedOrdinals: cards.flatMap((card, index) => isFailed(card) ? [index] : []),
     };
-  }), songCardTitle);
+  }), { songSelector: songCards, titleSelector: songCardTitle, lyricsSelector: lyricsCards, streaming: aiReplyStreaming });
 }
 
 const readMessages = (page: Page) => readSongReplies(editorReplies(page));
+const replyKeys = ({ id, aliases }: Message) => [id, ...aliases];
+const aiStudioRoute = (url: URL) => url.origin === qishuiOrigin && !url.username && !url.password &&
+  (/^\/studio(?:\/agent)?\/?$/u.test(url.pathname) || QishuiAiConversationUrlSchema.safeParse(url.href).success);
+const loginRoute = (url: URL) => url.origin === qishuiOrigin && /^\/(?:login|signin|sign-in)(?:\/|$)/iu.test(url.pathname);
+const aiSongLoginExpired = "QISHUI_AI_CONVERSATION_LOGIN_EXPIRED";
+
+async function requireAiSongLogin(page: Page, reason = "QISHUI_STUDIO_LOGIN_REQUIRED") {
+  if (loginRoute(new URL(page.url())) || await isQishuiLoginPage(page)) throw Error(reason);
+}
 
 async function uniqueVisible(page: Page, selector: ReturnType<Page["locator"]>, code: string) {
   const matching = selector.filter({ visible: true });
@@ -265,135 +306,446 @@ export async function selectQishuiAiSongModel(page: Page, request: QishuiAiSongR
   guard();
 }
 
+function aiSongInstrumental(input: AiInput) {
+  return "songType" in input && input.songType === "instrumental";
+}
+
+async function sendAiComposerText(page: Page, text: string, guard: Guard, dispatched?: Guard | (() => Promise<void>)) {
+  const loginError = dispatched ? "QISHUI_STUDIO_LOGIN_REQUIRED" : aiSongLoginExpired;
+  await requireAiSongLogin(page, loginError);
+  const editor = await uniqueVisible(page, page.getByTestId("agent-composer-editor"), "QISHUI_AI_COMPOSER_UNAVAILABLE");
+  guard();
+  await editor.fill(text);
+  const send = await uniqueVisible(page, page.getByRole("button", { name: "发送", exact: true }), "QISHUI_AI_SEND_UNAVAILABLE");
+  await waitUntil(guard, () => send.isEnabled(), 10_000, "QISHUI_AI_SEND_UNAVAILABLE");
+  await requireAiSongLogin(page, loginError);
+  await dispatched?.();
+  guard();
+  await send.click({ timeout: 10_000 });
+}
+
 export async function sendQishuiAiSongPrompt(page: Page, input: AiInput, guard: Guard,
   dispatched: () => void | Promise<void>) {
   const request = aiRequest(input);
   const inspiration = request.inspiration.trim();
   if (!inspiration || inspiration.length > 50_000) throw Error("QISHUI_AI_INSPIRATION_INVALID");
-  const prompt = "songType" in input && input.songType === "instrumental"
-    ? (`请创作纯音乐，不添加人声或歌词。\n\n${inspiration}`).slice(0, 50_000).replace(/[\uD800-\uDBFF]$/u, "")
-    : inspiration;
-  if (new URL(page.url()).origin !== "https://music.douyin.com" ||
-    !/^\/studio(?:\/agent)?\/?$/u.test(new URL(page.url()).pathname))
+  const instruction = aiSongInstrumental(input) ? "请创作纯音乐，不添加人声或歌词。"
+    : "请按下方的主题和风格创作一首带歌词的原创歌曲。已有完整歌词就沿用，没有歌词请先生成完整歌词，再用这版歌词和风格进入歌曲生成。提供的素材可用作创作参考，无需另查榜单或输出分析报告。";
+  const prompt = `${instruction}\n\n${inspiration}`.slice(0, 50_000).replace(/[\uD800-\uDBFF]$/u, "");
+  await requireAiSongLogin(page);
+  if (!aiStudioRoute(new URL(page.url())))
     throw Error("QISHUI_AI_STUDIO_PAGE_UNAVAILABLE");
   await selectQishuiAiSongModel(page, request, guard);
   if (request.materials) await configureQishuiAiSongMaterials(page, request.materials, guard);
-  const baseline = new Set((await readMessages(page)).map(message => message.id));
-  const editor = await uniqueVisible(page, page.getByTestId("agent-composer-editor"),
-    "QISHUI_AI_COMPOSER_UNAVAILABLE");
-  await editor.fill(prompt);
-  const send = await uniqueVisible(page, page.getByRole("button", { name: "发送", exact: true }),
-    "QISHUI_AI_SEND_UNAVAILABLE");
-  if (!await send.isEnabled()) throw Error("QISHUI_AI_SEND_UNAVAILABLE");
-  guard();
-  await dispatched();
-  await send.click();
+  const baseline = new Set((await readMessages(page)).flatMap(replyKeys));
+  await sendAiComposerText(page, prompt, guard, dispatched);
   return baseline;
 }
 
-export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<string>, guard: Guard):
+const lyricAction = /^(?:生成歌词|开始写词|开始写歌词|写歌词|先写歌词)$/u;
+const buildSongAction = /^去创作歌曲$/u;
+const generateSongAction = /^(?:生成歌曲|开始生成歌曲|确认生成歌曲)$/u;
+const actionControl = 'button, a[href], [role="button"], [role="link"], [role="menuitem"]';
+const aiAction = (scope: Locator, name: RegExp) => scope.getByRole("button", { name })
+  .or(scope.locator(actionControl).filter({ hasText: name })).filter({ visible: true });
+const aiMessageLocator = (page: Page, id: string) => editorReplies(page)
+  .and(page.locator(`[data-agent-message-id=${JSON.stringify(id)}]`));
+
+async function activeAiAction(locator: Locator) {
+  return await locator.count() === 1 && await locator.isEnabled() ? locator : undefined;
+}
+
+function aiReplyStopButton(page: Page) {
+  return page.getByRole("button", { name: /^(?:停止|停止生成(?:回复|歌曲|音乐)?|停止回答|停止回复)$/u }).filter({ visible: true });
+}
+
+function aiReplySnapshot(reply: Message) {
+  return JSON.stringify([reply.text, reply.parameters, reply.lyrics, reply.hasDraftLyrics, reply.completed,
+    reply.pending, reply.failedOrdinals]);
+}
+
+async function canClickAiReplyAction(control: Locator, guard: Guard) {
+  try {
+    await control.click({ trial: true, timeout: 800 });
+    guard();
+    return true;
+  } catch (error) {
+    guard();
+    if (error instanceof Error && error.name === "TimeoutError") return false;
+    throw error;
+  }
+}
+
+async function openAiLyricsForSong(page: Page, row: Locator, guard: Guard,
+  stillCurrent: () => Promise<boolean | undefined>, menuOpened: () => void) {
+  const card = row.locator(lyricsCards).filter({ visible: true });
+  if (await card.count() > 1) throw Error("QISHUI_AI_LYRICS_AMBIGUOUS");
+  if (await card.count() === 0) return;
+  const name = await card.locator(`${songCardTitle}, [class*="lyricsTitle-"]`).allTextContents();
+  const workspace = page.getByTestId("agent-right-workspace").filter({ visible: true });
+  const panelTitle = workspace.locator('[class*="lyricsTitle-"]').filter({ visible: true });
+  const sourceTitle = name.length === 1 ? name[0]?.trim() : undefined;
+  if (sourceTitle && await panelTitle.count() === 1 && (await panelTitle.innerText()).trim() === sourceTitle) {
+    const button = await activeAiAction(aiAction(workspace, buildSongAction));
+    if (button) return button;
+  }
+  const inline = await activeAiAction(aiAction(row, buildSongAction));
+  if (inline) return inline;
+  const more = await activeAiAction(aiAction(card, /^更多操作$/u));
+  if (!more) return;
+  // Take only the entry revealed by this card's menu.
+  const entry = page.getByText(buildSongAction).filter({ visible: true }).filter({ hasNot: page.locator(actionControl) });
+  if (await entry.count() !== 0) return;
+  guard();
+  if (!await canClickAiReplyAction(more, guard) || !await stillCurrent()) return;
+  try {
+    await more.click({ timeout: 5_000 });
+  } catch (error) {
+    guard();
+    if (error instanceof Error && error.name === "TimeoutError") return;
+    throw error;
+  }
+  menuOpened();
+  try {
+    await waitUntil(guard, async () => await entry.count() === 1, 3_000, "QISHUI_AI_CREATE_FROM_LYRICS_UNAVAILABLE");
+    return entry;
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "QISHUI_AI_CREATE_FROM_LYRICS_UNAVAILABLE") throw error;
+    await page.keyboard.press("Escape");
+  }
+}
+
+function aiSongStarted(text: string) {
+  return /已(?:经)?(?:提交|开始|开到)生成(?!\s*(?:一版|新的)?歌词)|正在(?:为你)?(?:生成|制作)(?:歌曲|这首歌|两首歌|纯音乐)|歌曲生成中/u.test(text) ||
+    /(?:^|[。！\n])\s*(?:好的[，,]\s*)?(?:这就|现在就|马上)[^。！？?\n]{0,32}(?:生成|制作)(?:歌曲|这首歌|两首歌)?(?:[。！!\n]|$)/u.test(text);
+}
+const aiSongNeedsSubmittedConfirmation = /(?:尚未|还没|还未|未能|还没有)(?:开始|提交)?(?:生成|生歌)[^。！？?\n]{0,35}(?:确认|选择|提供)|(?:开始生成前|生成前|提交前)(?:还|仍)?(?:需要|要|请)[^。！？?\n]{0,24}(?:确认|选择|提供)/u;
+const aiSongGenerationLimited = /(?:今天|今日|当日|每日|本日).{0,16}(?:生成上限|次数已用完|额度不足)|(?:积分|额度|创作次数)(?:已用尽|已用完|不足)/u;
+const unsupportedSongDescription = /描述暂不支持生成|(?:风格|创作)描述[^。！？，,\n]{0,12}不支持生成/u;
+const rejectedSongReply = /(?:本次|本轮)(?:的)?(?:歌曲生成失败|生成歌曲失败)|(?:本次|本轮)(?:请求|任务)被拒绝生成/u;
+const requestAiLyrics = "请你按刚才的主题和风格先写一版完整的原创歌词，细节由你决定。无需另查榜单或输出报告。写好后请用这版歌词继续制作歌曲。";
+function aiSongReply(text: string, instrumental: boolean, lyricsReady: boolean) {
+  const invites = /要不要|是否|你(?:想|希望|可以|要)|告诉我|确认|请选择|请提供|缺少|没有歌词|还没歌词|无法|不能|需要|不妨|可(?:以)?直接/u;
+  const songQuestion = /歌词|写词|编曲|歌曲|歌名|风格|纯音乐/u.test(text) &&
+    /(?:[？?]|(?:合适|可以|可行|行|好)吗[。！]?)\s*$/u.test(text);
+  if (!invites.test(text) && !songQuestion) return;
+  if (instrumental) return "确认制作纯音乐。请沿用刚才的风格，不添加歌词或人声，继续生成纯音乐。";
+  if (!lyricsReady) return requestAiLyrics;
+  return "确认沿用现在这版完整歌词和原风格，不改词，请继续生成歌曲。需要确认时请给我歌曲参数和生成按钮。";
+}
+
+export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<string>, check: Guard,
+  { instrumental = false, suppliedLyrics = false, onConversation, existingNotices }: {
+    instrumental?: boolean; suppliedLyrics?: boolean; onConversation?: (url: string) => void;
+    existingNotices?: readonly ElementHandle<Node>[];
+  } = {}):
   Promise<[QishuiAiSongCandidate, QishuiAiSongCandidate]> {
   const deadline = Date.now() + generationTimeout;
+  let sessionId: string | null = null;
+  let savedConversation = false;
+  const guard = () => {
+    check();
+    if (page.isClosed()) throw Error("QISHUI_AI_CONVERSATION_PAGE_CLOSED");
+    const url = new URL(page.url());
+    if (loginRoute(url)) throw Error(aiSongLoginExpired);
+    const current = url.searchParams.get("session_id") || /^\/studio\/agent\/([^/]+)\/?$/u.exec(url.pathname)?.[1] || null;
+    if (!aiStudioRoute(url) || sessionId && sessionId !== current) throw Error("QISHUI_AI_CONVERSATION_CHANGED");
+    if (!savedConversation && current && url.searchParams.get("locate_type") !== "music_project" &&
+        QishuiAiConversationUrlSchema.safeParse(url.href).success) {
+      onConversation?.(url.href);
+      savedConversation = true;
+    }
+    sessionId ??= current;
+  };
   let refreshCount = 0;
-  let refreshPending: { id: string; ordinal: number; existingReplies: ReadonlySet<string> } | undefined;
+  let refreshPending: { ids: readonly string[]; ordinal: number; existingReplies: ReadonlySet<string> } | undefined;
+  let refreshWaiting: { ids: readonly string[]; ordinal: number; since: number } | undefined;
   const superseded = new Set<string>();
   const hasSongs = (message: Message) => !!(message.completed.length || message.pending || message.failedOrdinals.length);
-  const advancedLyrics = new Set<string>();
+  const handled = new Set<string>();
+  const checkedMenus = new Set<string>();
+  let openedBuild: { replyId: string; control: Locator } | undefined;
   let lyricsMessageId: string | undefined;
-  const confirmed = new Set<string>();
+  let generationButtonReplies: ReadonlySet<string> | undefined;
+  let generationAcknowledged = false;
+  let textReplies = 0;
+  let observedReply: { id: string; snapshot: string; since: number } | undefined;
+  let waitingForAction = false;
+  const busy = aiReplyStopButton(page);
+  const failureNotices = qishuiGenerationFailureNotices(page);
+  let oldNotices = existingNotices?.length ? existingNotices : undefined;
+  const readNotices = () => failureNotices.evaluateAll((nodes, oldNodes) => nodes.filter(node => !oldNodes?.includes(node))
+    .map(node => node.textContent ?? ""), oldNotices);
+  const currentReplies = async () => (await readMessages(page)).filter(message => message.id && !baseline.has(message.id) &&
+    !message.aliases.some(id => baseline.has(id)));
   while (Date.now() < deadline) {
     guard();
-    const current = (await readMessages(page)).filter(message => message.id && !baseline.has(message.id));
+    await requireAiSongLogin(page, aiSongLoginExpired);
+    const current = await currentReplies();
+    const latest = current.at(-1);
+    const snapshot = latest && aiReplySnapshot(latest);
+    const replying = !!latest?.replyBusy || await busy.count() > 0;
+    if (replying || !latest || snapshot === undefined) {
+      observedReply = undefined;
+    } else if (observedReply?.id !== latest.id || observedReply.snapshot !== snapshot) {
+      observedReply = { id: latest.id, snapshot, since: Date.now() };
+      waitingForAction = false;
+    }
+    const settled = observedReply && Date.now() - observedReply.since >= aiReplyStableMs;
+    const newNotices = await readNotices().catch(error => {
+      // A full document navigation discards the old notifications and their handles.
+      if (!oldNotices || !(error instanceof Error) ||
+          !/execution context was destroyed|cannot find context with specified id|JSHandles can be evaluated only in the context/iu.test(error.message))
+        throw error;
+      guard();
+      oldNotices = undefined;
+      return readNotices();
+    });
+    const currentText = !replying ? latest?.text ?? "" : "";
+    const rejectedDescription = [currentText, ...newNotices].some(text => unsupportedSongDescription.test(text));
+    const rejected = newNotices.length > 0 || rejectedSongReply.test(currentText);
+    const quotaReached = aiSongGenerationLimited.test(currentText);
+    generationAcknowledged ||= current.some(message => !message.replyBusy && (message !== latest || !replying) && aiSongStarted(message.text));
+    const songMayExist = generationAcknowledged || current.some(message => message.completed.length || message.pending);
+    const quotaReason = generationButtonReplies || songMayExist || refreshPending
+      ? "QISHUI_AI_CONVERSATION_QUOTA_AFTER_SUBMISSION" : "QISHUI_AI_CONVERSATION_QUOTA_REACHED";
+    const rejectionReason = songMayExist ? "QISHUI_AI_SONG_REJECTION_AFTER_SUBMISSION" : rejectedDescription
+      ? "QISHUI_GENERATION_DESCRIPTION_UNSUPPORTED" : "QISHUI_GENERATION_REJECTED";
+    const lyrics = current.findLast(message => message.lyrics);
+    if (lyrics && !instrumental) lyricsMessageId = lyrics.id;
     if (refreshPending) {
-      const { id, ordinal, existingReplies } = refreshPending;
-      const previousIndex = current.findIndex(message => message.id === id);
+      const { ids, ordinal, existingReplies } = refreshPending;
+      const previousIndex = current.findIndex(message => replyKeys(message).some(id => ids.includes(id)));
       // The site can keep the old failed card and start another batch in a new reply.
       const replacement = current.slice(previousIndex + 1).findLast(message =>
-        hasSongs(message) && !existingReplies.has(message.id));
+        hasSongs(message) && !replyKeys(message).some(id => existingReplies.has(id)));
       const updated = current[previousIndex];
-      if (replacement) superseded.add(id);
+      if (replacement) ids.forEach(id => superseded.add(id));
       if (replacement || updated && hasSongs(updated) && !updated.failedOrdinals.includes(ordinal)) {
         refreshPending = undefined;
       } else {
+        if (quotaReached) throw Error(quotaReason);
+        if (rejectedDescription) throw Error(rejectionReason);
         await delay(Math.min(400, Math.max(0, deadline - Date.now())));
         continue;
       }
     }
-    const songReply = current.findLast(message => hasSongs(message) && !superseded.has(message.id));
-    for (const message of songReply ? [songReply] : current) {
-      if (message.completed.length === 2 && message.pending === 0 && !message.failedOrdinals.length &&
-        message.completed.every(card => card.title))
-        return [0, 1].map(ordinal => ({ messageId: message.id, ordinal: ordinal as 0 | 1,
-          title: message.completed[ordinal]!.title, ...(lyricsMessageId ? { lyricsMessageId } : {}) })) as
-          [QishuiAiSongCandidate, QishuiAiSongCandidate];
-      if (message.completed.length > 2 || message.completed.length + message.pending > 2)
+    const songReply = current.findLast(message => hasSongs(message) && !replyKeys(message).some(id => superseded.has(id)));
+    if (songReply) {
+      const message = songReply;
+      if (!replying && !message.replyBusy && message.completed.length === 2 && message.pending === 0 && !message.failedOrdinals.length &&
+        message.completed.every(card => card.title)) {
+        guard();
+        return [0, 1].map(ordinal => ({ ...aiSongCandidate(message, ordinal as 0 | 1),
+          ...(lyricsMessageId ? { lyricsMessageId } : {}) })) as [QishuiAiSongCandidate, QishuiAiSongCandidate];
+      }
+      if (quotaReached) throw Error(quotaReason);
+      if (rejectedDescription) throw Error(rejectionReason);
+      if (!replying && !message.replyBusy && message.completed.length + message.pending + message.failedOrdinals.length > 2)
         throw Error("QISHUI_AI_SONG_PAIR_AMBIGUOUS");
-      if (message.pending > 0) break;
-      if (message.failedOrdinals.length) {
+      if (!replying && !message.replyBusy && !message.pending && message.failedOrdinals.length) {
         const ordinal = message.failedOrdinals[0]!;
         if (refreshCount >= 3) throw Error("QISHUI_AI_SONG_REFRESH_EXHAUSTED");
-        const row = editorReplies(page).and(page.locator(`[data-agent-message-id="${message.id}"]`));
-        const refresh = row.locator(songCards).nth(ordinal).locator('[class*="songFailedButton-"]')
+        const ids = replyKeys(message);
+        const row = aiMessageLocator(page, message.id);
+        const refresh = row.locator(songCards).nth(ordinal).and(row.locator("[class*='songFailedCard-']"))
+          .locator('[class*="songFailedButton-"]')
           .filter({ visible: true });
-        if (await refresh.count() !== 1) throw Error("QISHUI_AI_SONG_REFRESH_UNAVAILABLE");
-        guard();
-        const clickTimeout = Math.min(10_000, deadline - Date.now());
-        if (clickTimeout <= 0) break;
-        await traceBrowserOperation("click", "ai-retry-song-generation", "failed-song-retry-button", clickTimeout,
-          () => refresh.click({ timeout: clickTimeout }));
-        refreshCount++;
-        refreshPending = { id: message.id, ordinal, existingReplies: new Set(current.map(reply => reply.id)) };
-        break;
-      }
-      if (!message.lyrics && !confirmed.has(message.id)) {
-        const confirmation = page.locator(`[data-agent-message-id="${message.id}"]`)
-          .getByRole("button", { name: "生成歌曲", exact: true }).filter({ visible: true });
-        if (await confirmation.count() === 1 && await confirmation.isEnabled()) {
+        if (await refresh.count() === 1 && await refresh.isEnabled()) {
           guard();
-          await confirmation.click();
-          confirmed.add(message.id);
-          break;
+          const clickTimeout = Math.min(songRetryControlTimeout, deadline - Date.now());
+          if (clickTimeout <= 0) break;
+          refreshCount++;
+          refreshPending = { ids, ordinal, existingReplies: new Set(current.flatMap(replyKeys)) };
+          refreshWaiting = undefined;
+          await traceBrowserOperation("click", "ai-retry-song-generation", "failed-song-retry-button", clickTimeout,
+            () => refresh.click({ timeout: clickTimeout }).catch(async error => {
+              guard();
+              await requireAiSongLogin(page, aiSongLoginExpired);
+              if (error instanceof Error && error.name === "TimeoutError")
+                throw Error("QISHUI_AI_SONG_REFRESH_UNCONFIRMED", { cause: error });
+              throw error;
+            }));
+        } else {
+          if (refreshWaiting?.ordinal !== ordinal || !ids.some(id => refreshWaiting?.ids.includes(id)))
+            refreshWaiting = { ids, ordinal, since: Date.now() };
+          if (Date.now() - refreshWaiting.since >= songRetryControlTimeout)
+            throw Error("QISHUI_AI_SONG_REFRESH_UNAVAILABLE");
         }
-      }
-      if (message.lyrics && !advancedLyrics.has(message.id)) {
-        const row = page.locator(`[data-agent-message-id="${message.id}"]`);
-        const card = row.locator(lyricsCards).filter({ visible: true });
-        if (await card.count() !== 1) throw Error("QISHUI_AI_LYRICS_AMBIGUOUS");
-        const more = await uniqueVisible(page, card.getByRole("button", { name: "更多操作", exact: true }),
-          "QISHUI_AI_LYRICS_MENU_UNAVAILABLE");
-        await more.click();
-        const create = await uniqueVisible(page, page.getByText("去创作歌曲", { exact: true }),
-          "QISHUI_AI_CREATE_FROM_LYRICS_UNAVAILABLE");
-        guard();
-        await create.click();
-        advancedLyrics.add(message.id);
-        lyricsMessageId = message.id;
-        break;
+      } else refreshWaiting = undefined;
+    } else {
+      refreshWaiting = undefined;
+      if (quotaReached) throw Error(quotaReason);
+      if (rejectedDescription || rejected) throw Error(rejectionReason);
+      const awaitingAdditionalConfirmation = generationButtonReplies && latest &&
+        ![latest.id, ...latest.aliases].some(id => generationButtonReplies?.has(id)) &&
+        aiSongNeedsSubmittedConfirmation.test(latest.text);
+      if (!generationAcknowledged && latest && settled && (!generationButtonReplies || awaitingAdditionalConfirmation)) {
+        const row = aiMessageLocator(page, latest.id);
+        const replyIds = [latest.id, ...latest.aliases];
+        const saw = (action: string) => replyIds.some(id => handled.has(`${id}:${action}`));
+        const mark = (action: string) => replyIds.forEach(id => handled.add(`${id}:${action}`));
+        const stillCurrent = async () => {
+          guard();
+          const replies = await currentReplies();
+          const last = replies.at(-1);
+          return last && [last.id, ...last.aliases].some(id => replyIds.includes(id)) &&
+            !last.replyBusy && aiReplySnapshot(last) === snapshot &&
+            !replies.some(reply => hasSongs(reply) || !reply.replyBusy && aiSongStarted(reply.text)) && !await busy.count();
+        };
+        const lyricsReady = suppliedLyrics || Boolean(lyrics) || current.some(message => message.hasDraftLyrics) ||
+          /\[(?:verse|chorus|主歌|副歌)[^\]]*\]\s*[^\s[]/iu.test(latest.text);
+
+        const inlineGenerate = aiAction(row, generateSongAction);
+        const workspace = page.getByTestId("agent-right-workspace").filter({ visible: true });
+        const parameters = workspace.filter({ has: page.getByText("歌曲参数", { exact: true }) });
+        const sideGenerate = aiAction(parameters, generateSongAction);
+        const confirmingParameters = latest.parameters || /歌曲参数|确认卡|确认(?:歌曲|生歌|参数)/u.test(latest.text);
+        const mayGenerate = !generationButtonReplies && (instrumental ? !latest.lyrics && !latest.hasDraftLyrics : lyricsReady);
+        const generate = mayGenerate ? await activeAiAction(inlineGenerate) ??
+          (confirmingParameters ? await activeAiAction(sideGenerate) : undefined) : undefined;
+        const lyricButton = !generationButtonReplies && !instrumental && !lyricsReady && !saw("lyrics") ?
+          await activeAiAction(aiAction(row, lyricAction)) : undefined;
+        const canBuild = !generationButtonReplies && !instrumental && latest.lyrics && !saw("build");
+        let build = canBuild && openedBuild?.replyId === latest.id && await openedBuild.control.count() === 1
+          ? openedBuild.control : undefined;
+        if (canBuild && !generate && !build && !replyIds.some(id => checkedMenus.has(id)) && !await inlineGenerate.count()) {
+          build = await openAiLyricsForSong(page, row, guard, stillCurrent, () => replyIds.forEach(id => checkedMenus.add(id)));
+          if (build) openedBuild = { replyId: latest.id, control: build };
+        }
+        const control = lyricButton ?? generate ?? build;
+        if (control && await stillCurrent()) {
+          if (!await canClickAiReplyAction(control, guard) || !await stillCurrent()) {
+            waitingForAction = true;
+            await delay(Math.min(400, Math.max(0, deadline - Date.now())));
+            continue;
+          }
+          waitingForAction = false;
+          const action = lyricButton ? "lyrics" : generate ? "generate" : "build";
+          mark(action);
+          openedBuild = undefined;
+          if (action === "generate") generationButtonReplies = new Set(current.flatMap(reply => [reply.id, ...reply.aliases]));
+          guard();
+          await traceBrowserOperation("click", `ai-conversation-${action}`, `current-${action}-button`, 5_000,
+            () => control.click({ timeout: 5_000 }).catch(error => {
+              guard();
+              if (error instanceof Error && error.name === "TimeoutError")
+                throw Error("QISHUI_AI_REPLY_ACTION_UNCONFIRMED", { cause: error });
+              throw error;
+            }));
+        } else if (!control && !saw("reply") && !saw("build") && !saw("lyrics") &&
+            (!mayGenerate || !await inlineGenerate.count() && (!confirmingParameters || !await sideGenerate.count()))) {
+          const reply = !instrumental && !lyricsReady && confirmingParameters ? requestAiLyrics :
+            aiSongReply(latest.text, instrumental, lyricsReady);
+          if (reply && await stillCurrent()) {
+            if (textReplies >= 4) throw Error("QISHUI_AI_CONVERSATION_CONFIRMATION_EXHAUSTED");
+            mark("reply");
+            textReplies++;
+            await traceBrowserOperation("click", "ai-respond-in-conversation", "current-ai-composer", 10_000,
+              () => sendAiComposerText(page, reply, guard));
+          }
+        }
       }
     }
     await delay(Math.min(400, Math.max(0, deadline - Date.now())));
   }
-  throw Error("QISHUI_AI_SONG_PAIR_TIMEOUT");
+  throw Error(waitingForAction ? "QISHUI_AI_REPLY_ACTION_UNAVAILABLE" : "QISHUI_AI_SONG_PAIR_TIMEOUT");
 }
 
 export async function generateQishuiAiSongs(page: Page, input: AiInput, guard: Guard,
-  dispatched: () => void | Promise<void>): Promise<[QishuiAiSongCandidate, QishuiAiSongCandidate]> {
-  const baseline = await sendQishuiAiSongPrompt(page, input, guard, dispatched);
-  return traceBrowserOperation("wait", "ai-wait-song-pair", "current-song-reply", generationTimeout,
-    () => waitForQishuiAiSongPair(page, baseline, guard));
+  dispatched: () => void | Promise<void>, onConversation?: (url: string) => void): Promise<[QishuiAiSongCandidate, QishuiAiSongCandidate]> {
+  const existingNotices = await qishuiGenerationFailureNotices(page).elementHandles();
+  try {
+    const baseline = await sendQishuiAiSongPrompt(page, input, guard, dispatched);
+    const suppliedLyrics = /(?:【歌词】|^\s*歌词\s*[：:]|^\s*\[(?:verse|chorus|主歌|副歌)[^\]]*\])[\t ]*\r?\n\s*\S/imu
+      .test(aiRequest(input).inspiration);
+    return await traceBrowserOperation("wait", "ai-wait-song-pair", "current-song-reply", generationTimeout,
+      () => waitForQishuiAiSongPair(page, baseline, guard, {
+        instrumental: aiSongInstrumental(input), suppliedLyrics, onConversation, existingNotices,
+      }));
+  } finally {
+    await Promise.allSettled(existingNotices.map(notice => notice.dispose()));
+  }
 }
 
 /** Seek the original reply inside the conversation, including history rendered upon scrolling. */
 type SavedSongPair = readonly [first: string, second: string];
+const songTitleKey = (title: string | undefined) => title?.normalize("NFC").replace(/\s+/gu, " ").trim();
+export const sameQishuiAiSongTitle = (left: string | undefined, right: string) => songTitleKey(left) === songTitleKey(right);
+const durationKey = (duration: string | undefined) => duration && /^(?:\d+:)?\d+:\d{2}$/u.test(duration)
+  ? duration.replace(/^0+(?=\d)/u, "") : undefined;
+
+function aiSongCandidate(reply: Message, ordinal: 0 | 1): QishuiAiSongCandidate {
+  const { title, duration } = reply.completed[ordinal];
+  const other = reply.completed[1 - ordinal];
+  const selectedDuration = durationKey(duration);
+  const otherDuration = durationKey(other.duration);
+  const distinctDuration = sameQishuiAiSongTitle(other.title, title) && selectedDuration && otherDuration && selectedDuration !== otherDuration;
+  return { messageId: reply.id, ordinal, title, ...(distinctDuration ? { duration } : {}) };
+}
 const matchesSavedSongPair = (reply: Message, titles: SavedSongPair) =>
   reply.completed.length === 2 && !reply.pending && !reply.failedOrdinals.length &&
-  titles.every((title, index) => reply.completed[index]?.title === title);
+  titles.every((title, index) => sameQishuiAiSongTitle(reply.completed[index]?.title, title));
 
-async function locateQishuiAiSongCard(page: Page, candidate: QishuiAiSongCandidate, guard: Guard, pair?: SavedSongPair) {
+function savedAiSongOrdinal(reply: Message, durations: readonly [string, string]): 0 | 1 | undefined {
+  const [first, second] = reply.completed.map(card => durationKey(card.duration));
+  const [savedFirst, savedSecond] = durations.map(durationKey);
+  if (!first || !second || first === second) return;
+  if (first === savedFirst && second === savedSecond) return 0;
+  if (first === savedSecond && second === savedFirst) return 1;
+}
+
+function aiSongHistory(page: Page) {
   const active = page.locator(':not([aria-hidden="true"] *, [inert] *, [data-parked="true"] *, [data-testid="editor-floating-window"] *)');
   const list = page.getByTestId("agent-message-list").and(active).filter({ visible: true });
-  const row = editorReplies(page).and(active)
-    .and(page.locator(`[data-agent-message-id=${JSON.stringify(candidate.messageId)}]`));
+  const replies = editorReplies(page).and(active).filter({ visible: true });
+  return { list, replies, scoped: replies.and(list.locator(messageRows)) };
+}
+
+async function scrollAiSongHistory(list: Locator, direction: "bottom" | "history") {
+  return list.evaluateAll((nodes, direction) => {
+    if (nodes.length !== 1) return false;
+    const [messages] = nodes;
+    const panel = messages.closest('[class*="chatPanel-"], [data-parked]');
+    for (let container: Element | null = messages; container; container = container.parentElement) {
+      const scrollable = /^(?:auto|scroll|overlay)$/u.test(getComputedStyle(container).overflowY) &&
+        container.clientHeight > 0 && container.scrollHeight > container.clientHeight;
+      if (scrollable) {
+        const before = container.scrollTop;
+        const top = direction === "bottom" ? container.scrollHeight : Math.max(0, before - container.clientHeight * .8);
+        container.scrollTo({ top, behavior: "instant" });
+        return container.scrollTop !== before;
+      }
+      if (!panel || container === panel) break;
+    }
+    return false;
+  }, direction);
+}
+
+function aiSongHistoryNavigation(list: Locator) {
+  let bottomChecked = false;
+  let historyExhausted = false;
+  let missingSince: number | undefined;
+  return async (originalMissing: boolean) => {
+    if (!bottomChecked) {
+      bottomChecked = true;
+      if (await scrollAiSongHistory(list, "bottom")) return true;
+    }
+    if (!originalMissing) {
+      missingSince = undefined;
+      return false;
+    }
+    missingSince ??= Date.now();
+    if (!historyExhausted && Date.now() - missingSince >= 1200)
+      historyExhausted = !await scrollAiSongHistory(list, "history");
+    return false;
+  };
+}
+
+async function locateQishuiAiSongCard(page: Page, candidate: QishuiAiSongCandidate, guard: Guard, pair?: SavedSongPair) {
+  const { list, replies, scoped } = aiSongHistory(page);
+  const navigate = aiSongHistoryNavigation(list);
+  const id = (messageId: string) => page.locator(`[data-agent-message-id=${JSON.stringify(messageId)}]`);
   const missing = "QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE";
   const timeout = 30_000;
   return traceBrowserOperation("wait", "ai-find-generated-song", "original-conversation-song-card", timeout, async () => {
@@ -403,40 +755,42 @@ async function locateQishuiAiSongCard(page: Page, candidate: QishuiAiSongCandida
       guard();
       const lists = await list.count();
       if (lists <= 1) {
-        const reply = lists === 1 ? row.and(list.locator(messageRows)) : row;
-        if (await reply.count() === 1) {
+        const visibleReplies = lists === 1 ? scoped : replies;
+        let reply = visibleReplies.and(id(candidate.messageId));
+        let count = await reply.count();
+        if (count === 0) {
+          const aliases = await visibleReplies.evaluateAll((rows, messageId) => rows.flatMap(row => {
+            const aliases = row.getAttribute("data-agent-message-ids")?.split(",").map(alias => alias.trim());
+            const rowId = row.getAttribute("data-agent-message-id");
+            return rowId && aliases?.includes(messageId) ? [rowId] : [];
+          }), candidate.messageId);
+          count = aliases.length;
+          if (count === 1) {
+            reply = visibleReplies.and(id(aliases[0]));
+            count = await reply.count();
+          }
+        }
+        if (lists === 1 && count === 0 && await navigate(true)) {
+          await delay(400);
+          continue;
+        }
+        if (count === 1) {
           const cards = reply.locator('[class*="songCard-"][class*="songCompletedCard-"]:not([class*="projectExportCard-"])');
           if (await cards.count() === 2) {
             const song = cards.nth(candidate.ordinal);
-            const [current] = await readSongReplies(reply);
-            if (current?.completed[candidate.ordinal]?.title !== candidate.title || pair && !matchesSavedSongPair(current, pair))
-              throw Error("QISHUI_AI_CANDIDATE_IDENTITY_CHANGED");
             if (await song.isVisible()) {
               guard();
-              await song.scrollIntoViewIfNeeded({ timeout: 5_000 });
-              guard();
+              const [current] = await readSongReplies(reply);
+              if (!current || !replyKeys(current).includes(candidate.messageId) || current.pending || current.failedOrdinals.length ||
+                  !sameQishuiAiSongTitle(current.completed[candidate.ordinal]?.title, candidate.title) ||
+                  candidate.duration && durationKey(candidate.duration) !== durationKey(current.completed[candidate.ordinal]?.duration) ||
+                  pair && !matchesSavedSongPair(current, pair)) throw Error("QISHUI_AI_CANDIDATE_IDENTITY_CHANGED");
               return song;
             }
           }
           failure = "QISHUI_AI_CANDIDATE_PAIR_CHANGED";
         } else {
           failure = missing;
-        }
-        if (lists === 1) {
-          await list.evaluateAll(nodes => {
-            if (nodes.length !== 1) return;
-            const [messages] = nodes;
-            const panel = messages.closest('[class*="chatPanel-"], [data-parked]');
-            for (let container: Element | null = messages; container; container = container.parentElement) {
-              const scrollable = /^(?:auto|scroll|overlay)$/u.test(getComputedStyle(container).overflowY) &&
-                container.clientHeight > 0 && container.scrollHeight > container.clientHeight;
-              if (scrollable) {
-                if (container.scrollTop > 0) container.scrollBy({ top: -container.clientHeight * .8, behavior: "instant" });
-                break;
-              }
-              if (!panel || container === panel) break;
-            }
-          });
         }
       }
       await delay(400);
@@ -447,18 +801,38 @@ async function locateQishuiAiSongCard(page: Page, candidate: QishuiAiSongCandida
 
 async function readCurrentSongDetailLyrics(page: Page, candidate: QishuiAiSongCandidate, guard: Guard) {
   const body = page.getByTestId("agent-song-workspace-body").filter({ visible: true });
-  const title = body.locator('[class*="songTitle-"]').filter({ visible: true });
   const preview = body.locator('[class*="detailLyricsSection-"] [class*="lyricsPreview-"]');
   const timeout = 20_000;
   let lyrics = "";
   await traceBrowserOperation("wait", "ai-read-current-song-lyrics", "current-song-detail-lyrics", timeout,
     () => waitUntil(guard, async () => {
-      if (await title.count() !== 1 || (await title.innerText()).trim() !== candidate.title ||
+      if (!await matchesAiSongDetail(page, candidate) ||
         await preview.count() !== 1) return false;
       lyrics = (await preview.innerText()).trim();
       return !!lyrics;
     }, timeout, "QISHUI_ARCHIVE_LYRICS_REQUIRED"));
   return lyrics;
+}
+
+async function matchesAiSongDetail(page: Page, candidate: QishuiAiSongCandidate) {
+  const body = page.getByTestId("agent-song-workspace-body").filter({ visible: true });
+  const title = body.locator('[class*="songTitle-"]').filter({ visible: true });
+  if (await title.count() !== 1 || !sameQishuiAiSongTitle(await title.innerText(), candidate.title)) return false;
+  if (!candidate.duration) return true;
+  const source = body.locator('[class*="sourceMeta-"]').filter({ visible: true });
+  if (await source.count() !== 1) return false;
+  const duration = /^\s*((?:\d+:)?\d+:\d{2})(?=\s|·|$)/u.exec(await source.innerText())?.[1];
+  return durationKey(duration) === durationKey(candidate.duration);
+}
+
+async function verifyAiSongDetail(page: Page, candidate: QishuiAiSongCandidate) {
+  if (!await matchesAiSongDetail(page, candidate)) throw Error("QISHUI_AI_CANDIDATE_IDENTITY_CHANGED");
+}
+
+function matchesAiSongDetailCover(page: Page, cover: string) {
+  return page.getByTestId("agent-song-workspace-body").filter({ visible: true })
+    .locator('[class*="summary-"] img').filter({ visible: true })
+    .evaluateAll((nodes, expected) => nodes.length === 1 && (nodes[0] as HTMLImageElement).src === expected, cover);
 }
 
 /** Read the identifiable lyrics block on the older conversation layout. */
@@ -473,70 +847,133 @@ export async function readQishuiAiSongLyrics(page: Page, candidate: QishuiAiSong
 
 /** Open this batch's exact card, without hitting its play, favorite or more buttons. */
 async function openQishuiAiSongDetail(page: Page, candidate: QishuiAiSongCandidate, guard: Guard,
-  requireEditor = true, pair?: SavedSongPair) {
-  const card = await locateQishuiAiSongCard(page, candidate, guard, pair);
-  const title = card.locator(songCardTitle).filter({ visible: true });
+  requireEditor = true, pair?: SavedSongPair, timeout = songDetailTimeout) {
+  let card = await locateQishuiAiSongCard(page, candidate, guard, pair);
   // Older layouts opened the editor through the card menu and had no detail panel.
-  if (await title.count() === 0) return false;
-  if (await title.count() !== 1 || (await title.innerText()).trim() !== candidate.title)
-    throw Error("QISHUI_AI_CANDIDATE_TITLE_AMBIGUOUS");
-  const collapse = page.getByRole("button", { name: "收起面板", exact: true }).filter({ visible: true });
-  if (await collapse.count() === 1) {
-    guard();
-    await traceBrowserOperation("click", "ai-close-previous-song-detail", "song-detail-collapse", editorTimeout,
-      () => collapse.click({ timeout: editorTimeout }));
-  }
-  guard();
-  await traceBrowserOperation("click", "ai-open-current-song-detail", "current-song-card-title", editorTimeout,
-    () => title.click({ timeout: editorTimeout }));
+  if (await card.locator(songCardTitle).filter({ visible: true }).count() === 0) return false;
   const body = page.getByTestId("agent-song-workspace-body").filter({ visible: true });
   const footer = page.getByTestId("agent-song-workspace-footer").filter({ visible: true });
+  const cover = !requireEditor && await card.evaluateAll((nodes, rowSelector) => {
+    if (nodes.length !== 1) return;
+    const selector = 'img[class*="songCover-"]';
+    const selected = nodes[0].querySelector<HTMLImageElement>(selector)?.src;
+    const covers = nodes[0].closest(rowSelector)?.querySelectorAll<HTMLImageElement>(selector);
+    if (selected && /^https?:/u.test(selected) && covers?.length === 2 && [...covers].every(image => !!image.src) &&
+        [...covers].filter(image => image.src === selected).length === 1) return selected;
+  }, messageRows);
+  const reuseDetail = cover && await matchesAiSongDetail(page, candidate) &&
+    await matchesAiSongDetailCover(page, cover);
+  if (reuseDetail) {
+    await recordBrowserStep("wait", "ok", "ai-reuse-current-song-detail", { target: "verified-song-detail" });
+  } else {
+    const collapse = page.getByRole("button", { name: "收起面板", exact: true }).filter({ visible: true });
+    if (await collapse.count() === 1) {
+      guard();
+      await traceBrowserOperation("click", "ai-close-previous-song-detail", "song-detail-collapse", timeout,
+        () => collapse.click({ timeout }));
+      card = await locateQishuiAiSongCard(page, candidate, guard, pair);
+    }
+    const title = card.locator(songCardTitle).filter({ visible: true });
+    if (await title.count() !== 1 || !sameQishuiAiSongTitle(await title.innerText(), candidate.title))
+      throw Error("QISHUI_AI_CANDIDATE_TITLE_AMBIGUOUS");
+    guard();
+    await traceBrowserOperation("click", "ai-open-current-song-detail", "current-song-card-title", timeout,
+      () => title.click({ timeout }));
+  }
   let stable = 0;
-  await traceBrowserOperation("wait", "ai-wait-current-song-detail", "song-detail-and-release", editorTimeout,
-    () => waitUntil(guard, async () => {
-      if (await body.count() !== 1 || await footer.count() !== 1) { stable = 0; return false; }
-      const detailTitle = body.locator('[class*="songTitle-"]').filter({ visible: true });
-      const release = footer.getByRole("button", { name: fullSongReleaseName }).filter({ visible: true });
-      const editor = footer.getByRole("button", { name: "编辑器", exact: true }).filter({ visible: true });
-      const ready = await detailTitle.count() === 1 && (await detailTitle.innerText()).trim() === candidate.title &&
-        await release.count() === 1 && await release.isEnabled() &&
-        (!requireEditor || await editor.count() === 1 && await editor.isEnabled());
-      stable = ready ? stable + 1 : 0;
-      return stable >= 2;
-    }, editorTimeout, "QISHUI_AI_SONG_DETAIL_UNAVAILABLE"));
-  return true;
+  await traceBrowserOperation("wait", "ai-wait-current-song-detail", "current-song-detail", timeout,
+    async () => {
+      const detailUnavailable = "QISHUI_AI_SONG_DETAIL_UNAVAILABLE";
+      let failure = detailUnavailable;
+      try {
+        await waitUntil(guard, async () => {
+          const available = await body.count() === 1 && await footer.count() === 1;
+          const detailMatches = available && await matchesAiSongDetail(page, candidate);
+          failure = available ? "QISHUI_AI_SONG_DETAIL_MISMATCH" : detailUnavailable;
+          stable = detailMatches ? stable + 1 : 0;
+          return stable >= 2;
+        }, timeout, detailUnavailable);
+      } catch (error) {
+        if (error instanceof Error && error.message === detailUnavailable) throw Error(failure, { cause: error });
+        throw error;
+      }
+    });
+  return reuseDetail ? cover : true;
+}
+
+function resolveAiReleaseCards(replies: Message[], savedOriginal: Message[],
+  matches: (candidate: QishuiAiSongCandidate) => boolean, savedPair?: SavedSongPair, savedDurations?: readonly [string, string]) {
+  const completed = replies.filter(reply => reply.id && reply.completed.length === 2 && !reply.pending && !reply.failedOrdinals.length);
+  if (savedPair && savedOriginal.length) {
+    const [reply] = savedOriginal;
+    if (savedOriginal.length !== 1 || !completed.includes(reply)) return [];
+    const pair = [reply.completed[0].title, reply.completed[1].title] as const;
+    if (!pair[0] || !pair[1]) return [];
+    let ordinal: 0 | 1;
+    if (savedDurations) {
+      const identified = savedAiSongOrdinal(reply, savedDurations);
+      if (identified === undefined) return [];
+      ordinal = identified;
+    } else if (matchesSavedSongPair(reply, savedPair)) ordinal = 0;
+    else {
+      if (sameQishuiAiSongTitle(pair[0], pair[1]) || sameQishuiAiSongTitle(savedPair[0], savedPair[1])) return [];
+      // In the verified reply, either unchanged title can identify A even after a rename or reorder.
+      if (sameQishuiAiSongTitle(pair[0], savedPair[0]) || sameQishuiAiSongTitle(pair[1], savedPair[1])) ordinal = 0;
+      else if (sameQishuiAiSongTitle(pair[1], savedPair[0]) || sameQishuiAiSongTitle(pair[0], savedPair[1])) ordinal = 1;
+      else return [];
+    }
+    return [{ candidate: { ...aiSongCandidate(reply, ordinal), ...(savedDurations ? { duration: savedDurations[0] } : {}) }, pair, byPair: false }];
+  }
+  if (savedPair && savedPair[0] && savedPair[1]) {
+    const sameName = sameQishuiAiSongTitle(savedPair[0], savedPair[1]);
+    const pairs = completed.filter(reply => matchesSavedSongPair(reply, savedPair));
+    if (!sameName) return pairs.map(reply => ({ candidate: aiSongCandidate(reply, 0), pair: savedPair, byPair: true }));
+    if (savedDurations) return pairs.flatMap(reply => {
+      const ordinal = savedAiSongOrdinal(reply, savedDurations);
+      return ordinal === undefined ? [] : [{ candidate: aiSongCandidate(reply, ordinal), pair: savedPair, byPair: true }];
+    });
+    // Legacy checkpoints only identify A by order. Require one song batch in the original conversation.
+    const songReplies = replies.filter(reply => reply.completed.length || reply.pending || reply.failedOrdinals.length);
+    if (pairs.length !== 1 || songReplies.length !== 1) return [];
+    const first = aiSongCandidate(pairs[0], 0);
+    return first.duration ? [{ candidate: first, pair: savedPair, byPair: true }] : [];
+  }
+  return completed.flatMap(reply => ([0, 1] as const).flatMap(ordinal => {
+    const title = reply.completed[ordinal].title;
+    return title && replyKeys(reply).some(messageId => matches({ messageId, ordinal, title }))
+      ? [{ candidate: aiSongCandidate(reply, ordinal), pair: undefined, byPair: false }] : [];
+  }));
 }
 
 export async function openQishuiAiReleaseEntry(page: Page, matches: (candidate: QishuiAiSongCandidate) => boolean,
-  guard: Guard, { timeout = editorTimeout, savedPair }: { timeout?: number; savedPair?: SavedSongPair } = {}) {
-  let selected: QishuiAiSongCandidate | undefined;
-  let selectedByPair = false;
+  guard: Guard, { timeout = editorControlTimeout, detailTimeout = songDetailTimeout, savedPair, savedDurations, onCandidateLocated }:
+    { timeout?: number; detailTimeout?: number; savedPair?: SavedSongPair; savedDurations?: readonly [string, string]; onCandidateLocated?: () => void } = {}) {
+  let selected: ReturnType<typeof resolveAiReleaseCards>[number] | undefined;
   let stable = 0;
   let otherCompletedReplySeen = false;
+  const { list, replies, scoped } = aiSongHistory(page);
+  const navigate = aiSongHistoryNavigation(list);
   await traceBrowserOperation("wait", "ai-locate-release-candidate", "saved-conversation-song", timeout, async () => {
     try {
       await waitUntil(guard, async () => {
-        const completed = (await readMessages(page)).filter(reply => reply.id && reply.completed.length === 2 &&
-          !reply.pending && !reply.failedOrdinals.length);
-        const byId = completed.flatMap(reply => ([0, 1] as const).map(ordinal =>
-          ({ messageId: reply.id, ordinal, title: reply.completed[ordinal].title })))
-          .filter(candidate => candidate.title && matches(candidate));
-        // A reopened conversation can hydrate the same reply under a different message ID.
-        const usePair = byId.length === 0 && !!savedPair?.[0] && !!savedPair[1] && savedPair[0] !== savedPair[1];
-        const matching = usePair ? completed.filter(reply => matchesSavedSongPair(reply, savedPair))
-          .map(reply => ({ messageId: reply.id, ordinal: 0 as const, title: reply.completed[0].title })) : byId;
+        const lists = await list.count();
+        const current = lists > 1 ? [] : await readSongReplies(lists === 1 ? scoped : replies);
+        const original = savedPair ? current.filter(reply => replyKeys(reply).some(messageId =>
+          matches({ messageId, ordinal: 0, title: savedPair[0] }))) : [];
+        const matching = resolveAiReleaseCards(current, original, matches, savedPair, savedDurations);
+        if (lists === 1 && await navigate(!matching.length && !original.length && !current.at(-1)?.pending)) return false;
         if (matching.length !== 1) {
-          otherCompletedReplySeen ||= completed.length > 0;
+          otherCompletedReplySeen ||= current.some(reply => reply.completed.length === 2 && !reply.pending && !reply.failedOrdinals.length);
           stable = 0;
           selected = undefined;
-          selectedByPair = false;
           return false;
         }
-        const [candidate] = matching;
-        stable = selected?.messageId === candidate.messageId && selected.ordinal === candidate.ordinal &&
-          selected.title === candidate.title && selectedByPair === usePair ? stable + 1 : 1;
-        selected = candidate;
-        selectedByPair = usePair;
+        const [selection] = matching;
+        const { candidate } = selection;
+        stable = selected?.candidate.messageId === candidate.messageId && selected.candidate.ordinal === candidate.ordinal &&
+          selected.candidate.title === candidate.title && selected.candidate.duration === candidate.duration && selected.byPair === selection.byPair &&
+          selected.pair?.[0] === selection.pair?.[0] && selected.pair?.[1] === selection.pair?.[1] ? stable + 1 : 1;
+        selected = selection;
         return stable >= 2;
       }, timeout, "QISHUI_CANDIDATE_UNAVAILABLE");
     } catch (error) {
@@ -545,38 +982,60 @@ export async function openQishuiAiReleaseEntry(page: Page, matches: (candidate: 
       throw error;
     }
   });
-  if (selectedByPair)
-    await recordBrowserStep("wait", "ok", "ai-release-song-pair-reconciled", { target: "saved-conversation-ordered-pair" });
-  if (!selected || !await openQishuiAiSongDetail(page, selected, guard, false, selectedByPair ? savedPair : undefined))
+  if (selected?.byPair)
+    await recordBrowserStep("wait", "ok", "ai-release-song-pair-reconciled", { target: "saved-conversation-song-pair" });
+  onCandidateLocated?.();
+  const opened = selected && await openQishuiAiSongDetail(page, selected.candidate, guard, false, selected.pair, detailTimeout);
+  if (!selected || !opened)
     throw Error("QISHUI_AI_SONG_DETAIL_UNAVAILABLE");
-  return page.getByTestId("agent-song-workspace-footer").filter({ visible: true })
-    .getByRole("button", { name: fullSongReleaseName }).filter({ visible: true });
+  const { candidate } = selected;
+  if (savedPair && !sameQishuiAiSongTitle(candidate.title, savedPair[0]))
+    await recordBrowserStep("wait", "ok", "ai-release-song-title-updated", { target: "original-conversation-song-card" });
+  return {
+    button: aiAction(page.getByTestId("agent-song-workspace-footer").filter({ visible: true }), qishuiFullSongReleaseName),
+    title: candidate.title,
+    verifyTarget: async () => {
+      await verifyAiSongDetail(page, candidate);
+      if (typeof opened === "string" && !await matchesAiSongDetailCover(page, opened))
+        throw Error("QISHUI_AI_CANDIDATE_IDENTITY_CHANGED");
+    },
+  };
 }
 
 export async function openQishuiAiSongEditor(page: Page, candidate: QishuiAiSongCandidate, guard: Guard,
-  fromDetail = false) {
+  fromDetail = false, actionTimeout = songDetailTimeout) {
   if (fromDetail) {
-    const title = page.getByTestId("agent-song-workspace-body").filter({ visible: true })
-      .locator('[class*="songTitle-"]').filter({ visible: true });
-    const verifyTarget = async () => {
-      if (await title.count() !== 1 || (await title.innerText()).trim() !== candidate.title)
-        throw Error("QISHUI_AI_CANDIDATE_IDENTITY_CHANGED");
-    };
+    const verifyTarget = () => verifyAiSongDetail(page, candidate);
     await verifyTarget();
     const footer = page.getByTestId("agent-song-workspace-footer").filter({ visible: true });
     const editor = qishuiSongDetailEditor(footer);
-    await clickQishuiSongDetailAction(page, editor, guard, editorTimeout,
-      "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE", "ai-open-current-song-editor", { verifyTarget });
+    const unavailable = "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE";
+    await retryQishuiDetailAction(guard, "ai-open-current-song-editor", [unavailable], retry =>
+      clickQishuiSongDetailAction(page, editor, guard, retry ? qishuiDetailRetryDelayMs : actionTimeout,
+        unavailable, "ai-open-current-song-editor", { verifyTarget }));
   } else {
     const card = await locateQishuiAiSongCard(page, candidate, guard);
     const more = await uniqueVisible(page, card.getByRole("button", { name: "更多操作", exact: true }),
       "QISHUI_AI_CANDIDATE_MENU_UNAVAILABLE");
     guard();
     await more.click();
-    const editorEntry = await uniqueVisible(page, page.getByRole("menuitem", { name: /编辑器/u }),
-      "QISHUI_AI_EDITOR_ENTRY_UNAVAILABLE");
-    guard();
-    await editorEntry.click();
+    const unavailable = "QISHUI_AI_EDITOR_ENTRY_UNAVAILABLE";
+    const editorEntry = page.getByRole("menuitem", { name: /编辑器/u }).filter({ visible: true });
+    await retryQishuiDetailAction(guard, "ai-open-editor-menu-item", [unavailable], async retry => {
+      const timeout = retry ? qishuiDetailRetryDelayMs : editorControlTimeout;
+      await waitUntil(guard, async () => {
+        const count = await editorEntry.count();
+        if (count > 1) throw Error(unavailable);
+        return count === 1;
+      }, timeout, unavailable);
+      guard();
+      try {
+        await editorEntry.click({ timeout, noWaitAfter: true });
+      } catch (error) {
+        if (error instanceof Error && error.name === "TimeoutError") throw Error(unavailable, { cause: error });
+        throw error;
+      }
+    });
   }
   const editorReady = async () => {
     if (await qishuiEditorTrackVolumes(page).count() !== 1) return false;
@@ -1079,7 +1538,8 @@ export async function openQishuiProjectReleaseLink(page: Page, expectedTitle: st
   const exportedCards = rows.locator('[class*="projectExportCard-"]').filter({ visible: true });
   const cards = expectedTitle ? exportedCards.and(page.getByLabel(expectedTitle, { exact: true })) : exportedCards;
   const more = cards.locator('button[aria-label="更多操作"], button[aria-label="更多"]').filter({ visible: true });
-  const issue = page.getByText(/^(?:发行歌曲|发行全曲)$/u).filter({ visible: true });
+  const busy = aiReplyStopButton(page);
+  const issue = page.getByText(/^(?:发行歌曲|(?:发行|发布)全曲)$/u).filter({ visible: true });
   const menuUnavailable = "QISHUI_EDITOR_ISSUE_MENU_UNAVAILABLE";
   await traceBrowserOperation("wait", "editor-find-exported-work", "current-export-card", editorTimeout, async () => {
     const result = qishuiEditorExportResult(page);
@@ -1088,7 +1548,12 @@ export async function openQishuiProjectReleaseLink(page: Page, expectedTitle: st
     await waitUntil(guard, async () => {
       const count = await cards.count();
       if (count > 1) throw Error("QISHUI_EXPORT_CARD_AMBIGUOUS");
-      const ready = count === 1 && await more.count() === 1;
+      const ready = count === 1 && await more.count() === 1 && !await busy.count() &&
+        !await cards.evaluateAll((nodes, selectors) => nodes.some(card => {
+          const reply = card.closest('[data-agent-message-id]');
+          return reply?.matches(selectors) || (reply && [...reply.querySelectorAll(selectors)].some(element =>
+            element.checkVisibility({ visibilityProperty: true, opacityProperty: true })));
+        }), aiReplyStreaming);
       stable = ready ? stable + 1 : 0;
       return stable >= 2;
     }, editorTimeout, "QISHUI_EDITOR_ISSUE_CARD_UNAVAILABLE");
@@ -1110,9 +1575,7 @@ export async function openQishuiProjectReleaseLink(page: Page, expectedTitle: st
     guard();
     await more.click({ force: true, timeout: menuTimeout });
   });
-  await traceBrowserOperation("wait", "editor-await-issue-menu", "issue-song-menu-item", menuTimeout,
-    () => waitUntil(guard, async () => await issue.count() === 1 && await issue.isEnabled(),
-      menuTimeout, "QISHUI_AI_RELEASE_ENTRY_UNAVAILABLE"));
+  await waitForQishuiReleaseAction(issue, guard, "issue-song-menu-item-ready");
   const beforeIssue = await qishuiEditorReplyIds(page);
   await beforeRequest(title);
   guard();
@@ -1122,9 +1585,11 @@ export async function openQishuiProjectReleaseLink(page: Page, expectedTitle: st
   let ready: { id: string; url: string; href: string } | undefined;
   await traceBrowserOperation("wait", "editor-await-release-reply", "new-ai-release-link", editorTimeout,
     () => waitUntil(guard, async () => {
-      const replies = await rows.evaluateAll(nodes => nodes.map(node => {
+      if (await busy.count()) { ready = undefined; return false; }
+      const replies = await rows.evaluateAll((nodes, streaming) => nodes.map(node => {
         const text = (node as HTMLElement).innerText;
-        const busy = node.matches('[aria-busy="true"]') || !!node.querySelector('[aria-busy="true"]') ||
+        const busy = node.matches(streaming) || [...node.querySelectorAll(streaming)].some(element =>
+          element.checkVisibility({ visibilityProperty: true, opacityProperty: true })) ||
           /正在思考/u.test(text);
         const feedback = !!node.querySelector('[aria-label="点赞回复"]');
         const agentReply = !!node.querySelector('[class*="markdownContent-"]');
@@ -1133,7 +1598,7 @@ export async function openQishuiProjectReleaseLink(page: Page, expectedTitle: st
         links: [...node.querySelectorAll<HTMLAnchorElement>("a[href]")]
           .filter(link => link.getClientRects().length > 0)
           .map(link => ({ url: link.href, href: link.getAttribute("href")! })) };
-      }));
+      }), aiReplyStreaming);
       const reply = replies.findLast(item => item.id && !beforeIssue.has(item.id));
       const links = (reply?.done ? reply.links : []).filter(link => {
         if (!QishuiAiPublishUrlSchema.safeParse(link.url).success) return false;
@@ -1179,7 +1644,7 @@ export async function exportQishuiAiSong(page: Page, candidate: QishuiAiSongCand
     lyrics = fromDetail ? await readCurrentSongDetailLyrics(page, candidate, guard)
       : await readQishuiAiSongLyrics(page, candidate);
   }
-  await openQishuiAiSongEditor(page, candidate, guard, fromDetail);
+  await openQishuiAiSongEditor(page, candidate, guard, Boolean(fromDetail));
   await splitQishuiAiSongTwoTracks(page, guard);
   const open = await waitForQishuiEditorPublishButton(page, guard, "QISHUI_AI_EXPORT_ENTRY_UNAVAILABLE");
   guard();
