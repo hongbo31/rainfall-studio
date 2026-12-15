@@ -1,0 +1,190 @@
+name: Publish Windows preview.34
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-preview34.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rainfall-windows-preview-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: release-support
+
+      - name: Build and verify Windows installer and update feed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = (git rev-parse HEAD).Trim()
+          $manifest = Get-Content package.json -Raw | ConvertFrom-Json
+          if ($manifest.version -cne '0.12.0-preview.34') { throw "Unexpected app version: $($manifest.version)" }
+
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'rainfall-studio-build'
+          $baseOutput = Join-Path $buildRoot 'update-base-preview33'
+          $baseFeedName = '0.12.0-preview.33-6dd3837c'
+          $baseFeed = Join-Path (Join-Path $baseOutput 'update-feed') $baseFeedName
+          $basePackageName = 'RainfallStudioClient-0.12.0-preview33-full.nupkg'
+          $basePackageHash = 'b10d37190d6e5181f86e200eff982170a13d6da6ed691e1cd032fa92a2fda9a8'
+          New-Item -ItemType Directory -Path $baseOutput -Force | Out-Null
+          foreach ($pattern in @($basePackageName, "$basePackageName.sha256", 'RELEASES', 'RELEASES.sha256')) {
+            gh release download v0.12.0-preview.33 --repo $env:GITHUB_REPOSITORY --dir $baseOutput --pattern $pattern
+            if ($LASTEXITCODE -ne 0) { throw "Unable to download preview.33 base asset: $pattern" }
+          }
+
+          $basePackage = Join-Path $baseOutput $basePackageName
+          $basePackageSidecar = Join-Path $baseOutput "$basePackageName.sha256"
+          $baseReleases = Join-Path $baseOutput 'RELEASES'
+          $baseReleasesSidecar = Join-Path $baseOutput 'RELEASES.sha256'
+          foreach ($file in @($basePackage, $basePackageSidecar, $baseReleases, $baseReleasesSidecar)) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Preview.33 base asset missing: $file" }
+          }
+          $packageChecksum = (Get-Content -LiteralPath $basePackageSidecar -Raw).Trim() -split '\s+'
+          $actualPackageHash = (Get-FileHash -LiteralPath $basePackage -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($packageChecksum.Count -ne 2 -or $packageChecksum[0] -cne $basePackageHash -or
+              $packageChecksum[1] -cne $basePackageName -or $actualPackageHash -cne $basePackageHash) {
+            throw 'Preview.33 update package checksum mismatch.'
+          }
+          $releasesChecksum = (Get-Content -LiteralPath $baseReleasesSidecar -Raw).Trim() -split '\s+'
+          $actualReleasesHash = (Get-FileHash -LiteralPath $baseReleases -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($releasesChecksum.Count -ne 2 -or $releasesChecksum[0] -cne $actualReleasesHash -or $releasesChecksum[1] -cne 'RELEASES') {
+            throw 'Preview.33 RELEASES checksum mismatch.'
+          }
+          $baseEntry = (Get-Content -LiteralPath $baseReleases -Raw).Trim() -split '\s+'
+          $baseSha1 = (Get-FileHash -LiteralPath $basePackage -Algorithm SHA1).Hash.ToLowerInvariant()
+          if ($baseEntry.Count -ne 3 -or $baseEntry[1] -cne $basePackageName -or
+              [long]$baseEntry[2] -ne (Get-Item -LiteralPath $basePackage).Length -or $baseEntry[0] -ine $baseSha1) {
+            throw 'Preview.33 RELEASES does not identify the verified full package.'
+          }
+
+          New-Item -ItemType Directory -Path $baseFeed -Force | Out-Null
+          Copy-Item -LiteralPath $basePackage -Destination (Join-Path $baseFeed $basePackageName)
+          Copy-Item -LiteralPath $baseReleases -Destination (Join-Path $baseFeed 'RELEASES')
+          $records = Join-Path $buildRoot 'records'
+          New-Item -ItemType Directory -Path $records -Force | Out-Null
+          $baseRecord = [ordered]@{
+            kind = 'rainfall-studio-verified-build'
+            id = 'rsb-6dd3837c'
+            lane = 'main'
+            outputDirectory = $baseOutput
+            archiveName = 'RainfallStudio-0.12.0-preview.33-36d6e8f25929-win-x64.zip'
+            sourceCommit = '36d6e8f259291e4fe4ef29c2af5f0548956960cb'
+            sha256 = '8020b3a132424782dd887bd65abf2b45a27d3c5b3e6e15a0e2536a4ccdacd058'
+            installerName = 'RainfallStudio-0.12.0-preview.33-36d6e8f25929-win-x64-Setup.exe'
+            installerSha256 = '16acc31f8b500144c259607575a7e06e2bf44ffff99239ad180a543106d6de4a'
+            installerVerifiedFiles = 3567
+            updateFeedDirectory = "update-feed/$baseFeedName"
+            updatePackageName = $basePackageName
+            updatePackageSha256 = $basePackageHash
+            updateReleasesSha256 = $actualReleasesHash
+          }
+          [IO.File]::WriteAllText((Join-Path $records 'rsb-6dd3837c.json'),
+            ($baseRecord | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+
+          $apkSource = Join-Path $env:GITHUB_WORKSPACE 'release-support/.github/release-assets'
+          $apkDirectory = Join-Path $buildRoot 'android-sms'
+          New-Item -ItemType Directory -Path $apkDirectory -Force | Out-Null
+          foreach ($name in @('Rainfall-SMS.apk', 'Rainfall-SMS.apk.sha256')) {
+            Copy-Item -LiteralPath (Join-Path $apkSource $name) -Destination (Join-Path $apkDirectory $name)
+          }
+          $apk = Join-Path $apkDirectory 'Rainfall-SMS.apk'
+          $expectedApkHash = ((Get-Content -LiteralPath "$apk.sha256" -Raw).Trim() -split '\s+')[0]
+          if ($expectedApkHash -cne '3010cb8d7a140d0beef7e60ef25a7142935979850de4787887d97e2c5cc609a2' -or
+              (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash -ine $expectedApkHash) {
+            throw 'Release-support APK checksum mismatch.'
+          }
+
+          $output = Join-Path $buildRoot 'release-preview34'
+          & .\Build-Latest.ps1 -Local -Installer -DeferCleanup -BuildRoot $buildRoot `
+            -OutputDirectory $output -UpdateBaseSha256 $basePackageHash
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Build-Latest.ps1 failed: $LASTEXITCODE" }
+          $setup = @(Get-ChildItem -LiteralPath $output -File -Filter '*-Setup.exe')
+          $feedDirectory = @(Get-ChildItem -LiteralPath (Join-Path $output 'update-feed') -Directory)
+          if ($setup.Count -ne 1 -or $feedDirectory.Count -ne 1) { throw 'Expected one installer and one update feed.' }
+          $feed = $feedDirectory[0].FullName
+          $full = @(Get-ChildItem -LiteralPath $feed -File -Filter '*-full.nupkg')
+          $delta = @(Get-ChildItem -LiteralPath $feed -File -Filter '*-delta.nupkg')
+          $indexPath = Join-Path $feed 'rainfall-update-delta.json'
+          if ($full.Count -ne 1 -or $delta.Count -ne 1 -or !(Test-Path -LiteralPath $indexPath -PathType Leaf)) {
+            throw 'Expected complete and differential update packages and the delta index.'
+          }
+          $releaseEntry = (Get-Content -LiteralPath (Join-Path $feed 'RELEASES') -Raw).Trim() -split '\s+'
+          if ($releaseEntry.Count -ne 3 -or $releaseEntry[1] -cne $full[0].Name -or
+              [long]$releaseEntry[2] -ne $full[0].Length) { throw 'RELEASES does not identify the complete update package.' }
+          $index = Get-Content -LiteralPath $indexPath -Raw | ConvertFrom-Json
+          $deltaHash = (Get-FileHash -LiteralPath $delta[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($index.schemaVersion -ne 1 -or $index.baseVersion -cne '0.12.0-preview.33' -or
+              $index.targetVersion -cne '0.12.0-preview.34' -or
+              $index.full.name -cne $full[0].Name -or $index.full.size -ne $full[0].Length -or
+              $index.full.sha1 -ine $releaseEntry[0] -or
+              $index.delta.name -cne $delta[0].Name -or $index.delta.size -ne $delta[0].Length -or
+              $index.delta.sha256 -cne $deltaHash -or $delta[0].Length -ge $full[0].Length) {
+            throw 'Differential update index or package verification failed.'
+          }
+          $indexHash = (Get-FileHash -LiteralPath $indexPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$($delta[0].FullName).sha256", "$deltaHash  $($delta[0].Name)$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText("$indexPath.sha256", "$indexHash  rainfall-update-delta.json$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
+          $assets = @(
+            $setup[0].FullName, "$($setup[0].FullName).sha256",
+            $full[0].FullName, "$($full[0].FullName).sha256",
+            (Join-Path $feed 'RELEASES'), (Join-Path $feed 'RELEASES.sha256'),
+            $delta[0].FullName, "$($delta[0].FullName).sha256",
+            $indexPath, "$indexPath.sha256"
+          )
+          foreach ($asset in $assets) {
+            if (!(Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -le 0) {
+              throw "Missing release asset: $asset"
+            }
+          }
+          $assets | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'rainfall-release-assets.txt') -Encoding utf8
+
+      - name: Upload verified assets to a draft Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v0.12.0-preview.34'
+          $source = (git rev-parse HEAD).Trim()
+          $notes = Join-Path $env:RUNNER_TEMP 'rainfall-release-notes.md'
+          $notesContent = @'
+          ## 本次优化
+
+          - **苏诺原 WAV 下载恢复**：浏览器中断或弹窗被拦时，在同账号上下文打开新标签并恢复登录会话，按原作品身份继续下载缺失的 A/B WAV，不重复提交歌曲生成。执行明细记录重试页、菜单和下载步骤，并标明失败版本。
+          - **妙响工程清理**：按官网列表条目和工程 ID 定位「新项目」及「未命名工程」，保留已关联发行链接的工程，逐项核对删除结果，并兼容官网列表新增记录。
+          - **执行诊断**：计划详情可以查看苏诺原 WAV 下载页的浏览器步骤记录，帮助区分重试页、菜单准备和文件传输阶段。
+          - **客户端更新**：提供 preview.33 → preview.34 差分包和完整更新包。已安装客户端可在「配置中心 → 客户端更新」点击「检查更新」，差分不可用时使用完整包。
+
+          浏览器版和 Windows 客户端共用本次源码。本次通过 Windows 隔离构建核对安装程序、运行组件和更新资产。未更改本机桌面入口，也未在可见客户端点击检查更新。
+
+          构建源码：__SOURCE_COMMIT__。
+          '@
+          [IO.File]::WriteAllText($notes, $notesContent.Replace('__SOURCE_COMMIT__', $source), [Text.UTF8Encoding]::new($false))
+          gh release create $tag --repo $env:GITHUB_REPOSITORY --target $source --draft --title 'Rainfall Studio 0.12.0-preview.34 Windows x64' --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to create the draft Release.' }
+          $assets = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'rainfall-release-assets.txt')
+          foreach ($asset in $assets) {
+            gh release upload $tag $asset --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw "Unable to upload: $asset" }
+          }
+          $remote = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets | ConvertFrom-Json
+          $expected = @($assets | ForEach-Object { [IO.Path]::GetFileName($_) })
+          foreach ($name in $expected) {
+            if (@($remote.assets | Where-Object name -CEQ $name).Count -ne 1) { throw "Release asset missing: $name" }
+          }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the verified Release.' }

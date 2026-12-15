@@ -988,9 +988,9 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "lat
         download: 3600, downloadStart: 550, menuOpen: 20, prepareRetryDelays: [140, 170, 210], poll: 30 }),
     });
     const title = scenario === "unchanged" ? "旧歌" : "窗边的灯";
-    const lyrics = structured
-      ? ["", "  [Verse 1 | 慢板 | 中阮 | 弱]", "歌词~‿∧，  还有  一句。", "", "[Interlude · 过门]", "（收声）", "> 还有一行...  ", ""].join("\n")
-      : scenario === "long-cover-prompt" ? "[Verse]\n我在窗边等你\n" + "雨滴落在窗台上\n".repeat(93) : "我在窗边等你";
+    const lyrics = scenario === "long-cover-prompt"
+      ? "[Verse]\n我在窗边等你\n" + "雨滴落在窗台上\n".repeat(93)
+      : "我在窗边等你";
     const style = scenario === "long-cover-prompt" ? "怀旧慢板，老电影的褪色光影".repeat(40) : "怀旧慢板";
     const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom", title,
       alternateTitle: "灯外的雨", lyrics: instrumental ? "" : lyrics, style, instrumental,

@@ -1,5 +1,9 @@
 # Rainfall Studio 项目交接
 
+## Windows preview.34 发布（2026-12-15）
+
+本地最新代码包含苏诺原 WAV 接续下载与执行诊断、妙响工程清理按官方项目 ID 核验。现升版至 `0.12.0-preview.34`，正在构建并准备发布；结果见[发布记录](2026-12-15-preview34-release.md)。
+
 ## 妙响工程清理官网验证（2026-12-15）
 
 按官网单条工程和真实项目 ID 定位。已验证二次确认后发出匹配该工程的删除请求，并在浏览器拦截写入。6 项回归通过，Windows 候选 `source-91cf721d`。[交接](2026-12-15-miaoxiang-project-cleanup-live-debug.md)
