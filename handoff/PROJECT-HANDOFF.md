@@ -1,5 +1,9 @@
 # Rainfall Studio 项目交接
 
+## Windows preview.33 发布（2026-12-15）
+
+本轮纳入网易天音账号与作词流程、汽水详情编辑器点击回退，并升版至 `0.12.0-preview.33`。本机 Windows 构建及 GitHub Release 正在进行，完成后补录来源提交、校验结果和更新资产。[发布记录](2026-12-15-preview33-release.md)
+
 ## 妙响两类未命名工程清理（2026-12-15）
 
 工程文件列表加载后，按新标题定位「新项目」和「未命名工程」的更多操作，逐条确认删除并关闭清理页。4 项定向测试及 Windows 后台构建通过，候选 `source-e02cd055`。[交接](2026-12-15-miaoxiang-untitled-project-cleanup.md)

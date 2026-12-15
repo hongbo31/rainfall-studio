@@ -1544,6 +1544,20 @@ test("汽水详情可以点击使用 ARIA 按钮角色的编辑器入口", async
   assert.equal(await page.evaluate(() => document.body.dataset.clicked), "1");
 });
 
+test("汽水详情入口命中探测无结果时最多补一次真实输入点击", async t => {
+  const { page, guard } = await setup(t, '<button id="editor" onclick="document.body.dataset.clicks=String(Number(document.body.dataset.clicks||0)+1)">编辑器</button>');
+  const editor = page.getByRole("button", { name: "编辑器", exact: true });
+  const root = await studioLogRoot(t), requestId = randomUUID();
+  await page.evaluate(() => Object.defineProperty(Document.prototype, "elementFromPoint", {
+    configurable: true, value: () => null,
+  }));
+  await withBrowserStepLog(root, "qishui", requestId,
+    () => clickQishuiSongDetailAction(page, editor, guard, 1_000, "TEST_BLOCKED", "editor"));
+  assert.equal(await page.evaluate(() => document.body.dataset.clicks), "1");
+  const logs = await readBrowserStepLogs(root, { requestId });
+  assert.equal(logs.filter(row => row.step === "song-detail-action-pointer-fallback" && row.phase === "ok").length, 1);
+});
+
 test("汽水发行全曲入口被推荐问卷遮挡时先关闭问卷再继续", async t => {
   const { page, guard } = await setup(t);
   const candidate = { id: "301_302", title: "历史作品" };
