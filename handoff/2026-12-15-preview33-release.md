@@ -21,7 +21,13 @@
 
 ## 构建、发布与验证
 
-本地源码提交、Build-Latest 构建记录、安装包清单及各资产哈希在构建完成后补录。GitHub Actions 远端构建、Release 资产、Latest 下载索引以及客户端按钮状态也在完成后补录。真实官网页面和可见客户端按钮未做验收。
+源码提交 `36d6e8f259291e4fe4ef29c2af5f0548956960cb` 已推送到 GitHub `main`。本机 `Build-Latest.ps1 -Local -Installer -DeferCleanup` 成功，构建记录为 `rsb-6dd3837c`，隔离安装包载荷核对 3,565 个文件，随包 SQLite、PowerShell、FFmpeg、Sharp、Chromium 和 Android APK 验证通过。
+
+- 本机安装程序：[RainfallStudio-0.12.0-preview.33-36d6e8f25929-win-x64-Setup.exe](E:/WYX/wyx/rainfall-studio-build/release-preview33-20261215/out-local/RainfallStudio-0.12.0-preview.33-36d6e8f25929-win-x64-Setup.exe)，SHA-256 `ac0222830d3dac49a6fd82b93bbf00b6f764d37d37b13753805f29d6000b669c`。
+- 完整更新包 SHA-256 `77c780af6c50e09abaefc048479cb0a374d0ddbb3c706bbcc0e9919e847181f5`。本机缺少公开 preview.32 完整更新包，因此本机只生成了完整更新包；发布工作流会下载 GitHub 已发布且校验过的 preview.32 基线后再生成差分包。
+- TypeScript 检查通过；本次新增的汽水详情编辑器入口回归用例单独通过。汽水页面完整测试未完成，运行期间存在并行测试进程，部分旧页面交互用例超过 25 秒测试时限，不计为通过。
+
+GitHub Actions 发布任务已由推送触发，运行链接为 <https://github.com/hongbo31/rainfall-studio/actions/runs/49481787765>。Release 资产、Latest 下载索引和发布状态待任务完成后补录。真实官网页面和可见客户端按钮未做验收。
 
 ## 回退
 

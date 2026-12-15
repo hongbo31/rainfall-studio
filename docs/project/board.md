@@ -1,6 +1,6 @@
 # Rainfall Studio 项目台账
 
-2026-12-15，开始发布 Windows preview.33。本地新增汽水详情编辑器点击回退，并纳入网易天音账号隔离、按本轮回复取歌名歌词及计划浏览器调度。Build-Latest 和 GitHub Release 结果待补。[交接](../../handoff/2026-12-15-preview33-release.md)
+2026-12-15，发布 Windows preview.33。本地汽水详情编辑器入口回归通过，TypeScript 和 Build-Latest 隔离安装验证通过；代码已推送，GitHub Actions 正在生成差分更新并发布。[交接](../../handoff/2026-12-15-preview33-release.md)
 
 2026-12-15，妙响工程文件清理更新为统计「新项目」和「未命名工程」并逐项确认删除。4 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-untitled-project-cleanup.md)
 
