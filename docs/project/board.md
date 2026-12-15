@@ -1,5 +1,22 @@
 # Rainfall Studio 项目台账
 
+2026-12-15，计划中心按平台、账号与模板绑定显示账号管理中的风格模板名称，区分咪咕下载模板和提示词引擎。8 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-plan-account-style-template-names.md)
+
+2026-12-15，番茄艺人创建改为直接打开所选账号的官网艺人信息页。7 项定向回归及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-fanqie-artist-manual-browser.md)
+
+2026-12-15，七天文件清理已启用本机后台扫描并完成首批 3.62 GiB 中断构建清理。归属、回归和保护要求接入工作约定。[交接](../../handoff/2026-12-15-file-retention-implementation.md)
+
+2026-12-15，AI 作词兼容故事引擎报告，提取风格描述与歌词，并在 DeepSeek 请求明细记录具体字段问题。14 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-lyric-story-report-format.md)
+
+2026-12-15，AI 作词回包格式不完整时最多自动重试 3 次，成稿须包含两个歌名与风格，歌词按实际用途校验。18 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-lyric-format-retry-and-required-fields.md)
+
+2026-12-15，xb 联合后端、QA 和数据分析完成七天文件清理盘点，登记覆盖缺口、分批实施与保护规则。方案待实施。[审计](../../handoff/2026-12-15-file-retention-audit.md)
+
+
+2026-12-15，客户端更新进度确立为长期交付约束，安装包显示流量/进度/速度并由 Windows 安装构建自动运行更新器与 UI 回归门禁；浏览器预览继续提示不支持原生客户端内更新。[交接](../../handoff/2026-12-15-client-update-progress-contract.md)
+
+2026-12-15，妙响音乐工程清理覆盖当前列表中的各类名称，逐条确认并保留发行引用。6 项定向回归及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-clean-current-music-projects.md)
+
 2026-12-15，Windows preview.34 已发布为 GitHub Latest。苏诺原 WAV 中断恢复、下载步骤诊断及妙响工程按官方项目 ID 清理已纳入；差分更新包 2.31 MB，Release 10 项资产已核验。另有性能回归 workflow 因测试夹具缺少 workflow connections 失败，详见交接。[交接](../../handoff/2026-12-15-preview34-release.md)
 
 2026-12-15，修复妙响工程清理误取整表和漏读官网项目 ID。真实页面确认请求已核对并拦截写入，6 项回归及后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-project-cleanup-live-debug.md)
@@ -628,3 +645,5 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 2026-12-08 豆包网页版作词错误诊断：最近两条记录在初稿阶段失败、未生成草稿。修复 Main runner 将“领取 turnId”误作“已提交提示词”的错误分类，新增浏览器操作超时/失败分类和核对原对话提示；TypeScript 通过，无真实请求/可见验收。[交接](../../handoff/2026-12-08-doubao-interruption-diagnostics.md)
 
 2026-12-14 汽水发行字段改称“描述”：计划节点支持选择上游歌词/风格描述，平台管理手动输入保持文本框；复用既有保存键以兼容旧计划。未运行测试或客户端验收。[交接](../../handoff/2026-12-14-qishui-description-field.md)
+
+2026-12-15 平台账号名称可编辑：所有平台账号均可通过账号管理改名，账号 ID 与默认账号关联保持稳定；新名称用于当前账号列表，历史执行快照保留原名。未做测试或客户端验收。[交接](../../handoff/2026-12-15-platform-account-rename.md)

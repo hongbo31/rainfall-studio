@@ -41,7 +41,7 @@ export async function cleanupExpiredDiagnostics(dataRoot:string,now=Date.now()):
   const cutoff=now-diagnosticRetentionMs;
   const removeOld=async(file:string)=>{
     if(!within(root,file))return;
-    const stat=await regularFile(file,report);if(!stat||stat.mtimeMs>=cutoff)return;
+    const stat=await regularFile(file,report);if(!stat||stat.mtimeMs>cutoff)return;
     try{await fs.promises.unlink(file);report.deleted++;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')report.failures++;}
   };
   const trimLog=async(file:string)=>{
@@ -58,7 +58,7 @@ export async function cleanupExpiredDiagnostics(dataRoot:string,now=Date.now()):
       for(let index=0;index<lines.length;index++){
         const line=lines[index];
         try{const row=JSON.parse(line) as {at?:unknown};const at=typeof row.at==='string'?Date.parse(row.at):NaN;
-          if(Number.isFinite(at)&&at>=cutoff)retained.push(line);
+          if(Number.isFinite(at)&&at>cutoff)retained.push(line);
         }catch{/* Drop malformed rows because their age cannot be established. */}
         if(index>0&&index%512===0)await yieldToEventLoop();
       }

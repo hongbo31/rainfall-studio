@@ -1,18 +1,14 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
-import { imageApiModels, manualCoverPrices, paidCoverModelId } from "../../shared/api-profiles";
 import {
   artistSongType, baseArtistDefaults, type ArtistMusicType, type ArtistProfile, type ArtistSongAttribute,
   type SecondSinger, type SongType,
 } from "../../shared/local-artist";
 import { COVER_RESOLUTION_MIN, COVER_RESOLUTION_MAX, coverResolutionInputSchema } from "../../shared/cover-handoff";
-import { fanqieArtistAvatarType, type FanqieArtistCreationResult } from "../../shared/fanqie-artist";
-import type { AccountProvider, PlatformAccount } from "../../shared/platform-accounts";
-import { imageApiProviders, platformImageFailure, type ImageSelection } from "../../shared/platform-image";
+import { fanqieStyleTemplateName, usesLocalStyleTemplates, type AccountProvider, type PlatformAccount } from "../../shared/platform-accounts";
 import type { PromptSummary } from "../../shared/prompt-library";
 import type { ArtistDefaults } from "../../shared/schemas";
 import { useStudio } from "../context";
 import { useCenterQuery } from "../use-center-query";
-import { useImageCredential } from "../image-credential";
 import ArtistProfileFields, { ArtistPromptSelect, formatCoverResolution, profileDraft, readProfile } from "./ArtistProfileFields";
 import { PublicationCoverName, PublicationCoverPicker, uploadPublicationCover } from "./PublicationCoverPicker";
 
@@ -34,59 +30,8 @@ export type LocalArtist = {
 };
 
 const fanqieCoverResolution = 1440;
-const avatarModelGroups = imageApiProviders.map(provider => ({ ...provider, models: imageApiModels(provider.id) }));
 
 type Editor = "new" | "link" | LocalArtist;
-
-function FanqieArtistCreationDialog({ artist, accountName, onCancel, onConfirm }: {
-  artist: LocalArtist; accountName: string; onCancel: () => void; onConfirm: (image: ImageSelection) => void;
-}) {
-  const titleId = useId();
-  const [modelId, setModelId] = useState("");
-  const provider = avatarModelGroups.find(group => group.models.some(model => model.id === modelId));
-  const { profile, status, checking, error, disabled } = useImageCredential(provider?.id);
-  const avatarType = fanqieArtistAvatarType(artist);
-  const image = provider && profile && status?.configured && !disabled
-    ? { profileId: profile.id, expectedRevision: profile.revision, providerId: provider.id, modelId } : undefined;
-  const price = paidCoverModelId(modelId);
-
-  return <div className="plan-modal-backdrop">
-    <section className="plan-confirm" role="dialog" aria-modal="true" aria-labelledby={titleId}
-      onKeyDown={event => { if (event.key === "Escape") onCancel(); }}>
-      <h2 id={titleId}>番茄艺人创建</h2>
-      <p>{accountName}</p>
-      <p>A 版 · {artist.profile?.singer || "未填写歌手"}</p>
-      {artist.secondSinger && <p>B 版 · {artist.secondSinger.name}</p>}
-      <p>头像类型 · <strong>{avatarType === "landscape" ? "风景头像" : avatarType === "male" ? "男性头像" : "女性头像"}</strong></p>
-      <label>图像模型
-        <select aria-label="图像模型" value={modelId} onChange={event => setModelId(event.target.value)}>
-          <option value="">选择图像模型</option>
-          {avatarModelGroups.map(group => <optgroup key={group.id} label={group.name}>
-            {group.models.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
-          </optgroup>)}
-        </select>
-      </label>
-      {provider && !image && <p className="muted" role="status">{disabled ? "请在真实本地库创建艺人。"
-        : checking ? "正在读取 API Key 状态…"
-        : error ?? (status?.failureCode ? platformImageFailure(status.failureCode).message
-          : "请在配置中心保存该提供商的 API Key。")}</p>}
-      <p className="muted">
-        {price ? `缺失艺人的头像生成费用 ${manualCoverPrices[price]}。`
-          : provider?.id === "openai_image" ? "缺失艺人的头像生成使用 OpenAI API 额度。" : "缺失艺人的头像按所选模型计费。"}
-        番茄艺人资料提交后无法修改。
-      </p>
-      <div className="plan-editor-footer">
-        <button type="button" autoFocus onClick={onCancel}>取消</button>
-        <button type="button" className="primary" disabled={!artist.profile?.singer || !image}
-          onClick={() => { if (image) onConfirm(image); }}>确认创建</button>
-      </div>
-    </section>
-  </div>;
-}
-
-export function usesLocalStyleTemplates(provider: AccountProvider) {
-  return provider === "fanqie" || provider === "netease";
-}
 
 export default function LocalArtistCreator({ account, artists, unassigned }: {
   account: PlatformAccount; artists: LocalArtist[]; unassigned: LocalArtist[];
@@ -99,12 +44,8 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
   const loadPrompts = useCallback((): Promise<PromptSummary[]> => call("promptLibrary.list"), [call]);
   const hasLinkedPrompts = artists.some(artist => artist.promptTemplateId) || unassigned.some(artist => artist.promptTemplateId);
   const prompts = useCenterQuery(fanqie && hasLinkedPrompts ? loadPrompts : null, { key: "fanqie-style-prompts:" + data.mode, interval: 0 });
-  const displayName = (artist: LocalArtist) => {
-    if (!fanqie) return artist.name;
-    if (!artist.promptTemplateId) return "未关联提示词引擎";
-    return prompts.value?.find(prompt => prompt.id === artist.promptTemplateId)?.name
-      ?? (prompts.error ? "提示词引擎读取失败" : prompts.value ? "提示词引擎不可用" : "正在读取提示词引擎…");
-  };
+  const displayName = (artist: LocalArtist) => fanqie
+    ? fanqieStyleTemplateName(artist.promptTemplateId, prompts.value, !!prompts.error) : artist.name;
   const drawerId = useId();
   const drawer = useRef<HTMLElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
@@ -112,14 +53,11 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
   const copyRequest = useRef<{ id: string; revision: number; requestId: string } | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LocalArtist | null>(null);
-  const [creationTarget, setCreationTarget] = useState<LocalArtist | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [creationResult, setCreationResult] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const editingId = typeof editor === "object" ? editor?.id : undefined;
   const pendingDelete = artists.some(artist => artist.id === deleteTarget?.id) ? deleteTarget : null;
-  const listLocked = !!editor || !!pendingDelete || !!creationTarget || busy;
+  const listLocked = !!editor || !!pendingDelete || busy;
 
   useEffect(() => {
     if (editor) drawer.current?.querySelector("button")?.focus({ preventScroll: true });
@@ -140,7 +78,6 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
     inFlight.current = true;
     setBusy(true);
     setError("");
-    setCreationResult("");
     try {
       await action();
     } catch (error) {
@@ -165,21 +102,9 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
     notify("已复制 " + saved.name);
   }, `复制${entity}失败，请重试。`);
 
-  const createOnFanqie = async (artist: LocalArtist, avatarImage: ImageSelection) => {
-    setCreationTarget(null);
-    setCreating(true);
-    try {
-      await mutate(async () => {
-        const result: FanqieArtistCreationResult = await call("fanqie.artistCreate", {
-          accountId: account.id, artistId: artist.id, expectedRevision: artist.revision, confirmed: true, avatarImage,
-        });
-        setCreationResult(result.artists.map(row => row.version + " 版" +
-          (row.status === "created" ? "已创建" : "已存在")).join(" · "));
-      }, "番茄艺人创建未完成，请查看专属窗口。", true);
-    } finally {
-      setCreating(false);
-    }
-  };
+  const openFanqieArtistRoster = () => mutate(async () => {
+    await call("fanqie.artistOpen", { accountId: account.id }, { refreshSnapshot: false });
+  }, "未能打开番茄艺人窗口，请重试。", true);
 
   const assign = (artist: LocalArtist) => mutate(async () => {
     await call("accountLocalArtist.assign", { id: artist.id, expected: artist.revision, accountId: account.id }, { refreshSnapshot: true });
@@ -208,7 +133,6 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
         </div>
       </div>
       {editor !== "link" && error && <p role="alert">{error}</p>}
-      {(creating || creationResult) && <p role="status">{creating ? "正在查重并创建番茄艺人…" : creationResult}</p>}
       {artists.length ? (
         <ul className="local-artist-list">
           {artists.map(artist => (
@@ -226,11 +150,7 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
                 <div className="button-row">
                   <button type="button" disabled={listLocked} aria-label={`复制 ${artist.name}`} onClick={() => void copy(artist)}>复制</button>
                   {account.provider === "fanqie" && <button type="button" disabled={listLocked || data.mode !== "production"}
-                    aria-label={`艺人创建 ${artist.name}`} onClick={() => {
-                      setError("");
-                      setCreationResult("");
-                      setCreationTarget(artist);
-                    }}>艺人创建</button>}
+                    aria-label={`艺人创建 ${artist.name}`} onClick={() => void openFanqieArtistRoster()}>艺人创建</button>}
                   <button type="button" disabled={listLocked} aria-label={`编辑 ${artist.name}`}
                     aria-expanded={editingId === artist.id} aria-controls={editingId === artist.id ? drawerId : undefined}
                     onClick={event => openEditor(artist, event.currentTarget)}>编辑</button>
@@ -246,8 +166,6 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
   return (
     <>
     <section className="panel local-artist-creator" aria-label={configuration}>{artistManagement}</section>
-    {creationTarget && <FanqieArtistCreationDialog artist={creationTarget} accountName={account.name}
-      onCancel={() => setCreationTarget(null)} onConfirm={image => void createOnFanqie(creationTarget, image)} />}
     {editor && <section className="artist-editor-drawer" id={drawerId} ref={drawer} tabIndex={-1} aria-label={entity + "编辑"}>
       {editor === "link" ? (
         <div onKeyDown={event => {

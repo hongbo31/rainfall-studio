@@ -34,7 +34,8 @@ const { outputFiles } = await build({
     export { createPlanFanqiePublisher } from './src/main/fanqie/plan-publisher';
     export { readWorkflowPublication, recordWorkflowQishuiSubmission, syncWorkflowPublications, workflowQishuiScope } from './src/core/plan-workflow-publication';
     export { resolveFanqieWork } from './src/core/fanqie-work';
-    export { tickPlanLyrics, workflowCreationDraft } from './src/core/plan-workflow';
+    export { freezePlanWorkflow, tickPlanLyrics, workflowCreationDraft } from './src/core/plan-workflow';
+    export { saveMiguTemplate } from './src/core/migu-templates';
     export { callPublicationTasks, tickPublicationTasks } from './src/core/publication-task-integration';
     export { coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox } from './src/core/cover-inbox';
   ` },
@@ -391,6 +392,22 @@ test("Qishui named styles preserve the account default and freeze selected setti
     qishuiStudio: { ...plan.workflow.qishuiStudio, styleTemplateId: undefined, promptTemplateId: distinctPrompt.id } } };
   new CenterStore(x.repo).put("plan", legacy);
   assert.equal(x.rpc("preview", { id: legacy.id }).summary.routeIssue, "QISHUI_STYLE_REQUIRED");
+});
+
+test("Miaoxiang plans store the Fanqie account's visible template name from its linked prompt", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const accountId = randomUUID();
+  const prompt = { id: randomUUID(), name: "番茄账号的国风模板", revision: 1, content: "古琴与笛声" };
+  const artist = { id: randomUUID(), accountId, name: "生成用歌手配置", promptTemplateId: prompt.id,
+    defaults: { voice: "instrumental", generateCover: false } };
+  x.repo.save("accounts", { id: accountId, provider: "fanqie", name: "番茄发布账号" });
+  x.repo.save("promptTemplates", prompt);
+  x.repo.save("accountLocalArtists", artist);
+  const publication = { platform: "fanqie", accountId, artistId: artist.id };
+  const { plan, run } = qishuiFixture(x, false, "instrumental", undefined, { publication });
+  assert.equal(plan.workflow.qishuiStudio.publication.artistId, artist.id);
+  assert.equal(plan.workflow.qishuiStudioSnapshot.styleTemplateName, prompt.name);
+  assert.equal(run.snapshot.workflow.qishuiStudioSnapshot.prompt.id, prompt.id);
 });
 
 function recordLyricReply(service, request, content) {
@@ -856,6 +873,45 @@ for (const lyrics of ["[主歌]\n晨雾散去，你走过空庭~", ""]) {
   });
 }
 
+test("Qishui AI writing with style-only bindings completes naming without requiring lyrics", t => {
+  const x = fixture(t, { archive: false });
+  const { action } = qishuiFixture(x, true, "vocal", undefined, {
+    writingMode: "ai", creationMode: "inspiration",
+    aiSong: { modelCategory: "auto", inspiration: "暮色里的院落",
+      materials: { referenceImages: [], characters: [], scenes: [] } },
+    aiInputs: { titleA: "title", titleB: "alternateTitle", inspiration: ["style"] },
+  });
+  const result = finishQishuiLyrics(x, "", undefined, "", undefined, request => {
+    assert.match(request.messages[1].content, /只需要风格描述/u);
+  });
+  assert.deepEqual(result.requestLogs.map(log => log.phase), ["generate", "title"]);
+  assert.equal(result.versions[0].lyrics, undefined);
+  const [job] = action("Jobs");
+  assert.match(job.input.aiSong.inspiration, /【风格描述】/u);
+  assert.doesNotMatch(job.input.aiSong.inspiration, /【歌词】/u);
+});
+
+test("Qishui AI writing with lyrics-only bindings requests a new draft if the lyrics are absent", t => {
+  const x = fixture(t, { archive: false });
+  const { action } = qishuiFixture(x, true, "vocal", undefined, {
+    writingMode: "ai", creationMode: "inspiration",
+    aiSong: { modelCategory: "auto", inspiration: "",
+      materials: { referenceImages: [], characters: [], scenes: [] } },
+    aiInputs: { titleA: "title", titleB: "alternateTitle", inspiration: ["lyrics"] },
+  });
+  tickPlanCenter(x.studio);
+  const [job] = x.lyrics.ready();
+  const draft = x.lyrics.claim(job.id);
+  assert.match(draft.messages[0].content, /本次创作类型为带歌词歌曲/u);
+  assert.equal(recordLyricReply(x.lyrics, draft, { style: "柔和的合成器" }).reason, "LYRIC_GENERATION_FORMAT_RETRYING");
+  tickPlanCenter(x.studio);
+  assert.deepEqual(action("Jobs"), []);
+  const lyrics = "[主歌]\n晨雾散去，你走过空庭~";
+  finishQishuiLyrics(x, lyrics);
+  const [result] = action("Jobs");
+  assert.ok(result.input.aiSong.inspiration.includes(lyrics));
+});
+
 test("Qishui Studio plan uses its selected instrumental style and reserves room for the suffix", t => {
   const x = fixture(t, { archive: false });
   const { run, action } = qishuiFixture(x, true, "instrumental", undefined, { inputs: { style: "style" } });
@@ -909,6 +965,42 @@ test("a workflow plan accepts one hundred rounds on creation and update and sche
   const { items } = x.rpc("runDetail", { runId: run.id });
   assert.equal(run.snapshot.count, 100);
   assert.deepEqual(items.map(item => item.ordinal), Array.from({ length: 100 }, (_, index) => index + 1));
+});
+
+test("plan definitions resolve the selected account style name independently of the Migu download template", t => {
+  const { freezePlanWorkflow, saveMiguTemplate } = compiled.exports;
+  const x = fixture(t);
+  const fanqieId = x.draft.workflow.accountId;
+  const style = { id: randomUUID(), revision: 1, name: "番茄账号风格模板", content: "民谣叙事" };
+  const prompt = { id: randomUUID(), revision: 1, name: "咪咕提示词引擎", content: "秋日海边" };
+  const miguId = randomUUID();
+  x.repo.save("accounts", { id: fanqieId, name: "番茄创作账号", provider: "fanqie" });
+  x.repo.save("accounts", { id: miguId, name: "咪咕下载账号", provider: "migu" });
+  x.repo.save("promptTemplates", style);
+  x.repo.save("promptTemplates", prompt);
+  x.repo.save("accountLocalArtists", { ...x.artist, promptTemplateId: style.id });
+  const migu = saveMiguTemplate(x.repo, { accountId: miguId, promptTemplateId: prompt.id,
+    name: "咪咕账号海边模板", language: "中文", instrumental: false, genres: ["民谣"], copyrightScope: "全球",
+    creatorDeclaration: "AI工具原创生成", aName: "首版", bName: "次版" });
+  const plan = freezePlanWorkflow(x.repo, { ...x.draft, revision: 1, workflow: { ...x.draft.workflow,
+    platform: "fanqie", downloadTarget: { platform: "migu", accountId: miguId, templateId: migu.id },
+  } });
+  assert.equal(plan.workflowSnapshot.styleTemplateName, style.name);
+  assert.equal(plan.workflowSnapshot.downloadTemplateName, migu.name);
+  assert.equal(plan.workflowSnapshot.template.name, prompt.name);
+
+  const store = new CenterStore(x.repo);
+  store.put("plan", plan);
+  const renamed = { ...style, revision: 2, name: "番茄账号新模板名称" };
+  x.repo.save("promptTemplates", renamed);
+  const updated = x.rpc("read", { id: plan.id });
+  assert.equal(updated.workflowSnapshot.styleTemplateName, renamed.name);
+  assert.equal(updated.workflowSnapshot.template.name, prompt.name);
+  assert.equal(store.get("plan", plan.id).workflowSnapshot.styleTemplateName, style.name);
+
+  const { styleTemplateName, ...legacy } = plan.workflowSnapshot;
+  store.put("plan", { ...plan, workflowSnapshot: legacy });
+  assert.equal(x.rpc("read", { id: plan.id }).workflowSnapshot.styleTemplateName, renamed.name);
 });
 
 test("artist edits refresh old plan projections and new confirmed runs without rewriting the plan or its history", t => {
@@ -2339,6 +2431,27 @@ test("a task-center Suno instrumental plan takes a title and style reply straigh
   assert.equal(task.custom.instrumental, true);
   assert.equal(task.custom.inspiration, "云水古琴");
   assert.equal(task.custom.lyrics, "");
+});
+
+test("a task-center format failure holds the lyric stage for three retries and stops before music after exhaustion", t => {
+  const x = musicFixture(t, { count: 1, sunoCn: true, sunoCreationMode: "custom",
+    cover: true, taskOwned: true, browser: () => ({}) });
+  x.tick();
+  const [job] = x.lyrics.ready();
+  const [original] = x.center.list().stageAttempts;
+  for (let index = 0; index < 4; index++) {
+    const request = x.lyrics.claim(job.id);
+    assert.equal(request.phase, "generate");
+    recordLyricReply(x.lyrics, request, { style: "断续的雨声" });
+    x.tick();
+    const [stage] = x.center.list().stageAttempts;
+    assert.equal(stage.id, original.id);
+    assert.equal(stage.state, index < 3 ? "waiting" : "failed");
+    assert.equal(stage.reason, index < 3 ? "LYRIC_GENERATION_FORMAT_RETRYING" : "LYRIC_RESULT_INVALID");
+    assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
+  }
+  assert.deepEqual(x.lyrics.ready(), []);
+  assert.equal(x.lyrics.read(job.id).requestLogs.length, 4);
 });
 
 test("an instrumental plan waits during three automatic rewrites, then supports explicit title repair", t => {

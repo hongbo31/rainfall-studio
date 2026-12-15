@@ -11,7 +11,7 @@ import { TianyinLyricFields } from "./TianyinLyricFields";
 import { defaultTianyinLyricOptions, TianyinLyricOptionsSchema, type TianyinLyricOptions } from "../../shared/tianyin-lyrics";
 import { doubaoReviewOptions } from "./DoubaoOptionalReview";
 import { miguBatchLimit, MiguBatchLimitSchema, MiguUploadDirectorySchema, type PublicationDownloadTarget } from "../../shared/migu";
-import { accountSupportsTarget, type PlatformAccount } from "../../shared/platform-accounts";
+import { accountSupportsTarget, fanqieStyleTemplateName, usesLocalStyleTemplates, type PlatformAccount } from "../../shared/platform-accounts";
 import { platformTargets, type PlatformConfiguration, type PlatformTarget } from "../../shared/platform-config";
 import { imageApiProviders, imageCredentialProfiles } from "../../shared/platform-image";
 import type { ImageApiProviderId } from "../../shared/platform-image";
@@ -203,20 +203,25 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
   }
   if (plan.workflow.qishuiStudio) {
     const { qishuiStudio, qishuiStudioSnapshot } = plan.workflow;
-    const account = (data.accounts as PlatformAccount[] | undefined)?.find(account => account.id === plan.workflow?.accountId);
+    const publication = qishuiStudio.publication ?? { platform: "qishui", accountId: undefined };
+    const accountId = publication.accountId ?? plan.workflow.accountId;
+    const account = (data.accounts as PlatformAccount[] | undefined)?.find(account =>
+      account.id === accountId && accountSupportsTarget(account.provider, publication.platform));
+    const styleName = qishuiStudioSnapshot?.styleTemplateName ??
+      (publication.platform === "fanqie" ? qishuiStudioSnapshot?.prompt?.name : undefined);
     return <ReadonlyFields values={{
-      发布平台: names.qishui, 发布账号: account?.name, 歌曲类型: songType,
+      发布平台: names[publication.platform], 发布账号: account?.name, 歌曲类型: songType,
       写歌模式: qishuiStudio.writingMode === "ai" ? "AI 写歌" : "经典创作模式",
       ...(qishuiStudio.writingMode === "ai" ? {} : {
         创作模式: qishuiStudio.creationMode === "professional" ? "专业模式" : "灵感创作" }),
       模型: qishuiStudio.writingMode === "ai" ? qishuiStudio.aiSong?.model ?? "自动" : qishuiStudio.model ?? "沿用官网选择",
       发行范围: qishuiStudioSnapshot && qishuiRegions[qishuiStudioSnapshot.region],
-      风格模版: qishuiStudioSnapshot?.styleTemplateName ?? qishuiStudioSnapshot?.prompt?.name,
+      风格模板: styleName, 提示词引擎: qishuiStudioSnapshot?.prompt?.name,
     }} />;
   }
   if (localPlatform) {
     const batch = localTarget?.fanqieBatch;
-    const template = templates.value?.find(row => row.id === localTarget?.miguTemplateId);
+    const template = templates.value?.find(row => row.accountId === localTarget?.accountId && row.id === localTarget?.miguTemplateId);
     const miguLimit = localTarget?.miguBatchLimit ?? template?.batchLimit;
     return <ReadonlyFields values={{
       发布平台: names[localPlatform],
@@ -237,18 +242,27 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
   const snapshot = plan.workflowSnapshot;
   const templateCreation = platform === "migu" && !plan.artistId;
   const miguSource = snapshot?.miguCreation;
+  const localStyle = !!platform && usesLocalStyleTemplates(platform);
+  const artistTemplateName = platform === "fanqie"
+    ? snapshot?.styleTemplateName === undefined
+      ? downloadTarget?.platform !== "migu" ? snapshot?.template?.name : undefined
+      : snapshot.styleTemplateName ?? undefined
+    : snapshot?.styleTemplateName ?? plan.artistSnapshot?.name ?? artistName;
   const configured = (role: GenerationRole) => {
     const route = plan.routeSnapshot?.[role];
     return [profiles.find(profile => profile.id === route?.profileId)?.label, route?.modelId].filter(Boolean).join(" · ");
   };
   return <>
     <ReadonlyFields values={{
-      ...(!templateCreation && { [platform === "fanqie" ? "风格模板" : "艺人信息"]: plan.artistSnapshot?.name ?? artistName }), 歌曲类型: songType, 账号: snapshot?.accountName,
+      ...(templateCreation ? { 风格模板: miguSource?.templateName }
+        : { [localStyle ? "风格模板" : "艺人信息"]: artistTemplateName }), 歌曲类型: songType, 账号: snapshot?.accountName,
       ...(platform ? { 平台: names[platform] } : {}),
       ...(downloadTarget && {
         生成目录的发布平台: names[downloadTarget.platform],
         生成目录的发布账号: data.accounts?.find((account: PlatformAccount) => account.id === downloadTarget.accountId)?.name,
-        ...(downloadTarget.platform === "migu" && { 风格模板: miguSource?.templateName ?? snapshot?.downloadTemplateName }),
+        ...(downloadTarget.platform === "migu" && !templateCreation && {
+          [localStyle ? "生成目录的风格模板" : "风格模板"]: snapshot?.downloadTemplateName,
+        }),
       }),
       ...(!templateCreation && plan.songType !== "instrumental" && snapshot?.artist ? singerFields(snapshot.artist, snapshot.secondSinger) : {}),
     }} />
@@ -257,7 +271,7 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
       <ReadonlyFields values={{
         ...(templateCreation ? { 提示词引擎: miguSource?.prompt.name ?? snapshot?.template?.name, 语种: miguSource?.language, 曲风: miguSource?.genres.join("、") }
           : musicianFields(snapshot?.artist, String(plan.artistSnapshot?.defaults.genre ?? ""), snapshot?.template?.name)),
-        作词模式: (templateCreation || platform === "fanqie") && mode === "musician" ? "按风格模板" : modeLabels[mode],
+        作词模式: (templateCreation || localStyle) && mode === "musician" ? "按风格模板" : modeLabels[mode],
         ...(mode === "inspiration" ? { 创作灵感: inspiration } : {}),
         ...(plan.workflow.doubaoLyrics ? {
           豆包账号: data.accounts?.find((a: PlatformAccount) => a.id === plan.workflow?.doubaoLyrics?.accountId)?.name,
@@ -396,8 +410,11 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const directory: PlatformWorkflowCatalog | undefined = data.platformWorkflow;
   const hasDirectory = !!directory;
   const loadPrompts = useCallback((): Promise<PromptSummary[]> => call("promptLibrary.list"), [call]);
-  const promptLibrary = useCenterQuery(showGeneration ? loadPrompts : null, { key: `workflow.prompts:${data.mode}`, interval: 0 });
+  const promptLibrary = useCenterQuery(showGeneration || qishuiStudio && qishuiDraft.publication.platform === "fanqie"
+    ? loadPrompts : null, { key: `workflow.prompts:${data.mode}`, interval: 0 });
   const prompts = promptLibrary.value ?? [];
+  const fanqieTemplateLabel = (artist: { promptTemplateId?: string | null }) =>
+    fanqieStyleTemplateName(artist.promptTemplateId, promptLibrary.value, !!promptLibrary.error);
 
   useEffect(() => {
     if (hasDirectory || !showGeneration && !studioWithLyrics) return;
@@ -440,8 +457,8 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     (qishuiPublicationPlatform === "qishui" ? "汽水音乐" : qishuiPublicationPlatform === "migu" ? "咪咕音乐" :
       qishuiPublicationPlatform === "fanqie" ? "番茄音乐" : "发布平台");
   const qishuiPublicationChoices = publicationAccounts(qishuiPublicationPlatform);
-  const qishuiPublicationAccountId = "accountId" in qishuiDraft.publication
-    ? qishuiDraft.publication.accountId ?? "" : "";
+  const qishuiPublicationAccountId = qishuiDraft.publication.accountId ??
+    (qishuiPublicationPlatform === "qishui" ? legacyQishuiGeneratorAccount?.id ?? "" : "");
   const qishuiGraphPublications = publicationNodeTargets;
   const qishuiReleaseLinked = workflow.edges.some(edge => edge.from === qishuiStudioNode && edge.to === "publish:qishui");
   const qishuiReleaseOptions = qishuiReleaseLinked ? qishuiReleaseSources(workflow) : [];
@@ -461,11 +478,13 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     qishuiGraphPublications.length === 1 && qishuiGraphPublications[0] === qishuiPublicationPlatform;
   const qishuiMiguTemplates = useMiguTemplates(qishuiStudio && qishuiPublicationPlatform === "migu"
     ? qishuiPublicationAccountId : undefined);
-  const qishuiMiguTemplate = qishuiMiguTemplates.value?.find(row => row.accountId === qishuiPublicationAccountId &&
-    row.id === (qishuiDraft.publication.platform === "migu" ? qishuiDraft.publication.templateId : undefined));
+  const qishuiMiguChoices = (qishuiMiguTemplates.value ?? []).filter(row => row.accountId === qishuiPublicationAccountId);
+  const qishuiMiguTemplate = qishuiMiguChoices.find(row => row.id ===
+    (qishuiDraft.publication.platform === "migu" ? qishuiDraft.publication.templateId : undefined));
   const qishuiFanqieArtists = usePlanWorkflowArtists(qishuiStudio && qishuiPublicationPlatform === "fanqie" && !!qishuiPublicationAccountId,
     qishuiPublicationAccountId, qishuiDraft.publication.platform === "fanqie" ? qishuiDraft.publication.artistId : "");
-  const qishuiFanqieArtist = qishuiFanqieArtists.choices.find(row => row.id ===
+  const qishuiFanqieChoices = qishuiFanqieArtists.choices.filter(row => row.accountId === qishuiPublicationAccountId);
+  const qishuiFanqieArtist = qishuiFanqieChoices.find(row => row.id ===
     (qishuiDraft.publication.platform === "fanqie" ? qishuiDraft.publication.artistId : undefined));
   const qishuiFanqieCover = qishuiFanqieArtist?.defaults as { generateCover?: boolean; coverAssetId?: string } | undefined;
   const qishuiGeneratesCover = qishuiPublicationPlatform === "migu" ? qishuiMiguTemplate?.generateCover !== false
@@ -474,12 +493,15 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     : qishuiFanqieCover?.coverAssetId;
   const qishuiTargetStyles = useQishuiStyles(qishuiStudio && qishuiPublicationPlatform === "qishui"
     ? qishuiPublicationAccountId : undefined);
-  const qishuiTargetStyle = resolveQishuiPlanStyle(qishuiTargetStyles.value ?? [], {
+  const qishuiStyleChoices = (qishuiTargetStyles.value ?? []).filter(row => row.settings.accountId === qishuiPublicationAccountId);
+  const qishuiTargetStyle = resolveQishuiPlanStyle(qishuiStyleChoices, {
     styleTemplateId: qishuiDraft.publication.platform === "qishui"
       ? qishuiDraft.publication.styleTemplateId ?? (qishuiPublicationAccountId === qishuiAccountId ? qishuiDraft.styleTemplateId : undefined) : undefined,
     promptTemplateId: qishuiDraft.publication.platform === "qishui" && qishuiPublicationAccountId === qishuiAccountId
       ? qishuiDraft.promptTemplateId : undefined,
   });
+  const qishuiStyleTemplateName = qishuiMiguTemplate?.name ??
+    (qishuiFanqieArtist ? fanqieTemplateLabel(qishuiFanqieArtist) : qishuiTargetStyle?.name);
   const qishuiTargetSongType = qishuiMiguTemplate ? qishuiMiguTemplate.instrumental ? "instrumental" : "vocal"
     : qishuiFanqieArtist ? artistSongType(qishuiFanqieArtist.defaults)
       : qishuiTargetStyle?.settings.songType;
@@ -542,6 +564,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       : miguTemplate ? { platform: "migu", accountId: downloadAccount.id, templateId: miguTemplate.id } : undefined
   ) : undefined;
   const scopedPlatform = miguScope ? "" : platform;
+  const localStyle = !!scopedPlatform && usesLocalStyleTemplates(scopedPlatform);
   const scopedAccounts = scopedPlatform ? publicationAccounts(scopedPlatform) : [];
   const scopedAccount = scopedAccounts.find(row => row.id === fallbackAccountId);
   const artistLookup = usePlanWorkflowArtists(showGeneration && !miguCreation && (!scopedPlatform || !!scopedAccount), scopedAccount?.id, artistId);
@@ -894,8 +917,9 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const primaryAccounts = miguScope ? downloadAccounts : scopedAccounts;
   const primaryAccount = miguScope ? downloadAccount : scopedAccount;
   const primaryAccountId = miguScope ? miguChoice.accountId : fallbackAccountId;
-  const configuration = scopedPlatform === "fanqie" ? "风格模板" : "艺人";
-  const artistLabel = scopedPlatform === "fanqie" ? "风格模板" : "艺人信息";
+  const artistStyleName = artist && localStyle ? scopedPlatform === "fanqie" ? fanqieTemplateLabel(artist) : artist.name : undefined;
+  const configuration = localStyle ? "风格模板" : "艺人";
+  const artistLabel = localStyle ? "风格模板" : "艺人信息";
   const artistField = <label>{artistLabel}<select aria-label={artistLabel} required disabled={!!scopedPlatform && !scopedAccount}
     value={artistId} onFocus={() => void artistLookup.refreshRoster()} onChange={event => {
       const id = event.target.value;
@@ -903,8 +927,9 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       setArtistId(id);
       setSelectedArtistAccountId(chosen?.accountId ?? fallbackAccountId);
     }}>
-    <option value="">{scopedPlatform === "fanqie" ? "选择风格模板" : "选择艺人"}</option>
-    {availableArtists.map(row => <option key={row.id} value={row.id} disabled={!!artistAccountChanged && row.id === artistId}>{row.name}</option>)}
+    <option value="">{localStyle ? "选择风格模板" : "选择艺人"}</option>
+    {availableArtists.map(row => <option key={row.id} value={row.id} disabled={!!artistAccountChanged && row.id === artistId}>
+      {scopedPlatform === "fanqie" ? fanqieTemplateLabel(row) : row.name}</option>)}
   </select></label>;
   const platformField = <label>发布平台<select aria-label="发布平台"
     value={qishuiSetup ? qishuiPublicationPlatform : miguScope ? "migu" : platform}
@@ -916,7 +941,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       if (qishuiSetup) {
         if (target === "qishui" || target === "migu" || target === "fanqie") {
           const accountId = defaultAccount(target);
-          setQishuiDraft(previous => ({ ...previous, publication: target === "migu"
+          setQishuiDraft(previous => ({ ...previous, styleTemplateId: undefined, promptTemplateId: undefined, publication: target === "migu"
             ? { platform: "migu", accountId: accountId as any, templateId: "" as any }
             : target === "fanqie" ? { platform: "fanqie", accountId: accountId as any, artistId: "" as any }
               : { platform: "qishui", accountId: accountId || undefined } }));
@@ -929,7 +954,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   </select></label>;
   const qishuiPublicationAccountField = <label>发布账号<select aria-label="妙响发布账号" required value={qishuiPublicationAccountId} onChange={event => {
     const accountId = event.target.value;
-    setQishuiDraft(previous => ({ ...previous, publication: previous.publication.platform === "migu"
+    setQishuiDraft(previous => ({ ...previous, styleTemplateId: undefined, promptTemplateId: undefined, publication: previous.publication.platform === "migu"
       ? { platform: "migu", accountId: accountId as any, templateId: "" as any }
       : previous.publication.platform === "fanqie" ? { platform: "fanqie", accountId: accountId as any, artistId: "" as any }
         : { platform: "qishui", accountId } }));
@@ -999,7 +1024,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
             ...(!instrumental && qishuiTargetVoice && { 人声: genderLabels[qishuiTargetVoice] }),
           }} />}
           {qishuiPromptId && <details>
-            <summary>查看风格模版</summary>
+            <summary>查看提示词引擎</summary>
             {qishuiPromptQuery.loading && <p role="status">正在读取提示词配置…</p>}
             {qishuiPrompt && <textarea aria-label="提示词内容" readOnly rows={5} value={qishuiPrompt.content} />}
           </details>}
@@ -1053,10 +1078,12 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         <PlanWorkflowCanvas value={workflow} catalog={catalog} selectedNode={selectedNodeId} onSelect={selectNode} onChange={changeWorkflow} />
         {selectedNode && <fieldset ref={nodeSettings} className="plan-workflow-node-settings">
           <legend>{selectedNode.label}节点配置</legend>
+          {qishuiSetup && (selectedNode.kind === "lyrics" || selectedNode.kind === "text") &&
+            <ReadonlyFields values={{ 风格模板: qishuiStyleTemplateName }} />}
           {selectedNode.id === doubaoLyricsNode && <>
             <ReadonlyFields values={{ 提示词引擎: doubaoEngine?.name }} />
             {!doubaoEngine && !(qishuiSetup ? qishuiPromptQuery.loading : promptLibrary.loading) &&
-              <p role="status">请为当前{qishuiSetup ? "风格模版" : miguTemplate || miguCreation || scopedPlatform === "fanqie" ? "风格模板" : "艺人"}关联提示词引擎。</p>}
+              <p role="status">请为当前{qishuiSetup || miguTemplate || miguCreation || localStyle ? "风格模板" : "艺人"}关联提示词引擎。</p>}
             <DoubaoLyricFields value={doubaoOptions} accounts={doubaoAccounts} change={setDoubaoOptions} />
             {!doubaoAccounts.length && <button type="button" onClick={() => go("platform-accounts", "doubao_web")}>添加豆包账号</button>}
             <div className="plan-workflow-outputs"><span>返回结果</span>
@@ -1074,8 +1101,9 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
             </div>
           </>}
           {selectedNode.id !== doubaoLyricsNode && selectedNode.id !== tianyinLyricsNode && (selectedNode.kind === "lyrics" || selectedNode.kind === "text") && <>
-            <ReadonlyFields values={qishuiSetup ? { 风格模版: qishuiPrompt?.name } : miguCreation ? miguFields ?? { 风格模板: undefined, 提示词引擎: undefined }
-              : { [artistLabel]: artist?.name, 提示词引擎: template?.name }} />
+            <ReadonlyFields values={qishuiSetup ? { 提示词引擎: qishuiPrompt?.name }
+              : miguCreation ? miguFields ?? { 风格模板: undefined, 提示词引擎: undefined }
+              : { [artistLabel]: localStyle ? artistStyleName : artist?.name, 提示词引擎: template?.name }} />
             <div className="form-grid plan-workflow-models">
               {renderProfile("text", selectedNode.kind === "text" ? `${selectedNode.label} 文本 API` : "文本 API", textProfiles)}
             </div>
@@ -1088,8 +1116,9 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
           </>}
           {browser && selectedNode.id === "music:" + browser.provider && <>
             <MusicNodeSettings config={browser} accounts={browserAccounts} instrumental={instrumental} sourceOutputs={browserOutputs}
-              upstream={browserUpstream ? titleOf(browserUpstream) : ""} inherited={miguCreation ? miguFields : inherited}
-              inheritedLabel={miguCreation || scopedPlatform === "fanqie" ? "风格模板" : "艺人资料"}
+              upstream={browserUpstream ? titleOf(browserUpstream) : ""} inherited={miguCreation ? miguFields
+                : inherited && { ...(localStyle && { 模板名称: artistStyleName }), ...inherited }}
+              inheritedLabel={miguCreation || localStyle ? "风格模板" : "艺人资料"}
               hasImageProfile={!!coverProfile} onChange={setBrowserDraft} />
             {!browserAccounts.length && <button type="button" onClick={() => go("platform-accounts", browser.provider)}>添加账号</button>}
           </>}
@@ -1106,7 +1135,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               onChange={event => setQishuiDraft(previous => previous.publication.platform === "migu"
                 ? { ...previous, publication: { ...previous.publication, templateId: event.target.value } } : previous)}>
               <option value="">{qishuiMiguTemplates.loading ? "正在读取模板…" : "选择风格模板"}</option>
-              {(qishuiMiguTemplates.value ?? []).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              {qishuiMiguChoices.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select></label>}
             {qishuiPublicationPlatform === "fanqie" && <label>{qishuiPublicationPlatformLabel}风格模板<select aria-label={`${qishuiPublicationPlatformLabel}风格模板`}
               value={qishuiDraft.publication.platform === "fanqie" ? qishuiDraft.publication.artistId : ""}
@@ -1114,15 +1143,16 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               onChange={event => setQishuiDraft(previous => previous.publication.platform === "fanqie"
                 ? { ...previous, publication: { ...previous.publication, artistId: event.target.value } } : previous)}>
               <option value="">选择风格模板</option>
-              {qishuiFanqieArtists.choices.map(item => <option key={item.id} value={item.id}>{item.profile?.singer || item.name}</option>)}
+              {qishuiFanqieChoices.map(item => <option key={item.id} value={item.id}>{fanqieTemplateLabel(item)}</option>)}
             </select></label>}
             {qishuiPublicationPlatform === "qishui" && <label>{qishuiPublicationPlatformLabel}风格模板<select aria-label={`${qishuiPublicationPlatformLabel}风格模板`}
               value={qishuiDraft.publication.platform === "qishui" ? qishuiTargetStyle?.id ?? "" : ""}
               disabled={!qishuiPublicationAccountId || qishuiTargetStyles.loading || !!qishuiTargetStyles.error}
               onChange={event => setQishuiDraft(previous => previous.publication.platform === "qishui"
-                ? { ...previous, publication: { ...previous.publication, styleTemplateId: event.target.value || undefined } } : previous)}>
+                ? { ...previous, styleTemplateId: undefined, promptTemplateId: undefined,
+                  publication: { ...previous.publication, styleTemplateId: event.target.value || undefined } } : previous)}>
               <option value="">选择风格模板</option>
-              {(qishuiTargetStyles.value ?? []).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              {qishuiStyleChoices.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select></label>}
             {qishuiPublicationPlatform && <ReadonlyFields values={{
               提示词引擎: qishuiPrompt?.name,

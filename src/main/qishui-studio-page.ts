@@ -96,7 +96,7 @@ async function click(locator: Locator, guard: Guard, code?: string, waitTimeout 
   });
 }
 
-export async function deleteQishuiUntitledProjects(page: Page, check: Guard, protectedProjectIds: ReadonlySet<string> = new Set()) {
+export async function deleteQishuiMusicProjects(page: Page, check: Guard, protectedProjectIds: ReadonlySet<string> = new Set()) {
   const assetsUrl = qishuiOrigin + "/studio/assets";
   const error = "QISHUI_PROJECT_CLEANUP_UNVERIFIED";
   const guard = () => {
@@ -122,41 +122,53 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
   }, readyTimeout, "QISHUI_PROJECT_TAB_UNAVAILABLE");
   await click(tab, guard, "QISHUI_PROJECT_TAB_UNAVAILABLE", readyTimeout, "project-files-tab");
 
-  const untitledTitle = 'contains(text(),"新项目") or contains(text(),"未命名工程")';
-  const more = page.locator('div[aria-label="更多操作"]');
-  const assetList = '*[@aria-label="工程文件列表"]';
-  const cardLabel = '@aria-label="新项目" or @aria-label="未命名工程"';
-  const titlePath = `div[1]/div[${untitledTitle}]`;
-  // The official title is five levels below the list, but its own list item is one level closer.
-  const assetRows = `//${assetList}/*[@role="listitem"][.//${titlePath} or .//article[${cardLabel}]]`;
-  const legacyCards = `//article[not(ancestor::${assetList})][${cardLabel} or .//${titlePath}]`;
-  const plainCards = `(//${titlePath}[not(ancestor::article or ancestor::${assetList})]/../../../../..)` +
-    '[not(@role="list" or @role="tabpanel")]';
-  const projects = page.locator(`xpath=${assetRows} | ${legacyCards} | ${plainCards}`)
-    .filter({ visible: true, has: more });
-  const panels = page.getByRole("tabpanel").filter({ visible: true });
+  const musicPanel = page.getByTestId("assets-page-v2-projects-music-tab-panel");
+  const secondaryTabs = page.getByTestId("assets-page-v2-secondary-tabs-host");
+  const modernAssets = Boolean(await page.getByTestId("assets-page-v2-tab-content").count() || await secondaryTabs.count());
+  if (modernAssets) {
+    const musicTab = secondaryTabs.getByRole("tab", { name: "音乐", exact: true }).filter({ visible: true });
+    await ready(musicTab, guard, "QISHUI_PROJECT_MUSIC_TAB_UNAVAILABLE");
+    if (await musicTab.getAttribute("aria-selected") !== "true")
+      await click(musicTab, guard, "QISHUI_PROJECT_MUSIC_TAB_UNAVAILABLE", readyTimeout, "project-music-tab");
+    await waitFor(guard, async () => await musicPanel.isVisible() ? true : undefined,
+      readyTimeout, "QISHUI_PROJECT_LIST_UNAVAILABLE");
+  }
+
+  const more = page.locator('[aria-label="更多操作"]');
+  const assetList = '[role="list"][aria-label="工程文件列表"]';
+  const list = (modernAssets ? musicPanel : page).locator(assetList).filter({ visible: true });
+  const listedProjects = list.locator(':scope > [role="listitem"]').filter({ has: page.locator("article") });
+  const legacyCards = page.locator(`article:not(${assetList} article)`).filter({ has: more });
+  const panels = modernAssets ? musicPanel : page.getByRole("tabpanel").filter({ visible: true });
   const loading = '[aria-busy="true"], .semi-spin-spinning, .semi-skeleton-active';
   const waitingSince = performance.now();
-  let previousCount: number | undefined;
+  let previousList: boolean | undefined;
+  let previousCount = -1;
   let stableSince = 0;
-  const count = await waitFor(guard, async () => {
+  const { count, projects } = await waitFor(guard, async () => {
     if (performance.now() - waitingSince < 4_000) return;
-    const current = await projects.count();
-    const panelBusy = await panels.and(page.locator('[aria-busy="true"]')).count() > 0 ||
+    if (modernAssets && !await musicPanel.isVisible()) throw Error("QISHUI_PROJECT_LIST_UNAVAILABLE");
+    const visibleLists = await list.count();
+    if (visibleLists > 1) throw Error("QISHUI_PROJECT_LIST_UNAVAILABLE");
+    const useList = modernAssets || visibleLists === 1;
+    const candidates = useList ? listedProjects : legacyCards;
+    const current = await candidates.filter({ visible: true }).count();
+    const panelBusy = await panels.and(page.locator(loading)).count() > 0 ||
       await panels.locator(loading).filter({ visible: true }).count() > 0;
-    const projectBusy = await projects.evaluateAll((rows, selectors) =>
-      rows.some(row => !!row.closest(selectors)), loading);
+    const projectBusy = await list.and(page.locator(loading)).count() > 0 ||
+      await candidates.evaluateAll((rows, selectors) => rows.some(row => !!row.closest(selectors)), loading);
     if (panelBusy || projectBusy) {
-      previousCount = undefined;
+      previousCount = -1;
       return;
     }
-    if (current !== previousCount) {
+    if (current !== previousCount || useList !== previousList) {
+      previousList = useList;
       previousCount = current;
       stableSince = performance.now();
     }
-    if (performance.now() - stableSince >= 1_000) return current;
+    if (performance.now() - stableSince >= 1_000) return { count: current, projects: candidates };
   }, readyTimeout, "QISHUI_PROJECT_LIST_UNAVAILABLE");
-  await recordBrowserStep("wait", "ok", "project-files-count", { target: `untitled-project-count:${count}` });
+  await recordBrowserStep("wait", "ok", "project-files-count", { target: `music-project-count:${count}` });
   if (count === 0) return;
 
   const deleteAction = exactSpan(/^删除$/u);
@@ -174,8 +186,11 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
   const removeProject = async (project: Locator, removed: () => Promise<boolean>) => {
     guard();
     if (await project.count() !== 1 || await deleteDialog.count() || await scopedConfirm.count()) throw Error(error);
-    const titles = await project.locator(`xpath=.//${titlePath}`).allTextContents();
-    const title = titles.length === 1 ? titles[0].trim() : await project.getAttribute("aria-label");
+    const title = await project.evaluate(row => {
+      const card = row.matches("article") ? row : row.querySelector("article");
+      return (card?.getAttribute("aria-label") ?? card?.querySelector('[class*="cardTitle-"], [class*="project-title"]')?.textContent ??
+        card?.querySelector(":scope > div:first-child > div:first-child > div:first-child > div:first-child > div:first-child")?.textContent)?.trim();
+    });
     if (!title) throw Error(error);
     const titlePattern = title.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
     const deleteTarget = deleteDialog.locator('[class*="deleteConfirmTarget-"]')
@@ -186,7 +201,7 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
     if (await scopedDelete.count()) throw Error("QISHUI_PROJECT_DELETE_MENU_UNAVAILABLE");
     const trigger = project.locator(more).filter({ visible: true });
     await project.hover({ timeout: readyTimeout });
-    await click(trigger, guard, "QISHUI_PROJECT_MORE_UNAVAILABLE", readyTimeout, "untitled-project-more");
+    await click(trigger, guard, "QISHUI_PROJECT_MORE_UNAVAILABLE", readyTimeout, "music-project-more");
     const remove = await waitFor(guard, async () => {
       if (await scopedDelete.count() === 1) return scopedDelete;
       if (unrelatedDelete === 0 && await deleteAction.count() === 1) return deleteAction;
@@ -213,46 +228,46 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
       if (removalChecks >= 2) return true;
     }, readyTimeout, "QISHUI_PROJECT_DELETE_RECEIPT_UNKNOWN");
   };
-  const identities = await projects.evaluateAll(rows => rows.map(row => ({
-    // In the official list item, data-asset-id is the ID from the project list.
-    assetId: row.matches('[aria-label="工程文件列表"] > [role="listitem"]')
-      ? row.getAttribute("data-asset-id")?.trim() : undefined,
-    dataIds: [row, ...row.querySelectorAll("[data-project-id]")].map(node => node.getAttribute("data-project-id")?.trim()),
-    links: [...row.querySelectorAll("a[href]")].map(anchor => anchor.getAttribute("href") ?? ""),
-  })));
+  const marker = "data-rainfall-cleanup-row";
+  const identities = await projects.filter({ visible: true }).evaluateAll((rows, marker) => rows.map((row, index) => {
+    row.setAttribute(marker, String(index));
+    return {
+      // The official list item stores the project ID in data-asset-id.
+      assetId: row.matches('[aria-label="工程文件列表"] > [role="listitem"]')
+        ? row.getAttribute("data-asset-id")?.trim() : undefined,
+      dataIds: [row, ...row.querySelectorAll("[data-project-id]")].map(node => node.getAttribute("data-project-id")?.trim()),
+      links: [...row.querySelectorAll("a[href]")].map(anchor => anchor.getAttribute("href") ?? ""),
+    };
+  }), marker);
   if (identities.length !== count) throw Error(error);
-  const entries = identities.map(({ assetId, dataIds, links }) => {
+  const entries = identities.map(({ assetId, dataIds, links }, index) => {
     const navigation = links.find(link => qishuiProjectIdFromUrl(link));
     const ids = new Set([assetId, ...dataIds, ...links.map(qishuiProjectIdFromUrl)].filter(Boolean));
     const id = ids.size === 1 ? [...ids][0] : undefined;
-    return { id, assetId, dataIds, navigation, conflicting: ids.size > 1 };
+    return { id, assetId, dataIds, navigation, index, conflicting: ids.size > 1 };
   });
-  if (!protectedProjectIds.size && entries.some(entry => !entry.id) && !entries.some(entry => entry.conflicting)) {
-    for (let remaining = count; remaining > 0; remaining--) {
-      if (await projects.count() !== remaining) throw Error(error);
-      await removeProject(projects.first(), async () => await projects.count() === remaining - 1);
-    }
-    return;
-  }
 
   const attribute = (value: string) => `"${value.replace(/[\\"\n\r\f]/gu, ch => `\\${ch.codePointAt(0)!.toString(16)} `)}"`;
   let unverified = 0;
   let protectedCount = 0;
   let removed = 0;
-  for (const { id, assetId, dataIds, navigation } of entries) {
-    if (!id) { unverified++; continue; }
-    if (protectedProjectIds.has(id)) { protectedCount++; continue; }
-    const idLocator = page.locator(`[data-project-id=${attribute(id)}]`);
-    const project = assetId === id
-      ? projects.and(page.locator(`[data-asset-id=${attribute(id)}]`))
-      : navigation && !dataIds.includes(id)
-        ? projects.filter({ has: page.locator(`a[href=${attribute(navigation)}]`) })
-        : projects.and(idLocator).or(projects.filter({ has: idLocator }));
-    await removeProject(project, async () => await project.count() === 0);
+  for (const { id, assetId, dataIds, navigation, conflicting, index } of entries) {
+    if (conflicting || !id && protectedProjectIds.size) { unverified++; continue; }
+    if (id && protectedProjectIds.has(id)) { protectedCount++; continue; }
+    let project = projects.and(page.locator(`[${marker}="${index}"]`));
+    if (id) {
+      const idLocator = page.locator(`[data-project-id=${attribute(id)}]`);
+      project = assetId === id
+        ? projects.and(page.locator(`[data-asset-id=${attribute(id)}]`))
+        : navigation && !dataIds.includes(id)
+          ? projects.filter({ has: page.locator(`a[href=${attribute(navigation)}]`) })
+          : projects.and(idLocator).or(projects.filter({ has: idLocator }));
+    }
+    await removeProject(project, async () => (!modernAssets || await musicPanel.isVisible()) && await project.count() === 0);
     removed++;
   }
   await recordBrowserStep("wait", "ok", "project-files-cleanup-summary", {
-    target: `removed:${removed}; linked:${protectedCount}; unidentified:${unverified}`,
+    target: `removed:${removed}:linked:${protectedCount}:unidentified:${unverified}`,
   });
   if (unverified) throw Error(error);
 }

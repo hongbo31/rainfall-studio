@@ -22,8 +22,17 @@ const failureLabels: Record<AppUpdateFailure, string> = {
   "download-timeout": "新版下载等待超时。",
 };
 
-const kilobytes = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
-const formatKB = (bytes: number) => kilobytes.format(bytes / 1024);
+const byteFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
+const byteUnits = ["B", "KB", "MB", "GB", "TB"];
+function formatBytes(bytes: number) {
+  let size = Math.max(0, bytes);
+  let unit = 0;
+  while (size >= 1000 && unit < byteUnits.length - 1) {
+    size /= 1000;
+    unit++;
+  }
+  return `${byteFormat.format(unit ? size : Math.round(size))} ${byteUnits[unit]}`;
+}
 
 export default function SoftwareUpdateSettings() {
   const request = useStudioRequest();
@@ -95,9 +104,9 @@ export default function SoftwareUpdateSettings() {
         <progress aria-label="客户端下载进度" value={download?.receivedBytes} max={download?.totalBytes} />
         <div className="software-update-metrics">
           {download ? <>
-            <span>已下载 {formatKB(download.receivedBytes)} KB / {formatKB(download.totalBytes)} KB</span>
+            <span>已下载 {formatBytes(download.receivedBytes)} / {formatBytes(download.totalBytes)}</span>
             <span>{(download.receivedBytes / download.totalBytes * 100).toFixed(1)}%</span>
-            {!receivingDone && <span>{formatKB(download.bytesPerSecond)} KB/s</span>}
+            {!receivingDone && <span>{formatBytes(download.bytesPerSecond)}/s</span>}
             {!receivingDone && download.idleSeconds >= 10 && <span>{download.idleSeconds} 秒未收到新数据</span>}
           </> : <span>等待下载数据…</span>}
         </div>

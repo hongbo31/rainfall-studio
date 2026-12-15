@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream, type Stats } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, rmdir, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, writeFile } from "node:fs/promises";
+import { createOwnedTemporaryDirectory } from "../shared/owned-temp";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
@@ -439,15 +440,13 @@ export async function prepareAppUpdateDelta(options: PrepareAppUpdateDeltaOption
       verification.abort();
     }
 
-    await mkdir(options.temporaryRoot, { recursive: true });
-    const directory = await mkdtemp(path.join(options.temporaryRoot, "app-update-delta-"));
+    const temporary = await createOwnedTemporaryDirectory(options.temporaryRoot, "app-update-delta");
+    let disposal: Promise<void> | undefined;
+    dispose = () => disposal ??= temporary.dispose().catch(() => undefined);
+    const directory = path.join(temporary.directory, "feed");
+    await mkdir(directory);
     const downloads = chain.map(step => ({ ...step, filename: path.join(directory, step.index.delta.name) }));
     const releasesFilename = path.join(directory, RELEASES_FILE);
-    let disposal: Promise<void> | undefined;
-    dispose = () => disposal ??= (async () => {
-      await Promise.allSettled([...downloads.map(item => unlink(item.filename)), unlink(releasesFilename)]);
-      await rmdir(directory).catch(() => undefined);
-    })();
 
     const download = AbortSignal.timeout(DELTA_DOWNLOAD_TIMEOUT_MS);
     let received = 0;

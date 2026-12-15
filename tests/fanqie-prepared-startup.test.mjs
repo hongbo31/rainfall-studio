@@ -66,3 +66,24 @@ test('heartbeat catches a missed midnight after sleep without duplicate cleanup'
     assert.equal(runs,2);
   }finally{stop();}
 });
+
+test('files due during the day are swept hourly and Windows resume triggers a catch-up',async()=>{
+  let now=Date.parse('2026-12-15T08:00:00Z'),runs=0,initial,heartbeat,resume,unsubscribed=false;
+  const handle={unref(){}};
+  const clock={now:()=>now,immediate:callback=>{initial=callback;return handle;},clearImmediate(){},
+    timeout:()=>handle,clearTimeout(){},interval:callback=>{heartbeat=callback;return handle;},clearInterval(){},
+    onResume:callback=>{resume=callback;return ()=>{unsubscribed=true;};}};
+  const stop=mod.exports.schedulePreparedRetention(()=>{runs++;},clock);
+  const drain=()=>new Promise(resolve=>setImmediate(resolve));
+  try{
+    initial();await drain();
+    now+=3_599_999;heartbeat();await drain();
+    assert.equal(runs,1);
+    now+=1;heartbeat();await drain();
+    assert.equal(runs,2);
+    now+=30_000;resume();await drain();
+    heartbeat();await drain();
+    assert.equal(runs,3);
+  }finally{stop();}
+  assert.equal(unsubscribed,true);
+});

@@ -48,7 +48,7 @@ export const tianyinReasonLabels: Record<string, string> = {
   TIANYIN_ACCOUNT_REQUIRED: "请在账号管理维护网易天音账号，再为节点选择账号",
   TIANYIN_OFFLINE: "离线验收期间无法打开网易天音",
   TIANYIN_ACCOUNT_BUSY: "此账号有正在运行的网易天音作词操作",
-  TIANYIN_LOGIN_REQUIRED: "请在该网易云账号的专属窗口完成登录",
+  TIANYIN_LOGIN_REQUIRED: "请到账号管理打开该账号的专属登录窗口",
   TIANYIN_WRITER_REQUIRED: "请先选择作词人",
   TIANYIN_PROMPT_REQUIRED: "请先填写作词文案",
   TIANYIN_PROMPT_BOX_MISSING: "没找到网易天音的作词输入框，请核对该窗口页面",

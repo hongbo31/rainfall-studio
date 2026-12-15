@@ -58,6 +58,7 @@ class FixtureContext extends EventEmitter {
     return page;
   }
   async storageState() { return { cookies: [], origins: [] }; }
+  async cookies() { return (await this.storageState()).cookies; }
   waitForEvent(event, { predicate }) {
     return new Promise(resolve => {
       const listener = page => {
@@ -95,13 +96,13 @@ async function fixture(t) {
   const launches = [];
   const signal = new AbortController().signal;
   let mode = "background";
-  const launch = (kind, provider, headless) => {
+  const launch = (kind, provider, headless, profile) => {
     const context = new FixtureContext(headless === true);
-    launches.push({ kind, provider, context });
+    launches.push({ kind, provider, context, profile });
     return context;
   };
   const sessions = new PlatformBrowserSessions(root,
-    async (_profile, provider, headless) => launch("profile", provider, headless),
+    async (profile, provider, headless) => launch("profile", provider, headless, profile),
     async (provider, _state, headless) => {
       const context = launch("isolated", provider, headless);
       return { context, close: () => context.close() };
@@ -117,6 +118,60 @@ async function fixture(t) {
 
 const account = provider => ({ id: randomUUID(), name: "隔离测试", provider, dailyLimit: 1 });
 const scheduled = row => ({ runId: randomUUID(), accountId: row.id, provider: row.provider });
+
+test("Tianyin reads the saved mode on each open and reuses the same account profile", async t => {
+  const { root, launches, sessions, setMode } = await fixture(t);
+  const tianyin = account("netease_tianyin");
+  const first = await sessions.withTianyinPage(tianyin, () => {}, async page => page);
+  assert.equal(first.headless, true);
+  assert.equal(first.foreground, false);
+  assert.equal(await sessions.readTianyinPage(tianyin.id), first);
+  assert.equal(await sessions.withTianyinPage(tianyin, () => {}, async page => page), first);
+
+  setMode("visible");
+  const visible = await sessions.withTianyinPage(tianyin, () => {}, async page => page);
+  assert.equal(first.closed, true);
+  assert.equal(visible.headless, false);
+  assert.equal(visible.foreground, true);
+
+  setMode("background");
+  await sessions.withTianyinPage(tianyin, () => {}, async page => {
+    assert.equal(page.headless, true);
+    assert.equal(page.foreground, false);
+  }, { closeAfterSuccess: true });
+  assert.equal(visible.closed, true);
+  assert.equal(await sessions.readTianyinPage(tianyin.id), undefined);
+  assert.deepEqual(launches.map(({ kind, provider }) => [kind, provider]),
+    Array.from({ length: 3 }, () => ["profile", "netease_tianyin"]));
+  assert.ok(launches.every(({ profile }) => profile === accountBrowserDirectory(root, tianyin.id)));
+});
+
+test("Tianyin keeps its explicit account login usable in background mode", async t => {
+  const { launches, sessions } = await fixture(t);
+  const tianyin = account("netease_tianyin");
+  const background = await sessions.withTianyinPage(tianyin, () => {}, async page => page);
+  const login = await sessions.withTianyinPage(tianyin, () => {}, async page => page, { windowMode: "visible" });
+  assert.equal(background.closed, true);
+  assert.equal(login.headless, false);
+  assert.equal(login.foreground, true);
+  const next = await sessions.withTianyinPage(tianyin, () => {}, async page => page);
+  assert.equal(next.headless, true);
+  assert.equal(launches.length, 3);
+});
+
+test("background Tianyin keeps a legacy NetEase publishing window open", async t => {
+  const { launches, sessions } = await fixture(t);
+  const legacy = account("netease");
+  await sessions.open(legacy, platformAccountLoginUrl(legacy.provider), () => {});
+  const existing = launches[0].context;
+  await assert.rejects(sessions.withTianyinPage(legacy, () => {}, async page => {
+    assert.equal(page.headless, true);
+    throw Error("TIANYIN_LOGIN_REQUIRED");
+  }), { message: "TIANYIN_LOGIN_REQUIRED" });
+  assert.equal(launches[1].kind, "isolated");
+  assert.equal(launches[1].context.closed, true);
+  assert.equal(existing.closed, false);
+});
 
 test("one saved mode controls music, receipt recovery and Migu browser windows", async t => {
   const { root, launches, signal, sessions, setMode } = await fixture(t);

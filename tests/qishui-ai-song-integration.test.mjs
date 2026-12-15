@@ -274,7 +274,7 @@ const projects = `<meta charset="utf-8"><span onclick="openProjects()">工程文
     const list = document.querySelector('#projects');
     list.setAttribute('aria-busy', 'true');
     setTimeout(() => {
-      const items = [['新项目', 'old'], ['保留的工程', 'keep'], ['未命名工程', 'current']];
+      const items = [['新项目', 'old'], ['已命名工程', 'named'], ['未命名工程', 'current']];
       if (window.fixtureUnidentifiedProject) items.push(['新项目', 'unknown']);
       for (const [name, id] of items) {
         const card = document.createElement('article');
@@ -561,7 +561,7 @@ for (const [scenario, title] of [
       await studio.closePlanPages(plan.runId);
       assert.equal(page.isClosed(), true);
       assert.equal(otherTab.isClosed(), false);
-      assert.deepEqual(deleted, ["old", "current"]);
+      assert.deepEqual(deleted, ["old", "named", "current"]);
       assert.equal(sends, 1);
       return;
     }
@@ -587,7 +587,7 @@ for (const [scenario, title] of [
       assert.equal(sends, 1);
     }
   }
-  const expectedDeleted = scenario === "instrumental-empty" ? [] : scenario === "publish" ? ["current"] : ["old", "current"];
+  const expectedDeleted = scenario === "instrumental-empty" ? [] : scenario === "publish" ? ["named", "current"] : ["old", "named", "current"];
   assert.deepEqual(deleted, expectedDeleted);
   if (scenario === "instrumental-empty") {
     assert.ok(projectsTabOpenedAt !== undefined && performance.now() - projectsTabOpenedAt >= 4_000);

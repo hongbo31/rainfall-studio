@@ -159,6 +159,7 @@ test("the workflow editor exposes a count and a canvas", async () => {
     outputs: { lyrics: true, music: true, cover: true }, music: { route: "pule", versionPolicy: "first", consent: true },
   });
   assert.match(legacy, /aria-label="断开连接"/);
+  assert.match(legacy, /aria-label="风格模板"/);
   const studioNode = "music:qishui_studio";
   const qishuiAccount = { ...account, provider: "qishui" };
   const qishui = (linked) => render({ ...data, accounts: [qishuiAccount] }, {
@@ -191,6 +192,8 @@ async function openQishuiPlanEditor(t) {
       const root = createRoot(document.body);
       const accounts = [{ id: 'first', name: '汽水首选账号', provider: 'qishui' },
         { id: 'second', name: '汽水备用账号', provider: 'qishui' },
+        { id: 'migu-first', name: '咪咕首选账号', provider: 'migu' },
+        { id: 'migu-second', name: '咪咕备用账号', provider: 'migu' },
         { id: 'third', name: '妙响生成账号', provider: 'miaoxiang' }];
       const prompts = [{ id: 'default', name: '账号引擎', content: '账号提示词' },
         { id: 'backup', name: '备用账号引擎', content: '备用账号提示词' },
@@ -203,6 +206,12 @@ async function openQishuiPlanEditor(t) {
       const call = async (method, input) => {
         if (method === 'promptLibrary.list') return prompts;
         if (method === 'promptLibrary.get') return prompts.find(prompt => prompt.id === input.id);
+        if (method === 'migu.templates.list') return [
+          { id: 'migu-style-a', accountId: 'migu-first', name: '咪咕民谣模板', promptTemplateId: 'default',
+            language: '中文', genres: ['民谣'], gender: 'female', generateCover: false },
+          { id: 'migu-style-b', accountId: 'migu-second', name: '咪咕器乐模板', promptTemplateId: 'backup',
+            language: '中文', genres: ['器乐'], instrumental: true, generateCover: false },
+        ];
         if (method === 'qishui.studio.styles.list') {
           const first = input.accountId === 'first';
           const settings = { accountId: input.accountId, promptTemplateId: first ? 'default' : 'backup',
@@ -243,7 +252,7 @@ test("Qishui plan editor only offers the selected account's styles and restores 
   await expect(prompt.locator("option")).toHaveText(["选择风格模板", "账号引擎", "国风风格"]);
   await expect(prompt.locator("option:checked")).toHaveText("账号引擎");
   await expect(page.getByText("全球", { exact: true })).toBeVisible();
-  await page.getByText("查看风格模版", { exact: true }).click();
+  await page.getByText("查看提示词引擎", { exact: true }).click();
   await expect(page.getByLabel("提示词内容", { exact: true })).toHaveValue("账号提示词");
   await prompt.selectOption({ label: "国风风格" });
   await expect(page.getByText("中国（含港澳台）", { exact: true })).toBeVisible();
@@ -273,7 +282,7 @@ test("Qishui plan editor only offers the selected account's styles and restores 
   await expect(page.getByRole("dialog", { name: "编辑计划" })).toBeVisible();
   await expect(autoAuthorize).toHaveCount(0);
   await expect(prompt.locator("option:checked")).toHaveText("电音风格");
-  await page.getByText("查看风格模版", { exact: true }).click();
+  await page.getByText("查看提示词引擎", { exact: true }).click();
   await expect(page.getByLabel("提示词内容", { exact: true })).toHaveValue("计划独立提示词");
 
   const withLegacyPrompt = promptTemplateId => ({ ...saved, id: promptTemplateId, workflow: { ...saved.workflow,
@@ -284,6 +293,35 @@ test("Qishui plan editor only offers the selected account's styles and restores 
   await expect(prompt.locator("option:checked")).toHaveText("电音风格");
   const save = page.getByRole("button", { name: "保存计划", exact: true });
   await expect(save).toBeEnabled();
+});
+
+test("Miaoxiang plan lyric fields show the selected publication account's template name and its linked engine", async t => {
+  const page = await openQishuiPlanEditor(t);
+  const palette = page.getByRole("group", { name: "流程模块", exact: true });
+  const canvas = page.getByLabel("工作流程画布");
+  const platform = page.getByRole("combobox", { name: "发布平台", exact: true });
+  const publicationAccount = page.getByLabel("妙响发布账号", { exact: true });
+  const lyricFields = page.getByRole("group", { name: "AI作词节点配置", exact: true });
+  const visibleField = (field) => lyricFields.locator("dl > div").filter({ has: page.getByText(field, { exact: true }) }).locator("dd");
+  await platform.selectOption("qishui");
+  await palette.getByRole("button", { name: "妙响 · 生成歌曲", exact: true }).click();
+  await page.getByLabel("妙响生成账号", { exact: true }).selectOption("third");
+  await publicationAccount.selectOption("first");
+  await page.getByLabel("汽水音乐风格模板", { exact: true }).selectOption("first-style");
+  await palette.getByRole("button", { name: "AI作词", exact: true }).click();
+  await canvas.getByRole("button", { name: "配置AI作词", exact: true }).click();
+  await expect(visibleField("风格模板")).toHaveText("国风风格");
+  await expect(visibleField("提示词引擎")).toHaveText("账号引擎");
+  await platform.selectOption("migu");
+  await publicationAccount.selectOption("migu-second");
+  await expect(visibleField("风格模板")).toHaveText("未设置");
+  await canvas.getByRole("button", { name: "配置妙响 · 生成歌曲", exact: true }).click();
+  const miguStyles = page.getByLabel("咪咕音乐风格模板", { exact: true });
+  await expect(miguStyles.locator("option")).toHaveText(["选择风格模板", "咪咕器乐模板"]);
+  await miguStyles.selectOption("migu-style-b");
+  await canvas.getByRole("button", { name: "配置AI作词", exact: true }).click();
+  await expect(visibleField("风格模板")).toHaveText("咪咕器乐模板");
+  await expect(visibleField("提示词引擎")).toHaveText("备用账号引擎");
 });
 
 test("Qishui plan editor chooses upstream fields and saves the active mappings", async t => {
@@ -1256,14 +1294,14 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const publishingAccount = dialog.getByLabel("发布账号", { exact: true });
   await expect(publishingAccount.locator("option")).toHaveText(["选择账号", fanqie.name, otherFanqie.name]);
   await publishingAccount.selectOption(fanqie.id);
-  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", fanqieArtist.name, instrumental.name]);
+  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", "民谣引擎", "民谣引擎"]);
   await artistPicker.selectOption(fanqieArtist.id);
   await expect(dialog.getByText("1440 × 1440", { exact: true })).toBeVisible();
   await expect(dialog.getByText("民谣引擎", { exact: true })).toBeVisible();
   await expect(dialog.getByText("独家签约", { exact: true })).toBeVisible();
   await publishingAccount.selectOption(otherFanqie.id);
   await expect(artistPicker).toHaveValue("");
-  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", otherArtist.name]);
+  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", "未关联提示词引擎"]);
   await publishingAccount.selectOption(fanqie.id);
   await artistPicker.selectOption(fanqieArtist.id);
   const missingPublicationInput = dialog.getByRole("status").filter({ hasText: "发布节点需要上游作品" });
@@ -1356,7 +1394,7 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(editor.getByLabel("发布账号", { exact: true })).toHaveValue(fanqie.id);
   await expect.poll(() => calls.artistList.at(-1)).toEqual({ accountId: fanqie.id });
   await expect(editor.getByLabel("风格模板", { exact: true }).locator("option"))
-    .toHaveText(["选择风格模板", fanqieArtist.name, instrumental.name]);
+    .toHaveText(["选择风格模板", "民谣引擎", "民谣引擎"]);
   await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
   await editor.getByRole("button", { name: "配置谱乐 AI" }).click();
   await expect(editor.getByLabel("歌名", { exact: true })).toHaveValue("alternateTitle");

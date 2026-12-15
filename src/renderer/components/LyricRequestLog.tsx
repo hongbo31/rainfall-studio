@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import type { LyricProviderRequestLog } from "../../shared/lyric-writing";
+import { planExecutionMessage } from "../plan-execution-labels";
 
 const phaseLabels: Readonly<Record<string, string>> = {
   generate: "生成初稿", score: "优化与评分", title: "生成歌名", rewrite: "改写", prompt: "提示词优化",
@@ -19,7 +20,7 @@ function RequestEntry({ entry, index }: { entry: LyricProviderRequestLog; index:
     {open && <>
       <p>本地操作号 · {entry.operationId}</p>
       {entry.providerRequestId && <p>DeepSeek 请求编号 · {entry.providerRequestId}</p>}
-      {entry.reason && <p>请求结果 · {entry.reason}</p>}
+      {entry.reason && <p>请求结果 · {planExecutionMessage(entry.reason)}</p>}
       <p className="muted">max tokens · {entry.maxOutputTokens} · JSON 响应 · thinking {entry.requestOptions.thinking}
         {entry.transportStage ? ` · 网络阶段 ${entry.transportStage}` : ""}</p>
       {entry.messages.map((message, messageIndex) => <label key={`${entry.operationId}:${message.role}:${messageIndex}`}>

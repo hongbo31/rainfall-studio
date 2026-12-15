@@ -124,6 +124,7 @@ export type WorkflowPromptSnapshot = z.infer<typeof WorkflowPromptSnapshotSchema
 const workflowSnapshotFields = z.strictObject({
   accountName: z.string().min(1),
   template: WorkflowPromptSnapshotSchema.nullable(),
+  styleTemplateName: z.string().nullable().optional(),
   downloadTemplateName: z.string().optional(),
   downloadTemplateRevision: revision.optional(),
 });

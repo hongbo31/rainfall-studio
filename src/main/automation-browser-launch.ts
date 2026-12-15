@@ -31,7 +31,7 @@ export async function launchAutomationBrowser(provider: AutomationTaskProvider,
   const browser = await chromium.launch(automationBrowserLaunchOptions(mode));
   try {
     const context = await browser.newContext({ storageState, acceptDownloads: true, viewport: browserViewport(headless),
-      ...(provider === "yourmusic" ? { locale: "zh-CN" } : {}) });
+      ...(provider === "yourmusic" || provider === "netease_tianyin" ? { locale: "zh-CN" } : {}) });
     if (!headless) await observeVisibleBrowserWindows(context);
     return { context, close: () => browser.close() };
   } catch (error) {

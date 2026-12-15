@@ -13,7 +13,7 @@ import { canRetryQishuiAiRelease, QishuiAiConversationUrlSchema, QishuiProjectUr
   qishuiOrigin, qishuiProjectIdFromUrl, qishuiReleaseRetryableCutoff, qishuiReleaseWorkInfoFailed } from "../shared/qishui";
 import { exportQishuiAiSong, generateQishuiAiSongs, openQishuiAiReleaseEntry, openQishuiProjectReleaseLink, sameQishuiAiSongTitle,
   type QishuiAiSongCandidate } from "./qishui-ai-song-page";
-import { authorizeQishuiRelease, deleteQishuiUntitledProjects, findAlternateQishuiCandidate, generateQishuiCandidate, openQishuiCandidateRelease,
+import { authorizeQishuiRelease, deleteQishuiMusicProjects, findAlternateQishuiCandidate, generateQishuiCandidate, openQishuiCandidateRelease,
   exportQishuiCandidate, openQishuiReleaseFromButton, prepareQishuiAuthorization, prepareQishuiCreation } from "./qishui-studio-page";
 
 type OwnedPages = { accountId: string; tabs: Set<Page>; studio?: Page };
@@ -153,7 +153,7 @@ export class QishuiStudio {
     const context = page.context();
     const { accountId } = task.settings;
     task.finishedWithEditor = true;
-    // Untitled projects belong to the account, so only sweep once no other active task needs the editor.
+    // The music projects list belongs to the account and may contain projects from another active task.
     const canClean = !this.cleaningAccounts.has(accountId) &&
       !this.accountTasks(accountId).some(other => other !== task && active(other) && !other.finishedWithEditor);
     if (canClean) this.cleaningAccounts.add(accountId);
@@ -169,10 +169,10 @@ export class QishuiStudio {
       if (projectId) protectedIds.add(projectId);
       task.guard();
       if (keepConversation) cleanupPage = await openBackgroundOfficialPage(page);
-      await deleteQishuiUntitledProjects(cleanupPage, task.guard, protectedIds);
+      await deleteQishuiMusicProjects(cleanupPage, task.guard, protectedIds);
     } catch (error) {
       await recordBrowserStep("wait", "error", "project-files-cleanup", {
-        target: "untitled-projects", code: error instanceof Error ? error.message : undefined });
+        target: "music-projects", code: error instanceof Error ? error.message : undefined });
       task.view = { ...task.view, warnings: [...(task.view.warnings ?? []), "QISHUI_PROJECT_CLEANUP_UNVERIFIED"] };
     } finally {
       try {

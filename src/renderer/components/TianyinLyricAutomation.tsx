@@ -8,7 +8,6 @@ import { useStudio } from "../context";
 type Writer = { name: string; style: string };
 
 const errors: Record<string, string> = {
-  TIANYIN_LOGIN_REQUIRED: "请先在网易天音窗口登录，再重新读取作词人。",
   TIANYIN_WRITER_REQUIRED: "请先选择作词人。",
   TIANYIN_PROMPT_REQUIRED: "请先填写要作词的文案。",
   TIANYIN_WRITER_MISSING: "页面上没有找到这个作词人，请重新读取作词人列表。",
@@ -39,7 +38,7 @@ export default function TianyinLyricCard({ accounts }: { accounts: PlatformAccou
         const result = await window.rainfall.neteaseTianyin("open", { accountId });
         if (!result.ok) throw Error(result.error.message);
         const state = result.value as { needsLogin?: boolean };
-        setFeedback({ scope: accountId, text: state.needsLogin ? "已打开网易天音，请先在窗口里登录。" : "已打开网易天音。" });
+        setFeedback({ scope: accountId, text: state.needsLogin ? message("TIANYIN_LOGIN_REQUIRED") : "已打开网易天音。" });
       } catch (cause) {
         setFeedback({ scope: accountId, text: cause instanceof Error ? cause.message : "打开页面失败，请重试。", error: true });
       } finally {
@@ -93,7 +92,7 @@ function TianyinPanel({ accountId }: { accountId: string }) {
     try {
       if (action === "open") {
         const state = await call("open");
-        setNotice(state.needsLogin ? "已打开网易天音，请先在窗口里登录。" : "已打开网易天音。");
+        setNotice(state.needsLogin ? message("TIANYIN_LOGIN_REQUIRED") : "已打开网易天音。");
       } else if (action === "writers") {
         const state = await call("writers");
         if (state.needsLogin) {

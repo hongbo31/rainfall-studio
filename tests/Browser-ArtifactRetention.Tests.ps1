@@ -65,6 +65,32 @@ try {
         (Get-Item -LiteralPath $folder).CreationTimeUtc = $old
     }
 
+    # The test clock is in the past, so set content writes to the simulated clock as well.
+    foreach ($tree in @($runtime, $retiredRuntime, $cache)) {
+        foreach ($item in Get-ChildItem -LiteralPath $tree -Recurse -Force) {
+            if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $item.LastWriteTimeUtc = $old }
+        }
+        (Get-Item -LiteralPath $tree).LastWriteTimeUtc = $old
+    }
+    $npmCache = Join-Path $workspace 'cache/npm/_cacache'
+    $unknownCache = Join-Path $workspace ('cache/electron/' + ('c' * 64))
+    New-Item -ItemType Directory -Path (Join-Path $npmCache 'content-v2'),(Join-Path $npmCache 'index-v5'),$unknownCache -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $npmCache 'content-v2/content.bin') -Value 'safe cache fixture'
+    Set-Content -LiteralPath (Join-Path $unknownCache 'unrelated.bin') -Value 'unknown ownership'
+    $lease = Open-RainfallBrowserWorkspaceLease -Workspace $workspace
+    try {
+        Sync-RainfallBrowserCacheOwnership -Workspace $workspace
+        $busy = Invoke-RainfallBrowserArtifactRetention -Workspace $workspace -BuildCacheRoot $cache -Now $now -ProcessCommandLines @()
+        Assert-True $busy.busy 'A producer workspace lease did not block retention.'
+    } finally { $lease.Dispose() }
+    foreach ($item in Get-ChildItem -LiteralPath $npmCache,$unknownCache -Recurse -Force) {
+        $item.LastWriteTimeUtc = $now.UtcDateTime.AddDays(-7)
+    }
+    (Get-Item -LiteralPath $npmCache).LastWriteTimeUtc = $now.UtcDateTime.AddDays(-7)
+    $dry = Invoke-RainfallBrowserArtifactRetention -Workspace $workspace -BuildCacheRoot $cache -Now $now -ProcessCommandLines @() -DryRun
+    Assert-True ($dry.eligible -gt 0 -and $dry.bytesRemoved -eq 0) 'Offline dry run did not report eligible artifacts without deleting.'
+    Assert-True (Test-Path -LiteralPath $npmCache) 'Dry run removed a cache.'
+
     $report = Invoke-RainfallBrowserArtifactRetention -Workspace $workspace -CurrentSnapshot (Join-Path $runtime 'source-22222222') -BuildCacheRoot $cache -CurrentBuildFingerprint ('a' * 64) -Now $now -ProcessCommandLines @((Join-Path $runtime 'source-33333333'))
     Assert-True ($report.snapshotsRemoved -eq 2) 'Expired owned snapshots should be deleted, including marked QA output.'
     Assert-True ($report.dependenciesRemoved -eq 1) 'An empty retired dependency version was not deleted.'
@@ -81,9 +107,15 @@ try {
     Assert-True ($report.tempRemoved -eq 2) 'Owned old temp directories were not cleaned.'
     Assert-True (Test-Path -LiteralPath (Join-Path $temp 'playwright-artifacts-FRESH1')) 'Temp directory with recent nested activity was deleted.'
     Assert-True (Test-Path -LiteralPath (Join-Path $temp 'other-app-ABC123')) 'Unknown temp directory was deleted.'
+    Assert-True ($report.downloadCachesRemoved -eq 1 -and $report.bytesRemoved -gt 0) 'Owned download cache at the seven-day boundary was not cleaned.'
+    Assert-True (Test-Path -LiteralPath $unknownCache) 'Unowned download cache was deleted.'
     Assert-True ($report.buildCachesRemoved -eq 1) 'Old noncurrent build cache was not deleted.'
     Assert-True (Test-Path -LiteralPath (Join-Path $cache ('a' * 64))) 'Current build cache was deleted.'
     Write-Output 'Browser artifact retention fixture passed.'
 } finally {
-    Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+    $resolved = [IO.Path]::GetFullPath($fixture)
+    $temporary = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    if (!$resolved.StartsWith($temporary, [StringComparison]::OrdinalIgnoreCase) -or
+        (Split-Path $resolved -Leaf) -cnotmatch '^rainfall-browser-retention-test-[0-9a-f]{32}$') { throw 'Unexpected fixture path' }
+    Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -47,14 +47,15 @@ export function freezeQishuiStudioPlan(repo: Repository, plan: PlanCenterPlan): 
     const artist = repo.maybe("accountLocalArtists", target.artistId);
     if (!account || account.deleted || !accountSupportsTarget(account.provider, "fanqie") ||
       !artist || artist.accountId !== account.id) throw Error("QISHUI_PUBLICATION_ARTIST_REQUIRED");
-    if (!artist.promptTemplateId || !repo.maybe("promptTemplates", artist.promptTemplateId)) throw Error("QISHUI_PROMPT_REQUIRED");
+    const prompt = artist.promptTemplateId && repo.maybe("promptTemplates", artist.promptTemplateId);
+    if (!prompt) throw Error("QISHUI_PROMPT_REQUIRED");
     const songType = artistSongType(artist.defaults) === "instrumental" ? "instrumental" : "vocal";
     const voice = artist.defaults?.voice === "male" || artist.defaults?.voice === "female"
       ? artist.defaults.voice : artist.profile?.gender === "male" || artist.profile?.gender === "female" ? artist.profile.gender : undefined;
     if (songType !== "instrumental" && !voice) throw Error("QISHUI_PUBLICATION_VOICE_REQUIRED");
     settings = { accountId: generator.id, promptTemplateId: artist.promptTemplateId,
       songType, region: "global", artistLink: "none", voice: voice ?? "female" };
-    styleName = artist.name;
+    styleName = prompt.name;
   } else {
     const targetAccountId = target.accountId ?? workflow.accountId;
     const account = repo.maybe("accounts", targetAccountId);

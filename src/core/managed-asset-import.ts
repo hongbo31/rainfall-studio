@@ -6,6 +6,7 @@ import { assetPath, assetVerificationIdentity, assertVersionCover, digestAsync, 
 import type { Row } from "./database";
 import { assertPlanCoverWork } from "./plan-cover-work";
 import type { Studio } from "./studio";
+import { createOwnedTemporaryDirectory } from "../shared/owned-temp";
 
 type ManagedImportRole = "audio_A" | "audio_B" | "cover" | "cover_B" | "rights";
 type Checkpoint = <T>(step: () => T) => Promise<T>;
@@ -18,7 +19,7 @@ type ManagedCoverImport<T> = {
 };
 type Candidate = { sha256: string; kind: AssetKind; bytes: number; format?: AssetFormat };
 type Target = { asset: Row | undefined; file: string; stamp: string | undefined };
-type Staging = { parent: string; parentIdentity: string; directory: string; identity: string; file: string };
+type Staging = { parent: string; parentIdentity: string; directory: string; identity: string; file: string; dispose: () => Promise<void> };
 const megabyte = 1024 ** 2;
 const hardLinkUnavailable = new Set(["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM"]);
 
@@ -101,13 +102,14 @@ function existingTarget(s: Studio, candidate: Candidate): Target {
 
 async function makeStage(root: string): Promise<Staging> {
   const parent = path.join(root, "staging");
-  await fs.promises.mkdir(parent, { recursive: true });
+  const { directory, dispose } = await createOwnedTemporaryDirectory(parent, "managed-import");
   const parentIdentity = directoryIdentity(parent);
-  if (!parentIdentity) throw Error("ASSET_PATH_REJECTED");
-  const directory = await fs.promises.mkdtemp(path.join(parent, "managed-import-"));
   const identity = directoryIdentity(directory);
-  if (!identity) throw Error("ASSET_PATH_REJECTED");
-  return { parent, parentIdentity, directory, identity, file: path.join(directory, "asset") };
+  if (!parentIdentity || !identity) {
+    await dispose();
+    throw Error("ASSET_PATH_REJECTED");
+  }
+  return { parent, parentIdentity, directory, identity, file: path.join(directory, "asset"), dispose };
 }
 
 function ownsStage(staging: Staging) {
@@ -116,10 +118,7 @@ function ownsStage(staging: Staging) {
 
 async function removeStage(staging: Staging | undefined) {
   try {
-    if (staging && ownsStage(staging)) {
-      await fs.promises.rm(staging.file, { force: true });
-      await fs.promises.rmdir(staging.directory);
-    }
+    if (staging && ownsStage(staging)) await staging.dispose();
   } catch {
     // A cleanup error does not undo a successful managed import.
     console.warn("MANAGED_IMPORT_STAGING_CLEANUP_FAILED");

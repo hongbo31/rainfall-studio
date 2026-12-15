@@ -126,7 +126,6 @@ export async function tianyinStatus(page?: Page): Promise<TianyinState> {
 
 export async function openTianyin(page: Page) {
   await gotoHome(page);
-  await page.bringToFront().catch(() => undefined);
   return { url: page.url(), needsLogin: await loginVisible(page) };
 }
 

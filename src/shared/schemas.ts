@@ -219,6 +219,7 @@ export const methodSchemas: Record<string, z.ZodType> = {
   "account.delete": PlatformAccountIdSchema.extend({ confirmed: z.literal(true) }),
   "accountSession.status": AccountWorkWindowSchema,
   "accountSession.open": AccountWorkWindowSchema,
+  "fanqie.artistOpen": PlatformAccountIdSchema,
   "fanqie.artistCreate": FanqieArtistCreationSchema,
   "publish.qishui.prepare": QishuiReleaseSchema,
   "publish.qishui.fill": QishuiFillSchema,

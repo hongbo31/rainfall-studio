@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import {createOwnedTemporaryDirectory} from '../shared/owned-temp';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DateTime} from 'luxon';
@@ -423,8 +424,7 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
   assertNewTitle();
   const staging=path.join(s.root,'staging');
   fs.mkdirSync(staging,{recursive:true});
-  let folder:string|undefined;
-  const files:string[]=[];
+  let temporary:Awaited<ReturnType<typeof createOwnedTemporaryDirectory>>|undefined;
   try{
     const audio:Array<{version:'A'|'B';assetId:string;sha256:string;externalId:string;lyrics:string}>=[];
     const suno=browser?.provider==='suno_cn'?readSunoBrowserReceipt(receipt):undefined;
@@ -439,8 +439,8 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
         verify();
         file=checked.file;
       }else{
-        folder??=fs.mkdtempSync(path.join(staging,'plan-pule-'));
-        file=path.join(folder,role+'.'+extensions[song.mime]);files.push(file);
+        temporary??=await createOwnedTemporaryDirectory(staging,'plan-pule');
+        file=path.join(temporary.directory,role+'.'+extensions[song.mime]);
         fs.writeFileSync(file,song.bytes,{flag:'wx'});
       }
       const asset=await s.importFile(file,role,undefined,()=>{verify();});
@@ -469,8 +469,7 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
       return service.record({attemptId:input.attemptId,status:'succeeded',evidenceId:work.id,result:{versions,workId:work.id}});
     });
   }finally{
-    for(const file of files)if(fs.existsSync(file))fs.unlinkSync(file);
-    if(folder)fs.rmdirSync(folder);
+    await temporary?.dispose().catch(()=>undefined);
   }
 }
 

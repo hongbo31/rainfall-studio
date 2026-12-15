@@ -36,7 +36,7 @@ export async function cleanupExpiredCrashReports(dataRoot:string,now=Date.now())
     const file=path.join(reports,entry.name);
     try{
       const first=await fs.promises.lstat(file);
-      if(!first.isFile()||first.isSymbolicLink()||first.mtimeMs>=cutoff){report.skipped++;continue;}
+      if(!first.isFile()||first.isSymbolicLink()||first.mtimeMs>cutoff){report.skipped++;continue;}
       const last=await fs.promises.lstat(file);
       if(!last.isFile()||last.isSymbolicLink()||last.ino!==first.ino||last.size!==first.size||last.mtimeMs!==first.mtimeMs){report.skipped++;continue;}
       await fs.promises.unlink(file);report.removed++;

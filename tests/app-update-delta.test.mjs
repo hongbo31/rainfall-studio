@@ -92,7 +92,8 @@ test("stages an exact verified differential feed and cleans up after use", async
   const staged = await f.run({ onDownloadProgress: (...sample) => progress.push(sample) });
   assert.ok(staged);
   assert.deepEqual(progress, [[0, delta.length], [5, delta.length], [delta.length, delta.length]]);
-  assert.equal(path.dirname(staged.url), f.temporaryRoot);
+  assert.equal(path.dirname(path.dirname(staged.url)), f.temporaryRoot);
+  assert.equal(path.basename(staged.url), "feed");
   assert.deepEqual((await readdir(staged.url)).sort(), [deltaName, "RELEASES"].sort());
   assert.deepEqual(await readFile(path.join(staged.url, deltaName)), delta);
   const records = (await readFile(path.join(staged.url, "RELEASES"), "utf8")).trim().toUpperCase().split(/\r?\n/u);

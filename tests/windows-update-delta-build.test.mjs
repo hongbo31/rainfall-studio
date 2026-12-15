@@ -183,3 +183,10 @@ test("verifies the zero-length deflate entry emitted by Squirrel's reconstructed
   await fs.writeFile(rebuilt, zip);
   assert.equal(await verifyDeltaPayload(expected, rebuilt), 2);
 });
+
+test("Windows installer builds must run the client update progress regression tests", async () => {
+  const buildScript = await fs.readFile(path.resolve(import.meta.dirname, "../Build-Latest.ps1"), "utf8");
+  assert.match(buildScript, /RAINFALL_TEST_CHROME/u);
+  assert.match(buildScript, /app-updater\.test\.mjs/u);
+  assert.match(buildScript, /app-updater-ui\.test\.mjs/u);
+});

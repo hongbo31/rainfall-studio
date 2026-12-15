@@ -185,14 +185,22 @@ export function workflowBrowserMusic(workflow?: { browserMusic?: WorkflowBrowser
 export function workflowLyricComposition(songType?: SongType, workflow?: {
   browserMusic?: WorkflowBrowserMusic;
   pule?: WorkflowPule;
-  qishuiStudio?: Pick<QishuiStudioInput, "creationMode" | "writingMode"> & { inputs?: WorkflowQishuiInputs };
+  qishuiStudio?: Pick<QishuiStudioInput, "creationMode" | "writingMode"> & {
+    inputs?: WorkflowQishuiInputs;
+    aiInputs?: WorkflowQishuiAiInputs;
+  };
 }): "vocal" | "instrumental" | "inspiration" | "auto" {
   if (songType === "instrumental") return "instrumental";
   const qishui = workflow?.qishuiStudio;
-  if (qishui?.writingMode === "ai") return "auto";
+  if (qishui?.writingMode === "ai") {
+    const { titleA, titleB, inspiration } = qishui.aiInputs ?? defaultWorkflowQishuiAiInputs;
+    if ([titleA, titleB].some(workflowSourceIsLyrics)) return "vocal";
+    if (!inspiration.some(workflowSourceIsLyrics)) return "inspiration";
+    return inspiration.every(workflowSourceIsLyrics) ? "vocal" : "auto";
+  }
   if (qishui?.creationMode === "inspiration") {
     const inputs = qishui.inputs ?? defaultWorkflowQishuiInputs;
-    return workflowSourceIsLyrics(inputs.inspiration) ? "vocal" : "inspiration";
+    return [inputs.title, inputs.alternateTitle, inputs.inspiration].some(workflowSourceIsLyrics) ? "vocal" : "inspiration";
   }
   const music = workflowBrowserMusic(workflow);
   if (music?.creationMode === "text") {

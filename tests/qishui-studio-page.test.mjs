@@ -15,7 +15,7 @@ const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
   findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, splitQishuiClassicTwoTracks,
-  deleteQishuiUntitledProjects, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction, readBrowserStepLogs, withBrowserStepLog,
+  deleteQishuiMusicProjects, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction, readBrowserStepLogs, withBrowserStepLog,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const origin = "https://music.douyin.com";
@@ -1745,7 +1745,7 @@ const astraRelease = (title, clipTitle = title) => release(title)
   .replace('<button onclick="document.querySelector(\'#agreement\').hidden=false">',
     '</section><button data-action="submit" data-ready="true" onclick="document.querySelector(\'#agreement\').hidden=false">');
 
-test("工程文件加载后交替删除新项目和未命名工程，只确认当前工程并保留有链接的工程", async t => {
+test("旧版工程列表加载后逐个删除音乐工程，只确认当前工程并保留有链接的工程", async t => {
   const { page } = await setup(t);
   const removed = [];
   await page.exposeFunction("saveRemovedProject", (id, elapsed) => {
@@ -1811,28 +1811,36 @@ test("工程文件加载后交替删除新项目和未命名工程，只确认�
         }, 750);
       };
     </script>` }));
-  await deleteQishuiUntitledProjects(page, () => {}, new Set(["protected"]));
-  assert.deepEqual(removed, ["old-1", "old-2"]);
+  await deleteQishuiMusicProjects(page, () => {}, new Set(["protected"]));
+  assert.deepEqual(removed, ["old-1", "old-2", "named"]);
   assert.deepEqual(await page.locator("section article").evaluateAll(rows => rows.map(row => row.getAttribute("data-fixture-id"))),
-    ["protected", "named", null]);
+    ["protected", null]);
   assert.equal(await page.evaluate(() => window.wrongDelete), undefined);
   assert.equal(await page.evaluate(() => window.wrongConfirm), undefined);
   assert.equal(await page.evaluate(() => window.wrongDialogDelete), undefined);
 });
 
-test("按官网工程列表的卡片 ID 逐个删除，保留已有发行链接并核实每次回执", { timeout: 35_000 }, async t => {
+test("按官网音乐工程列表的初始卡片 ID 逐个删除，包含同名和已命名工程", { timeout: 35_000 }, async t => {
   const { page } = await setup(t);
   const protectedId = "8000000000000000001";
   const firstId = "8000000000000000002";
   const secondId = "8000000000000000003";
   const namedId = "8000000000000000004";
   const newlyLoadedId = "8000000000000000005";
-  const entries = [[protectedId, "新项目"], [firstId, "新项目"], [secondId, "未命名工程"], [namedId, "已命名作品"]];
+  const entries = [[protectedId, "已命名作品"], [firstId, "未命名工程 1"], [secondId, "已命名作品"], [namedId, "手动命名的工程"]];
   await page.context().route("**/studio/assets", route => route.fulfill({ contentType: "text/html; charset=utf-8", body: [
-    '<button id="project-tab">工程文件</button><div role="list" aria-label="工程文件列表"></div>',
+    '<button id="project-tab">工程文件</button>',
+    '<div data-testid="assets-page-v2-secondary-tabs-host" hidden><button role="tab" aria-selected="false">音乐</button>',
+    '<button role="tab" aria-selected="true">MV</button></div>',
+    '<div data-testid="assets-page-v2-tab-content">',
+    '<section id="mv" hidden><div role="list" aria-label="工程文件列表"><div role="listitem" data-asset-id="mv">',
+    '<article aria-label="新项目"><div aria-label="更多操作" onclick="window.wrongDelete = true">更多</div></article></div></div></section>',
+    '<section data-testid="assets-page-v2-projects-music-tab-panel" hidden aria-busy="true">',
+    '<div role="list" aria-label="工程文件列表"></div></section></div>',
     '<style>article:not(:hover) [aria-label="更多操作"] { visibility:hidden }</style>',
     '<script>',
-    'const list = document.querySelector("[role=list]");',
+    'const music = document.querySelector(\'[data-testid="assets-page-v2-projects-music-tab-panel"]\');',
+    'const list = music.querySelector("[role=list]");',
     'window.deletedProjects = [];',
     'function append(id, title) {',
     '  const row = document.createElement("div");',
@@ -1864,15 +1872,28 @@ test("按官网工程列表的卡片 ID 逐个删除，保留已有发行链接�
     '  };',
     '  list.append(row);',
     '}',
-    'document.getElementById("project-tab").onclick = () => setTimeout(() => {',
+    'document.getElementById("project-tab").onclick = () => {',
+    '  document.querySelector("[role=tab]").parentElement.hidden = false;',
+    '  document.querySelector("#mv").hidden = false;',
+    '};',
+    'document.querySelector("[role=tab]").onclick = event => {',
+    '  event.currentTarget.setAttribute("aria-selected", "true");',
+    '  event.currentTarget.nextElementSibling.setAttribute("aria-selected", "false");',
+    '  document.querySelector("#mv").hidden = true;',
+    '  music.hidden = false;',
+    '  setTimeout(() => {',
     JSON.stringify(entries) + '.forEach(([id, title]) => append(id, title));',
-    '}, 200);',
+    '    music.setAttribute("aria-busy", "false");',
+    '  }, 200);',
+    '};',
     '</script>',
   ].join("\n") }));
-  await deleteQishuiUntitledProjects(page, () => {}, new Set([protectedId]));
-  assert.deepEqual(await page.evaluate(() => window.deletedProjects), [firstId, secondId]);
+  const deadline = Date.now() + 20_000;
+  await deleteQishuiMusicProjects(page, () => { if (Date.now() > deadline) throw Error("FIXTURE_CLEANUP_TIMEOUT"); }, new Set([protectedId]));
+  assert.deepEqual(await page.evaluate(() => window.deletedProjects), [firstId, secondId, namedId]);
   assert.deepEqual(await page.getByRole("listitem").evaluateAll(rows => rows.map(row => row.dataset.assetId)),
-    [protectedId, namedId, newlyLoadedId]);
+    [protectedId, newlyLoadedId]);
+  assert.equal(await page.evaluate(() => window.wrongDelete), undefined);
 });
 
 for (const mode of ["点击链接", "链接被遮挡", "手填工程链接", "手填工程授权提交", "计划授权提交", "计划截断重跑"]) test(`汽水工程跳转从当前作品更多菜单等待本次 AI 回复，再进入发布设置（${mode}）`, { timeout: 45_000 }, async t => {

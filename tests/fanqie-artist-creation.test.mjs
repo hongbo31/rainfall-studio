@@ -33,6 +33,51 @@ const rosterPath = "/creator/music/account/artist";
 const listPath = "/api/author/home/get_owned_artist_list/v0/";
 const addPath = "/api/author/home/add_artist_v2/v0/";
 const accountId = "123456789";
+
+test("manual artist entry opens the selected browser directly and preserves an existing upload tab", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "fanqie-manual-artist-"));
+  t.after(() => fs.rmSync(state, { recursive: true, force: true }));
+  const context = await browser.newContext();
+  const original = await context.newPage();
+  const upload = origin + "/creator/music/finished/ugc/uploadProduct";
+  const roster = origin + rosterPath;
+  const login = origin + "/creator/music/login";
+  const requested = [];
+  let redirectToLogin = false;
+  await context.route("**/*", route => {
+    const { pathname } = new URL(route.request().url());
+    if (route.request().resourceType() !== "document") return route.abort();
+    requested.push(pathname);
+    assert.equal(route.request().method(), "GET");
+    if (pathname === rosterPath && redirectToLogin) return route.fulfill({ contentType: "text/html; charset=utf-8",
+      body: `<script>history.replaceState(null, '', ${JSON.stringify(login)})</script>` });
+    return route.fulfill({ contentType: "text/html; charset=utf-8", body: "<p>测试官网页面</p>" });
+  });
+  const session = new FanqieCatalogSession({
+    root: state, available: () => true, generation: () => 1, getBrowserMode: () => "background",
+    launch: async (_profile, headless) => { assert.equal(headless, false); return context; },
+    account: async () => assert.fail("opening the manual roster must not verify the account or submission"),
+  });
+  await session.openArtistRoster();
+  assert.equal(original.url(), roster);
+  assert.deepEqual(requested, [rosterPath]);
+  await original.goto(upload);
+  await session.openArtistRoster();
+  const rosterTab = context.pages().find(page => page.url() === roster);
+  assert.ok(rosterTab);
+  assert.equal(original.url(), upload);
+  await session.openArtistRoster();
+  assert.equal(context.pages().length, 2);
+  await rosterTab.close();
+  redirectToLogin = true;
+  await session.openArtistRoster();
+  assert.equal(original.url(), upload);
+  assert.ok(context.pages().some(page => page.url() === login));
+  assert.deepEqual(requested, [rosterPath, new URL(upload).pathname, rosterPath, rosterPath]);
+});
+
 const rosterForm = `<meta charset="utf-8"><style>
   .arco-checkbox { display:inline-block; position:relative; padding:4px }
   .arco-checkbox > input[type="checkbox"] { position:absolute; width:0; height:0; opacity:0 }

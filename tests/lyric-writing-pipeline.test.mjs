@@ -96,6 +96,81 @@ test("人声统一经过初稿、优化评分、命名，分数低也只评审�
   assert.deepEqual(f.history.recent(f.engine), ["先前蓝本", "原曲甲"]);
 });
 
+test("作词格式不完整最多重试三次，第四次合格后才生成两个歌名", t => {
+  const f = setup(t, "无需参考任何蓝本。");
+  const input = f.input();
+  f.service.start(input);
+  const replies = [{ 歌词: initial }, { 风格描述: style }, { 风格描述: " ", 歌词: initial }];
+  const issues = ["LYRIC_DRAFT_STYLE_MISSING", "LYRIC_DRAFT_LYRICS_MISSING", "LYRIC_DRAFT_STYLE_MISSING"];
+  const operations = [];
+  for (const [index, reply] of replies.entries()) {
+    const request = f.service.claim(input.id);
+    operations.push(request.operationId);
+    const waiting = f.record(request, reply);
+    assert.equal(waiting.state, "ready");
+    assert.equal(waiting.reason, "LYRIC_GENERATION_FORMAT_RETRYING");
+    assert.equal(waiting.phase, "generate");
+    assert.deepEqual(waiting.versions, []);
+    assert.equal(waiting.requestLogs.at(-1).reason, issues[index]);
+  }
+  const restored = new LyricWritingService(f.repo, f.clock);
+  const fourth = restored.claim(input.id);
+  operations.push(fourth.operationId);
+  assert.equal(new Set(operations).size, 4);
+  assert.match(fourth.messages[1].content, /缺少有效的风格描述[\s\S]*最外层直接填写 "style"/u);
+  assert.equal(f.record(fourth, { 风格描述: style, 歌词: initial }, {}, restored).phase, "score");
+  assert.equal(f.record(restored.claim(input.id), { analysis: "保留", lyrics: optimized, score: 95 }, {}, restored).phase, "title");
+  const incomplete = f.record(restored.claim(input.id), { 歌名1: "骨笛过山" }, {}, restored);
+  assert.equal(incomplete.phase, "title");
+  assert.deepEqual(incomplete.versions, []);
+  const done = f.record(restored.claim(input.id), { 歌名2: "临窗系线" }, {}, restored);
+  assert.equal(done.state, "complete");
+  assert.deepEqual(done.versions.map(({ title, alternateTitle, style, lyrics }) => ({ title, alternateTitle, style, lyrics })),
+    [{ title: "骨笛过山", alternateTitle: "临窗系线", style, lyrics: optimized }]);
+});
+
+test("故事引擎的五段报告可以回收风格和歌词，再使用原有评分和取名流程", t => {
+  const template = "## 完整输出模板\n必须输出本次生成报告、风格描述、歌词与排练谱、Suno Prompt、文学校验报告。";
+  const f = setup(t, template);
+  const input = f.input();
+  f.service.start(input);
+  const generate = f.service.claim(input.id);
+  assert.match(generate.messages[0].content, /本系统消息规定返回格式/u);
+  assert.ok(generate.messages[1].content.startsWith(template));
+  assert.match(generate.messages[1].content, /本次回传格式[\s\S]*最外层直接填写 "style"/u);
+  const report = [
+    "========", "【本次生成报告】", "========", "简短叙事摘要",
+    "========", "【风格描述】", "========", style,
+    "========", "【歌词与排练谱】", "========", initial.trim(),
+    "========", "【Suno Prompt 技法指令追加版】", "========", "报告中的说明",
+    "========", "【文学校验报告】", "========", "校验完成",
+  ].join("\r\n");
+  const accepted = f.record(generate, { 完整输出: report });
+  assert.equal(accepted.phase, "score");
+  assert.equal(accepted.draft.style, style);
+  assert.equal(accepted.draft.lyrics, initial.trim());
+  f.record(f.service.claim(input.id), { analysis: "保留", lyrics: optimized, score: 95 });
+  const result = f.record(f.service.claim(input.id), { title: "旧针脚", alternateTitle: "红衣箱底" });
+  assert.equal(result.state, "complete");
+  assert.equal(result.versions[0].style, style);
+});
+
+test("结构化回包兼容明确的外层包装与中文模块，仍拒绝空字段和歧义报告", () => {
+  const data = { "【风格描述】": style, "歌词与排练谱": initial, referenceTitles: ["参考曲目"] };
+  const expected = { style, lyrics: initial };
+  for (const response of [data, { result: data }, { output: JSON.stringify(data) }]) {
+    const generation = readLyricGeneration(JSON.stringify(response), "vocal", 1);
+    assert.deepEqual(generation.draft, expected);
+    assert.deepEqual(generation.referenceTitles, ["参考曲目"]);
+  }
+  const report = ["【风格描述】", style, "【歌词】", initial].join("\n");
+  assert.deepEqual(readLyricGeneration(report, "vocal").draft, { style, lyrics: initial.trim() });
+  assert.equal(readLyricGeneration(report + "\n【歌词】\n其他内容", "auto"), null);
+  assert.equal(readLyricGeneration("【风格描述】\n_____\n【歌词】\n" + initial, "auto"), null);
+  assert.equal(readLyricGeneration(JSON.stringify({ ...data, "【风格描述】": "长".repeat(1001) }), "vocal"), null);
+  assert.equal(readLyricGeneration('{"report":"风格和歌词都已完成"}', "vocal"), null);
+});
+
 test("不同引擎共用文本配置时，各自使用选定的模板和蓝本历史，评分只接收本首初稿", t => {
   const f = setup(t, "苦情叙事。请选取一首真实歌曲作为蓝本。");
   const nextTemplateId = randomUUID();
@@ -198,7 +273,7 @@ test("无词回复兼容缺省类型和占位，带词回复仍必须提供有�
     assert.equal(readLyricGeneration(content, "vocal"), null);
   }
   assert.equal(readLyricGeneration(JSON.stringify({ title: "只有标题" }), "instrumental"), null);
-  assert.equal(readLyricGeneration(JSON.stringify({ style, lyrics: initial }), "instrumental"), null);
+  assert.deepEqual(readLyricGeneration(JSON.stringify({ style, lyrics: initial }), "instrumental").draft, { style });
   assert.equal(readLyricGeneration(JSON.stringify({ style, lyrics: initial })).draft.lyrics, initial);
   assert.equal(readLyricGeneration(JSON.stringify({ kind: "inspiration", style, lyrics: initial }), "auto").draft.lyrics, initial);
   assert.deepEqual(readLyricGeneration(JSON.stringify({ kind: "vocal", style }), "auto").draft, { style });
