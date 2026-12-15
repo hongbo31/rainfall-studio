@@ -1,6 +1,6 @@
 # Rainfall Studio 项目台账
 
-2026-12-15，发布 Windows preview.33。本地汽水详情编辑器入口回归通过，TypeScript 和 Build-Latest 隔离安装验证通过；代码已推送，GitHub Actions 正在生成差分更新并发布。[交接](../../handoff/2026-12-15-preview33-release.md)
+2026-12-15，发布 Windows preview.33。汽水详情编辑器入口回归、TypeScript 和 Build-Latest 隔离安装验证通过；GitHub Actions 发布成功，Latest 已切换，preview.32 → preview.33 差分包 2.36 MB。[交接](../../handoff/2026-12-15-preview33-release.md)
 
 2026-12-15，妙响工程文件清理更新为统计「新项目」和「未命名工程」并逐项确认删除。4 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-untitled-project-cleanup.md)
 

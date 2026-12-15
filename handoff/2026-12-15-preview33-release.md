@@ -27,7 +27,14 @@
 - 完整更新包 SHA-256 `77c780af6c50e09abaefc048479cb0a374d0ddbb3c706bbcc0e9919e847181f5`。本机缺少公开 preview.32 完整更新包，因此本机只生成了完整更新包；发布工作流会下载 GitHub 已发布且校验过的 preview.32 基线后再生成差分包。
 - TypeScript 检查通过；本次新增的汽水详情编辑器入口回归用例单独通过。汽水页面完整测试未完成，运行期间存在并行测试进程，部分旧页面交互用例超过 25 秒测试时限，不计为通过。
 
-GitHub Actions 发布任务已由推送触发，运行链接为 <https://github.com/hongbo31/rainfall-studio/actions/runs/49481787765>。Release 资产、Latest 下载索引和发布状态待任务完成后补录。真实官网页面和可见客户端按钮未做验收。
+GitHub Actions 发布任务 [49481787765](https://github.com/hongbo31/rainfall-studio/actions/runs/49481787765) 成功。Release [v0.12.0-preview.33](https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.33) 已公开并设为 Latest，非草稿，共 10 个资产。更新索引经 GitHub 下载验证，基线 `0.12.0-preview.32`、目标 `0.12.0-preview.33`，与上传包及 `RELEASES` 一致；各 SHA-256 sidecar 和 GitHub 资产摘要一致。
+
+- Windows 安装程序 `RainfallStudio-0.12.0-preview.33-36d6e8f25929-win-x64-Setup.exe`，563,486,208 字节，SHA-256 `16acc31f8b500144c259607575a7e06e2bf44ffff99239ad180a543106d6de4a`。
+- 客户端差分包 `RainfallStudioClient-0.12.0-preview33-delta.nupkg`，2,364,080 字节，SHA-256 `11c1822087b2e98f23a5ff9c47626d2aff9028ecc70b6e8ffffb40b00d1f0e9e`。
+- 完整更新包 `RainfallStudioClient-0.12.0-preview33-full.nupkg`，564,720,570 字节，SHA-256 `b10d37190d6e5181f86e200eff982170a13d6da6ed691e1cd032fa92a2fda9a8`。
+- 更新索引 `rainfall-update-delta.json`，SHA-256 `6279adc5edcf812887100cdfe11037cd1792f7b5f626fad26f18f43d6c33788b`。
+
+本机完整汽水测试文件运行统计 105 项中通过 97 项、失败 7 项、取消 1 项；期间另一个进程也在运行同一测试文件，失败用例包含超时，未据此判定汽水功能回归。新增编辑器入口回归用例单独通过，TypeScript 检查与 Build-Latest Windows 隔离包验证通过。真实官网页面和可见客户端按钮未做验收，不能声称本机已点击检查更新。
 
 ## 回退
 
