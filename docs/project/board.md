@@ -1,6 +1,6 @@
 # Rainfall Studio 项目台账
 
-2026-12-15，发布 Windows preview.34。包含苏诺原 WAV 中断恢复与页面步骤诊断、妙响工程按官方项目 ID 清理。定向回归及 Build-Latest 本机隔离安装验证通过；完整计划工作流测试未全绿，GitHub Release 待推送触发。[交接](../../handoff/2026-12-15-preview34-release.md)
+2026-12-15，Windows preview.34 已发布为 GitHub Latest。苏诺原 WAV 中断恢复、下载步骤诊断及妙响工程按官方项目 ID 清理已纳入；差分更新包 2.31 MB，Release 10 项资产已核验。另有性能回归 workflow 因测试夹具缺少 workflow connections 失败，详见交接。[交接](../../handoff/2026-12-15-preview34-release.md)
 
 2026-12-15，修复妙响工程清理误取整表和漏读官网项目 ID。真实页面确认请求已核对并拦截写入，6 项回归及后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-project-cleanup-live-debug.md)
 

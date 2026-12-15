@@ -27,7 +27,17 @@ TypeScript、苏诺原 WAV 恢复 18 项测试及妙响工程清理 2 项测试�
 - 本机安装程序：[RainfallStudio-0.12.0-preview.34-156fcfc6e2ad-win-x64-Setup.exe](E:/WYX/wyx/rainfall-studio-build/release-preview34-20261215/out-local/RainfallStudio-0.12.0-preview.34-156fcfc6e2ad-win-x64-Setup.exe)，SHA-256 `9aeb65bf636229288d6b7b6640c290b483c313db8a00cfb6add36cc95d036e87`。
 - 本机完整更新包 SHA-256 `25dffc722155489e7aa5adbcd5ea1bc69f6def2ae29163527e6d2592b869630c`。
 
-GitHub Actions 与 Release 资产校验结果在推送后补录。未在可见客户端实际点击检查更新，真实官网写入未执行。
+源码已推送到 `main`，发布提交为 `0c5c9b5b19ee9407df9f5c8948cedf396e06e673`。GitHub Actions 发布工作流 `49515929485` 成功，Release 已公开并设为 Latest。Windows CI 构建核对安装程序载荷 3,565 个文件及 SQLite、PowerShell 7、FFmpeg/FFprobe、Sharp、Chromium、Android APK，并验证 preview.33 → preview.34 差分更新包为 2,309,692 字节。Release 有 10 项资产，安装包、完整更新包、差分包及校验文件均已上传。
+
+- [GitHub Release v0.12.0-preview.34](https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.34)，`draft=false`、`prerelease=false`，`/releases/latest` 返回本版本。
+- Windows 安装程序：[RainfallStudio-0.12.0-preview.34-0c5c9b5b19ee-win-x64-Setup.exe](https://github.com/hongbo31/rainfall-studio/releases/download/v0.12.0-preview.34/RainfallStudio-0.12.0-preview.34-0c5c9b5b19ee-win-x64-Setup.exe)，SHA-256 `398dd9dbb517f8a8f8835cb97d3ddec930c16a759aae35f2f35902383e07ce45`。
+- 完整更新包 SHA-256 `bdcd165cf75e958ce27cd7f1e751d044f455bd3e930c130287e450caa77a9b49`。
+- 差分更新包 SHA-256 `3aaecfb41e735bf5600cbdb3663881b3f889e28081606296020db2dfd5ec2ef1`，大小约 2.20 MiB。
+- `rainfall-update-delta.json` SHA-256 `7fdc68b822116d9d1b848a3944f453ad7e33f4a27083c95a43dee8e8fc5def4c`，`RELEASES` SHA-256 `ff4c161ab6cea11e032934bf0f7df12480d6ea0025b8c9638211f98e6dcf6422`。
+
+单独触发的性能回归 workflow `49515929843` 未通过。首个 `fanqie-download-worker` 用例在 `CenterStore.validate` 因 fixture 缺少 workflow connections 报 `WORKFLOW_CONNECTIONS_REQUIRED`，其后步骤被跳过；它不是 preview.34 发布 workflow 的门槛。此问题已记录为后续测试夹具修复项，不影响本次 Windows 包和更新清单的构建校验。
+
+已完成本机 TypeScript、苏诺 18 项、妙响 2 项定向验证以及本机隔离安装包验证。计划工作流测试仍有 33 项未通过，不能视作全量回归通过。未在可见客户端实际点击检查更新，未更改桌面入口、数据根或执行真实官网写入。用户可在客户端「配置中心 → 客户端更新」点击「检查更新」。
 
 ## 回退
 

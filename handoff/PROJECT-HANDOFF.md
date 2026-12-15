@@ -2,7 +2,7 @@
 
 ## Windows preview.34 发布（2026-12-15）
 
-本地最新代码包含苏诺原 WAV 接续下载与执行诊断、妙响工程清理按官方项目 ID 核验。`0.12.0-preview.34` 本机 Build-Latest 隔离安装验证通过，等待推送后由 GitHub Actions 生成公开基线差分并发布；结果见[发布记录](2026-12-15-preview34-release.md)。
+本地最新代码包含苏诺原 WAV 接续下载与执行诊断、妙响工程清理按官方项目 ID 核验。`v0.12.0-preview.34` 已推送到 `main` 并发布为 GitHub Latest，preview.33 → preview.34 差分更新包已通过 Actions 校验；结果见[发布记录](2026-12-15-preview34-release.md)。
 
 ## 妙响工程清理官网验证（2026-12-15）
 
