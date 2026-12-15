@@ -30,6 +30,7 @@ function AccountDetails({ account, artists, status, onStatus }: {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [identityArtist, setIdentityArtist] = useState("");
+  const [accountName, setAccountName] = useState<string>();
   const [loginCredentialsOpen, setLoginCredentialsOpen] = useState(false);
   const [miguIdentity, setMiguIdentity] = useState<MiguCreatorIdentity | null>();
   const credentialsButton = useRef<HTMLButtonElement>(null);
@@ -38,6 +39,7 @@ function AccountDetails({ account, artists, status, onStatus }: {
   const migu = account.provider === "migu";
   const qishui = account.provider === "qishui";
   const netease = account.provider === "netease";
+  const tianyin = account.provider === "netease_tianyin";
   const production = data.mode === "production";
   const miguProduction = migu && production && !runtime.offlineAcceptance;
   const supportedTargets = platformTargets.filter((target) => accountSupportsTarget(account.provider, target));
@@ -63,6 +65,11 @@ function AccountDetails({ account, artists, status, onStatus }: {
       const next = await call("accountSession.open", scoped, { refreshSnapshot: false });
       onStatus(next);
     });
+  const rename = () => act(async () => {
+    await call("account.save", { id: account.id, provider: account.provider,
+      dailyLimit: account.dailyLimit, name: accountName?.trim() }, { refreshSnapshot: true });
+    setAccountName(undefined);
+  }, "账号备注已更新");
   const checkPublishingSession = () => act(async () => {
     setMiguIdentity(undefined);
     try {
@@ -114,11 +121,13 @@ function AccountDetails({ account, artists, status, onStatus }: {
           <button
             type="button"
             className="primary"
-            disabled={!production || busy}
+            disabled={!production || busy || (tianyin && runtime.offlineAcceptance)}
             onClick={() => void open()}
           >
-            打开专属登录窗口
+            {tianyin ? "打开网易天音" : "打开专属登录窗口"}
           </button>
+          {(netease || tianyin) &&
+            <button type="button" disabled={busy} onClick={() => setAccountName(account.name)}>编辑账号备注</button>}
           {miguProduction && <button type="button" ref={credentialsButton} aria-haspopup="dialog" disabled={busy}
             onClick={() => setLoginCredentialsOpen(true)}>账号密码</button>}
           {fanqie && (
@@ -130,9 +139,18 @@ function AccountDetails({ account, artists, status, onStatus }: {
               同步官网资料
             </button>
           )}
-          {(qishui || migu || netease) && <button type="button" disabled={!production || busy}
-            onClick={() => void checkPublishingSession()}>{netease ? "刷新登录状态" : "核对发布后台"}</button>}
+          {(qishui || migu || netease || tianyin) && <button type="button" disabled={!production || busy}
+            onClick={() => void checkPublishingSession()}>{netease || tianyin ? "刷新登录状态" : "核对发布后台"}</button>}
         </div>
+        {(netease || tianyin) && accountName !== undefined && <form className="account-rename" onSubmit={event => {
+          event.preventDefault();
+          if (accountName.trim()) void rename();
+        }}>
+          <label>账号备注<input value={accountName} required maxLength={100}
+            onChange={event => setAccountName(event.target.value)} /></label>
+          <button type="submit" disabled={busy || !accountName.trim()}>保存备注</button>
+          <button type="button" disabled={busy} onClick={() => setAccountName(undefined)}>取消</button>
+        </form>}
         {miguProduction && loginCredentialsOpen && <MiguLoginCredentials accountId={account.id} accountName={account.name}
           onClose={() => {
             setLoginCredentialsOpen(false);
@@ -378,11 +396,11 @@ export default function PlatformAccounts({
         </section>
         <div className="platform-account-content">
           {selected && <React.Fragment key={data.mode + ":" + selected.id}>
-            <AccountDetails account={selected} artists={accountArtists} status={production ? sessions[selected.id] : undefined}
+            <AccountDetails key={selected.id} account={selected} artists={accountArtists} status={production ? sessions[selected.id] : undefined}
               onStatus={status => setSession(selected.id, status)} />
             {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> :
               selected.provider === "qishui"
-                ? <QishuiStudioSettings accountId={selected.id} /> : !["miaoxiang", "suno_cn", "yourmusic", "doubao_web"].includes(selected.provider) && (
+                ? <QishuiStudioSettings accountId={selected.id} /> : !["miaoxiang", "suno_cn", "yourmusic", "doubao_web", "netease_tianyin"].includes(selected.provider) && (
               <LocalArtistCreator account={selected} artists={accountArtists} unassigned={unassignedArtists} />
             )}
           </React.Fragment>}
@@ -393,7 +411,7 @@ export default function PlatformAccounts({
           if (event.key === "Escape" && !saving) setDeleting(undefined);
         }}>
           <h2>删除平台账号</h2>
-          <p>删除「{deleting.name}」？{!["migu", "yourmusic", "miaoxiang", "doubao_web"].includes(deleting.provider) &&
+          <p>删除「{deleting.name}」？{!["migu", "yourmusic", "miaoxiang", "doubao_web", "netease_tianyin"].includes(deleting.provider) &&
             (usesLocalStyleTemplates(deleting.provider) ? "关联风格模板将转为未关联。" : "关联艺人将转为未关联。")}</p>
           {error && <p role="alert">{error}</p>}
           <div className="plan-editor-footer">

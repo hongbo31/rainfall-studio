@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { PlanCenterItem, PlanCenterPlan, PlanCenterRun } from "../shared/plan-center";
 import type { DoubaoPhase } from "../shared/doubao-lyrics";
-import { workflowLyricComposition } from "../shared/plan-workflow-fields";
+import { planLyricPromptEngine, workflowLyricComposition } from "../shared/plan-workflow-fields";
 import { DoubaoLyrics } from "./doubao-lyrics";
 import type { Studio } from "./studio";
 import type { Repository } from "./database";
 import { CenterStore } from "./plan-center/storage";
 
 export function doubaoPlanEngine(plan: PlanCenterPlan) {
-  return plan.workflow?.qishuiStudioSnapshot?.prompt ?? plan.workflowSnapshot?.miguCreation?.prompt ?? plan.workflowSnapshot?.template;
+  return planLyricPromptEngine(plan);
 }
 export function doubaoPlanIssue(repo: Repository, plan: PlanCenterPlan) {
   const options = plan.workflow?.doubaoLyrics;

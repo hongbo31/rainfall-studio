@@ -33,7 +33,7 @@ const { outputFiles } = await build({
     export { createPlanFanqiePublisher } from './src/main/fanqie/plan-publisher';
     export { readWorkflowPublication, recordWorkflowQishuiSubmission, syncWorkflowPublications, workflowQishuiScope } from './src/core/plan-workflow-publication';
     export { resolveFanqieWork } from './src/core/fanqie-work';
-    export { tickPlanLyrics } from './src/core/plan-workflow';
+    export { tickPlanLyrics, workflowCreationDraft } from './src/core/plan-workflow';
     export { callPublicationTasks, tickPublicationTasks } from './src/core/publication-task-integration';
     export { coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox } from './src/core/cover-inbox';
   ` },
@@ -46,23 +46,28 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
 const { Repository, PlanWorkflowGraphSchema, PlanCenterService, LyricWritingService, saveAccountLocalArtist, ProviderTextAdapter, saveGenerationConfig, executePlanCenter,
   tickPlanCenter, planPuleAction, createPlanPuleRunner, preparePlanDownloads, setDownloadDirectory,
   CenterStore, planFanqieAction, planFanqieJobs, createPlanFanqiePublisher, readWorkflowPublication, recordWorkflowQishuiSubmission,
-  syncWorkflowPublications, workflowQishuiScope, resolveFanqieWork, tickPlanLyrics, callPublicationTasks, tickPublicationTasks,
+  syncWorkflowPublications, workflowQishuiScope, resolveFanqieWork, tickPlanLyrics, workflowCreationDraft, callPublicationTasks, tickPublicationTasks,
   coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox, planQishuiStudioAction, saveQishuiStudioSettings,
   listQishuiStyles, saveQishuiStyle, listQishuiStudioGeneratedCandidates, readQishuiStudioRun, recordQishuiStudioCheckpoint,
   qishuiStudioLinkedProjectIds, recordQishuiReleaseFailure, listQishuiReleaseFailures, TianyinLyrics, tianyinPlanIssue, planStageStatus } = compiled.exports;
 
-test("Tianyin work can be claimed only with the saved Netease account", t => {
+test("Tianyin work uses dedicated accounts and keeps legacy plan jobs scoped", t => {
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
-  const accounts = ["netease", "netease", "fanqie"].map(provider =>
+  const accounts = ["netease_tianyin", "netease_tianyin", "fanqie", "netease"].map(provider =>
     repo.save("accounts", { id: randomUUID(), provider, name: "测试账号" }).id);
-  const [first, second, invalid] = accounts;
+  const [first, second, invalid, oldNetease] = accounts;
   const jobs = new TianyinLyrics(repo);
   const input = { writer: "测试词人", prompt: "测试主题", title: "歌名一", alternateTitle: "歌名二", style: "测试风格" };
-  const plan = accountId => ({ workflow: { tianyinLyrics: { ...input, accountId } } });
+  const plan = accountId => ({ workflow: { tianyinLyrics: { writer: input.writer, prompt: input.prompt, accountId } } });
   assert.equal(tianyinPlanIssue(repo, plan(first)), undefined);
   assert.equal(tianyinPlanIssue(repo, plan(invalid)), "TIANYIN_ACCOUNT_REQUIRED");
   assert.throws(() => jobs.start(input), /TIANYIN_ACCOUNT_REQUIRED/);
+  assert.throws(() => jobs.start({ ...input, accountId: oldNetease }), /TIANYIN_ACCOUNT_REQUIRED/);
+  assert.equal(tianyinPlanIssue(repo, plan(oldNetease)), undefined);
+  const oldJob = jobs.start({ ...input, accountId: oldNetease },
+    { runId: randomUUID(), itemId: randomUUID(), attemptId: randomUUID() });
+  assert.equal(jobs.next(oldJob.requestId).accountId, oldNetease);
   const a = jobs.start({ ...input, accountId: first });
   const b = jobs.start({ ...input, accountId: second });
   assert.throws(() => jobs.start({ ...input, accountId: second, requestId: a.requestId }), /TIANYIN_REQUEST_CONFLICT/);
@@ -136,7 +141,7 @@ function updateArtist(x) {
 }
 
 function qishuiFixture(x, withLyrics = false, songType = "instrumental", promptOverride, studioFields = {}, configureStyles, publish = false,
-  qishuiRelease) {
+  qishuiRelease, lyricWorkflow) {
   const accountId = randomUUID(), promptTemplateId = randomUUID();
   x.repo.save("accounts", { id: accountId, name: "汽水账号", provider: "qishui" });
   x.repo.save("promptTemplates", { id: promptTemplateId, name: "汽水音乐提示词", revision: 1, content: "舒缓合成器与留白" });
@@ -156,6 +161,7 @@ function qishuiFixture(x, withLyrics = false, songType = "instrumental", promptO
     ...draft, artistId: "", ...(withLyrics && { routing }), music: { route: "manual" },
     outputs: { lyrics: withLyrics, cover: false, music: true },
     workflow: { accountId, platform: "qishui", graph: { nodes, edges },
+      ...lyricWorkflow,
       ...(publish ? { publications: [{ platform: "qishui", accountId }] } : {}),
       ...(qishuiRelease ? { qishuiRelease } : {}),
       qishuiStudio: { creationMode: withLyrics ? "professional" : "inspiration",
@@ -169,6 +175,28 @@ function qishuiFixture(x, withLyrics = false, songType = "instrumental", promptO
   return { plan, run, settings, action };
 }
 
+test("Tianyin rejects new publishing-account bindings while allowing a saved legacy plan to be edited", t => {
+  const x = fixture(t, { archive: false });
+  const dedicated = x.repo.save("accounts", { id: randomUUID(), provider: "netease_tianyin", name: "天音账号" });
+  const publishing = x.repo.save("accounts", { id: randomUUID(), provider: "netease", name: "网易云音乐账号" });
+  const graph = { nodes: ["tianyin_lyrics", "music:qishui_studio"],
+    edges: [{ from: "tianyin_lyrics", to: "music:qishui_studio" }] };
+  const options = { writer: "云疏月", prompt: "给老街写一首歌", accountId: publishing.id };
+  const saveFixture = (accountId) => qishuiFixture(x, true, "instrumental", undefined, {}, undefined, false, undefined, {
+    graph, tianyinLyrics: { ...options, accountId },
+  });
+  assert.throws(() => saveFixture(publishing.id), /TIANYIN_ACCOUNT_REQUIRED/);
+  const { plan, run } = saveFixture(dedicated.id);
+  const store = new CenterStore(x.repo);
+  const legacy = { ...plan, workflow: { ...plan.workflow, tianyinLyrics: options } };
+  store.put("plan", legacy);
+  const edited = x.rpc("save", { expectedRevision: plan.revision, plan: {
+    ...legacy, title: "保留旧绑定", workflow: { ...legacy.workflow, tianyinLyrics: { ...options, prompt: "新文案" } },
+  } });
+  assert.equal(edited.workflow.tianyinLyrics.accountId, publishing.id);
+  assert.equal(store.get("run", run.id).snapshot.workflow.tianyinLyrics.accountId, dedicated.id);
+});
+
 test("Qishui graph schema keeps legacy lyric connections readable", () => {
   const legacyGraph = { nodes: ["lyrics", "music:qishui_studio"],
     edges: [{ from: "lyrics", to: "music:qishui_studio" }] };
@@ -177,6 +205,75 @@ test("Qishui graph schema keeps legacy lyric connections readable", () => {
     edges: [{ from: "tianyin_lyrics", to: "music:qishui_studio" }] };
   assert.equal(PlanWorkflowGraphSchema.safeParse(tianyinGraph).success, true);
 });
+
+for (const source of ["legacy", "engine", "upstream", "custom", "mixed"]) {
+  test(`Tianyin resolves ${source} prompt and advances only after its own lyric result`, t => {
+    const x = fixture(t, { archive: false });
+    const accountId = x.repo.save("accounts", { id: randomUUID(), provider: "netease_tianyin", name: "天音账号" }).id;
+    const tianyin = new TianyinLyrics(x.repo);
+    x.studio.tianyinLyricsService = () => tianyin;
+    const hasUpstream = ["upstream", "custom", "mixed"].includes(source);
+    const graph = {
+      nodes: [...(hasUpstream ? ["lyrics"] : []), "tianyin_lyrics", "music:qishui_studio"],
+      edges: [...(hasUpstream ? [{ from: "lyrics", to: "tianyin_lyrics" }] : []),
+        { from: "tianyin_lyrics", to: "music:qishui_studio" }],
+    };
+    const promptSource = source === "upstream" ? { kind: source, field: "style" } : { kind: source === "mixed" ? "custom" : source };
+    const mappings = source === "mixed" ? { inputs: { title: "title", alternateTitle: "lyrics.alternateTitle", style: "lyrics.style" } } : {};
+    const { run, action } = qishuiFixture(x, true, "instrumental", undefined, mappings, undefined, false, undefined, {
+      graph, tianyinLyrics: { accountId, writer: "云疏月",
+        prompt: source === "upstream" || source === "engine" ? "" : "自定义测试文案",
+        ...(source !== "legacy" ? { promptSource } : {}) },
+    });
+    const item = x.center.list().items.find(item => item.runId === run.id);
+    assert.deepEqual(action("Jobs"), []);
+    tickPlanCenter(x.studio);
+    assert.deepEqual(action("Jobs"), []);
+    if (source === "upstream" || source === "mixed") {
+      assert.equal(tianyin.ready().length, 0);
+      const [{ id }] = x.lyrics.ready();
+      tickPlanCenter(x.studio);
+      assert.deepEqual(x.lyrics.ready().map(job => job.id), [id]);
+      const draft = x.lyrics.claim(id);
+      recordLyricReply(x.lyrics, draft, { style: "本轮上游返回的曲风" });
+      const naming = x.lyrics.claim(id);
+      recordLyricReply(x.lyrics, naming, { title: "测试歌名甲", alternateTitle: "测试歌名乙" });
+      tickPlanCenter(x.studio);
+    } else assert.equal(x.lyrics.ready().length, 0);
+    const [{ requestId }] = tianyin.ready();
+    const job = tianyin.next(requestId);
+    assert.equal(job.accountId, accountId);
+    assert.equal(job.prompt, source === "engine" ? "舒缓合成器与留白"
+      : source === "upstream" ? "本轮上游返回的曲风" : "自定义测试文案");
+    assert.equal(x.center.next({ runId: run.id, itemId: item.id }).stage, "lyric_write");
+    tickPlanCenter(x.studio);
+    assert.equal(tianyin.ready().length, 1);
+    tianyin.answer(requestId, "这是网易天音返回的测试歌词", job.turnId, "问归途");
+    tickPlanCenter(x.studio);
+    assert.equal(x.center.next({ runId: run.id, itemId: item.id }).stage, "music_submit");
+    const material = x.center.list().items.find(row => row.id === item.id).material;
+    assert.equal(material.title, "问归途");
+    assert.equal(material.tianyinLyrics, "这是网易天音返回的测试歌词");
+    assert.equal(material.style, "中国风 国风 古韵");
+    if (source === "upstream" || source === "mixed") assert.equal(material.nodeOutputs?.lyrics.style, "本轮上游返回的曲风");
+    if (source === "mixed") {
+      const [{ input }] = action("Jobs");
+      assert.equal(input.titleA, "问归途");
+      assert.equal(input.titleB, "测试歌名乙");
+      assert.equal(input.style, "本轮上游返回的曲风");
+      for (const provider of ["suno_cn", "yourmusic"]) {
+        const draft = workflowCreationDraft({ snapshot: { ...run.snapshot, songType: "vocal",
+          workflow: { ...run.snapshot.workflow, browserMusic: { provider, creationMode: "custom",
+            inputs: { ...mappings.inputs, lyrics: "lyrics" } } } } },
+          { ...item, material: { ...material, lyrics: material.tianyinLyrics } });
+        assert.equal(draft.title, "问归途");
+        assert.equal(draft.alternateTitle, "测试歌名乙");
+        assert.equal(draft.style, "本轮上游返回的曲风");
+        assert.equal(draft.lyrics, "这是网易天音返回的测试歌词");
+      }
+    }
+  });
+}
 
 test("Qishui plans with old authorization settings can start without edits", t => {
   const x = fixture(t, { configure: false, archive: false });

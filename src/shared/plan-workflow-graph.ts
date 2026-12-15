@@ -13,6 +13,25 @@ const edge = z.strictObject({ from: nodeId, to: nodeId });
 const coordinate = z.number().int().min(0).max(2000);
 type Edge = z.infer<typeof edge>;
 
+export function workflowAncestors(graph: { edges: readonly Edge[] } | undefined, nodeId: string) {
+  const visited = new Set([nodeId]);
+  const ancestors: string[] = [];
+  let node = nodeId;
+  while (graph) {
+    const upstream = graph.edges.find(link => link.to === node)?.from;
+    if (!upstream || visited.has(upstream)) break;
+    ancestors.push(upstream);
+    visited.add(upstream);
+    node = upstream;
+  }
+  return ancestors;
+}
+
+export function tianyinLyricUpstream(graph?: { edges: readonly Edge[] }) {
+  const source = graph?.edges.find(link => link.to === tianyinLyricsNode)?.from;
+  return source === "lyrics" || source?.startsWith("text:") ? source : undefined;
+}
+
 function nodeKind(id: string) {
   if (id === "lyrics" || id === doubaoLyricsNode || id === tianyinLyricsNode) return "lyrics";
   return id.split(":", 1)[0];
@@ -25,7 +44,8 @@ function isWorkflowEdgeCompatible(edges: readonly Edge[], from: string, to: stri
   // 文本模型取提示词交给作词节点（网易天音 / 豆包作词），或者直接交给创作、生成节点。
   if (start === "text") return outgoing.length === 0 && (end === "lyrics" || end === "creation" || end === "music");
   // 作词节点把歌词交给创作中心或声音生成节点。
-  if (start === "lyrics") return outgoing.length === 0 && (end === "creation" || end === "music");
+  if (start === "lyrics") return outgoing.length === 0 && (end === "creation" || end === "music" ||
+    (from === "lyrics" && to === tianyinLyricsNode));
   if (start === "creation") return end === "music" ? outgoing.length === 0 : end === "publish" &&
     outgoing.every(link => nodeKind(link.to) === "publish");
   return start === "music" && end === "publish";
@@ -69,9 +89,13 @@ export const PlanWorkflowGraphSchema = z.strictObject({
     // legacy `lyrics` graphs readable after lyric nodes gained their own kind.
     const upstreamNodes = graph.nodes.filter(id => ["text", "lyrics"].includes(nodeKind(id)));
     const publicationNodes = graph.nodes.filter(id => nodeKind(id) === "publish");
-    if (upstreamNodes.length > 1 || publicationNodes.length > 1 || graph.nodes.length > 3) return false;
+    const tianyinSource = nodes.has(tianyinLyricsNode) ? tianyinLyricUpstream(graph) : undefined;
+    if (tianyinSource && !nodes.has(tianyinSource)) return false;
+    const musicSources = upstreamNodes.filter(id => id !== tianyinSource);
+    if (musicSources.length > 1 || publicationNodes.length > 1) return false;
     const expected: Edge[] = [];
-    if (upstreamNodes[0]) expected.push({ from: upstreamNodes[0], to: qishuiStudioNode });
+    if (tianyinSource) expected.push({ from: tianyinSource, to: tianyinLyricsNode });
+    if (musicSources[0]) expected.push({ from: musicSources[0], to: qishuiStudioNode });
     if (publicationNodes[0]) expected.push({ from: qishuiStudioNode, to: publicationNodes[0] });
     return graph.nodes.length === expected.length + 1 && graph.edges.length === expected.length &&
       expected.every(link => graph.edges.some(edge => edge.from === link.from && edge.to === link.to));
@@ -79,8 +103,9 @@ export const PlanWorkflowGraphSchema = z.strictObject({
   const kinds = graph.nodes.map(nodeKind);
   const count = (kind: string) => kinds.filter(item => item === kind).length;
   if (nodes.size !== graph.nodes.length || graph.edges.length !== nodes.size - 1 ||
-    count("text") > 1 || count("lyrics") > 1 || count("music") > 1 ||
+    count("text") > 1 || count("lyrics") > (tianyinLyricUpstream(graph) === "lyrics" ? 2 : 1) || count("music") > 1 ||
     (!kinds.includes("creation") && !kinds.includes("music"))) return false;
+  if (nodes.has(tianyinLyricsNode) && count("text") + count("lyrics") > 2) return false;
   // Keep previously saved unavailable-node drafts readable. Save and execution validate their platform support.
   const accepted: Edge[] = [];
   for (const link of graph.edges) {

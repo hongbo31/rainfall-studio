@@ -1,3 +1,4 @@
+import { tianyinNeedsUpstream } from "../shared/plan-workflow-fields";
 import { randomUUID } from "node:crypto";
 import { CreationTaskDraftSchema } from "../shared/generation-config";
 import { artistProfileSchema, artistSongType, secondSingerSchema } from "../shared/local-artist";
@@ -9,7 +10,7 @@ import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPla
 import { freezeQishuiStudioPlan, qishuiStudioPlanIssue } from "./plan-qishui-studio";
 import { doubaoPlanIssue, doubaoPlanMaterial, tickDoubaoPlanLyrics } from "./plan-doubao-lyrics";
 import { tickTianyinPlanLyrics, tianyinPlanIssue, tianyinPlanMaterial } from "./plan-tianyin-lyrics";
-import { withoutWorkflowLyrics, workflowBrowserMusic, workflowLyricComposition, workflowPuleInputsComplete } from "../shared/plan-workflow-fields";
+import { withoutWorkflowLyrics, workflowBrowserMusic, workflowLyricComposition, workflowOutputText, workflowPuleInputsComplete, workflowSourceIsLyrics } from "../shared/plan-workflow-fields";
 import { puleCustomLyricsLimit } from "../shared/plan-pule";
 import { cleanPuleGeneratedText, puleContentRejected, puleSongFields } from "../shared/pule-browser";
 import { z } from "zod";
@@ -39,7 +40,7 @@ export function planMusicUsesLyricInput(run: PlanCenterRun, item: PlanCenterItem
   if (run.snapshot.songType === "instrumental") return false;
   const music = workflowBrowserMusic(run.snapshot.workflow);
   if (music?.provider === "suno_cn" && music.creationMode === "text")
-    return (music.inputs.style ?? music.inputs.inspiration) === "lyrics";
+    return workflowSourceIsLyrics(music.inputs.style ?? music.inputs.inspiration);
   return !!music || item.material?.source === "workflow" || !!run.snapshot.creationDraft;
 }
 
@@ -308,7 +309,8 @@ export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source
   const graph = plan.workflow.graph;
   if (graph?.nodes.some(id => !workflowNodesCatalog.some(node => node.id === id && node.available))) return "WORKFLOW_NODE_UNAVAILABLE";
   const textProvider = workflowProvider(graph, "text"), musicProvider = workflowProvider(graph, "music");
-  if (textProvider && plan.routeSnapshot?.text.providerId !== textProvider) return "WORKFLOW_TEXT_PROVIDER_REQUIRED";
+  if (textProvider && (!plan.workflow.tianyinLyrics || tianyinNeedsUpstream(plan.workflow)) &&
+      plan.routeSnapshot?.text.providerId !== textProvider) return "WORKFLOW_TEXT_PROVIDER_REQUIRED";
   if (musicProvider && plan.routeSnapshot?.music.providerId !== musicProvider) return "WORKFLOW_MUSIC_PROVIDER_REQUIRED";
   const textId = plan.routeSnapshot?.text.profileId;
   if (plan.workflow.graph && textId && !repo.maybe('settings', 'api-profile:' + textId)?.textPricing)
@@ -344,7 +346,7 @@ export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: s
   if (plan.workflow?.tianyinLyrics) {
     const material = tianyinPlanMaterial(repo, attemptId, jobId, plan);
     const music = workflowBrowserMusic(plan.workflow);
-    if (music && material.lyrics) mappedMusicDraft(plan, music.inputs, material, music.creationMode !== "text");
+    if (music) mappedMusicDraft(plan, music.inputs, material, music.creationMode !== "text");
     return material;
   }
   if (plan.workflow?.doubaoLyrics) {
@@ -407,15 +409,16 @@ function mappedMusicDraft(plan: PlanCenterPlan, inputs: NonNullable<ReturnType<t
     : { ...inputs, style: inputs.style ?? inputs.inspiration };
   if (!workflowPuleInputsComplete(effectiveInputs, instrumental, requireLyrics))
     throw Error(plan.workflow?.pule ? "WORKFLOW_PULE_INPUTS_REQUIRED" : "WORKFLOW_MUSIC_INPUTS_REQUIRED");
-  const fields = { title: material.title, alternateTitle: material.alternateTitle, style: material.musicPrompt, lyrics: material.lyrics };
+  const fields = { ...material, style: material.musicPrompt ?? material.style };
+  const from = (key?: string) => workflowOutputText(fields, key);
   const preserveStyle = !!plan.workflow?.doubaoLyrics || !!plan.workflow?.tianyinLyrics || material.lyricPipelineVersion === 1;
   const schema = preserveStyle ? originalStyleDraft : structuredLyrics ? puleDraftSchema : legacyPuleDraftSchema;
   const draft = schema.safeParse({
-    title: fields[effectiveInputs.title!],
-    ...(effectiveInputs.alternateTitle ? { alternateTitle: fields[effectiveInputs.alternateTitle] } : {}),
+    title: from(effectiveInputs.title),
+    ...(effectiveInputs.alternateTitle ? { alternateTitle: from(effectiveInputs.alternateTitle) } : {}),
     // Text mode sends the selected inspiration separately from the music style.
-    style: preserveStyle && !requireLyrics ? fields.style : fields[effectiveInputs.style!],
-    lyrics: instrumental || !requireLyrics ? "" : fields[effectiveInputs.lyrics!],
+    style: preserveStyle && !requireLyrics ? fields.style : from(effectiveInputs.style),
+    lyrics: instrumental || !requireLyrics ? "" : from(effectiveInputs.lyrics),
   });
   if (!draft.success || requireLyrics && !instrumental && !draft.data.lyrics.trim())
     throw Error(plan.workflow?.pule ? "WORKFLOW_PULE_INPUT_VALUE_INVALID" : "WORKFLOW_MUSIC_INPUT_VALUE_INVALID");
@@ -476,6 +479,33 @@ const invalidLyricResults = new Set([
   "WORKFLOW_MUSIC_INPUT_VALUE_INVALID", "WORKFLOW_PULE_INPUT_VALUE_INVALID",
 ]);
 
+function startPlanLyricJob(s: Studio, run: PlanCenterRun, attemptId: string,
+  retrySource?: { jobId: string; attemptId: string }, compositionGuidance?: string) {
+  const workflow = run.snapshot.workflow!;
+  const { artistSnapshot, workflowSnapshot, routeSnapshot } = run.snapshot;
+  const qishui = workflow.qishuiStudioSnapshot;
+  if ((!qishui && (!workflowSnapshot || (!workflowSnapshot.miguCreation && !artistSnapshot))) ||
+      !routeSnapshot?.text.profileId || !routeSnapshot.text.profileRevision)
+    throw Error("LYRIC_PLAN_SNAPSHOT_INCOMPLETE");
+  const text = routeSnapshot!.text;
+  const lyricService = s.lyricWritingService();
+  const input = {
+    id: randomUUID(), mode: workflow.mode,
+    inspiration: workflow.inspiration || run.snapshot.theme || run.snapshot.storyContext?.storyBeat || "",
+    compositionKind: run.snapshot.songType !== "instrumental" && workflow.tianyinLyrics?.promptSource?.kind === "upstream" &&
+      workflow.tianyinLyrics.promptSource.field === "lyrics" ? "vocal" : workflowLyricComposition(run.snapshot.songType, workflow),
+    expectedSongType: run.snapshot.songType, profileId: text.profileId, profileRevision: text.profileRevision,
+    maxRewrites: 0, consent: true,
+  };
+  return qishui
+    ? lyricService.startQishuiForPlan({ ...input, artistId: null }, attemptId, qishui, retrySource, compositionGuidance)
+    : workflowSnapshot?.miguCreation
+    ? lyricService.startMiguForPlan({ ...input, artistId: null }, attemptId, workflowSnapshot.miguCreation, retrySource, compositionGuidance)
+    : lyricService.startForPlan({ ...input, artistId: run.snapshot.artistId }, attemptId, retrySource, {
+      ...artistSnapshot!, profile: workflowSnapshot?.artist, promptTemplateId: workflowSnapshot?.template?.id,
+    }, workflowSnapshot?.template ?? undefined, compositionGuidance);
+}
+
 export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterItem, next: { state: string; attemptId?: string }) {
   const store = new CenterStore(s.repo);
   const existing = next.attemptId ? store.get("stage", next.attemptId) : undefined;
@@ -500,7 +530,8 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
     if (rejected?.state === "failed" && rejected.reason === qishuiGenerationRetryableRejection && lyricIndex > rejectedIndex)
       compositionGuidance = "汽水音乐刚刚拒绝了上一版歌曲描述。请重新构思本首歌词与风格描述，保留提示词引擎、主题和借鉴蓝本方向，但彻底重写表达；避免引用或复现参考歌曲原句，使用清晰、简洁且适合汽水生成的原创内容。";
   }
-  if (run.snapshot.workflow?.tianyinLyrics) return tickTianyinPlanLyrics(s, run, item, next);
+  if (run.snapshot.workflow?.tianyinLyrics) return tickTianyinPlanLyrics(s, run, item, next,
+    attemptId => startPlanLyricJob(s, run, attemptId, undefined, compositionGuidance));
   if (run.snapshot.workflow?.doubaoLyrics) return tickDoubaoPlanLyrics(s, run, item, next, compositionGuidance);
   const center = s.planCenterService();
   if (run.stopRequested && existing && !existing.externalTaskId) {
@@ -552,7 +583,6 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
     return;
   }
   if (run.stopRequested || !["ready", "dispatching"].includes(next.state)) return;
-  const workflow = run.snapshot.workflow!;
   s.repo.transaction(() => {
     const attempt = existing ?? center.claim({ runId: run.id, itemId: item.id, stage: "lyric_write" });
     if (!("id" in attempt) || typeof attempt.id !== "string" || !("ordinal" in attempt) ||
@@ -562,13 +592,6 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
     try {
       const issue = planWorkflowIssue(s.repo, run.snapshot, "run");
       if (issue) throw Error(issue);
-      const { artistSnapshot, workflowSnapshot, routeSnapshot } = run.snapshot;
-      const qishui = workflow.qishuiStudioSnapshot;
-      setupPhase = "route-snapshot-readback";
-      if ((!qishui && (!workflowSnapshot || (!workflowSnapshot.miguCreation && !artistSnapshot))) ||
-          !routeSnapshot?.text.profileId || !routeSnapshot.text.profileRevision)
-        throw Error("LYRIC_PLAN_SNAPSHOT_INCOMPLETE");
-      const text = routeSnapshot!.text;
       const previous = ordinal > 1
         ? store.stagesForRunItem(run.id, item.id).findLast(row =>
           row.stage === "lyric_write" && row.ordinal < ordinal && row.externalTaskId)
@@ -580,21 +603,7 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
         ? { jobId: previous.externalTaskId, attemptId: previous.id } : undefined;
       s.repo.transaction(() => {
         setupPhase = "lyric-job-initialize";
-        const lyricService = s.lyricWritingService();
-        const input = {
-          id: randomUUID(), mode: workflow.mode,
-          inspiration: workflow.inspiration || run.snapshot.theme || run.snapshot.storyContext?.storyBeat || "",
-          compositionKind: workflowLyricComposition(run.snapshot.songType, workflow),
-          expectedSongType: run.snapshot.songType, profileId: text.profileId, profileRevision: text.profileRevision,
-          maxRewrites: 0, consent: true,
-        };
-        const job = qishui
-          ? lyricService.startQishuiForPlan({ ...input, artistId: null }, attemptId, qishui, retrySource, compositionGuidance)
-          : workflowSnapshot?.miguCreation
-          ? lyricService.startMiguForPlan({ ...input, artistId: null }, attemptId, workflowSnapshot.miguCreation, retrySource, compositionGuidance)
-          : lyricService.startForPlan({ ...input, artistId: run.snapshot.artistId }, attemptId, retrySource, {
-            ...artistSnapshot!, profile: workflowSnapshot?.artist, promptTemplateId: workflowSnapshot?.template?.id,
-          }, workflowSnapshot?.template ?? undefined, compositionGuidance);
+        const job = startPlanLyricJob(s, run, attemptId, retrySource, compositionGuidance);
         setupPhase = "link-lyric-job-to-attempt";
         center.record({
           attemptId, status: "waiting", externalTaskId: job.id,

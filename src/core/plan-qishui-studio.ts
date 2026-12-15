@@ -1,3 +1,4 @@
+import { tianyinNeedsUpstream } from "../shared/plan-workflow-fields";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Repository } from "./database";
@@ -104,7 +105,7 @@ export function qishuiStudioPlanIssue(repo: Repository, plan: PlanCenterPlan) {
     draft.creationMode, plan.songType === "instrumental"))
     return "QISHUI_STUDIO_PLAN_INPUT_INVALID";
   if (draft.writingMode !== "ai" && !frozen.prompt) return "QISHUI_PROMPT_REQUIRED";
-  if (workflow?.doubaoLyrics || workflow?.tianyinLyrics) return;
+  if (workflow?.doubaoLyrics || workflow?.tianyinLyrics && !tianyinNeedsUpstream(workflow)) return;
   const route = plan.routeSnapshot?.text;
   const provider = plan.workflow?.graph?.nodes.find(node => node.startsWith("text:"))?.slice(5);
   if (!route?.profileId || !route.profileRevision || !["deepseek", "doubao"].includes(route.providerId ?? "") ||

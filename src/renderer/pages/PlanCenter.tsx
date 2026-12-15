@@ -673,11 +673,18 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
       {!currentRun.stopRequested&&workflowPublication?.qishui.filter(job=>job.workId===item.workId).map(job=>
        <QishuiPublisher key={`${job.runId}:${job.accountId}:${job.workId}`} plan={job} />)}
       {currentRun.snapshot.workflow&&item.material?.source==='workflow'&&
-       (!isQishuiStudioWorkflow(currentRun.snapshot.workflow.graph)||!!item.material.lyricJobId||!!item.material.doubaoLyricRunId)&&<details><summary>{currentRun.snapshot.workflow.doubaoLyrics?'豆包作词结果':'AI作词结果'}</summary>
-       <p>歌名一 · {String(item.material.title??'')}</p>
-       <p>歌名二 · {String(item.material.alternateTitle??'')}</p>
-       <strong>风格描述</strong><pre>{String(item.material.musicPrompt)}</pre>
-       {currentRun.snapshot.songType!=='instrumental'&&<><strong>歌词</strong><pre>{String(item.material.lyrics)}</pre></>}
+       (!isQishuiStudioWorkflow(currentRun.snapshot.workflow.graph)||!!item.material.lyricJobId||!!item.material.doubaoLyricRunId||
+        !!currentRun.snapshot.workflow.tianyinLyrics)&&<details><summary>{currentRun.snapshot.workflow.tianyinLyrics?'网易天音作词结果':
+        currentRun.snapshot.workflow.doubaoLyrics?'豆包作词结果':'AI作词结果'}</summary>
+       {currentRun.snapshot.workflow.tianyinLyrics ? <>
+        <strong>网易天音-歌名</strong><p>{String(item.material.tianyinTitle??'')}</p>
+        <strong>网易天音-歌词</strong><pre>{String(item.material.tianyinLyrics??item.material.lyrics??'')}</pre>
+       </> : <>
+        <p>歌名一 · {String(item.material.title??'')}</p>
+        <p>歌名二 · {String(item.material.alternateTitle??'')}</p>
+        <strong>风格描述</strong><pre>{String(item.material.musicPrompt??item.material.style??'')}</pre>
+        {currentRun.snapshot.songType!=='instrumental'&&<><strong>歌词</strong><pre>{String(item.material.lyrics)}</pre></>}
+       </>}
       </details>}
       {!qishuiStudioRun&&<details><summary>材料与版本</summary>
       {currentRun.snapshot.creationDraft && <div className="plan-linked-assets">
@@ -793,7 +800,9 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
         </details>}
         {!coverRecovery&&checkOutcome&&['unknown','dispatching','waiting'].includes(a.state)&&<ManualReconciliationEntry busy={busy}
          onSave={(status,reason)=>void act(()=>call('planCenter.recordReconciliation',{attemptId:a.id,status,reason}))}/>}
-      {a.stage==='lyric_write'&&a.externalTaskId&&(currentRun.snapshot.workflow?.doubaoLyrics
+      {a.stage==='lyric_write'&&currentRun.snapshot.workflow?.tianyinLyrics&&
+        typeof a.result?.tianyinUpstreamJobId==='string'&&<PlanLyricReview jobId={a.result.tianyinUpstreamJobId} label="查看上游 AI 作词记录"/>}
+      {a.stage==='lyric_write'&&a.externalTaskId&&!currentRun.snapshot.workflow?.tianyinLyrics&&(currentRun.snapshot.workflow?.doubaoLyrics
        ? <DoubaoPlanRecord accountId={currentRun.snapshot.workflow.doubaoLyrics.accountId} requestId={a.externalTaskId}/>
        : <PlanLyricReview jobId={a.externalTaskId}
        diagnosticsOnly={!usesLyricPipeline&&currentRun.snapshot.songType==='instrumental'}

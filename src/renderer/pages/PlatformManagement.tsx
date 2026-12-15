@@ -239,7 +239,7 @@ export default function PlatformManagement() {
         <h2 id="lyric-platforms-title">作词</h2>
         <div className="platform-management-grid">
           <DoubaoLyricCard accounts={accounts.filter(account => account.provider === "doubao_web")} />
-          <TianyinLyricCard accounts={accounts.filter(account => account.provider === "netease")} />
+          <TianyinLyricCard accounts={accounts.filter(account => account.provider === "netease_tianyin")} />
         </div>
       </section>
       <section aria-labelledby="text-platforms-title">

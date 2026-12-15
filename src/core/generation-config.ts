@@ -11,6 +11,7 @@ import { supportsImageApiModel, musicApiChannel, textProviderBaseUrls } from "..
 import { artistRecordingSingers } from "../shared/local-artist";
 import type { PlanCenterPlan } from "../shared/plan-center";
 import { browserMusicProviders, workflowBrowserMusic } from "../shared/plan-workflow-fields";
+import { tianyinNeedsUpstream } from "../shared/plan-workflow-fields";
 import { isDoubaoLyricWorkflow, isQishuiStudioWorkflow, isTianyinLyricWorkflow, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
 const key = "generation-config:v1";
 export type GenerationDefaults = {
@@ -140,7 +141,7 @@ export function freezePlanRoutes(
     text: isDoubaoLyricWorkflow(plan.workflow?.graph) ? {
       role: "text", source: "default", profileId: null, profileRevision: null, providerId: "doubao_web",
       channel: "doubao_web", modelId: null, credentialRef: null, capability: "text_browser", reason: null,
-    } : isTianyinLyricWorkflow(plan.workflow?.graph) ? {
+    } : isTianyinLyricWorkflow(plan.workflow?.graph) && !tianyinNeedsUpstream(plan.workflow) ? {
       role: "text", source: "default", profileId: null, profileRevision: null, providerId: "netease_tianyin",
       channel: "netease_tianyin", modelId: null, credentialRef: null, capability: "text_browser", reason: null,
     } : freezeRoute(repo, "text", plan.routing.text),
@@ -206,7 +207,8 @@ export function planRouteIssue(
     ...(plan.outputs.music && !workflowBrowserMusic(plan.workflow) ? ["music" as const] : []),
   ];
   for (const role of roles) {
-    if (role === "text" && (isDoubaoLyricWorkflow(plan.workflow?.graph) || isTianyinLyricWorkflow(plan.workflow?.graph))) continue;
+    if (role === "text" && (isDoubaoLyricWorkflow(plan.workflow?.graph) ||
+      isTianyinLyricWorkflow(plan.workflow?.graph) && !tianyinNeedsUpstream(plan.workflow))) continue;
     const frozen = plan.routeSnapshot[role];
     if (
       frozen.source === "default" &&
@@ -299,7 +301,8 @@ export function frozenRouteIssue(
     ...(plan.outputs.music && !workflowBrowserMusic(plan.workflow) ? ["music" as const] : []),
   ];
   for (const role of roles) {
-    if (role === "text" && (isDoubaoLyricWorkflow(plan.workflow?.graph) || isTianyinLyricWorkflow(plan.workflow?.graph))) continue;
+    if (role === "text" && (isDoubaoLyricWorkflow(plan.workflow?.graph) ||
+      isTianyinLyricWorkflow(plan.workflow?.graph) && !tianyinNeedsUpstream(plan.workflow))) continue;
     const f = plan.routeSnapshot[role],
       p = f.profileId
         ? listApiProfiles(repo).find((p) => p.id === f.profileId)

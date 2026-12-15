@@ -122,8 +122,14 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
   }, readyTimeout, "QISHUI_PROJECT_TAB_UNAVAILABLE");
   await click(tab, guard, "QISHUI_PROJECT_TAB_UNAVAILABLE", readyTimeout, "project-files-tab");
 
-  const more = 'xpath=./div[3]//div[@aria-label="更多操作"]';
-  const projects = page.locator('article[aria-label="新项目"]').filter({ visible: true, has: page.locator(more) });
+  const untitledTitle = 'contains(text(),"新项目") or contains(text(),"未命名工程")';
+  const moreAction = 'div[@aria-label="更多操作"]';
+  const projectRow = `//div[1]/div[${untitledTitle}]/../../../../..`;
+  const legacyRow = '//article[@aria-label="新项目" or @aria-label="未命名工程"]';
+  const projects = page.locator(`xpath=(${projectRow})[.//${moreAction}] | ${legacyRow}[./div[3]//${moreAction}]`)
+    .filter({ visible: true });
+  const projectActions = projects.locator('div[aria-label="更多操作"]');
+  const more = `xpath=./div[1]//${moreAction} | self::article/div[3]//${moreAction}`;
   const panels = page.getByRole("tabpanel").filter({ visible: true });
   const loading = '[aria-busy="true"], .semi-spin-spinning, .semi-skeleton-active';
   const waitingSince = performance.now();
@@ -131,7 +137,8 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
   let stableSince = 0;
   const count = await waitFor(guard, async () => {
     if (performance.now() - waitingSince < 4_000) return;
-    const current = await projects.locator(more).count();
+    // The action may only become visible when its project is hovered.
+    const current = await projectActions.count();
     const panelBusy = await panels.and(page.locator('[aria-busy="true"]')).count() > 0 ||
       await panels.locator(loading).filter({ visible: true }).count() > 0;
     const projectBusy = await projects.evaluateAll((rows, selectors) =>
@@ -153,18 +160,25 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
   const scopedDelete = deleteAction.and(page.locator('[role="menu"] span, .semi-dropdown-menu span'));
   const deleteDialog = page.locator('[role="dialog"], [role="alertdialog"], .semi-modal-content, [aria-modal="true"]')
     .filter({ has: page.getByText(/^确定删除工程文件[？?]$/u) }).filter({ visible: true });
-  const deleteTarget = deleteDialog.locator('[class*="deleteConfirmTarget-"]').filter({ hasText: /^新项目$/u })
-    .or(deleteDialog.getByText(/确认删除\s*新项目\s*吗[？?]/u)).filter({ visible: true });
   // The current modal uses aria-label="confirm" with "删除" as its visible text.
   const dialogDelete = deleteDialog.getByRole("button").filter({ has: deleteAction }).filter({ visible: true });
   const confirm = page.getByRole("button", { name: "确定", exact: true })
     .or(page.locator('xpath=//button[span[text()="确定"]]')).filter({ visible: true });
   const dialogConfirm = deleteDialog.getByRole("button").and(confirm);
-  const scopedConfirm = confirm.and(page.locator('[role="dialog"] button, [role="alertdialog"] button, ' +
-    '.semi-modal-content button, .semi-popconfirm button, [aria-modal="true"] button'));
+  const modalButtons = page.locator('[role="dialog"] button, [role="alertdialog"] button, ' +
+    '.semi-modal-content button, .semi-popconfirm button, [aria-modal="true"] button').filter({ visible: true });
+  const scopedConfirm = modalButtons.and(confirm).or(modalButtons.filter({ has: deleteAction }));
   const removeProject = async (project: Locator, removed: () => Promise<boolean>) => {
     guard();
     if (await project.count() !== 1 || await deleteDialog.count() || await scopedConfirm.count()) throw Error(error);
+    const titles = await project.locator('xpath=./div/div/div/div[1]/div[' + untitledTitle + ']').allTextContents();
+    const title = titles.length === 1 ? titles[0].trim() : await project.getAttribute("aria-label");
+    if (!title) throw Error(error);
+    const titlePattern = title.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const deleteTarget = deleteDialog.locator('[class*="deleteConfirmTarget-"]')
+      .and(deleteDialog.getByText(title, { exact: true }))
+      .or(deleteDialog.getByText(new RegExp("确认删除\\s*" + titlePattern + "\\s*吗[？?]", "u")))
+      .filter({ visible: true });
     const unrelatedDelete = await deleteAction.count();
     if (await scopedDelete.count()) throw Error("QISHUI_PROJECT_DELETE_MENU_UNAVAILABLE");
     const trigger = project.locator(more).filter({ visible: true });
@@ -198,27 +212,28 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
   };
   if (!protectedProjectIds.size) {
     for (let remaining = count; remaining > 0; remaining--) {
-      if (await projects.count() !== remaining) throw Error(error);
-      await removeProject(projects.first(), async () => await projects.count() === remaining - 1);
+      if (await projectActions.count() !== remaining || await projects.count() !== remaining) throw Error(error);
+      await removeProject(projects.first(), async () => await projectActions.count() === remaining - 1);
     }
     return;
   }
 
   // Asset rows without a verified ID may be one of the saved jump links.
   const identities = await projects.evaluateAll(rows => rows.map(row => ({
-    dataId: row.getAttribute("data-project-id"),
+    dataIds: [row, ...row.querySelectorAll("[data-project-id]")].map(node => node.getAttribute("data-project-id")?.trim()),
     links: [...row.querySelectorAll("a[href]")].map(anchor => anchor.getAttribute("href") ?? ""),
   })));
   const attribute = (value: string) => `"${value.replace(/[\\"\n\r\f]/gu, ch => `\\${ch.codePointAt(0)!.toString(16)} `)}"`;
   let skipped = false;
-  for (const { dataId, links } of identities) {
+  for (const { dataIds, links } of identities) {
     const navigation = links.filter(link => qishuiProjectIdFromUrl(link));
-    const ids = new Set([dataId?.trim(), ...navigation.map(qishuiProjectIdFromUrl)].filter(Boolean));
+    const ids = new Set([...dataIds, ...navigation.map(qishuiProjectIdFromUrl)].filter(Boolean));
     if (ids.size !== 1) { skipped = true; continue; }
     const [id] = ids;
     if (!id || protectedProjectIds.has(id)) continue;
-    const project = dataId?.trim()
-      ? projects.and(page.locator(`[data-project-id=${attribute(dataId)}]`))
+    const idLocator = page.locator(`[data-project-id=${attribute(id)}]`);
+    const project = dataIds.includes(id)
+      ? projects.and(idLocator).or(projects.filter({ has: idLocator }))
       : projects.filter({ has: page.locator(`a[href=${attribute(navigation[0])}]`) });
     await removeProject(project, async () => await project.count() === 0);
   }

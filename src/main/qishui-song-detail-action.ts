@@ -102,6 +102,7 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
   await traceBrowserOperation("click", target, target, timeout, async () => {
     const deadline = performance.now() + timeout;
     let blockedSince: number | undefined;
+    let pointerFallbackAttempted = false;
     let reason = "QISHUI_SONG_DETAIL_ACTION_NOT_FOUND";
     do {
       guard();
@@ -171,6 +172,23 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
             }
             await button.click({ position: action.point, timeout: 800, noWaitAfter: true });
             return;
+          }
+          if (action.state === "POINTER_BLOCKED" && !beforeReleaseClick && !pointerFallbackAttempted) {
+            // On some Qishui page layouts the visible detail action has no hit-test
+            // target at its sampled screen points. The locator is still uniquely
+            // scoped to the selected song, so try one Playwright input click that
+            // skips only the unreliable hit-test; never repeat a click once issued.
+            pointerFallbackAttempted = true;
+            await verifyTarget?.();
+            guard();
+            try {
+              await traceBrowserOperation("click", "song-detail-action-pointer-fallback", target, 800,
+                () => button.click({ force: true, timeout: 800, noWaitAfter: true }));
+              return;
+            } catch (error) {
+              guard();
+              if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+            }
           }
           reason = `QISHUI_SONG_DETAIL_ACTION_${action.state}`;
           blockedSince = action.state === "COVERED_BLOCKED" ? blockedSince ?? performance.now() : undefined;

@@ -274,13 +274,18 @@ const projects = `<meta charset="utf-8"><span onclick="openProjects()">工程文
     const list = document.querySelector('#projects');
     list.setAttribute('aria-busy', 'true');
     setTimeout(() => {
-      const items = [['新项目', 'old'], ['保留的工程', 'keep'], ['新项目', 'current']];
+      const items = [['新项目', 'old'], ['保留的工程', 'keep'], ['未命名工程', 'current']];
       if (window.fixtureUnidentifiedProject) items.push(['新项目', 'unknown']);
       for (const [name, id] of items) {
         const card = document.createElement('article');
-        card.setAttribute('aria-label', name);
-        if (id !== 'unknown') card.dataset.projectId = id;
-        card.innerHTML = '<div></div><div></div><div><div aria-label="更多操作">更多</div></div>';
+        if (name === '未命名工程') {
+          card.innerHTML = '<div data-project-id="' + id + '"><div><div><div><div>' + name +
+            '</div></div></div></div><div aria-label="更多操作">更多</div></div>';
+        } else {
+          card.setAttribute('aria-label', name);
+          if (id !== 'unknown') card.dataset.projectId = id;
+          card.innerHTML = '<div></div><div></div><div><div aria-label="更多操作">更多</div></div>';
+        }
         card.querySelector('[aria-label="更多操作"]').onclick = () => {
           const menu = document.createElement('div');
           menu.innerHTML = '<span>删除</span>';
@@ -289,7 +294,8 @@ const projects = `<meta charset="utf-8"><span onclick="openProjects()">工程文
             setTimeout(() => {
               const dialog = document.createElement('div');
               dialog.setAttribute('role', 'dialog');
-              dialog.innerHTML = '<p>确定删除工程吗？</p><button><span>确定</span></button>';
+              const action = name === '未命名工程' ? '删除' : '确定';
+              dialog.innerHTML = '<p>确定删除工程吗？</p><button><span>' + action + '</span></button>';
               dialog.querySelector('button').onclick = async () => {
                 await deletedProject(id);
                 dialog.remove();

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { PlanCenterItem, PlanCenterPlan, PlanCenterRun } from "../shared/plan-center";
-import { tianyinWriter } from "../shared/tianyin-lyrics";
-import { workflowLyricComposition } from "../shared/plan-workflow-fields";
+import { TianyinLyricOptionsSchema, tianyinPromptLimit, tianyinWriter } from "../shared/tianyin-lyrics";
+import { tianyinLyricUpstream } from "../shared/plan-workflow-graph";
+import { lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
+import { planLyricPromptEngine, tianyinNeedsUpstream, workflowLyricComposition, workflowOutputText } from "../shared/plan-workflow-fields";
 import { TianyinLyrics, type TianyinLyricJob } from "./tianyin-lyrics";
 import type { Studio } from "./studio";
 import type { Repository } from "./database";
@@ -14,10 +16,22 @@ function songTitle(plan: PlanCenterPlan, item: PlanCenterItem, suffix = "") {
 
 export function tianyinPlanIssue(repo: Repository, plan: PlanCenterPlan) {
   const options = plan.workflow?.tianyinLyrics;
-  if (!options) return "TIANYIN_NODE_CONFIG_REQUIRED";
-  if (!options.accountId || repo.maybe("accounts", options.accountId)?.provider !== "netease") return "TIANYIN_ACCOUNT_REQUIRED";
-  if (!options.writer.trim() || !options.prompt.trim()) return "TIANYIN_NODE_CONFIG_REQUIRED";
-  if (!tianyinWriter(options.writer).name) return "TIANYIN_NODE_CONFIG_REQUIRED";
+  if (!options || !TianyinLyricOptionsSchema.safeParse(options).success) return "TIANYIN_NODE_CONFIG_REQUIRED";
+  const account = options.accountId && repo.maybe("accounts", options.accountId);
+  if (!account || !["netease_tianyin", "netease"].includes(account.provider) || account.deleted)
+    return "TIANYIN_ACCOUNT_REQUIRED";
+  const upstream = tianyinLyricUpstream(plan.workflow?.graph);
+  if (options.promptSource?.kind === "upstream" && !upstream) return "TIANYIN_UPSTREAM_REQUIRED";
+  if (options.promptSource?.kind === "engine" && (upstream || !enginePrompt(repo, plan))) return "TIANYIN_ENGINE_REQUIRED";
+}
+
+function enginePrompt(repo: Repository, plan: PlanCenterPlan) {
+  const engine = planLyricPromptEngine(plan);
+  return (engine?.content ?? (engine && repo.maybe("promptTemplates", engine.id)?.content))?.trim();
+}
+
+function boundedPrompt(text: string | undefined) {
+  return text?.trim().slice(0, tianyinPromptLimit).replace(/[\uD800-\uDBFF]$/u, "").trimEnd() ?? "";
 }
 
 export function tianyinPlanMaterial(repo: Repository, attemptId: string, jobId: string, plan: PlanCenterPlan) {
@@ -25,13 +39,24 @@ export function tianyinPlanMaterial(repo: Repository, attemptId: string, jobId: 
   if (!job || job.state !== "completed" || job.owner?.attemptId !== attemptId || !job.result?.lyrics.trim() ||
       (plan.workflow?.tianyinLyrics?.accountId && job.accountId !== plan.workflow.tianyinLyrics.accountId))
     throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
+  const node = tianyinLyricUpstream(plan.workflow?.graph);
+  const attempt = new CenterStore(repo).get("stage", attemptId);
+  const upstreamId = attempt?.result?.tianyinUpstreamJobId;
+  const upstream = node && typeof upstreamId === "string"
+    ? repo.maybe("lyricJobs", upstreamId) as (LyricJob & { planAttemptId?: string }) | undefined : undefined;
+  const upstreamVersion = upstream?.state === "complete" && upstream.planAttemptId === attemptId
+    ? lyricResultVersion(upstream) : undefined;
+  if (tianyinNeedsUpstream(plan.workflow) && !upstreamVersion) throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
+  const title = job.result.title ?? job.title;
   const lyrics = job.result.lyrics.trim();
-  if (workflowLyricComposition(plan.songType, plan.workflow) === "instrumental") {
-    return { source: "workflow" as const, title: job.title, alternateTitle: job.alternateTitle, style: job.style };
-  }
   return {
-    source: "workflow" as const, title: job.title, alternateTitle: job.alternateTitle,
-    style: job.style, lyrics, musicPrompt: job.style, tianyinLyricRunId: jobId,
+    ...(node && upstreamVersion ? { nodeOutputs: { [node]: { title: upstreamVersion.title, alternateTitle: upstreamVersion.alternateTitle,
+      style: upstreamVersion.style, lyrics: upstreamVersion.lyrics } } } : {}),
+    source: "workflow" as const, title,
+    alternateTitle: job.result.title ? Array.from(title).slice(0, 58).join("") + " B" : job.alternateTitle,
+    style: job.style, musicPrompt: job.style, tianyinLyricRunId: jobId,
+    tianyinTitle: job.result.title, tianyinLyrics: lyrics,
+    ...(workflowLyricComposition(plan.songType, plan.workflow) !== "instrumental" ? { lyrics } : {}),
   };
 }
 
@@ -43,16 +68,19 @@ const progress: Record<TianyinLyricJob["state"], string> = {
   stopped: "WORKFLOW_LYRICS_STOPPED",
 };
 
-export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterItem, next: { state: string; attemptId?: string }) {
+export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterItem,
+  next: { state: string; attemptId?: string }, startUpstream: (attemptId: string) => LyricJob) {
   const store = new CenterStore(s.repo), center = s.planCenterService(), jobs = s.tianyinLyricsService();
   const options = run.snapshot.workflow!.tianyinLyrics!;
   const existing = next.attemptId ? store.get("stage", next.attemptId) : undefined;
   if (existing && (existing.runId !== run.id || existing.itemId !== item.id || existing.stage !== "lyric_write")) return;
 
+  const upstreamId = typeof existing?.result?.tianyinUpstreamJobId === "string" ? existing.result.tianyinUpstreamJobId : undefined;
   if (run.stopRequested && existing && !existing.externalTaskId) {
+    if (upstreamId) s.lyricWritingService().stop(upstreamId);
     if (existing.state === "unknown") center.reconcile({ attemptId: existing.id, status: "not_found",
       evidenceId: existing.id, source: "system", actor: "netease-tianyin" });
-    if (existing.state === "dispatching") center.record({ attemptId: existing.id, status: "failed", reason: "WORKFLOW_LYRICS_STOPPED" });
+    if (existing.state === "dispatching" || existing.state === "waiting") center.record({ attemptId: existing.id, status: "failed", reason: "WORKFLOW_LYRICS_STOPPED" });
     return;
   }
 
@@ -87,23 +115,59 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
     return;
   }
 
-  if (run.stopRequested || !["ready", "dispatching"].includes(next.state)) return;
+  if (run.stopRequested || !["ready", "dispatching"].includes(next.state) &&
+      !(upstreamId && ["waiting", "unknown"].includes(next.state))) return;
   s.repo.transaction(() => {
     const attempt = existing ?? center.claim({ runId: run.id, itemId: item.id, stage: "lyric_write" });
-    if (!("id" in attempt) || typeof attempt.id !== "string" || attempt.state !== "dispatching") return;
+    if (!("id" in attempt) || typeof attempt.id !== "string" ||
+        !(attempt.state === "dispatching" || upstreamId && ["waiting", "unknown"].includes(attempt.state))) return;
     try {
       const issue = tianyinPlanIssue(s.repo, run.snapshot);
       if (issue) throw Error(issue);
+      const attemptId = attempt.id;
+      const source = options.promptSource;
+      let prompt = source?.kind === "engine" ? enginePrompt(s.repo, run.snapshot) : options.prompt;
+      if (tianyinNeedsUpstream(run.snapshot.workflow)) {
+        if (!upstreamId) {
+          s.repo.transaction(() => {
+            const upstream = startUpstream(attemptId);
+            center.record({ attemptId, status: "waiting", reason: "TIANYIN_WAITING_UPSTREAM",
+              result: { ...existing?.result, tianyinUpstreamJobId: upstream.id } });
+          });
+          return;
+        }
+        if (s.repo.maybe("lyricJobs", upstreamId)?.planAttemptId !== attemptId)
+          throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
+        const upstream = s.lyricWritingService().read(upstreamId);
+        if (upstream.state !== "complete") {
+          if (upstream.state === "ready" || upstream.state === "dispatching") return;
+          if (upstream.state === "unknown") {
+            if (existing?.state !== "unknown") center.record({ attemptId: attempt.id, status: "unknown",
+              reason: upstream.reason ?? "TEXT_OUTCOME_UNKNOWN", result: existing?.result });
+            return;
+          }
+          throw Error(upstream.reason ?? "TIANYIN_UPSTREAM_FAILED");
+        }
+        if (source?.kind === "upstream") {
+          prompt = workflowOutputText(lyricResultVersion(upstream), source.field);
+          if (!prompt.trim()) throw Error("TIANYIN_UPSTREAM_OUTPUT_REQUIRED");
+        }
+      }
       const writer = tianyinWriter(options.writer);
       const job = jobs.start({
-        requestId: randomUUID(), accountId: options.accountId, writer: writer.name, prompt: options.prompt,
+        requestId: randomUUID(), accountId: options.accountId, writer: writer.name, prompt: boundedPrompt(prompt),
         title: songTitle(run.snapshot, item), alternateTitle: songTitle(run.snapshot, item, "B"),
         style: writer.musicStyle,
       }, { runId: run.id, itemId: item.id, attemptId: attempt.id });
-      center.record({ attemptId: attempt.id, status: "waiting", externalTaskId: job.requestId, reason: progress.queued });
+      center.record({ attemptId: attempt.id, status: attempt.state === "unknown" ? "unknown" : "waiting",
+        externalTaskId: job.requestId, reason: progress.queued, result: existing?.result });
     } catch (error) {
-      center.record({ attemptId: attempt.id, status: "failed", reason: error instanceof Error &&
-        /^TIANYIN_[A-Z_]+$/.test(error.message) ? error.message : "TIANYIN_LYRIC_SETUP_FAILED" });
+      const reason = error instanceof Error && /^(TIANYIN|LYRIC|TEXT|WORKFLOW)_[A-Z_]+$/.test(error.message)
+        ? error.message : "TIANYIN_LYRIC_SETUP_FAILED";
+      const failure = { attemptId: attempt.id, status: "failed" as const, reason, result: existing?.result };
+      if (attempt.state === "unknown") center.reconcile({ ...failure, evidenceId: upstreamId ?? attempt.id,
+        source: "system", actor: "netease-tianyin" });
+      else center.record(failure);
     }
   });
 }

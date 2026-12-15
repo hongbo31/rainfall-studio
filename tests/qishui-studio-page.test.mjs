@@ -944,41 +944,31 @@ test("汽水计划接续历史候选，自动提交授权并记录审核回执",
   assert.deepEqual(checkPhases, ["releasing", "releasing"]);
 });
 
-test("汽水计划实际开始时按最新配置校正预开窗口模式", async t => {
+test("汽水计划只在生成节点执行时打开自己的创作窗口", async t => {
   const { page, input, settings, guard } = await setup(t);
   const runId = randomUUID();
-  const modes = [];
+  const waitingRunId = randomUUID();
+  const otherPage = await page.context().newPage();
   const automation = new QishuiStudio("", async () => {});
-  await automation.preparePlan(input.accountId, runId, guard, async () => {
-    modes.push("background");
+  const opened = [];
+  automation.start(input, settings, guard, async () => {
+    opened.push(runId);
     return page;
+  }, { runId, check: async () => {} }, "visible", async (target, mode) => {
+    assert.equal(target, page);
+    opened.push(mode);
   });
-  automation.start(input, settings, guard, async () => page,
-    { runId, check: async () => {} }, "visible", async (_page, mode) => { modes.push(mode); });
-  for (let attempt = 0; attempt < 40 && modes.length < 2; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
-  assert.deepEqual(modes, ["background", "visible"]);
+  for (let attempt = 0; attempt < 40 && opened.length < 2; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(opened, [runId, "visible"]);
+  assert.equal(automation.stopPlan(waitingRunId), true);
+  await automation.closePlanPages(waitingRunId);
+  assert.equal(page.isClosed(), false);
+  assert.equal(otherPage.isClosed(), false);
   const closed = page.waitForEvent("close", { timeout: 7000 });
   automation.stopPlan(runId);
   await automation.closePlanPages(runId);
   await closed;
-});
-
-test("停止等待作词的汽水计划只关闭本次预先打开的创作页", async t => {
-  const { page, input, guard } = await setup(t);
-  const runId = randomUUID();
-  const otherRunId = randomUUID();
-  const otherPage = await page.context().newPage();
-  const automation = new QishuiStudio("", async () => {});
-  await automation.preparePlan(input.accountId, runId, guard, async () => page);
-  await automation.preparePlan(input.accountId, otherRunId, guard, async () => otherPage);
-  assert.equal(page.isClosed(), false);
-  const closed = page.waitForEvent("close");
-  automation.stopPlan(runId);
-  await closed;
   assert.equal(otherPage.isClosed(), false);
-  const otherClosed = otherPage.waitForEvent("close");
-  automation.stopPlan(otherRunId);
-  await otherClosed;
 });
 
 test("汽水计划接续多首历史候选，每轮关闭独立发行页并保留用户标签", async t => {
@@ -1741,7 +1731,7 @@ const astraRelease = (title, clipTitle = title) => release(title)
   .replace('<button onclick="document.querySelector(\'#agreement\').hidden=false">',
     '</section><button data-action="submit" data-ready="true" onclick="document.querySelector(\'#agreement\').hidden=false">');
 
-test("工程文件等待四秒并逐项删除，只确认当前工程，保留有链接的工程", async t => {
+test("工程文件加载后交替删除新项目和未命名工程，只确认当前工程并保留有链接的工程", async t => {
   const { page } = await setup(t);
   const removed = [];
   await page.exposeFunction("saveRemovedProject", (id, elapsed) => {
@@ -1761,9 +1751,12 @@ test("工程文件等待四秒并逐项删除，只确认当前工程，保留�
         const tabOpened = performance.now();
         const list = document.querySelector('section');
         setTimeout(() => {
-          list.innerHTML = ["old-1", "protected", "old-2"].map(id =>
-            '<article aria-label="新项目" data-project-id="' + id + '"><div>新项目</div><div></div>' +
-            '<div><div aria-label="更多操作">更多</div></div></article>').join('');
+          list.innerHTML = [
+            ["old-1", "新项目"], ["protected", "未命名工程"], ["old-2", "未命名工程"], ["named", "正式工程"],
+          ].map(([id, title]) =>
+            '<article data-fixture-id="' + id + '"><div data-project-id="' + id + '">' +
+            '<div><div><div><div class="project-title">' + title + '</div></div></div></div>' +
+            '<div aria-label="更多操作">更多</div></div></article>').join('');
           for (const row of list.children) row.querySelector('[aria-label="更多操作"]').onclick = () => {
             setTimeout(() => {
               const menu = document.createElement("div");
@@ -1773,12 +1766,13 @@ test("工程文件等待四秒并逐项删除，只确认当前工程，保留�
               menu.onclick = () => {
                 menu.remove();
                 const modal = document.createElement("div");
-                if (row.dataset.projectId === "old-1") {
+                if (row.dataset.fixtureId === "old-1" || row.dataset.fixtureId === "old-2") {
                   modal.className = "semi-modal-content";
                   modal.setAttribute("role", "dialog");
                   modal.setAttribute("aria-labelledby", "semi-modal-title");
                   modal.innerHTML = '<h5 id="semi-modal-title"><div>确定删除工程文件？</div></h5>' +
-                    '<div>确认删除<span class="deleteConfirmTarget-fixture">新项目</span>吗？删除后将进入回收站。</div>' +
+                    '<div>确认删除<span class="deleteConfirmTarget-fixture">' +
+                    row.querySelector('.project-title').textContent + '</span>吗？删除后将进入回收站。</div>' +
                     '<button aria-label="cancel"><span>取消</span></button><button aria-label="confirm" disabled>' +
                     '<span class="semi-button-content">删除</span></button>';
                 } else {
@@ -1789,7 +1783,7 @@ test("工程文件等待四秒并逐项删除，只确认当前工程，保留�
                 const action = modal.querySelector("button:last-child");
                 setTimeout(() => { action.disabled = false; }, 250);
                 action.onclick = async () => {
-                  await saveRemovedProject(row.dataset.projectId, performance.now() - tabOpened);
+                  await saveRemovedProject(row.dataset.fixtureId, performance.now() - tabOpened);
                   setTimeout(() => {
                     row.remove();
                     modal.remove();
@@ -1805,7 +1799,8 @@ test("工程文件等待四秒并逐项删除，只确认当前工程，保留�
     </script>` }));
   await deleteQishuiUntitledProjects(page, () => {}, new Set(["protected"]));
   assert.deepEqual(removed, ["old-1", "old-2"]);
-  assert.equal(await page.locator('article[aria-label="新项目"]').count(), 2);
+  assert.deepEqual(await page.locator("section article").evaluateAll(rows => rows.map(row => row.getAttribute("data-fixture-id"))),
+    ["protected", "named", null]);
   assert.equal(await page.evaluate(() => window.wrongDelete), undefined);
   assert.equal(await page.evaluate(() => window.wrongConfirm), undefined);
   assert.equal(await page.evaluate(() => window.wrongDialogDelete), undefined);

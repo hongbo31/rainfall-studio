@@ -2,7 +2,7 @@ import { apiProviders, textProviderBaseUrls } from "./api-profiles";
 import type { AccountProvider } from "./platform-accounts";
 import { PlatformTargetSchema, publicationPlatforms, type PlatformTarget } from "./platform-config";
 import { browserMusicProviders, workflowDoubaoNodeOutputs, workflowLyricNodeOutputs, type WorkflowNodeOutput } from "./plan-workflow-fields";
-import { doubaoLyricsNode, qishuiStudioNode, tianyinLyricsNode, type PlanWorkflowGraph } from "./plan-workflow-graph";
+import { doubaoLyricsNode, qishuiStudioNode, tianyinLyricsNode, workflowAncestors, type PlanWorkflowGraph } from "./plan-workflow-graph";
 import { puleCreateUrl, puleLoginUrl } from "./pule-browser";
 import { qishuiCreateUrl, qishuiOrigin } from "./qishui";
 import { miguPortalUrl } from "./migu";
@@ -14,6 +14,7 @@ export const platformPageUrls = {
   fanqie: "https://www.novelfm.com/creator/music/home",
   migu: miguPortalUrl,
   netease: "https://music.163.com/st/musician",
+  netease_tianyin: "https://music.163.com/st/tianyin",
   qishui: qishuiCreateUrl,
   qqmusic: "https://y.tencentmusic.com/",
   kugou: "https://y.tencentmusic.com/",
@@ -80,7 +81,8 @@ const providerNodes = apiProviders.flatMap<WorkflowNodeDefinition>(provider => {
 export const workflowNodesCatalog: readonly WorkflowNodeDefinition[] = [
   { id: "lyrics", label: "AI作词", kind: "lyrics", available: true, outputs: workflowLyricNodeOutputs },
   { id: doubaoLyricsNode, label: "豆包网页版", kind: "lyrics", available: true, outputs: workflowDoubaoNodeOutputs },
-  { id: tianyinLyricsNode, label: "网易天音", kind: "lyrics", available: true, outputs: workflowLyricNodeOutputs },
+  { id: tianyinLyricsNode, label: "网易天音", kind: "lyrics", available: true,
+    outputs: [{ key: "title", label: "网易天音-歌名" }, { key: "lyrics", label: "网易天音-歌词" }] },
   { id: "creation", label: "创作中心", kind: "creation", available: true },
   ...providerNodes,
   { id: "music:suno_cn", label: browserMusicProviders.suno_cn.label, kind: "music", available: true },
@@ -97,6 +99,24 @@ export const workflowNodesCatalog: readonly WorkflowNodeDefinition[] = [
       { key: "projectUrl", label: "汽水工程跳转链接" }] },
 ];
 
+export function musicUpstreamOutputs(graph: PlanWorkflowGraph | undefined, nodeId: string, catalog = workflowNodesCatalog) {
+  const nodes = workflowAncestors(graph, nodeId).flatMap(id => {
+    const node = catalog.find(entry => entry.id === id);
+    return node?.outputs?.length && (node.kind === "text" || node.kind === "lyrics") ? [node] : [];
+  });
+  return nodes.flatMap((node, index) => {
+    const outputs = index === 0 ? node.outputs! : node.outputs!.filter(output =>
+      workflowLyricNodeOutputs.some(field => field.key === output.key));
+    const options = outputs.map(output => index === 0 ? output
+      : { key: `${node.id}.${output.key}`, label: `${node.label}-${output.label}` });
+    if (index === 0 && node.id === tianyinLyricsNode) options.push(
+      { key: "alternateTitle", label: "默认 · 网易天音歌名（B 版）" },
+      { key: "style", label: "默认 · 网易天音作词人曲风" },
+    );
+    return options;
+  });
+}
+
 export function qishuiReleaseSources(graph?: PlanWorkflowGraph, catalog = workflowNodesCatalog) {
   const sources: { nodeId: string; field: string; label: string }[] = [];
   const visited = new Set(["publish:qishui"]);
@@ -107,7 +127,9 @@ export function qishuiReleaseSources(graph?: PlanWorkflowGraph, catalog = workfl
     visited.add(upstream);
     const node = catalog.find(entry => entry.id === upstream);
     if (node) {
-      for (const output of node.outputs ?? [])
+      const outputs = node.id === tianyinLyricsNode ? [...(node.outputs ?? []),
+        { key: "style", label: "网易天音作词人曲风" }] : node.outputs ?? [];
+      for (const output of outputs)
         sources.push({ nodeId: upstream, field: output.key, label: node.label + " · " + output.label });
     }
     next = upstream;

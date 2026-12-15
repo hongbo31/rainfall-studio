@@ -1,12 +1,14 @@
 import type { Locator, Page } from "playwright-core";
+import { platformPageUrls } from "../../shared/platform-directory";
 
 export type TianyinWriter = { name: string; style: string; code?: string };
 
-const tianyinHome = "https://music.163.com/st/tianyin";
+const tianyinHome = platformPageUrls.netease_tianyin;
+const tianyinWriterUrl = tianyinHome + "/ai-lyric";
 
 const writerItemSelector = '[data-log*="btn_web_aisong_lyric_writer_item"]';
-const writerPanelSelector = '[data-log*="mod_web_aisong_lyric_writer_item"]';
-const generateSelector = '[data-log*="btn_web_aisong_lyric_entry"]';
+const lyricNavSelector = '[data-log*="btn_web_aisong_nav_lyric"]';
+const lyricInputSelector = 'textarea[data-log*="btn_web_aisong_lyrics_input_focus"], textarea.ai-lyric-input';
 
 export type TianyinState = {
   opened: boolean;
@@ -37,24 +39,36 @@ async function loginVisible(page: Page) {
 }
 
 async function gotoHome(page: Page) {
-  if (!page.url().startsWith(tianyinHome)) {
-    await page.goto(tianyinHome, { waitUntil: "domcontentloaded", timeout: 45_000 });
-    await page.waitForTimeout(3000);
-  }
+  await page.goto(tianyinHome, { waitUntil: "domcontentloaded", timeout: 45_000 });
 }
 
-/** 首页 → AI作词 面板（左侧导航点「首页」，再点创作框里的「AI作词」）。 */
+function isWriterPage(url: URL) {
+  const writerPage = new URL(tianyinWriterUrl);
+  return url.origin === writerPage.origin && url.pathname.replace(/\/$/u, "") === writerPage.pathname;
+}
+
+function lyricComposer(page: Page) {
+  return page.locator(lyricInputSelector).first();
+}
+
 export async function enterTianyinWriterPage(page: Page) {
   await gotoHome(page);
-  await page.getByText("首页", { exact: true }).first().click({ timeout: 6000 }).catch(() => undefined);
-  await page.waitForTimeout(1200);
-  const composer = page.locator("textarea").first();
-  await composer.waitFor({ state: "visible", timeout: 20_000 }).catch(() => undefined);
+  if (await loginVisible(page)) return;
+  if (!isWriterPage(new URL(page.url()))) {
+    const nav = page.locator(lyricNavSelector).or(page.getByText("AI作词", { exact: true })).filter({ visible: true }).first();
+    await nav.click({ timeout: 15_000 });
+    await page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href),
+      { waitUntil: "domcontentloaded", timeout: 20_000 });
+  }
+  if (await loginVisible(page)) return;
+  await lyricComposer(page).waitFor({ state: "visible", timeout: 20_000 });
 }
 
 /** 「AI作词」旁边的作词人按钮（下拉容器前面的那个 button）。 */
-function writerPill(page: Page): Locator {
-  return page.locator("button:has(img)").filter({ hasText: /^[^\n]{1,12}$/ }).first();
+function writerPill(scope: Page | Locator): Locator {
+  return scope.locator('[data-log*="lyricist_select"]')
+    .or(scope.locator("button:has(img), [role=button]:has(img)").filter({ hasText: /^[^\n]{1,12}$/ }))
+    .filter({ visible: true }).first();
 }
 
 async function openWriterPanel(page: Page) {
@@ -123,54 +137,167 @@ export async function listTianyinWriters(page: Page) {
   return { needsLogin: false, url: page.url(), writers };
 }
 
+function readTianyinResult(page: Page, prompt: string) {
+  return page.evaluate(prompt => {
+    const visible = (node: HTMLElement) => node.getClientRects().length > 0 &&
+      getComputedStyle(node).visibility === "visible";
+    const stamp = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}:\d{2}$/u;
+    const resultCards = Array.from(document.querySelectorAll<HTMLElement>("time, span, div, p")).flatMap(node => {
+      if (node.children.length) return [];
+      const at = node.textContent?.trim() ?? "";
+      if (!stamp.test(at) || !visible(node)) return [];
+      let card = node.parentElement;
+      for (let depth = 0; card && depth < 4; depth++, card = card.parentElement) {
+        const title = Array.from(card.querySelectorAll<HTMLElement>("span, div, p, strong"))
+          .filter(element => !element.children.length && visible(element) &&
+            !!(element.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING))
+          .map(element => element.textContent?.trim() ?? "")
+          .find(text => !!text && !stamp.test(text) && text.length <= 200);
+        if (title) return [{ title, at, container: card, depth }];
+      }
+      return [];
+    });
+    // The submitted document appears as a user message before its answer card.
+    const compact = (text: string | null) => text?.replace(/\s+/gu, "") ?? "";
+    const expected = compact(prompt);
+    const echoes: HTMLElement[] = [];
+    for (const element of document.querySelectorAll<HTMLElement>("div, p, span, blockquote")) {
+      if (!expected || compact(element.textContent) !== expected || !visible(element) ||
+          element.closest("[contenteditable]") || element.querySelector("textarea") ||
+          resultCards.some(card => card.container.contains(element) || element.contains(card.container))) continue;
+      if (echoes.at(-1)?.contains(element)) echoes.pop();
+      echoes.push(element);
+    }
+    const cards = resultCards.map(({ title, at, depth, container }) => ({
+      title, at, depth, precedingPrompts: echoes.filter(echo =>
+        !!(echo.compareDocumentPosition(container) & Node.DOCUMENT_POSITION_FOLLOWING)).length,
+    }));
+    const copyButtons = Array.from(document.querySelectorAll<HTMLElement>("button, [role=button], span"))
+      .filter(node => node.innerText.trim() === "复制" && visible(node));
+    let panel: { titles: string[]; lyrics: string } | undefined;
+    for (const button of copyButtons) {
+      let pane = button.parentElement;
+      for (let depth = 0; pane && pane !== document.body && depth < 7; depth++, pane = pane.parentElement) {
+        const scope = pane;
+        if (resultCards.some(card => scope.contains(card.container))) break;
+        if (!pane.innerText.includes("去作歌") || pane.querySelectorAll("textarea").length > 1) continue;
+        const editors = Array.from(pane.querySelectorAll<HTMLElement>(
+          'textarea, [contenteditable]:not([contenteditable=false]), pre, [class*="lyric-content" i], [class*="lyricContent" i]'));
+        const candidates = editors.filter(visible).map(node =>
+          (node instanceof HTMLTextAreaElement ? node.value : node.innerText).trim())
+          .filter(text => text.length >= 8 && !text.includes("去作歌"));
+        const lyrics = candidates.sort((a, b) => b.length - a.length)[0] ?? "";
+        const outsideControls = (node: HTMLElement) => visible(node) && !node.closest("button, [role=button]") &&
+          !node.contains(button) && !editors.some(editor => editor.contains(node));
+        const lines = Array.from(pane.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,span,div,p"))
+          .filter(node => outsideControls(node) && !node.innerText.includes("\n") &&
+            (node.matches("h1,h2,h3,h4,h5") || !!(node.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING)))
+          .map(node => node.innerText.trim()).filter(Boolean);
+        const titles = Array.from(pane.querySelectorAll<HTMLInputElement>("input")).filter(outsideControls)
+          .map(input => input.value.trim()).filter(Boolean);
+        const panelTitles = [...titles, ...lines];
+        panel = { titles: panelTitles, lyrics };
+        if (lyrics && cards.some(card => panelTitles.includes(card.title))) return { cards, echoCount: echoes.length, panel };
+      }
+    }
+    return { cards, echoCount: echoes.length, panel };
+  }, prompt);
+}
+
+function tianyinCardTime(stamp: string) {
+  // Tianyin displays result timestamps in China Standard Time, without a timezone suffix.
+  const [year, month, day, hour, minute, second] = stamp.split(/[-/:\s]+/u).map(Number);
+  return Date.UTC(year, month - 1, day, hour - 8, minute, second);
+}
+
 export async function writeTianyinLyrics(page: Page, input: { writer: string; prompt: string }) {
-  await enterTianyinWriterPage(page);
+  await gotoHome(page);
   if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED");
 
-  const items = await openWriterPanel(page);
-  const count = await items.count();
-  let target: Locator | null = null;
-  for (let index = 0; index < count; index += 1) {
-    const item = items.nth(index);
-    const name = await item.evaluate((node: HTMLElement) =>
-      ((node.querySelector("span")?.innerText) || node.querySelector("img")?.getAttribute("alt") || "").trim());
-    if (name === input.writer) { target = item; break; }
+  const box = page.getByPlaceholder(/^说说你的想法或故事/u).filter({ visible: true }).first();
+  try {
+    await box.fill(input.prompt, { timeout: 20_000 });
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+    if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED", { cause: error });
+    if (await box.count() === 0) throw Error("TIANYIN_PROMPT_BOX_MISSING", { cause: error });
+    throw error;
   }
-  if (!target) throw Error("TIANYIN_WRITER_MISSING");
-  await target.click({ timeout: 8000 });
-  await page.waitForTimeout(800);
 
-  const box = page.locator("textarea").first();
-  if (await box.count() === 0) throw Error("TIANYIN_PROMPT_BOX_MISSING");
-  await box.click();
-  await box.fill(input.prompt);
-  await page.waitForTimeout(600);
-
-  const generate = page.locator(generateSelector).first();
+  const composer = box.locator('xpath=ancestor::*[.//*[self::button or @role="button"][normalize-space(.)="生成"]][1]');
+  const generate = composer.getByRole("button", { name: "生成", exact: true }).filter({ visible: true });
   if (await generate.count() === 0) throw Error("TIANYIN_GENERATE_BUTTON_MISSING");
-  await generate.click({ timeout: 8000 });
 
-  const copyButton = page.getByText("复制", { exact: false }).first();
-  const deadline = Date.now() + 240_000;
-  while (Date.now() < deadline) {
-    if (await copyButton.count() > 0) break;
-    await page.waitForTimeout(2500);
+  const writerName = page.getByText(input.writer, { exact: true });
+  const writerMenu = page.getByText("选择词人", { exact: true }).filter({ visible: true })
+    .locator("xpath=ancestor::*").filter({ has: writerName }).last();
+  const writerOption = page.locator(writerItemSelector).filter({ has: writerName })
+    .or(writerMenu.getByText(input.writer, { exact: true })).filter({ visible: true }).first();
+  try {
+    await writerPill(composer).click({ timeout: 8000 });
+    await writerOption.click({ timeout: 8000 });
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+    throw Error("TIANYIN_WRITER_MISSING", { cause: error });
   }
-  if (await copyButton.count() === 0) throw Error("TIANYIN_RESULT_TIMEOUT");
 
-  await copyButton.click({ timeout: 8000 }).catch(() => undefined);
-  await page.waitForTimeout(1200);
-  const { clipboard } = await import("electron");
-  const readClipboard = clipboard.readText as () => string | Promise<string>;
-  const rawClipboard = await Promise.resolve(readClipboard.call(clipboard));
-  const fromClipboard = (rawClipboard ?? "").trim();
+  const before = await readTianyinResult(page, input.prompt);
+  const cardKey = (card: { title: string; at: string }) => JSON.stringify([card.title, card.at]);
+  const previousCards = new Set(before.cards.map(cardKey));
+  const submittedAt = Math.floor(Date.now() / 1000) * 1000;
+  await generate.click({ timeout: 8000 });
+  try {
+    await page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href), { waitUntil: "load", timeout: 45_000 });
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+    if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED", { cause: error });
+    throw Error("TIANYIN_RESULT_TIMEOUT", { cause: error });
+  }
+  if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED");
 
-  const lyrics = fromClipboard || await page.evaluate(() => {
-    const blocks = Array.from(document.querySelectorAll<HTMLElement>(
-      '[class*="lyric" i], [class*="result" i], pre'));
-    const texts = blocks.map(block => (block.innerText || "").trim()).filter(text => text.length > 20);
-    texts.sort((a, b) => b.length - a.length);
-    return texts[0] ?? "";
-  });
-  return { lyrics, writer: input.writer };
+  const deadline = Date.now() + 240_000;
+  let currentCard = "";
+  let clickCount = 0;
+  let nextClickAt = 0;
+  let previousLyrics = "";
+  let oldPanel = before.panel;
+  while (Date.now() < deadline) {
+    const { cards, echoCount, panel } = await readTianyinResult(page, input.prompt);
+    const latest = cards.findLast(card => card.precedingPrompts === echoCount &&
+      echoCount > before.echoCount && tianyinCardTime(card.at) >= submittedAt && !previousCards.has(cardKey(card)));
+    if (!latest && panel?.lyrics) oldPanel = panel;
+    const key = latest ? cardKey(latest) : "";
+    if (key !== currentCard) {
+      currentCard = key;
+      clickCount = 0;
+      nextClickAt = 0;
+      previousLyrics = "";
+    }
+
+    const matchingPanel = latest && panel?.titles.includes(latest.title) ? panel : undefined;
+    if (latest && matchingPanel?.lyrics && matchingPanel.lyrics !== oldPanel?.lyrics) {
+      if (matchingPanel.lyrics === previousLyrics) return { title: latest.title, lyrics: matchingPanel.lyrics, writer: input.writer };
+      previousLyrics = matchingPanel.lyrics;
+    } else {
+      previousLyrics = "";
+      const sameTitleAsOld = latest && oldPanel?.titles.includes(latest.title);
+      if (latest && (!matchingPanel || sameTitleAsOld && matchingPanel.lyrics === oldPanel?.lyrics) &&
+          Date.now() >= nextClickAt) {
+        let card = page.getByText(latest.at, { exact: true }).filter({ visible: true });
+        for (let level = 0; level <= latest.depth; level++) card = card.locator("xpath=..");
+        card = card.filter({ has: page.getByText(latest.title, { exact: true }) });
+        if (await card.count() === 1) {
+          const title = card.getByText(latest.title, { exact: true }).filter({ visible: true });
+          const target = clickCount % 2 === 1 && await title.count() === 1 ? title : card;
+          await target.click({ timeout: Math.min(3000, Math.max(1, deadline - Date.now())) }).catch((error: unknown) => {
+            if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+          });
+          clickCount++;
+          nextClickAt = Date.now() + 3500;
+        }
+      }
+    }
+    await page.waitForTimeout(1250);
+  }
+  throw Error("TIANYIN_RESULT_TIMEOUT");
 }

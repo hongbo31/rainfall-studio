@@ -16,7 +16,7 @@ export type TianyinLyricJob = {
   reason?: string;
   /** 已认领但还没回报的浏览器轮次；runner 用它识别中断。 */
   turnId?: string;
-  result?: { lyrics: string };
+  result?: { title?: string; lyrics: string };
   createdAt?: string;
   updatedAt?: string;
 };
@@ -47,7 +47,7 @@ export class TianyinLyrics {
   }
 
   start(input: { accountId?: string; requestId?: string; writer?: unknown; prompt?: unknown; title?: unknown; alternateTitle?: unknown; style?: unknown }, owner?: TianyinLyricOwner) {
-    const accountId = this.requireAccount(input.accountId);
+    const accountId = this.requireAccount(input.accountId, !!owner);
     const writer = tianyinWriter(clean(input.writer, "WRITER", 20)).name;
     const prompt = clean(input.prompt, "PROMPT", tianyinPromptLimit);
     const title = clean(input.title, "TITLE", 200);
@@ -82,8 +82,11 @@ export class TianyinLyrics {
     return this.repo.settingsByPrefix(activePrefix).map(row => ({ requestId: String(row.requestId) }));
   }
 
-  private requireAccount(accountId?: string) {
-    if (!accountId || this.repo.maybe("accounts", accountId)?.provider !== "netease") throw Error("TIANYIN_ACCOUNT_REQUIRED");
+  private requireAccount(accountId: string | undefined, allowLegacy: boolean) {
+    const account = accountId && this.repo.maybe("accounts", accountId);
+    if (!accountId || !account || account.deleted ||
+        (account.provider !== "netease_tianyin" && !(allowLegacy && account.provider === "netease")))
+      throw Error("TIANYIN_ACCOUNT_REQUIRED");
     return accountId;
   }
   /** 浏览器轮到它时领取一次，返回词人与文案；同一任务不会并发领取。 */
@@ -91,20 +94,22 @@ export class TianyinLyrics {
     return this.repo.transaction(() => {
       const job = this.get(requestId);
       if (!live(job) || job.turnId) return null;
-      const accountId = this.requireAccount(job.accountId);
+      const accountId = this.requireAccount(job.accountId, true);
       const turnId = randomUUID();
       this.save({ ...job, state: "running", turnId });
       return { requestId, turnId, accountId, writer: job.writer, prompt: job.prompt };
     });
   }
-  answer(requestId: string, rawLyrics: string, turnId: string) {
+  answer(requestId: string, rawLyrics: string, turnId: string, rawTitle: string) {
     return this.repo.transaction(() => {
       const job = this.get(requestId);
       if (!live(job) || !job.turnId || job.turnId !== turnId) return job;
       const lyrics = (rawLyrics ?? "").trim();
       if (lyrics.length < 8) return this.save({ ...job, state: "failed", turnId: undefined, reason: "TIANYIN_RESULT_EMPTY" });
+      const title = rawTitle.trim();
+      if (!title || title.length > 200) return this.save({ ...job, state: "failed", turnId: undefined, reason: "TIANYIN_RESULT_TITLE_MISSING" });
       if (this.onChange) setImmediate(this.onChange);
-      return this.save({ ...job, state: "completed", turnId: undefined, result: { lyrics } });
+      return this.save({ ...job, state: "completed", turnId: undefined, result: { title, lyrics } });
     });
   }
   fail(requestId: string, reason: string, turnId?: string) {

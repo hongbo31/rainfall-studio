@@ -1,5 +1,23 @@
 # Rainfall Studio 项目台账
 
+2026-12-15，妙响工程文件清理更新为统计「新项目」和「未命名工程」并逐项确认删除。4 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-untitled-project-cleanup.md)
+
+2026-12-15，网易天音在首页填写文案、选词人并生成，待回复页加载后读取新回复。9 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-tianyin-submit-from-home.md)
+
+2026-12-15，移除妙响创作窗口的提前打开，网易天音统一通过首页进入作词。10 项定向测试和 Windows 后台构建通过。[交接](../../handoff/2026-12-15-plan-node-browser-scope-tianyin-home.md)
+
+2026-12-15，网易天音兼容新作品卡已到、右侧仍停在上一首的情况，确认切换后才回传。9 项定向测试和 Windows 后台构建通过。[交接](../../handoff/2026-12-15-tianyin-expand-new-card-over-old-panel.md)
+
+2026-12-15，网易天音按本轮文案读取最新回复，计划节点成功后关闭天音浏览器。10 项定向用例及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-tianyin-latest-reply-and-browser-close.md)
+
+2026-12-15，网易天音回传实际歌名与歌词，三个歌曲生成节点支持混用已连接的上游作词结果。15 项定向测试及后台构建通过。[交接](../../handoff/2026-12-15-tianyin-workflow-output-bindings.md)
+
+2026-12-15，网易云音乐和网易天音拆分账号维护与登录会话，旧天音计划保留已绑定账号。14 项定向回归及后台构建通过。[交接](../../handoff/2026-12-15-netease-tianyin-account-separation.md)
+
+2026-12-15，计划中心网易天音接通账号维护和三种作词文案来源，已有手填计划可继续运行。10 项定向用例通过，Windows 后台候选 `source-e67b0808`。[交接](../../handoff/2026-12-15-tianyin-plan-prompt-sources.md)
+
+2026-12-15，汽水《浮光筏》详情「编辑器」按钮在失败截图中可见，执行明细却连续记录指针命中阻塞。为唯一、可见、启用的详情按钮增加一次性 Playwright 输入点击回退；发行按钮不受影响。TypeScript 与差异检查通过，未跑自动化测试、官网验收或客户端构建。[交接](../../handoff/2026-12-15-qishui-editor-pointer-fallback.md)
+
 2026-12-15，preview.32 已发布并设为 GitHub Latest：数据看板增加北京时间日期范围和完整/筛选 XLSX 导出；AI 作词 TXT 使用独立「作词原稿」子目录；preview.31→.32 差分包 2,405,590 字节。安装载荷 3,565 项与随包组件核验通过；性能回归 2 项既有用例失败，客户端可见按钮未实测。[交接](../../handoff/2026-12-15-preview32-release.md)
 
 2026-12-15，谱乐识别内容审核提示后从作词重跑当前歌曲，补跑一次。Windows 后台候选 `source-ba65f653`。[交接](../../handoff/2026-12-15-pule-content-warning-canvas-retry.md)

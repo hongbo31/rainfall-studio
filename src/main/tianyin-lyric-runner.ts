@@ -3,7 +3,7 @@ type Turn = { requestId: string; turnId: string; accountId: string; writer: stri
 type Dependencies = {
   available(): boolean;
   rpc(method: string, input?: unknown): Promise<{ ok: boolean; value?: any; error?: { code: string } }>;
-  generate(input: { accountId: string; writer: string; prompt: string }): Promise<{ lyrics: string }>;
+  generate(input: { accountId: string; writer: string; prompt: string }): Promise<{ title: string; lyrics: string }>;
 };
 
 /** 网易天音计划作词执行器：Core 排队 → 这里驱动受控浏览器完成 → 回报歌词。 */
@@ -46,8 +46,8 @@ export class TianyinLyricRunner {
       const turn = await this.call<Turn | null>("next", { requestId: ticket.requestId });
       if (!turn) return;
       turnId = turn.turnId;
-      const { lyrics } = await this.deps.generate({ accountId: turn.accountId, writer: turn.writer, prompt: turn.prompt });
-      await this.call("answer", { requestId: ticket.requestId, turnId, lyrics });
+      const result = await this.deps.generate({ accountId: turn.accountId, writer: turn.writer, prompt: turn.prompt });
+      await this.call("answer", { requestId: ticket.requestId, turnId, ...result });
     } catch (error) {
       const code = error instanceof Error ? error.message : "";
       const reason = /^TIANYIN_[A-Z_]{1,80}$/u.test(code) ? code

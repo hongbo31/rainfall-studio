@@ -61,7 +61,7 @@ function installedBrowser() {
 
 export async function launchAccountBrowser(profile: string, provider?: PlatformAccount["provider"], headless = false) {
   fs.mkdirSync(profile, { recursive: true });
-  const chinaLocale = provider === "yourmusic" || provider === "netease";
+  const chinaLocale = provider === "yourmusic" || provider === "netease" || provider === "netease_tianyin";
   const context = await chromium.launchPersistentContext(profile, {
     ...automationBrowserLaunchOptions(headless ? "background" : "visible"),
     acceptDownloads: chinaLocale || provider === "suno_cn",
@@ -389,12 +389,15 @@ export class PlatformBrowserSessions {
     return page && !page.isClosed() ? page : undefined;
   }
 
-  async withTianyinPage<T>(accountId: string, guard: () => void, action: (page: Page) => Promise<T>) {
+  async withTianyinPage<T>(account: Pick<PlatformAccount, "id" | "provider">, guard: () => void,
+    action: (page: Page) => Promise<T>, options?: { closeAfterSuccess?: boolean }) {
+    const accountId = account.id;
     guard();
+    if (account.provider !== "netease_tianyin" && account.provider !== "netease") throw Error("TIANYIN_ACCOUNT_REQUIRED");
     if (this.tianyinTasks.has(accountId)) throw Error("TIANYIN_ACCOUNT_BUSY");
     this.tianyinTasks.add(accountId);
     try {
-      const context = await this.openContext(accountId, "netease");
+      const context = await this.openContext(accountId, account.provider);
       guard();
       const current = this.tianyinPages.get(context);
       const page = current && !current.isClosed() ? current :
@@ -403,6 +406,13 @@ export class PlatformBrowserSessions {
       guard();
       const result = await action(page);
       guard();
+      if (options?.closeAfterSuccess) {
+        const shared = account.provider === "netease" && context.pages().some(tab =>
+          tab !== page && !tab.isClosed() && tab.url() !== "about:blank");
+        if (!shared) await context.close().catch(() => undefined);
+        if (!page.isClosed()) await page.close().catch(() => undefined);
+        this.tianyinPages.delete(context);
+      }
       return result;
     } finally {
       this.tianyinTasks.delete(accountId);

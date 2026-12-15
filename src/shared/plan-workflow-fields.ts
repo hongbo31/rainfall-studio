@@ -2,7 +2,9 @@ import { z } from "zod";
 import { imageChoiceSchema } from "./platform-image";
 import type { DoubaoLyricResult } from "./doubao-lyrics";
 import type { LyricVersion } from "./lyric-writing";
+import type { PlanCenterPlan } from "./plan-center";
 import type { SongType } from "./local-artist";
+import { tianyinLyricUpstream } from "./plan-workflow-graph";
 import type { QishuiStudioInput } from "./qishui";
 
 export const browserMusicProviders = {
@@ -14,6 +16,10 @@ export function browserMusicProvider(value: string | undefined): BrowserMusicPro
   return value && Object.hasOwn(browserMusicProviders, value) ? value as BrowserMusicProvider : undefined;
 }
 
+export function planLyricPromptEngine(plan: PlanCenterPlan) {
+  return plan.workflow?.qishuiStudioSnapshot?.prompt ?? plan.workflowSnapshot?.miguCreation?.prompt ?? plan.workflowSnapshot?.template;
+}
+
 const lyricField = z.enum(["title", "alternateTitle", "style", "lyrics"]);
 export const workflowLyricFields: Record<z.infer<typeof lyricField>, string> = {
   title: "歌名一",
@@ -22,18 +28,20 @@ export const workflowLyricFields: Record<z.infer<typeof lyricField>, string> = {
   lyrics: "歌词",
 };
 
+const workflowOutputKey = z.string().trim().min(1).max(200);
+const musicOutputKey = z.union([lyricField, z.string().max(200).regex(/^(?:lyrics|text:[a-z][a-z0-9_-]{0,79})\.(?:title|alternateTitle|style|lyrics)$/u)]);
+
 export const WorkflowPuleSchema = z.strictObject({
   accountId: z.uuid().optional(),
   inputs: z.strictObject({
-    title: lyricField.optional(),
-    alternateTitle: lyricField.optional(),
-    style: lyricField.optional(),
-    lyrics: lyricField.optional(),
+    title: musicOutputKey.optional(),
+    alternateTitle: musicOutputKey.optional(),
+    style: musicOutputKey.optional(),
+    lyrics: musicOutputKey.optional(),
   }),
 });
 export type WorkflowPule = z.infer<typeof WorkflowPuleSchema>;
 
-const workflowOutputKey = z.string().trim().min(1).max(200);
 // Reading a saved plan drops the former writingMode field and keeps its link.
 export const WorkflowQishuiReleaseSchema = z.object({
   link: z.strictObject({
@@ -86,10 +94,29 @@ const qishuiInspirationLabels = new Map([
   ...Object.entries(doubaoNodeOutputLabels),
 ]);
 
+export function workflowSourceIsLyrics(source?: string) {
+  return source?.split(".").at(-1) === "lyrics";
+}
+
+export function tianyinNeedsUpstream(workflow?: Pick<NonNullable<PlanCenterPlan["workflow"]>, "tianyinLyrics" | "graph" | "qishuiStudio" | "browserMusic" | "pule">) {
+  if (!workflow?.tianyinLyrics) return false;
+  const node = tianyinLyricUpstream(workflow.graph);
+  if (!node) return false;
+  if (workflow.tianyinLyrics.promptSource?.kind === "upstream") return true;
+  const qishui = workflow.qishuiStudio;
+  const sources = qishui?.writingMode === "ai"
+    ? [qishui.aiInputs?.titleA, qishui.aiInputs?.titleB, ...(qishui.aiInputs?.inspiration ?? [])]
+    : Object.values(qishui?.inputs ?? workflowBrowserMusic(workflow)?.inputs ?? {});
+  return sources.some(source => source?.startsWith(node + "."));
+}
+
 export function workflowOutputText(outputs: Readonly<Record<string, unknown>> | undefined, key: string | undefined): string {
   if (!outputs || !key) return "";
-  let value: unknown = outputs;
-  for (const part of key.split(".")) {
+  const path = key.split(".");
+  const first = path[0];
+  const isNodeOutput = path.length > 1 && (first === "lyrics" || first.startsWith("text:"));
+  let value: unknown = isNodeOutput ? outputs.nodeOutputs : outputs;
+  for (const part of path) {
     if (!part || part === "__proto__" || part === "prototype" || part === "constructor" ||
         !value || typeof value !== "object" || !Object.hasOwn(value, part)) return "";
     value = (value as Record<string, unknown>)[part];
@@ -114,7 +141,7 @@ export function resolveQishuiAiSongInputs(input: {
   const titleB = input.sources?.titleB ? mapped(input.sources.titleB) : input.manualTitleB ?? "";
   const references = [...new Set(input.sources?.inspiration)].flatMap(source => {
     const value = mapped(source).trim();
-    const label = qishuiInspirationLabels.get(source) ?? source;
+    const label = qishuiInspirationLabels.get(source.split(".").at(-1) ?? "") ?? source;
     return value ? [`【${label}】\n${value}`] : [];
   });
   const inspiration = [input.customInspiration.trim(), ...references].filter(Boolean).join("\n\n").slice(0, 50_000);
@@ -132,14 +159,14 @@ export function workflowQishuiInputsComplete(inputs: WorkflowQishuiInputs | unde
   creationMode: QishuiStudioInput["creationMode"], instrumental: boolean) {
   return workflowQishuiInputFields(creationMode, instrumental).every(field => {
     const source = inputs?.[field];
-    return !!source && (!instrumental || source !== "lyrics");
+    return !!source && (!instrumental || !workflowSourceIsLyrics(source));
   });
 }
 
 export const WorkflowBrowserMusicSchema = WorkflowPuleSchema.extend({
   provider: z.enum(Object.keys(browserMusicProviders) as BrowserMusicProvider[]),
   creationMode: z.enum(["custom", "text"]).default("custom"),
-  inputs: WorkflowPuleSchema.shape.inputs.extend({ inspiration: lyricField.optional() }),
+  inputs: WorkflowPuleSchema.shape.inputs.extend({ inspiration: musicOutputKey.optional() }),
   coverImage: imageChoiceSchema.partial({ profileId: true, modelId: true }).optional(),
 }).superRefine((value, ctx) => {
   if (value.creationMode === "text" && value.provider !== "suno_cn")
@@ -165,12 +192,12 @@ export function workflowLyricComposition(songType?: SongType, workflow?: {
   if (qishui?.writingMode === "ai") return "auto";
   if (qishui?.creationMode === "inspiration") {
     const inputs = qishui.inputs ?? defaultWorkflowQishuiInputs;
-    return inputs.inspiration === "lyrics" ? "vocal" : "inspiration";
+    return workflowSourceIsLyrics(inputs.inspiration) ? "vocal" : "inspiration";
   }
   const music = workflowBrowserMusic(workflow);
   if (music?.creationMode === "text") {
     const { title, alternateTitle, style, inspiration } = music.inputs;
-    if (![title, alternateTitle, style ?? inspiration].includes("lyrics")) return "inspiration";
+    if (![title, alternateTitle, style ?? inspiration].some(workflowSourceIsLyrics)) return "inspiration";
   }
   return "vocal";
 }
@@ -179,11 +206,11 @@ export function workflowPuleInputsComplete(inputs: WorkflowPule["inputs"], instr
   if (!inputs.title || !inputs.style) return false;
   if (!requireLyrics) return true;
   const mappedFields = [inputs.title, inputs.alternateTitle, inputs.style, inputs.lyrics];
-  return instrumental ? !inputs.lyrics && !mappedFields.includes("lyrics") : !!inputs.lyrics;
+  return instrumental ? !inputs.lyrics && !mappedFields.some(workflowSourceIsLyrics) : !!inputs.lyrics;
 }
 
 export function withoutWorkflowLyrics<T extends WorkflowPule["inputs"] | WorkflowQishuiInputs>(inputs: T): T {
   const entries = Object.entries(inputs);
-  const instrumental = entries.filter(([field, source]) => field !== "lyrics" && source !== "lyrics");
+  const instrumental = entries.filter(([field, source]) => field !== "lyrics" && !workflowSourceIsLyrics(source));
   return instrumental.length === entries.length ? inputs : Object.fromEntries(instrumental) as T;
 }

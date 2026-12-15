@@ -10,7 +10,7 @@ import { miguBatchLimit, MiguBatchLimitSchema, MiguCreationSnapshotSchema, MiguF
 import { lyricRewriteLimit, LyricScoreSchema } from './lyric-writing';
 import { DoubaoLyricOptionsSchema } from './doubao-lyrics';
 import { TianyinLyricOptionsSchema } from './tianyin-lyrics';
-import { isTianyinLyricWorkflow } from './plan-workflow-graph';
+import { isTianyinLyricWorkflow, tianyinLyricUpstream } from './plan-workflow-graph';
 import { isDoubaoLyricWorkflow } from './plan-workflow-graph';
 import { PlatformTargetSchema, platformTargets } from './platform-config';
 import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPlatform, PlanWorkflowGraphSchema, qishuiStudioUsesLyrics, workflowPublicationPlatforms } from './plan-workflow-graph';
@@ -101,6 +101,11 @@ const PlanWorkflowSchema = z.strictObject({
   .refine(v => !!v.graph || !!v.platform, 'WORKFLOW_PLATFORM_REQUIRED')
   .refine(v => !!v.doubaoLyrics === isDoubaoLyricWorkflow(v.graph), 'DOUBAO_LYRIC_CONFIG_REQUIRED')
   .refine(v => !!v.tianyinLyrics === isTianyinLyricWorkflow(v.graph), 'TIANYIN_LYRIC_CONFIG_REQUIRED')
+  .refine(v => {
+    const source = v.tianyinLyrics?.promptSource?.kind;
+    const upstream = tianyinLyricUpstream(v.graph);
+    return source === 'upstream' ? !!upstream : source === 'engine' ? !upstream : true;
+  }, 'TIANYIN_NODE_CONFIG_REQUIRED')
   .refine(v => !(v.doubaoLyrics && v.tianyinLyrics), 'WORKFLOW_LYRIC_NODE_DUPLICATED')
   .refine(v => !v.pule || v.graph?.nodes.includes('music:yourmusic'), 'WORKFLOW_PULE_NODE_REQUIRED')
   .refine(v => !v.browserMusic || !v.pule && v.graph?.nodes.includes('music:' + v.browserMusic.provider), 'WORKFLOW_MUSIC_NODE_REQUIRED')

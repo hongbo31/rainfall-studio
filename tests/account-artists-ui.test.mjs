@@ -366,8 +366,9 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect(uploadCalls).toEqual([]);
   expect((await call("downloadArchive.read")).accountId).toBeNull();
 
-  await provider.selectOption("netease");
+  await provider.selectOption({ label: "网易云音乐" });
   await accountList.getByRole("button", { name: netease.name, exact: true }).click();
+  await expect(page.getByRole("button", { name: "打开网易天音", exact: true })).toHaveCount(0);
   await expect(roster.getByText(neteaseArtist.name, { exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "艺人信息", exact: true })).toHaveCount(0);
   await roster.getByRole("button", { name: `编辑 ${neteaseArtist.name}`, exact: true }).click();
@@ -380,6 +381,29 @@ test("account management scopes the artist roster and edits it in a right panel"
   await login.click();
   expect(openedAccounts.slice(-2)).toEqual([{ accountId: netease.id }, { accountId: otherNetease.id }]);
   expect(studio.get("accountLocalArtists", neteaseArtist.id).accountId).toBe(netease.id);
+
+  await provider.selectOption({ label: "网易天音" });
+  await expect(accountList.getByRole("button", { name: netease.name, exact: true })).toHaveCount(0);
+  await expect(roster).toHaveCount(0);
+  await accountList.getByRole("button", { name: "＋ 添加账号", exact: true }).click();
+  await accountList.getByRole("textbox", { name: "新账号备注" }).fill("网易天音测试账号");
+  await accountList.getByRole("button", { name: "保存账号", exact: true }).click();
+  await page.getByRole("button", { name: "打开网易天音", exact: true }).click();
+  const tianyin = studio.all("accounts").find(row => row.provider === "netease_tianyin");
+  expect(openedAccounts.at(-1)).toEqual({ accountId: tianyin.id });
+  await expect(page.getByText("默认发布账号", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "编辑账号备注" }).click();
+  await page.getByRole("textbox", { name: "账号备注", exact: true }).fill("网易天音备注");
+  await page.getByRole("button", { name: "保存备注" }).click();
+  await expect(accountList.getByRole("button", { name: "网易天音备注", exact: true })).toBeVisible();
+  await accountList.getByRole("button", { name: "删除账号 网易天音备注", exact: true }).click();
+  await page.getByRole("button", { name: "确认删除", exact: true }).click();
+  await expect(accountList.getByRole("button", { name: "网易天音备注", exact: true })).toHaveCount(0);
+  expect(studio.repo.maybe("accounts", tianyin.id)).toBeUndefined();
+
+  await provider.selectOption({ label: "网易云音乐" });
+  await expect(accountList.getByRole("button", { name: netease.name, exact: true })).toBeVisible();
+  await expect(accountList.getByRole("button", { name: otherNetease.name, exact: true })).toBeVisible();
 });
 
 test("Netease publication opens and closes only the selected account session", async t => {
@@ -431,7 +455,7 @@ test("Netease publication opens and closes only the selected account session", a
 });
 
 test("platform cards require a managed account and Tianyin opens the selected account only", async t => {
-  const accounts = ["网易云甲", "网易云乙"].map(name => ({ id: randomUUID(), name, provider: "netease" }));
+  const accounts = ["天音甲", "天音乙"].map(name => ({ id: randomUUID(), name, provider: "netease_tianyin" }));
   const { outputFiles } = await build({
     stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
       import React from "react";

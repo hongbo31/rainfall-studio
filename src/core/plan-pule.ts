@@ -17,7 +17,7 @@ import {PuleStepSchema,sunoWavIdentityMissing} from '../shared/pule-browser';
 import {workVersionTitle} from '../shared/work-versions';
 import {creationWorkFields} from './creation-tasks';
 import {planMusicLyricsFormatKey,planMusicUsesLyricInput,workflowBrowserContentRejection,workflowCreationDraft,workflowKeepsBothRecordings} from './plan-workflow';
-import {browserMusicProviders,workflowBrowserMusic} from '../shared/plan-workflow-fields';
+import {browserMusicProviders,workflowBrowserMusic,workflowOutputText,workflowSourceIsLyrics} from '../shared/plan-workflow-fields';
 
 const scenes=[
   '小雨停后的街角', '清晨刚开门的花店', '轮渡末班船的甲板', '旧影院门口的海报',
@@ -97,15 +97,10 @@ function submissionDraft(run:PlanCenterRun,item:PlanCenterItem,lyricsFormat:Retu
   if(!inputDraft)return;
   const sunoTextMode=configured?.provider==='suno_cn'&&configured.creationMode==='text';
   const inspirationSource=configured?.inputs.style??configured?.inputs.inspiration;
-  const inspirationValue=sunoTextMode&&inspirationSource?{
-    title:item.material?.title,
-    alternateTitle:item.material?.alternateTitle,
-    style:item.material?.musicPrompt,
-    lyrics:item.material?.lyrics,
-  }[inspirationSource]:undefined;
-  const rawLyricInspiration=inspirationSource==='lyrics'&&(fromLyricPipeline||lyricsFormat===structuredLyricsFormat);
+  const inspirationValue=sunoTextMode?workflowOutputText({...item.material,style:item.material?.musicPrompt??item.material?.style},inspirationSource):'';
+  const rawLyricInspiration=workflowSourceIsLyrics(inspirationSource)&&(fromDoubao||fromLyricPipeline||lyricsFormat===structuredLyricsFormat);
   const rawInspiration=rawLyricInspiration||fromDoubao||(fromLyricPipeline&&inspirationSource==='style');
-  const inspiration=typeof inspirationValue!=='string'?'':rawInspiration?inspirationValue:cleanPuleGeneratedText(inspirationValue);
+  const inspiration=rawInspiration?inspirationValue:cleanPuleGeneratedText(inspirationValue);
   if(sunoTextMode&&(!inspiration.trim()||Array.from(inspiration).length>1000||
       rawLyricInspiration&&!puleLyricsSchema.safeParse(inspiration).success))
     throw Error('WORKFLOW_SUNO_CN_INSPIRATION_INVALID',{cause:rawLyricInspiration?invalidLyricInspiration:undefined});

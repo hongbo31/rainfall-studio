@@ -8,7 +8,7 @@ import { useStudio } from "../context";
 type Writer = { name: string; style: string };
 
 const errors: Record<string, string> = {
-  TIANYIN_LOGIN_REQUIRED: "请先在网易云窗口里登录，再重新读取作词人。",
+  TIANYIN_LOGIN_REQUIRED: "请先在网易天音窗口登录，再重新读取作词人。",
   TIANYIN_WRITER_REQUIRED: "请先选择作词人。",
   TIANYIN_PROMPT_REQUIRED: "请先填写要作词的文案。",
   TIANYIN_WRITER_MISSING: "页面上没有找到这个作词人，请重新读取作词人列表。",
@@ -55,10 +55,10 @@ export default function TianyinLyricCard({ accounts }: { accounts: PlatformAccou
       setSelected(event.target.value);
       setOpen(false);
     }}>
-      <option value="">{accounts.length ? "选择网易云音乐账号" : "暂无网易云音乐账号"}</option>
+      <option value="">{accounts.length ? "选择网易天音账号" : "暂无网易天音账号"}</option>
       {accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
     </select></label>
-    {!accounts.length && <button type="button" onClick={() => go("platform-accounts", "netease")}>管理账号</button>}
+    {!accounts.length && <button type="button" onClick={() => go("platform-accounts", "netease_tianyin")}>管理账号</button>}
     <p className="muted">AI作词 · 先读取作词人，选人后按文案生成歌词</p>
     {open && accountId && <PlatformAutomationPanel key={accountId} title="网易天音作词" onClose={() => setOpen(false)}>
       <TianyinPanel accountId={accountId} />
@@ -70,7 +70,7 @@ function TianyinPanel({ accountId }: { accountId: string }) {
   const [writers, setWriters] = useState<Writer[]>([]);
   const [writer, setWriter] = useState("");
   const [prompt, setPrompt] = useState("");
-  const [lyrics, setLyrics] = useState("");
+  const [result, setResult] = useState<{ title: string; lyrics: string }>();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
@@ -110,9 +110,10 @@ function TianyinPanel({ accountId }: { accountId: string }) {
         if (!writer) throw Error("TIANYIN_WRITER_REQUIRED");
         if (!prompt.trim()) throw Error("TIANYIN_PROMPT_REQUIRED");
         setNotice("正在生成，请稍候…");
-        const result = await call("generate", { writer, prompt });
-        setLyrics(result.lyrics || "");
-        setNotice(result.lyrics ? "歌词已生成并已点复制。" : "已点复制，请到窗口核对歌词。");
+        setResult(undefined);
+        const { title, lyrics } = await call("generate", { writer, prompt });
+        setResult({ title, lyrics });
+        setNotice("网易天音已返回歌名和歌词。");
       }
     } catch (cause) {
       setError(message((cause as Error).message));
@@ -142,8 +143,9 @@ function TianyinPanel({ accountId }: { accountId: string }) {
       onClick={() => void run("generate")}>{busy === "generate" ? "生成中…" : "开始生成"}</button>
     {notice && <p className="muted" role="status">{notice}</p>}
     {error && <p className="notice" role="alert">{error}</p>}
-    {lyrics && <label>生成结果
-      <textarea aria-label="生成结果" rows={10} readOnly value={lyrics} />
-    </label>}
+    {result && <>
+      <label>网易天音-歌名<input readOnly value={result.title} /></label>
+      <label>网易天音-歌词<textarea rows={10} readOnly value={result.lyrics} /></label>
+    </>}
   </>;
 }

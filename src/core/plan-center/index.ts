@@ -140,6 +140,9 @@ export class PlanCenterService {
       if((old?.revision??null)!==parsed.expectedRevision)throw Error('REVISION_CONFLICT');
       if(parsed.plan.fanqie?.accountId&&this.repo.maybe('accounts',parsed.plan.fanqie.accountId)?.provider!=='fanqie')
         throw Error('ACCOUNT_PROVIDER_MISMATCH');
+      const tianyinAccountId=parsed.plan.workflow?.tianyinLyrics?.accountId;
+      if(tianyinAccountId&&tianyinAccountId!==old?.workflow?.tianyinLyrics?.accountId&&
+        this.repo.maybe('accounts',tianyinAccountId)?.provider!=='netease_tianyin')throw Error('TIANYIN_ACCOUNT_REQUIRED');
       const promptPlan=parsed.plan.material.source==='pule_prompt';
       const instrumental=parsed.plan.songType==='instrumental';
       if(instrumental&&(!parsed.plan.outputs.music||!['provider','pule_prompt','creation','workflow'].includes(parsed.plan.material.source)))throw Error('INSTRUMENTAL_MUSIC_REQUIRED');

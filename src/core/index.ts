@@ -419,7 +419,7 @@ if (!startFanqieDownloadWorker() && port) {
         case "tianyinLyrics.stop": return tianyinLyrics.stop(String(input?.requestId ?? ""));
         case "internal.tianyinLyrics.ready": return tianyinLyrics.ready();
         case "internal.tianyinLyrics.next": return tianyinLyrics.next(String(input?.requestId ?? ""));
-        case "internal.tianyinLyrics.answer": return tianyinLyrics.answer(String(input?.requestId ?? ""), String(input?.lyrics ?? ""), String(input?.turnId ?? ""));
+        case "internal.tianyinLyrics.answer": return tianyinLyrics.answer(String(input?.requestId ?? ""), String(input?.lyrics ?? ""), String(input?.turnId ?? ""), String(input?.title ?? ""));
         case "internal.tianyinLyrics.fail": return tianyinLyrics.fail(String(input?.requestId ?? ""), String(input?.reason ?? "TIANYIN_BROWSER_ACTION_FAILED"),
           typeof input?.turnId === "string" ? input.turnId : undefined);
         default: throw Error("METHOD_NOT_ALLOWED");

@@ -14,6 +14,7 @@ const { outputFiles } = buildSync({
   stdin: {
     contents: `export { PlatformBrowserSessions, accountBrowserDirectory } from './src/main/browser-accounts';
       export { neteaseUploadUrl } from './src/main/netease/session';
+      export { listTianyinWriters, writeTianyinLyrics } from './src/main/netease/tianyin';
       export { fanqieBrowserFailureCode } from './src/main/fanqie/browser-errors';
       export { splitFanqieAccountInput } from './src/main/fanqie/account-sessions';
       export { fanqieCatalogError } from './src/main/fanqie/catalog-session';
@@ -30,20 +31,23 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
   compiled, compiled.exports, createRequire(import.meta.url), import.meta.dirname,
 );
 const { PlatformBrowserSessions, accountBrowserDirectory, fanqieBrowserFailureCode, fanqieCatalogError, planExecutionMessage,
-  receivePuleWave, platformAccountLoginUrl, neteaseUploadUrl, accountProviders, splitFanqieAccountInput } = compiled.exports;
+  receivePuleWave, platformAccountLoginUrl, neteaseUploadUrl, accountProviders, splitFanqieAccountInput, listTianyinWriters, writeTianyinLyrics } = compiled.exports;
 const account = { id: "89cef175-b098-4dca-a6cf-a08a64e2e640", provider: "netease" };
 const officialUrl = platformAccountLoginUrl(account.provider);
 
-test("Netease accounts keep separate cookies, Tianyin tabs, upload pages, and persistent login", async t => {
+test("Netease publishing and Tianyin keep separate browser profiles, even on the same origin", async t => {
   const project = path.resolve(import.meta.dirname, "..");
   const buildRoot = path.join(path.dirname(project), path.basename(project) + "-build");
   await mkdir(buildRoot, { recursive: true });
   const root = await mkdtemp(path.join(buildRoot, "netease-isolation-"));
   const first = account;
   const second = { ...account, id: randomUUID() };
+  const tianyin = { id: randomUUID(), provider: "netease_tianyin" };
+  const tianyinUrl = platformAccountLoginUrl(tianyin.provider);
+  assert.equal(new URL(tianyinUrl).pathname, "/st/tianyin");
   const byProfile = new Map();
   const sessions = new PlatformBrowserSessions(root, async (profile, provider) => {
-    assert.equal(provider, "netease");
+    assert.equal(provider, profile === accountBrowserDirectory(root, tianyin.id) ? "netease_tianyin" : "netease");
     const context = await chromium.launchPersistentContext(profile, { ...headlessChromiumOptions(chromium), serviceWorkers: "block" });
     byProfile.set(profile, context);
     try {
@@ -86,20 +90,124 @@ test("Netease accounts keep separate cookies, Tianyin tabs, upload pages, and pe
     .evaluate(() => localStorage.getItem("account")), "fixture-second");
   assert.ok(context(first).pages().every(page => page.url() !== neteaseUploadUrl));
   assert.equal(await sessions.readTianyinPage(first.id), undefined);
-  await Promise.all([[first, "fixture-first"], [second, "fixture-second"]].map(([row, token]) =>
-    sessions.withTianyinPage(row.id, guard, async page => {
-      assert.equal(page.context(), context(row));
-      await page.goto(new URL("/st/tianyin", officialUrl).href);
-      assert.equal(await page.evaluate(() => localStorage.getItem("account")), token);
-      await assert.rejects(sessions.withTianyinPage(row.id, guard, async () => assert.fail("reused a busy tab")), /TIANYIN_ACCOUNT_BUSY/);
-    })));
-  assert.notEqual(await sessions.readTianyinPage(first.id), await sessions.readTianyinPage(second.id));
+  await sessions.withTianyinPage(tianyin, guard, async page => {
+    assert.equal(page.context(), context(tianyin));
+    await page.goto(tianyinUrl);
+    assert.equal((await sessions.neteaseStatus(tianyin.id)).loginState, "unknown");
+    assert.equal(await page.evaluate(() => localStorage.getItem("account")), null);
+    assert.ok(context(first).pages().every(tab => tab.url() !== tianyinUrl));
+    await setLogin(tianyin, "fixture-tianyin");
+    await assert.rejects(sessions.withTianyinPage(tianyin, guard, async () => assert.fail("reused a busy tab")), /TIANYIN_ACCOUNT_BUSY/);
+  });
+  // A saved legacy job can still reopen the exact publishing account it was originally bound to.
+  await sessions.withTianyinPage(first, guard, async page => {
+    await page.goto(tianyinUrl);
+    assert.equal(await page.evaluate(() => localStorage.getItem("account")), "fixture-first");
+  }, { closeAfterSuccess: true });
+  assert.equal(await sessions.readTianyinPage(first.id), undefined);
+  assert.equal((await sessions.neteaseStatus(first.id)).loginState, "valid");
+  assert.equal((await sessions.readTianyinPage(tianyin.id))?.url(), tianyinUrl);
+  assert.equal((await sessions.neteaseStatus(tianyin.id)).loginState, "valid");
   await sessions.closeAccount(first.id);
   assert.equal((await sessions.neteaseStatus(first.id)).opened, false);
   assert.equal((await sessions.neteaseStatus(second.id)).loginState, "valid");
   assert.equal((await sessions.open(first, officialUrl, guard)).loginState, "valid");
   assert.equal(await context(first).pages()[0].evaluate(() => localStorage.getItem("account")), "fixture-first");
-  assert.equal(byProfile.size, 2);
+  await assert.rejects(sessions.withTianyinPage(tianyin, guard, async () => {
+    throw Error("TIANYIN_RESULT_TIMEOUT");
+  }, { closeAfterSuccess: true }), /TIANYIN_RESULT_TIMEOUT/);
+  assert.equal((await sessions.readTianyinPage(tianyin.id))?.url(), tianyinUrl);
+  assert.equal(await sessions.withTianyinPage(tianyin, guard, async () => "已读取", { closeAfterSuccess: true }), "已读取");
+  assert.equal((await sessions.neteaseStatus(tianyin.id)).opened, false);
+  assert.equal(await sessions.readTianyinPage(tianyin.id), undefined);
+  await sessions.withTianyinPage(tianyin, guard, async page => {
+    await page.goto(tianyinUrl);
+    assert.equal(await page.evaluate(() => localStorage.getItem("account")), "fixture-tianyin");
+  });
+  assert.equal(byProfile.size, 3);
+});
+
+test("Tianyin submits from home and reads the fresh reply even when the old panel stays open", { timeout: 25_000 }, async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const home = "https://music.163.com/st/tianyin";
+  const url = home + "/ai-lyric";
+  const opened = [];
+  await page.route("**/*", route => {
+    const address = route.request().url();
+    if (address !== home && address !== url) return route.abort();
+    opened.push(address);
+    if (address === home) return route.fulfill({
+      contentType: "text/html; charset=utf-8",
+      body: `<a data-log="btn_web_aisong_nav_lyric" href="/st/tianyin/ai-lyric">AI作词</a>
+      <main>
+        <textarea placeholder="说说你的想法或故事，一起来创作吧"></textarea>
+        <footer><button>AI作词</button><button id="writer"><img alt="">余声</button>
+        <button id="send" disabled>生成</button></footer>
+      </main>
+      <aside hidden><div>选择词人</div><div><span id="option">云疏月</span><span>国风词人</span></div></aside>
+      <script>
+        const box = document.querySelector('textarea');
+        const writer = document.getElementById('writer');
+        const menu = document.querySelector('aside');
+        const send = document.getElementById('send');
+        writer.onclick = () => { if (box.value) menu.hidden = false; };
+        document.getElementById('option').onclick = () => {
+          writer.lastChild.textContent = '云疏月';
+          menu.hidden = true;
+          send.disabled = false;
+        };
+        send.onclick = () => {
+          sessionStorage.setItem('submission', JSON.stringify({ prompt: box.value, writer: writer.textContent }));
+          location.href = '/st/tianyin/ai-lyric';
+        };
+      </script>`,
+    });
+    return route.fulfill({
+      contentType: "text/html; charset=utf-8",
+      body: `<div data-log="btn_web_aisong_lyric_writer_item" role="button"><span>云疏月</span></div>
+      <textarea class="ai-lyric-input"></textarea>
+      <div id="cards"><div><p>归途与初雪</p></div><div id="old"><span>眉间落雪</span><span>2020/01/01 11:15:29</span></div></div>
+      <section><header><h2>眉间落雪</h2><button>复制</button><button>去作歌</button></header>
+      <div contenteditable="true">这是上一次生成的歌词内容</div></section>
+      <script>
+        document.getElementById('old').onclick = () => { document.body.dataset.oldClicked = 'true'; };
+        const submission = JSON.parse(sessionStorage.getItem('submission'));
+        if (submission) {
+          setTimeout(() => {
+            const history = document.getElementById('cards');
+            const prompt = document.createElement('div');
+            prompt.innerHTML = '<p><span></span></p>';
+            prompt.querySelector('span').textContent = submission.prompt;
+            history.append(prompt);
+            const stamp = new Intl.DateTimeFormat('sv-SE', {
+              timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium',
+            }).format(new Date()).replaceAll('-', '/');
+            history.insertAdjacentHTML('beforeend', '<div id="answer"><span id="answer-title">山月不知</span><span>' + stamp + '</span></div>');
+            document.getElementById('answer').onclick = event => {
+              document.body.dataset.cardClicks = String(Number(document.body.dataset.cardClicks || 0) + 1);
+              if (event.target.id !== 'answer-title') return;
+              document.querySelector('h2').textContent = '山月不知';
+              setTimeout(() => {
+                document.querySelector('[contenteditable]').innerText = '[Verse1]\\n石阶覆上薄薄的新霜';
+              }, 1600);
+            };
+          }, 2800);
+        }
+      </script>`,
+    });
+  });
+  const writers = await listTianyinWriters(page);
+  assert.equal(writers.writers[0]?.name, "云疏月");
+  const output = await writeTianyinLyrics(page, { writer: "云疏月", prompt: "归途与初雪" });
+  assert.deepEqual(opened, [home, url, home, url]);
+  assert.equal(page.url(), url);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem("submission"))),
+    { prompt: "归途与初雪", writer: "云疏月" });
+  assert.deepEqual(output, { title: "山月不知", lyrics: "[Verse1]\n石阶覆上薄薄的新霜", writer: "云疏月" });
+  assert.deepEqual(await page.evaluate(() => ({ clicks: document.body.dataset.cardClicks, old: document.body.dataset.oldClicked })),
+    { clicks: "2", old: undefined });
 });
 
 test("all managed platforms allocate an independent browser profile per account", async () => {

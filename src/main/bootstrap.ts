@@ -349,8 +349,9 @@ const tianyinRunner = new TianyinLyricRunner({
   available: () => mode === "production" && !offlineAcceptance && !switching && !closing,
   rpc,
   generate: async ({ accountId, writer, prompt }) => {
-    const guard = await tianyinAccountGuard(accountId);
-    return accountBrowsers.withTianyinPage(accountId, guard, page => writeTianyinLyrics(page, { writer, prompt }));
+    const { account, guard } = await tianyinAccountScope(accountId, true);
+    return accountBrowsers.withTianyinPage(account, guard, page => writeTianyinLyrics(page, { writer, prompt }),
+      { closeAfterSuccess: true });
   },
 });
 const miguPublication = new MiguPublication({
@@ -778,21 +779,9 @@ let qishuiPlansPumping = false;
 async function startPlanExecution(input: unknown) {
   const generation = coreGeneration;
   const result = await rpc("planCenter.run", input);
-  if (!result.ok || offlineAcceptance || mode !== "production" || switching || closing || generation !== coreGeneration) return result;
-  const run = result.value as PlanCenterRun;
-  const workflow = run.snapshot.workflow;
-  if (!workflow || !isQishuiStudioWorkflow(workflow.graph) || !["manual", "debug"].includes(run.source) ||
-    run.stopRequested || !["running", "waiting"].includes(run.state))
-    return result;
-  const guard = qishuiStudioWorkspaceGuard();
-  const browserMode = automationBrowsers.get();
-  void qishuiStudio.preparePlan(workflow.accountId, run.id, guard, async check => {
-    check();
-    const account = await browserAccount(workflow.accountId);
-    check();
-    return accountBrowsers.openQishuiStudio(account, check, browserMode, undefined, run.id);
-  });
-  void pumpQishuiPlans().catch(() => undefined);
+  const run = result.ok ? result.value as PlanCenterRun : undefined;
+  if (generation === coreGeneration && isQishuiStudioWorkflow(run?.snapshot.workflow?.graph))
+    void pumpQishuiPlans().catch(() => undefined);
   return result;
 }
 
@@ -832,6 +821,11 @@ async function pumpQishuiPlans() {
         if (["QISHUI_STUDIO_STOPPED", "WORKSPACE_CHANGED"].includes(reason)) return;
         status = { requestId: input.requestId, state: "failed", step: "opening-studio",
           reason: /^QISHUI_[A-Z0-9_]{1,70}$/u.test(reason) ? reason : "QISHUI_STUDIO_CONTROL_CHANGED" };
+      }
+      if (status.state === "completed") {
+        // Retire this round's browser before Core advances to the next node.
+        await accountBrowsers.closeQishuiPlanSessions(runId).catch(() => undefined);
+        guard();
       }
       await importPlanBrowserSteps(rpc, root, attemptId, "qishui", input.requestId).catch(() => undefined);
       guard();
@@ -972,17 +966,18 @@ async function browserAccount(accountId:string,artistId?:string):Promise<Platfor
   if(!result.ok)throw Error(result.error.code);
   return result.value;
 }
-async function tianyinAccountGuard(accountId: string) {
+async function tianyinAccountScope(accountId: string, allowLegacy = false) {
   if (offlineAcceptance) throw Error("TIANYIN_OFFLINE");
   const generation = coreGeneration, epoch = importEpoch;
   const account = await browserAccount(accountId);
-  if (account.provider !== "netease") throw Error("TIANYIN_ACCOUNT_REQUIRED");
+  if (account.provider !== "netease_tianyin" && !(allowLegacy && account.provider === "netease"))
+    throw Error("TIANYIN_ACCOUNT_REQUIRED");
   const guard = () => {
     if (switching || closing || mode !== "production" || generation !== coreGeneration || epoch !== importEpoch)
       throw Error("WORKSPACE_CHANGED");
   };
   guard();
-  return guard;
+  return { account, guard };
 }
 async function fanqieAccount(accountId: string){
   if((await browserAccount(accountId)).provider!=='fanqie')throw Error('ACCOUNT_PROVIDER_MISMATCH');
@@ -1059,6 +1054,7 @@ async function fanqieArtistCreation(raw:unknown) {
 }
 function platformSessionError(error: unknown) {
   const code = error instanceof Error ? error.message : "";
+  if (Object.hasOwn(tianyinReasonLabels, code)) return { code, message: tianyinReasonLabels[code] };
   if (Object.hasOwn(pulePageErrors, code)) return { code, message: pulePageErrors[code as keyof typeof pulePageErrors] };
   return code.startsWith("MIGU_") ? miguPublicationFailure(error) : fanqieCatalogError(error);
 }
@@ -1089,6 +1085,16 @@ async function platformSession(method:string,input:unknown){
     const status = await accountBrowsers.puleStatus(accountId);
     guard();
     return { ...status, workWindow: accountBrowsers.workWindow(account) };
+  }
+  if (account.provider === "netease_tianyin") {
+    const opening = method === "accountSession.open";
+    if (opening) {
+      if (offlineAcceptance) throw Error("TIANYIN_OFFLINE");
+      await accountBrowsers.withTianyinPage(account, guard, openTianyin);
+    }
+    const status = await accountBrowsers.neteaseStatus(accountId);
+    guard();
+    return { ...status, workWindow: accountBrowsers.workWindow(account, artistId, opening) };
   }
   if (account.provider === "netease" && method === "accountSession.status") {
     const status = await accountBrowsers.neteaseStatus(accountId);
@@ -2039,14 +2045,14 @@ function handlers() {
       const selection = PlatformAccountIdSchema.safeParse({ accountId: payload.accountId });
       if (!selection.success) throw Error("TIANYIN_ACCOUNT_REQUIRED");
       const { accountId } = selection.data;
-      const guard = await tianyinAccountGuard(accountId);
+      const { account, guard } = await tianyinAccountScope(accountId);
       if (action === "status") {
         const value = await tianyinStatus(await accountBrowsers.readTianyinPage(accountId));
         guard();
         return { ok: true, value };
       }
       if (action === "open" || action === "writers") {
-        const value = await accountBrowsers.withTianyinPage(accountId, guard,
+        const value = await accountBrowsers.withTianyinPage(account, guard,
           page => action === "open" ? openTianyin(page) : listTianyinWriters(page));
         return { ok: true, value };
       }
@@ -2055,7 +2061,7 @@ function handlers() {
         const prompt = typeof payload.prompt === "string" ? payload.prompt.trim() : "";
         if (!writer) throw Error("TIANYIN_WRITER_REQUIRED");
         if (!prompt) throw Error("TIANYIN_PROMPT_REQUIRED");
-        const value = await accountBrowsers.withTianyinPage(accountId, guard, page => writeTianyinLyrics(page, { writer, prompt }));
+        const value = await accountBrowsers.withTianyinPage(account, guard, page => writeTianyinLyrics(page, { writer, prompt }));
         return { ok: true, value };
       }
       throw Error("TIANYIN_ACTION");

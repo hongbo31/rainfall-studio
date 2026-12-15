@@ -5,7 +5,7 @@ import { defaultFanqieDirectoryPreferences, fanqieDirectoryPreferencesSchema,
 import type { GenerationRole } from "../../shared/generation-config";
 import { artistSongType, type ArtistProfile, type SecondSinger } from "../../shared/local-artist";
 import { defaultDoubaoLyricOptions, DoubaoLyricOptionsSchema } from "../../shared/doubao-lyrics";
-import { doubaoLyricsNode, isDoubaoLyricWorkflow, isTianyinLyricWorkflow, tianyinLyricsNode } from "../../shared/plan-workflow-graph";
+import { doubaoLyricsNode, isDoubaoLyricWorkflow, isTianyinLyricWorkflow, tianyinLyricsNode, tianyinLyricUpstream } from "../../shared/plan-workflow-graph";
 import { DoubaoLyricFields } from "./DoubaoLyricAutomation";
 import { TianyinLyricFields } from "./TianyinLyricFields";
 import { defaultTianyinLyricOptions, TianyinLyricOptionsSchema, type TianyinLyricOptions } from "../../shared/tianyin-lyrics";
@@ -26,8 +26,9 @@ import { QishuiAiSongSchema, qishuiAiVideoModels, qishuiInstrumentalStyleSuffix,
 import { useQishuiStyles } from "../use-qishui-styles";
 import { browserMusicProvider, browserMusicProviders, defaultWorkflowQishuiAiInputs, defaultWorkflowQishuiInputs, withoutWorkflowLyrics,
   workflowBrowserMusic, workflowLyricComposition, workflowLyricFields, workflowQishuiInputFields, workflowQishuiInputsComplete,
-  type WorkflowBrowserMusic, type WorkflowQishuiAiInputs, type WorkflowQishuiInputs, type WorkflowQishuiRelease } from "../../shared/plan-workflow-fields";
-import { publicationWorkflowHandler, qishuiReleaseSources, workflowNodesCatalog, type WorkflowNodeDefinition } from "../../shared/platform-directory";
+  tianyinNeedsUpstream, workflowSourceIsLyrics,
+  type WorkflowBrowserMusic, type WorkflowNodeOutput, type WorkflowQishuiAiInputs, type WorkflowQishuiInputs, type WorkflowQishuiRelease } from "../../shared/plan-workflow-fields";
+import { musicUpstreamOutputs, publicationWorkflowHandler, qishuiReleaseSources, workflowNodesCatalog, type WorkflowNodeDefinition } from "../../shared/platform-directory";
 import type { PromptSummary, SavedPrompt } from "../../shared/prompt-library";
 import { fanqieScope } from "../fanqie-accounts";
 import { names, useStudio, useStudioRequest } from "../context";
@@ -129,12 +130,13 @@ function canonicalBrowserMusic(config: WorkflowBrowserMusic): WorkflowBrowserMus
 
 const lyricOutputs = (instrumental: boolean) => Object.entries(workflowLyricFields).filter(([key]) => !instrumental || key !== "lyrics");
 
-function MusicNodeSettings({ config, accounts, instrumental, upstream, inherited, inheritedLabel, hasImageProfile, onChange }: {
+function MusicNodeSettings({ config, accounts, instrumental, upstream, sourceOutputs, inherited, inheritedLabel, hasImageProfile, onChange }: {
   config: WorkflowBrowserMusic; accounts: PlatformAccount[]; instrumental: boolean; upstream: string;
+  sourceOutputs: WorkflowNodeOutput[];
   inherited?: Record<string, string | undefined | null>; inheritedLabel: string; hasImageProfile: boolean;
   onChange: (value: WorkflowBrowserMusic) => void;
 }) {
-  const outputs = lyricOutputs(instrumental);
+  const outputs = sourceOutputs.filter(option => !instrumental || !workflowSourceIsLyrics(option.key));
   const inputs = instrumental ? withoutWorkflowLyrics(config.inputs) : config.inputs;
   const accountLabel = browserMusicProviders[config.provider].label + " 账号";
   const image = config.coverImage;
@@ -180,7 +182,7 @@ function MusicNodeSettings({ config, accounts, instrumental, upstream, inherited
           onChange({ ...config, inputs: updatedInputs });
         }}>
           <option value="">{key === "alternateTitle" ? "留空" : "选择上游字段"}</option>
-          {outputs.map(([field, label]) => <option key={field} value={field}>{label}</option>)}
+          {outputs.map(({ key: field, label }) => <option key={field} value={field}>{label}</option>)}
         </select></label>)}
     </div>
   </>;
@@ -271,7 +273,8 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
           ...(browser.provider === "suno_cn" ? { 苏诺创作模式: browser.creationMode === "text" ? "文生音乐" : "自定义模式" } : {}),
           ...Object.fromEntries(Object.entries(browserInputs ?? {})
             .filter(([field]) => field !== "inspiration" && !(browserTextMode && field === "lyrics"))
-            .map(([field, output]) => [musicInputLabel(field as keyof typeof musicInputLabels, browserTextMode), workflowLyricFields[output]])),
+            .map(([field, output]) => [musicInputLabel(field as keyof typeof musicInputLabels, browserTextMode),
+              musicUpstreamOutputs(plan.workflow?.graph, "music:" + browser.provider).find(option => option.key === output)?.label ?? output])),
         } : { 音乐生成配置: configured("music") }),
       }} />
     </details>
@@ -306,12 +309,18 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     ...doubaoReviewOptions(initial?.workflow?.doubaoLyrics?.reviewSettings),
   }));
   const [platform, setPlatform] = useState<PlatformTarget | "">(initial?.workflow?.platform ?? "");
-  const tianyinAccounts: PlatformAccount[] = (data.accounts ?? []).filter((account: PlatformAccount) => account.provider === "netease");
+  const tianyinAccounts: PlatformAccount[] = (data.accounts ?? []).filter((account: PlatformAccount) => account.provider === "netease_tianyin");
+  const savedTianyinAccountId = initial?.workflow?.tianyinLyrics?.accountId;
+  const legacyTianyinAccount: PlatformAccount | undefined = savedTianyinAccountId
+    ? (data.accounts ?? []).find((account: PlatformAccount) => account.id === savedTianyinAccountId && account.provider === "netease")
+    : undefined;
   const [tianyinOptions, setTianyinOptions] = useState<TianyinLyricOptions>(() => ({
     ...defaultTianyinLyricOptions,
     accountId: initial?.workflow?.tianyinLyrics?.accountId ?? (tianyinAccounts.length === 1 ? tianyinAccounts[0].id : undefined),
     writer: initial?.workflow?.tianyinLyrics?.writer ?? defaultTianyinLyricOptions.writer,
     prompt: initial?.workflow?.tianyinLyrics?.prompt ?? "",
+    promptSource: initial?.workflow?.tianyinLyrics?.promptSource ??
+      (initial?.workflow?.tianyinLyrics ? { kind: "custom" } : undefined),
   }));
   const [artistId, setArtistId] = useState(initial?.artistId ?? "");
   const [selectedArtistAccountId, setSelectedArtistAccountId] = useState(initial?.workflow?.accountId ?? "");
@@ -412,11 +421,10 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const validDoubao = DoubaoLyricOptionsSchema.safeParse(doubaoOptions).success &&
     doubaoAccounts.some(row => row.id === doubaoOptions.accountId);
   const useTianyin = isTianyinLyricWorkflow(workflow);
-  const validTianyin = TianyinLyricOptionsSchema.safeParse(tianyinOptions).success &&
-    tianyinAccounts.some(account => account.id === tianyinOptions.accountId);
+  const tianyinUpstream = tianyinLyricUpstream(workflow);
+  const tianyinAccountId = tianyinOptions.accountId ?? (tianyinAccounts.length === 1 ? tianyinAccounts[0].id : undefined);
   const catalog = directory?.nodes ?? workflowNodesCatalog;
-  const qishuiUpstreamNode = qishuiUpstream ? catalog.find(node => node.id === qishuiUpstream) : undefined;
-  const qishuiUpstreamOutputs = qishuiUpstreamNode?.outputs ?? [];
+  const qishuiUpstreamOutputs = musicUpstreamOutputs(workflow, qishuiStudioNode, catalog);
   const qishuiUpstreamOutputKeys = new Set(qishuiUpstreamOutputs.map(output => output.key));
   const profiles = directory?.profiles ?? initialProfiles;
   const defaults = directory?.defaults ?? initialDefaults;
@@ -600,6 +608,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const browser = browserConfig && canonicalBrowserMusic(browserConfig);
   const browserAccounts = accounts.filter(row => row.provider === browserProvider);
   const browserUpstream = workflow.edges.find(link => link.to === "music:" + browserProvider)?.from;
+  const browserOutputs = musicUpstreamOutputs(workflow, "music:" + browserProvider, catalog);
   const imageChoice = browser?.coverImage;
   const coverProfile = imageChoice && imageCredentialProfiles(profiles, imageChoice.providerId, defaults.image).find(profile =>
     !imageChoice.profileId || profile.id === imageChoice.profileId);
@@ -624,12 +633,27 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const selected = (role: GenerationRole, options: ApiProfile[]) => profileOverrides[role]
     ? options.find(row => row.id === profileOverrides[role]) : defaultFor(role, options);
   const music = selected("music", musicProfiles);
+  const savedTianyinSource = tianyinOptions.promptSource;
+  const tianyinSource = savedTianyinSource?.kind === "custom" ? savedTianyinSource
+    : tianyinUpstream ? savedTianyinSource?.kind === "upstream" ? savedTianyinSource
+      : { kind: "upstream" as const, field: instrumental ? "style" as const : "lyrics" as const }
+      : { kind: "engine" as const };
+  const tianyinConfig = { ...tianyinOptions, accountId: tianyinAccountId, promptSource: tianyinSource };
+  const tianyinUsesText = useTianyin && tianyinNeedsUpstream({ graph: workflow, tianyinLyrics: tianyinConfig,
+    qishuiStudio: qishuiStudio ? { ...qishuiDraft, inputs: Object.fromEntries(
+      workflowQishuiInputFields(qishuiDraft.creationMode, instrumental).map(key => [key, qishuiInputs[key]])),
+      aiInputs: qishuiAiInputs } : undefined, browserMusic: browser });
+  const validTianyin = TianyinLyricOptionsSchema.safeParse(tianyinConfig).success &&
+    (tianyinAccounts.some(account => account.id === tianyinAccountId) ||
+      !!legacyTianyinAccount && legacyTianyinAccount.id === tianyinAccountId) &&
+    (tianyinSource.kind !== "engine" || !!doubaoEngine) &&
+    (!tianyinUsesText || !!selected("text", textProfiles));
   const count = Number(countValue);
   const validCount = PlanGenerationCountSchema.safeParse(count).success;
   const connectedGraph = PlanWorkflowGraphSchema.safeParse(workflow).success;
   const completeGraph = connectedGraph && workflow.nodes.every(id => catalog.some(node => node.id === id && node.available));
   const completeBrowserInputs = !browser || browser.provider !== "suno_cn" || browser.creationMode !== "text" ||
-    !!browser.inputs.style && (!instrumental || browser.inputs.style !== "lyrics");
+    !!browser.inputs.style && (!instrumental || !workflowSourceIsLyrics(browser.inputs.style));
   const configuredDownload = !destination || downloadTarget && (!miguTemplate || !!template && !promptLibrary.error);
   const creativeSource = miguCreation ? miguTemplate && template : artistLookup.verified && artist;
   const completeGeneration = creativeSource && account && validCount && configuredDownload &&
@@ -706,7 +730,8 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       else if (nextUpstream !== browserUpstream || oldText !== nextText && !!browserUpstream)
         setBrowserDraft(previous => previous && { ...previous, inputs: {} });
       const nextQishuiUpstream = next.edges.find(edge => edge.to === qishuiStudioNode)?.from;
-      if (qishuiUpstream !== nextQishuiUpstream) setQishuiInputs(nextQishuiUpstream === doubaoLyricsNode ? defaultWorkflowQishuiInputs : {});
+      if (qishuiUpstream !== nextQishuiUpstream) setQishuiInputs(
+        nextQishuiUpstream === doubaoLyricsNode || nextQishuiUpstream === tianyinLyricsNode ? defaultWorkflowQishuiInputs : {});
       if (qishuiUpstream !== nextQishuiUpstream) setQishuiAiInputs(nextQishuiUpstream
         ? defaultWorkflowQishuiAiInputs : { inspiration: [] });
     }
@@ -773,7 +798,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               : platform === "fanqie" ? { platform, accountId: qishuiPublicationAccountId, ...(fanqieBatch.success ? { fanqieBatch: fanqieBatch.data } : {}) }
                 : { platform, accountId: qishuiPublicationAccountId }) } : {}),
           ...(useDoubao && { doubaoLyrics: doubaoOptions }),
-...(useTianyin && { tianyinLyrics: tianyinOptions }),
+          ...(useTianyin && { tianyinLyrics: tianyinConfig }),
           ...(qishuiReleaseLinked && (!qishuiInstrumentalRelease && releaseLink || releaseLyrics) ? { qishuiRelease: {
             ...(!qishuiInstrumentalRelease && releaseLink ? { link: releaseLink } : {}),
             ...(releaseLyrics ? { lyrics: releaseLyrics } : {}),
@@ -804,7 +829,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
             styleTemplateId: qishuiTargetStyle?.isDefault ? undefined : qishuiTargetStyle?.id },
           mode: "musician", inspiration: "", maxRewrites: 0 },
         material: { source: "workflow" }, outputs: { lyrics: studioWithLyrics, cover: false, music: true },
-        ...(studioWithLyrics && (textId || useDoubao || useTianyin) ? { routing: { text: useDoubao || useTianyin ? { source: "default" } : { source: "override", profileId: textId },
+        ...(studioWithLyrics && (textId || useDoubao || useTianyin) ? { routing: { text: useDoubao || useTianyin && !tianyinUsesText ? { source: "default" } : { source: "override", profileId: textId },
           image: { source: "default" }, music: { source: "default" } } } : {}),
         text: { consent: false }, music: { route: "manual", consent: false },
       });
@@ -841,7 +866,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       songType: instrumental ? "instrumental" : "vocal",
       workflow: { accountId: account.id, ...(platform ? { platform } : {}), graph: workflow,
         ...(useDoubao && { doubaoLyrics: doubaoOptions }),
-        ...(useTianyin && { tianyinLyrics: tianyinOptions }),
+        ...(useTianyin && { tianyinLyrics: tianyinConfig }),
         ...(browser ? { browserMusic: { ...browser,
           ...(miguTemplate?.instrumental && { inputs: withoutWorkflowLyrics(browser.inputs) }),
           ...(imageChoice && { coverImage: { ...imageChoice, profileId: coverProfile?.id ?? imageChoice.profileId } }) } } : {}),
@@ -855,7 +880,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         }),
         mode, inspiration: mode === "inspiration" ? inspiration.trim() : "", maxRewrites: 0 },
       material: { source: "workflow" }, outputs: { lyrics: !instrumental, cover: coverEnabled, music: true },
-      routing: { text: useDoubao ? { source: "default" } : selection("text", textProfiles), image: browser ? route(coverProfile?.id ?? "") : selection("image", imageProfiles),
+      routing: { text: useDoubao || useTianyin && !tianyinUsesText ? { source: "default" } : selection("text", textProfiles), image: browser ? route(coverProfile?.id ?? "") : selection("image", imageProfiles),
         music: browser ? { source: "default" } : selection("music", musicProfiles) },
       text: { ...initial?.text, consent: false },
       music: { ...initial?.music, route: browser ? browserMusicProviders[browser.provider].route : "pule",
@@ -1041,12 +1066,11 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
             </div>
           </>}
           {selectedNode.id === tianyinLyricsNode && <>
-            <TianyinLyricFields value={tianyinOptions} change={setTianyinOptions} accounts={tianyinAccounts} />
-            <p className="muted">运行时会在受控的网易云音乐窗口里打开网易天音作词，需要先在「平台管理 → 作词 → 网易天音」登录一次。</p>
+            <TianyinLyricFields value={tianyinConfig} change={setTianyinOptions} accounts={tianyinAccounts}
+              legacyAccount={legacyTianyinAccount} engineName={doubaoEngine?.name} upstream={tianyinUpstream && titleOf(tianyinUpstream)} instrumental={instrumental} />
+            <button type="button" onClick={() => go("platform-accounts", "netease_tianyin")}>管理网易天音账号</button>
             <div className="plan-workflow-outputs"><span>返回结果</span>
-              {(selectedNode.id === qishuiUpstream ? qishuiUpstreamOutputs
-                : lyricOutputs(!writesLyrics).map(([key, label]) => ({ key, label })))
-                .map(({ key, label }) => <span className="badge" key={key}>{label}</span>)}
+              {selectedNode.outputs?.map(({ key, label }) => <span className="badge" key={key}>{label}</span>)}
             </div>
           </>}
           {selectedNode.id !== doubaoLyricsNode && selectedNode.id !== tianyinLyricsNode && (selectedNode.kind === "lyrics" || selectedNode.kind === "text") && <>
@@ -1063,7 +1087,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
             </div>
           </>}
           {browser && selectedNode.id === "music:" + browser.provider && <>
-            <MusicNodeSettings config={browser} accounts={browserAccounts} instrumental={instrumental}
+            <MusicNodeSettings config={browser} accounts={browserAccounts} instrumental={instrumental} sourceOutputs={browserOutputs}
               upstream={browserUpstream ? titleOf(browserUpstream) : ""} inherited={miguCreation ? miguFields : inherited}
               inheritedLabel={miguCreation || scopedPlatform === "fanqie" ? "风格模板" : "艺人资料"}
               hasImageProfile={!!coverProfile} onChange={setBrowserDraft} />

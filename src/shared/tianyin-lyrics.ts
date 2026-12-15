@@ -21,18 +21,31 @@ export function tianyinWriter(name: string | undefined) {
 
 export const tianyinPromptLimit = 3000;
 
+export const TianyinUpstreamFieldSchema = z.enum(["lyrics", "style", "title", "alternateTitle"]);
+const TianyinPromptSourceSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("custom") }),
+  z.strictObject({ kind: z.literal("engine") }),
+  z.strictObject({ kind: z.literal("upstream"), field: TianyinUpstreamFieldSchema }),
+]);
 export const TianyinLyricOptionsSchema = z.strictObject({
   accountId: z.uuid().optional(),
   writer: z.string().trim().min(1).max(20),
-  prompt: z.string().trim().min(1).max(tianyinPromptLimit),
-});
+  prompt: z.string().trim().max(tianyinPromptLimit),
+  promptSource: TianyinPromptSourceSchema.optional(),
+}).refine(value => (value.promptSource?.kind ?? "custom") !== "custom" || !!value.prompt, "TIANYIN_PROMPT_REQUIRED");
 export type TianyinLyricOptions = z.infer<typeof TianyinLyricOptionsSchema>;
 
+export type TianyinPromptSource = z.infer<typeof TianyinPromptSourceSchema>;
 export const defaultTianyinLyricOptions: TianyinLyricOptions = { writer: "叶峰", prompt: "" };
 
 export const tianyinReasonLabels: Record<string, string> = {
-  TIANYIN_NODE_CONFIG_REQUIRED: "请为网易天音节点选择作词人并填写作词文案",
-  TIANYIN_ACCOUNT_REQUIRED: "请为网易天音节点选择可用的网易云音乐账号",
+  TIANYIN_NODE_CONFIG_REQUIRED: "请为网易天音节点选择作词人和有效的作词文案来源",
+  TIANYIN_ENGINE_REQUIRED: "请为关联的发布平台风格模板配置提示词引擎",
+  TIANYIN_UPSTREAM_REQUIRED: "请连接上游 AI 作词节点",
+  TIANYIN_UPSTREAM_OUTPUT_REQUIRED: "上游 AI 作词没有返回所选字段，请检查作词结果或更换文案来源",
+  TIANYIN_UPSTREAM_FAILED: "上游 AI 作词未完成，请查看作词记录",
+  TIANYIN_WAITING_UPSTREAM: "正在等待上游 AI 作词返回",
+  TIANYIN_ACCOUNT_REQUIRED: "请在账号管理维护网易天音账号，再为节点选择账号",
   TIANYIN_OFFLINE: "离线验收期间无法打开网易天音",
   TIANYIN_ACCOUNT_BUSY: "此账号有正在运行的网易天音作词操作",
   TIANYIN_LOGIN_REQUIRED: "请在该网易云账号的专属窗口完成登录",
@@ -41,6 +54,7 @@ export const tianyinReasonLabels: Record<string, string> = {
   TIANYIN_PROMPT_BOX_MISSING: "没找到网易天音的作词输入框，请核对该窗口页面",
   TIANYIN_GENERATE_BUTTON_MISSING: "没找到「生成」按钮，请核对该窗口页面",
   TIANYIN_WRITER_MISSING: "没找到所选作词人，请在网易天音窗口确认下拉内容",
+  TIANYIN_RESULT_TITLE_MISSING: "网易天音未返回可识别的歌名，请在官网窗口核对本轮结果",
   TIANYIN_RESULT_TIMEOUT: "等待网易天音返回歌词超时，请在该窗口核对结果",
   TIANYIN_BROWSER_UNAVAILABLE: "无法打开网易天音页面，请检查网络",
   TIANYIN_BROWSER_ACTION_FAILED: "网易天音网页操作失败，请在该窗口核对进度后再重试",
