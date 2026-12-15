@@ -20,7 +20,14 @@
 
 ## 构建、发布与验证
 
-TypeScript、苏诺原 WAV 恢复 18 项测试及妙响工程清理 2 项测试通过。全量 `tests/plan-workflow-refactor.test.mjs` 有 33 项失败，未据此声称全套回归通过；详细错误和本次构建、Release 资产校验结果在打包发布后补录。未在可见客户端实际点击检查更新，真实官网写入未执行。
+TypeScript、苏诺原 WAV 恢复 18 项测试及妙响工程清理 2 项测试通过。`tests/plan-workflow-refactor.test.mjs` 全量运行 138 项中通过 105 项、失败 33 项，存在未通过的既有计划工作流覆盖；因此不将完整回归标记为通过。
+
+本机 `Build-Latest.ps1 -Local -Installer -DeferCleanup` 成功，记录 `rsb-bc770a7c`，来源提交 `156fcfc6e2ad37d742baedcb0f9a11e5f462a2c0`。安装包解包载荷核对 3,565 个文件，随包 SQLite、PowerShell 7、FFmpeg/FFprobe、Sharp、Chromium 和 Android APK 检查通过。由于本机没有公开 preview.33 的更新包，未生成本机差分包；发布工作流负责下载公开基线并生成差分。
+
+- 本机安装程序：[RainfallStudio-0.12.0-preview.34-156fcfc6e2ad-win-x64-Setup.exe](E:/WYX/wyx/rainfall-studio-build/release-preview34-20261215/out-local/RainfallStudio-0.12.0-preview.34-156fcfc6e2ad-win-x64-Setup.exe)，SHA-256 `9aeb65bf636229288d6b7b6640c290b483c313db8a00cfb6add36cc95d036e87`。
+- 本机完整更新包 SHA-256 `25dffc722155489e7aa5adbcd5ea1bc69f6def2ae29163527e6d2592b869630c`。
+
+GitHub Actions 与 Release 资产校验结果在推送后补录。未在可见客户端实际点击检查更新，真实官网写入未执行。
 
 ## 回退
 
