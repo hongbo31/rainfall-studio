@@ -1820,6 +1820,61 @@ test("工程文件加载后交替删除新项目和未命名工程，只确认�
   assert.equal(await page.evaluate(() => window.wrongDialogDelete), undefined);
 });
 
+test("按官网工程列表的卡片 ID 逐个删除，保留已有发行链接并核实每次回执", { timeout: 35_000 }, async t => {
+  const { page } = await setup(t);
+  const protectedId = "8000000000000000001";
+  const firstId = "8000000000000000002";
+  const secondId = "8000000000000000003";
+  const namedId = "8000000000000000004";
+  const newlyLoadedId = "8000000000000000005";
+  const entries = [[protectedId, "新项目"], [firstId, "新项目"], [secondId, "未命名工程"], [namedId, "已命名作品"]];
+  await page.context().route("**/studio/assets", route => route.fulfill({ contentType: "text/html; charset=utf-8", body: [
+    '<button id="project-tab">工程文件</button><div role="list" aria-label="工程文件列表"></div>',
+    '<style>article:not(:hover) [aria-label="更多操作"] { visibility:hidden }</style>',
+    '<script>',
+    'const list = document.querySelector("[role=list]");',
+    'window.deletedProjects = [];',
+    'function append(id, title) {',
+    '  const row = document.createElement("div");',
+    '  row.setAttribute("role", "listitem");',
+    '  row.dataset.assetId = id;',
+    '  row.innerHTML = \'<article aria-label="\' + title + \'"><div>封面</div><div><div><div>\' + title +',
+    '    \'</div></div></div><div><div><div role="button" aria-label="更多操作">更多</div></div></div></article>\';',
+    '  row.querySelector(\'[aria-label="更多操作"]\').onclick = () => {',
+    '    const menu = document.createElement("div");',
+    '    menu.setAttribute("role", "menu");',
+    '    menu.innerHTML = "<span>删除</span>";',
+    '    document.body.append(menu);',
+    '    menu.onclick = () => {',
+    '      menu.remove();',
+    '      const modal = document.createElement("div");',
+    '      modal.setAttribute("role", "dialog");',
+    '      modal.innerHTML = \'<h5>确定删除工程文件？</h5><div>确认删除<span class="deleteConfirmTarget-fixture">\' + title +',
+    '        \'</span>吗？</div><button aria-label="confirm"><span>删除</span></button>\';',
+    '      document.body.append(modal);',
+    '      modal.querySelector("button").onclick = () => {',
+    '        window.deletedProjects.push(id);',
+    '        setTimeout(() => {',
+    '          row.remove();',
+    '          modal.remove();',
+    '          if (id === "' + firstId + '") append("' + newlyLoadedId + '", "新项目");',
+    '        }, 180);',
+    '      };',
+    '    };',
+    '  };',
+    '  list.append(row);',
+    '}',
+    'document.getElementById("project-tab").onclick = () => setTimeout(() => {',
+    JSON.stringify(entries) + '.forEach(([id, title]) => append(id, title));',
+    '}, 200);',
+    '</script>',
+  ].join("\n") }));
+  await deleteQishuiUntitledProjects(page, () => {}, new Set([protectedId]));
+  assert.deepEqual(await page.evaluate(() => window.deletedProjects), [firstId, secondId]);
+  assert.deepEqual(await page.getByRole("listitem").evaluateAll(rows => rows.map(row => row.dataset.assetId)),
+    [protectedId, namedId, newlyLoadedId]);
+});
+
 for (const mode of ["点击链接", "链接被遮挡", "手填工程链接", "手填工程授权提交", "计划授权提交", "计划截断重跑"]) test(`汽水工程跳转从当前作品更多菜单等待本次 AI 回复，再进入发布设置（${mode}）`, { timeout: 45_000 }, async t => {
   const blocked = mode === "链接被遮挡";
   const manualSubmit = mode === "手填工程授权提交";

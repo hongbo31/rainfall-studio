@@ -1,5 +1,13 @@
 # Rainfall Studio 项目交接
 
+## 妙响工程清理官网验证（2026-12-15）
+
+按官网单条工程和真实项目 ID 定位。已验证二次确认后发出匹配该工程的删除请求，并在浏览器拦截写入。6 项回归通过，Windows 候选 `source-91cf721d`。[交接](2026-12-15-miaoxiang-project-cleanup-live-debug.md)
+
+## 苏诺双首 WAV 下载恢复与诊断（2026-12-15）
+
+《苔痕待月》所在第二轮已保存 A 版，B 版《探窗问山鬼》在准备 WAV 时中断。修复网页弹窗被拦时无法打开重试页的路径，并将 WAV 页面操作写入计划执行记录。22 项定向测试及 Windows 后台构建通过。[交接](2026-12-15-suno-second-round-wav-diagnostics.md)
+
 ## Windows preview.33 发布（2026-12-15）
 
 本轮纳入网易天音账号与作词流程、汽水详情编辑器点击回退，并升版至 `0.12.0-preview.33`。源码 `36d6e8f2` 已推送；本机隔离安装包验证通过，GitHub Release 已设为 Latest，preview.32 → preview.33 差分包为 2.36 MB。[发布记录](2026-12-15-preview33-release.md)

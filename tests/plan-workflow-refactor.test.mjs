@@ -27,6 +27,7 @@ const { outputFiles } = await build({
     export { saveQishuiStudioSettings, listQishuiStyles, saveQishuiStyle, listQishuiStudioGeneratedCandidates, readQishuiStudioRun,
       recordQishuiStudioCheckpoint, qishuiStudioLinkedProjectIds, recordQishuiReleaseFailure, listQishuiReleaseFailures } from './src/core/qishui-studio';
     export { createPlanPuleRunner } from './src/main/plan-pule';
+    export { recordBrowserStep } from './src/main/browser-step-log';
     export { preparePlanDownloads, setDownloadDirectory } from './src/core/download-archive';
     export { CenterStore } from './src/core/plan-center/storage';
     export { planFanqieAction, planFanqieJobs } from './src/core/plan-fanqie';
@@ -44,7 +45,7 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
   compiled, compiled.exports, createRequire(import.meta.url), project,
 );
 const { Repository, PlanWorkflowGraphSchema, PlanCenterService, LyricWritingService, saveAccountLocalArtist, ProviderTextAdapter, saveGenerationConfig, executePlanCenter,
-  tickPlanCenter, planPuleAction, createPlanPuleRunner, preparePlanDownloads, setDownloadDirectory,
+  tickPlanCenter, planPuleAction, createPlanPuleRunner, recordBrowserStep, preparePlanDownloads, setDownloadDirectory,
   CenterStore, planFanqieAction, planFanqieJobs, createPlanFanqiePublisher, readWorkflowPublication, recordWorkflowQishuiSubmission,
   syncWorkflowPublications, workflowQishuiScope, resolveFanqieWork, tickPlanLyrics, workflowCreationDraft, callPublicationTasks, tickPublicationTasks,
   coverInboxStatus, planCoverImage, recoverCoverImages, scanCoverInbox, planQishuiStudioAction, saveQishuiStudioSettings,
@@ -1781,6 +1782,7 @@ function musicFixture(t, { secondSinger, instrumental, vocalGender, count, graph
     }, withMusicAdapter: async (_scope, f) => f(adapter) },
     rpc: async (method, raw) => {
       if (method === "internal.planPule.assets") observeAssets?.(raw.songs);
+      if (method === "internal.planCenter.stepLogs") return { ok: true, value: x.center.appendStepLogs(raw) };
       try { return { ok: true, value: await planPuleAction(x.studio, method.split(".").at(-1), raw) }; }
       catch (error) { fixtureErrors.push(error.message); return { ok: false, error: { code: error.message } }; }
     } });
@@ -2029,6 +2031,7 @@ for (const failedVersion of ["A", "B"]) test(`Suno receipt checkpoints resume th
     count: 1, cover: true, sunoCn: true, secondSinger: { name: "歌手乙" },
     browser: root => ({
       stagingDirectory: path.join(root, "staging"),
+      diagnosticsRoot: root,
       async withTaskPage(_scope, _signal, run) { return run({}); },
       async runSuno(_page, input, hooks, { prepareOnly, versions, resumeRows }) {
         const ids = [input.requestId + ":A", input.requestId + ":B"];
@@ -2048,6 +2051,9 @@ for (const failedVersion of ["A", "B"]) test(`Suno receipt checkpoints resume th
         assert.equal(input.requestId, requestId);
         assert.deepEqual(resumeRows, originalRows);
         await assert.rejects(hooks.beforeCharge("generation"), /SUNO_CN_WAV_RECOVERY_REQUIRED/u);
+        await recordBrowserStep("wait", "ok", `prepare-wav-${failedVersion}`, {
+          target: "official-wav-before-file-transfer",
+        });
         visits.push(versions);
         for (const version of versions) {
           if (version === failedVersion && visits.length === 1) continue;
@@ -2071,6 +2077,7 @@ for (const failedVersion of ["A", "B"]) test(`Suno receipt checkpoints resume th
   await x.pump();
   const failed = x.center.list().stageAttempts.find(row => row.stage === "music_assets");
   assert.equal(failed.reason, failure);
+  assert.ok(failed.stepLogs.some(log => log.target === "official-wav-before-file-transfer" && log.outcome === "succeeded"));
   assert.deepEqual(failed.result.sunoWavs.sha256, ["A", "B"].map(version => version === failedVersion ? null : checkpointHash(version)));
   x.rpc("retry", { attemptId: failed.id });
   x.advance();

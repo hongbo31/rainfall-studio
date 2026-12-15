@@ -122,6 +122,8 @@ function sunoWavRecoveryMessage(code?:string) {
 const sunoWavFailures:Record<string,string>={
  PROVIDER_TIMEOUT:'官网获取原 WAV 超时',
  PREPARATION_STALLED:'原 WAV 准备窗口长时间未更新',
+ BROWSER_INTERRUPTED:'准备原 WAV 时浏览器操作中断',
+ RETRY_TAB_UNAVAILABLE:'未能打开原 WAV 重试页',
  NOT_STARTED:'浏览器下载未开始',
  TRANSFER_INCOMPLETE:'原 WAV 文件传输未完成',
  VALIDATION_FAILED:'原 WAV 文件不完整或格式异常',

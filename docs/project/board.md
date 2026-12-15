@@ -1,5 +1,9 @@
 # Rainfall Studio 项目台账
 
+2026-12-15，修复妙响工程清理误取整表和漏读官网项目 ID。真实页面确认请求已核对并拦截写入，6 项回归及后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-project-cleanup-live-debug.md)
+
+2026-12-15，苏诺 WAV 重试在当前登录会话内直接打开新标签页，保留已校验文件，计划详情可查看下载页面操作。22 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-suno-second-round-wav-diagnostics.md)
+
 2026-12-15，发布 Windows preview.33。汽水详情编辑器入口回归、TypeScript 和 Build-Latest 隔离安装验证通过；GitHub Actions 发布成功，Latest 已切换，preview.32 → preview.33 差分包 2.36 MB。[交接](../../handoff/2026-12-15-preview33-release.md)
 
 2026-12-15，妙响工程文件清理更新为统计「新项目」和「未命名工程」并逐项确认删除。4 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-untitled-project-cleanup.md)

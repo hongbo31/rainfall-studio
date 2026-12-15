@@ -192,7 +192,7 @@ for (const scenario of ["rename", "download", "still limited", "missing identity
   });
 }
 
-for (const scenario of ["menu hydration", "network evidence", "retry", "reload recovers", "fresh tab recovers B", "A blocked", "both blocked", "exhausted", "stalled", "still stalled", "late download", "cross-version", "progress", "stop", "transfer"]) {
+for (const scenario of ["menu hydration", "network evidence", "retry", "reload recovers", "fresh tab recovers B", "fresh tab with blocked popup", "A blocked", "both blocked", "exhausted", "stalled", "still stalled", "late download", "cross-version", "progress", "stop", "transfer"]) {
   test(`苏诺原 WAV 准备恢复 ${scenario}`, { timeout: 16_000 }, async t => {
     const browser = await launchHeadlessChromium(chromium);
     t.after(() => browser.close());
@@ -208,6 +208,11 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
       const body = html.replace("SCENARIO", "default").replace("</script>", `
         list.replaceChildren(song("A", firstTitle), song("B", originalTitle, createdAt));
         const fixtureCase = ${JSON.stringify(scenario)};
+        if (fixtureCase === "fresh tab with blocked popup") {
+          window.open = () => null;
+          if (${documents} === 1) sessionStorage.setItem("fixture-login", "active");
+          log("login:" + (sessionStorage.getItem("fixture-login") ?? "missing"));
+        }
         if (fixtureCase === "menu hydration") {
           const openExport = byId("export").onmouseenter;
           byId("export").onmouseenter = () => {
@@ -267,7 +272,7 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
             return;
           }
           const failedVersion = scenario === "both blocked" || version === (scenario === "A blocked" ? "A" : "B");
-          if (scenario === "fresh tab recovers B" && version === "B") {
+          if ((scenario === "fresh tab recovers B" || scenario === "fresh tab with blocked popup") && version === "B") {
             const freshTab = !window.name;
             window.name = "wav-request-used";
             if (attempt >= 3 && freshTab) return menuClick();
@@ -383,14 +388,16 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
         assert.equal(trace.includes("clicked-too-early:B"), false);
         assert.ok(trace.indexOf("menu-ready:B") < trace.indexOf("request:B:1"));
       }
+      if (scenario === "fresh tab with blocked popup")
+        assert.deepEqual(trace.filter(event => event.startsWith("login:")), Array(3).fill("login:active"));
     }
     assert.equal(documents, ["still stalled", "exhausted"].includes(scenario) ? 4
       : ["stalled", "reload recovers", "retry"].includes(scenario) ? 2
-      : ["cross-version", "fresh tab recovers B"].includes(scenario) ? 3 : 1);
+      : ["cross-version", "fresh tab recovers B", "fresh tab with blocked popup"].includes(scenario) ? 3 : 1);
     assert.equal(trace.filter(event => event.startsWith("request:A:")).length, scenario === "cross-version" ? 2 : 1);
     const expectedB = ["exhausted", "still stalled"].includes(scenario) ? 4
       : ["retry", "stalled", "reload recovers"].includes(scenario) ? 2
-      : scenario === "fresh tab recovers B" ? 3 : 1;
+      : ["fresh tab recovers B", "fresh tab with blocked popup"].includes(scenario) ? 3 : 1;
     assert.equal(trace.filter(event => event.startsWith("request:B:")).length, expectedB);
   });
 }

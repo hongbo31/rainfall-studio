@@ -18,6 +18,7 @@ import {scopedDirectory} from './browser-accounts';
 import type {TaskMusicWindowOptions,TaskMusicWindowScope} from './task-music-windows';
 import {captureAutomationFailure} from './automation-diagnostics';
 import {importPlanBrowserSteps} from './plan-browser-step-import';
+import {withBrowserStepLog} from './browser-step-log';
 
 type ClaimedTask=PlanPuleTask&{
   attemptId:string;attemptCreatedAt:string;
@@ -85,9 +86,11 @@ function removePlanAudioFiles(files:readonly string[]) {
 }
 
 function withMusicPage<T>(browser:BrowserPort,task:BrowserTask,signal:AbortSignal,run:(page:Page)=>Promise<T>,
-  options?:TaskMusicWindowOptions) {
+  options?:TaskMusicWindowOptions,requestId?:string) {
   const {accountId,provider='yourmusic'}=task.browser;
-  return browser.withTaskPage({runId:task.runId,accountId,provider},signal,run,options);
+  const root=browser.diagnosticsRoot;
+  const operation=root&&requestId?(page:Page)=>withBrowserStepLog(root,provider,requestId,()=>run(page)):run;
+  return browser.withTaskPage({runId:task.runId,accountId,provider},signal,operation,options);
 }
 
 async function stageSunoWaves(browser: BrowserPort, task: BrowserTask, signal: AbortSignal, check: () => Promise<void>,
@@ -127,7 +130,7 @@ async function stageSunoWaves(browser: BrowserPort, task: BrowserTask, signal: A
       receipt=await checkpoint({...receipt,sunoWavs:{requestId,sha256}});
     },
     generateCover:async()=>{},
-  },{prepareOnly:true,downloadPinnedRowsIfNeeded:true,versions}),{onFailure});
+  },{prepareOnly:true,downloadPinnedRowsIfNeeded:true,versions}),{onFailure},requestId);
   if(!receipt)throw Error('MUSIC_RECEIPT_INVALID');
   return planPuleReceipt.parse(receipt);
 }
@@ -194,7 +197,7 @@ async function stageSunoAssets(browser:BrowserPort,task:BrowserTask,signal:Abort
         songs[index]={id,title,lyrics:'',mime:'audio/wav',file};
       },
       generateCover:async()=>{},
-    },{versions:missing,resumeRows:receipt.sunoRows}),{retainOnError:true,onFailure});
+    },{versions:missing,resumeRows:receipt.sunoRows}),{retainOnError:true,onFailure},requestId);
   }
   return {songs,requestId};
 }
