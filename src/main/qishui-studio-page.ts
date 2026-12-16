@@ -1685,10 +1685,23 @@ async function readPublishValidation(page: Page) {
   const visible = async (text: string) => await page.getByText(text, { exact: true }).filter({ visible: true }).count() > 0;
   return {
     cutoff: await visible(releaseCutoffMessage),
+    performer: await page.locator("xpath=//div[contains(text(),'请选择表演者')]").filter({ visible: true }).count() > 0,
     lyricist: await visible("请选择作词"),
     composer: await visible("请选择作曲"),
     materials: await releaseMaterialIssue(page),
   };
+}
+
+async function selectSelfAsPerformer(page: Page, guard: Guard) {
+  const unchecked = page.locator("xpath=//button[contains(text(),'我是表演者') and @aria-checked='false']")
+    .filter({ visible: true });
+  if (await unchecked.count() !== 1) throw Error("QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE");
+  await click(unchecked, guard, "QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE", readyTimeout, "self-performer-checkbox");
+  await waitFor(guard, async () => {
+    const checked = page.locator("xpath=//button[contains(text(),'我是表演者') and @aria-checked='true']")
+      .filter({ visible: true });
+    return await checked.count() === 1 ? true : undefined;
+  }, readyTimeout, "QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
 }
 
 async function selectSelfAsAuthor(page: Page, label: "我是词作者" | "我是曲作者", guard: Guard) {
@@ -1706,7 +1719,7 @@ async function selectSelfAsAuthor(page: Page, label: "我是词作者" | "我是
 async function submitReleaseAndReadAuthorization(page: Page, title: string, publish: Locator, guard: Guard,
   progress: ReleaseProgress | undefined, retryCanvasOnCutoff: boolean, clipRetries: ReleaseClipRetries,
   releaseLyrics?: string, materialsRepaired = false) {
-  let authorsRetried = false;
+  const authorsRetried = new Set<string>();
   let publishClicked = false;
   const planCutoff = retryCanvasOnCutoff ? page.getByText(releaseCutoffMessage, { exact: true })
     .and(page.locator("div")).filter({ visible: true }) : undefined;
@@ -1732,6 +1745,7 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
     const current = await readPublishValidation(page);
     if (current.cutoff) throw Error("QISHUI_RELEASE_AUDIO_CUTOFF");
     if (current.materials) await repairMaterials(current.materials);
+    if (current.performer) await selectSelfAsPerformer(page, guard);
     if (current.lyricist) await selectSelfAsAuthor(page, "我是词作者", guard);
     if (current.composer) await selectSelfAsAuthor(page, "我是曲作者", guard);
 
@@ -1753,7 +1767,7 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
       if (terms) return { kind: "authorization" as const, terms };
       const validation = await readPublishValidation(page);
       if (validation.cutoff) await checkPlanCutoff();
-      if (validation.cutoff || validation.lyricist || validation.composer || validation.materials)
+      if (validation.cutoff || validation.performer || validation.lyricist || validation.composer || validation.materials)
         return { kind: "validation" as const, validation };
     }, authorizationDialogTimeout, "QISHUI_AUTHORIZATION_DIALOG_TIMEOUT");
     if (result.kind === "authorization") return result.terms;
@@ -1762,10 +1776,16 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
       await repairMaterials(result.validation.materials);
       continue;
     }
-    if (authorsRetried) throw Error("QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
-    authorsRetried = true;
-    if (result.validation.lyricist) await selectSelfAsAuthor(page, "我是词作者", guard);
-    if (result.validation.composer) await selectSelfAsAuthor(page, "我是曲作者", guard);
+    const roles = [
+      ...(result.validation.performer ? [["performer", () => selectSelfAsPerformer(page, guard)] as const] : []),
+      ...(result.validation.lyricist ? [["lyricist", () => selectSelfAsAuthor(page, "我是词作者", guard)] as const] : []),
+      ...(result.validation.composer ? [["composer", () => selectSelfAsAuthor(page, "我是曲作者", guard)] as const] : []),
+    ];
+    if (roles.some(([role]) => authorsRetried.has(role))) throw Error("QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
+    for (const [role, select] of roles) {
+      authorsRetried.add(role);
+      await select();
+    }
   }
 }
 

@@ -12,6 +12,19 @@
 
 已安装 Windows 客户端可在「配置中心 → 客户端更新」点击「检查更新」。本次提供 preview.34 到 preview.35 的差分包及完整更新包，下载校验后可点「重启并更新」。
 
-## 构建与回退
+## 发布结果
 
-版本文件与发布工作流升至 preview.35，打包范围包含本地的安装包清理改动。GitHub Actions 使用公开 preview.34 完整包校验差分还原。发布状态以工作流、公开 Release 与实际更新清单为准。原生可见窗口验收未安排。若需回退，使用已验证的 preview.34 安装包，保留原数据与发布资产。
+Windows x64 preview.35 已于北京时间 2026-12-16 08:47 发布为 GitHub Latest。正式构建和发布使用提交 `687b304c8b0f1b8a98815d52612ca2d8b0032ce1`，文件树与本地发布快照 `80d5dc34e03e9acddb3b6f33893421e454ebd2f3` 一致。范围包含本地的安装包清理改动。
+
+- [正式发布和完整说明](https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.35)
+- [源码与发布流程](https://github.com/hongbo31/rainfall-studio/actions/runs/49685219786)成功。Windows 安装载荷和 3,565 个清单文件、随包运行组件、42 项更新与文件清理检查、11 项更新器和进度界面检查通过。
+- [Windows x64 安装程序](https://github.com/hongbo31/rainfall-studio/releases/download/v0.12.0-preview.35/RainfallStudio-0.12.0-preview.35-687b304c8b0f-win-x64-Setup.exe)为 563,502,080 字节，SHA-256 为 `ecfb5c01e06c7c0ed24915f94f728a3c78396b7f7bc72e69c279ca4e9175a28e`。
+- 完整更新包为 564,735,104 字节，SHA-256 为 `b43ce40092b1d3a93ffd94a7c727e0a29346fc10a6091cac4d0cd765c1cf98a3`。
+- preview.34 到 preview.35 的差分包为 2,480,368 字节，SHA-256 为 `232f48798137635fada4843a8083585a092b1272fa4415e181514d559728a3bb`。发布流程以公开 preview.34 载荷还原并核对完整包。
+- Release 的 10 项资产通过大小和 SHA-256 校验。公开 Latest 的 RELEASES、差分索引及校验文件已取回核对，安装程序、完整包和差分包均通过首尾字节范围下载检查。
+
+[独立性能回归](https://github.com/hongbo31/rainfall-studio/actions/runs/49685219704)存在测试目录清理标记、缺工作流连线等失败，测试报告上传的路径还包含不受支持的相对路径。客户端更新在发布流程中通过验证，可见 Windows 客户端未做实际点击更新验收。
+
+## 回退
+
+保留 preview.34 的发布资产。需要回退时使用已验证的 preview.34 安装程序，并保留现有用户数据、桌面入口及回退版本。修复通过后续 Release 交付。
