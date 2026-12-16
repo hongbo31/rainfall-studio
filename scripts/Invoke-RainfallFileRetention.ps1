@@ -65,6 +65,7 @@ if (Test-Path -LiteralPath $workspace -PathType Container) {
     try { $receipt.browser = Invoke-RainfallBrowserArtifactRetention -Workspace $workspace -BuildCacheRoot $cache -DryRun:(!$Apply) @current }
     catch { $receipt.errors.Add('browser: ' + $_.Exception.Message) }
 }
+$pointerPath = Join-Path $env:LOCALAPPDATA 'RainfallStudioLauncher/verified-desktop.json'
 if (Test-Path -LiteralPath $buildRoot -PathType Container) {
     try { $receipt.qa = Invoke-RainfallQaArtifactRetention -BuildRoot $buildRoot -DryRun:(!$Apply) }
     catch { $receipt.errors.Add('qa: ' + $_.Exception.Message) }
@@ -76,13 +77,12 @@ if (Test-Path -LiteralPath $buildRoot -PathType Container) {
             Assert-RainfallPhysicalPath $buildScript
             $cleanupOutput = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $buildScript -BuildRoot $buildRoot -CleanupInstalled 2>&1
             if ($LASTEXITCODE -ne 0) { throw (($cleanupOutput | Out-String).Trim() ?? 'Packaged build cleanup failed.') }
-            $receipt.supersededPackages = 'checked'
+            $receipt.supersededPackages = $cleanupOutput | Select-Object -Last 1
         } catch { $receipt.errors.Add('packages: ' + $_.Exception.Message) }
     } else { $receipt.supersededPackages = 'dry-run-or-no-accepted-desktop' }
 }
 
 $roots = [Collections.Generic.List[string]]::new()
-$pointerPath = Join-Path $env:LOCALAPPDATA 'RainfallStudioLauncher/verified-desktop.json'
 if (Test-Path -LiteralPath $pointerPath -PathType Leaf) {
     try {
         Assert-RainfallPhysicalPath $pointerPath
