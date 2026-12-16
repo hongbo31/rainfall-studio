@@ -1048,13 +1048,19 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
       return cleaned.length >= 10 ? cleaned : undefined;
     }, readyTimeout, "QISHUI_EXPORT_LYRICS_UNAVAILABLE");
   }
+  const clickEditor = (target: string, unavailable: string) => {
+    const editor = qishuiSongDetailEditor(details);
+    const verifyTarget = async () => {
+      if (await details.count() !== 1) throw Error(unavailable);
+    };
+    return retryQishuiDetailAction(guard, target, [unavailable], retry =>
+      clickQishuiSongDetailAction(page, editor, guard, retry ? qishuiDetailRetryDelayMs : 5 * 60_000,
+        unavailable, target, { verifyTarget, editorFallback: true,
+          dismissSurvey: () => dismissBlockingRecommendationSurvey(page, editor) }));
+  };
   const rename = page.locator('[title="双击重命名"]').filter({ visible: true });
   if (!await rename.count()) {
-    const editor = qishuiSongDetailEditor(details);
-    const unavailable = "QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT";
-    await retryQishuiDetailAction(guard, "editor-button", [unavailable], retry =>
-      clickQishuiSongDetailAction(page, editor, guard, retry ? qishuiDetailRetryDelayMs : 5 * 60_000,
-        unavailable, "editor-button", { dismissSurvey: () => dismissBlockingRecommendationSurvey(page, editor) }));
+    await clickEditor("editor-button", "QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT");
     await confirmQishuiEditorSwitch(page, guard, async () => await rename.count() === 1,
       5 * 60_000, "QISHUI_EXPORT_EDITOR_TIMEOUT");
   }
@@ -1090,11 +1096,7 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
         return await findCandidatePoint(sameCandidate, candidate.title);
       }, 5 * 60_000, "QISHUI_CLASSIC_SPLIT_CANDIDATE_UNAVAILABLE");
       await clickAt(sameCandidate, samePoint, guard, "QISHUI_CLASSIC_SPLIT_CANDIDATE_UNAVAILABLE", "same-candidate-card");
-      const sameEditor = qishuiSongDetailEditor(candidateDetails(page, candidate.title));
-      const unavailable = "QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE";
-      await retryQishuiDetailAction(guard, "same-candidate-editor", [unavailable], retry =>
-        clickQishuiSongDetailAction(page, sameEditor, guard, retry ? qishuiDetailRetryDelayMs : 5 * 60_000,
-          unavailable, "same-candidate-editor", { dismissSurvey: () => dismissBlockingRecommendationSurvey(page, sameEditor) }));
+      await clickEditor("same-candidate-editor", "QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE");
       await confirmQishuiEditorSwitch(page, guard, async () => await sliders.count() > 0,
         5 * 60_000, "QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE");
     }

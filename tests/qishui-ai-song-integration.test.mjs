@@ -7,13 +7,48 @@ import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
-const { outputFiles } = await build({ stdin: { contents: 'export { QishuiStudio } from "./src/main/qishui-studio";',
+const { outputFiles } = await build({ stdin: { contents: 'export { QishuiStudio } from "./src/main/qishui-studio"; export { openQishuiAiSongEditor } from "./src/main/qishui-ai-song-page";',
   resolveDir: process.cwd() }, bundle: true, write: false, platform: "node", format: "esm" });
-const { QishuiStudio } = await import("data:text/javascript;base64," +
+const { QishuiStudio, openQishuiAiSongEditor } = await import("data:text/javascript;base64," +
   Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const fixtureConversationPath = "/studio/agent?enter_from=astra_home_page_new&session_id=fixture-session";
 const fixtureConversationUrl = "https://music.douyin.com" + fixtureConversationPath;
+
+test("AI 写歌详情缺少编辑器时从当前同名候选的卡片菜单打开", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <div class="assistantMessageRow-test" data-agent-message-id="generated-pair">
+      <div class="songCard-test songCompletedCard-test" aria-label="同名测试曲"><span class="duration-test">3:10</span>
+        <button aria-label="更多操作" onclick="openMenu('first')">更多</button></div>
+      <div class="songCard-test songCompletedCard-test" aria-label="同名测试曲"><span class="duration-test">3:47</span>
+        <button aria-label="更多操作" onclick="openMenu('second')">更多</button></div>
+    </div>
+    <section data-testid="agent-song-workspace-body"><div class="songTitle-test">同名测试曲</div><div class="sourceMeta-test">3:10</div></section>
+    <footer data-testid="agent-song-workspace-footer"><button>发行全曲</button></footer>
+    <script>
+      function openMenu(candidate) {
+        const item = document.createElement('button');
+        item.setAttribute('role', 'menuitem');
+        item.textContent = '编辑器';
+        item.onclick = () => {
+          document.body.dataset.editor = candidate;
+          item.remove();
+          document.body.insertAdjacentHTML('beforeend', '<div data-testid="track-header"><span>同名测试曲</span></div>' +
+            '<div data-testid="track-volume-slider" style="height:12px"></div>');
+        };
+        document.body.append(item);
+      }
+    </script>`);
+  const candidate = { messageId: "generated-pair", ordinal: 1, title: "同名测试曲", duration: "3:47" };
+  const open = () => openQishuiAiSongEditor(page, candidate, () => {}, true, 300);
+  await assert.rejects(open(), { message: "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED" });
+  await page.locator(".sourceMeta-test").evaluate(element => { element.textContent = "3:47"; });
+  await open();
+  assert.equal(await page.evaluate(() => document.body.dataset.editor), "second");
+});
 
 for (const [scenario, reason, expectedState] of [
   ["quota", "QISHUI_AI_CONVERSATION_QUOTA_REACHED", "failed"],
@@ -93,7 +128,14 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
           const footer = document.createElement('footer');
           footer.dataset.testid = 'agent-song-workspace-footer';
           footer.innerHTML = '<button>编辑器</button><button>发行全曲</button>';
+          const overlay = list && index === 1 ? document.createElement('div') : null;
+          if (overlay) {
+            footer.style.cssText = 'position:fixed;right:24px;bottom:24px';
+            overlay.style.cssText = 'position:fixed;right:16px;bottom:16px;width:220px;height:54px;z-index:8';
+            document.body.append(overlay);
+          }
           footer.querySelector('button').onclick = () => {
+            overlay?.remove();
             if (!list || index === 0) return openEditor();
             setTimeout(() => {
               const dialog = document.createElement('div');
@@ -136,10 +178,11 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
         function openEditor() {
           document.body.dataset.editors = String(Number(document.body.dataset.editors || 0) + 1);
           document.querySelector('[role="menuitem"]')?.remove();
-          document.querySelectorAll('[data-testid="track-volume-slider"], [data-testid="track-header"], canvas, .editor-publish')
+          document.querySelectorAll('[data-testid="track-volume-slider"], [data-testid="track-header"], [data-tracks-container], .editor-publish')
             .forEach(node => node.remove());
           const header = document.createElement('div');
           header.dataset.testid = 'track-header';
+          header.dataset.trackId = 'source-' + index;
           const trackTitle = document.createElement('span');
           trackTitle.textContent = index ? '生成乙' : '生成甲';
           header.append(trackTitle);
@@ -147,10 +190,28 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
           const slider = document.createElement('div');
           slider.dataset.testid = 'track-volume-slider';
           slider.style.height = '12px';
-          document.body.append(slider);
+          header.append(slider);
+          const timeline = document.createElement('div');
+          timeline.dataset.tracksContainer = 'true';
+          const track = document.createElement('div');
+          track.dataset.trackId = header.dataset.trackId;
+          const clip = document.createElement('div');
+          clip.dataset.clipId = 'clip-' + index;
+          track.append(clip);
+          timeline.append(track);
+          document.body.append(timeline);
           const canvas = document.createElement('canvas');
           canvas.width = 100;
           canvas.height = 100;
+          canvas.className = 'waveformCanvas-test';
+          const finishSplit = () => {
+            for (let count = 0; count < 2; count++) {
+              const stem = document.createElement('div');
+              stem.dataset.testid = 'track-volume-slider';
+              stem.style.height = '12px';
+              document.body.append(stem);
+            }
+          };
           canvas.oncontextmenu = event => {
             event.preventDefault();
             const split = document.createElement('div');
@@ -161,20 +222,22 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
               two.setAttribute('role', 'menuitem');
               two.textContent = '2轨 (人声 + 伴奏)';
               two.onclick = () => {
-                for (let count = 0; count < 2; count++) {
-                  const stem = document.createElement('div');
-                  stem.dataset.testid = 'track-volume-slider';
-                  stem.style.height = '12px';
-                  document.body.append(stem);
-                }
                 split.remove();
                 two.remove();
+                if (window.virtualizedConversation && index === 0) {
+                  clip.innerHTML = '<button><span>重试</span></button>';
+                  clip.querySelector('button').onclick = () => {
+                    retriedFixtureSplit(trackTitle.textContent);
+                    clip.textContent = '分离中';
+                    setTimeout(finishSplit, 100);
+                  };
+                } else finishSplit();
               };
               document.body.append(two);
             };
             document.body.append(split);
           };
-          document.body.append(canvas);
+          clip.append(canvas);
           const publish = document.createElement('button');
           publish.className = 'editor-publish';
           publish.textContent = '发布';
@@ -418,6 +481,8 @@ for (const [scenario, title] of [
     `<div data-field="songs.0.lyricText"><textarea>${polishedLyrics}</textarea></div>` : releaseForm;
   let projectsTabOpenedAt;
   let historyRestored = 0;
+  const splitRetries = [];
+  await page.exposeFunction("retriedFixtureSplit", title => { splitRetries.push(title); });
   await context.exposeFunction("openedFixtureProjects", () => { projectsTabOpenedAt = performance.now(); });
   await page.exposeFunction("openedFixtureSong", title => { openedSongs.push(title); });
   await page.exposeFunction("savedFixtureEditor", title => { savedEditors.push(title); });
@@ -514,6 +579,7 @@ for (const [scenario, title] of [
   if (scenario === "download") {
     assert.deepEqual(archived.map(item => item.lyrics), ["甲歌独立歌词", "乙歌独立歌词"]);
     assert.deepEqual(openedSongs, ["生成甲", "生成乙"]);
+    assert.deepEqual(splitRetries, ["生成甲"]);
     assert.deepEqual(savedEditors, ["生成乙"]);
     assert.equal(historyRestored, 1);
   } else {

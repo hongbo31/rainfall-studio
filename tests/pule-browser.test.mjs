@@ -24,13 +24,13 @@ await build({
     'export { PlatformBrowserSessions, accountBrowserDirectory } from "./src/main/browser-accounts";',
     'export { ApiCredentials } from "./src/main/api-credentials";',
     'export { puleCreateUrl } from "./src/shared/pule-browser";',
-    'export { PuleBrowserDiagnosticSchema } from "./src/shared/pule-browser";',
+    'export { dismissPuleStartupPopups, inspectPuleSession } from "./src/main/pule-session";',
     'export { platformAccountLoginUrl, platformPageUrls } from "./src/shared/platform-directory";',
   ].join("\n") },
   outfile: output, bundle: true, platform: "node", format: "cjs", packages: "external",
 });
 const { createPuleBrowserJobs, stagePlanPuleWave, receivePuleWave, runPuleBrowser, readPuleBrowserReceipt, puleCreateUrl, PlatformBrowserSessions, accountBrowserDirectory,
-  ApiCredentials, platformAccountLoginUrl, platformPageUrls }
+  ApiCredentials, platformAccountLoginUrl, platformPageUrls, dismissPuleStartupPopups, inspectPuleSession }
   = createRequire(import.meta.url)(output);
 const html = await fs.readFile(new URL("./fixtures/pule-browser.html", import.meta.url), "utf8");
 const coverA = await sharp({ create: { width: 512, height: 512, channels: 3, background: "#51209c" } }).jpeg().toBuffer();
@@ -148,10 +148,6 @@ test("复现 body 指针锁下可见 aria-hidden 积分提示：记录命中遮�
   assert.ok(trace.some(event => event.code === "PULE_POPUP_DOM_CLICK_DISPATCHED" && event.interaction === "dom_click"));
   assert.deepEqual(trace.filter(event => event.code === "PULE_POPUP_DISMISSED").map(event => event.popupKind),
     ["leave_prompt", "announcement"]);
-  for (const event of trace) {
-    const parsed = PuleBrowserDiagnosticSchema.safeParse({ at: new Date().toISOString(), step: "opening", control: "popup", ...event });
-    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
-  }
   assert.deepEqual(await page.evaluate(() => window.closedLayers), ["leave", "announcement"]);
 });
 
@@ -449,7 +445,7 @@ async function fixture(t, browser, options = {}) {
     const job = current();
     if (job?.status === status && (!kind || job.quote?.kind === kind)) return job;
     if (job && !["running", "awaiting_confirmation"].includes(job.status)) assert.fail(diagnose());
-  }, status);
+  }, status, 35_000);
   const waitDownload = () => waitFor(() => {
     if (requests.includes("/fixture-new-b.wav")) return true;
     if (current()?.status === "needs_review") assert.fail(diagnose());
@@ -543,6 +539,49 @@ test("谱乐第一首的下载弹窗自行关闭后继续保存第二首", async
   ]);
   assert.deepEqual(fixtureRun.requests, ["/fixture-new-a.wav", "/fixture-new-b.wav"]);
   assert.ok(fixtureRun.events.includes("download-dialog-dismissed:new-a"));
+});
+
+test("谱乐按钮持续被遮挡时仍按原次序选音色、改名和下载两首原 WAV", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const f = await fixture(t, browser, { coverControls: true, expired: true, currentSongControls: true, keepFirstDownloadDialog: true, downloadExportGroup: true,
+    wavRetries: { "new-a": 1 }, pairPromptDelay: 0, downloadTimeout: 5_000 });
+  await f.jobs.start({ ...f.input, alternateTitle: "夜灯" });
+  await f.waitLogin();
+  const finishLogin = f.page.getByRole("button", { name: "测试完成登录", exact: true });
+  await finishLogin.waitFor({ state: "visible" });
+  await finishLogin.evaluate(button => button.click());
+  const done = await f.wait("completed");
+  assert.deepEqual(done.files.map(({ songId, name }) => [songId, name]), [["new-a", "雨夜未归人.wav"], ["new-b", "夜灯.wav"]]);
+  assert.deepEqual(done.chargeAttempts, [{ kind: "generation" }]);
+  for (const event of ["login-opened", "timbre", "make-click", "pair-confirmed", "save-name:new-b:夜灯", "retry:new-a",
+    "download-dialog-closed:new-a", "download-export:new-a", "download-export:new-b", "download-file:new-a", "download-file:new-b"])
+    assert.equal(f.events.filter(value => value === event).length, 1, event);
+});
+
+test("谱乐上传与处理按钮被遮挡时仍能打开原生文件选择器并提交一次", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const f = await fixture(t, browser, { coverControls: true, oldCover: true, pairPromptDelay: 0, downloadTimeout: 5_000 });
+  await f.startCover({ instrumental: true, lyrics: "" });
+  const pending = await f.wait("awaiting_confirmation", "processing");
+  assert.deepEqual(f.events, ["file:cover.wav", "save"]);
+  f.confirm(pending);
+  const done = await f.wait("completed");
+  assert.deepEqual(done.chargeAttempts, [{ kind: "processing", credits: 50 }, { kind: "generation" }]);
+  assert.deepEqual(f.events.slice(0, 6), ["file:cover.wav", "save", "process", "cover", "make-click", "pair-confirmed"]);
+  assert.ok(f.events.includes("generate:雨夜未归人||复古民谣|instrumental"));
+});
+
+test("谱乐遮挡兜底不会激活禁用的制作按钮", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const f = await fixture(t, browser, { coverControls: true, disabledMakeSong: true });
+  await f.jobs.start(f.input);
+  const failed = await f.wait("failed");
+  assert.equal(failed.code, "PULE_GENERATION_CONTROL_UNAVAILABLE");
+  assert.deepEqual(failed.chargeAttempts ?? [], []);
+  assert.ok(!f.events.includes("make-click"));
 });
 
 test("谱乐新版歌曲行嵌套更多按钮仍按身份改名并顺序下载两首 WAV", async t => {

@@ -1213,6 +1213,60 @@ test("2 轨点击未被网页接受时及时报告而不空等十分钟", async 
     /QISHUI_AI_SPLIT_TWO_TRACKS_NOT_ACCEPTED/);
 });
 
+for (const scenario of ["success", "exhausted", "unconfirmed"]) test(`音轨分离只重试当前源轨片段（${scenario}）`, async t => {
+  const page = await setup(t, `
+    <button id="unrelated" onclick="window.unrelatedRetries++">重试</button>
+    <div data-track-id="current"><div data-testid="track-volume-slider" style="height:12px"></div></div>
+    <div data-tracks-container="true">
+      <div data-track-id="current"><div data-clip-id="source"><canvas class="waveformCanvas-source"></canvas></div></div>
+      <div data-track-id="old"><div data-clip-id="old"><button onclick="window.unrelatedRetries++">重试</button></div></div>
+    </div>`);
+  await page.evaluate(scenario => {
+    window.splitRequests = 0;
+    window.retries = 0;
+    window.unrelatedRetries = 0;
+    const clip = document.querySelector('[data-clip-id="source"]');
+    const showRetry = () => {
+      clip.innerHTML = '<button><span>重试</span></button>';
+      clip.querySelector("button").onclick = () => {
+        window.retries++;
+        if (scenario === "unconfirmed") return;
+        clip.textContent = "分离中";
+        setTimeout(() => {
+          if (scenario === "success" && window.retries === 3) {
+            for (const name of ["人声", "伴奏"]) {
+              const stem = document.createElement("div");
+              stem.dataset.testid = "track-volume-slider";
+              stem.textContent = name;
+              document.body.append(stem);
+            }
+          } else showRetry();
+        }, 80);
+      };
+    };
+    clip.querySelector("canvas").oncontextmenu = event => {
+      event.preventDefault();
+      const menu = document.createElement("div");
+      menu.innerHTML = '<button>音轨分离</button><button>2轨（人声+伴奏）</button>';
+      menu.lastElementChild.onclick = () => {
+        window.splitRequests++;
+        menu.remove();
+        showRetry();
+      };
+      document.body.append(menu);
+    };
+  }, scenario);
+  const operation = splitQishuiAiSongTwoTracks(page, () => {}, scenario === "unconfirmed" ? 1_600 : 6_000);
+  if (scenario === "success") {
+    await operation;
+    assert.equal(await qishuiEditorTrackVolumes(page).count(), 3);
+  } else {
+    await assert.rejects(operation, scenario === "exhausted" ? /QISHUI_AI_SPLIT_RETRY_EXHAUSTED/u : /QISHUI_AI_SPLIT_RETRY_UNCONFIRMED/u);
+  }
+  assert.deepEqual(await page.evaluate(() => [window.splitRequests, window.retries, window.unrelatedRetries]),
+    [1, scenario === "unconfirmed" ? 1 : 3, 0]);
+});
+
 async function installExportFixture(page, confirmDelayMs = 0, formDelayMs = 0, styleDelayMs = 0,
   fullLayoutDelayMs = 0, clearTitleOnMode = false, legacyConfirmText = "确认导出") {
   await page.evaluate(({ confirmDelayMs, formDelayMs, styleDelayMs, fullLayoutDelayMs, clearTitleOnMode, legacyConfirmText }) => {

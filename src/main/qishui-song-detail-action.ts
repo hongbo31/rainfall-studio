@@ -95,10 +95,11 @@ export async function dismissBookmarkReminder(page: Page, guard: Guard) {
 
 export async function clickQishuiSongDetailAction(page: Page, button: Locator, guard: Guard, timeout: number,
   unavailable: string, target: string,
-  { dismissSurvey, verifyTarget, isReady, beforeReleaseClick }: {
+  { dismissSurvey, verifyTarget, isReady, beforeReleaseClick, editorFallback = false }: {
     dismissSurvey?: () => Promise<void>; verifyTarget?: () => Promise<void>; isReady?: () => Promise<boolean>;
-    beforeReleaseClick?: () => Promise<void>;
+    beforeReleaseClick?: () => Promise<void>; editorFallback?: boolean;
   } = {}) {
+  const verifiedEditor = editorFallback && !!verifyTarget && !beforeReleaseClick;
   await traceBrowserOperation("click", target, target, timeout, async () => {
     const deadline = performance.now() + timeout;
     let blockedSince: number | undefined;
@@ -113,13 +114,15 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
           await dismissSurvey?.();
           await verifyTarget?.();
           guard();
-          const action = await button.evaluateAll((nodes, { activateCovered, requirePointer, control }) => {
+          const action = await button.evaluateAll((nodes, { activateCovered, requirePointer, verifiedEditor, control }) => {
             const [element] = nodes;
             if (nodes.length > 1) return { state: "AMBIGUOUS" } as const;
             if (!element) return { state: "NOT_FOUND" } as const;
             if (!(element instanceof HTMLElement) || !element.matches(control)) return { state: "UNRECOGNIZED" } as const;
             if (element.closest(':disabled, [aria-disabled="true"], [inert], [aria-hidden="true"]') ||
               element.getAttribute("data-ready") === "false") return { state: "NOT_READY" } as const;
+            if (verifiedEditor && (!element.checkVisibility({ visibilityProperty: true, opacityProperty: true }) ||
+                element.closest('[aria-busy="true"], [data-ready="false"]'))) return { state: "NOT_READY" } as const;
             element.scrollIntoView({ block: "nearest", inline: "nearest" });
             const { x, y, width, height } = element.getBoundingClientRect();
             if (width <= 0 || height <= 0) return { state: "NOT_READY" } as const;
@@ -127,11 +130,15 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
               ({ x: width * horizontal, y: height * vertical })));
             const hitAt = (point: { x: number; y: number }) => document.elementFromPoint(x + point.x, y + point.y);
             const point = points.find(position => element.contains(hitAt(position)));
-            if (point && !requirePointer) return { state: "POINTER", point } as const;
+            if (point && !requirePointer && !verifiedEditor) return { state: "POINTER", point } as const;
             // A floating panel can cover the entire button. Never activate through a modal.
             const hasModal = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], .semi-modal-mask')]
               .some(dialog => dialog.checkVisibility({ visibilityProperty: true }) && dialog.getClientRects().length > 0);
             if (hasModal) return { state: "MODAL_BLOCKED" } as const;
+            if (verifiedEditor && activateCovered) {
+              element.click();
+              return { state: "ACTIVATED" } as const;
+            }
             if (point) return { state: "POINTER", point } as const;
             if (!points.some(position => !!hitAt(position))) return { state: "POINTER_BLOCKED" } as const;
             if (activateCovered) {
@@ -140,8 +147,11 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
             }
             return { state: "COVERED_BLOCKED" } as const;
           }, { activateCovered: !beforeReleaseClick && blockedSince !== undefined && performance.now() - blockedSince >= 800,
-            requirePointer: !!beforeReleaseClick, control: detailActionControl });
-          if (action.state === "ACTIVATED") return;
+            requirePointer: !!beforeReleaseClick, verifiedEditor, control: detailActionControl });
+          if (action.state === "ACTIVATED") {
+            if (verifiedEditor) await recordBrowserStep("click", "ok", "song-detail-editor-activation", { target });
+            return;
+          }
           if (action.state === "POINTER") {
             await verifyTarget?.();
             if (isReady && !await isReady()) {
@@ -170,10 +180,28 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
               }
               return;
             }
-            await button.click({ position: action.point, timeout: 800, noWaitAfter: true });
+            if (verifiedEditor) {
+              try {
+                await button.click({ trial: true, position: action.point, timeout: 800 });
+              } catch (error) {
+                if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+                blockedSince ??= performance.now();
+                await delay(200);
+                continue;
+              }
+              await verifyTarget?.();
+              guard();
+            }
+            try {
+              await button.click({ position: action.point, timeout: 800, noWaitAfter: true });
+            } catch (error) {
+              // Once input may have been dispatched, check for the editor before any further action.
+              if (!verifiedEditor || !(error instanceof Error) || error.name !== "TimeoutError") throw error;
+              await recordBrowserStep("click", "error", "song-detail-editor-click-unconfirmed", { target });
+            }
             return;
           }
-          if (action.state === "POINTER_BLOCKED" && !beforeReleaseClick && !pointerFallbackAttempted) {
+          if (action.state === "POINTER_BLOCKED" && !beforeReleaseClick && !verifiedEditor && !pointerFallbackAttempted) {
             // On some Qishui page layouts the visible detail action has no hit-test
             // target at its sampled screen points. The locator is still uniquely
             // scoped to the selected song, so try one Playwright input click that
@@ -191,7 +219,8 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
             }
           }
           reason = `QISHUI_SONG_DETAIL_ACTION_${action.state}`;
-          blockedSince = action.state === "COVERED_BLOCKED" ? blockedSince ?? performance.now() : undefined;
+          blockedSince = action.state === "COVERED_BLOCKED" || verifiedEditor && action.state === "POINTER_BLOCKED"
+            ? blockedSince ?? performance.now() : undefined;
         } else {
           blockedSince = undefined;
           reason = count > 1 ? "QISHUI_SONG_DETAIL_ACTION_AMBIGUOUS" :

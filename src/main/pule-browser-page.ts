@@ -9,33 +9,81 @@ import { dismissPuleStartupPopups, inspectPuleSession, puleSignInControl, puleSi
 import { repairPuleEntryDisplay } from "./pule-page-recovery";
 import { preparePuleWave, receivePuleWave, type PuleWaveDownload, type PuleWavePreparationState } from "./pule-wav-transfer";
 import { navigatePlatformPage } from "./browser-navigation";
-import { traceBrowserOperation } from "./browser-step-log";
+import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
 
 export type PulePageInput = PuleStart & Pick<PuleScope, "gender" | "timbre" | "timbreWeight" | "styleWeight"> & { audioPath?: string };
 type PuleDownloadPhase = { kind: "download"; songIds: readonly string[]; versions: readonly PuleVersion[]; includeCovers?: true };
 export type PulePagePhase = { kind: "submit" } | PuleDownloadPhase;
 type UseDownloadRetry = (version: PuleVersion) => boolean;
 
-async function clickPuleByDom(locator: Locator | ElementHandle<Node>, guard: () => void | Promise<void>, timeout: number,
-  unavailableCode = "PULE_CLICK_CONTROL_UNAVAILABLE") {
+async function clickPuleControl(locator: Locator | ElementHandle<Node>, guard: () => void | Promise<void>, timeout: number,
+  unavailableCode: string, target: string, options: {
+    beforeClick?: (control: ElementHandle<Node>) => Promise<void>;
+    fileChooser?: boolean;
+  } = {}) {
   await guard();
   const isLocator = "waitFor" in locator;
+  let control: ElementHandle<Node> | null = null;
   try {
-    if (isLocator) await locator.waitFor({ state: "visible", timeout });
-    else await locator.waitForElementState("visible", { timeout });
-  } catch (error) {
-    if (error instanceof Error && error.name === "TimeoutError") throw Error(unavailableCode, { cause: error });
-    throw error;
+    control = isLocator ? await locator.elementHandle({ timeout }) : locator;
+    if (!control) throw Error(unavailableCode);
+    const handle = control;
+    const interact = (action: "check" | "click" | "focus") => handle.evaluate((element, action) => {
+      const visible = (node: Element) => node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
+        node.getClientRects().length > 0;
+      if (!(element instanceof HTMLElement) || !element.isConnected || !visible(element) ||
+          element.closest(':disabled, [aria-disabled="true"], [aria-busy="true"], [inert], [aria-hidden="true"]')) return false;
+      if ([...document.querySelectorAll('dialog:modal, [aria-modal="true"], [role="alertdialog"]')]
+        .some(dialog => visible(dialog) && !dialog.contains(element))) return false;
+      if (action === "click") element.click();
+      if (action === "focus") {
+        element.focus();
+        return document.activeElement === element;
+      }
+      return true;
+    }, action);
+    const canClickWithPointer = async () => {
+      try {
+        await handle.click({ trial: true, timeout: Math.min(600, timeout) });
+        return true;
+      } catch (error) {
+        await guard();
+        if (error instanceof Error && error.name === "TimeoutError") return false;
+        throw error;
+      }
+    };
+    try {
+      await handle.waitForElementState("visible", { timeout });
+      await handle.waitForElementState("enabled", { timeout });
+    } catch (error) {
+      await guard();
+      if (error instanceof Error && error.name === "TimeoutError") throw Error(unavailableCode, { cause: error });
+      throw error;
+    }
+    let pointer = options.beforeClick
+      ? await traceBrowserOperation("wait", "submit-ready", target, timeout, canClickWithPointer)
+      : await canClickWithPointer();
+    await guard();
+    if (!await interact("check")) throw Error(unavailableCode);
+    if (options.beforeClick) {
+      await options.beforeClick(handle);
+      // The receipt checkpoint can outlast the previous pointer check.
+      if (pointer) pointer = await canClickWithPointer();
+      await guard();
+      if (!await interact("check")) throw Error(unavailableCode);
+    }
+    if (pointer) {
+      // A real click may already have been sent if it throws. Do not click again.
+      await handle.click({ timeout, noWaitAfter: true });
+    } else {
+      if (!await interact(options.fileChooser ? "focus" : "click")) throw Error(unavailableCode);
+      // The browser's native file chooser requires a trusted activation.
+      if (options.fileChooser) await handle.press("Enter", { timeout });
+      await recordBrowserStep("click", "ok", options.fileChooser ? "pule-covered-control-keyboard" : "pule-covered-control-click", { target });
+    }
+  } finally {
+    if (isLocator) await control?.dispose();
   }
-  const handle = isLocator ? await locator.elementHandle() : locator;
-  if (!handle) throw Error(unavailableCode);
-  const dispatched = await handle.evaluate(element => {
-    if (!(element instanceof HTMLElement) || element.matches(":disabled") || element.getAttribute("aria-disabled") === "true")
-      return false;
-    element.click();
-    return true;
-  });
-  if (!dispatched) throw Error(unavailableCode);
 }
 
 export type PulePageHooks = {
@@ -47,7 +95,7 @@ export type PulePageHooks = {
   beforeGeneration?: () => Promise<void>;
   identify: (ids: string[], sunoRows?: PlanPuleSunoRows) => void | Promise<void>;
   useDownloadRetry?: UseDownloadRetry;
-  audioProgress?: (phase: "preparing" | "downloading", version: PuleVersion) => Promise<void>;
+  audioProgress?: (phase: "preparing" | "downloading" | "provider-cooldown", version: PuleVersion) => Promise<void>;
   saveWave: (version: PuleVersion, songId: string, download: PuleWaveDownload, title: string, deadline?: number) => Promise<void>;
   generateCover: (version: PuleVersion, songId: string, title: string) => Promise<void>;
 };
@@ -152,7 +200,7 @@ export async function readPuleBrowserReceipt(page: Page, match: PuleBrowserRecei
     if (state === "signed_in") {
       if (!opened && !await results.isVisible() && await tab.count() === 1) {
         guard();
-        await tab.click({ timeout: Math.max(1, deadline - performance.now()) });
+        await clickPuleControl(tab, guard, Math.max(1, deadline - performance.now()), "PULE_CREATE_TAB_UNAVAILABLE", "history-custom-creation-tab");
         opened = true;
       }
       if (await results.isVisible() && !await busy.count()) {
@@ -253,16 +301,18 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     const accountMenu = dialogs.filter({ has: page.getByRole("heading", { name: "个人中心", exact: true }) });
     const entry = button("登录", accountMenu);
     const timeout = Math.min(time.control, 2_000);
+    const unavailable = "PULE_LOGIN_CONTROL_UNAVAILABLE";
     try {
       if (!(await entry.count())) {
         if (await menuToggle.count() !== 1) return;
         await hooks.guard();
-        await menuToggle.click({ timeout });
+        await clickPuleControl(menuToggle, hooks.guard, timeout, unavailable, "login-menu-button");
       }
       await hooks.guard();
-      if (new URL(page.url()).origin === puleOrigin && !(await loginDialog.count())) await entry.click({ timeout });
+      if (new URL(page.url()).origin === puleOrigin && !(await loginDialog.count()))
+        await clickPuleControl(entry, hooks.guard, timeout, unavailable, "login-button");
     } catch (error) {
-      if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+      if (!(error instanceof Error) || (error.name !== "TimeoutError" && error.message !== unavailable)) throw error;
     }
   };
   const openCreate = async () => {
@@ -379,8 +429,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   const click = async (locator: Locator, code?: string, timeout = time.control, target = code ?? "pule-control") => {
     await traceBrowserOperation("click", target, target, timeout * 2, async () => {
       const action = await one(locator, code, timeout);
-      await hooks.guard();
-      await action.click({ timeout });
+      await clickPuleControl(action, hooks.guard, timeout, code ?? unavailableControlCode(), target);
     });
   };
   const fill = async (locator: Locator, value: string, changedCode = "PULE_FORM_VALUE_CHANGED",
@@ -408,25 +457,23 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     const credits = kind === "processing" ? coverCredits(await selected.innerText()) : undefined;
     if (credits !== undefined) await hooks.approveCover(credits);
     await check();
-    const control = await selected.elementHandle({ timeout });
     try {
       const target = kind === "generation" ? "generate-song-button" : "processing-button";
-      await traceBrowserOperation("wait", "submit-ready", target, timeout,
-        () => control.click({ trial: true, timeout }));
-      const beforeSongIds = await prepare();
-      await check();
-      if (credits !== undefined && coverCredits(await control.innerText()) !== credits)
-        throw Error("PULE_PRICE_CHANGED");
-      await hooks.guard();
-      await hooks.beforeCharge(kind, credits, beforeSongIds || undefined);
-      await checkSongContent();
       await traceBrowserOperation("click", "submit", target, timeout,
-        () => control.click({ timeout }));
+        () => clickPuleControl(selected, hooks.guard, timeout, unavailableControlCode(), target, {
+          beforeClick: async control => {
+            const beforeSongIds = await prepare();
+            await check();
+            if (credits !== undefined && coverCredits(await control.innerText()) !== credits)
+              throw Error("PULE_PRICE_CHANGED");
+            await hooks.guard();
+            await hooks.beforeCharge(kind, credits, beforeSongIds || undefined);
+            await checkSongContent();
+          },
+        }));
     } catch (error) {
       await checkSongContent();
       throw error;
-    } finally {
-      await control.dispose();
     }
   };
 
@@ -472,7 +519,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       const choose = await one(button("选择音频文件", dialogs));
       const [chooser] = await Promise.all([
         page.waitForEvent("filechooser", { timeout: time.control }),
-        choose.click(),
+        clickPuleControl(choose, hooks.guard, time.control, unavailableControlCode(), "choose-audio-button", { fileChooser: true }),
       ]);
       await check();
       hooks.validateAudio();
@@ -501,7 +548,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
         }, time.processing, "PULE_COVER_RESULT_UNCLEAR");
         try {
           await check();
-          await readyCover.click({ timeout: time.control });
+          await clickPuleControl(readyCover, hooks.guard, time.control, "PULE_COVER_RESULT_UNCLEAR", "cover-song-button");
         } finally {
           await readyCover.dispose();
         }
@@ -515,8 +562,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     const instrumental = await one(visible(page.getByRole("switch", { name: "纯音乐", exact: true })),
       "PULE_INSTRUMENTAL_CONTROL_UNAVAILABLE");
     if (await instrumental.isChecked() !== input.instrumental) {
-      await hooks.guard();
-      await instrumental.press("Space");
+      await clickPuleControl(instrumental, hooks.guard, time.control, "PULE_INSTRUMENTAL_CONTROL_UNAVAILABLE", "instrumental-switch");
     }
     await until(async () => await instrumental.isChecked() === input.instrumental ? true : undefined,
       time.form, "PULE_INSTRUMENTAL_VALUE_CHANGED");
@@ -676,8 +722,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       try {
         const label = await control.getAttribute("aria-label");
         if (!more.test(label?.trim() ?? "") && !more.test((await control.innerText()).trim())) return;
-        await hooks.guard();
-        await control.click({ timeout: time.control });
+        await clickPuleControl(control, hooks.guard, time.control, code, "song-more-button");
         return true;
       } finally {
         await control.dispose();
@@ -697,7 +742,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
         if (heading && !expanded) {
           await hooks.guard();
           try {
-            await heading.click({ timeout: time.control });
+            await clickPuleControl(heading, hooks.guard, time.control, "PULE_DOWNLOAD_EXPORT_UNAVAILABLE", "download-export-menu");
           } catch (error) {
             await check();
             throw Error("PULE_DOWNLOAD_EXPORT_UNAVAILABLE", { cause: error });
@@ -715,7 +760,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     try {
       await hooks.guard();
       // The download overlay can dismiss itself while its close button is still fading out.
-      if (controls.length === 1) await controls[0].click({ timeout: time.control });
+      if (controls.length === 1) await clickPuleControl(controls[0], hooks.guard, time.control, code, "download-dialog-close");
       else if (await overlay.count()) await page.keyboard.press("Escape");
     } catch (error) {
       await check();
@@ -765,8 +810,8 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     const overallDeadline = performance.now() + preparationTimeout;
     const retryAt = performance.now() + Math.min(60_000, Math.max(1_000, Math.floor(preparationTimeout / 2)));
     const startAttempt = async (action: Locator) => {
-      await hooks.guard();
-      await action.click({ timeout: Math.min(time.control, Math.max(1, overallDeadline - performance.now())) });
+      const target = action === retryAction ? "wav-retry-button" : "download-wav-menu-action";
+      await clickPuleControl(action, hooks.guard, Math.min(time.control, Math.max(1, overallDeadline - performance.now())), code, target);
       return { deadline: overallDeadline, checkAfter: performance.now() + time.afterWavClick };
     };
     preparingWav = true;
@@ -840,8 +885,8 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       songId: song.id, preparedSongId, preparedRequest, preparedDownload,
       requestDownloadFromLink: !confirm && !preparedDownload, deadline, poll: time.poll,
       guard: hooks.guard, receiving: () => step("receive"),
-      click: remaining => confirm ? clickPuleByDom(confirm, hooks.guard, Math.min(time.control, remaining),
-        "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE") : Promise.resolve(),
+      click: remaining => confirm ? clickPuleControl(confirm, hooks.guard, Math.min(time.control, remaining),
+        "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE", "confirm-wav-download") : Promise.resolve(),
       save: download => hooks.saveWave(version, song.id, download, song.title, deadline),
     }).catch(async error => {
       await hooks.guard();

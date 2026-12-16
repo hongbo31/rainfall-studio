@@ -180,9 +180,8 @@ async function stageSunoAssets(browser:BrowserPort,task:BrowserTask,signal:Abort
       identify:async()=>{throw Error('SUNO_CN_WAV_RECOVERY_REQUIRED');},
       audioProgress:async(state,version)=>{
         if(!missing.includes(version))throw Error('PLAN_MUSIC_ASSET_SCOPE');
-        await progress(state==='preparing'
-          ?version==='A'?'MUSIC_ASSETS_PREPARING_A':'MUSIC_ASSETS_PREPARING_B'
-          :version==='A'?'MUSIC_ASSETS_DOWNLOADING_A':'MUSIC_ASSETS_DOWNLOADING_B');
+        await progress(state==='provider-cooldown'?'MUSIC_ASSETS_SUNO_PROVIDER_COOLDOWN':
+          state==='preparing'?`MUSIC_ASSETS_PREPARING_${version}`:`MUSIC_ASSETS_DOWNLOADING_${version}`);
       },
       saveWave:async(version,id,download,title,deadline)=>{
         const index=version==='B'?1:0;
@@ -197,7 +196,7 @@ async function stageSunoAssets(browser:BrowserPort,task:BrowserTask,signal:Abort
         songs[index]={id,title,lyrics:'',mime:'audio/wav',file};
       },
       generateCover:async()=>{},
-    },{versions:missing,resumeRows:receipt.sunoRows}),{retainOnError:true,onFailure},requestId);
+    },{versions:missing,resumeRows:receipt.sunoRows,providerCooldownMs:5*60_000}),{retainOnError:true,onFailure},requestId);
   }
   return {songs,requestId};
 }
@@ -456,7 +455,7 @@ export function createPlanPuleRunner(options:Options){
             await record('succeeded',undefined,{trackingId:'pule-browser:'+songIds[0],songIds});
           },
           useDownloadRetry,
-          ...(pagePhase.kind==='download'?{audioProgress:async(state:'preparing'|'downloading',version:PuleVersion)=>{
+          ...(pagePhase.kind==='download'?{audioProgress:async(state,version)=>{
             if(!pagePhase.versions.includes(version))throw Error('PLAN_MUSIC_ASSET_SCOPE');
             await progress(state==='preparing'?`MUSIC_ASSETS_PREPARING_${version}`:`MUSIC_ASSETS_DOWNLOADING_${version}`);
           }}:{}),

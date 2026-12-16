@@ -82,6 +82,16 @@
 </dialog>
 <script>
   const config = __TEST_OPTIONS__;
+  if (config.coverControls) {
+    const blocker = document.createElement("style");
+    blocker.textContent = `
+      body::after, dialog::after {
+        content: ""; position: fixed; inset: 0; z-index: 2147483647; pointer-events: auto;
+      }
+    `;
+    document.head.append(blocker);
+  }
+  if (config.disabledMakeSong) makeSong.disabled = true;
   oldCover.hidden = !config.oldCover;
   const eventLog = value => console.log("fixture:" + value);
   let tone = "";
@@ -242,6 +252,13 @@
         newSongName.value = heading.textContent;
         editSongName.showModal();
       };
+      if (config.downloadExportGroup) {
+        const group = document.createElement("button");
+        group.textContent = "下载导出";
+        entry.hidden = true;
+        group.onclick = () => { entry.hidden = false; eventLog("download-export:" + id); };
+        menu.append(group);
+      }
       menu.append(entry, coverEntry, spacer, rename);
       document.body.append(menu);
     };

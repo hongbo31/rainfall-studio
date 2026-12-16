@@ -495,6 +495,11 @@ test("Qishui AI conversation URL reaches the connected publication node for each
   assert.deepEqual(publication.qishui, []);
 });
 
+test("Qishui editor failures identify the completed generation and the pending editor", () => {
+  assert.equal(planStageStatus("unknown", "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE", "music_submit"), "歌曲已生成 · 编辑器待打开");
+  assert.equal(planStageStatus("unknown", "QISHUI_AI_EDITOR_START_UNAVAILABLE", "music_submit"), "歌曲已生成 · 编辑器待核对");
+});
+
 for (const [step, failure] of [
   ["opening-release", "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED"],
   ["ai-locating-release-song", "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED"],

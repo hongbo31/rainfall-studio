@@ -40,6 +40,10 @@ async function loginVisible(page: Page) {
 
 async function gotoHome(page: Page) {
   await page.goto(tianyinHome, { waitUntil: "domcontentloaded", timeout: 45_000 });
+  // The SPA can render well after DOMContentLoaded on slow connections.
+  // Wait for a meaningful page control before any follow-up interaction.
+  await page.locator(lyricInputSelector).or(page.locator(lyricNavSelector))
+    .or(page.getByText(/登录|AI作词/u)).first().waitFor({ state: "visible", timeout: 45_000 });
 }
 
 function isWriterPage(url: URL) {
@@ -74,8 +78,10 @@ function writerPill(scope: Page | Locator): Locator {
 async function openWriterPanel(page: Page) {
   const items = page.locator(writerItemSelector);
   if (await items.count() > 0 && await items.first().isVisible().catch(() => false)) return items;
-  await writerPill(page).click({ timeout: 8000 });
-  await page.waitForTimeout(900);
+  const trigger = writerPill(page);
+  await trigger.waitFor({ state: "visible", timeout: 20_000 });
+  await trigger.click({ timeout: 15_000 });
+  await items.first().waitFor({ state: "visible", timeout: 20_000 });
   return page.locator(writerItemSelector);
 }
 
@@ -215,7 +221,12 @@ export async function writeTianyinLyrics(page: Page, input: { writer: string; pr
 
   const box = page.getByPlaceholder(/^说说你的想法或故事/u).filter({ visible: true }).first();
   try {
+    await box.waitFor({ state: "visible", timeout: 45_000 });
     await box.fill(input.prompt, { timeout: 20_000 });
+    await page.waitForFunction(({ selector, value }) => {
+      const input = document.querySelector<HTMLTextAreaElement>(selector);
+      return !!input && input.value === value && input.getClientRects().length > 0;
+    }, { selector: 'textarea[placeholder^="说说你的想法或故事"]', value: input.prompt }, { timeout: 15_000 });
   } catch (error) {
     if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
     if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED", { cause: error });
@@ -225,7 +236,13 @@ export async function writeTianyinLyrics(page: Page, input: { writer: string; pr
 
   const composer = box.locator('xpath=ancestor::*[.//*[self::button or @role="button"][normalize-space(.)="生成"]][1]');
   const generate = composer.getByRole("button", { name: "生成", exact: true }).filter({ visible: true });
-  if (await generate.count() === 0) throw Error("TIANYIN_GENERATE_BUTTON_MISSING");
+  try {
+    await generate.waitFor({ state: "visible", timeout: 20_000 });
+    await generate.waitFor({ state: "attached", timeout: 20_000 });
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+    throw Error("TIANYIN_GENERATE_BUTTON_MISSING", { cause: error });
+  }
 
   const writerName = page.getByText(input.writer, { exact: true });
   const writerMenu = page.getByText("选择词人", { exact: true }).filter({ visible: true })
@@ -233,17 +250,30 @@ export async function writeTianyinLyrics(page: Page, input: { writer: string; pr
   const writerOption = page.locator(writerItemSelector).filter({ has: writerName })
     .or(writerMenu.getByText(input.writer, { exact: true })).filter({ visible: true }).first();
   try {
-    await writerPill(composer).click({ timeout: 8000 });
-    await writerOption.click({ timeout: 8000 });
+    const trigger = writerPill(composer);
+    await trigger.waitFor({ state: "visible", timeout: 20_000 });
+    await trigger.click({ timeout: 15_000 });
+    await writerOption.waitFor({ state: "visible", timeout: 20_000 });
+    await writerOption.click({ timeout: 15_000 });
   } catch (error) {
     if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
     throw Error("TIANYIN_WRITER_MISSING", { cause: error });
   }
 
+  await page.waitForFunction(() => {
+    const button = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find(item => item.innerText.trim() === "生成" && item.getClientRects().length > 0);
+    return !!button && !button.disabled && button.getAttribute("aria-disabled") !== "true";
+  }, undefined, { timeout: 30_000 }).catch(error => {
+    if (error instanceof Error && error.name === "TimeoutError") throw Error("TIANYIN_GENERATE_BUTTON_MISSING", { cause: error });
+    throw error;
+  });
+
   const before = await readTianyinResult(page, input.prompt);
   const cardKey = (card: { title: string; at: string }) => JSON.stringify([card.title, card.at]);
   const previousCards = new Set(before.cards.map(cardKey));
   const submittedAt = Math.floor(Date.now() / 1000) * 1000;
+  await generate.waitFor({ state: "visible", timeout: 10_000 });
   await generate.click({ timeout: 8000 });
   try {
     await page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href), { waitUntil: "load", timeout: 45_000 });

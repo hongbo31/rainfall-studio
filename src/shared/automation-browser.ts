@@ -30,6 +30,7 @@ export const sunoWavDiagnosticSchema = z.object({
   menuRetries: z.number().int().nonnegative(),
   providerRetries: z.number().int().nonnegative(),
   providerRefreshes: z.number().int().nonnegative().optional(),
+  providerCooldownRetry: z.boolean().optional(),
   stalledRefreshes: z.number().int().nonnegative(),
   receiveRetries: z.number().int().nonnegative(),
   providerNotice: z.enum(["timeout", "conversion-rejected"]).optional(),

@@ -1521,7 +1521,10 @@ test("汽水详情入口在模态弹窗或禁用状态下不会自动点击", as
   const editor = page.getByRole("button", { name: "编辑器" });
   const root = await studioLogRoot(t), requestId = randomUUID();
   const click = timeout => withBrowserStepLog(root, "qishui", requestId,
-    () => clickQishuiSongDetailAction(page, editor, guard, timeout, "TEST_BLOCKED", "editor"));
+    () => clickQishuiSongDetailAction(page, editor, guard, timeout, "TEST_BLOCKED", "editor", {
+      editorFallback: true,
+      verifyTarget: async () => assert.equal(await editor.count(), 1),
+    }));
   await assert.rejects(click(1100),
     { message: "TEST_BLOCKED" });
   await page.evaluate(() => {
@@ -1556,6 +1559,36 @@ test("汽水详情入口命中探测无结果时最多补一次真实输入点�
   assert.equal(await page.evaluate(() => document.body.dataset.clicks), "1");
   const logs = await readBrowserStepLogs(root, { requestId });
   assert.equal(logs.filter(row => row.step === "song-detail-action-pointer-fallback" && row.phase === "ok").length, 1);
+});
+
+for (const hit of ["null", "overlay", "editor"]) test(`汽水编辑器被遮挡时只激活已核对的入口（命中探测 ${hit}）`, async t => {
+  const { page, guard } = await setup(t, `
+    <button id="editor" style="position:fixed;inset:50px auto auto 50px;width:100px;height:40px">编辑器</button>
+    <div id="overlay" style="position:fixed;inset:40px auto auto 40px;width:120px;height:60px;z-index:2"></div>`);
+  await page.evaluate(hit => {
+    const editor = document.querySelector("#editor");
+    const overlay = document.querySelector("#overlay");
+    const hitTest = document.elementFromPoint.bind(document);
+    document.elementFromPoint = (x, y) => {
+      const target = hitTest(x, y);
+      return target !== overlay ? target : hit === "null" ? null : hit === "editor" ? editor : overlay;
+    };
+    editor.onclick = event => {
+      document.body.dataset.clicked = String(Number(document.body.dataset.clicked || 0) + 1);
+      document.body.dataset.trusted = String(event.isTrusted);
+    };
+    overlay.onclick = () => { document.body.dataset.overlayClicked = "true"; };
+  }, hit);
+  const root = await studioLogRoot(t), requestId = randomUUID();
+  await withBrowserStepLog(root, "qishui", requestId,
+    () => clickQishuiSongDetailAction(page, page.locator("#editor"), guard, 4_000, "TEST_BLOCKED", "editor", {
+      editorFallback: true,
+      verifyTarget: async () => assert.equal(await page.locator("#editor").count(), 1),
+    }));
+  assert.deepEqual(await page.evaluate(() => [document.body.dataset.clicked, document.body.dataset.trusted,
+    document.body.dataset.overlayClicked]), ["1", "false", undefined]);
+  const logs = await readBrowserStepLogs(root, { requestId });
+  assert.equal(logs.filter(row => row.step === "song-detail-editor-activation" && row.phase === "ok").length, 1);
 });
 
 test("汽水发行全曲入口被推荐问卷遮挡时先关闭问卷再继续", async t => {

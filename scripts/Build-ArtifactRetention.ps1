@@ -244,6 +244,7 @@ function Remove-RainfallSupersededBuilds([string]$RecordsRoot, [string]$RunsRoot
   foreach ($record in $records) {
     try {
       $record = Get-RainfallArtifactChild $RecordsRoot $record.FullName
+      if ($record.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddDays(-7)) { continue }
       $old = Get-Content -LiteralPath $record.FullName -Raw | ConvertFrom-Json
       if ($old.kind -ne 'rainfall-studio-verified-build' -or $record.BaseName -ne $old.id -or
           $old.id -notmatch '^rsb-[0-9a-f]{8}$' -or $old.id -eq $Verified.id -or

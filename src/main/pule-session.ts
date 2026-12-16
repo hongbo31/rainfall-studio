@@ -173,15 +173,16 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
   const knownPopup = (dialog: Locator) => dialog.filter({
     has: page.getByText(/(?:HappyWan 上线|谱乐\s*AI\s*上线\s*Nano Banana 3|你真的要离开吗|登录领取积分|新用户登录即送积分|氛围 MV 大升级)/u),
   });
-  const isActivityCarousel = (dialog: Locator) => dialog.evaluate(element =>
-    element.matches('section[aria-label="创作指南与活动"]')).catch(() => false);
+  const isActivityCarousel = (dialog: Locator) => dialog.evaluateAll(([element]) =>
+    !!element?.matches('section[aria-label="创作指南与活动"]'));
   const isKnownPopup = async (dialog: Locator) =>
     await isActivityCarousel(dialog) || await knownPopup(dialog).count() > 0 ||
     await dialog.locator('img[alt="新用户登录即送积分"]').count() > 0;
   type PopupKind = "sign_in" | "leave_prompt" | "announcement" | "generic";
   type PopupVisibility = "visible" | "display_none" | "visibility_hidden" | "transparent" | "zero_size" | "inert";
   type PopupPointerMode = "auto" | "none" | "other";
-  const popupState = (dialog: Locator) => dialog.evaluate(element => {
+  const popupState = (dialog: Locator) => dialog.evaluateAll(([element]) => {
+    if (!element) return;
     const style = getComputedStyle(element);
     const rect = element.getBoundingClientRect();
     const hiddenBy = element.closest('[aria-hidden="true"]');
@@ -233,7 +234,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
   };
   const passivePopup = async (dialog: Locator) => {
     if (await dialog.locator('input, textarea, select, [contenteditable="true"], [role="textbox"]').count()) return false;
-    const text = (await dialog.innerText({ timeout: Math.min(timeout, 2_000) })).trim();
+    const text = await dialog.evaluateAll(([element]) => element instanceof HTMLElement ? element.innerText.trim() : "");
     if (!text || protectedContent.test(text)) return false;
     const closeCount = await (await popupCloseButton(dialog)).count();
     if (closeCount !== 1) return false;
@@ -252,7 +253,9 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
     candidates.push(...await knownPopupAncestors());
     for (const dialog of candidates) {
       const state = await popupState(dialog);
-      const candidateContainer = await dialog.evaluate(element => {
+      if (!state) continue;
+      const candidateContainer = await dialog.evaluateAll(([element]) => {
+        if (!element) return false;
         const style = getComputedStyle(element);
         const rect = element.getBoundingClientRect();
         if (element.matches('[role="dialog"], [role="alertdialog"], dialog[open], [aria-modal="true"], section[aria-label="创作指南与活动"]')) return true;
@@ -294,7 +297,8 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
       // Radix can leave a known promotional dialog visually rendered while marking
       // it aria-hidden. Also, its modal stack sets pointer-events:none on body. Neither
       // state blocks an explicit DOM click on that dialog's own safe close button.
-      const stacking = await close.evaluate((element, allowAriaHidden) => {
+      const stacking = await close.evaluateAll(([element], allowAriaHidden) => {
+        if (!element) return;
         const rect = element.getBoundingClientRect();
         const stack = document.elementsFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
         const hitOrder = stack.findIndex(node => node === element || element.contains(node));
@@ -336,6 +340,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
           hitOrder: !visible ? Number.MAX_SAFE_INTEGER : hitOrder === 0 ? 0 : canClickThrough ? 1 : Number.MAX_SAFE_INTEGER,
           hitTarget };
       }, known);
+      if (!stacking) continue;
       const popupDetails = { ...details, popupCloseCount: closeCount, popupHitTarget: stacking.hitTarget };
       if (stacking.hitOrder === Number.MAX_SAFE_INTEGER) {
         await trace?.({ event: "popup_scan", outcome: "skipped", matchCount: 1,

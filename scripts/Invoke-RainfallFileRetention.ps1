@@ -70,6 +70,15 @@ if (Test-Path -LiteralPath $buildRoot -PathType Container) {
     catch { $receipt.errors.Add('qa: ' + $_.Exception.Message) }
     try { $receipt.buildRuns = Invoke-RainfallBuildRunRetention -BuildRoot $buildRoot -DryRun:(!$Apply) }
     catch { $receipt.errors.Add('build-runs: ' + $_.Exception.Message) }
+    if ($Apply -and (Test-Path -LiteralPath $pointerPath -PathType Leaf)) {
+        try {
+            $buildScript = Join-Path $source 'Build-Latest.ps1'
+            Assert-RainfallPhysicalPath $buildScript
+            $cleanupOutput = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File $buildScript -BuildRoot $buildRoot -CleanupInstalled 2>&1
+            if ($LASTEXITCODE -ne 0) { throw (($cleanupOutput | Out-String).Trim() ?? 'Packaged build cleanup failed.') }
+            $receipt.supersededPackages = 'checked'
+        } catch { $receipt.errors.Add('packages: ' + $_.Exception.Message) }
+    } else { $receipt.supersededPackages = 'dry-run-or-no-accepted-desktop' }
 }
 
 $roots = [Collections.Generic.List[string]]::new()

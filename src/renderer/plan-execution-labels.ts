@@ -71,6 +71,7 @@ const musicAssetProgress:Record<string,string>={
  MUSIC_ASSETS_PREPARING_B:'正在准备 B 版下载',
  MUSIC_ASSETS_DOWNLOADING_A:'正在下载 A 版',
  MUSIC_ASSETS_DOWNLOADING_B:'正在下载 B 版',
+ MUSIC_ASSETS_SUNO_PROVIDER_COOLDOWN:'官网获取 WAV 超时 · 5 分钟后补下载',
  MUSIC_ASSETS_ARCHIVING:'正在归档原曲',
 };
 export const musicAssetProgressLabel=(reason?:string)=>reason?musicAssetProgress[reason]:undefined;
@@ -191,6 +192,15 @@ export function planStageStatus(state: string, reason?: string, stage?: string) 
      reason === 'QISHUI_STUDIO_WAITING_ACCOUNT' || reason === 'QISHUI_GENERATION_WAITING_IDENTITY' ||
      reason === 'QISHUI_RELEASE_WAITING_ACCOUNT')) return planExecutionMessage(reason);
  if (reason === 'QISHUI_CANDIDATE_UNAVAILABLE') return '歌曲已生成 · 未打开全曲发行';
+ if (reason === 'QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE' || reason === 'QISHUI_AI_EDITOR_ENTRY_UNAVAILABLE' ||
+     reason === 'QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT') return '歌曲已生成 · 编辑器待打开';
+ if (reason === 'QISHUI_AI_EDITOR_START_UNAVAILABLE' || reason === 'QISHUI_AI_EDITOR_LOAD_TIMEOUT' ||
+     reason === 'QISHUI_EXPORT_EDITOR_TIMEOUT' || reason === 'QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE')
+   return '歌曲已生成 · 编辑器待核对';
+ if (reason === 'QISHUI_AI_SPLIT_TIMEOUT' || reason === 'QISHUI_CLASSIC_SPLIT_TIMEOUT' ||
+     reason === 'QISHUI_AI_SPLIT_RETRY_EXHAUSTED' || reason === 'QISHUI_AI_SPLIT_RETRY_UNCONFIRMED' ||
+     reason === 'QISHUI_AI_SPLIT_RETRY_UNAVAILABLE')
+   return '歌曲已生成 · 音轨分离待核对';
  if (reason === 'QISHUI_EDITOR_ISSUE_MENU_UNAVAILABLE') return '歌曲已导出 · 发行菜单待核对';
  if (reason === 'QISHUI_EXPORT_RETRY_UNCONFIRMED') return '导出重试待核对';
  if (reason === 'QISHUI_AI_EXPORT_DIALOG_UNAVAILABLE' || reason === 'QISHUI_AI_EXPORT_FORM_UNAVAILABLE' ||
