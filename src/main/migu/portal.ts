@@ -35,6 +35,9 @@ type MiguPortalInput = {
 
 const audioTimeout = 5 * 60_000;
 const materialTimeout = 2 * 60_000;
+const audioRetryRoundLimit = 3;
+const audioRetrySettleDelay = 1_000;
+const uploadFailed = /(?:失败|请求异常|未找到对应音频)/u;
 
 export async function inspectMiguPortalLogin(page: Page) {
   return !!await miguPortalLoginMarker(page).catch(() => undefined);
@@ -83,27 +86,69 @@ async function waitFileResults(
   ready: RegExp,
   label: string,
   timeout: number,
-  autoClosingDialog?: Locator,
+  audioDialog?: Locator,
 ) {
   const names = new Set(files.map(path => miguName(basename(path))));
+  let audioRetryRounds = 0;
+  let previousRound: { names: Set<string>; checkAfter: number } | undefined;
   let sawBatch = false;
   await waitMigu(portal, "咪咕未确认本批" + label + "上传结果", async () => {
-    const results = await table.evaluateAll((rows, index) => rows.map(row => {
+    const results = await table.evaluateAll((rows, { index, audio }) => rows.map(row => {
       const cells = (row as HTMLTableRowElement).cells;
-      return [cells[0]?.textContent ?? "", cells[index]?.textContent ?? ""];
-    }), resultColumn);
-    const named = results.map(([name, status]) => [miguName(name), miguText(status)] as const);
-    if (named.some(([name, status]) => names.has(name) && /(?:失败|请求异常|未找到对应音频)/u.test(status))) {
-      throw new MiguPortalError("咪咕" + label + "上传或匹配失败，请在官网核对");
-    }
-    if (named.length === names.size && new Set(named.map(([name]) => name)).size === names.size
-      && named.every(([name]) => names.has(name))) {
+      const retryControls = audio && cells[2] ? [...cells[2].querySelectorAll("span")].filter(span =>
+        span.textContent?.trim() === "重新上传" && span.checkVisibility({ checkVisibilityCSS: true })) : [];
+      return { filename: cells[0]?.textContent ?? "", status: cells[index]?.textContent ?? "", retryCount: retryControls.length };
+    }), { index: resultColumn, audio: Boolean(audioDialog) });
+    const named = results.map(row => ({ ...row, name: miguName(row.filename), status: miguText(row.status) }));
+    const current = named.filter(row => names.has(row.name));
+    if (named.length === names.size && current.length === names.size && new Set(current.map(row => row.name)).size === names.size) {
       sawBatch = true;
-      if (named.every(([, status]) => ready.test(status))) return true;
+      if (current.every(row => ready.test(row.status))) return true;
     }
     // The audio dialog can remove successful rows and close before rendering a final status.
     // The caller must still verify every new draft before proceeding.
-    if (autoClosingDialog && sawBatch && await autoClosingDialog.count() === 0) return true;
+    if (audioDialog && sawBatch && await audioDialog.count() === 0) return true;
+
+    const failureMessage = "咪咕" + label + "上传或匹配失败，请在官网核对";
+    if (!audioDialog) {
+      if (current.some(row => uploadFailed.test(row.status))) throw new MiguPortalError(failureMessage);
+      return;
+    }
+
+    const settled = (row: typeof current[number]) => ready.test(row.status) || uploadFailed.test(row.status) || row.retryCount > 0;
+    const lastRound = previousRound;
+    if (lastRound) {
+      if (performance.now() < lastRound.checkAfter ||
+        current.some(row => lastRound.names.has(row.name) && !settled(row))) return;
+      previousRound = undefined;
+    }
+
+    const retryRows = current.filter(row => !ready.test(row.status) && row.retryCount === 1 &&
+      current.filter(other => other.name === row.name).length === 1);
+    if (retryRows.length && audioRetryRounds < audioRetryRoundLimit) {
+      await portal.verifyAccount();
+      audioRetryRounds++;
+      // Freeze this round's rows before the first click. Later failures can join the next round.
+      for (const { filename } of retryRows) {
+        const retry = table.filter({ has: portal.page.locator("td:first-child").filter({ hasText: exactText(filename.trim()) }) })
+          .locator("td:nth-child(3) span:visible").filter({ hasText: exactText("重新上传") });
+        if (await retry.count() !== 1) continue;
+        try {
+          await clickMigu(portal, retry, "咪咕音频上传窗口无法点击「重新上传」", audioRetrySettleDelay);
+        } catch (error) {
+          portal.guard();
+          if (!(error instanceof MiguPortalError)) throw error;
+        }
+      }
+      previousRound = { names: new Set(retryRows.map(row => row.name)), checkAfter: performance.now() + audioRetrySettleDelay };
+      return;
+    }
+    if (current.every(settled) && current.some(row => row.retryCount > 0 || uploadFailed.test(row.status))) {
+      if (audioRetryRounds === audioRetryRoundLimit) {
+        throw new MiguPortalError(`咪咕音频上传整批已重试 ${audioRetryRoundLimit} 轮，仍有文件未成功，请在官网核对`);
+      }
+      throw new MiguPortalError(failureMessage);
+    }
   }, timeout);
 }
 

@@ -1,8 +1,8 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { BrowserContext, Page } from "playwright-core";
 import { z } from "zod";
 import { puleOrigin } from "../shared/pule-browser";
-import { dismissPuleStartupPopups, inspectPuleSession, refreshPulePageForExitPrompt,
-  waitForPulePageLoad } from "./pule-session";
+import { inspectPuleSession } from "./pule-session";
 import { sizeOpenedBrowserPage } from "./browser-window";
 
 const scopeSchema = z.strictObject({ runId: z.uuid(), accountId: z.uuid(), provider: z.enum(["yourmusic", "suno_cn"]) });
@@ -33,16 +33,18 @@ export async function capturePuleTaskLogin(context: BrowserContext): Promise<Tas
   const host = new URL(puleOrigin).hostname;
   const pages = context.pages().filter(page => !page.isClosed() && page.url().startsWith(puleOrigin + "/"));
   if (!pages.length) throw Error("PULE_LOGIN_SNAPSHOT_PAGE_UNAVAILABLE");
-  await Promise.all(pages.map(async page => {
-    await waitForPulePageLoad(page);
-    await refreshPulePageForExitPrompt(page, () => undefined);
-    await dismissPuleStartupPopups(page, () => undefined, 8_000, true);
-  }));
-  const states = await Promise.all(pages.map(inspectPuleSession));
-  const signedInIndex = states.indexOf("signed_in");
-  if (signedInIndex < 0) throw Error(states.includes("login_required")
+  // The account control may start as a guest while the saved session loads.
+  // Snapshot inspection leaves the account's existing tabs untouched.
+  const deadline = performance.now() + 12_000;
+  let states = await Promise.all(pages.map(inspectPuleSession));
+  while (!states.includes("signed_in") && !states.every(state => state === "closed") &&
+    performance.now() < deadline) {
+    await delay(Math.min(250, Math.max(0, deadline - performance.now())));
+    states = await Promise.all(pages.map(inspectPuleSession));
+  }
+  const tab = pages[states.indexOf("signed_in")];
+  if (!tab) throw Error(states.includes("login_required")
     ? "PULE_LOGIN_REQUIRED" : "PULE_LOGIN_SNAPSHOT_UNVERIFIED");
-  const tab = pages[signedInIndex]!;
   const sessionStorage = await tab.evaluate(expected => location.origin === expected
     ? Object.entries(window.sessionStorage) : [], puleOrigin).catch(() => []);
   const state = await context.storageState({ indexedDB: true });

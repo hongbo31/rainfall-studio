@@ -1,0 +1,454 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { randomBytes, randomUUID } from "node:crypto";
+import { _electron, chromium } from "playwright-core";
+
+const project = path.resolve(import.meta.dirname, "..");
+const build = path.resolve(process.argv[2] || path.join(project, "build"));
+const native = process.argv.includes("--native");
+const temp = path.resolve(project, "..", path.basename(project) + "-build");
+const executablePath = process.env.RAINFALL_TEST_BROWSER;
+await fs.access(path.join(build, "main.cjs"));
+await fs.mkdir(temp, { recursive: true });
+const run = await fs.mkdtemp(path.join(temp, "membership-ui-"));
+const memberFixtures = new Map([
+  ["fixture-primary", { id: "00000000-0000-4000-8000-000000000123", phone: "13900001001", inviteCode: "QRROOT1A" }],
+  ["fixture-invited", { id: "00000000-0000-4000-8000-000000000124", phone: "13900001002", inviteCode: "FOLLOW2B" }],
+]);
+const oauthAttempts = new Map();
+const memberSessions = new Map();
+const passwordMember = {
+  inviteCode: "PASSWORD1",
+  snapshot: {
+    id: randomUUID(), username: "fixture_member", phone: null, state: "trial",
+    serverTime: new Date().toISOString(), expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+  },
+};
+let checkoutId;
+const calls = [];
+const localQuery = "仅本地检索的计划";
+const localDataSent = [];
+const replacedTokens = new Set();
+const devices = [];
+const slots = new Map();
+const platformPolicy = {
+  protocolVersion: 1, policyRevision: 1,
+  modules: Object.fromEntries([["plans", "计划中心"], ["publish", "任务中心"], ["overview", "总览"],
+    ["platform-management", "平台管理"], ["platform-accounts", "账号管理"]].map(([key, label]) => [key, { enabled: true, label }])),
+  platforms: { netease_tianyin: { enabled: false, label: "网易天音" }, netease: { enabled: true, label: "网易云音乐" } },
+};
+function signedIn(member, attempt) {
+  if (member.token) {
+    replacedTokens.add(member.token);
+    memberSessions.delete(member.token);
+  }
+  devices.push(attempt.deviceId);
+  member.token = randomBytes(32).toString("hex");
+  memberSessions.set(member.token, member);
+  oauthAttempts.delete(attempt.id);
+  return { stage: "signed-in", token: member.token, account: member.snapshot };
+}
+const service = createServer(async (req, res) => {
+  let raw = "";
+  for await (const chunk of req) raw += chunk;
+  calls.push(req.url);
+  if (raw.includes(localQuery) || decodeURIComponent(req.url).includes(localQuery)) localDataSent.push(req.url);
+  function json(status, value) {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(value));
+  }
+  if (req.url === "/v1/status") return json(200, { passwordSignIn: true, wechatSignIn: true, paymentChannels: ["wechat"] });
+  if (req.url === "/v1/auth/password") {
+    const { username, password, deviceId } = JSON.parse(raw);
+    if (username !== "fixture_member" || password !== "test password 123" || !deviceId) {
+      return json(401, { code: "CREDENTIALS_INVALID", message: "账号或密码不正确。" });
+    }
+    return json(200, signedIn(passwordMember, { deviceId }));
+  }
+  if (req.url === "/v1/auth/wechat/start") {
+    const { deviceId } = JSON.parse(raw);
+    if (typeof deviceId !== "string") return json(400, { code: "DEVICE_ID_REQUIRED", message: "设备号不可用。" });
+    const id = randomUUID(), state = randomBytes(32).toString("hex"), pollToken = randomBytes(32).toString("hex");
+    oauthAttempts.set(id, { id, deviceId, state, pollToken });
+    return json(200, {
+      attemptId: id, pollToken, expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      authorizeUrl: "https://open.weixin.qq.com/connect/qrconnect?appid=fixture-app&state=" + state + "#wechat_redirect",
+    });
+  }
+  if (req.url === "/__fixture/wechat/authorize") {
+    const { state, identity } = JSON.parse(raw);
+    const attempt = [...oauthAttempts.values()].find(value => value.state === state && !value.identity);
+    if (!attempt || !memberFixtures.has(identity)) return json(400, { code: "INVALID_FIXTURE_AUTHORIZATION" });
+    attempt.identity = identity;
+    return json(200, { ok: true });
+  }
+  if (["/v1/auth/wechat/poll", "/v1/auth/wechat/sms", "/v1/auth/wechat/bind"].includes(req.url)) {
+    const { attemptId, pollToken, phone, code, password, inviteCode } = JSON.parse(raw);
+    const attempt = oauthAttempts.get(attemptId);
+    if (!attempt || attempt.pollToken !== pollToken) return json(409, { code: "WECHAT_ATTEMPT_EXPIRED", message: "请重新扫码。" });
+    const member = memberFixtures.get(attempt.identity);
+    if (req.url === "/v1/auth/wechat/poll") {
+      if (!member) return json(200, { stage: "waiting" });
+      return json(200, member.snapshot ? signedIn(member, attempt) : { stage: "bind-phone" });
+    }
+    if (!member || phone !== member.phone) return json(400, { code: "PHONE_INVALID", message: "手机号与模拟账号不符。" });
+    if (req.url === "/v1/auth/wechat/sms") {
+      attempt.smsPhone = phone;
+      return json(200, { retryAfterSeconds: 60 });
+    }
+    if (member.snapshot || attempt.smsPhone !== phone || code !== "123456" || password !== "test password 123" ||
+        !["", "QRROOT1A", "MORE2026"].includes(inviteCode)) {
+      return json(400, { code: "REGISTRATION_INVALID", message: "未收到有效的短信验证码、设置密码和邀请码。" });
+    }
+    member.inviterCode = inviteCode || "ROOT2026";
+    member.snapshot = {
+      id: member.id, phone: "+86139****" + phone.slice(-4),
+      state: "trial", serverTime: new Date().toISOString(), expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    };
+    return json(200, signedIn(member, attempt));
+  }
+  const bearer = req.headers.authorization?.slice(7);
+  const member = memberSessions.get(bearer);
+  if (!member) {
+    return json(401, replacedTokens.has(bearer)
+      ? { code: "SESSION_REPLACED", message: "此账号已在另一处登录，请重新登录。" }
+      : { code: "SIGN_IN_REQUIRED", message: "请登录后继续。" });
+  }
+  const { snapshot } = member;
+  switch (req.url) {
+    case "/v1/account": return json(200, snapshot);
+    case "/v1/member/referral-profile": return json(200, {
+      inviteCode: member.inviteCode, inviterCode: member.inviterCode,
+      inviteUrl: "https://membership.example.com/invite/" + member.inviteCode,
+      loginMethod: member === passwordMember ? "password" : "wechat", passwordSet: true,
+    });
+    case "/v1/member/capabilities": {
+      const usedAccounts = [...slots.values()].filter(slot => slot.status === "active").length;
+      const reservedAccounts = [...slots.values()].filter(slot => slot.status === "reserved").length;
+      return json(200, { ...platformPolicy, accounts: { netease: { enabled: true, label: "网易云音乐",
+        maxAccounts: 1, usedAccounts, reservedAccounts, remainingAccounts: Math.max(0, 1 - usedAccounts - reservedAccounts) } } });
+    }
+    case "/v1/member/operation-check": {
+      const { platformKeys } = JSON.parse(raw);
+      if (platformKeys.includes("netease_tianyin")) {
+        return json(403, { code: "MODULE_NOT_OPEN", message: "网易天音模块暂时未开放" });
+      }
+      return json(200, { allowed: true, policyRevision: platformPolicy.policyRevision });
+    }
+    case "/v1/member/account-slots/reserve": {
+      const { localAccountId } = JSON.parse(raw);
+      const existing = [...slots.values()].find(slot => slot.localAccountId === localAccountId && slot.status !== "released");
+      if (existing) return json(200, existing);
+      if ([...slots.values()].some(slot => slot.status !== "released")) {
+        return json(409, { code: "ACCOUNT_LIMIT_REACHED", message: "网易云音乐账号名额已满（上限 1）" });
+      }
+      const slot = { slotId: randomUUID(), localAccountId, status: "reserved" };
+      slots.set(slot.slotId, slot);
+      return json(200, slot);
+    }
+    case "/v1/member/account-slots/confirm":
+    case "/v1/member/account-slots/release": {
+      const slot = slots.get(JSON.parse(raw).slotId);
+      if (!slot) return json(404, { code: "ACCOUNT_SLOT_MISSING", message: "账号名额不存在。" });
+      slot.status = req.url.endsWith("confirm") ? "active" : "released";
+      return json(200, slot);
+    }
+    case "/v1/auth/logout":
+      memberSessions.delete(bearer);
+      member.token = undefined;
+      return json(200, { ok: true });
+    case "/v1/member/packages": return json(200, [{ code: "monthly", label: "月度会员", months: 1, amountFen: 9900 }]);
+    case "/v1/member/orders": {
+      if (req.method === "GET") return json(200, []);
+      checkoutId = "a".repeat(32);
+      return json(200, { id: checkoutId, label: "月度会员", provider: "wechat", amountFen: 9900, status: "pending",
+        checkoutUrl: "weixin://wxpay/bizpayurl?test=local" });
+    }
+    case "/v1/member/order-status": {
+      assert.equal(JSON.parse(raw).id, checkoutId);
+      Object.assign(snapshot, { state: "member", expiresAt: new Date(Date.now() + 31 * 86_400_000).toISOString() });
+      return json(200, { id: checkoutId, label: "月度会员", provider: "wechat", amountFen: 9900, status: "paid" });
+    }
+    case "/v1/member/wallet": return json(200, {
+      availableFen: 0, pendingFen: 0, adjustmentFen: 0, inviteUrl: "http://127.0.0.1/invite/fixture",
+      withdrawalAvailable: false, commissions: [], withdrawals: [],
+    });
+    default: return json(404, { code: "ROUTE_MISSING", message: "接口不存在。" });
+  }
+});
+service.listen(0, "127.0.0.1");
+await once(service, "listening");
+const serviceOrigin = "http://127.0.0.1:" + service.address().port;
+
+async function postFixture(pathname, body) {
+  const response = await fetch(serviceOrigin + pathname, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const value = await response.json();
+  assert.equal(response.status, 200, pathname + " " + JSON.stringify(value));
+  return value;
+}
+
+let host;
+let browser;
+let desktop;
+try {
+  const app = path.join(run, "app");
+  await fs.mkdir(app);
+  await fs.writeFile(path.join(app, "package.json"), JSON.stringify({ name: "rainfall-membership-test", version: "0.0.0", main: "test-host.cjs" }));
+  await fs.writeFile(path.join(app, "test-host.cjs"), `
+const { app, shell } = require("electron");
+const fs = require("node:fs");
+const path = require("node:path");
+const fail = error => { console.error(error); app.exit(1); };
+process.on("uncaughtException", fail);
+shell.openExternal = async raw => {
+  const url = new URL(raw);
+  if (url.origin !== "https://open.weixin.qq.com" || url.pathname !== "/connect/qrconnect" ||
+      url.searchParams.get("appid") !== "fixture-app") throw Error("UNEXPECTED_EXTERNAL_BROWSER_LAUNCH");
+  fs.appendFileSync(path.join(__dirname, "wechat-opens.log"), url.href + "\\n");
+};
+if (process.argv.includes("--membership-native-qa")) {
+  app.on("browser-window-created", (_event, window) => {
+    window.show = () => {};
+    window.showInactive = () => {};
+    window.focus = () => {};
+  });
+}
+try { require("./build/main.cjs"); } catch (error) { fail(error); }
+`);
+  await fs.cp(build, path.join(app, "build"), { recursive: true });
+  await fs.symlink(path.join(project, "node_modules"), path.join(app, "node_modules"), "junction");
+  const electron = path.join(project, "node_modules", "electron", "dist", "electron.exe");
+  const localProfile = path.join(run, "local-profile");
+  const roamingProfile = path.join(run, "roaming-profile");
+  const env = { ...process.env, NODE_PATH: path.join(project, "node_modules"),
+    LOCALAPPDATA: localProfile, APPDATA: roamingProfile,
+    RAINFALL_DATA_ROOT: path.join(run, "data"), RAINFALL_MODE: "simulation",
+    RAINFALL_MEMBERSHIP_URL: serviceOrigin };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.RAINFALL_PREVIEW_DATA_ROOT;
+  delete env.RAINFALL_OFFLINE_ACCEPTANCE;
+  delete env.RAINFALL_MEMBERSHIP_RELEASE_URL;
+  let page;
+  let browserLaunchUrl;
+  if (native) {
+    desktop = await _electron.launch({ executablePath: electron, args: [app, "--membership-native-qa"], env, cwd: run });
+    page = await desktop.firstWindow();
+    assert.equal(await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(window => window.isVisible())), false);
+  } else {
+    host = spawn(electron, [app, "--rainfall-browser", "--rainfall-browser-no-open", "--rainfall-browser-fresh"], {
+      env, windowsHide: true, cwd: run, stdio: ["ignore", "pipe", "pipe"],
+    });
+    browserLaunchUrl = await new Promise((resolve, reject) => {
+      let output = "";
+      const timer = setTimeout(() => reject(Error("Browser workbench startup timed out. " + output.slice(-3500))), 35_000);
+      host.stderr.on("data", data => { output += data.toString(); });
+      host.stdout.on("data", data => {
+        output += data.toString();
+        const match = /^RAINFALL_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+\/#\S+)/m.exec(output);
+        if (match) { clearTimeout(timer); resolve(match[1]); }
+      });
+      host.once("exit", code => { clearTimeout(timer); reject(Error("Browser workbench exited " + code + ". " + output.slice(-3500))); });
+      host.once("error", error => { clearTimeout(timer); reject(error); });
+    });
+    browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
+    page = await browser.newPage();
+    await page.goto(browserLaunchUrl);
+  }
+  const pageErrors = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
+  await page.waitForFunction(() => typeof window.rainfall?.call === "function");
+  const publicStatus = await page.evaluate(() => window.rainfall.call("membership.status"));
+  assert.equal(publicStatus.value?.required, true, "the client should use the configured membership backend");
+  await page.getByRole("heading", { name: "登录工作台" }).waitFor();
+  const blocked = await page.evaluate(() => window.rainfall.call("snapshot"));
+  assert.equal(blocked.error?.code, "MEMBERSHIP_REQUIRED");
+  const memberButton = page.getByRole("button", { name: "我的会员", exact: true });
+  assert.equal(await page.getByRole("button", { name: "注册账号", exact: true }).count(), 0);
+  const disabledRegistration = await page.evaluate(() => window.rainfall.call("membership.register", {}));
+  assert.equal(disabledRegistration.ok, false);
+  assert.ok(!calls.includes("/v1/auth/register"));
+  const logoutPasswordMember = async () => {
+    await memberButton.click();
+    await page.getByRole("dialog", { name: "我的会员" }).getByRole("button", { name: "退出登录" }).click();
+    await page.getByRole("heading", { name: "登录工作台" }).waitFor();
+  };
+  await page.getByLabel("账号名或手机号", { exact: true }).fill("fixture_member");
+  await page.getByLabel("密码", { exact: true }).fill("bad password");
+  await page.getByRole("button", { name: "登录", exact: true }).click();
+  await page.getByRole("alert").filter({ hasText: "账号或密码不正确" }).waitFor();
+  await page.getByLabel("密码", { exact: true }).fill("test password 123");
+  await page.getByRole("button", { name: "登录", exact: true }).click();
+  await memberButton.waitFor();
+  assert.ok(!calls.some(url => url.startsWith("/v1/auth/wechat/")));
+  const passwordStatus = await page.evaluate(() => window.rainfall.call("membership.status"));
+  assert.equal(passwordStatus.value.account.username, "fixture_member");
+  assert.equal(JSON.stringify(passwordStatus).includes(passwordMember.token), false);
+  await logoutPasswordMember();
+  async function captureBrowserOpens() {
+    try {
+      return (await fs.readFile(path.join(app, "wechat-opens.log"), "utf8")).trim().split("\n").filter(Boolean);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      return [];
+    }
+  }
+  async function waitForBrowserOpens(count) {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const opens = await captureBrowserOpens();
+      if (opens.length >= count) return opens;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw Error("The WeChat authorization page did not open.");
+  }
+  async function beginWeChat(identity, { reopen = false } = {}) {
+    const prior = await captureBrowserOpens();
+    await page.getByRole("button", { name: "微信扫码登录", exact: true }).click();
+    await page.getByText("请在打开的微信页面扫码。", { exact: true }).waitFor();
+    const next = await waitForBrowserOpens(prior.length + 1);
+    assert.equal(next.length, prior.length + 1, "Main should open one WeChat authorization page");
+    const authorizeUrl = new URL(next.at(-1));
+    assert.equal(authorizeUrl.origin + authorizeUrl.pathname, "https://open.weixin.qq.com/connect/qrconnect");
+    const state = authorizeUrl.searchParams.get("state");
+    assert.match(state, /^[a-f0-9]{64}$/);
+    if (reopen) {
+      await page.getByRole("button", { name: "重新打开微信扫码页", exact: true }).click();
+      const opens = await waitForBrowserOpens(prior.length + 2);
+      assert.deepEqual(opens.slice(-2), [authorizeUrl.href, authorizeUrl.href]);
+    }
+    await postFixture("/__fixture/wechat/authorize", { state, identity });
+  }
+  async function completeRegistration(identity, inviteCode, expectedPrefill) {
+    const member = memberFixtures.get(identity);
+    await page.getByLabel("手机号", { exact: true }).fill(member.phone);
+    await page.getByRole("button", { name: "获取验证码", exact: true }).click();
+    await page.getByLabel("短信验证码", { exact: true }).fill("123456");
+    await page.getByLabel("设置密码", { exact: true }).fill("test password 123");
+    const invite = page.getByLabel("邀请码", { exact: true });
+    if (expectedPrefill !== undefined) assert.equal(await invite.inputValue(), expectedPrefill);
+    if (inviteCode !== undefined) await invite.fill(inviteCode);
+    await page.getByRole("button", { name: "注册并登录", exact: true }).click();
+    await page.getByRole("button", { name: "我的会员", exact: true }).waitFor();
+  }
+  await beginWeChat("fixture-primary", { reopen: true });
+  await completeRegistration("fixture-primary", "");
+  assert.equal(memberFixtures.get("fixture-primary").inviterCode, "ROOT2026", "a blank invite should use the server's configured root");
+  assert.ok(calls.includes("/v1/auth/wechat/sms"));
+  await page.getByLabel("会员账号菜单", { exact: true }).click();
+  await page.getByText("个人信息", { exact: true }).click();
+  const profile = page.getByRole("dialog", { name: "个人信息" });
+  await profile.getByText("+86139****1001", { exact: true }).waitFor();
+  await profile.getByRole("button", { name: "关闭" }).click();
+  await page.getByLabel("会员账号菜单", { exact: true }).click();
+  await page.getByText("推荐", { exact: true }).click();
+  const referral = page.getByRole("dialog", { name: "推荐" });
+  await referral.getByLabel("我的邀请码", { exact: true }).waitFor();
+  assert.equal(await referral.getByLabel("我的邀请码", { exact: true }).inputValue(), "QRROOT1A");
+  assert.equal(await referral.getByLabel("推荐链接", { exact: true }).inputValue(), "https://membership.example.com/invite/QRROOT1A");
+  await referral.getByRole("button", { name: "关闭" }).click();
+  await page.waitForFunction(async () => (await window.rainfall.call("membership.capabilities")).value?.policy?.policyRevision === 1);
+  const closed = await page.evaluate(() => window.rainfall.openOfficial("netease_tianyin"));
+  assert.deepEqual(closed, { ok: false, error: { code: "MODULE_NOT_OPEN", message: "该功能还未开发完成" } });
+  const managedAccount = (name, requestId) => page.evaluate(({ name, requestId }) =>
+    window.rainfall.call("account.save", { requestId, name, provider: "netease", dailyLimit: 10 }), { name, requestId });
+  const draft = randomUUID();
+  const first = await managedAccount("测试平台账号", draft);
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  assert.equal(first.value.id, draft);
+  assert.equal((await managedAccount("同一请求重试", draft)).value.id, draft);
+  assert.equal((await managedAccount("超额账号", randomUUID())).error.code, "ACCOUNT_LIMIT_REACHED");
+  const removal = await page.evaluate(accountId => window.rainfall.call("account.delete", { accountId, confirmed: true }), draft);
+  assert.equal(removal.ok, true, JSON.stringify(removal.error));
+  assert.equal([...slots.values()].filter(slot => slot.status === "released").length, 1);
+  await page.getByRole("button", { name: "计划中心", exact: true }).click();
+  await page.getByText("暂无计划", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "任务中心", exact: true }).click();
+  await page.getByText("暂无任务", { exact: true }).waitFor();
+  const localLists = await page.evaluate(async query => Promise.all([
+    window.rainfall.call("planCenter.dashboard", { query, page: 1, pageSize: 50 }),
+    window.rainfall.call("publicationTasks.page", { query, page: 1, pageSize: 50 }),
+  ]), localQuery);
+  assert.deepEqual(localLists.map(reply => reply.ok ? [] : reply.error), [[], []]);
+  assert.deepEqual(localLists[0].value.rows, []);
+  assert.deepEqual(localLists[1].value.tasks, []);
+  assert.deepEqual(localDataSent, [], "local workspace queries must not reach the membership service");
+  await page.getByRole("button", { name: "我的会员", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "我的会员" });
+  await dialog.getByText("¥99.00").waitFor();
+  await dialog.getByRole("button", { name: "购买", exact: true }).click();
+  await dialog.getByAltText("微信支付二维码").waitFor();
+  await dialog.getByRole("button", { name: "查询支付结果" }).click();
+  await dialog.getByText(/会员有效/).waitFor();
+  await dialog.getByRole("button", { name: "佣金与提现" }).click();
+  await dialog.getByLabel("邀请链接").waitFor();
+  const status = await page.evaluate(() => window.rainfall.call("membership.status"));
+  assert.equal(status.value.account.state, "member");
+  assert.equal(JSON.stringify(status).includes(memberFixtures.get("fixture-primary").token), false);
+  const { membershipDevicePath, readMembershipDeviceId } = await import("../src/main/membership-device.ts");
+  const filename = membershipDevicePath(roamingProfile, localProfile);
+  const device = (await fs.readFile(filename, "utf8")).trim();
+  assert.equal(devices[0], device);
+  const otherProfile = membershipDevicePath(path.join(run, "additional-roaming"), path.join(run, "additional-local"));
+  const concurrent = await Promise.all(Array.from({ length: 6 }, () => readMembershipDeviceId(otherProfile)));
+  assert.equal(new Set(concurrent).size, 1);
+  assert.notEqual(concurrent[0], device);
+
+  const secondAttempt = await postFixture("/v1/auth/wechat/start", { deviceId: randomUUID() });
+  await postFixture("/__fixture/wechat/authorize", {
+    state: new URL(secondAttempt.authorizeUrl).searchParams.get("state"), identity: "fixture-primary",
+  });
+  const secondDevice = await postFixture("/v1/auth/wechat/poll", {
+    attemptId: secondAttempt.attemptId, pollToken: secondAttempt.pollToken,
+  });
+  assert.equal(secondDevice.stage, "signed-in");
+  const replaced = await page.evaluate(() => window.rainfall.call("snapshot"));
+  assert.equal(replaced.error?.code, "SESSION_REPLACED");
+  await page.getByText("此账号已在另一处登录，请重新登录。", { exact: true }).waitFor();
+  const previousBinds = calls.filter(url => url === "/v1/auth/wechat/bind").length;
+  await beginWeChat("fixture-primary");
+  await page.getByRole("button", { name: "我的会员", exact: true }).waitFor();
+  assert.equal(devices.at(-1), device);
+  assert.equal(calls.filter(url => url === "/v1/auth/wechat/bind").length, previousBinds);
+  assert.equal(memberFixtures.get("fixture-primary").inviterCode, "ROOT2026");
+  const secondReplaced = await fetch(serviceOrigin + "/v1/account", {
+    headers: { Authorization: "Bearer " + secondDevice.token },
+  });
+  assert.equal(secondReplaced.status, 401);
+  await page.getByRole("button", { name: "我的会员", exact: true }).click();
+  await dialog.getByRole("button", { name: "退出登录" }).click();
+  await page.getByRole("heading", { name: "登录工作台" }).waitFor();
+  const afterLogout = await page.evaluate(() => window.rainfall.call("snapshot"));
+  assert.equal(afterLogout.error?.code, "MEMBERSHIP_REQUIRED");
+  assert.ok(calls.includes("/v1/auth/logout"));
+  if (browserLaunchUrl) {
+    const invitedUrl = new URL(browserLaunchUrl);
+    invitedUrl.searchParams.set("invite", "QRROOT1A");
+    await page.goto(invitedUrl.href);
+  } else {
+    await desktop.evaluate(({ app }) => {
+      app.emit("second-instance", {}, ["rainfall-studio://invite/QRROOT1A"], "", {});
+    });
+  }
+  await beginWeChat("fixture-invited");
+  await completeRegistration("fixture-invited", native ? "more2026" : undefined, "QRROOT1A");
+  assert.equal(memberFixtures.get("fixture-invited").inviterCode, native ? "MORE2026" : "QRROOT1A",
+    native ? "an explicit invite should override the prefilled share link" : "the invite link should submit the prefilled inviter code");
+  assert.deepEqual(pageErrors, []);
+  console.log(native ? "Hidden Windows native password and WeChat membership smoke passed" : "Windows Browser Studio password and WeChat membership smoke passed");
+} finally {
+  await desktop?.close();
+  await browser?.close();
+  if (host && host.exitCode === null) {
+    const exited = once(host, "exit").catch(() => {});
+    host.kill();
+    await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]);
+  }
+  service.closeAllConnections();
+  await new Promise(resolve => service.close(resolve));
+}

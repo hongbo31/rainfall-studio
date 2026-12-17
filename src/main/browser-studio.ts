@@ -37,6 +37,7 @@ async function readPayload(request: IncomingMessage): Promise<{ channel: unknown
 type StudioHost = {
   dispatch(channel: BridgeChannel, args: unknown[]): Promise<RpcResult>;
   media(request: Request): Promise<Response>;
+  membershipRequired?: boolean;
 };
 
 export function startBrowserStudio(ui: string, host: StudioHost) {
@@ -88,7 +89,7 @@ export function startBrowserStudio(ui: string, host: StudioHost) {
         return;
       }
       if (req.url === "/favicon.ico") return fail(204);
-      const name = req.url === "/" ? "index.html" : req.url.slice(1);
+      const name = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
       if (!/^(?:index\.html|assets\/[a-zA-Z0-9_-]+\.(?:js|css|svg|png|webp|woff2))$/.test(name)) return fail(404);
       const contents = await fs.readFile(path.join(ui, name));
       res.setHeader("Content-Type", types[path.extname(name)]);
@@ -96,7 +97,8 @@ export function startBrowserStudio(ui: string, host: StudioHost) {
         const html = contents.toString("utf8")
           .replace("connect-src 'none'", "connect-src 'self'")
           .replace("media-src media:", "media-src 'self' media:")
-          .replace("</head>", '<meta name="rainfall-browser-studio" content="1" />\n</head>');
+          .replace("</head>", '<meta name="rainfall-browser-studio" content="1" />\n' +
+            (host.membershipRequired ? '<meta name="rainfall-membership" content="1" />\n' : "") + "</head>");
         return res.end(html);
       }
       res.end(contents);

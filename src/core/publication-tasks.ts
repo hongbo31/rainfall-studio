@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { MembershipPolicyError, type MembershipPolicyFailure } from "../shared/membership-policy";
 import { DateTime } from "luxon";
 import {
   PublicationTaskDeleteSchema, PublicationTaskPlanToggleSchema, PublicationTaskSaveSchema, PublicationTaskStartSchema, PublicationTaskToggleSchema,
@@ -14,6 +15,7 @@ import { workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
 import { diagnosticRetentionMs } from "../shared/diagnostic-retention";
 
 type Ports = {
+  permissionForPlans?: (planIds: readonly string[], linkedRunIds?: readonly string[]) => MembershipPolicyFailure | undefined;
   now: () => Date;
   plans: (ids: readonly string[]) => PublicationPlan[];
   scheduledPlanConflicts: (planIds: readonly string[], occurrence: string) => string[];
@@ -62,6 +64,7 @@ export function latestPublicationOccurrence(execution: PublicationExecution, aft
 }
 
 function errorDetail(error: unknown) {
+  if (error instanceof MembershipPolicyError) return error.failure.message;
   return error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message) ? error.message : "PUBLICATION_TASK_STEP_FAILED";
 }
 
@@ -298,6 +301,9 @@ export class PublicationTaskService {
       if (previous?.deleted || (previous?.revision ?? null) !== input.expectedRevision) throw Error("REVISION_CONFLICT");
       if (this.taskHasActiveWork(input.task.id)) throw Error("PUBLICATION_TASK_ACTIVE");
       if (this.resolvePlans(input.task).length !== input.task.steps[0].planIds.length) throw Error("PUBLICATION_PLAN_UNAVAILABLE");
+      const added = input.task.steps[0].planIds.filter(id => !previous?.steps[0].planIds.includes(id));
+      const denied = this.ports.permissionForPlans?.(added);
+      if (denied) throw new MembershipPolicyError(denied);
       const disabledPlanIds = input.task.steps[0].planIds.filter(id => previous?.disabledPlanIds?.includes(id));
       return this.putTask({ ...input.task, ...(disabledPlanIds.length && { disabledPlanIds }),
         revision: (previous?.revision ?? 0) + 1, enabled: previous?.enabled ?? true, cursor: this.now() });
@@ -308,6 +314,8 @@ export class PublicationTaskService {
     return this.repo.transaction(() => {
       const task = this.task(id, expectedRevision);
       if (this.taskHasActiveWork(id)) throw Error("PUBLICATION_TASK_ACTIVE");
+      const denied = enabled ? this.ports.permissionForPlans?.(enabledPublicationTaskPlanIds(task)) : undefined;
+      if (denied) throw new MembershipPolicyError(denied);
       return this.putTask({ ...task, enabled, revision: task.revision + 1, cursor: this.now() });
     });
   }
@@ -318,6 +326,8 @@ export class PublicationTaskService {
       if (!task.steps[0].planIds.includes(planId)) throw Error("PUBLICATION_PLAN_UNAVAILABLE");
       const disabled = new Set(task.disabledPlanIds);
       if (enabled === !disabled.has(planId)) return task;
+      const denied = enabled ? this.ports.permissionForPlans?.([planId]) : undefined;
+      if (denied) throw new MembershipPolicyError(denied);
       if (enabled) disabled.delete(planId);
       else disabled.add(planId);
       const updated = { ...task, revision: task.revision + 1 };
@@ -348,6 +358,8 @@ export class PublicationTaskService {
     };
     try {
       run.plans = this.resolvePlans(task);
+      const denied = this.ports.permissionForPlans?.(enabledPublicationTaskPlanIds(task));
+      if (denied) return this.note(run, "failed", denied.message);
       if (publicationTaskNeedsPlanConfirmation(task, run.plans)) throw Error("PUBLICATION_PLAN_CONFIRMATION_REQUIRED");
       return this.putRun(run);
     } catch (error) { return this.note(run, "failed", errorDetail(error)); }
@@ -464,6 +476,14 @@ export class PublicationTaskService {
       return;
     }
     const planIds = run.snapshot.steps[0].planIds;
+    if (this.ports.permissionForPlans) {
+      const enabled = new Set(enabledPublicationTaskPlanIds(this.task(run.taskId)));
+      const denied = this.ports.permissionForPlans(planIds.filter(id => enabled.has(id)), run.linked.map(link => link.id));
+      if (denied) {
+        this.note(run, "waiting", denied.message);
+        return;
+      }
+    }
     const failedPlans = new Set(run.planFailures?.map(failure => failure.planId));
     const skippedPlans = new Set(run.skippedPlanIds);
     const links = run.linked.filter(link => !failedPlans.has(link.planId));

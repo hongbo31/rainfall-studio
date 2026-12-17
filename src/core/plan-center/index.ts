@@ -23,6 +23,8 @@ import {structuredLyricsFormat,sunoWavIdentityMissing} from '../../shared/pule-b
 import {readWorkflowPublication} from '../plan-workflow-publication';
 import {canRetryQishuiAiRelease,qishuiAiOriginalReleaseRetry,qishuiCanvasRetryReasons,qishuiGenerationRetryableRejection,qishuiGenerationRetryableTimeout} from '../../shared/qishui';
 import {readQishuiStudioRun} from '../qishui-studio';
+import { MembershipPolicyError, membershipPolicyFailure, workflowNodePlatformKey, type MembershipPolicyFailure, type MembershipPolicySnapshot } from "../../shared/membership-policy";
+import { planPolicyPlatformKeys } from "../plan-membership-policy";
 export { isLegacyOwned } from './storage';
 
 export type PlanCenterOptions = {
@@ -32,6 +34,7 @@ export type PlanCenterOptions = {
   // Recovery is a process-start action. Long-lived integrations must reuse the service instance.
   recoverDispatching?:boolean;
   prepareDownloads?: (plan: PlanCenterPlan) => NonNullable<PlanCenterRun['downloadFolders']>;
+  membershipPolicy?: () => MembershipPolicySnapshot | null | undefined;
 };
 const terminalRuns=new Set(['completed','stopped','failed']);
 const names:Record<PlanCenterStage,PlanCenterCapabilityName|undefined>={dot:'dot',text_generate:'text',text_score:'text',lyric_write:'text',cover:'cover',music_submit:'music',music_assets:'music',materials:undefined};
@@ -69,6 +72,40 @@ export class PlanCenterService {
     if(options.recoverDispatching!==false)this.recover();
   }
   private now() {const n=this.options.now?.()??new Date();return new Date(n).toISOString();}
+  policyFailure(plan:PlanCenterPlan, source?:PlanCenterRun['source']):MembershipPolicyFailure|undefined {
+    const policy=this.options.membershipPolicy?.();
+    if(policy===undefined)return;
+    if(source==='publication_task'){
+      const denied=membershipPolicyFailure(policy,'publish');
+      if(denied)return denied;
+    }
+    return membershipPolicyFailure(policy,'plans',planPolicyPlatformKeys(this.repo,plan));
+  }
+  policyFailureForOwner({runId,attemptId}:{runId?:string;attemptId?:string}) {
+    if(this.options.membershipPolicy?.()===undefined)return;
+    const id=runId??(attemptId?this.store.get('stage',attemptId)?.runId:undefined);
+    const run=id?this.store.get('run',id):undefined;
+    return run?this.policyFailure(run.snapshot,run.source):membershipPolicyFailure(null,'plans');
+  }
+  private assertPlanPolicy(plan:PlanCenterPlan) {
+    const denied=this.policyFailure(plan);
+    if(denied)throw new MembershipPolicyError(denied);
+  }
+  /** Hold new stages for the current policy without changing attempts that already hold receipts. */
+  syncRunPolicy(run:PlanCenterRun):boolean {
+    if(terminalRuns.has(run.state)||run.stopRequested)return true;
+    const denied=this.policyFailure(run.snapshot,run.source);
+    if(denied){
+      if(run.state!=='blocked'||run.reason!==denied.code||run.reasonDetail!==denied.message)
+        this.store.put('run',{...run,state:'blocked',reason:denied.code,reasonDetail:denied.message,updatedAt:this.now()});
+      return false;
+    }
+    if(run.reason==='MODULE_NOT_OPEN'||run.reason==='POLICY_UNAVAILABLE'){
+      this.store.put('run',{...run,state:'running',reason:undefined,reasonDetail:undefined,updatedAt:this.now()});
+      this.refresh(run.id);
+    }
+    return true;
+  }
   private checkCreationSchedule(plan:PlanCenterPlan) {
     if((plan.material.source!=='creation'&&!plan.workflow)||!plan.enabled||plan.schedule.kind!=='once')return;
     const at=DateTime.fromISO(`${plan.schedule.date}T${plan.schedule.localTime}`,{zone:plan.timezone});
@@ -167,6 +204,16 @@ export class PlanCenterService {
         if(profile.revision!==inputPlan.text.profileRevision)throw Error('PROFILE_REVISION_CHANGED');
         inputPlan={...inputPlan,text:{...inputPlan.text,modelId:profile.modelId??undefined,maxOutputTokens:inputPlan.text.maxOutputTokens??2048}};
       }
+      const policy=this.options.membershipPolicy?.();
+      if(policy!==undefined){
+        const previous=old&&!inputPlan.enabled?new Set(planPolicyPlatformKeys(this.repo,old)):undefined;
+        const previousNodes=old?.workflow?.graph?.nodes??[];
+        const newNodes=(inputPlan.workflow?.graph?.nodes??[]).filter(node=>!previousNodes.includes(node))
+          .map(workflowNodePlatformKey).filter((key):key is string=>!!key);
+        const keys=[...new Set([...newNodes,...planPolicyPlatformKeys(this.repo,inputPlan).filter(key=>!previous?.has(key))])];
+        const denied=membershipPolicyFailure(policy,'plans',keys);
+        if(denied)throw new MembershipPolicyError(denied);
+      }
       const now=this.now(),plan=this.store.put('plan',{...inputPlan,revision:(old?.revision??0)+1,createdAt:old?.createdAt??now,updatedAt:now});
       if(!old||digest(old.schedule)!==digest(plan.schedule)||old.enabled!==plan.enabled)
         this.store.put('cursor',{id:plan.id,lastAt:now});
@@ -206,6 +253,7 @@ export class PlanCenterService {
       const now=this.now();
       const change={enabled:p.enabled,revision:old.revision+1,updatedAt:now};
       const plan={...refreshPlanArtist(this.repo,old),...change};
+      if(p.enabled)this.assertPlanPolicy(plan);
       this.checkCreationSchedule(plan);
       this.checkWorkflowSchedule(plan);
       this.store.put('plan',{...old,...change});
@@ -228,6 +276,7 @@ export class PlanCenterService {
       if(old.revision!==p.expectedRevision)throw Error('REVISION_CONFLICT');
       if(this.hasActiveRun(old.id))throw Error('ACTIVE_RUN');
       const now=this.now(),plan={...old,enabled:true,schedule:p.schedule,updatedAt:now,revision:old.revision+1};
+      this.assertPlanPolicy(plan);
       this.checkCreationSchedule(plan);
       const issue=planRouteIssue(this.repo,plan);
       if(issue)throw Error(issue);
@@ -243,8 +292,17 @@ export class PlanCenterService {
     return this.previewPlan(this.currentPublicationPlan(input));
   }
   private currentPublicationPlan(input:z.input<typeof PlanCenterIdSchema>):PlanCenterPlan {
-    const plan=this.read(input);
+    return this.resolvePublicationPlan(this.read(input));
+  }
+  private resolvePublicationPlan(plan:PlanCenterPlan):PlanCenterPlan {
     return withWorkflowMusicInputs(freezePlanRoutes(this.repo,plan));
+  }
+  publicationPolicyFailure(plan:PlanCenterPlan) {
+    if(this.options.membershipPolicy?.()===undefined)return;
+    const saved=this.policyFailure(plan,'publication_task');
+    if(saved)return saved;
+    try { return this.policyFailure(this.resolvePublicationPlan(refreshPlanArtist(this.repo,plan)),'publication_task'); }
+    catch { /* A changed grant is reported by the existing dispatch validation. */ }
   }
   private previewPlan(plan:PlanCenterPlan) {
     const summary={title:plan.title,artistId:plan.artistId,count:plan.count,outputs:plan.outputs,theme:plan.theme,styleTemplate:plan.styleTemplate,artistSnapshot:plan.artistSnapshot,storyContext:plan.storyContext,material:plan.material,text:plan.text,music:plan.music,routing:plan.routing,routeSnapshot:plan.routeSnapshot,routeIssue:planWorkflowIssue(this.repo,plan)??planRouteIssue(this.repo,plan),publishTargets:plan.publishTargets.filter(t=>t.enabled),fanqie:plan.fanqie,authorization:plan.authorization,...(plan.songType?{songType:plan.songType}:{})};
@@ -275,6 +333,8 @@ export class PlanCenterService {
         :withWorkflowMusicInputs(this.read({id:p.id}));
       if(plan.revision!==p.expectedRevision)throw Error('REVISION_CONFLICT');
       if(this.previewPlan(plan).summaryHash!==p.summaryHash)throw Error('SUMMARY_CONFLICT');
+      const denied=this.policyFailure(plan,p.source);
+      if(denied)return this.recordPolicyRejection(plan,p.source,p.requestId,p.summaryHash,denied,undefined,prepareContract);
       const publishes=workflowPublicationPlatforms(plan.workflow?.graph).length>0;
       const local=isLocalPublicationWorkflow(plan.workflow?.graph);
       if(plan.workflow?.graph&&(p.source==='manual'||p.source==='debug')){
@@ -343,6 +403,8 @@ export class PlanCenterService {
     };
   }
   private createRun(plan:PlanCenterPlan,source:PlanCenterRun['source'],requestId:string,summaryHash:string,occurrenceKey?:string,prepareContract?:boolean) {
+    const denied=this.policyFailure(plan,source);
+    if(denied)return this.recordPolicyRejection(plan,source,requestId,summaryHash,denied,occurrenceKey,prepareContract);
     if(source==='scheduled'&&isQishuiStudioWorkflow(plan.workflow?.graph)&&workflowPublicationPlatforms(plan.workflow?.graph).length)
       plan={...plan,authorization:{...plan.authorization,publish:true}};
     if(missingTheme(plan))throw Error('THEME_REQUIRED');
@@ -372,6 +434,13 @@ export class PlanCenterService {
     const draft=plan.creationDraft;
     for(let ordinal=1;ordinal<=plan.count;ordinal++)this.store.put('item',{id:`${run.id}:item:${ordinal}`,runId:run.id,planId:plan.id,ordinal,expectedExternalItemId:plan.material.expectedExternalItemIds?.[ordinal-1]??`pc-${digest([run.id,ordinal])}`,state:plan.material.source==='dot'?'waiting_external_dot':'waiting_materials',versions:[],createdAt:now,updatedAt:now,...(draft?{material:{source:'creation',title:draft.title,lyrics:draft.lyrics,musicPrompt:draft.style}}:{})});
     this.refresh(run.id);return this.store.get('run',run.id)!;
+  }
+  private recordPolicyRejection(plan:PlanCenterPlan,source:PlanCenterRun['source'],requestId:string,summaryHash:string,
+    denied:MembershipPolicyFailure,occurrenceKey?:string,prepareContract?:boolean) {
+    const now=this.now();
+    return this.store.put('run',{id:randomUUID(),planId:plan.id,planRevision:plan.revision,snapshot:plan,summaryHash,
+      requestId,source,occurrenceKey,...(prepareContract===undefined?{}:{prepareContract}),
+      state:'failed',reason:denied.code,reasonDetail:denied.message,stopRequested:false,createdAt:now,updatedAt:now});
   }
   tick() {
     return this.repo.transaction(()=>{
@@ -417,6 +486,7 @@ export class PlanCenterService {
       if(!attempt||attempt.stage!=='text_generate'||attempt.state!=='unknown')throw Error('PROVIDER_RESUME_SCOPE');
       const run=this.store.get('run',attempt.runId),binding=this.repo.maybe('settings','provider-plan:binding:'+attempt.itemId)?.value;
       if(!run||run.stopRequested||terminalRuns.has(run.state)||run.snapshot.material.source!=='provider')throw Error('PROVIDER_RESUME_SCOPE');
+      const denied=this.policyFailure(run.snapshot,run.source);if(denied)throw new MembershipPolicyError(denied);
       if(!binding){
         if(this.repo.settingsByPrefix('provider-text:job:',{path:'$.value.ownerKey',values:[attempt.id]}).length||this.repo.settingsByPrefix('provider-text:operation:',{path:'$.value.ownerKey',values:[attempt.id]}).length)throw Error('PROVIDER_DISPATCH_RECONCILE_REQUIRED');
         const resumed=this.store.put('stage',{...attempt,state:'dispatching',reason:undefined,updatedAt:this.now()});this.refresh(run.id);return resumed;
@@ -439,6 +509,7 @@ export class PlanCenterService {
     return [...(plan.material.source==='provider'?['text_generate' as const]:['dot' as const]),'text_score',...(plan.outputs.music?['music_submit' as const,'music_assets' as const]:[]),...(plan.outputs.cover?['cover' as const]:[]),'materials'];
   }
   private stageGate(run:PlanCenterRun,item:PlanCenterItem,stage:PlanCenterStage):{state:string;reason?:string} {
+    const denied=this.policyFailure(run.snapshot,run.source);if(denied)return{state:'blocked',reason:denied.message};
     const profileIssue=frozenRouteIssue(this.repo,run.snapshot);if(profileIssue)return{state:'blocked',reason:profileIssue};
     const configurationIssue=run.snapshot.needsConfiguration[0];
     const qishuiStudio=isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
@@ -491,6 +562,7 @@ export class PlanCenterService {
     const runs=runId?(selectedRun?[selectedRun]:[]):this.store.all('run');
     for(const run of runs) {
       if(terminalRuns.has(run.state)||run.stopRequested)continue;
+      if(this.policyFailure(run.snapshot,run.source))continue;
       const scope={field:'runId' as const,values:[run.id]};
       const items=selectedItem?[selectedItem]:this.store.all('item',scope);
       if(!items.length)continue;
@@ -509,6 +581,7 @@ export class PlanCenterService {
     return this.repo.transaction(()=>{
       const run=this.store.get('run',p.runId),item=this.store.get('item',p.itemId);if(!run||!item||item.runId!==run.id)throw Error('NOT_FOUND');
       if(run.stopRequested)throw Error('STOP_REQUESTED');if(terminalRuns.has(run.state))throw Error('RUN_TERMINAL');
+      const denied=this.policyFailure(run.snapshot,run.source);if(denied)return{state:'blocked',reason:denied.message};
       const itemAttempts=this.store.stagesForRunItem(run.id,item.id);
       const attempts=itemAttempts.filter(a=>a.stage===p.stage),success=attempts.find(a=>a.state==='succeeded');
       const contentRetry=this.qishuiGenerationRetry(run,itemAttempts)??this.browserContentRetry(run,itemAttempts);
@@ -767,6 +840,7 @@ export class PlanCenterService {
       if(attempt.state!=='failed')throw Error('RECONCILE_REQUIRED');
       const run=this.store.get('run',attempt.runId)!,item=this.store.get('item',attempt.itemId)!;
       if(run.stopRequested)throw Error('STOP_REQUESTED');
+      const denied=this.policyFailure(run.snapshot,run.source);if(denied)throw new MembershipPolicyError(denied);
       if(attempt.stage==='cover'&&attempt.result?.coverRequestId)throw Error('COVER_IMAGE_RETRY_REQUIRED');
       if(run.snapshot.material.source==='provider'&&['text_generate','text_score'].includes(attempt.stage))throw Error('PROVIDER_TEXT_RETRY_REQUIRES_NEW_RUN');
       const attempts=this.store.stagesForRunItem(run.id,item.id).filter(a=>a.stage===attempt.stage),last=attempts.at(-1)!;
@@ -851,6 +925,7 @@ export class PlanCenterService {
     const p=targetInput.parse(input);
     return this.repo.transaction(()=>{
       const {run,target}=this.target(p.runId,p.platform,p.accountId);if(run.stopRequested)throw Error('STOP_REQUESTED');
+      const denied=this.policyFailure(run.snapshot,run.source);if(denied)throw new MembershipPolicyError(denied);
       const selectionHash=digest(target.album),id=digest({planId:run.planId,platform:p.platform,accountId:p.accountId,selectionHash}),old=this.store.get('album',id),caps=this.capabilities();
       if(old?.state==='unknown'||old?.state==='dispatching')throw Error('ALBUM_RECONCILE_REQUIRED');
       if(old?.state==='bound') {if(!caps.albumAppend.available)throw Error('ALBUM_APPEND_UNSUPPORTED');return old;}
@@ -890,6 +965,7 @@ export class PlanCenterService {
     const p=publishInput.parse(input);
     return this.repo.transaction(()=>{
       const {run}=this.target(p.runId,p.platform,p.accountId),item=this.store.get('item',p.itemId);if(!item||item.runId!==run.id)throw Error('NOT_FOUND');if(run.stopRequested)throw Error('STOP_REQUESTED');
+      const denied=this.policyFailure(run.snapshot,run.source);if(denied)throw new MembershipPolicyError(denied);
       if(!item.materials)throw Error('MATERIALS_INCOMPLETE');
       const previous=this.store.all('publish').filter(a=>a.itemId===item.id&&a.platform===p.platform&&a.accountId===p.accountId).at(-1);
       if(previous) {if(previous.state==='unknown')throw Error('PUBLISH_RECONCILE_REQUIRED');return previous;}
@@ -932,6 +1008,10 @@ export class PlanCenterService {
       }
       // A stopped run can still receive evidence for a request it already sent.
       if(run.state!=='stopped')this.store.put('run',{...run,state:'stopped',updatedAt:now});
+      return;
+    }
+    if(this.policyFailure(run.snapshot,run.source)){
+      this.syncRunPolicy(run);
       return;
     }
     if(isLocalPublicationWorkflow(run.snapshot.workflow?.graph))return;

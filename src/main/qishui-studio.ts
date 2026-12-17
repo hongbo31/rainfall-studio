@@ -419,6 +419,8 @@ export class QishuiStudio {
       this.progress(task, "ai-generating");
     }, conversationUrl => {
       task.view = { ...task.view, conversationUrl };
+    }, () => {
+      task.view = { ...task.view, warnings: [...(task.view.warnings ?? []), "QISHUI_AI_MODEL_FALLBACK_AUTO"] };
     });
     task.generationMode = undefined;
     if (input.publication.platform === "qishui") {

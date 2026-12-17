@@ -10,15 +10,14 @@ export const defaultLyricTargetScore = 90;
 export const legacyLyricTargetScore = 95;
 export const lyricRewriteLimit = 10;
 export const lyricNoveltyRetryLimit = 2;
-export const lyricPhaseRequestLimit = { generate: 3, score: 2, title: 3 } as const;
-export const lyricGenerationFormatRetryLimit = 3;
+export const lyricFormatRequestLimit = 4;
 export const lyricGenerationFormatRetrying = "LYRIC_GENERATION_FORMAT_RETRYING";
-export const lyricGenerationRequestLimit = lyricPhaseRequestLimit.generate + lyricGenerationFormatRetryLimit;
+export const lyricPhaseRequestLimit = { generate: 3, score: 2, title: 3 } as const;
 export const lyricTitleRegenerationLimit = 3;
 
 export function lyricWritingRequestLimit(hasLyrics: boolean) {
-  const reviewAndName = lyricPhaseRequestLimit.title + (hasLyrics ? lyricPhaseRequestLimit.score : 0);
-  return lyricGenerationRequestLimit + reviewAndName + lyricTitleRegenerationLimit * (1 + reviewAndName);
+  const reviewAndName = lyricFormatRequestLimit + (hasLyrics ? lyricFormatRequestLimit : 0);
+  return lyricFormatRequestLimit + reviewAndName + lyricTitleRegenerationLimit * (1 + reviewAndName);
 }
 
 export const lyricTitleLimit = 40;
@@ -130,6 +129,7 @@ export type LyricTextIssue = {
   hasReceipt: boolean;
   completionTokens: number | null;
   maxOutputTokens?: number;
+  retries?: number;
   operationId?: string;
   transport?: { stage: "preflight" | "connected" | "dispatch_allowed" | "write_finished" | "response_headers" | "response_complete"; elapsedMs: number };
 };
@@ -150,7 +150,29 @@ export type LyricProviderRequestLog = {
   transportStage?: "preflight" | "connected" | "dispatch_allowed" | "write_finished" | "response_headers" | "response_complete";
 };
 
+export const lyricFormatIssues = {
+  LYRIC_FORMAT_JSON: "模型回包无法解析为 JSON 对象",
+  LYRIC_FORMAT_STYLE_REQUIRED: "缺少有效的风格描述",
+  LYRIC_FORMAT_STYLE_TOO_LONG: `风格描述超过 ${lyricStyleLimit} 字`,
+  LYRIC_FORMAT_LYRICS_REQUIRED: "带词模式缺少有效歌词",
+  LYRIC_FORMAT_LYRICS_UNEXPECTED: "无词模式返回了歌词",
+  LYRIC_FORMAT_LYRICS_INVALID: "歌词格式无效或超过长度限制",
+  LYRIC_FORMAT_REFERENCES_INVALID: "参考曲名字段格式无效",
+  LYRIC_FORMAT_REVIEW_INVALID: "优化稿、分析或评分格式不完整",
+  LYRIC_FORMAT_TITLE_A_REQUIRED: "缺少有效的歌名一",
+  LYRIC_FORMAT_TITLE_B_REQUIRED: "缺少有效的歌名二",
+  LYRIC_FORMAT_TITLES_REQUIRED: "缺少有效的歌名一和歌名二",
+} as const;
+export type LyricFormatIssue = keyof typeof lyricFormatIssues;
+export function isLyricFormatIssue(reason?: string | null): reason is LyricFormatIssue {
+  return !!reason && Object.hasOwn(lyricFormatIssues, reason);
+}
+export function lyricFormatDetail(issue?: LyricTextIssue) {
+  return issue && isLyricFormatIssue(issue.reason) ? { reason: issue.reason, retries: issue.retries } : null;
+}
+
 export function canResumeLyricResponse(reason: string | null | undefined) {
+  if (isLyricFormatIssue(reason)) return true;
   return reason === "TEXT_RESPONSE_METADATA_INVALID" || reason === "TEXT_OUTPUT_TRUNCATED" ||
     reason === "TEXT_OUTPUT_INTERRUPTED" || reason === "TEXT_RESPONSE_RECEIPT_MISSING" ||
     reason === "TEXT_CONTENT_INVALID" || reason === "LYRIC_RESULT_INVALID" ||

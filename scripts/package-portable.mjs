@@ -32,6 +32,7 @@ execFileSync(process.execPath,['scripts/build-desktop.mjs'],{cwd:repo,stdio:'inh
 const output=execFileSync(process.execPath,['scripts/package-tme-candidate.mjs','--simple-publishing'],{cwd:repo,encoding:'utf8'});
 const candidate=JSON.parse(output.trim().split(/\r?\n/).at(-1));
 const root=path.dirname(candidate.executable),app=path.join(root,'resources','app');
+fs.copyFileSync(path.join(repo,'build','Set-MembershipEndpoint.ps1'),path.join(root,'Set-MembershipEndpoint.ps1'));
 const sourceFiles=execFileSync('git',['ls-files','-m','-o','--exclude-standard','-z'],{cwd:repo,encoding:'utf8'}).split('\0').filter(Boolean);
 // Candidate builds inject an absolute testing data root. Never ship that bootstrap.
 fs.copyFileSync(path.join(repo,'build','main.cjs'),path.join(app,'build','main.cjs'));
@@ -82,6 +83,7 @@ fs.writeFileSync(path.join(root,'README.txt'),[
    ? '安装包已随附专用浏览器与 PowerShell 7。封面可按首生成或从本地导入。'
    : '番茄自动上传需要 Google Chrome。封面可按首生成或从本地导入。',
  '计划中心可开启关闭窗口后后台运行与登录 Windows 后启动。电脑须开机联网，休眠或关机时不执行。',
+ '接入临时或服务器会员后台时，将 Set-MembershipEndpoint.ps1 与 RainfallStudio.exe 放在同一目录，并按共享说明设置 HTTPS 地址。',
  '本包不包含作品、登录、密钥或已启用计划，不会首次启动就产生生成费用。',
  '已有日用版用户不要把空白库覆盖到旧库；升级须沿用原数据目录。',
  '各项验收范围见交付报告；歌词密钥、图片服务和创作主题由使用者配置。',

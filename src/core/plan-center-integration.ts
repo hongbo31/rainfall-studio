@@ -28,6 +28,7 @@ import type {PlanCenterRun,PlanCenterStageAttempt} from '../shared/plan-center';
 import {planRunHasOutstandingWork} from '../shared/plan-center';
 import {isDoubaoLyricWorkflow,isLocalPublicationWorkflow,isQishuiStudioWorkflow,isTianyinLyricWorkflow} from '../shared/plan-workflow-graph';
 import {hash} from './database';
+import { MembershipPolicyError } from "../shared/membership-policy";
 const isAttempt=(value:unknown):value is PlanCenterStageAttempt=>!!value&&typeof (value as any).id==='string';
 const idleDotCheckedAt=new WeakMap<Studio,number>();
 type IdleDotSnapshot={repo:Studio['repo'];version:string;observedAt:number;nextExpiry:number;bridgeFile?:string;bridgeIdentity?:string};
@@ -127,6 +128,7 @@ function localAttempt(s:Studio,runId:string,itemId:string,stage:'cover'|'materia
 
 export function createPlanCenterService(s:Studio){
  const service=new PlanCenterService(s.repo,{now:s.now,
+  membershipPolicy:()=>s.membershipPolicy?.(),
   prepareDownloads:s.mode==='production'?plan=>preparePlanDownloads(s.repo,plan):undefined,capabilities:{
    text:{available:s.mode==='production',reason:s.mode==='production'?undefined:'PRODUCTION_REQUIRED'},
    cover:{available:true},
@@ -261,6 +263,9 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
    const input=PlanCenterRetrySchema.parse(raw);
    return s.repo.transaction(()=>{
     const store=new CenterStore(s.repo),attempt=store.get('stage',input.attemptId);
+    const run=attempt&&store.get('run',attempt.runId);
+    const denied=run&&service.policyFailure(run.snapshot,run.source);
+    if(denied)throw new MembershipPolicyError(denied);
     if(attempt?.stage==='text_score'&&typeof attempt.result?.evaluationRunId==='string'){
      const owner=store.get('run',attempt.runId);
      if(owner?.stopRequested)throw Error('STOP_REQUESTED');
@@ -285,13 +290,19 @@ export function tickPlanCenter(s:Studio, archiveCheckpoint?: PlanArchiveCheckpoi
  const store=new CenterStore(s.repo);
  const earlyArchives: {run:PlanCenterRun;itemId:string;workId:string}[]=[];
  let rows=service.schedulerSnapshot();
+ const policyDeniedRunIds=new Set<string>();
+ if(s.membershipPolicy?.()!==undefined){
+  const resumes=rows.runs.some(run=>run.reason==='MODULE_NOT_OPEN'||run.reason==='POLICY_UNAVAILABLE');
+  for(const run of rows.runs)if(!service.syncRunPolicy(run))policyDeniedRunIds.add(run.id);
+  if(resumes)rows=service.schedulerSnapshot();
+ }
  const terminalRuns=new Set(['completed','failed','stopped']);
  const activeRunsFor=(snapshot:typeof rows)=>{
   const stageAttemptsByRun=new Map<string,typeof snapshot.stageAttempts>(),publishAttemptsByRun=new Map<string,typeof snapshot.publishAttempts>(),albumBindingsByRun=new Map<string,typeof snapshot.albumBindings>();
   for(const attempt of snapshot.stageAttempts){const entries=stageAttemptsByRun.get(attempt.runId)??[];entries.push(attempt);stageAttemptsByRun.set(attempt.runId,entries);}
   for(const attempt of snapshot.publishAttempts){const entries=publishAttemptsByRun.get(attempt.runId)??[];entries.push(attempt);publishAttemptsByRun.set(attempt.runId,entries);}
   for(const binding of snapshot.albumBindings){if(!binding.createdByRunId)continue;const entries=albumBindingsByRun.get(binding.createdByRunId)??[];entries.push(binding);albumBindingsByRun.set(binding.createdByRunId,entries);}
-  return snapshot.runs.filter(run=>!terminalRuns.has(run.state)&&(run.state!=='blocked'||planRunHasOutstandingWork(run,{
+  return snapshot.runs.filter(run=>!policyDeniedRunIds.has(run.id)&&!terminalRuns.has(run.state)&&(run.state!=='blocked'||planRunHasOutstandingWork(run,{
    stageAttempts:stageAttemptsByRun.get(run.id)??[],publishAttempts:publishAttemptsByRun.get(run.id)??[],albumBindings:albumBindingsByRun.get(run.id)??[],
   })));
  };
@@ -535,7 +546,7 @@ export function tickPlanCenter(s:Studio, archiveCheckpoint?: PlanArchiveCheckpoi
    }
   }
  }
- const synchronizationRows=service.synchronizationSnapshot(rows.runs.map(run=>run.id));
+ const synchronizationRows=service.synchronizationSnapshot(rows.runs.filter(run=>!policyDeniedRunIds.has(run.id)).map(run=>run.id));
  syncPlanPublications(s,synchronizationRows,archiveCheckpoint?{checkpoint:archiveCheckpoint}:undefined);
  syncPlanFanqie(s,synchronizationRows,archiveCheckpoint);
  syncWorkflowPublications(s,synchronizationRows,archiveCheckpoint);

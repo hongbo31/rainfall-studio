@@ -641,14 +641,15 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       () => visible(locator).click({ timeout: control }));
   };
   const login = visible(page.getByRole("button", { name: "登录", exact: true }));
+  const loginPrompt = visible(page.getByText("登录解锁更多玩法", { exact: true }));
   const signedIn = async (restoring = false) => {
-    if (restoring && await login.count()) {
+    if (restoring && !await loginPrompt.count() && await login.count()) {
       await login.first().waitFor({ state: "hidden", timeout: controlBudget() }).catch(error => {
         if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
       });
       await guard();
     }
-    if (await login.count()) throw Error("SUNO_CN_LOGIN_REQUIRED");
+    if (await loginPrompt.count() || await login.count()) throw Error("SUNO_CN_LOGIN_REQUIRED");
   };
   await hooks.guard();
   await hooks.step("opening");
@@ -769,6 +770,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
   } catch (error) {
     await guard();
     if (error instanceof Error && error.message.startsWith("SUNO_CN_")) throw error;
+    await signedIn();
     if (await visible(page.getByText(/请先登录|手机号登录|扫码登录/u)).count()) throw Error("SUNO_CN_LOGIN_REQUIRED");
     throw controlFailure(controlStep, error);
   }
@@ -823,14 +825,19 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
   try {
     if (resumeRows) {
       await hooks.step("download");
-      for (const [index, rowInfo] of resumeRows.entries()) {
+      const guardResume = async () => {
         await guard();
+        await signedIn();
+      };
+      for (const [index, rowInfo] of resumeRows.entries()) {
+        await guardResume();
         if (!rowInfo.providerId && !rowInfo.createdAt) throw Error("SUNO_CN_WAV_RECOVERY_IDENTITY_MISSING");
         const allowedTitles = [rowInfo.title, titles[index], input.title];
         const version = sunoVersions[index];
         const timeout = controlBudget();
         const rowIndex = await traceBrowserOperation("wait", `download-list-ready-${version}`, "my-songs-list", timeout,
-          () => waitForResumeRow(page, rowInfo, version, allowedTitles, timeout, poll, guard, listLoading));
+          () => waitForResumeRow(page, rowInfo, version, allowedTitles, timeout, poll, guardResume, listLoading));
+        await guardResume();
         const row = rows.nth(rowIndex);
         await visible(row).waitFor({ state: "visible", timeout: controlBudget() }).catch(() => {
           throw Error(`SUNO_CN_WAV_RECOVERY_ROW_NOT_VISIBLE_${index === 0 ? "A" : "B"}`);
@@ -848,7 +855,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       }
       // ID and title/time lookups can independently match the same provider row.
       const sameRow = await page.evaluate(([first, second]) => first === second, pair);
-      await guard();
+      await guardResume();
       if (sameRow) throw Error("SUNO_CN_WAV_RECOVERY_PAIR_CONFLICT");
       originalRows = await readProviderRows(page, pair);
     } else {

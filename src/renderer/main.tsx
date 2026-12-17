@@ -11,7 +11,7 @@ import "./account-style.css";
 import { initializeTheme } from "./theme";
 import ThemeToggle from "./components/ThemeToggle";
 import HelpHint from "./components/HelpHint";
-import { clientVersionLabel } from "./client-version";
+import MembershipWorkspace, { MembershipAvatar, MembershipButton } from "./components/Membership";
 import { Context, Badge } from "./context";
 import { createSelectionWriter } from "./publish-selection";
 import { createSnapshotRefresh, shouldPollWorkspaceSnapshot } from "./snapshot-refresh";
@@ -23,6 +23,8 @@ import Overview from "./pages/Overview";
 const BrowserPublishWorkbench = React.lazy(() => import("./pages/BrowserPublishWorkbench"));
 import { installPerformanceObserver, recordPageCommit, recordRendererQuery } from "./performance-observer";
 import { isRendererQueryDispatch, isRendererReadMethod, rendererQueryRpcKey, scheduleRendererQuery } from "./query-scheduler";
+import { useCenterQuery } from "./use-center-query";
+import { membershipPolicyIssue, pendingMembershipPolicy, readMembershipPolicy } from "./membership-policy-view";
 initializeTheme();
 const MemoRemoteAssist = React.memo(RemoteAssist);
 const MemoPlanCenter = React.memo(React.lazy(() => import("./pages/PlanCenter")));
@@ -48,7 +50,13 @@ const pages = [
   ["platform-accounts", "◎", "账号管理"],
   ["accounts", "⚙", "配置中心"],
 ];
-function App() {
+function policyPage(page: string) {
+  if (page === "publish-preparation") return "publish";
+  if (page === "track") return "overview";
+  return page;
+}
+
+function App({ checkMembershipPolicy = false }: { checkMembershipPolicy?: boolean }) {
   const [data, setData] = useState<any>(null),
     [runtime, setRuntime] = useState<any>({}),
     [page, setPage] = useState("overview"),
@@ -64,6 +72,10 @@ function App() {
     [audio, setAudio] = useState<any>(null),
     [fatal, setFatal] = useState(""),
     [switching, setSwitching] = useState(false);
+  const policyQuery = useCenterQuery(checkMembershipPolicy ? readMembershipPolicy : null, { keepErrorUntilSuccess: true });
+  const refreshPolicy = policyQuery.refresh;
+  const membershipPolicy = checkMembershipPolicy
+    ? !policyQuery.error && policyQuery.value || pendingMembershipPolicy : undefined;
   const player = useRef<HTMLAudioElement>(null);
   const pageRef = useRef(page);
   pageRef.current = page;
@@ -163,6 +175,7 @@ function App() {
     else if (refreshSnapshot === true) await refresh();
     else if (refreshSnapshot === "background" && shouldPollWorkspaceSnapshot(pageRef.current))
       void scheduleRendererQuery("workspace.snapshot", () => snapshotReader.current!.poll(), true).promise.catch(() => undefined);
+    if (checkMembershipPolicy && (method === "account.save" || method === "account.delete")) void refreshPolicy();
     return r.value;
     };
     if (!isRendererQueryDispatch() && isRendererReadMethod(method)) {
@@ -172,7 +185,7 @@ function App() {
         queryPriority === "automatic").promise;
     }
     return invoke();
-  }, [data?.mode, notify, refresh]);
+  }, [checkMembershipPolicy, data?.mode, notify, refresh, refreshPolicy]);
   const native = useCallback(async (p: Promise<any>, success: string) => {
     const r = await p;
     if (!r.ok) {
@@ -193,6 +206,8 @@ function App() {
   const exportArtifact = useCallback((kind: string, input: any = {}) =>
     native(window.rainfall.exportFile(kind, input), isConfiguredDownloadKind(kind) ? "文件已保存到下载目录" : "文件已保存到所选位置"), [native]);
   const go = useCallback((p: string, workId?: string) => {
+    const issue = membershipPolicyIssue(membershipPolicy, "modules", policyPage(p));
+    if (issue) { notify(issue); return; }
     if (p !== pageRef.current) pageChangeStartedAt.current = { page: p, startedAt: performance.now() };
     setPage(p);
     if (p === "accounts") {
@@ -200,7 +215,7 @@ function App() {
     } else if (p === "platform-accounts" || p === "plans") setId(workId ?? "");
     else if (workId) setId(workId);
     window.scrollTo(0, 0);
-  }, []);
+  }, [membershipPolicy, notify]);
   const play = useCallback((w: WorkVersion, slot: WorkVersionSlot = "audio_A") => {
     const asset = w.assets?.[slot];
     if (!asset) {
@@ -238,6 +253,7 @@ function App() {
   const context = useMemo(() => ({
     data,
     runtime,
+    membershipPolicy,
     call,
     refresh,
     notify,
@@ -250,7 +266,7 @@ function App() {
     flushPublishSelection,
     importAsset,
     exportArtifact,
-  }), [data, runtime, call, refresh, notify, go, play, selected, setSelected, publishSelection, setPublishSelection, flushPublishSelection, importAsset, exportArtifact]);
+  }), [data, runtime, membershipPolicy, call, refresh, notify, go, play, selected, setSelected, publishSelection, setPublishSelection, flushPublishSelection, importAsset, exportArtifact]);
   if (!data)
     return (
       <div className="boot">
@@ -259,6 +275,7 @@ function App() {
       </div>
     );
   const title = pages.find((x) => x[0] === page)?.[2] || (page === "publish-preparation" ? "发布材料" : "作品详情");
+  const pageIssue = membershipPolicy?.policy && membershipPolicyIssue(membershipPolicy, "modules", policyPage(page));
   return (
     <Context.Provider value={context}>
       {runtime.previewFixture&&<div className="plan-fixture-ribbon">离线交互演示 · 全部账号与数据为隔离测试样本</div>}
@@ -282,6 +299,7 @@ function App() {
             <button
               key={key}
               className={page === key ? "active" : ""}
+              aria-disabled={membershipPolicyIssue(membershipPolicy, "modules", key) ? true : undefined}
               onClick={() => go(key)}
             >
               <span aria-hidden="true">{icon}</span>
@@ -289,19 +307,7 @@ function App() {
             </button>
           ))}
         </nav>
-        <div className="aside-bottom">
-          <span className="dot" /> 本地素材 · 独立存储
-          <small
-            className="client-version"
-            aria-label="客户端版本"
-            aria-live="polite"
-          >
-            {clientVersionLabel(
-              runtime,
-              typeof window.rainfall?.call === "function",
-            )}
-          </small>
-        </div>
+        <MembershipAvatar />
       </aside>
       <main>
         <header>
@@ -355,16 +361,18 @@ function App() {
                 if (!result.ok) notify(result.error.message);
               }).catch(() => notify("无法打开浏览器工作台"));
             }}>浏览器工作台</button>}
+            <MembershipButton />
           </div>
         </header>
         <div id="content">
-          <MemoRemoteAssist key={data.mode} open={page === "remote-assist"} onOpen={openRemoteAssist} />
+          {!membershipPolicyIssue(membershipPolicy, "modules", "remote-assist") &&
+            <MemoRemoteAssist key={data.mode} open={page === "remote-assist"} onOpen={openRemoteAssist} />}
           <Suspense fallback={<div className="route-loading" role="status" aria-busy="true">页面加载中…</div>}>
             <RouteCommit
               page={page}
               onCommit={onPageCommitted}
             >
-              {page === "remote-assist" ? null : page === "plans" ? (
+              {pageIssue ? <p role="status" className="notice">{pageIssue}</p> : page === "remote-assist" ? null : page === "plans" ? (
                 <MemoPlanCenter key={data.mode} initialRunId={id} />
               ) : page === "chat" ? (
                 <MemoChatCreation key={data.mode} draft={creationEditors[data.mode] ?? emptyCreationEditor} update={updateCreation} />
@@ -433,6 +441,8 @@ if (document.querySelector('meta[name="rainfall-browser-studio"]') && !connectBr
   root.render(<div className="boot"><div className="brand">◒ Rainfall Studio</div>
     <p>请使用启动文件重新打开浏览器工作台。</p></div>);
 } else {
-  root.render(window.rainfall ? <App /> : <Suspense fallback={<div className="route-loading" role="status" aria-busy="true">浏览器工作台加载中…</div>}><BrowserPublishWorkbench /></Suspense>);
+  const workbench = document.querySelector('meta[name="rainfall-membership"]')
+    ? <MembershipWorkspace><App checkMembershipPolicy /></MembershipWorkspace> : <App />;
+  root.render(window.rainfall ? workbench : <Suspense fallback={<div className="route-loading" role="status" aria-busy="true">浏览器工作台加载中…</div>}><BrowserPublishWorkbench /></Suspense>);
 }
 installPerformanceObserver();

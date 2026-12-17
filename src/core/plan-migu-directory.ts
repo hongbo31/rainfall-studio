@@ -47,7 +47,8 @@ export function planMiguDirectoryAction(studio: Studio, action: string, input: u
   if (action === "list") {
     z.strictObject({}).parse(input);
     return store.all("run", { field: "state", values: ["running", "waiting", "blocked", "stopping"] })
-      .filter(canRun).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).flatMap(run => {
+      .filter(run => canRun(run) && !studio.planCenterService().policyFailure(run.snapshot, run.source))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt)).flatMap(run => {
         const scope = miguPublicationScope(run);
         if (!scope) return [];
         if (!linkedRun(run)) return [scope];
@@ -67,7 +68,8 @@ export function planMiguDirectoryAction(studio: Studio, action: string, input: u
   if (action === "active") {
     const { runId } = runScope.parse(input);
     const run = store.get("run", runId);
-    return !!run && canRun(run) && !!miguPublicationScope(run) && (!linkedRun(run) ||
+    return !!run && canRun(run) && !studio.planCenterService().policyFailure(run.snapshot, run.source) &&
+      !!miguPublicationScope(run) && (!linkedRun(run) ||
       linkedActive(run) && !!studio.repo.maybe("settings", "plan-migu-generated:" + run.id));
   }
   if (action !== "record") throw Error("METHOD_NOT_ALLOWED");
@@ -79,7 +81,8 @@ export function planMiguDirectoryAction(studio: Studio, action: string, input: u
     if (linkedRun(run) && !studio.repo.maybe("settings", "plan-migu-generated:" + runId)) throw Error("MIGU_PLAN_SCOPE_CHANGED");
     // The publisher may observe an official result while the stopped window is closing.
     const stoppedWithResult = run.stopRequested && run.state === "stopped" && state !== "waiting" && state !== "running";
-    if (!canRun(run) && !stoppedWithResult) return run;
+    const held = run.state === "blocked" && (run.reason === "MODULE_NOT_OPEN" || run.reason === "POLICY_UNAVAILABLE");
+    if (!canRun(run) && !stoppedWithResult && !held) return run;
     const reportedCount = (result.publishedCount ?? 0) + (result.failedCount ?? 0);
     if (scope.batchLimit !== undefined && reportedCount > scope.batchLimit) throw Error("MIGU_PLAN_BATCH_LIMIT_EXCEEDED");
     const nextState = stoppedWithResult ? "stopped" : state;
@@ -89,7 +92,9 @@ export function planMiguDirectoryAction(studio: Studio, action: string, input: u
       return store.put("run", { ...run, miguPublication: publication, updatedAt: studio.now().toISOString() });
     }
     if (run.state === nextState && run.reason === reason && canonical(run.miguPublication) === canonical(result)) return run;
-    return store.put("run", { ...run, state: nextState, reason, miguPublication: result, updatedAt: studio.now().toISOString() });
+    return store.put("run", { ...run, state: held && (state === "running" || state === "waiting") ? "blocked" : nextState,
+      reason: held && (state === "running" || state === "waiting") ? run.reason : reason,
+      miguPublication: result, updatedAt: studio.now().toISOString() });
   });
 }
 

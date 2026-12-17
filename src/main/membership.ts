@@ -1,0 +1,331 @@
+import type { RpcResult } from "../shared/contracts";
+import { normalizeInvitationCode, type MemberAccount, type MembershipStatus } from "../shared/membership";
+import type { MembershipPolicyRequest, MembershipPolicySnapshot } from "../shared/membership-policy";
+
+const capabilityRefreshMs = 25_000;
+const maxProofAgeMs = 6_000;
+const replacedMessage = "此账号已在另一处登录，请重新登录。";
+const signedInMethods: Record<string, readonly [string, "GET" | "POST"]> = {
+  packages: ["/v1/member/packages", "GET"],
+  orders: ["/v1/member/orders", "GET"],
+  wallet: ["/v1/member/wallet", "GET"],
+  referralProfile: ["/v1/member/referral-profile", "GET"],
+  checkout: ["/v1/member/orders", "POST"],
+  orderStatus: ["/v1/member/order-status", "POST"],
+  withdraw: ["/v1/member/withdrawals", "POST"],
+  withdrawalLink: ["/v1/member/withdrawal-link", "POST"],
+  withdrawalStatus: ["/v1/member/withdrawal-status", "POST"],
+  cancelWithdrawal: ["/v1/member/withdrawal-cancel", "POST"],
+};
+
+class MembershipResponseError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+}
+
+export function membershipOrigin(value: string): URL | undefined {
+  if (!value.trim()) return;
+  const url = new URL(value.trim());
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if ((url.protocol !== "https:" && !(url.protocol === "http:" && local)) ||
+    url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw Error("RAINFALL_MEMBERSHIP_URL 必须是 HTTPS 服务域名或本机测试地址。");
+  }
+  return url;
+}
+
+export function createMembershipAccess(endpoint: string, {
+  openExternal, getDeviceId, fetcher = fetch, now = () => performance.now(),
+}: {
+  openExternal(url: string): Promise<unknown>;
+  getDeviceId(): Promise<string>;
+  fetcher?: typeof fetch;
+  now?: () => number;
+}) {
+  const origin = membershipOrigin(endpoint);
+  let session: string | undefined;
+  let account: MemberAccount | undefined;
+  let verifiedUntil = 0;
+  let capabilities: Pick<MembershipStatus, "passwordSignIn" | "wechatSignIn" | "paymentChannels"> = {
+    passwordSignIn: false, wechatSignIn: false, paymentChannels: [],
+  };
+  let serviceAvailable = true;
+  let attempt: { attemptId: string; pollToken: string; authorizeUrl: string; expiresAt: string } | undefined;
+  let invitation: string | null = null;
+  let capabilityCheck: Promise<void> | undefined;
+  let capabilityCheckedAt = 0;
+  let revision = 0;
+  let signInBusy = false;
+  let replaced = false;
+  let rotatingKey: string | undefined;
+  let deviceId: string | undefined;
+  const checkoutLinks = new Map<string, string>();
+  let policyRequest: { generation: number; pending: Promise<MembershipPolicySnapshot | null> } | undefined;
+  let expiryDeadline = 0;
+
+  function canUse() {
+    return !origin || Boolean(session && account && expiryDeadline > now() && verifiedUntil > now());
+  }
+  function denied(): RpcResult {
+    return { ok: false, error: replaced
+      ? { code: "SESSION_REPLACED", message: replacedMessage }
+      : { code: "MEMBERSHIP_REQUIRED", message: "请登录并开通会员或试用后继续。" } };
+  }
+  function clearSession(wasReplaced = false) {
+    revision++;
+    replaced = wasReplaced;
+    session = undefined;
+    account = undefined;
+    attempt = undefined;
+    verifiedUntil = 0;
+    expiryDeadline = 0;
+    checkoutLinks.clear();
+  }
+  async function request(path: string, payload?: unknown, key?: string) {
+    if (!origin) throw Error("MEMBERSHIP_SERVICE_NOT_SET");
+    const response = await fetcher(new URL(path, origin), {
+      method: payload === undefined ? "GET" : "POST",
+      headers: { ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(key ? { Authorization: "Bearer " + key } : {}) },
+      ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+      redirect: "error", signal: AbortSignal.timeout(12_000),
+    });
+    const value = await response.json();
+    if (!response.ok) {
+      throw new MembershipResponseError(response.status, typeof value.code === "string" ? value.code : "MEMBERSHIP_REQUEST_FAILED",
+        typeof value.message === "string" ? value.message : "账号服务请求失败。");
+    }
+    return value;
+  }
+  function applyAccount(value: MemberAccount) {
+    const time = now();
+    verifiedUntil = time + maxProofAgeMs;
+    const remaining = value.expiresAt && value.state !== "expired" ? Date.parse(value.expiresAt) - Date.parse(value.serverTime) : 0;
+    expiryDeadline = time + Math.max(0, Number(remaining));
+    account = value;
+    serviceAvailable = true;
+  }
+  function signedIn(value: { token: string; account: MemberAccount }) {
+    if (!/^[a-f\d]{64}$/i.test(value.token)) throw Error("MEMBERSHIP_TOKEN_INVALID");
+    revision++;
+    replaced = false;
+    session = value.token;
+    attempt = undefined;
+    invitation = null;
+    checkoutLinks.clear();
+    applyAccount(value.account);
+  }
+  async function refresh() {
+    const key = session;
+    if (!key || rotatingKey === key) return false;
+    const generation = revision;
+    try {
+      const value = await request("/v1/account", undefined, key);
+      if (revision !== generation) return false;
+      applyAccount(value);
+      return true;
+    } catch (error) {
+      if (revision !== generation) return false;
+      if (error instanceof MembershipResponseError && error.status === 401) {
+        if (error.code === "SESSION_REPLACED" || rotatingKey !== key) clearSession(error.code === "SESSION_REPLACED");
+      } else {
+        verifiedUntil = 0;
+        serviceAvailable = false;
+      }
+      return false;
+    }
+  }
+  async function authorizeWorkspace() {
+    return !origin || (await refresh() && canUse());
+  }
+  async function readPolicy() {
+    const key = session;
+    if (!origin || !key) return null;
+    const generation = revision;
+    if (policyRequest?.generation === generation) return policyRequest.pending;
+    const pending = request("/v1/member/capabilities", undefined, key).then(value => {
+      if (revision !== generation || value.protocolVersion !== 1 || !Number.isSafeInteger(value.policyRevision) ||
+        !value.modules || !value.platforms || !value.accounts) return null;
+      return value as MembershipPolicySnapshot;
+    }).catch(() => null);
+    policyRequest = { generation, pending };
+    try { return await pending; }
+    finally { if (policyRequest?.pending === pending) policyRequest = undefined; }
+  }
+
+  async function policyAction(path: string, input: object, memberId = account?.id): Promise<RpcResult> {
+    const key = session;
+    if (!key || !memberId || memberId !== account?.id) return denied();
+    const generation = revision;
+    try {
+      const value = await request("/v1/member/" + path, input, key);
+      return revision === generation ? { ok: true, value } : denied();
+    } catch (error) {
+      if (error instanceof MembershipResponseError) {
+        if (revision === generation && error.status === 401) clearSession(error.code === "SESSION_REPLACED");
+        return { ok: false, error: { code: error.code, message: error.message } };
+      }
+      return { ok: false, error: { code: "POLICY_UNAVAILABLE", message: "暂时无法校验开放权限" } };
+    }
+  }
+  async function deviceForSignIn() {
+    if (deviceId) return deviceId;
+    try {
+      deviceId = await getDeviceId();
+      return deviceId;
+    } catch {
+      throw new MembershipResponseError(503, "DEVICE_ID_UNAVAILABLE", "无法读取设备号，请检查本机用户目录的权限。");
+    }
+  }
+  async function loadCapabilities() {
+    if (capabilityCheck) return capabilityCheck;
+    if (capabilityCheckedAt && now() - capabilityCheckedAt < capabilityRefreshMs) return;
+    const pending = request("/v1/status").then(value => {
+      capabilities = {
+        passwordSignIn: value.passwordSignIn === true,
+        wechatSignIn: value.wechatSignIn === true,
+        paymentChannels: Array.isArray(value.paymentChannels)
+          ? value.paymentChannels.filter((channel: unknown) => channel === "wechat" || channel === "alipay")
+          : [],
+      };
+      capabilityCheckedAt = now();
+      serviceAvailable = true;
+    }).catch(() => { serviceAvailable = false; });
+    capabilityCheck = pending;
+    try { await pending; }
+    finally { if (capabilityCheck === pending) capabilityCheck = undefined; }
+  }
+  async function status() {
+    if (origin) {
+      await loadCapabilities();
+      if (session) await refresh();
+    }
+    return {
+      required: Boolean(origin), serviceAvailable, account: account ?? null, access: canUse(),
+      signInNotice: replaced ? replacedMessage : undefined, ...capabilities,
+    } satisfies MembershipStatus;
+  }
+  function trustedExternalAddress(url: string, purpose: "wechat" | "alipay") {
+    let target: URL;
+    try { target = new URL(url); }
+    catch { throw new MembershipResponseError(502, "MEMBERSHIP_NAVIGATION_REJECTED", "授权页面地址无效，请重试。"); }
+    const allowed = purpose === "wechat"
+      ? target.hostname === "open.weixin.qq.com" && target.pathname === "/connect/qrconnect"
+      : target.hostname === "openapi.alipay.com" && target.pathname === "/gateway.do";
+    if (!allowed || target.protocol !== "https:" || target.username || target.password || target.port) {
+      throw new MembershipResponseError(502, "MEMBERSHIP_NAVIGATION_REJECTED", "授权页面地址无效，请重试。");
+    }
+    return target.href;
+  }
+  async function handle(method: string, input: unknown): Promise<RpcResult> {
+    const generation = revision;
+    try {
+      if (method === "status") return { ok: true, value: await status() };
+      if (method === "capabilities") return { ok: true, value: { required: Boolean(origin), policy: await readPolicy() } };
+      if (!origin) return denied();
+      if (method === "invite") return { ok: true, value: { inviteCode: invitation } };
+      const payload = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
+      if (method === "logout") {
+        const key = session;
+        clearSession();
+        if (key) await request("/v1/auth/logout", {}, key).catch(() => undefined);
+        return { ok: true, value: null };
+      }
+      if (["password", "startWechat", "openWechat", "pollWechat", "sendSms", "bindPhone"].includes(method)) {
+        if (session) return { ok: false, error: { code: "ALREADY_SIGNED_IN", message: "请先退出当前账号。" } };
+        if (signInBusy) return { ok: false, error: { code: "LOGIN_BUSY", message: "登录请求处理中。" } };
+        signInBusy = true;
+        try {
+          if (method === "password") {
+            await loadCapabilities();
+            if (!capabilities.passwordSignIn) {
+              throw new MembershipResponseError(503, "PASSWORD_SIGN_IN_UNAVAILABLE", "账号密码登录暂不可用。");
+            }
+            const result = await request("/v1/auth/password", {
+              username: payload.username, password: payload.password, deviceId: await deviceForSignIn(),
+            });
+            if (revision === generation) signedIn(result);
+            return { ok: true, value: null };
+          }
+          if (method === "startWechat") {
+            const result = await request("/v1/auth/wechat/start", { deviceId: await deviceForSignIn() });
+            if (revision !== generation) return { ok: true, value: null };
+            const authorizeUrl = trustedExternalAddress(result.authorizeUrl, "wechat");
+            await openExternal(authorizeUrl);
+            if (revision === generation) attempt = { attemptId: result.attemptId, pollToken: result.pollToken, authorizeUrl, expiresAt: result.expiresAt };
+            return { ok: true, value: { expiresAt: result.expiresAt } };
+          }
+          if (!attempt) throw new MembershipResponseError(409, "WECHAT_ATTEMPT_EXPIRED", "请重新扫码。");
+          if (method === "openWechat") {
+            await openExternal(attempt.authorizeUrl);
+            return { ok: true, value: { expiresAt: attempt.expiresAt } };
+          }
+          const proof = { attemptId: attempt.attemptId, pollToken: attempt.pollToken };
+          if (method === "sendSms") {
+            return { ok: true, value: await request("/v1/auth/wechat/sms", { ...proof, phone: payload.phone }) };
+          }
+          const result = method === "pollWechat"
+            ? await request("/v1/auth/wechat/poll", proof)
+            : await request("/v1/auth/wechat/bind", {
+              ...proof, phone: payload.phone, code: payload.code, inviteCode: payload.inviteCode, password: payload.password,
+            });
+          if (result.stage === "signed-in" && revision === generation) signedIn(result);
+          return { ok: true, value: { stage: result.stage } };
+        } finally { signInBusy = false; }
+      }
+      const key = session;
+      if (!key) return denied();
+      if (method === "openAlipay") {
+        if (!await refresh()) return denied();
+        const url = typeof payload.id === "string" ? checkoutLinks.get(payload.id) : undefined;
+        if (!url) throw new MembershipResponseError(400, "CHECKOUT_LINK_MISSING", "请重新选择支付宝付款。");
+        await openExternal(trustedExternalAddress(url, "alipay"));
+        return { ok: true, value: null };
+      }
+      if (method === "changePassword") {
+        if (rotatingKey === key) return { ok: false, error: { code: "LOGIN_BUSY", message: "密码修改处理中。" } };
+        rotatingKey = key;
+        try {
+          const result = await request("/v1/auth/change-password", { password: payload.password, currentPassword: payload.currentPassword }, key);
+          if (revision !== generation) return denied();
+          if (!/^[a-f\d]{64}$/i.test(result.token)) throw Error("MEMBERSHIP_TOKEN_INVALID");
+          session = result.token;
+          revision++;
+          return { ok: true, value: null };
+        } finally {
+          if (rotatingKey === key) rotatingKey = undefined;
+        }
+      }
+      if (!Object.hasOwn(signedInMethods, method)) return denied();
+      const [path, verb] = signedInMethods[method];
+      const value = await request(path, verb === "GET" ? undefined : payload, key);
+      if (revision !== generation) return denied();
+      if ((method === "checkout" || method === "orderStatus") && value.provider === "alipay" && typeof value.checkoutUrl === "string") {
+        checkoutLinks.set(value.id, value.checkoutUrl);
+        value.checkoutUrl = null;
+      }
+      if (method === "orderStatus" && value.status === "paid") await refresh();
+      return { ok: true, value };
+    } catch (error) {
+      if (error instanceof MembershipResponseError) {
+        if (revision === generation && ["WECHAT_ATTEMPT_EXPIRED", "WECHAT_AUTH_FAILED"].includes(error.code)) attempt = undefined;
+        if (revision === generation && error.status === 401 &&
+          (error.code === "SESSION_REPLACED" || (error.code === "SIGN_IN_REQUIRED" && !rotatingKey))) {
+          clearSession(error.code === "SESSION_REPLACED");
+        }
+        return { ok: false, error: { code: error.code, message: error.message } };
+      }
+      return { ok: false, error: { code: "MEMBERSHIP_SERVICE_UNAVAILABLE", message: "暂时无法连接账号服务，请重试。" } };
+    }
+  }
+  return {
+    required: Boolean(origin), canUse, authorizeWorkspace, denied, handle, readPolicy,
+    acceptInvitation(value: string) {
+      const code = normalizeInvitationCode(value);
+      if (origin && !session && code) invitation = code;
+    },
+    memberId: () => account?.id,
+    checkOperation: (input: MembershipPolicyRequest) => policyAction("operation-check", input),
+    accountSlot: (action: "reserve" | "confirm" | "release", input: object, memberId: string) =>
+      policyAction("account-slots/" + action, input, memberId),
+  };
+}

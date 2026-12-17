@@ -101,7 +101,9 @@ function collect(s:DotStudio,blockers:Blocker[]){
 export function syncPlanDot(s:DotStudio){
  const blockers:Blocker[]=[];
  s.repo.transaction(()=>{
-  const rows=s.planCenterService().schedulerSnapshot(),dotRuns=rows.runs.filter(run=>run.snapshot.material.source==='dot'&&!run.stopRequested&&!['completed','failed','stopped'].includes(run.state));
+  const center=s.planCenterService(),rows=center.schedulerSnapshot(),dotRuns=rows.runs.filter(run=>
+   run.snapshot.material.source==='dot'&&!run.stopRequested&&!['completed','failed','stopped'].includes(run.state)&&
+   !center.policyFailure(run.snapshot,run.source));
   const dotRunIds=dotRuns.map(run=>run.id),dotRunIdSet=new Set(dotRunIds);
   const dotItems=rows.items.filter(item=>dotRunIdSet.has(item.runId));
   const dotItemsByRun=new Map<string,typeof dotItems>();

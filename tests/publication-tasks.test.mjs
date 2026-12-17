@@ -29,6 +29,9 @@ const code = buildSync({ stdin: { contents: `
   export { queuePublications } from './src/core/publication-queue';
   export { UnifiedPublicationService } from './src/core/unified-publication';
   export { startPublishWorkbench } from './src/main/publish-workbench';
+  export { membershipAccountAction } from './src/core/membership-accounts';
+  export { Studio } from './src/core/studio';
+  export { createProductionFlowService } from './src/core/production-integration';
 `, resolveDir: process.cwd() }, bundle: true, write: false, platform: "node", packages: "external", format: "cjs" });
 const mod = { exports: {} };
 compileFunction(code.outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
@@ -636,16 +639,16 @@ test("a manual task consumes the overlapping scheduled occurrence without a catc
   });
 });
 
-function planLinkFixture(t, repo = new Repository(":memory:")) {
+function planLinkFixture(t, repo = new Repository(":memory:"), membershipPolicy) {
   const { callPublicationTasks, tickPublicationTasks, PlanCenterService, CenterStore } = mod.exports;
   t.after(() => repo.close());
   let time = new Date("2026-11-20T04:30:00Z");
-  const now = () => time, center = new PlanCenterService(repo, { now });
+  const now = () => time, center = new PlanCenterService(repo, { now, membershipPolicy });
   const store = new CenterStore(repo);
   const artistId = randomUUID(), accountId = randomUUID();
   repo.save("artists", { id: artistId, name: "Plan artist", defaults: {}, revision: 1 });
   repo.save("accounts", { id: accountId, provider: "tme", name: "Offline account" });
-  const studio = { mode: "production", repo, now, planCenterService: () => center };
+  const studio = { mode: "production", repo, now, planCenterService: () => center, membershipPolicy };
   const send = (method, input = {}) => callPublicationTasks(studio, "publicationTasks." + method, input);
   const plan = (title, patch = {}) => center.save({ expectedRevision: null, plan: {
     id: randomUUID(), title, artistId, schedule: { kind: "once", date: "2026-11-21", localTime: "09:00" },
@@ -656,6 +659,99 @@ function planLinkFixture(t, repo = new Repository(":memory:")) {
     steps: [{ kind: "plans", planIds }] });
   return { repo, center, store, send, plan, task, studio, tick: () => tickPublicationTasks(studio), clock: next => { time = new Date(next); } };
 }
+
+test("closing a platform rejects canvas additions and uses failed results for saved plans and tasks", t => {
+  const policy = {
+    protocolVersion: 1, policyRevision: 1,
+    modules: { plans: { enabled: true, label: "计划中心" }, publish: { enabled: true, label: "任务中心" } },
+    platforms: { fanqie: { enabled: true, label: "番茄音乐" } },
+  };
+  const f = planLinkFixture(t, new Repository(":memory:"), () => policy);
+  const accountId = randomUUID();
+  f.repo.save("accounts", { id: accountId, provider: "fanqie", name: "离线账号" });
+  const directory = {
+    artistId: "", material: { source: "workflow" }, outputs: { lyrics: false, cover: false, music: false },
+    workflow: { accountId, platform: "fanqie", mode: "musician", inspiration: "", maxRewrites: 0,
+      graph: { nodes: ["publish:fanqie"], edges: [] }, publications: [{ platform: "fanqie", accountId }] },
+  };
+  const saved = f.plan("已有关闭平台节点的计划", directory);
+  const first = f.plan("另一个可用计划");
+  const task = f.send("save", { expectedRevision: null, task: f.task([first.id, saved.id]) });
+  const scheduled = f.send("save", { expectedRevision: null, task: {
+    ...f.task([saved.id]), execution: { kind: "scheduled", unit: "hour", minute: 31 },
+  } });
+  const request = (id, expectedRevision) => ({ id, expectedRevision, requestId: randomUUID() });
+  const message = "番茄音乐模块暂时未开放";
+  const updated = { ...saved, enabled: true, schedule: { kind: "daily", localTime: "12:31" } };
+  f.store.put("plan", updated);
+  policy.platforms.fanqie.enabled = false;
+  policy.policyRevision++;
+
+  assert.throws(() => f.plan("新增关闭节点", directory), { code: "MODULE_NOT_OPEN", message });
+  assert.equal(f.center.read({ id: saved.id }).workflow.graph.nodes[0], "publish:fanqie");
+  const { summaryHash } = f.center.preview({ id: saved.id });
+  const denied = f.center.run({ ...request(saved.id, saved.revision), summaryHash, source: "manual", confirmPublication: true });
+  assert.equal(denied.state, "failed");
+  assert.equal(denied.reason, "MODULE_NOT_OPEN");
+  assert.equal(denied.reasonDetail, message);
+  assert.equal(f.send("start", request(task.id, task.revision)).detail, message);
+  assert.equal(f.send("history", { id: task.id })[0].linked.length, 0, "preflight blocks the whole task");
+
+  f.clock("2026-11-20T04:31:01Z");
+  f.center.tick();
+  f.tick();
+  const scheduledPlan = f.center.list().runs.find(row => row.source === "scheduled");
+  assert.equal(scheduledPlan?.state, "failed");
+  assert.equal(scheduledPlan?.reasonDetail, message);
+  assert.equal(f.send("history", { id: scheduled.id })[0].detail, message);
+  assert.equal(f.center.list().items.length, 0, "no work or linked plan is dispatched");
+
+  const running = f.store.put("run", { ...denied, id: randomUUID(), requestId: randomUUID(),
+    state: "running", reason: undefined, reasonDetail: undefined });
+  const parentOwnedFlow = { id: randomUUID(), revision: 1, state: "ready", stage: "music",
+    managedProviderText: { parentRunId: running.id }, plan: { managedByPlanCenter: true } };
+  f.repo.save("settings", { id: "production-flow:run:" + parentOwnedFlow.id, value: parentOwnedFlow });
+  const flow = mod.exports.createProductionFlowService(f.studio);
+  assert.equal(f.center.syncRunPolicy(running), false);
+  assert.equal(f.store.get("run", running.id).reasonDetail, message);
+  assert.equal(flow.next({ id: parentOwnedFlow.id }).task, null);
+  assert.throws(() => flow.claim({ id: parentOwnedFlow.id, expectedRevision: 1 }), { code: "MODULE_NOT_OPEN", message });
+  assert.equal(f.repo.operationsByKindStates("production_flow", ["dispatching"]).length, 0);
+});
+
+test("platform account slot metadata is membership-bound and released only from matching tombstones", t => {
+  const { membershipAccountAction, Studio } = mod.exports;
+  const repo = new Repository(":memory:");
+  t.after(() => repo.close());
+  const policy = {
+    protocolVersion: 1, policyRevision: 1,
+    modules: { "platform-accounts": { enabled: true, label: "账号管理" } },
+    platforms: { fanqie: { enabled: true, label: "番茄音乐" } },
+    accounts: { fanqie: { enabled: true, label: "番茄音乐" } },
+  };
+  const studio = {
+    repo, mode: "production", membershipPolicy: () => policy,
+    get: (table, id) => repo.get(table, id), save: (table, row) => repo.save(table, row),
+    savePlatformAccount: Studio.prototype.savePlatformAccount,
+  };
+  const call = (method, input = {}) => membershipAccountAction(studio, method, input);
+  const id = randomUUID(), memberId = randomUUID(), slotId = randomUUID();
+  const input = { id, provider: "fanqie", name: "离线账号", dailyLimit: 15 };
+  assert.equal(call("library"), call("library"));
+  assert.throws(() => studio.savePlatformAccount({ ...input, id: undefined }), /ACCOUNT_SLOT_REQUIRED/);
+  assert.equal(call("create", input).id, id);
+  assert.equal(call("create", input).id, id);
+  assert.deepEqual(call("setSlot", { id, memberId, slotId }), { id, provider: "fanqie", memberId, slotId });
+  assert.throws(() => call("setSlot", { id, memberId: randomUUID(), slotId }), /ACCOUNT_SLOT_OWNER_MISMATCH/);
+  assert.equal(call("clearDeletedSlot", { id, memberId, slotId }), false);
+  repo.save("accounts", { ...repo.get("accounts", id), deleted: true });
+  assert.equal(call("get", { id }), null);
+  assert.deepEqual(call("deletedSlots", { memberId }), [{ id, slotId }]);
+  assert.equal(call("clearDeletedSlot", { id, memberId, slotId: randomUUID() }), false);
+  assert.equal(call("clearDeletedSlot", { id, memberId, slotId }), true);
+  assert.deepEqual(call("deletedSlots", { memberId }), []);
+  assert.throws(() => call("create", input), /IDENTITY_IMMUTABLE/);
+});
 
 test("linked plan picker filters configured platforms before paging and combines the artist search", t => {
   const f = planLinkFixture(t);

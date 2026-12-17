@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { apiProviders, type ApiProfile, type CredentialStatus } from "../../shared/api-profiles";
 import type { LyricJobHistoryCursor, LyricJobSummaryPage } from "../../shared/lyric-writing";
 import { artistSongType } from "../../shared/local-artist";
-import { canResumeLyricResponse, lyricResultVersion, lyricWritingRequestLimit,
+import { canResumeLyricResponse, isLyricFormatIssue, lyricResultVersion, lyricWritingRequestLimit,
   type LyricJob, type LyricJobSummary, type LyricVersion } from "../../shared/lyric-writing";
 import { accountSupportsTarget, type PlatformAccount } from "../../shared/platform-accounts";
 import type { PlatformTarget } from "../../shared/platform-config";
@@ -363,9 +363,13 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
   const lyrics = result?.lyrics ?? draft?.lyrics;
   const review = job?.draft?.review;
   const repairProgress = job?.titleRepairPending && active(job) ? planExecutionMessage("LYRIC_TITLE_REPAIRING") : null;
-  const jobReason = job?.reason && (job.titleRepairPending && job.planManaged
+  const textIssue = job?.textIssue;
+  const formatProgress = textIssue && isLyricFormatIssue(textIssue.reason)
+    ? `${job && active(job) ? "正在补齐作词回包 · " : ""}${planExecutionMessage(textIssue.reason)}${typeof textIssue.retries === "number" ? ` · 已重试 ${textIssue.retries} 次` : ""}`
+    : undefined;
+  const jobReason = formatProgress ?? (job?.reason && (job.titleRepairPending && job.planManaged
     ? "待补歌名，草稿已保存。请在本次计划的执行记录继续。"
-    : reasonText(job.reason));
+    : reasonText(job.reason)));
   const stop = (id: string) => void perform(async () => { setJob(await call("lyricWriting.stop", { id })); });
   const titleRepairAction = job?.state === "blocked" && job.titleRepairPending && !job.stopRequested && !job.planManaged && (
       <div className="button-row">

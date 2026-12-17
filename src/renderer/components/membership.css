@@ -1,0 +1,61 @@
+.membership-screen { grid-area: 1 / 1 / -1 / -1; display: grid; align-content: center; justify-items: center; min-height: 100vh; padding: 24px; overflow: auto; background: var(--bg); }
+.membership-card, .membership-center { width: min(100%, 820px); padding: 22px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); color: var(--text); }
+.membership-card { max-width: 430px; padding: 28px; }
+.membership-brand { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 15px; }
+.membership-brand span { color: var(--accent); font-size: 24px; }
+.membership-card h1, .membership-center h1 { margin: 12px 0 16px; font-size: 26px; }
+.membership-center h2 { margin: 10px 0; font-size: 17px; }
+.membership-heading h1 { margin: 0 0 5px; }
+.membership-heading p, .membership-card p, .membership-center p { margin: 6px 0; }
+.membership-card small, .membership-center small { color: var(--muted); }
+.membership-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 0 12px; margin: 14px 0; border-bottom: 1px solid var(--line); }
+.membership-tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.membership-card label, .membership-center label { display: grid; gap: 5px; margin: 0; }
+.membership-card input, .membership-center input, .membership-center select { min-width: 0; margin: 0; }
+.membership-stack { display: grid; gap: 13px; }
+.membership-signin .membership-stack > small[id] { margin-top: -8px; }
+.membership-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.membership-heading { justify-content: space-between; }
+.membership-sms, .membership-invite { align-items: end; }
+.membership-sms label, .membership-invite label { flex: 1; }
+.membership-card button, .membership-center button { min-height: 38px; }
+.membership-dialog { width: min(calc(100% - 32px), 820px); max-height: calc(100% - 32px); margin: auto; padding: 0; border: 0; background: transparent; overflow: auto; }
+.membership-dialog-compact { width: min(calc(100% - 32px), 510px); }
+.membership-dialog::backdrop { background: var(--scrim); }
+.membership-renewal { width: min(100%, 820px); }
+.membership-renewal > .membership-persona { margin: 0 0 12px; }
+.membership-renewal > .membership-center { max-height: calc(100vh - 100px); overflow: auto; }
+.membership-channel { max-width: 240px; }
+.membership-packages, .membership-balances { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 14px 0 20px; }
+.membership-packages article, .membership-balances > div, .membership-result { border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+.membership-packages article { display: grid; gap: 7px; }
+.membership-packages h2 { margin: 0; }
+.membership-packages strong, .membership-balances strong { display: block; color: var(--accent); font-size: 24px; }
+.membership-result { margin: 14px 0; }
+.membership-qr { width: 164px; height: 164px; object-fit: contain; background: white; image-rendering: pixelated; border-radius: 6px; }
+.membership-records { padding: 0; margin: 4px 0 18px; list-style: none; }
+.membership-records li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-bottom: 1px solid var(--line); padding: 9px 0; }
+.membership-records li > span:first-child { flex: 1; min-width: 108px; }
+.membership-records small { display: block; margin-top: 3px; }
+.membership-error { color: var(--danger); }
+.membership-notice { color: var(--success); }
+.membership-password { max-width: 380px; }
+.membership-persona { position: relative; flex: 0 0 auto; min-width: 0; margin: 10px 0 0; }
+.membership-persona summary { display: flex; align-items: center; gap: 9px; min-height: 42px; padding: 6px 8px; list-style: none; border: 1px solid var(--line); border-radius: 9px; color: var(--text); cursor: pointer; }
+.membership-persona summary::-webkit-details-marker { display: none; }
+.membership-persona summary:hover { background: var(--control-hover); }
+.membership-persona-mark { position: relative; flex: 0 0 28px; height: 28px; border-radius: 50%; color: var(--accent); background: var(--accent-soft); }
+.membership-persona-mark::before, .membership-persona-mark::after { content: ""; position: absolute; left: 50%; transform: translateX(-50%); background: currentColor; }
+.membership-persona-mark::before { top: 6px; width: 6px; height: 6px; border-radius: 50%; }
+.membership-persona-mark::after { bottom: 6px; width: 12px; height: 7px; border-radius: 8px 8px 4px 4px; }
+.membership-persona-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.membership-persona-menu { position: absolute; z-index: 12; bottom: calc(100% + 6px); left: 0; min-width: 145px; display: grid; gap: 5px; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.membership-persona-menu button { text-align: left; }
+.membership-renewal .membership-persona-menu { bottom: auto; top: calc(100% + 6px); }
+@media (max-width: 760px) {
+  .membership-persona-menu { bottom: auto; top: calc(100% + 6px); }
+}
+.membership-profile .membership-heading { margin-bottom: 14px; }
+.membership-profile-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 0 0 15px; }
+.membership-profile-facts dt { color: var(--muted); font-size: 12px; }
+.membership-profile-facts dd { margin: 4px 0 0; overflow-wrap: anywhere; }

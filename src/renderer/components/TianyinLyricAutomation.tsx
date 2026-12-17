@@ -8,6 +8,7 @@ import { useStudio } from "../context";
 type Writer = { name: string; style: string };
 
 const errors: Record<string, string> = {
+  TIANYIN_LOGIN_REQUIRED: "请先在网易天音窗口登录，再重新读取作词人。",
   TIANYIN_WRITER_REQUIRED: "请先选择作词人。",
   TIANYIN_PROMPT_REQUIRED: "请先填写要作词的文案。",
   TIANYIN_WRITER_MISSING: "页面上没有找到这个作词人，请重新读取作词人列表。",

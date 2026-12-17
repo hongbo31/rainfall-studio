@@ -258,7 +258,8 @@ export function planQishuiStudioAction(studio: Studio, action: string, raw: unkn
   if (action === "qishuiStudioCheck") {
     const { runId, requestId } = scope.parse(raw);
     const run = store.get("run", runId);
-    if (!studioRun(run) || !dispatchable(run) || qishuiStudioPlanIssue(studio.repo, run.snapshot)) return false;
+    if (!studioRun(run) || !dispatchable(run) || studio.planCenterService().policyFailure(run.snapshot, run.source) ||
+        qishuiStudioPlanIssue(studio.repo, run.snapshot)) return false;
     const attempt = attemptFor(store, run, requestId);
     return !!attempt && tracked(attempt.state, attempt.reason);
   }

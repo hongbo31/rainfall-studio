@@ -4,11 +4,14 @@ import {tianyinReasonLabels} from '../shared/tianyin-lyrics';
 import {miguErrors} from '../shared/migu';
 import {qishuiStudioCreationErrors,qishuiStudioProgressPrefix,qishuiStudioStepLabels} from '../shared/qishui';
 import {pulePageErrors} from '../shared/pule-browser';
+import {lyricFormatIssues} from '../shared/lyric-writing';
 
 const states:Record<string,string>={running:'执行中',waiting:'等待素材或外部结果',blocked:'已阻塞',stopping:'正在停止后续步骤',stopped:'已停止本次',completed:'本次已完成',failed:'失败',dispatching:'已发送请求',submitted:'已提交',reviewing:'审核中',published:'已上架',rejected:'已驳回',unknown:'结果未知，待对账',succeeded:'阶段完成',waiting_external_dot:'等待 dot 素材',model_pending:'等待模型评估',model_blocked:'评估已阻塞',model_passed:'模型评估达标',model_failed:'未达质量阈值',not_found:'未找到结果'};
 const reasons:Record<string,string>={COVER_REQUIRED:'等待专属封面',TEXT_BATCH_DUPLICATE:'本首与同批歌曲重复，改写次数已用完',INSTRUMENTAL_MUSIC_REQUIRED:'纯音乐需要开启谱乐生成',THEME_REQUIRED:'请先填写创作主题',FANQIE_UPLOAD_PENDING:'等待上传番茄',FANQIE_MATERIALS_CHANGED:'作品材料已变化，请核对',RESTART_RECONCILE_REQUIRED:'上传结果待核对',ACTIVE_RUN:'该计划已有未结束的执行',SUMMARY_CONFLICT:'确认摘要已变化，请重新确认',TEXT_GRANT_REQUIRED:'请先配置文本模型价格并授权本次额度',LEGACY_CONFIGURATION_REQUIRED:'旧计划需要在统一中心补全配置',LEGACY_CONFIGURATION_REVIEW_REQUIRED:'请核对并补全迁移计划',COVER_REFRESH_REQUIRED:'歌词已改写，等待与新版本匹配的封面',MANUAL_MUSIC_IMPORT_INTEGRATION_UNAVAILABLE:'计划中的手动音频关联待接入',DOT_EXTERNAL_TRIGGER_UNAVAILABLE:'dot 暂无客户端触发接口，等待已配置渠道交付',MODEL_EVALUATION_CONFIGURATION_REQUIRED:'请配置文本模型和授权额度',TEXT_AUTHORIZATION_REQUIRED:'文本模型额度尚未授权',ALBUM_CATALOG_INTEGRATION_UNAVAILABLE:'真实专辑目录待接入',ALBUM_CREATE_INTEGRATION_UNAVAILABLE:'新建专辑待接入',ALBUM_APPEND_INTEGRATION_UNVERIFIED:'追加专辑能力未验证',LIVE_MODEL_CATALOG_REQUIRED:'供应商实时可用模型尚未核实',SUNO_OFFICIAL_API_UNVERIFIED:'Suno 官方生成接口未核实',PULE_URL_REQUIRED:'等待谱乐 AI 的准确网址',PUBLICATION_EXECUTOR_UNAVAILABLE:'平台提交能力待接入',VIDEO_PUBLISH_INTEGRATION_UNAVAILABLE:'抖音视频发布待接入',PLAN_RUN_ACTIVE:'该计划已有未结束的执行',REVISION_CONFLICT:'计划已修改，请刷新后重新确认',PLAN_CONFIRMATION_STALE:'配置已变化，请重新确认',MATERIALS_REQUIRED:'等待完整发布材料'};
 Object.assign(reasons,{ROUTE_DEFAULT_CHANGED:'默认配置已变化，请编辑计划并重新核对授权',ROUTE_PROFILE_CHANGED:'配置版本已变化，请重新核对',TEXT_ROUTE_REQUIRED:'请选择默认歌词与提示词配置',IMAGE_ROUTE_REQUIRED:'请选择封面图片方式',MUSIC_ROUTE_REQUIRED:'请选择音乐生成配置',IMAGE_ADAPTER_UNAVAILABLE:'图片 API 待接入，请选择外部导入',EXISTING_AUDIO_ROUTE_REQUIRED:'此计划使用生成路线，绑定已有作品请新建“绑定已有音频”计划',EXISTING_AUDIO_BINDING_REQUIRED:'请选择并绑定已有作品音频',MANAGED_MUSIC_WORK_SCOPE:'作品归属或内容已变化，请核对原作品',LYRICS_MISMATCH:'作品歌词与本项最终稿不一致',TITLE_MISMATCH:'作品标题与本项最终稿不一致',ARTIST_MISMATCH:'作品作者不一致',MATERIALS_LOCKED:'材料已进入发布队列，当前版本已锁定',RIGHTS_ATTESTATION_REQUIRED:'请确认本版材料和授权依据',MUSIC_GRANT_REQUIRED:'请选择音乐账号、模型、预算并明确授权',MUSIC_OUTCOME_UNKNOWN:'原生成任务结果未知，等待核对',STOPPED_BEFORE_MUSIC_DISPATCH:'已在音乐请求派发前停止'});
 Object.assign(reasons,{
+ ...lyricFormatIssues,
+ LYRIC_FORMAT_RETRYING:'正在补齐作词回包',
  HTTP_ADDRESS_REJECTED:'服务域名未解析出可用的公网地址',
  HTTP_DNS_FAILED:'服务域名解析失败',
  HTTP_TLS_FAILED:'服务的 HTTPS 校验失败',
@@ -305,6 +308,9 @@ Object.assign(reasons, {
  PULE_BROWSER_HISTORY_UNAVAILABLE:'暂时无法读取谱乐歌曲记录，请在对应账号核对',
  PULE_BROWSER_HISTORY_LOGIN_REQUIRED:'请登录对应谱乐账号并核对歌曲记录',
  PULE_BROWSER_HISTORY_BASELINE_MISSING:'这次执行缺少提交前的歌曲记录，请在对应谱乐账号核对',
+ PULE_LOGIN_REQUIRED:'谱乐账号需重新登录，本次未提交生成',
+ PULE_LOGIN_SNAPSHOT_PAGE_UNAVAILABLE:'谱乐账号页面未打开，请检查对应账号的官网窗口',
+ PULE_LOGIN_SNAPSHOT_UNVERIFIED:'谱乐账号登录状态无法确认，本次未提交生成。请检查对应账号的官网窗口',
  PULE_FORM_VALUE_CHANGED:'谱乐创作表单未保留填写内容；本次未提交生成，请核对官网表单后重试',
  PULE_INSTRUMENTAL_VALUE_CHANGED:'谱乐 AI 没有保留本次纯音乐设置；本次未提交生成',
  PULE_TITLE_VALUE_CHANGED:'谱乐 AI 没有保留本次歌名；本次未提交生成',

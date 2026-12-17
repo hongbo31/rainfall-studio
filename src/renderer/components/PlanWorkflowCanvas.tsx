@@ -95,12 +95,13 @@ function connector(start: Point, end: Point) {
   };
 }
 
-export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSelect, onChange }: {
+export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSelect, onChange, authorizeAdd }: {
   value: PlanWorkflowGraph;
   catalog: readonly WorkflowNodeDefinition[];
   selectedNode: string;
   onSelect: (id: string) => void;
   onChange: (draft: PlanWorkflowGraph) => void;
+  authorizeAdd?: (nodeId: string) => Promise<boolean>;
 }) {
   const arrowId = `plan-workflow-arrow-${useId()}`;
   const stage = useRef<HTMLDivElement>(null);
@@ -110,6 +111,9 @@ export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSel
   const [selectedOutput, setSelectedOutput] = useState<string | null>(null);
   const [linkPreview, setLinkPreview] = useState<Point | null>(null);
   const [moving, setMoving] = useState<{ id: string; at: Point } | null>(null);
+  const graphBeforeAuthorization = useRef(value);
+  const adding = useRef(false);
+  graphBeforeAuthorization.current = value;
 
   const directory = new Map(catalog.map(node => [node.id, node]));
   const order = (a: WorkflowNodeDefinition, b: WorkflowNodeDefinition) => stageOrder[a.kind] - stageOrder[b.kind];
@@ -129,8 +133,14 @@ export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSel
     const bounds = stage.current?.getBoundingClientRect();
     return { x: event.clientX - (bounds?.left ?? 0), y: event.clientY - (bounds?.top ?? 0) };
   };
-  const addNode = (node: WorkflowNodeDefinition, at?: Point) => {
-    if (!canAdd(node)) return;
+  const addNode = async (node: WorkflowNodeDefinition, at?: Point) => {
+    if (!canAdd(node) || adding.current) return;
+    if (authorizeAdd) {
+      adding.current = true;
+      try {
+        if (!await authorizeAdd(node.id) || graphBeforeAuthorization.current !== value || !stage.current) return;
+      } finally { adding.current = false; }
+    }
     const nextNodes = [...nodes, node].sort(order).map(row => row.id);
     onChange({ ...value, nodes: nextNodes,
       ...(at && hasRoom(positions, at) ? { positions: { ...value.positions, [node.id]: at } } : {}),
@@ -172,7 +182,7 @@ export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSel
     const node = directory.get(dragging.id);
     const point = canvasPoint(event);
     endDrag();
-    if (node) addNode(node, clampPosition({ x: point.x - gutter - nodeWidth / 2, y: point.y - gutter - nodeHeight / 2 }));
+    if (node) void addNode(node, clampPosition({ x: point.x - gutter - nodeWidth / 2, y: point.y - gutter - nodeHeight / 2 }));
   };
 
   const savePosition = (id: string, at: Point) => {
@@ -234,7 +244,7 @@ export default function PlanWorkflowCanvas({ value, catalog, selectedNode, onSel
           <div className="plan-workflow-palette-actions">
             {modules.map(node => <button key={node.id} type="button"
               draggable={canAdd(node)} aria-disabled={!canAdd(node)} title={node.reason ?? (byId.has(node.id) ? "已添加" : undefined)}
-              onClick={() => addNode(node)} onDragStart={event => {
+              onClick={() => void addNode(node)} onDragStart={event => {
                 if (canAdd(node)) startDrag(event, { kind: "add", id: node.id });
                 else event.preventDefault();
               }} onDragEnd={endDrag}>{node.label}</button>)}

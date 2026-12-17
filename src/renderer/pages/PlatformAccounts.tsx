@@ -10,6 +10,7 @@ import {
 import type { MiguCreatorIdentity } from "../../shared/migu-login";
 import { platformTargets, type PlatformConfiguration, type PlatformTarget } from "../../shared/platform-config";
 import { Badge, names, PageHead, useStudio } from "../context";
+import { featureNotOpen, membershipPolicyIssue } from "../membership-policy-view";
 import { isRendererQueryCancelled, rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
 import AccountBinding from "../components/AccountBinding";
 import ChoiceButtons from "../components/ChoiceButtons";
@@ -26,7 +27,7 @@ function AccountDetails({ account, artists, status, onStatus }: {
   status?: AccountSessionStatus;
   onStatus: (status?: AccountSessionStatus) => void;
 }) {
-  const { data, runtime, call } = useStudio();
+  const { data, runtime, call, membershipPolicy } = useStudio();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -125,7 +126,7 @@ function AccountDetails({ account, artists, status, onStatus }: {
             disabled={!production || busy || (tianyin && runtime.offlineAcceptance)}
             onClick={() => void open()}
           >
-            打开专属登录窗口
+            {tianyin ? "打开网易天音" : "打开专属登录窗口"}
           </button>
           <button type="button" disabled={busy} onClick={() => setAccountName(account.name)}>修改账号名称</button>
           {miguProduction && <button type="button" ref={credentialsButton} aria-haspopup="dialog" disabled={busy}
@@ -176,6 +177,7 @@ function AccountDetails({ account, artists, status, onStatus }: {
                     className="choice-button"
                     aria-label={names[target] + "默认账号"}
                     aria-pressed={config?.accountId === account.id}
+                    disabled={!!membershipPolicyIssue(membershipPolicy, "platforms", target)}
                     onClick={() => void toggleDefaultAccount(target, config)}
                   >
                     {names[target]}
@@ -230,7 +232,7 @@ export default function PlatformAccounts({
 }: {
   initialProvider?: string;
 }) {
-  const { data, call } = useStudio();
+  const { data, call, membershipPolicy } = useStudio();
   const [provider, setProvider] = useState<AccountProvider>(
     () => AccountProviderSchema.safeParse(initialProvider).data ?? "fanqie",
   );
@@ -238,6 +240,7 @@ export default function PlatformAccounts({
   const [search, setSearch] = useState("");
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
+  const creationRequest = useRef<string>(undefined);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [deleting, setDeleting] = useState<PlatformAccount>();
@@ -256,12 +259,18 @@ export default function PlatformAccounts({
   const unassignedArtists = artists.filter(artist => !artist.accountId);
   const accountIds = accounts.map(account => account.id).join(",");
   const production = data.mode === "production";
+  const quota = membershipPolicy?.policy?.accounts[provider];
+  const permissionIssue = membershipPolicyIssue(membershipPolicy, "accounts", provider) ??
+    membershipPolicyIssue(membershipPolicy, "platforms", provider);
+  const accountIssue = permissionIssue === featureNotOpen ? "该平台的账号管理暂未开放" : permissionIssue;
+  const creationIssue = accountIssue ?? (quota?.remainingAccounts === 0 && !creationRequest.current
+    ? "已达到平台账号数量上限" : undefined);
   const setSession = (accountId: string, status?: AccountSessionStatus) => {
     sessionReads.current.set(accountId, (sessionReads.current.get(accountId) ?? 0) + 1);
     setSessions(current => ({ ...current, [accountId]: status }));
   };
   useEffect(() => {
-    if (!production || !accountIds) return;
+    if (!production || !accountIds || accountIssue) return;
     const ids = accountIds.split(",");
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
@@ -281,10 +290,10 @@ export default function PlatformAccounts({
     };
     void check();
     return () => { active = false; clearTimeout(timer); };
-  }, [production, accountIds]);
+  }, [production, accountIds, accountIssue]);
   const create = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (saving || !name.trim()) return;
+    if (saving || !name.trim() || creationIssue) return;
     setSaving(true);
     setError("");
     try {
@@ -292,11 +301,13 @@ export default function PlatformAccounts({
         provider,
         name: name.trim(),
         dailyLimit: 3,
+        requestId: creationRequest.current ??= crypto.randomUUID(),
       }, { refreshSnapshot: true });
       setSelectedId(account.id);
       setSearch("");
       setName("");
       setAdding(false);
+      creationRequest.current = undefined;
     } catch (error) {
       setError(error instanceof Error ? error.message : "保存未完成");
     } finally {
@@ -330,6 +341,7 @@ export default function PlatformAccounts({
             disabled={saving}
             onChange={(event) => {
               setProvider(AccountProviderSchema.parse(event.target.value));
+              creationRequest.current = undefined;
               setSelectedId("");
               setSearch("");
               setError("");
@@ -348,18 +360,23 @@ export default function PlatformAccounts({
         >
           <div className="section-title platform-account-list-heading">
             <h2>平台账号</h2>
-            <button type="button" className="primary" disabled={saving} aria-expanded={adding} onClick={() => {
+            <button type="button" className="primary" disabled={saving || (!adding && !!creationIssue)}
+              title={creationIssue} aria-expanded={adding} onClick={() => {
               setError("");
+              creationRequest.current = undefined;
               setAdding(value => !value);
             }}>{adding ? "取消添加" : "＋ 添加账号"}</button>
           </div>
-          <span className="muted platform-account-count">{accounts.length} 个账号</span>
+          <span className="muted platform-account-count">{quota
+            ? `本机 ${accounts.length} 个 · 全部设备已用 ${quota.usedAccounts}/${quota.maxAccounts} · 可新增 ${quota.remainingAccounts}`
+            : `${accounts.length} 个账号`}</span>
+          {creationIssue && <p role="status" className="muted">{creationIssue}</p>}
           {adding && <form className="account-rename" onSubmit={event => void create(event)}>
             <label>{names[provider]}账号备注
               <input aria-label="新账号备注" placeholder="例如：个人发行" value={name} required maxLength={100}
                 onChange={event => setName(event.target.value)} />
             </label>
-            <button type="submit" disabled={saving || !name.trim()}>保存账号</button>
+            <button type="submit" disabled={saving || !name.trim() || !!creationIssue}>保存账号</button>
             {error && !deleting && <p role="alert">{error}</p>}
           </form>}
           {accounts.length >= 5 && (
@@ -395,7 +412,9 @@ export default function PlatformAccounts({
           )}
         </section>
         <div className="platform-account-content">
-          {selected && <React.Fragment key={data.mode + ":" + selected.id}>
+          {selected && (accountIssue ? <section className="panel" aria-label="账号详情">
+            <h2>{selected.name}</h2><p className="muted">{accountIssue}</p>
+          </section> : <React.Fragment key={data.mode + ":" + selected.id}>
             <AccountDetails key={selected.id} account={selected} artists={accountArtists} status={production ? sessions[selected.id] : undefined}
               onStatus={status => setSession(selected.id, status)} />
             {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> :
@@ -403,7 +422,7 @@ export default function PlatformAccounts({
                 ? <QishuiStudioSettings accountId={selected.id} /> : !["miaoxiang", "suno_cn", "yourmusic", "doubao_web", "netease_tianyin"].includes(selected.provider) && (
               <LocalArtistCreator account={selected} artists={accountArtists} unassigned={unassignedArtists} />
             )}
-          </React.Fragment>}
+          </React.Fragment>)}
         </div>
       </div>
       {deleting && <div className="plan-modal-backdrop">

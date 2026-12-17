@@ -954,41 +954,123 @@ test("AI 写歌已有音频及角色素材按名称选择并配置音频范围",
   assert.equal(await page.locator("body").getAttribute("data-character"), "selected");
 });
 
-test("AI 写歌指定音乐模型时关闭自动并选择精确型号", async t => {
-  const page = await setup(t, '<button aria-label="选择模型">模型</button>');
-  await page.evaluate(() => {
-    document.querySelector('[aria-label="选择模型"]').onclick = () => {
-      const popup = document.createElement("div");
-      popup.setAttribute("role", "dialog");
-      popup.innerHTML = `<div>模型选择</div><button role="switch" aria-checked="true">自动</button>
-        <div>音乐</div><div>视频</div><div>Sway v5.5</div>`;
-      popup.querySelector('[role="switch"]').onclick = event => event.currentTarget.setAttribute("aria-checked", "false");
-      [...popup.querySelectorAll("div")].at(-1).onclick = () => { document.body.dataset.model = "Sway v5.5"; };
-      document.body.append(popup);
+async function aiModelFixture(t, { initiallyAuto = true, emptyMusic = false, refuseAuto = false, legacy = false,
+  ignoreFirstSelection = false, initiallyOpen = false, genericOptions = false } = {}) {
+  const page = await setup(t, `<button aria-label="选择模型" id="outside-model">另一个模型入口</button>
+    <div data-composer-left-actions="true">
+      <span ${legacy ? "" : 'aria-controls="model-panel-test"'} aria-haspopup="dialog" aria-expanded="false">
+        <button aria-label="选择模型" aria-describedby="model-tooltip-test" aria-expanded="false">模型</button></span>
+    </div><div id="model-panel-test" ${legacy ? 'role="dialog"' : ""} hidden></div>`);
+  await page.evaluate(options => {
+    const state = document.body.dataset;
+    const panel = document.querySelector("#model-panel-test");
+    const trigger = document.querySelector('[data-composer-left-actions] button');
+    document.querySelector("#outside-model").onclick = () => { state.wrongModelEntry = "1"; };
+    let automatic = options.initiallyAuto;
+    let category = "视频";
+    let selected = "";
+    let selections = 0;
+    const expanded = value => {
+      trigger.setAttribute("aria-expanded", String(value));
+      trigger.parentElement.setAttribute("aria-expanded", String(value));
+      panel.hidden = !value;
     };
-  });
-  await selectQishuiAiSongModel(page,
-    { inspiration: "创作歌曲", modelCategory: "music", model: "Sway v5.5" }, () => {});
+    const render = () => {
+      state.automatic = String(automatic);
+      panel.innerHTML = `<div>模型选择</div><button role="switch" aria-checked="${automatic}">自动</button>`;
+      panel.querySelector('[role="switch"]').onclick = () => {
+        if (options.refuseAuto && !automatic) return;
+        setTimeout(() => { automatic = !automatic; render(); }, 250);
+      };
+      if (automatic) return;
+      for (const name of ["音乐", "视频"]) {
+        const tab = document.createElement("button");
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-selected", String(category === name));
+        tab.textContent = name;
+        tab.onclick = () => setTimeout(() => { category = name; render(); }, 250);
+        panel.append(tab);
+      }
+      const names = category === "音乐" ? (options.emptyMusic ? ["MiniMax v2.6"] : ["MiniMax v2.6", "Sway v5.5"]) : ["Seedance 2.5"];
+      for (const name of names) {
+        const item = document.createElement(options.genericOptions ? "div" : "button");
+        if (!options.genericOptions) {
+          item.setAttribute("role", "option");
+          item.setAttribute("aria-selected", String(selected === name));
+        }
+        item.innerHTML = `<span>${name}</span><span>限时畅用</span><small>模型说明</small>`;
+        if (options.genericOptions && (selected || "MiniMax v2.6") === name) {
+          item.insertAdjacentHTML("beforeend", '<span aria-label="tick">✓</span>');
+        }
+        item.onclick = () => {
+          if (++selections === 1 && options.ignoreFirstSelection) return;
+          selected = name;
+          state.model = name;
+          expanded(false);
+        };
+        panel.append(item);
+      }
+    };
+    trigger.onclick = () => {
+      if (panel.hidden) render();
+      expanded(panel.hidden);
+    };
+    if (options.initiallyOpen) { render(); expanded(true); }
+  }, { initiallyAuto, emptyMusic, refuseAuto, ignoreFirstSelection, initiallyOpen, genericOptions });
+  return page;
+}
+
+test("AI 写歌从已展开的新模型面板选择精确型号并读回", async t => {
+  const page = await aiModelFixture(t, { initiallyOpen: true, genericOptions: true });
+  assert.equal(await selectQishuiAiSongModel(page,
+    { inspiration: "创作歌曲", modelCategory: "music", model: "Sway v5.5" }, () => {}), "selected");
   assert.equal(await page.locator("body").getAttribute("data-model"), "Sway v5.5");
-  assert.equal(await page.getByRole("switch").getAttribute("aria-checked"), "false");
+  assert.equal(await page.locator("body").getAttribute("data-automatic"), "false");
+  assert.equal(await page.locator("body").getAttribute("data-wrong-model-entry"), null);
+  assert.equal(await page.locator("#model-panel-test").isVisible(), false);
 });
 
 test("AI 写歌旧视频模型配置匹配官网 Seedance 2.5", async t => {
-  const page = await setup(t, '<button aria-label="选择模型">模型</button>');
-  await page.evaluate(() => {
-    document.querySelector('[aria-label="选择模型"]').onclick = () => {
-      const popup = document.createElement("div");
-      popup.setAttribute("role", "dialog");
-      popup.innerHTML = `<div>模型选择</div><button role="switch" aria-checked="true">自动</button>
-        <div>音乐</div><div>视频</div><div>Seedance 2.5</div>`;
-      popup.querySelector('[role="switch"]').onclick = event => event.currentTarget.setAttribute("aria-checked", "false");
-      [...popup.querySelectorAll("div")].at(-1).onclick = () => { document.body.dataset.model = "Seedance 2.5"; };
-      document.body.append(popup);
-    };
-  });
-  await selectQishuiAiSongModel(page,
-    { inspiration: "创作歌曲", modelCategory: "video", model: "modelName-aATc2D" }, () => {});
+  const page = await aiModelFixture(t, { legacy: true });
+  assert.equal(await selectQishuiAiSongModel(page,
+    { inspiration: "创作歌曲", modelCategory: "video", model: "modelName-aATc2D" }, () => {}), "selected");
   assert.equal(await page.locator("body").getAttribute("data-model"), "Seedance 2.5");
+});
+
+test("AI 写歌主动恢复自动模式，覆盖上次保留的手动模型状态", async t => {
+  const page = await aiModelFixture(t, { initiallyAuto: false });
+  assert.equal(await selectQishuiAiSongModel(page,
+    { inspiration: "创作歌曲", modelCategory: "auto" }, () => {}), "auto");
+  assert.equal(await page.locator("body").getAttribute("data-automatic"), "true");
+});
+
+test("AI 写歌模型点击未生效时重试指定型号", async t => {
+  const page = await aiModelFixture(t, { ignoreFirstSelection: true });
+  assert.equal(await selectQishuiAiSongModel(page,
+    { inspiration: "创作歌曲", modelCategory: "music", model: "Sway v5.5" }, () => {}), "selected");
+  assert.equal(await page.locator("body").getAttribute("data-model"), "Sway v5.5");
+});
+
+test("AI 写歌缺少指定音乐模型时确认自动兜底后仅发送一次", async t => {
+  const page = await aiModelFixture(t, { emptyMusic: true });
+  const events = [];
+  await sendQishuiAiSongPrompt(page, { inspiration: "创作歌曲", modelCategory: "music", model: "Sway v5.5" },
+    () => {}, async () => {
+      assert.equal(await page.locator("body").getAttribute("data-automatic"), "true");
+      assert.equal(await page.locator("body").getAttribute("data-sent"), null);
+      events.push("dispatch");
+    }, () => events.push("fallback"));
+  assert.deepEqual(events, ["fallback", "dispatch"]);
+  assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
+});
+
+test("AI 写歌无法确认自动兜底时保留草稿且不发送", async t => {
+  const page = await aiModelFixture(t, { emptyMusic: true, refuseAuto: true });
+  let dispatches = 0;
+  await assert.rejects(sendQishuiAiSongPrompt(page, { inspiration: "创作歌曲", modelCategory: "music", model: "Sway v5.5" },
+    () => {}, () => { dispatches++; }), /QISHUI_AI_MODEL_AUTO_CONTROL_UNAVAILABLE/u);
+  assert.equal(dispatches, 0);
+  assert.equal(await page.locator("body").getAttribute("data-sent"), null);
 });
 
 test("AI 写歌没有同名角色时上传并创建带描述素材", async t => {

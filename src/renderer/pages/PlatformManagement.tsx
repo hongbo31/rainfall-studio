@@ -5,7 +5,8 @@ import type { PlatformConfiguration, PlatformTarget } from "../../shared/platfor
 import { publicationWorkflowHandler, workflowCategoryLabels, workflowNodesCatalog, type WorkflowNodeDefinition } from "../../shared/platform-directory";
 import { qishuiStudioNode } from "../../shared/plan-workflow-graph";
 import { imageApiProviders, type ImageApiProvider } from "../../shared/platform-image";
-import { names, PageHead, useStudio } from "../context";
+import { Badge, names, PageHead, useStudio } from "../context";
+import { featureNotOpen, membershipPolicyIssue } from "../membership-policy-view";
 import { usePublicationPlatforms } from "../use-publication-platforms";
 import ApiSettings from "../components/ApiSettings";
 import ImageGenerationDialog from "../components/ImageGenerationDialog";
@@ -193,7 +194,7 @@ function ImageProviderCard({ provider }: { provider: ImageApiProvider }) {
 }
 
 export default function PlatformManagement() {
-  const { data, go } = useStudio();
+  const { data, go, membershipPolicy, notify } = useStudio();
   const publicationPlatforms = usePublicationPlatforms();
   const [settings, setSettings] = useState<"text" | "image">();
   const [stepLogsOpen, setStepLogsOpen] = useState(false);
@@ -205,6 +206,21 @@ export default function PlatformManagement() {
   const defaults = data.platformWorkflow?.defaults;
   const textDefault = profiles.find(profile => profile.kind === "text" && profile.id === defaults?.text);
   const imageDefault = profiles.find(profile => profile.kind === "image" && profile.id === defaults?.image);
+  const platformCard = (key: string, title: string, content: React.ReactNode) => {
+    const issue = membershipPolicyIssue(membershipPolicy, "platforms", key);
+    const titleId = "platform-management-" + key;
+    return <React.Fragment key={key}>{issue
+      ? <article className="panel platform-management-card" aria-labelledby={titleId}>
+        <div className="platform-management-card-header">
+          <h3 id={titleId}>{title}</h3>
+          <div className="platform-management-card-actions">
+            <button type="button" aria-label={`打开 ${title} 页面`} onClick={() => notify(issue)}>打开页面</button>
+          </div>
+          <div className="platform-management-card-status"><Badge>{issue === featureNotOpen ? "未开放" : issue}</Badge></div>
+        </div>
+      </article>
+      : content}</React.Fragment>;
+  };
 
   return (
     <div className="platform-management">
@@ -215,11 +231,10 @@ export default function PlatformManagement() {
       <section aria-labelledby="publication-platforms-title">
         <h2 id="publication-platforms-title">{workflowCategoryLabels.publish}</h2>
         <div className="platform-management-grid">
-          {publicationPlatforms.map(({ id: platform, node }) => (
-            <PublicationPlatformCard key={platform} node={node} platform={platform}
+          {publicationPlatforms.map(({ id: platform, node }) => platformCard(platform, node.label,
+            <PublicationPlatformCard node={node} platform={platform}
               accounts={accounts.filter(account => accountSupportsTarget(account.provider, platform))}
-              configuration={configurations.find(config => config.target === platform)} />
-          ))}
+              configuration={configurations.find(config => config.target === platform)} />))}
         </div>
       </section>
       <section aria-labelledby="music-platforms-title">
@@ -229,17 +244,20 @@ export default function PlatformManagement() {
             ![sunoChinaNode.id, qishuiStudioNode].includes(node.id)).map(node => {
             const provider = node.id.slice("music:".length);
             const Card = musicAutomationCards.get(provider) ?? ProviderCard;
-            return <Card key={node.id} node={node} accounts={accounts.filter(account => account.provider === provider)} />;
+            return platformCard(provider, node.label,
+              <Card node={node} accounts={accounts.filter(account => account.provider === provider)} />);
           })}
-          <MiaoxiangGenerationCard node={miaoxiangNode} accounts={accounts.filter(account => account.provider === "miaoxiang")} />
-          <PuleBrowserGeneration node={sunoChinaNode} accounts={accounts.filter(account => account.provider === "suno_cn")} provider="suno_cn" />
+          {platformCard("miaoxiang", miaoxiangNode.label,
+            <MiaoxiangGenerationCard node={miaoxiangNode} accounts={accounts.filter(account => account.provider === "miaoxiang")} />)}
+          {platformCard("suno_cn", sunoChinaNode.label,
+            <PuleBrowserGeneration node={sunoChinaNode} accounts={accounts.filter(account => account.provider === "suno_cn")} provider="suno_cn" />)}
         </div>
       </section>
       <section aria-labelledby="lyric-platforms-title">
         <h2 id="lyric-platforms-title">作词</h2>
         <div className="platform-management-grid">
-          <DoubaoLyricCard accounts={accounts.filter(account => account.provider === "doubao_web")} />
-          <TianyinLyricCard accounts={accounts.filter(account => account.provider === "netease_tianyin")} />
+          {platformCard("doubao_web", "豆包网页版", <DoubaoLyricCard accounts={accounts.filter(account => account.provider === "doubao_web")} />)}
+          {platformCard("netease_tianyin", "网易天音", <TianyinLyricCard accounts={accounts.filter(account => account.provider === "netease_tianyin")} />)}
         </div>
       </section>
       <section aria-labelledby="text-platforms-title">
@@ -251,8 +269,8 @@ export default function PlatformManagement() {
             <button type="button" aria-haspopup="dialog" onClick={() => setSettings("text")}>配置模型 API</button>}
         </div>
         <div className="platform-management-grid">
-          {textNodes.map(node => <ProviderCard key={node.id} node={node} profiles={profiles}
-            defaultProfileId={defaults?.text} />)}
+          {textNodes.map(node => platformCard(node.id.slice("text:".length), node.label,
+            <ProviderCard node={node} profiles={profiles} defaultProfileId={defaults?.text} />))}
         </div>
       </section>
       <section aria-labelledby="image-platforms-title">
@@ -263,7 +281,7 @@ export default function PlatformManagement() {
           <button type="button" aria-haspopup="dialog" onClick={() => setSettings("image")}>配置图像模型</button>
         </div>
         <div className="platform-management-grid">
-          {imageApiProviders.map(provider => <ImageProviderCard key={provider.id} provider={provider} />)}
+          {imageApiProviders.map(provider => platformCard(provider.id, provider.name, <ImageProviderCard provider={provider} />))}
         </div>
       </section>
       {settings && <PlatformAutomationPanel title={settings === "text" ? "配置文本模型" : "配置图像模型"}

@@ -210,6 +210,41 @@ function install(options) {
       const names = [...event.target.files].map(file => file.name);
       log.uploads.push(["audio", names]);
       audioDialog.hidden = false;
+      if (options.audioRetryFailures) {
+        const attempts = window.miguAudioRetries = [];
+        const pending = new Set(names);
+        const body = audioDialog.querySelector("tbody");
+        fillTable(body, names.map(name => [name, "正在保存，等待接口结果...", ""]));
+        [...body.rows].forEach((row, index) => {
+          const name = names[index];
+          let remaining = options.audioRetryFailures[index];
+          const renderRetry = () => {
+            row.cells[1].textContent = "请求异常";
+            const retry = document.createElement("span");
+            retry.textContent = "重新上传";
+            row.cells[2].replaceChildren(retry);
+            retry.onclick = () => {
+              attempts.push(name);
+              row.cells[2].replaceChildren();
+              row.cells[1].textContent = "正在保存，等待接口结果...";
+              setTimeout(() => {
+                if (--remaining > 0) return renderRetry();
+                rows.unshift({ title: titleOf(name), selected: false });
+                row.cells[1].textContent = "上传成功";
+                pending.delete(name);
+                if (options.audioDialogAutoCloses && pending.size === 0) {
+                  body.replaceChildren();
+                  audioDialog.hidden = true;
+                }
+              }, options.audioRetryResultDelays?.[index] ?? 150);
+            };
+          };
+          const initialDelay = options.audioRetryInitialDelays?.[index] ?? 0;
+          if (initialDelay) setTimeout(renderRetry, initialDelay);
+          else renderRetry();
+        });
+        return;
+      }
       fillTable(audioDialog.querySelector("tbody"), names.map(name => [name, "正在上传中...99%"]));
       setTimeout(() => {
         const saved = options.audioDraftMissing ? names.slice(0, -1) : names;

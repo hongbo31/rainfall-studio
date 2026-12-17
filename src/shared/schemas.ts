@@ -5,7 +5,7 @@ import { z } from "zod";
 import { artistMusicTypeSchema, artistNameLimit, artistProfileSchema, artistSongAttributeSchema, secondSingerSchema } from "./local-artist";
 import { fanqieOriginalSingerSchema, fanqieOriginalWorkIdSchema } from "./fanqie-downloads";
 import { FanqieArtistCreationSchema } from "./fanqie-artist";
-import { AccountProviderSchema, AccountWorkWindowSchema, PlatformAccountIdSchema } from "./platform-accounts";
+import { AccountWorkWindowSchema, PlatformAccountIdSchema, PlatformAccountSaveSchema } from "./platform-accounts";
 import { QishuiReleaseSchema,QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptSchema,qishuiStudioSchemas } from "./qishui";
 import {DirectoryTaskSchemas} from './directory-tasks';
 import { DownloadArchiveSchemas } from './download-archive';
@@ -210,12 +210,7 @@ export const methodSchemas: Record<string, z.ZodType> = {
   "accountLocalArtist.assign": z.strictObject({ id, expected: z.number().int().positive(), accountId: id }),
   "accountLocalArtist.copy": z.strictObject({ id, expected: z.number().int().positive(), accountId: id, requestId: id }),
   "accountLocalArtist.delete": z.strictObject({ id, expected: z.number().int().positive(), confirmed: z.literal(true) }),
-  "account.save": z.object({
-    id: id.optional(),
-    provider: AccountProviderSchema,
-    name: z.string().trim().min(1).max(100),
-    dailyLimit: z.number().int().min(0).max(10000),
-  }),
+  "account.save": PlatformAccountSaveSchema,
   "account.delete": PlatformAccountIdSchema.extend({ confirmed: z.literal(true) }),
   "accountSession.status": AccountWorkWindowSchema,
   "accountSession.open": AccountWorkWindowSchema,

@@ -8,6 +8,7 @@ type Dependencies = {
   stepLogRoot?: string;
   available(): boolean; generation(): number;
   rpc(method: string, input?: unknown): Promise<{ ok: boolean; value?: any; error?: { code: string } }>;
+  beforeSubmit?: (requestId: string) => Promise<void>;
   withChat(accountId: string, mode: Ticket["mode"], signal: AbortSignal, run: (chat: DoubaoChat) => Promise<void>): Promise<void>;
 };
 export class DoubaoLyricRunner {
@@ -76,7 +77,8 @@ export class DoubaoLyricRunner {
           if (!turn || !current()) return;
           turnId = turn.turnId;
           markBrowserStage("doubao-send-prompt");
-          const reply = await chat.send(turn.prompt);
+          const beforeSubmit = this.deps.beforeSubmit;
+          const reply = await chat.send(turn.prompt, beforeSubmit && (() => beforeSubmit(requestId)));
           if (!current()) return;
           const job = await this.call<DoubaoLyricRun>("answer", { requestId, turnId, reply });
           markBrowserStage("doubao-record-answer");
@@ -90,7 +92,7 @@ export class DoubaoLyricRunner {
       // `turnId` is claimed before the browser fills and submits the prompt. It does
       // not prove that Doubao received it, so a generic Playwright/navigation error
       // must not be mislabeled as a platform-interrupted response.
-      const reason = /^DOUBAO_[A-Z_]{1,80}$/u.test(code) ? code
+      const reason = /^DOUBAO_[A-Z_]{1,80}$/u.test(code) || code === "MODULE_NOT_OPEN" ? code
         : turnId ? error instanceof Error && error.name === "TimeoutError"
           ? "DOUBAO_BROWSER_ACTION_TIMEOUT" : "DOUBAO_BROWSER_ACTION_FAILED"
           : "DOUBAO_BROWSER_UNAVAILABLE";

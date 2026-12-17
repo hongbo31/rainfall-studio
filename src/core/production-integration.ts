@@ -8,6 +8,9 @@ import { publicationPayload } from "./publication-payload";
 export function createProductionFlowService(s: Studio) {
   return new ProductionFlowService(s.repo, {
     now: s.now,
+    managedPermission: run => run.plan?.managedByPlanCenter && !["assets", "receipt"].includes(run.stage)
+      ? s.planCenterService().policyFailureForOwner({runId:run.managedProviderText?.parentRunId,attemptId:run.plan.managedOwnerKey})
+      : undefined,
     // No verified current per-request upper price exists. User text cannot replace a quote.
     verifyMusicPricing: () => false,
     // No provider/account-bound quote source is installed. The separate explicit

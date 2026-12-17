@@ -97,6 +97,35 @@ test("苏诺续取双首等列表结束加载，再按保存的歌曲身份打�
   assert.deepEqual(saved, [["A", 100], ["B", 200]]);
 });
 
+for (const expiredDuring of ["opening", "matching saved songs"]) {
+  test(`苏诺续取 WAV 在 ${expiredDuring} 遇到微信／短信登录框时提示重新登录`, { timeout: 10_000 }, async t => {
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const loginModal = '<div class="login-modal"><span>微信登录</span><span>短信登录</span><strong>登录解锁更多玩法</strong></div>';
+    const body = html.replace("SCENARIO", "default").replace("</script>", `
+      list.replaceChildren(Object.assign(document.createElement('div'), { textContent: '暂无作品' }));
+      document.body.insertAdjacentHTML('beforeend', '<div class="account-entry">登录</div>');
+      if (${expiredDuring === "opening"}) document.body.insertAdjacentHTML('beforeend', ${JSON.stringify(loginModal)});
+    </script>`);
+    await context.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+      ? route.fulfill({ contentType: "text/html; charset=utf-8", body }) : route.abort());
+    const page = await context.newPage();
+    const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom", creationMode: "text",
+      title: "窗边的灯", alternateTitle: "灯外的雨", style: "五音助眠", inspiration: "五音助眠", lyrics: "", instrumental: true };
+    await assert.rejects(runSunoCnBrowser(page, input, {
+      guard: () => {}, step: async phase => {
+        if (phase === "download" && expiredDuring === "matching saved songs")
+          await page.evaluate(markup => document.body.insertAdjacentHTML('beforeend', markup), loginModal);
+      }, validateAudio: () => {}, beforeCharge: () => assert.fail("下载续取不能生成歌曲"),
+      identify: () => assert.fail("未登录时不能替换已保存的歌曲身份"),
+      approveCover: () => {}, generateCover: () => {}, saveWave: () => assert.fail("未登录时不应下载"),
+    }, { control: 550, poll: 25,
+      resumeRows: [{ providerId: "A", title: input.title }, { providerId: "B", title: input.alternateTitle }] }),
+    { message: "SUNO_CN_LOGIN_REQUIRED" });
+  });
+}
+
 for (const scenario of ["rename", "download", "still limited", "missing identity", "identity changed"]) {
   test(`苏诺操作频繁恢复 ${scenario}`, { timeout: 15_000 }, async t => {
     const browser = await launchHeadlessChromium(chromium);

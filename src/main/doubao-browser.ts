@@ -20,7 +20,7 @@ const finished = '[data-streaming="false"], [data-status="complete"], [data-stat
 const history = user + "," + assistant + ',[data-message-id],[data-msg-id],[data-testid="message_text_content"]';
 const guidance = '[data-testid="flow_chat_guidance_page"]';
 const selectors = { user, assistant, content, thinking, stop, failure, finished, history, guidance };
-export type DoubaoChat = { send(prompt: string): Promise<string> };
+export type DoubaoChat = { send(prompt: string, beforeSubmit?: () => Promise<void>): Promise<string> };
 type Mode = DoubaoLyricOptions["mode"];
 type Timings = { controlMs: number; replyMs: number; pollMs: number; settleMs: number };
 type TranscriptSnapshot = { count: number; ids: string[]; emptyChat: boolean };
@@ -155,7 +155,7 @@ function inspectTurn({ prompt, s, before }: { prompt: string; s: typeof selector
     interrupted: false, text: textParts.filter(Boolean).join("\n") };
 }
 
-async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing: Timings, firstTurn: boolean) {
+async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing: Timings, firstTurn: boolean, beforeSubmit?: () => Promise<void>) {
   official(page);
   signal.throwIfAborted();
   if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
@@ -183,7 +183,9 @@ async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing:
     official(page);
     before = (await page.evaluate(inspectTurn, { prompt, s: selectors })).snapshot;
     if (firstTurn && !before.emptyChat) throw Error("DOUBAO_REPLY_INTERRUPTED");
+    await beforeSubmit?.();
     signal.throwIfAborted();
+    official(page);
     await traceBrowserOperation("click", "doubao-send-prompt", "send-button", timing.controlMs,
       () => submit.click({ timeout: timing.controlMs }));
   } finally { await submit.dispose().catch(() => undefined); }
@@ -240,8 +242,8 @@ export async function prepareDoubaoChat(page: Page, mode: Mode, signal: AbortSig
   }
   await selectMode(page, mode, signal, timing.controlMs);
   let firstTurn = true;
-  return { send: async prompt => {
-    const reply = await sendTurn(page, prompt, signal, timing, firstTurn);
+  return { send: async (prompt, beforeSubmit) => {
+    const reply = await sendTurn(page, prompt, signal, timing, firstTurn, beforeSubmit);
     firstTurn = false;
     return reply;
   } };

@@ -118,7 +118,66 @@ import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiStudioSche
   type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 import type { PlanCenterRun } from "../shared/plan-center";
 import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
+import { createMembershipAccess } from "./membership";
+import { membershipServiceConfigPath, readMembershipServiceEndpoint } from "./membership-endpoint";
+import { membershipInvitationFromArguments, membershipInvitationHandler, membershipInvitationScheme } from "./membership-invite";
+import { createManagedAccountSlots } from "./membership-account-slots";
+import { membershipDevicePath, readMembershipDeviceId } from "./membership-device";
 const offlineAcceptance=offlineAcceptanceEnabled();
+const membershipServiceEndpoint = process.env.RAINFALL_MEMBERSHIP_URL?.trim() ||
+  readMembershipServiceEndpoint(membershipServiceConfigPath()) || process.env.RAINFALL_MEMBERSHIP_RELEASE_URL || "";
+const membershipAccess = createMembershipAccess(
+  offlineAcceptance ? "" : membershipServiceEndpoint,
+  {
+    openExternal: url => shell.openExternal(url),
+    getDeviceId: () => readMembershipDeviceId(membershipDevicePath(app.getPath("appData"))),
+  },
+);
+const startingInvitation = membershipInvitationFromArguments(process.argv);
+if (startingInvitation) membershipAccess.acceptInvitation(startingInvitation);
+const managedAccountSlots = createManagedAccountSlots(membershipAccess, (method, input) => rpc(method, input), () => coreGeneration);
+
+async function syncMembershipPolicy(allowed = membershipAccess.canUse()) {
+  if (!membershipAccess.required) return true;
+  const member = membershipAccess.memberId();
+  const policy = allowed ? await membershipAccess.readPolicy() : null;
+  const fresh = Boolean(policy) && allowed && membershipAccess.canUse() && member === membershipAccess.memberId();
+  if (member !== membershipAccess.memberId()) return false;
+  try {
+    child?.postMessage({ kind: "membership-access", allowed: fresh, policy });
+  } catch { /* Core can be restarting. */ }
+  return fresh;
+}
+
+async function requirePlatform(platformKeys: string[], moduleKey = "platform-management", operation = "open", opening = false) {
+  if (!membershipAccess.required) return;
+  const result = await membershipAccess.checkOperation({ operation, moduleKey, platformKeys });
+  if (result.ok) return;
+  if (opening && result.error.code === "MODULE_NOT_OPEN") return {
+    ok: false as const, error: { ...result.error, message: "该功能还未开发完成" },
+  };
+  return result;
+}
+
+function workbenchPlatform(method: string, input: any) {
+  if (method.startsWith("migu.")) return ["migu"];
+  if (method.startsWith("qishui.studio.")) return ["miaoxiang"];
+  if (method.startsWith("publish.qishui.")) return ["qishui"];
+  if (method.startsWith("puleBrowser.")) return ["yourmusic"];
+  if (method.startsWith("sunoCnBrowser.")) return ["suno_cn"];
+  if (method === "fanqie.artistCreate" || method === "fanqie.artistOpen") return ["fanqie"];
+  if (method === "publish.simple" && Array.isArray(input?.targets)) return input.targets as string[];
+  if (method === "platformImage.generate" && typeof input?.providerId === "string") {
+    return typeof input.platform === "string" ? [input.providerId, input.platform] : [input.providerId];
+  }
+  return [];
+}
+
+async function checkDirectPlatform(method: string, input: unknown) {
+  if (!membershipAccess.required || /\.(status|history|historyPage|stop|cancel|reconcile|checkReceipt)$/u.test(method)) return;
+  const keys = workbenchPlatform(method, input);
+  if (keys.length) return requirePlatform(keys, method === "publish.simple" ? "publish" : "platform-management", method);
+}
 const performanceHeadless=offlineAcceptance&&process.argv.includes('--rainfall-perf-headless');
 const browserOnly = process.argv.includes("--rainfall-browser");
 const browserNoOpen = browserOnly && process.argv.includes("--rainfall-browser-no-open");
@@ -146,10 +205,44 @@ const performanceTraceContext = new AsyncLocalStorage<string>();
 const performanceTraceIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
 function registerHandler(channel: string, handler: Handler) {
-  const tracedHandler:Handler=(event,...args)=>{
+  const invoke:Handler=(event,...args)=>{
     if(channel!=='rainfall:call')return handler(event,...args);
     const supplied=args[2],traceId=typeof supplied==='string'&&performanceTraceIdPattern.test(supplied)?supplied:randomUUID();
     return performanceTraceContext.run(traceId,()=>handler(event,...args));
+  };
+  const tracedHandler: Handler = (event, ...args) => {
+    const method = args[0];
+    if (channel === "rainfall:call" && typeof method === "string" && method.startsWith("membership.")) {
+      return safe(async () => {
+        trusted(event);
+        const result = await membershipAccess.handle(method.slice("membership.".length), args[1]);
+        if (method === "membership.logout") await syncMembershipPolicy(false);
+        return result;
+      });
+    }
+    if (!membershipAccess.required || channel === "rainfall:performance-telemetry") return invoke(event, ...args);
+    return safe(async () => {
+      trusted(event);
+      if (!await membershipAccess.authorizeWorkspace()) {
+        await syncMembershipPolicy(false);
+        return membershipAccess.denied();
+      }
+      if (channel === "rainfall:call" && typeof method === "string") {
+        const failure = await checkDirectPlatform(method, args[1]);
+        if (failure) return failure;
+      }
+      if (typeof method === "string" && !/^(status|history|close|stop|reconcile|cancel|disconnect)/i.test(method)) {
+        const keys = channel === "rainfall:fanqie-upload" || channel === "rainfall:fanqie-catalog" ? ["fanqie"]
+          : channel === "rainfall:tme-ai-prepare" || channel === "rainfall:tme-ai-submission" ? ["tme"]
+          : channel === "rainfall:netease-tianyin" ? ["netease_tianyin"]
+          : channel === "rainfall:netease-session" ? ["netease"] : [];
+        if (keys.length) {
+          const failure = await requirePlatform(keys, "platform-management", channel, method === "open");
+          if (failure) return failure;
+        }
+      }
+      return invoke(event, ...args);
+    });
   };
   if (isBridgeChannel(channel)) browserHandlers.set(channel, tracedHandler);
   ipcMain.handle(channel, tracedHandler);
@@ -170,6 +263,7 @@ async function openBrowserStudio(open = true) {
   const studio = browserStudio ??= startBrowserStudio(path.join(__dirname, "ui"), {
     dispatch: browserDispatch,
     media: request => request.url.startsWith("media:") ? readMedia(request) : readMaterialCover(request),
+    membershipRequired: membershipAccess.required,
   });
   const url = await studio.ready.catch(error => {
     if (browserStudio === studio) browserStudio = undefined;
@@ -341,18 +435,27 @@ const tmeAiCloud=new TmeAiCloudSessionManager({enableExistingAlbum:true,availabl
 const accountIdentity=createAccountIdentityBroker({session:tmeAiCloud,rpc:(method,input)=>rpc(method,input),available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
 const automationBrowsers = createAutomationBrowserSettings(root);
 const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get);
+async function checkBrowserLyricDispatch(kind: "doubaoLyrics" | "tianyinLyrics", requestId: string) {
+  if (!membershipAccess.required) return;
+  const permission = await rpc(`internal.${kind}.canDispatch`, { requestId });
+  if (!permission.ok || permission.value !== true) throw Error("MODULE_NOT_OPEN");
+}
 const doubaoRunner = new DoubaoLyricRunner({
   stepLogRoot: root,
   available: () => mode === "production" && !offlineAcceptance && !switching && !closing,
   generation: () => coreGeneration, rpc,
+  beforeSubmit: requestId => checkBrowserLyricDispatch("doubaoLyrics", requestId),
   withChat: (accountId, mode, signal, run) => accountBrowsers.withDoubaoChat(accountId, mode, signal, run),
 });
 const tianyinRunner = new TianyinLyricRunner({
   available: () => mode === "production" && !offlineAcceptance && !switching && !closing,
   rpc,
-  generate: async ({ accountId, writer, prompt }) => {
+  generate: async ({ requestId, accountId, writer, prompt }) => {
     const { account, guard } = await tianyinAccountScope(accountId, true);
-    return accountBrowsers.withTianyinPage(account, guard, page => writeTianyinLyrics(page, { writer, prompt }),
+    return accountBrowsers.withTianyinPage(account, guard, page => writeTianyinLyrics(page, { writer, prompt }, async () => {
+      await checkBrowserLyricDispatch("tianyinLyrics", requestId);
+      guard();
+    }),
       { closeAfterSuccess: true });
   },
 });
@@ -788,7 +891,7 @@ async function startPlanExecution(input: unknown) {
 }
 
 async function pumpQishuiPlans() {
-  if (qishuiPlansPumping || offlineAcceptance || mode !== "production" || switching || closing) return;
+  if (qishuiPlansPumping || offlineAcceptance || mode !== "production" || switching || closing || !membershipAccess.canUse()) return;
   qishuiPlansPumping = true;
   const guard = qishuiStudioWorkspaceGuard();
   try {
@@ -812,6 +915,8 @@ async function pumpQishuiPlans() {
         const result = await rpc("internal.planWorkflow.qishuiStudioCheck", { runId, requestId: input.requestId });
         guard();
         if (!result.ok || result.value !== true) throw Error("QISHUI_STUDIO_STOPPED");
+        const failure = await requirePlatform(["miaoxiang"], "plans", "qishui.studio.run");
+        if (failure) throw Error("QISHUI_STUDIO_STOPPED");
       };
       await check();
       let status: QishuiStudioRun;
@@ -1071,6 +1176,21 @@ function platformSessionError(error: unknown) {
   if (Object.hasOwn(pulePageErrors, code)) return { code, message: pulePageErrors[code as keyof typeof pulePageErrors] };
   return code.startsWith("MIGU_") ? miguPublicationFailure(error) : fanqieCatalogError(error);
 }
+async function openManagedPlatformSession(input: unknown): Promise<RpcResult> {
+  try {
+    if (membershipAccess.required) {
+      const { accountId, artistId } = AccountWorkWindowSchema.parse(input);
+      const account = await browserAccount(accountId, artistId);
+      const permission = await managedAccountSlots.authorize(accountId, account.provider);
+      if (!permission.ok) return permission.error.code === "MODULE_NOT_OPEN"
+        ? { ok: false, error: { ...permission.error, message: "该功能还未开发完成" } }
+        : permission;
+    }
+    return { ok: true, value: await platformSession("accountSession.open", input) };
+  } catch (error) {
+    return { ok: false, error: platformSessionError(error) };
+  }
+}
 async function platformSession(method:string,input:unknown){
   const {accountId,artistId}=AccountWorkWindowSchema.parse(input);
   const generation=coreGeneration,account=await browserAccount(accountId,artistId);
@@ -1171,15 +1291,20 @@ async function fanqieUploadAction(action: string, accountId: string, input: Reco
 async function workbenchDispatch({channel,method,input}:WorkbenchRequest){
   try{
     if(offlineAcceptance||mode!=='production'||switching||closing)throw Error('PRODUCTION_REQUIRED');
+    if (membershipAccess.required && !await membershipAccess.authorizeWorkspace()) return membershipAccess.denied();
     if(channel!=='call'){
+      const failure = await requirePlatform(["fanqie"], "platform-management", method, method === "open");
+      if (failure) return failure;
       const {accountId,actionInput}=splitFanqieAccountInput(input);
       if(channel==='fanqieUpload')return await fanqieUploadAction(method,accountId,actionInput);
       const session=await fanqieAccount(accountId);
       return {ok:true,value:await session.catalog.ui(method,actionInput)};
     }
     const parsed=validate(method,input);
+    const failure = await checkDirectPlatform(method, parsed);
+    if (failure) return failure;
     if(method==='publicationTasks.stop'||method==='planCenter.stop')return stopPlanWindows(method,parsed);
-    if(method==='accountSession.open')return {ok:true,value:await platformSession(method,parsed)};
+    if(method==='accountSession.open')return openManagedPlatformSession(parsed);
     if(method==='fanqie.artistOpen')return openFanqieArtistRoster(parsed);
     if(method==='publish.qishui.prepare')return prepareQishuiRelease(parsed);
     if(method.startsWith('publish.qishui.'))return qishuiAction(method,parsed);
@@ -1245,18 +1370,45 @@ app.on('before-quit',()=>providerText.stop());
 app.on('before-quit',()=>lyricWriting.stop());
 app.on('before-quit',()=>doubaoRunner.close());
 app.on('before-quit',()=>tianyinRunner.close());
-setInterval(()=>doubaoRunner.wake(),15_000).unref();
-setInterval(()=>tianyinRunner.wake(),15_000).unref();
-setInterval(()=>{if(!offlineAcceptance)void lyricWriting.pump().catch(()=>undefined);},2000).unref();
-setInterval(()=>{if(offlineAcceptance)return;void productionFlow.pump();void unifiedPublish.pump();void providerText.pump().catch(()=>undefined);void materialWorkbench.pump().catch(()=>undefined);void planPuleRunner.pump().catch(()=>undefined);void planCoverImageRunner.pump().catch(()=>undefined);void planFanqiePublisher.pump().catch(()=>undefined);},2000).unref();
-setInterval(()=>{if(!offlineAcceptance)void planFanqieDirectoryPublisher.pump().catch(()=>undefined);},2000).unref();
-setInterval(()=>{void planMiguDirectoryPublisher.pump().catch(()=>undefined);},1000).unref();
-setInterval(() => { void pumpQishuiPlans().catch(() => undefined); }, 2000).unref();
-setInterval(()=>{
+let scheduledMembershipCheck: Promise<boolean> | undefined;
+function checkScheduledMembership(task: (allowed: boolean) => void) {
+  let checking = false;
+  return () => {
+    if (closing || checking) return;
+    if (!membershipAccess.required) return task(true);
+    checking = true;
+    scheduledMembershipCheck ??= membershipAccess.authorizeWorkspace().then(syncMembershipPolicy)
+      .finally(() => { scheduledMembershipCheck = undefined; });
+    void scheduledMembershipCheck.then(allowed => { if (!closing) task(allowed); })
+      .catch(() => undefined).finally(() => { checking = false; });
+  };
+}
+setInterval(checkScheduledMembership(allowed => {
+  if (!allowed) return;
+  if (!offlineAcceptance) {
+    void lyricWriting.pump().catch(() => undefined);
+    void productionFlow.pump();
+    void unifiedPublish.pump();
+    void providerText.pump().catch(() => undefined);
+    void materialWorkbench.pump().catch(() => undefined);
+    void planPuleRunner.pump().catch(() => undefined);
+    void planCoverImageRunner.pump().catch(() => undefined);
+    void planFanqiePublisher.pump().catch(() => undefined);
+    void planFanqieDirectoryPublisher.pump().catch(() => undefined);
+  }
+  void pumpQishuiPlans().catch(() => undefined);
+}), 2000).unref();
+setInterval(checkScheduledMembership(allowed => {
+  if (allowed) void planMiguDirectoryPublisher.pump().catch(() => undefined);
+}), 1000).unref();
+setInterval(checkScheduledMembership(allowed => {
+  if (!allowed) return;
+  doubaoRunner.wake();
+  tianyinRunner.wake();
   if(offlineAcceptance)return;
   void fanqieAccounts.pumpDownloadCleanup()
     .then(()=>planFanqieDirectoryPublisher.recoverLegacyCleanup()).catch(()=>undefined);
-},15_000).unref();
+}),15_000).unref();
 const pending = new Map<
   string,
   { resolve: (v: any) => void; reject: (e: any) => void; timer?: NodeJS.Timeout; startedAt: number; queueWaitMs: number; name: string; traceId: string }
@@ -1269,7 +1421,7 @@ function startCore() {
     const coreForkStartedAt = performance.now();
     child = utilityProcess.fork(
       path.join(__dirname, "core.cjs"),
-      [root, mode],
+      [root, mode, ...(membershipAccess.required ? ["--rainfall-membership-gated"] : [])],
       { stdio: "pipe", serviceName: "Rainfall Core" },
     );
     const worker = child;
@@ -1286,15 +1438,15 @@ function startCore() {
         return;
       }
       if (m?.kind === "doubao-work-changed") {
-        if (child === worker) doubaoRunner.wake();
+        if (child === worker && membershipAccess.canUse()) doubaoRunner.wake();
         return;
       }
       if (m?.kind === "tianyin-work-changed") {
-        if (child === worker) tianyinRunner.wake();
+        if (child === worker && membershipAccess.canUse()) tianyinRunner.wake();
         return;
       }
       if (m?.kind === "lyric-work-ready") {
-        if (child === worker && !offlineAcceptance) lyricWriting.wake();
+        if (child === worker && !offlineAcceptance && membershipAccess.canUse()) lyricWriting.wake();
         return;
       }
       if (m?.kind === 'core-performance') {
@@ -1321,7 +1473,7 @@ function startCore() {
       }
       if (m.ready) {
         resolve();
-        if (child === worker) doubaoRunner.wake();
+        if (child === worker && membershipAccess.canUse()) doubaoRunner.wake();
         return;
       }
       const p = pending.get(m.id);
@@ -1367,6 +1519,14 @@ async function rpc(method: string, input: any = {}, traceId = performanceTraceCo
     });
     throw error;
   }
+  const worker = child;
+  if (membershipAccess.required && (
+    method === "account.save" || method === "internal.membershipAccount.create" ||
+    /^(internal\.(providerText|lyricWriting)\.context|internal\.(doubaoLyrics|tianyinLyrics)\.canDispatch)$/u.test(method) ||
+    /^(planCenter|publicationTasks|creationTasks)\.(save|start|run|retry|resume|enable|toggle)/u.test(method) ||
+    /^internal\..*(claim|ready|pending|jobs|check|dispatch|next)/iu.test(method)
+  )) await syncMembershipPolicy();
+  if (child !== worker) throw Error("WORKSPACE_CHANGED");
   const queueWaitMs = performance.now() - startedAt;
   return new Promise<any>((resolve, reject) => {
     // Large managed file transfers remain pending until Core completes or the workspace closes.
@@ -1383,7 +1543,7 @@ async function rpc(method: string, input: any = {}, traceId = performanceTraceCo
       reject(new Error("OPERATION_TIMEOUT"));
     }, 180000);
     pending.set(id, { resolve, reject, timer, startedAt, queueWaitMs, name, traceId: requestTraceId });
-    child.postMessage({ id, traceId: requestTraceId, method, input });
+    worker.postMessage({ id, traceId: requestTraceId, method, input });
   });
 }
 function scheduleWorkspaceRetention(sweep:()=>void|Promise<void>){
@@ -1770,10 +1930,25 @@ function handlers() {
       if(method==='publish.qishui.prepare')return prepareQishuiRelease(parsed);
       if(method.startsWith('publish.qishui.'))return qishuiAction(method,parsed);
       if(method==='planCenter.qishuiSubmitted')return qishuiSubmission(parsed);
-      if(method==="accountSession.status"||method==="accountSession.open"){
+      if(method==="accountSession.open")return openManagedPlatformSession(parsed);
+      if(method==="accountSession.status"){
         try {
           return {ok:true,value:await platformSession(method,parsed)};
         } catch(error){return {ok:false,error:platformSessionError(error)};}
+      }
+      if (membershipAccess.required && method === "account.save") {
+        return managedAccountSlots.save(parsed as Parameters<typeof managedAccountSlots.save>[0]);
+      }
+      if (membershipAccess.required && method === "account.delete") {
+        return managedAccountSlots.remove(parsed as Parameters<typeof managedAccountSlots.remove>[0]);
+      }
+      if (membershipAccess.required && method === "binding.save") {
+        const { accountId } = parsed as { accountId: string };
+        const local = await rpc("internal.membershipAccount.get", { id: accountId });
+        if (!local.ok) return local;
+        if (!local.value) return { ok: false, error: { code: "ACCOUNT_NOT_FOUND", message: "平台账号不存在。" } };
+        const permission = await managedAccountSlots.authorize(accountId, local.value.provider);
+        if (!permission.ok) return permission;
       }
         if(method.startsWith('materials.'))return{ok:true,value:await materialWorkbench.ui(method.slice('materials.'.length),parsed)};
       if(method.startsWith('accountIdentity.'))return accountIdentityUiResponse(()=>accountIdentity.ui(method.slice('accountIdentity.'.length),parsed));
@@ -2029,6 +2204,9 @@ function handlers() {
         return {ok:true,value:true};
       }
       if (typeof provider !== "string" || !Object.hasOwn(official, provider)) throw Error("PROVIDER");
+      const key = provider === "yourmusicWorks" ? "yourmusic" : provider.startsWith("miguLogin") ? "migu" : provider;
+      const failure = await requirePlatform([key], "platform-management", "open", true);
+      if (failure) return failure;
       await shell.openExternal(official[provider]);
       return { ok: true, value: true };
     }),
@@ -2055,6 +2233,10 @@ function handlers() {
         return { ok: true, value };
       }
       if (action === "open" || action === "uploadPage") {
+        if (membershipAccess.required) {
+          const permission = await managedAccountSlots.authorize(accountId, "netease");
+          if (!permission.ok) return permission;
+        }
         const value = await accountBrowsers.open(account,
           action === "open" ? platformAccountLoginUrl("netease") : neteaseUploadUrl, guard);
         guard();
@@ -2071,6 +2253,10 @@ function handlers() {
       if (!selection.success) throw Error("TIANYIN_ACCOUNT_REQUIRED");
       const { accountId } = selection.data;
       const { account, guard } = await tianyinAccountScope(accountId);
+      if (membershipAccess.required && ["open", "writers", "generate"].includes(action)) {
+        const permission = await managedAccountSlots.authorize(accountId, "netease_tianyin");
+        if (!permission.ok) return permission;
+      }
       if (action === "status") {
         const value = await tianyinStatus(await accountBrowsers.readTianyinPage(accountId));
         guard();
@@ -2086,7 +2272,11 @@ function handlers() {
         const prompt = typeof payload.prompt === "string" ? payload.prompt.trim() : "";
         if (!writer) throw Error("TIANYIN_WRITER_REQUIRED");
         if (!prompt) throw Error("TIANYIN_PROMPT_REQUIRED");
-        const value = await accountBrowsers.withTianyinPage(account, guard, page => writeTianyinLyrics(page, { writer, prompt }));
+        const value = await accountBrowsers.withTianyinPage(account, guard, page => writeTianyinLyrics(page, { writer, prompt }, async () => {
+          const denied = await requirePlatform(["netease_tianyin"], "platform-management", "generate");
+          if (denied && !denied.ok) throw Error(denied.error.code);
+          guard();
+        }));
         return { ok: true, value };
       }
       throw Error("TIANYIN_ACTION");
@@ -2097,11 +2287,11 @@ function handlers() {
 async function readMaterialCover(request: Request): Promise<Response> {
       try{
         const url=new URL(request.url),generation=coreGeneration,parts=url.pathname.slice(1).split('/'),uuid=/^[a-f0-9-]{36}$/;
-        if(switching||closing)return new Response('Not found',{status:404});
+        if(switching||closing||(membershipAccess.required&&!await membershipAccess.authorizeWorkspace()))return new Response('Not found',{status:404});
         let result;
         if(url.host==='preview'&&parts.length===2&&parts.every(part=>uuid.test(part))){const sha256=url.searchParams.get('sha256');if(!sha256||!/^[a-f0-9]{64}$/.test(sha256))return new Response('Not found',{status:404});result=await rpc('internal.materials.previewCoverPath',{previewId:parts[0],rowId:parts[1],sha256});}
         else{const materialId=parts[0],revision=Number(url.searchParams.get('revision'));if(url.host!=='cover'||parts.length!==1||!uuid.test(materialId)||!Number.isSafeInteger(revision)||revision<1)return new Response('Not found',{status:404});result=await rpc('internal.materials.coverPath',{materialId,revision});}
-        if(!result.ok||generation!==coreGeneration||switching||closing)return new Response('Not found',{status:404});
+        if(!result.ok||generation!==coreGeneration||switching||closing||!membershipAccess.canUse())return new Response('Not found',{status:404});
         const response=await net.fetch(pathToFileURL(result.value).href);
         if(url.host==='preview'){const bytes=Buffer.from(await response.arrayBuffer());if(createHash('sha256').update(bytes).digest('hex')!==url.searchParams.get('sha256'))return new Response('Changed source',{status:404});return new Response(bytes,{headers:{'Content-Type':response.headers.get('content-type')??'application/octet-stream','Cache-Control':'no-store'}});}
         return response;
@@ -2116,8 +2306,10 @@ async function readMedia(request: Request): Promise<Response> {
     const isCurrent = () => !switching && !closing && generation === coreGeneration && epoch === importEpoch;
     if (!isCurrent() || url.host !== "asset" || !/^[a-f0-9-]{36}$/.test(id))
       return new Response("Not found", { status: 404 });
+    if (membershipAccess.required && !await membershipAccess.authorizeWorkspace())
+      return new Response("Not found", { status: 404 });
     const result = await rpc("internal.locate", { id });
-    if (!result.ok || !isCurrent()) return new Response("Missing asset", { status: 404 });
+    if (!result.ok || !isCurrent() || !membershipAccess.canUse()) return new Response("Missing asset", { status: 404 });
     return await createManagedMediaResponse(request, result.value, isCurrent);
   } catch {
     return new Response("Media unavailable", { status: 404 });
@@ -2167,6 +2359,11 @@ app
       return;
     }
     lease = await acquireWorkspaceLease(root);
+    if (process.platform === "win32" && app.isPackaged && !browserOnly && !offlineAcceptance &&
+        mode === "production" && membershipAccess.required) {
+      const handler = membershipInvitationHandler(root, app.getPath("appData"));
+      if (handler) app.setAsDefaultProtocolClient(membershipInvitationScheme, handler.executable, handler.args);
+    }
     performanceTelemetry.record('main', {kind:'main-startup',name:'workspace-lease',durationMs:performance.now()-startupStartedAt});
     if(!offlineAcceptance)scheduleDiagnosticRetention();
     const coreStartedAt = performance.now();
@@ -2195,14 +2392,17 @@ app
       watchFullDownload: offlineAcceptance ? undefined : (feedUrl, signal, report) =>
         watchNativeAppUpdate({ feedUrl, packagesDirectory, fetch: fetchUpdate }, signal, report),
     });
-    protocol.handle("app", (request) => {
+    protocol.handle("app", async (request) => {
       const url = new URL(request.url);
       const rel = decodeURIComponent(url.pathname);
       const target = path.resolve(__dirname, "ui", "." + rel);
       const allowed = path.resolve(__dirname, "ui");
       if (url.host !== "ui" || !target.startsWith(allowed + path.sep))
         return new Response("Forbidden", { status: 403 });
-      return net.fetch("file:///" + target.replace(/\\/g, "/"));
+      const response = await net.fetch("file:///" + target.replace(/\\/g, "/"));
+      if (!membershipAccess.required || url.pathname !== "/index.html" || !response.ok) return response;
+      return new Response((await response.text()).replace("</head>", '<meta name="rainfall-membership" content="1" /></head>'),
+        { headers: { "Content-Type": "text/html; charset=utf-8" } });
     });
     protocol.handle("material-cover", readMaterialCover);
     protocol.handle("media", readMedia);
@@ -2266,7 +2466,13 @@ app.on("will-quit", () => {
   void lease?.release();
 });
 app.on("second-instance", (_event, commandLine) => {
+  const invitation = membershipInvitationFromArguments(commandLine);
+  if (invitation) membershipAccess.acceptInvitation(invitation);
   if (!lease || !browserHandlers.size || closing) return;
+  if (invitation && browserOnly) {
+    if (!browserNoOpen && !offlineAcceptance) void openBrowserStudio().catch(() => undefined);
+    return;
+  }
   if (commandLine.includes("--rainfall-browser")) {
     if (!offlineAcceptance) void openBrowserStudio().catch(() => undefined);
     return;

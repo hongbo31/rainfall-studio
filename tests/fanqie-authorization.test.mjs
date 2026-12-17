@@ -369,6 +369,41 @@ test('directory trace persists redacted browser and form errors, then detaches',
  assert.equal(entries().at(-1).screenshot,undefined);
 });
 
+test('Fanqie credit confirmation toast stays in the trace while an actual readback failure reaches automation diagnostics',async t=>{
+ const page=await fixture(t);
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'rainfall-fanqie-credit-trace-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const folder=path.join(root,'trace');
+ const trace=new FanqieDirectoryTrace(folder,()=>{},{root}).round(1);
+ const detach=trace.watch(page);
+ t.after(detach);
+ const lyrics='credit:lyricist:confirm',composer='credit:composer:confirm';
+ const addToast=()=>page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div class="arco-message-error">页面报错</div>'));
+ const clearToasts=()=>page.locator('.arco-message-error').evaluateAll(nodes=>nodes.forEach(node=>node.remove()));
+ await trace.trace(lyrics,'begin',page,2);
+ await addToast();
+ await trace.trace('credit:lyricist:selection-readback','begin',page,2);
+ await trace.trace('credit:lyricist:selection-readback','ok',page,2);
+ await trace.trace(lyrics,'ok',page,2);
+ await clearToasts();
+ await trace.trace(composer,'begin',page,3);
+ await addToast();
+ await trace.trace(composer,'error',page,3,Error('FANQIE_AUTHOR_READBACK_REQUIRED'));
+ await clearToasts();
+ await trace.trace('upload:materials','begin',page,3);
+ await addToast();
+ await trace.trace('upload:materials','ok',page,3);
+ const entries=fs.readFileSync(path.join(folder,'trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+ assert.deepEqual(entries.filter(entry=>entry.code==='FANQIE_ARCO_TOAST_ERROR').map(entry=>entry.step),[lyrics,composer,'upload:materials']);
+ assert.ok(entries.find(entry=>entry.step===lyrics&&entry.code==='FANQIE_ARCO_TOAST_ERROR')?.screenshot);
+ const directory=path.join(root,'diagnostics','automation');
+ const failures=fs.readdirSync(directory).filter(name=>name.endsWith('.json'))
+  .map(name=>JSON.parse(fs.readFileSync(path.join(directory,name),'utf8')));
+ assert.deepEqual(failures.map(({code,step})=>code+' '+step).sort(),[
+  'FANQIE_ARCO_TOAST_ERROR upload:materials','FANQIE_AUTHOR_READBACK_REQUIRED '+composer,
+ ]);
+});
+
 test('a verified signing page records its visible errors with a redacted image',async t=>{
  const opener=await fixture(t),signer=await opener.context().newPage();
  await signer.setViewportSize({width:640,height:420});

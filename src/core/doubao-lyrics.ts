@@ -113,6 +113,10 @@ export class DoubaoLyrics {
     return this.repo.settingsByPrefix(activePrefix).map(row => ({ accountId: String(row.accountId), requestId: String(row.requestId),
       mode: row.mode as DoubaoLyricStart["mode"] }));
   }
+  dispatchContext(id: string) {
+    const job = this.repo.maybe("settings", jobKey(id))?.job as Job | undefined;
+    return job && live(job) ? { owner: job.owner } : undefined;
+  }
   recover() {
     for (const row of this.ready()) {
       const job = this.get(row.requestId);

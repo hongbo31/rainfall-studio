@@ -208,6 +208,50 @@ test("Qishui graph schema keeps legacy lyric connections readable", () => {
   assert.equal(PlanWorkflowGraphSchema.safeParse(tianyinGraph).success, true);
 });
 
+test("both center lists read saved AI lyrics to Tianyin to Qishui plans and execution snapshots", t => {
+  const x = fixture(t);
+  const { plan, run } = qishuiFixture(x, true, "vocal");
+  const task = callPublicationTasks(x.studio, "publicationTasks.save", { expectedRevision: null, task: {
+    id: randomUUID(), title: "关联旧计划", execution: { kind: "manual" }, consent: true,
+    steps: [{ kind: "plans", planIds: [plan.id] }],
+  } });
+  const accountId = randomUUID();
+  x.repo.save("accounts", { id: accountId, name: "天音测试账号", provider: "netease_tianyin" });
+  const graph = { nodes: ["lyrics", "tianyin_lyrics", "music:qishui_studio"], edges: [
+    { from: "lyrics", to: "tianyin_lyrics" }, { from: "tianyin_lyrics", to: "music:qishui_studio" },
+  ] };
+  const workflow = { ...plan.workflow, graph, tianyinLyrics: { accountId, writer: "叶峰", prompt: "",
+    promptSource: { kind: "upstream", field: "style" } } };
+  const store = new CenterStore(x.repo);
+  x.repo.save("settings", { id: store.key("plan", plan.id), value: { ...plan, workflow } });
+  x.repo.save("settings", { id: store.key("run", run.id), value: { ...run, snapshot: { ...run.snapshot, workflow } } });
+
+  const page = x.rpc("dashboard", { page: 1, query: "", pageSize: 50 });
+  assert.equal(page.rows[0].latest.id, run.id);
+  assert.deepEqual(page.rows[0].plan.workflow.tianyinLyrics, workflow.tianyinLyrics);
+  const tasks = callPublicationTasks(x.studio, "publicationTasks.page", { page: 1, pageSize: 50 });
+  assert.equal(tasks.tasks[0].task.id, task.id);
+  assert.equal(tasks.plans[0].id, plan.id);
+  assert.equal(x.rpc("preview", { id: plan.id }).summary.routeIssue, undefined);
+  const withPublication = { nodes: [...graph.nodes, "publish:qishui"], edges: [
+    { from: "music:qishui_studio", to: "publish:qishui" }, ...graph.edges,
+  ] };
+  assert.equal(PlanWorkflowGraphSchema.safeParse(withPublication).success, true);
+  assert.equal(PlanWorkflowGraphSchema.safeParse({ ...graph, edges: graph.edges.slice(1) }).success, false);
+});
+
+test("the plan dashboard reads a stored workflow style-template name in an execution snapshot", t => {
+  const x = fixture(t);
+  const plan = x.rpc("save", { plan: x.draft, expectedRevision: null });
+  const run = x.rpc("run", { ...x.startInput(plan), confirmGeneration: true });
+  const workflowSnapshot = { ...run.snapshot.workflowSnapshot, styleTemplateName: "测试风格模板" };
+  const store = new CenterStore(x.repo);
+  x.repo.save("settings", { id: store.key("run", run.id), value: { ...run, snapshot: { ...run.snapshot, workflowSnapshot } } });
+
+  assert.equal(x.rpc("dashboard", { page: 1, query: "", pageSize: 50 }).rows[0].latest.id, run.id);
+  assert.equal(store.get("run", run.id).snapshot.workflowSnapshot.styleTemplateName, "测试风格模板");
+});
+
 for (const source of ["legacy", "engine", "upstream", "custom", "mixed"]) {
   test(`Tianyin resolves ${source} prompt and advances only after its own lyric result`, t => {
     const x = fixture(t, { archive: false });
@@ -236,10 +280,14 @@ for (const source of ["legacy", "engine", "upstream", "custom", "mixed"]) {
       const [{ id }] = x.lyrics.ready();
       tickPlanCenter(x.studio);
       assert.deepEqual(x.lyrics.ready().map(job => job.id), [id]);
-      const draft = x.lyrics.claim(id);
-      recordLyricReply(x.lyrics, draft, { style: "本轮上游返回的曲风" });
-      const naming = x.lyrics.claim(id);
-      recordLyricReply(x.lyrics, naming, { title: "测试歌名甲", alternateTitle: "测试歌名乙" });
+      recordLyricReply(x.lyrics, x.lyrics.claim(id), { style: ["不是字符串"] });
+      tickPlanCenter(x.studio);
+      const [retrying] = new CenterStore(x.repo).stagesForRunItem(run.id, item.id);
+      assert.equal(retrying.reason, "LYRIC_FORMAT_RETRYING");
+      assert.deepEqual(retrying.result.lyricFormatIssue, { reason: "LYRIC_FORMAT_STYLE_REQUIRED", retries: 0 });
+      assert.equal(tianyin.ready().length, 0);
+      recordLyricReply(x.lyrics, x.lyrics.claim(id), { style: "本轮上游返回的曲风" });
+      recordLyricReply(x.lyrics, x.lyrics.claim(id), { title: "测试歌名甲", alternateTitle: "测试歌名乙" });
       tickPlanCenter(x.studio);
     } else assert.equal(x.lyrics.ready().length, 0);
     const [{ requestId }] = tianyin.ready();
@@ -874,7 +922,7 @@ for (const lyrics of ["[主歌]\n晨雾散去，你走过空庭~", ""]) {
     assert.equal(job.input.aiSong.inspiration.includes("【歌词】"), !!lyrics);
     if (lyrics) assert.ok(job.input.aiSong.inspiration.includes(lyrics));
     const [item] = new CenterStore(x.repo).all("item", { field: "runId", values: [run.id] });
-    assert.equal(item.material.lyrics, lyrics || undefined);
+    assert.equal(item.material.lyrics, lyrics || null);
   });
 }
 
@@ -908,7 +956,7 @@ test("Qishui AI writing with lyrics-only bindings requests a new draft if the ly
   const [job] = x.lyrics.ready();
   const draft = x.lyrics.claim(job.id);
   assert.match(draft.messages[0].content, /本次创作类型为带歌词歌曲/u);
-  assert.equal(recordLyricReply(x.lyrics, draft, { style: "柔和的合成器" }).reason, "LYRIC_GENERATION_FORMAT_RETRYING");
+  assert.equal(recordLyricReply(x.lyrics, draft, { style: "柔和的合成器" }).textIssue?.reason, "LYRIC_FORMAT_LYRICS_REQUIRED");
   tickPlanCenter(x.studio);
   assert.deepEqual(action("Jobs"), []);
   const lyrics = "[主歌]\n晨雾散去，你走过空庭~";
@@ -2452,7 +2500,8 @@ test("a task-center format failure holds the lyric stage for three retries and s
     const [stage] = x.center.list().stageAttempts;
     assert.equal(stage.id, original.id);
     assert.equal(stage.state, index < 3 ? "waiting" : "failed");
-    assert.equal(stage.reason, index < 3 ? "LYRIC_GENERATION_FORMAT_RETRYING" : "LYRIC_RESULT_INVALID");
+    assert.equal(stage.reason, index < 3 ? "LYRIC_FORMAT_RETRYING" : "LYRIC_FORMAT_LYRICS_REQUIRED");
+    assert.deepEqual(stage.result.lyricFormatIssue, { reason: "LYRIC_FORMAT_LYRICS_REQUIRED", retries: index });
     assert.deepEqual(planPuleAction(x.studio, "list", {}), []);
   }
   assert.deepEqual(x.lyrics.ready(), []);

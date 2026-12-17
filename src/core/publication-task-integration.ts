@@ -24,6 +24,7 @@ import type { PublicationTaskActivity } from "../shared/publication-tasks";
 import type { PuleStep } from "../shared/pule-browser";
 import { observeDispatch } from "./publication-queue";
 import type { Studio } from "./studio";
+import { membershipPolicyFailure } from "../shared/membership-policy";
 
 function planIncludesPublication(plan: PlanCenterPlan) {
   return workflowPublicationPlatforms(plan.workflow?.graph).length > 0 ||
@@ -353,6 +354,22 @@ function taskService(s: Studio) {
   return { plans, plansByIds, planOption, store, service: new PublicationTaskService(s.repo, {
     trackPlanTimelines: true,
     now: s.now, plans: plansByIds,
+    ...(s.membershipPolicy?.() === undefined ? {} : { permissionForPlans(planIds: readonly string[], linkedRunIds: readonly string[] = []) {
+      const policy = s.membershipPolicy?.();
+      if (policy === undefined) return;
+      const denied = membershipPolicyFailure(policy, "publish");
+      if (denied) return denied;
+      const center = s.planCenterService();
+      for (const plan of store.getMany("plan", planIds)) {
+        const failure = center.publicationPolicyFailure(plan);
+        if (failure) return failure;
+      }
+      for (const run of store.getMany("run", linkedRunIds)) {
+        if (["completed", "failed", "stopped"].includes(run.state)) continue;
+        const failure = center.policyFailure(run.snapshot, run.source);
+        if (failure) return failure;
+      }
+    } }),
     scheduledPlanConflicts(planIds, occurrence) {
       const at = Date.parse(occurrence);
       const candidates = s.repo.publicationTaskPlanConflictCandidates(planIds, at);

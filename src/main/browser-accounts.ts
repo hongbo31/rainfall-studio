@@ -6,7 +6,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import { inspectQishuiSession } from "./qishui-session";
 import { isQishuiStudioPage, markQishuiStudioPage } from "./qishui-browser-window";
 import { dismissPuleStartupPopups, inspectPuleSession, refreshPulePageForExitPrompt, waitForPulePageLoad } from "./pule-session";
-import { puleLoginUrl, puleOrigin, type PuleSessionState } from "../shared/pule-browser";
+import { puleCreateUrl, puleLoginUrl, puleOrigin, type PuleSessionState } from "../shared/pule-browser";
 import {QishuiAiPublishUrlSchema,QishuiStudioJumpUrlSchema,qishuiCreateUrl,qishuiOrigin,qishuiPublishUrl} from '../shared/qishui';
 import { platformAccountLoginUrl, platformPageUrls, sunoCnOrigin } from "../shared/platform-directory";
 import {
@@ -147,7 +147,9 @@ export class PlatformBrowserSessions {
       try { login = await this.puleTaskLogin(scope.accountId); }
       catch (error) {
         const code = error instanceof Error ? error.message : "";
-        if (mode === "background" || !["PULE_LOGIN_REQUIRED", "PULE_LOGIN_SNAPSHOT_PAGE_UNAVAILABLE"].includes(code)) throw error;
+        const canUseVisibleProfile = ["PULE_LOGIN_REQUIRED", "PULE_LOGIN_SNAPSHOT_PAGE_UNAVAILABLE",
+          "PULE_LOGIN_SNAPSHOT_UNVERIFIED"].includes(code);
+        if (mode === "background" || !canUseVisibleProfile) throw error;
         return this.openVisiblePuleProfileTaskWindow(scope.accountId, signal);
       }
       if (!login && mode !== "background") return this.openVisiblePuleProfileTaskWindow(scope.accountId, signal);
@@ -241,7 +243,7 @@ export class PlatformBrowserSessions {
       try {
         if (!canonical) {
           const page = source.pages()[0] ?? await source.newPage();
-          await page.goto(puleOrigin, { waitUntil: "domcontentloaded", timeout: 8_000 }).catch(() => undefined);
+          await page.goto(puleCreateUrl, { waitUntil: "domcontentloaded", timeout: 8_000 }).catch(() => undefined);
         }
         return await capturePuleTaskLogin(source);
       } finally {

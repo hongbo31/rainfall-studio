@@ -7,6 +7,7 @@ import { listApiProfiles } from "./api-profiles";
 import { assertLegacyScheduleEditable } from "./plan-center-ownership";
 import { isLegacyOwned } from "./plan-center/storage";
 import {providerMusicSource} from './provider-plan-text';
+import { MembershipPolicyError, type MembershipPolicyFailure } from "../shared/membership-policy";
 import {
   importedFlowCandidate,
   inboxEvaluationSource,
@@ -84,6 +85,7 @@ type Options = {
     reason?: string;
   } | null;
   publicationMaterials?: (input: Row) => { ready: boolean; reasons: string[] };
+  managedPermission?: (run: Row) => MembershipPolicyFailure | undefined;
 };
 export class ProductionFlowService {
   constructor(
@@ -893,6 +895,7 @@ export class ProductionFlowService {
     const { id } = FlowIdSchema.parse(raw);
     return this.repo.transaction(() => {
       let run = this.get("run", id);
+      if (this.options.managedPermission?.(run)) return { run, task: null };
       if (
         run.state === "blocked" &&
         run.stage === "music" &&
@@ -1369,6 +1372,8 @@ export class ProductionFlowService {
     return this.repo.transaction(() => {
       let run = this.get("run", i.id);
       if (run.revision !== i.expectedRevision) throw Error("REVISION_CONFLICT");
+      const denied = this.options.managedPermission?.(run);
+      if (denied) throw new MembershipPolicyError(denied);
       if (run.state === "unknown") throw Error("OUTCOME_UNKNOWN");
       if (run.state === "dispatching") throw Error("FLOW_TASK_BUSY");
       this.assertPlan(run);

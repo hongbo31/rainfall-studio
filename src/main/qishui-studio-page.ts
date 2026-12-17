@@ -34,6 +34,8 @@ const cards = "[data-library-material-id]";
 const modeControl = (page: Page) => page.getByTestId("create-mode-buttons").filter({ visible: true });
 const authorizationDialog = (page: Page) => page.getByRole("dialog", { name: "歌曲授权确认", exact: true })
   .or(page.locator('[role="dialog"]').filter({ has: page.locator("h5").filter({ hasText: /^歌曲授权确认$/u }) }));
+const inlinePublishButton = (page: Page) => releaseTextAction(page, "确认授权并发布").and(page.locator('button, [role="button"]'));
+const releaseAgreementName = "《汽水音乐合作平台授权协议》";
 const releaseSettingsPanel = (page: Page) => page.locator('[data-step-panel="authInfo"]');
 const releaseSettingsNav = (page: Page) => page.locator('[data-step-nav] button[data-nav-step="authInfo"]')
   .filter({ visible: true });
@@ -1474,7 +1476,7 @@ async function assertTitle(page: Page, title: string) {
   if (!await releaseHasTitle(page, title)) throw Error("QISHUI_RELEASE_SONG_MISMATCH");
 }
 
-async function assertPrefilledSongValid(page: Page, allowMaterialRepair = false) {
+async function assertPrefilledSongValid(page: Page, songType: QishuiStudioSettings["songType"], allowMaterialRepair = false) {
   if (!astraReleaseRoute(page) ||
     !await page.locator('[data-step-nav] button[data-nav-step="songs"][data-status="error"]').count()) return;
   // The site marks the upload step as invalid even when the audio alert is empty
@@ -1483,26 +1485,48 @@ async function assertPrefilledSongValid(page: Page, allowMaterialRepair = false)
     '[data-step-panel="songs"] [data-song] [data-field^="songs."][data-field$=".audios"] [role="alert"]',
   );
   if (await audioAlert.count()) throw Error("QISHUI_RELEASE_PREFILLED_AUDIO_INVALID");
-  if (allowMaterialRepair && await releaseMaterialIssue(page)) return;
+  if (allowMaterialRepair && await releaseMaterialIssue(page, await releaseSkipsLyrics(page, songType))) return;
   throw Error("QISHUI_RELEASE_PREFILLED_SONG_INVALID");
 }
 
 const missingReleaseLyrics = "您上传的音频非纯音乐，请填写歌词";
 const releaseLyricsAlert = (page: Page) => page.getByText(missingReleaseLyrics, { exact: true }).filter({ visible: true });
 const coverField = (page: Page) => page.locator('[data-field="album.cover"]').filter({ visible: true });
-const releaseLyricsField = (page: Page) => page.locator('[data-field^="songs."][data-field$=".lyricText"] textarea')
+const songLyricsInput = (page: Page) => page.locator('[data-field^="songs."][data-field$=".lyricText"] textarea');
+const releaseLyricsField = (page: Page) => songLyricsInput(page)
   .or(page.locator('xpath=//div[text()="歌词"]/..//textarea')).filter({ visible: true });
 const missingCoverAlert = (page: Page) => coverField(page).getByText("请上传专辑封面", { exact: true }).filter({ visible: true });
 
-type ReleaseMaterialIssue = "lyrics-and-cover" | "cover";
-async function releaseMaterialIssue(page: Page): Promise<ReleaseMaterialIssue | undefined> {
-  const missingLyrics = await releaseLyricsAlert(page).count() === 1;
-  if (await missingCoverAlert(page).count() === 1 || missingLyrics && await smartCoverEntry(page).count() === 1)
-    return missingLyrics ? "lyrics-and-cover" : "cover";
+async function releaseSkipsLyrics(page: Page, songType: QishuiStudioSettings["songType"]) {
+  if (songType === "instrumental") return true;
+  // The release form may be collapsed, but its placeholder still describes the detected audio type.
+  const input = songLyricsInput(page);
+  return input.evaluateAll(fields => fields.length === 1 &&
+    /音频识别为纯音乐[，,]\s*可不(?:上传|填写)歌词/u.test(fields[0].getAttribute("placeholder") ?? ""));
+}
+
+type ReleaseMaterialIssue = "lyrics-and-cover" | "lyrics" | "cover";
+async function releaseMaterialIssue(page: Page, skipLyrics: boolean): Promise<ReleaseMaterialIssue | undefined> {
+  const inline = await inlinePublishButton(page).count() === 1;
+  const missingLyrics = !skipLyrics && (await releaseLyricsAlert(page).count() === 1 || inline && await releaseLyricsField(page).evaluateAll(fields => {
+    if (fields.length !== 1) return false;
+    const field = fields[0] as HTMLTextAreaElement;
+    const required = field.required || field.getAttribute("aria-required") === "true" || field.closest("[data-field]")
+      ?.querySelector('[class*="fieldLabel"]')?.textContent?.replace(/\s+/gu, "") === "歌词*";
+    return Boolean(required && !field.disabled && !field.readOnly && !field.value.trim());
+  }));
+  const cover = coverField(page);
+  const missingCover = await missingCoverAlert(page).count() === 1 || inline &&
+    await cover.locator('[data-cover-upload-box]').getByRole("img", { name: "image", exact: true }).filter({ visible: true }).count() === 1 ||
+    !inline && missingLyrics && await smartCoverEntry(page).count() === 1;
+  if (missingLyrics) return missingCover ? "lyrics-and-cover" : "lyrics";
+  if (missingCover) return "cover";
 }
 
 function smartCoverEntry(page: Page) {
-  return coverField(page).locator('xpath=.//span[normalize-space(text())="智能生成封面"]').filter({ visible: true });
+  const field = coverField(page);
+  return field.locator('xpath=.//span[normalize-space(text())="智能生成封面"]')
+    .or(field.getByRole("button", { name: "智能生成封面", exact: true })).filter({ visible: true });
 }
 
 function releaseTextAction(root: Page | Locator, text: string, prefix = false) {
@@ -1558,7 +1582,7 @@ async function repairQishuiReleaseMaterials(page: Page, title: string, issue: Re
   guard: Guard, progress?: ReleaseProgress) {
   const lyricBox = releaseLyricsField(page);
   let text = lyrics?.replace(/\r\n?/gu, "\n") ?? "";
-  if (issue === "lyrics-and-cover") {
+  if (issue !== "cover") {
     if (!text.trim()) throw Error("QISHUI_RELEASE_LYRICS_REQUIRED");
     const lyricUnavailable = "QISHUI_RELEASE_LYRICS_FIELD_UNAVAILABLE";
     progress?.("filling-release-lyrics");
@@ -1566,6 +1590,11 @@ async function repairQishuiReleaseMaterials(page: Page, title: string, issue: Re
     const lyricLimit = Number(await lyricBox.getAttribute("maxlength")) || 10_000;
     if (text.length > lyricLimit) throw Error("QISHUI_RELEASE_LYRICS_TOO_LONG");
     await fillReleaseMaterial(lyricBox, text, guard, lyricUnavailable, "release-lyrics-textarea");
+    if (issue === "lyrics") {
+      guard();
+      await lyricBox.blur({ timeout: readyTimeout });
+      return;
+    }
   } else {
     const existing = await lyricBox.count() === 1 ? await lyricBox.inputValue({ timeout: 2_500 }) : "";
     if (existing.trim()) text = existing;
@@ -1681,45 +1710,49 @@ async function waitForReleaseCoverUpload(page: Page, guard: Guard, oldPreviews: 
 
 const releaseCutoffMessage = "音频结尾有明显截断感，请调整淡出效果后重新上传";
 
-async function readPublishValidation(page: Page) {
+async function readPublishValidation(page: Page, songType: QishuiStudioSettings["songType"]) {
   const visible = async (text: string) => await page.getByText(text, { exact: true }).filter({ visible: true }).count() > 0;
+  const skipLyrics = await releaseSkipsLyrics(page, songType);
   return {
     cutoff: await visible(releaseCutoffMessage),
-    performer: await page.locator("xpath=//div[contains(text(),'请选择表演者')]").filter({ visible: true }).count() > 0,
-    lyricist: await visible("请选择作词"),
+    performer: await visible("请选择表演者") || await page.locator("xpath=//div[contains(text(),'请选择表演者')]").filter({ visible: true }).count() > 0,
+    lyricist: !skipLyrics && await visible("请选择作词"),
     composer: await visible("请选择作曲"),
-    materials: await releaseMaterialIssue(page),
+    materials: await releaseMaterialIssue(page, skipLyrics),
   };
 }
 
-async function selectSelfAsPerformer(page: Page, guard: Guard) {
-  const unchecked = page.locator("xpath=//button[contains(text(),'我是表演者') and @aria-checked='false']")
-    .filter({ visible: true });
-  if (await unchecked.count() !== 1) throw Error("QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE");
-  await click(unchecked, guard, "QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE", readyTimeout, "self-performer-checkbox");
-  await waitFor(guard, async () => {
-    const checked = page.locator("xpath=//button[contains(text(),'我是表演者') and @aria-checked='true']")
-      .filter({ visible: true });
-    return await checked.count() === 1 ? true : undefined;
-  }, readyTimeout, "QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
-}
-
-async function selectSelfAsAuthor(page: Page, label: "我是词作者" | "我是曲作者", guard: Guard) {
+async function selectSelfAsAuthor(page: Page, label: "我是表演者" | "我是词作者" | "我是曲作者", guard: Guard) {
   const checkbox = page.getByRole("checkbox", { name: label, exact: true }).filter({ visible: true });
   if (await checkbox.count() !== 1) throw Error("QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE");
   const checked = async () => await checkbox.getAttribute("aria-checked") === "true";
   if (!await checked()) {
     await click(checkbox, guard, "QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE", readyTimeout,
-      label === "我是词作者" ? "self-lyricist-checkbox" : "self-composer-checkbox");
+      label === "我是表演者" ? "self-performer-checkbox" : label === "我是词作者" ? "self-lyricist-checkbox" : "self-composer-checkbox");
     await waitFor(guard, async () => await checked() ? true : undefined,
       readyTimeout, "QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
   }
 }
 
+async function openIncompleteInlineSongForm(page: Page, guard: Guard) {
+  if (await inlinePublishButton(page).count() !== 1) return;
+  const step = page.locator('[data-step-nav] button[data-nav-step="songs"]:is([data-status="incomplete"], [data-status="error"])');
+  if (!await step.count()) return;
+  const section = page.locator('[data-step-panel="songs"]');
+  const fields = section.locator('[data-field$=".title"] input, [data-field$=".lyricText"] textarea, [data-field="album.cover"]')
+    .filter({ visible: true });
+  if (await fields.count()) return;
+  const toggle = section.locator('button[data-section-toggle="songs"]').filter({ visible: true });
+  const code = "QISHUI_RELEASE_SONG_FORM_UNAVAILABLE";
+  await click(await toggle.count() ? toggle : step.filter({ visible: true }), guard, code, readyTimeout, "release-expand-upload-song");
+  await waitFor(guard, async () => await fields.count() ? true : undefined, readyTimeout, code);
+}
+
 async function submitReleaseAndReadAuthorization(page: Page, title: string, publish: Locator, guard: Guard,
   progress: ReleaseProgress | undefined, retryCanvasOnCutoff: boolean, clipRetries: ReleaseClipRetries,
-  releaseLyrics?: string, materialsRepaired = false) {
+  songType: QishuiStudioSettings["songType"], releaseLyrics?: string, coverRepaired = false) {
   const authorsRetried = new Set<string>();
+  let lyricsRepaired = false;
   let publishClicked = false;
   const planCutoff = retryCanvasOnCutoff ? page.getByText(releaseCutoffMessage, { exact: true })
     .and(page.locator("div")).filter({ visible: true }) : undefined;
@@ -1730,11 +1763,16 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
     }
   };
   const repairMaterials = async (issue: ReleaseMaterialIssue) => {
-    if (materialsRepaired) throw Error("QISHUI_RELEASE_MATERIALS_UNVERIFIED");
-    materialsRepaired = true;
+    const needsLyrics = issue !== "cover";
+    const needsCover = issue !== "lyrics";
+    if (needsLyrics && lyricsRepaired || needsCover && coverRepaired) throw Error("QISHUI_RELEASE_MATERIALS_UNVERIFIED");
+    if (needsLyrics) lyricsRepaired = true;
+    if (needsCover) coverRepaired = true;
     try {
       await repairQishuiReleaseMaterials(page, title, issue, releaseLyrics, guard, progress);
-      await waitForReleaseData(page, title, guard, clipRetries, publish);
+      const inline = await inlinePublishButton(page).count() === 1;
+      if (inline && astraReleaseRoute(page)) await openReleaseSettings(page, regionControl(page), guard);
+      await waitForReleaseData(page, title, guard, clipRetries, inline ? undefined : publish);
       await assertTitle(page, title);
     } finally {
       await checkPlanCutoff();
@@ -1742,12 +1780,25 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
   };
   while (true) {
     await checkPlanCutoff();
-    const current = await readPublishValidation(page);
+    await openIncompleteInlineSongForm(page, guard);
+    const current = await readPublishValidation(page, songType);
     if (current.cutoff) throw Error("QISHUI_RELEASE_AUDIO_CUTOFF");
-    if (current.materials) await repairMaterials(current.materials);
-    if (current.performer) await selectSelfAsPerformer(page, guard);
+    if (current.materials) {
+      await repairMaterials(current.materials);
+      continue;
+    }
+    if (current.performer) await selectSelfAsAuthor(page, "我是表演者", guard);
     if (current.lyricist) await selectSelfAsAuthor(page, "我是词作者", guard);
     if (current.composer) await selectSelfAsAuthor(page, "我是曲作者", guard);
+
+    if (await inlinePublishButton(page).count()) {
+      const authorization = await waitFor(guard, () => readInlineAuthorization(page), readyTimeout, "QISHUI_AUTHORIZATION_UNVERIFIED");
+      await assertTitle(page, title);
+      await assertPrefilledSongValid(page, songType);
+      if (astraReleaseRoute(page)) await openReleaseSettings(page, regionControl(page), guard);
+      progress?.("waiting-authorization");
+      return authorization.terms;
+    }
 
     const point = await waitForReleaseButton(page, publish, guard, "QISHUI_RELEASE_PUBLISH_UNAVAILABLE");
     await assertTitle(page, title);
@@ -1763,9 +1814,9 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
       await checkReleaseWorkInfo(page, guard);
       await checkPlanCutoff();
       if (performance.now() - clickedAt < 3_000) return;
-      const terms = await readTerms(page);
+      const terms = (await readInlineAuthorization(page))?.terms ?? await readTerms(page);
       if (terms) return { kind: "authorization" as const, terms };
-      const validation = await readPublishValidation(page);
+      const validation = await readPublishValidation(page, songType);
       if (validation.cutoff) await checkPlanCutoff();
       if (validation.cutoff || validation.performer || validation.lyricist || validation.composer || validation.materials)
         return { kind: "validation" as const, validation };
@@ -1777,7 +1828,7 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
       continue;
     }
     const roles = [
-      ...(result.validation.performer ? [["performer", () => selectSelfAsPerformer(page, guard)] as const] : []),
+      ...(result.validation.performer ? [["performer", () => selectSelfAsAuthor(page, "我是表演者", guard)] as const] : []),
       ...(result.validation.lyricist ? [["lyricist", () => selectSelfAsAuthor(page, "我是词作者", guard)] as const] : []),
       ...(result.validation.composer ? [["composer", () => selectSelfAsAuthor(page, "我是曲作者", guard)] as const] : []),
     ];
@@ -1789,12 +1840,33 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
   }
 }
 
+async function readInlineAuthorization(page: Page) {
+  const accept = inlinePublishButton(page);
+  const count = await accept.count();
+  if (count > 1) throw Error("QISHUI_RELEASE_PAGE_AMBIGUOUS");
+  if (count !== 1) return;
+  const consentLabel = "我已阅读并同意";
+  let footer = accept;
+  for (let level = 0; level < 4; level++) {
+    footer = footer.locator("..");
+    if (await footer.evaluateAll(nodes => nodes.some(node => node.matches("body, html")))) return;
+    const consent = footer.getByRole("checkbox", { name: consentLabel, exact: true }).filter({ visible: true });
+    const agreement = footer.getByText(releaseAgreementName, { exact: true }).filter({ visible: true });
+    if (await consent.count() > 1 || await agreement.count() > 1) throw Error("QISHUI_RELEASE_PAGE_AMBIGUOUS");
+    if (await consent.count() !== 1 || await agreement.count() !== 1) continue;
+    const control = footer.locator(".douyin-music-checkbox").filter({
+      has: page.getByRole("checkbox", { name: consentLabel, exact: true }),
+    }).locator(".douyin-music-checkbox-inner-display").filter({ visible: true });
+    return { accept, consent, control, terms: `请在官网窗口查看${releaseAgreementName}全文。` };
+  }
+}
+
 async function readTerms(page: Page) {
   const dialog = authorizationDialog(page).filter({ visible: true });
   if (await dialog.count() !== 1) return;
   const heading = dialog.locator("h5").filter({ hasText: /^歌曲授权确认$/u, visible: true });
   if (await heading.count() !== 1) return;
-  const link = dialog.getByText("《汽水音乐合作平台授权协议》", { exact: true }).filter({ visible: true });
+  const link = dialog.getByText(releaseAgreementName, { exact: true }).filter({ visible: true });
   if (await link.count() !== 1) return;
   const terms = await dialog.locator("#douyin-music-modal-body").filter({ visible: true })
     .evaluateAll(nodes => nodes.length === 1 ? (nodes[0] as HTMLElement).innerText.trim() : undefined);
@@ -1826,18 +1898,25 @@ async function waitForReleaseData(page: Page, title: string, guard: Guard, clipR
   // The failure label sits directly below the failed card in the clip wrapper.
   const failedClip = matchingClip.and(clipFailure.locator('xpath=../..').locator('[data-variant="filled"]'));
   const retry = failedClip.getByRole("button").filter({ has: page.getByRole("img", { name: "refresh", exact: true }), visible: true });
-  // The prefilled full track can stay collapsed. Both cards replace their
-  // progress indicator with the play icon when the media is ready.
-  const playIcon = ".CB0O9 > svg.yT8Of";
+  // The prefilled track can stay collapsed. Match component names and roles independently of CSS build hashes.
+  const playControl = ':is([class*="playIconArea-"], .CB0O9) > :is(svg[class*="playStatusIcon-"], svg.yT8Of), ' +
+    'button[aria-label="播放"], [role="button"][aria-label="播放"]';
+  const loadedFull = fullAudio.filter({ has: page.getByText("完整版", { exact: true }) })
+    .filter({ has: page.getByRole("img", { name: "scissors_stroked", exact: true, includeHidden: true }) });
+  const loadedClip = matchingClip.filter({ has: page.getByText(/^[（(]?剪辑版[）)]?$/u) });
   const audioSections = fullAudio.or(clips);
-  const audioLoading = audioSections.locator('.CB0O9 > .D91e_, .if_yu, [aria-busy="true"], [role="progressbar"]')
+  const audioLoading = audioSections.locator(':is([class*="playIconArea-"], .CB0O9) > .D91e_, .if_yu, ' +
+    '[class*="uploadProgress-"], [aria-busy="true"], [data-loading="true"], [role="progressbar"]')
     .or(audioSections.and(page.locator('[aria-busy="true"]')));
   const loading = page.locator('.douyin-music-spin:not(.douyin-music-spin-hidden), ' +
     '[data-step-panel="authInfo"][aria-busy="true"], [data-settings-card="clips"][aria-busy="true"], [data-clips-slot][aria-busy="true"]')
     .filter({ visible: true });
   let previousRetry: ElementHandle | undefined;
+  let readinessChecks = 0;
+  let pendingReason = "release-audio-loading";
   try {
     await waitFor(guard, async () => {
+      await checkReleaseWorkInfo(page, guard);
       await dismissReleaseNotice(page, guard);
       const retryCount = await retry.count();
       const retryEnabled = retryCount === 1 && await retry.isEnabled();
@@ -1846,6 +1925,7 @@ async function waitForReleaseData(page: Page, title: string, guard: Guard, clipR
         previousRetry = undefined;
       }
       if (await failedClip.count()) {
+        readinessChecks = 0;
         const retryError = "QISHUI_RELEASE_CLIP_RETRY_UNAVAILABLE";
         if (retryCount > 1) throw Error(retryError);
         if (!retryEnabled) return;
@@ -1863,15 +1943,29 @@ async function waitForReleaseData(page: Page, title: string, guard: Guard, clipR
           }));
         return;
       }
-      if (await loading.count() || !await matchingClip.count()) return;
-      if (astra && (await fullAudio.locator(playIcon).count() !== 1 || !await matchingClip.locator(playIcon).count() ||
-        await audioLoading.count())) return;
+      const fullReady = await fullAudio.count() === 1 &&
+        (await fullAudio.locator(playControl).count() === 1 || await loadedFull.count() === 1);
+      const clipReady = await matchingClip.count() > 0 && (!astra ||
+        await matchingClip.locator(playControl).count() > 0 || await loadedClip.count() > 0);
+      const loadingAudio = await loading.count() > 0 || astra && await audioLoading.count() > 0;
+      if (loadingAudio || !clipReady || astra && !fullReady) {
+        pendingReason = loadingAudio ? "release-audio-loading" : !clipReady ? "release-clip-unverified" : "release-full-audio-unverified";
+        readinessChecks = 0;
+        return;
+      }
+      if (astra && ++readinessChecks < 2) return;
       if (!publish) return true;
+      pendingReason = "release-publish-button-not-ready";
       if (await publish.count() !== 1) return;
       const readyState = await publish.getAttribute("data-ready");
       if ((astra || readyState !== null) && readyState !== "true") return;
       if (await publish.isEnabled()) return true;
     }, qishuiReleaseDataTimeoutMs, "QISHUI_RELEASE_DATA_TIMEOUT");
+  } catch (error) {
+    if (error instanceof Error && error.message === "QISHUI_RELEASE_DATA_TIMEOUT") {
+      await recordBrowserStep("wait", "error", "release-data-state", { target: pendingReason, code: error.message });
+    }
+    throw error;
   } finally {
     await previousRetry?.dispose().catch(() => undefined);
   }
@@ -1900,8 +1994,11 @@ export async function prepareQishuiAuthorization(page: Page, title: string, sett
   progress?.("waiting-release-data");
   await waitForReleaseData(page, title, guard, clipRetries);
   await assertTitle(page, title);
-  if ((await readPublishValidation(page)).cutoff) throw Error("QISHUI_RELEASE_AUDIO_CUTOFF");
-  await assertPrefilledSongValid(page, true);
+  const { songType } = settings;
+  if ((await readPublishValidation(page, songType)).cutoff) throw Error("QISHUI_RELEASE_AUDIO_CUTOFF");
+  if (await page.locator('[data-nav-step="songs"][data-status="error"]').count()) await openIncompleteInlineSongForm(page, guard);
+  await assertPrefilledSongValid(page, songType, true);
+  if (astraReleaseRoute(page)) await openReleaseSettings(page, range, guard);
   await ready(range, guard, "QISHUI_RELEASE_PAGE_UNVERIFIED");
   progress?.("filling-release");
   await dismissBookmarkReminder(page, guard);
@@ -1925,22 +2022,28 @@ export async function prepareQishuiAuthorization(page: Page, title: string, sett
     }
   }
 
-  await waitForReleaseData(page, title, guard, clipRetries, await releaseMaterialIssue(page) ? undefined : publish);
+  const inline = await waitFor(guard, async () => {
+    await checkReleaseWorkInfo(page, guard);
+    if (await inlinePublishButton(page).count()) return true;
+    if (await publish.count()) return false;
+  }, readyTimeout, "QISHUI_RELEASE_PUBLISH_UNAVAILABLE");
+  const repairNeeded = !inline && await releaseMaterialIssue(page, await releaseSkipsLyrics(page, songType));
+  await waitForReleaseData(page, title, guard, clipRetries, inline || repairNeeded ? undefined : publish);
   await assertReleaseOptions(page, settings);
   await assertTitle(page, title);
-  await assertPrefilledSongValid(page, true);
+  await assertPrefilledSongValid(page, songType, true);
   const timeoutReason = "QISHUI_AUTHORIZATION_DIALOG_TIMEOUT";
   try {
     return await submitReleaseAndReadAuthorization(page, title, publish, guard, progress, retryCanvasOnCutoff, clipRetries,
-      releaseLyrics, coverStarted);
+      songType, releaseLyrics, coverStarted);
   } catch (error) {
     if (error instanceof Error && error.message === timeoutReason) {
       guard();
-      const terms = await readTerms(page);
+      const terms = (await readInlineAuthorization(page))?.terms ?? await readTerms(page);
       if (terms) return terms;
       // A pending publish can temporarily mark the audio invalid while the
       // site prepares authorization. Diagnose the final state on timeout.
-      if (!await authorizationDialog(page).isVisible()) await assertPrefilledSongValid(page);
+      if (!await authorizationDialog(page).isVisible()) await assertPrefilledSongValid(page, songType);
     }
     throw error;
   }
@@ -1950,33 +2053,49 @@ export async function authorizeQishuiRelease(page: Page, title: string, terms: s
   check: Guard, dispatched: () => void | Promise<void>) {
   const guard = () => {
     check();
-    if (!qishuiPage(page)) throw Error("QISHUI_RELEASE_PAGE_UNVERIFIED");
+    if (!completePublishRoute(page)) throw Error("QISHUI_RELEASE_PAGE_UNVERIFIED");
   };
+  guard();
   const dialog = authorizationDialog(page);
+  const inline = await readInlineAuthorization(page);
   const verify = async () => {
     guard();
     await assertTitle(page, title);
     await assertReleaseOptions(page, settings);
-    if (await readTerms(page) !== terms)
+    if (inline) {
+      await checkReleaseWorkInfo(page, guard);
+      await assertPrefilledSongValid(page, settings.songType);
+      const validation = await readPublishValidation(page, settings.songType);
+      if (validation.cutoff) throw Error("QISHUI_RELEASE_AUDIO_CUTOFF");
+      if (validation.materials) throw Error("QISHUI_RELEASE_MATERIALS_UNVERIFIED");
+      if (validation.performer || validation.lyricist || validation.composer) throw Error("QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
+    }
+    const currentTerms = inline ? (await readInlineAuthorization(page))?.terms : await readTerms(page);
+    if (currentTerms !== terms)
       throw Error("QISHUI_AUTHORIZATION_CHANGED");
   };
   await verify();
   const consentLabel = /我已阅读并理解/u;
-  const consent = dialog.getByRole("checkbox", { name: consentLabel });
+  const consent = inline?.consent ?? dialog.getByRole("checkbox", { name: consentLabel });
   await ready(consent, guard, "QISHUI_AUTHORIZATION_UNVERIFIED");
   if (!await consent.isChecked()) {
-    const box = dialog.locator(".douyin-music-checkbox")
+    const box = inline?.control ?? dialog.locator(".douyin-music-checkbox")
       .filter({ has: page.getByRole("checkbox", { name: consentLabel }) })
       .locator(".douyin-music-checkbox-inner-display").filter({ visible: true });
-    const control = await box.count() ? box : dialog.getByText(consentLabel).filter({ visible: true });
+    const control = await box.count() ? box : inline ? consent : dialog.getByText(consentLabel).filter({ visible: true });
     await click(control, guard, "QISHUI_AUTHORIZATION_UNVERIFIED", readyTimeout, "authorize-consent-checkbox");
     await waitFor(guard, async () => await consent.isChecked() ? true : undefined,
       readyTimeout, "QISHUI_AUTHORIZATION_UNVERIFIED");
   }
-  const accept = await ready(releaseTextAction(dialog, "同意授权"), guard, "QISHUI_AUTHORIZATION_UNVERIFIED");
-  await verify();
+  const accept = await ready(inline?.accept ?? releaseTextAction(dialog, "同意授权"), guard, "QISHUI_AUTHORIZATION_UNVERIFIED");
+  const verifyChecked = async () => {
+    await verify();
+    if (!await consent.isChecked() || !await accept.isEnabled()) throw Error("QISHUI_AUTHORIZATION_UNVERIFIED");
+    guard();
+  };
+  await verifyChecked();
   await dispatched();
-  await verify();
+  await verifyChecked();
   await traceBrowserOperation("click", "authorize-submit", "authorize-submit-button", readyTimeout,
     () => accept.click({ timeout: readyTimeout }));
   await waitFor(() => {

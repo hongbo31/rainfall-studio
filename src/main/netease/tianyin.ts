@@ -215,7 +215,7 @@ function tianyinCardTime(stamp: string) {
   return Date.UTC(year, month - 1, day, hour - 8, minute, second);
 }
 
-export async function writeTianyinLyrics(page: Page, input: { writer: string; prompt: string }) {
+export async function writeTianyinLyrics(page: Page, input: { writer: string; prompt: string }, beforeSubmit?: () => Promise<void>) {
   await gotoHome(page);
   if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED");
 
@@ -272,8 +272,9 @@ export async function writeTianyinLyrics(page: Page, input: { writer: string; pr
   const before = await readTianyinResult(page, input.prompt);
   const cardKey = (card: { title: string; at: string }) => JSON.stringify([card.title, card.at]);
   const previousCards = new Set(before.cards.map(cardKey));
-  const submittedAt = Math.floor(Date.now() / 1000) * 1000;
   await generate.waitFor({ state: "visible", timeout: 10_000 });
+  await beforeSubmit?.();
+  const submittedAt = Math.floor(Date.now() / 1000) * 1000;
   await generate.click({ timeout: 8000 });
   try {
     await page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href), { waitUntil: "load", timeout: 45_000 });

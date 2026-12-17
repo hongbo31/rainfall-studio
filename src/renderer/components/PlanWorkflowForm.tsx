@@ -35,6 +35,8 @@ import { names, useStudio, useStudioRequest } from "../context";
 import { usePlanWorkflowArtists } from "../use-plan-workflow-artists";
 import { useCenterQuery } from "../use-center-query";
 import { usePublicationPlatforms } from "../use-publication-platforms";
+import { workflowNodePlatformKey } from "../../shared/membership-policy";
+import { membershipPolicyIssue, policyUnavailable, readMembershipPolicy } from "../membership-policy-view";
 import FanqieBatchFields, { type FanqieBatchDraft } from "./FanqieBatchFields";
 import MiguPlanDirectoryFields from "./MiguPlanDirectoryFields";
 import { miguCreationFields, miguErrorText, MiguTemplateSelect, useMiguTemplates } from "./MiguTemplateSelection";
@@ -295,13 +297,14 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
   </>;
 }
 
-function ProfileSelect({ label, value, profiles, fallback, matching, onChange }: {
+function ProfileSelect({ label, value, profiles, fallback, matching, onChange, blocked }: {
   label: string; value: string; profiles: ApiProfile[]; fallback?: ApiProfile; matching: boolean; onChange: (id: string) => void;
+  blocked: (provider: string) => boolean;
 }) {
   return <label>{label}<select value={value} onChange={event => onChange(event.target.value)}>
-    <option value="">{matching ? "匹配配置" : "配置中心默认"}{fallback ? ` · ${profileLabel(fallback)}` : ""}</option>
+    <option value="" disabled={!!fallback && blocked(fallback.providerId)}>{matching ? "匹配配置" : "配置中心默认"}{fallback ? ` · ${profileLabel(fallback)}` : ""}</option>
     {value && !profiles.some(profile => profile.id === value) && <option value={value}>原配置不可用</option>}
-    {profiles.map(profile => <option key={profile.id} value={profile.id}>{profileLabel(profile)}</option>)}
+    {profiles.map(profile => <option key={profile.id} value={profile.id} disabled={blocked(profile.providerId)}>{profileLabel(profile)}</option>)}
   </select></label>;
 }
 
@@ -312,7 +315,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   onClose: () => void;
   onSave: (plan: PlanCenterPlanInput) => void;
 }) {
-  const { data, go } = useStudio();
+  const { data, go, membershipPolicy, notify } = useStudio();
   const call = useStudioRequest();
   const publicationPlatforms = usePublicationPlatforms();
   const [title, setTitle] = useState(initial?.title ?? "");
@@ -441,6 +444,19 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const tianyinUpstream = tianyinLyricUpstream(workflow);
   const tianyinAccountId = tianyinOptions.accountId ?? (tianyinAccounts.length === 1 ? tianyinAccounts[0].id : undefined);
   const catalog = directory?.nodes ?? workflowNodesCatalog;
+  const platformBlocked = (key: string) => !!membershipPolicyIssue(membershipPolicy, "platforms", key);
+  const canvasCatalog = membershipPolicy?.required ? catalog.map(node => {
+    const issue = membershipPolicyIssue(membershipPolicy, "platforms", workflowNodePlatformKey(node.id));
+    return issue ? { ...node, available: false, reason: issue } : node;
+  }) : catalog;
+  const authorizeAdd = membershipPolicy?.required ? async (id: string) => {
+    const access = await readMembershipPolicy().catch(() => undefined);
+    const issue = access
+      ? membershipPolicyIssue(access, "modules", "plans") ?? membershipPolicyIssue(access, "platforms", workflowNodePlatformKey(id))
+      : policyUnavailable;
+    if (issue) notify(issue);
+    return !issue;
+  } : undefined;
   const qishuiUpstreamOutputs = musicUpstreamOutputs(workflow, qishuiStudioNode, catalog);
   const qishuiUpstreamOutputKeys = new Set(qishuiUpstreamOutputs.map(output => output.key));
   const profiles = directory?.profiles ?? initialProfiles;
@@ -792,6 +808,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     const fallback = defaultFor(role, available);
     return <ProfileSelect label={label} value={profileOverrides[role]} profiles={available} fallback={fallback}
       matching={!!fallback && fallback.id !== defaults[role]}
+      blocked={platformBlocked}
       onChange={id => setProfileOverrides({ ...profileOverrides, [role]: id })}
     />;
   };
@@ -950,7 +967,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     }}>
     <option value="">未指定</option>
     {publicationPlatforms.filter(({ id }) => !qishuiSetup || ["qishui", "migu", "fanqie"].includes(id))
-      .map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+      .map(({ id, label }) => <option key={id} value={id} disabled={platformBlocked(id)}>{label}</option>)}
   </select></label>;
   const qishuiPublicationAccountField = <label>发布账号<select aria-label="妙响发布账号" required value={qishuiPublicationAccountId} onChange={event => {
     const accountId = event.target.value;
@@ -1075,7 +1092,8 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
           <button type="button" onClick={() => setMode("musician")}>{miguCreation ? "改用风格模板" : "改用" + artistLabel}</button>
         </fieldset>}
         </>}
-        <PlanWorkflowCanvas value={workflow} catalog={catalog} selectedNode={selectedNodeId} onSelect={selectNode} onChange={changeWorkflow} />
+        <PlanWorkflowCanvas value={workflow} catalog={canvasCatalog} selectedNode={selectedNodeId}
+          onSelect={selectNode} onChange={changeWorkflow} authorizeAdd={authorizeAdd} />
         {selectedNode && <fieldset ref={nodeSettings} className="plan-workflow-node-settings">
           <legend>{selectedNode.label}节点配置</legend>
           {qishuiSetup && (selectedNode.kind === "lyrics" || selectedNode.kind === "text") &&
@@ -1313,7 +1331,8 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
                   expectedRevision: profile.revision, providerId: imageProviderId, modelId: qishuiImageModelId ?? imageApiModels(imageProviderId)[0]?.id ?? "" } }));
               }}>
                 <option value="">选择配置渠道</option>
-                {qishuiImageProfiles.map(profile => <option key={profile.id} value={profile.id}>{profile.label}</option>)}
+                {qishuiImageProfiles.map(profile => <option key={profile.id} value={profile.id}
+                  disabled={platformBlocked(profile.providerId)}>{profile.label}</option>)}
               </select></label>
               <label>封面图像模型<select aria-label="妙响封面图像模型" value={qishuiImageModelId ?? ""} onChange={event => {
                 if (!qishuiImageProfile || !imageProviderId) return;

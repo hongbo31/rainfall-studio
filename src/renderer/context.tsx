@@ -4,6 +4,7 @@ import HelpHint from "./components/HelpHint";
 import type { PublishSelection } from "../shared/platform-config";
 import { workVersionCover, workVersionTitle, type WorkVersionSlot } from "../shared/work-versions";
 import { workRecordingSinger } from "../shared/local-artist";
+import type { MembershipPolicyAccess } from "./membership-policy-view";
 export type Data = Record<string, any>;
 export type StudioCallOptions = {
   refreshSnapshot?: boolean | "background";
@@ -12,6 +13,7 @@ export type StudioCallOptions = {
 export interface StudioContext {
   data: Data;
   runtime: Data;
+  membershipPolicy?: MembershipPolicyAccess;
   call: (method: string, input?: any, options?: StudioCallOptions) => Promise<any>;
   refresh: () => Promise<void>;
   notify: (text: string) => void;

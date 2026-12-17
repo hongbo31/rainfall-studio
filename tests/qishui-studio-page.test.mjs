@@ -2253,7 +2253,7 @@ for (const confirmCover of [false, true]) test(`汽水使用上游歌词补填�
   const { page, settings, guard } = await setup(t, studio, () => astraWithMissingLyricsAndCover(title, confirmCover));
   await page.goto(origin + "/console/complete-publish-astra?issuedId=123");
   const lyrics = "线断余尘，等旧梦醒来\n窗沿听见雨落又停\n原歌词应完整保留";
-  assert.equal(await prepareQishuiAuthorization(page, title, { ...settings, region: "global" },
+  assert.equal(await prepareQishuiAuthorization(page, title, { ...settings, songType: "vocal", region: "global" },
     guard, undefined, false, lyrics.replaceAll("\n", "\r\n")), "本次授权条款");
   const state = await page.locator("body").evaluate(node => ({ ...node.dataset }));
   assert.equal(state.lyrics, lyrics);
@@ -2335,7 +2335,7 @@ test("汽水填写歌词后封面入口重排时仍只触发智能封面", { tim
   await page.goto(origin + "/console/complete-publish-astra?issuedId=126");
   const pickers = [];
   page.on("filechooser", picker => pickers.push(picker));
-  assert.equal(await prepareQishuiAuthorization(page, title, { ...settings, region: "global" },
+  assert.equal(await prepareQishuiAuthorization(page, title, { ...settings, songType: "vocal", region: "global" },
     guard, undefined, false, lyrics), "本次授权条款");
   const body = await page.locator("body").evaluate(node => ({ ...node.dataset }));
   assert.equal(body.lyricsBlurred, "yes");
@@ -2350,7 +2350,7 @@ test("汽水保留缺少上游歌词的发布表单并报告原因", { timeout: 
   const title = "线断余尘";
   const { page, settings, guard } = await setup(t, studio, () => astraWithMissingLyricsAndCover(title, false));
   await page.goto(origin + "/console/complete-publish-astra?issuedId=124");
-  await assert.rejects(prepareQishuiAuthorization(page, title, { ...settings, region: "global" }, guard),
+  await assert.rejects(prepareQishuiAuthorization(page, title, { ...settings, songType: "vocal", region: "global" }, guard),
     /QISHUI_RELEASE_LYRICS_REQUIRED/u);
   assert.equal(await page.locator("body").getAttribute("data-publish-attempts"), "1");
   assert.equal(await page.locator("body").getAttribute("data-notice"), null);
@@ -2526,6 +2526,163 @@ test("汽水忽略发布后的临时音频标记，等授权弹窗和条款就�
   assert.equal(await page.locator("body").getAttribute("data-submissions"), "1");
   assert.equal(await page.locator("body").getAttribute("data-link-opened"), null);
 });
+
+const inlineAstraRelease = title => astraRelease(title).split('<button data-action="submit"')[0] + `
+  <div>
+    <button type="button" data-action="submit" aria-disabled="true" disabled onclick="submitRelease()"><span>确认授权并发布</span></button>
+    <div>
+      <span class="douyin-music-checkbox"><span class="douyin-music-checkbox-inner">
+        <input type="checkbox" aria-checked="false" aria-labelledby="inline-consent-label" style="opacity:0">
+        <span class="douyin-music-checkbox-inner-display" onclick="checkConsent()">□</span>
+      </span><span id="inline-consent-label">我已阅读并同意</span></span>
+      <button type="button" onclick="document.body.dataset.linkOpened='1'">《汽水音乐合作平台授权协议》</button>
+    </div>
+  </div>
+  <div id="review" hidden>已完成作品上传，审核中...</div>
+  <script>
+    const events = [];
+    function checkConsent() {
+      const input = document.querySelector('[type="checkbox"]');
+      input.checked = !input.checked;
+      input.setAttribute('aria-checked', String(input.checked));
+      events.push('checkbox');
+      document.body.dataset.events = JSON.stringify(events);
+      setTimeout(() => {
+        const submit = document.querySelector('[data-action="submit"]');
+        submit.disabled = !input.checked;
+        submit.setAttribute('aria-disabled', String(submit.disabled));
+      }, 350);
+    }
+    function submitRelease() {
+      if (!document.querySelector('[type="checkbox"]').checked) return;
+      events.push('submit');
+      document.body.dataset.events = JSON.stringify(events);
+      document.querySelector('#review').hidden = false;
+    }
+  </script>`;
+
+test("汽水页内授权先勾选协议，等待按钮启用后仅提交一次", async t => {
+  const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
+  const title = "本次候选";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  assert.match(terms, /汽水音乐合作平台授权协议/u);
+  const checkbox = page.getByRole("checkbox", { name: "我已阅读并同意", exact: true });
+  const button = page.getByRole("button", { name: "确认授权并发布", exact: true });
+  const events = async () => JSON.parse(await page.locator("body").getAttribute("data-events") ?? "[]");
+  assert.deepEqual(await events(), []);
+  assert.equal(await checkbox.isChecked(), false);
+  assert.equal(await button.isEnabled(), false);
+  let dispatches = 0;
+  await authorizeQishuiRelease(page, title, terms, settings, guard, async () => {
+    dispatches++;
+    assert.deepEqual(await events(), ["checkbox"]);
+    assert.equal(await checkbox.isChecked(), true);
+    assert.equal(await button.isEnabled(), true);
+  });
+  assert.equal(dispatches, 1);
+  assert.deepEqual(await events(), ["checkbox", "submit"]);
+  assert.equal(await page.locator("body").getAttribute("data-link-opened"), null);
+});
+
+test("汽水页内授权勾选被官网重置后阻止提交", async t => {
+  const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
+  const title = "本次候选";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  await assert.rejects(authorizeQishuiRelease(page, title, terms, settings, guard, async () => {
+    await page.getByRole("checkbox", { name: "我已阅读并同意", exact: true }).evaluate(input => {
+      input.checked = false;
+    });
+  }), /QISHUI_AUTHORIZATION_UNVERIFIED/u);
+  assert.equal(await page.locator("#review").isVisible(), false);
+});
+
+function collapsedInlineRelease(title, renamedControls = false) {
+  return inlineAstraRelease(title)
+    .replace('data-nav-step="songs" data-status="complete"', 'data-nav-step="songs" data-status="incomplete"')
+    .replace('  <div>\n    <button type="button" data-action="submit" aria-disabled',
+      '  <footer><div>\n    <button type="button" data-test-submit aria-disabled')
+    .replace('const submit = document.querySelector(\'[data-action="submit"]\');', 'const submit = document.querySelector("[data-test-submit]");')
+    .replace('<span>确认授权并发布</span></button>', '<span>确认授权并发布</span></button></div><div>')
+    .replace('<div id="review" hidden>', '</footer><div id="review" hidden>')
+    .replaceAll('class="CB0O9"><svg class="yT8Of"', renamedControls ? 'class="wave-a"><svg class="icon-b"' :
+      'class="playIconArea-CB0O9o"><svg class="playStatusIcon-yT8Of4"')
+    .replace('<span data-popupid="full-title">' + title + '</span>',
+      '<span data-popupid="full-title">' + title + '</span><span>完整版</span><span role="img" aria-label="scissors_stroked"></span>')
+    .replace('<span>(剪辑版)</span>', '<span>（剪辑版）</span>')
+    .replace('<div data-field="songs.0.title">歌曲标题<input maxlength="200" value="' + title + '"></div>',
+      '<div data-field="songs.0.title">歌曲标题<input maxlength="200" value="' + title + '"></div>' +
+      '<div data-field="songs.0.lyricText"><div class="fieldLabel-test">歌词<span>*</span></div><textarea maxlength="10000"></textarea></div>' +
+      '<div data-field="album.cover"><div data-cover-upload-box><span role="img" aria-label="image">□</span>' +
+      '<span data-action="ai-cover" role="button" onclick="openCover()">智能生成封面</span></div></div>') + `
+    <script>
+      function openCover() {
+        const editor = document.createElement("div");
+        editor.innerHTML = '<div><h5>描述封面内容</h5><textarea></textarea><button>一键生成封面</button></div>';
+        document.body.append(editor);
+        editor.querySelector("button").onclick = () => {
+          editor.innerHTML = '<button>使用封面</button>';
+          editor.querySelector("button").onclick = () => {
+            editor.remove();
+            document.querySelector('[data-action="ai-cover"]').closest('[data-field]').innerHTML = '<img alt="封面" src="data:image/svg+xml,' + encodeURIComponent(
+              '<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1440"><rect width="1440" height="1440" fill="blue"/></svg>') + '">';
+            document.querySelector('[data-nav-step="songs"]').dataset.status = "complete";
+          };
+        };
+      }
+    </script>`;
+}
+
+for (const renamed of [false, true]) test(`汽水按当前音频控件打开折叠必填项并识别页内授权（${renamed ? "无图标类名" : "附件样式类名"}）`,
+  { timeout: 25_000 }, async t => {
+    const { page, settings, guard } = await setup(t, studio, title => collapsedInlineRelease(title, renamed));
+    const title = "验收候选";
+    const lyrics = "第一句测试歌词\n第二句测试歌词";
+    await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+    const vocalSettings = { ...settings, songType: "vocal" };
+    const terms = await prepareQishuiAuthorization(page, title, vocalSettings, guard, undefined, false, lyrics);
+    assert.match(terms, /汽水音乐合作平台授权协议/u);
+    assert.equal(await page.locator('[data-field="songs.0.lyricText"] textarea').inputValue(), lyrics);
+    assert.equal(await page.locator('[data-field="album.cover"] img').isVisible(), true);
+    assert.equal(await page.getByRole("checkbox", { name: "我已阅读并同意" }).isChecked(), false);
+    assert.equal(await page.locator("#review").isVisible(), false);
+    let dispatches = 0;
+    await authorizeQishuiRelease(page, title, terms, vocalSettings, guard, () => { dispatches++; });
+    assert.equal(dispatches, 1);
+    assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+  });
+
+test("汽水新版折叠上传页缺少必填歌词时提示并保留表单", { timeout: 18_000 }, async t => {
+  const { page, settings, guard } = await setup(t, studio, collapsedInlineRelease);
+  const title = "验收候选";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  await assert.rejects(prepareQishuiAuthorization(page, title, { ...settings, songType: "vocal" }, guard),
+    /QISHUI_RELEASE_LYRICS_REQUIRED/u);
+  assert.equal(await page.locator('[data-field="album.cover"] [data-action="ai-cover"]').isVisible(), true);
+  assert.equal(await page.getByRole("checkbox", { name: "我已阅读并同意" }).isChecked(), false);
+});
+
+for (const officialInstrumental of [false, true]) test(
+  `汽水按${officialInstrumental ? "官网音频识别" : "计划纯音乐配置"}跳过歌词校验并补封面`, { timeout: 25_000 }, async t => {
+    const { page, settings, guard } = await setup(t, studio, title => collapsedInlineRelease(title)
+      .replace('<textarea maxlength="10000"></textarea>',
+        `<textarea maxlength="10000"${officialInstrumental ? ' placeholder="当前音频识别为纯音乐，可不上传歌词"' : ""}></textarea>
+         <div>您上传的音频非纯音乐，请填写歌词</div><div>请选择作词</div>`));
+    const title = "晨林舒息";
+    const releaseSettings = { ...settings, songType: officialInstrumental ? "vocal" : "instrumental" };
+    await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+    const terms = await prepareQishuiAuthorization(page, title, releaseSettings, guard);
+    assert.match(terms, /汽水音乐合作平台授权协议/u);
+    assert.equal(await page.locator('[data-field="album.cover"] img').isVisible(), true);
+    assert.equal(await page.getByRole("checkbox", { name: "我已阅读并同意" }).isChecked(), false);
+    assert.equal(await page.locator("#review").isVisible(), false);
+    let dispatches = 0;
+    await authorizeQishuiRelease(page, title, terms, releaseSettings, guard, () => { dispatches++; });
+    assert.equal(dispatches, 1);
+    assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+    assert.equal(await page.locator('[data-field="songs.0.lyricText"] textarea').inputValue(), "");
+  });
 
 for (const [noticeTiming, label] of [
   ["initial", "打开页面即出现上新提示"],

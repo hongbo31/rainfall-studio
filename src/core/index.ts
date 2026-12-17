@@ -71,6 +71,8 @@ import {createMediaAssetLookup} from './media-asset-lookup';
 import {isLyricFileMethod} from './lyrics';
 import {executeTmeAiSubmission,executeTmeSubmissionFileAction,inspectTmeAiSubmissionWorkAsync,isTmeSubmissionFileAction} from './tme-ai-submission-integration';
 import {createAccountIdentityBridge} from './account-identity-channel';
+import { MembershipPolicyError, membershipPolicyFailure, type MembershipPolicySnapshot } from "../shared/membership-policy";
+import { membershipAccountAction } from "./membership-accounts";
 export { Studio };
 export { resolveQuickPublish } from '../shared/quick-publish';
 export {stageLiveMusic,liveMusicContext,materializeLiveMusic};
@@ -178,6 +180,9 @@ export async function importLegacy(s: Studio, file: string) {
 const port = (process as any).parentPort;
 if (!startFanqieDownloadWorker() && port) {
   port.postMessage({kind:'core-module-loaded'});
+  const membershipGated = process.argv.includes("--rainfall-membership-gated");
+  let membershipAccessUntil = 0;
+  let membershipPolicy: MembershipPolicySnapshot | null = null;
   const networkPending=new Map<string,{resolve:(value:any)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
   const receivedMusicErrors=new Set<string>([generatedAudioSizeError,'PULE_DOWNLOAD_TIMEOUT','PULE_WAV_TRANSFER_FAILED','DOWNLOAD_URL_REJECTED','DOWNLOAD_REJECTED']);
   const network = (action: 'submit'|'query'|'download', operationId: string, audio?: {url:string;downloadId:string}) => new Promise<any>((resolve, reject) => {
@@ -260,6 +265,7 @@ if (!startFanqieDownloadWorker() && port) {
     process.argv[2],
     process.argv[3] === "simulation" ? "simulation" : "production",
     {musicAdapter:liveAdapter,accountIdentityAdapter:identityBridge.adapter,
+      ...(membershipGated ? { membershipPolicy: () => membershipAccessUntil > performance.now() ? membershipPolicy : null } : {}),
       onLyricWorkReady:()=>port.postMessage({kind:'lyric-work-ready'}),
       onDoubaoWorkChanged:()=>port.postMessage({kind:'doubao-work-changed'}),
       onTianyinWorkChanged:()=>port.postMessage({kind:'tianyin-work-changed'}),
@@ -388,9 +394,17 @@ if (!startFanqieDownloadWorker() && port) {
     if(method.startsWith('internal.providerText.')){
       if(studio.mode!=='production')throw Error('PRODUCTION_REQUIRED');
       const action=method.slice('internal.providerText.'.length),service=studio.providerTextService();
-      if(action==='list')return service.list();
-      if(action==='context')return service.context(input.id);
-      if(action==='claim')return service.claim(input);
+      const denied=(job:{runId:string})=>studio.planCenterService().policyFailureForOwner({runId:job.runId});
+      if(action==='list')return studio.membershipPolicy()===undefined?service.list():service.list().filter(job=>job.state!=='ready'||!denied(job));
+      if(action==='context'){
+        const context=service.context(input.id),failure=denied(context.job);
+        return failure?{...context,dispatchAllowed:false,dispatchReason:failure.code}:context;
+      }
+      if(action==='claim'){
+        const failure=denied(service.context(input.id).job);
+        if(failure)throw new MembershipPolicyError(failure);
+        return service.claim(input);
+      }
       if(action==='record')return service.record(input);
       if(action==='note')return service.note(input);
       if(action==='stop')return service.stop(input.ownerKey);
@@ -399,13 +413,24 @@ if (!startFanqieDownloadWorker() && port) {
     if (method.startsWith("doubaoLyrics.") || method.startsWith("internal.doubaoLyrics.")) {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
       const doubaoLyrics = studio.doubaoLyricsService();
+      const platform = ["doubao_web"];
+      const allowed=(id:string)=>{
+        const context=doubaoLyrics.dispatchContext(id);
+        return !!context && !(context.owner ? studio.planCenterService().policyFailureForOwner(context.owner)
+          : membershipPolicyFailure(studio.membershipPolicy(),"lyric-writing",platform));
+      };
       switch (method) {
-        case "doubaoLyrics.start": return doubaoLyrics.start(input);
-        case "doubaoLyrics.startReviewed": return doubaoLyrics.startReviewed(input);
+        case "doubaoLyrics.start":
+        case "doubaoLyrics.startReviewed": {
+          const denied=membershipPolicyFailure(studio.membershipPolicy(),"lyric-writing",platform);
+          if(denied)throw new MembershipPolicyError(denied);
+          return method==="doubaoLyrics.start"?doubaoLyrics.start(input):doubaoLyrics.startReviewed(input);
+        }
         case "doubaoLyrics.status": return doubaoLyrics.status(doubaoLyricSchemas["doubaoLyrics.status"].parse(input));
         case "doubaoLyrics.stop": return doubaoLyrics.stop(doubaoLyricSchemas["doubaoLyrics.stop"].parse(input));
         case "internal.doubaoLyrics.ready": return doubaoLyrics.ready();
-        case "internal.doubaoLyrics.next": return doubaoLyrics.next(input.requestId);
+        case "internal.doubaoLyrics.canDispatch": return allowed(input.requestId);
+        case "internal.doubaoLyrics.next": return allowed(input.requestId)?doubaoLyrics.next(input.requestId):null;
         case "internal.doubaoLyrics.answer": return doubaoLyrics.answer(input.requestId, input.reply, input.turnId);
         case "internal.doubaoLyrics.fail": return doubaoLyrics.fail(input.requestId, input.reason, input.turnId);
         default: throw Error("METHOD_NOT_ALLOWED");
@@ -414,11 +439,17 @@ if (!startFanqieDownloadWorker() && port) {
     if (method.startsWith("tianyinLyrics.") || method.startsWith("internal.tianyinLyrics.")) {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
       const tianyinLyrics = studio.tianyinLyricsService();
+      const allowed=(id:string)=>{
+        const context=tianyinLyrics.dispatchContext(id);
+        return !!context && !(context.owner ? studio.planCenterService().policyFailureForOwner(context.owner)
+          : membershipPolicyFailure(studio.membershipPolicy(),"lyric-writing",["netease_tianyin"]));
+      };
       switch (method) {
         case "tianyinLyrics.status": return tianyinLyrics.status({ requestId: typeof input?.requestId === "string" ? input.requestId : undefined });
         case "tianyinLyrics.stop": return tianyinLyrics.stop(String(input?.requestId ?? ""));
         case "internal.tianyinLyrics.ready": return tianyinLyrics.ready();
-        case "internal.tianyinLyrics.next": return tianyinLyrics.next(String(input?.requestId ?? ""));
+        case "internal.tianyinLyrics.canDispatch": return allowed(String(input?.requestId ?? ""));
+        case "internal.tianyinLyrics.next": return allowed(String(input?.requestId ?? ""))?tianyinLyrics.next(String(input?.requestId ?? "")):null;
         case "internal.tianyinLyrics.answer": return tianyinLyrics.answer(String(input?.requestId ?? ""), String(input?.lyrics ?? ""), String(input?.turnId ?? ""), String(input?.title ?? ""));
         case "internal.tianyinLyrics.fail": return tianyinLyrics.fail(String(input?.requestId ?? ""), String(input?.reason ?? "TIANYIN_BROWSER_ACTION_FAILED"),
           typeof input?.turnId === "string" ? input.turnId : undefined);
@@ -428,10 +459,22 @@ if (!startFanqieDownloadWorker() && port) {
     if (method.startsWith("internal.lyricWriting.")) {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
       const service = studio.lyricWritingService();
+      const denied=(id:string)=>{
+        if(studio.membershipPolicy()===undefined)return;
+        const attemptId=studio.repo.maybe("lyricJobs",id)?.planAttemptId;
+        return typeof attemptId==="string"?studio.planCenterService().policyFailureForOwner({attemptId}):undefined;
+      };
       switch (method.slice("internal.lyricWriting.".length)) {
-        case "list": return service.ready();
-        case "claim": return { request: service.claim(input.id) };
-        case "context": return service.context(input.id);
+        case "list": return studio.membershipPolicy()===undefined?service.ready():service.ready().filter(job=>!denied(job.id));
+        case "claim": {
+          const failure=denied(input.id);
+          if(failure)throw new MembershipPolicyError(failure);
+          return { request: service.claim(input.id) };
+        }
+        case "context": {
+          const context=service.context(input.id),failure=denied(input.id);
+          return failure?{...context,dispatchAllowed:false,dispatchReason:failure.code}:context;
+        }
         case "record": return service.record(input);
         case "note": return service.note(input.id, input.reason);
         default: throw Error("METHOD_NOT_ALLOWED");
@@ -650,6 +693,9 @@ if (!startFanqieDownloadWorker() && port) {
         mood: artist.defaults?.mood,
       } satisfies PuleScope;
     }
+    if (method.startsWith("internal.membershipAccount.")) {
+      return membershipAccountAction(studio, method.slice("internal.membershipAccount.".length), input);
+    }
     if (method === "internal.accountSession.get") {
       const { accountId,artistId } = AccountWorkWindowSchema.parse(input);
       const account = studio.repo.maybe("accounts", accountId);
@@ -747,6 +793,13 @@ if (!startFanqieDownloadWorker() && port) {
     return studio.call(method, input);
   };
   port.on("message", ({ data }: any) => {
+    if (data?.kind === "membership-access") {
+      if (membershipGated) {
+        membershipAccessUntil = data.allowed === true ? performance.now() + 2 * coreTickIntervalMs : 0;
+        membershipPolicy = data.allowed === true ? data.policy ?? null : null;
+      }
+      return;
+    }
     const traceId=typeof data?.traceId==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(data.traceId)?data.traceId:undefined;
     if(data?.kind==='account-identity-result'||data?.kind==='account-identity-invalidated'){identityBridge.accept(data);return;}
     if(['directoryTasks.pause','directoryTasks.stop','directoryTasks.save','internal.directoryTasks.configureDirectory','internal.pauseAutomation','internal.close'].includes(data.method))studio.directoryTasks().interrupt();
@@ -821,6 +874,7 @@ if (!startFanqieDownloadWorker() && port) {
               message:
                 lyricSetupSqliteKind
                   ? `本地作词任务初始化失败（SQLite ${lyricSetupSqliteKind}）；本次文本 API 请求未发送。`
+                  : e instanceof MembershipPolicyError ? e.failure.message
                   : downloadArchiveErrors[code] ?? miguErrors[code] ?? "操作未完成：" +
                     code +
                     "。请检查输入、文件、授权范围或所需步骤。",
@@ -913,7 +967,8 @@ if (!startFanqieDownloadWorker() && port) {
     }
   });
   setInterval(() => {
-    void queue.tick(() => studio.withPerformanceTrace(undefined,'tick',()=>studio.closing || pendingWorkspaceRestore ? undefined :
+    void queue.tick(() => studio.withPerformanceTrace(undefined,'tick',()=>studio.closing || pendingWorkspaceRestore ||
+      (membershipGated && membershipAccessUntil <= performance.now()) ? undefined :
       studio.tick(step => queue.enqueue(step, 'planCenter.archiveCheckpoint'), startCoverInboxScan, startInboxScan)), 'studio.tick').catch((error:any) => {
       const code=typeof error?.code==='string'&&/^[A-Z0-9_]+$/.test(error.code)?error.code:
         typeof error?.message==='string'&&/^[A-Z0-9_]+$/.test(error.message)?error.message:'UNEXPECTED_ERROR';

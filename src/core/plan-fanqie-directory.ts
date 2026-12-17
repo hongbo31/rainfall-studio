@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { MembershipPolicyError } from "../shared/membership-policy";
 import { fanqieDirectoryPreferencesSchema } from "../shared/fanqie-downloads";
 import type { PlanCenterRun, PlanWorkflowPublicationTarget } from "../shared/plan-center";
 import { localPublicationPlatform } from "../shared/plan-workflow-graph";
@@ -226,6 +227,7 @@ export function planFanqieDirectoryAction(studio: Studio, action: string, input:
   if (action === "list") {
     z.strictObject({}).parse(input);
     return store.all("run").filter(run => ["running", "waiting"].includes(run.state) && !run.stopRequested &&
+      !studio.planCenterService().policyFailure(run.snapshot, run.source) &&
       run.snapshot.authorization.publish && localPublicationPlatform(run.snapshot.workflow?.graph) === "fanqie").map(run => ({
         id: run.id, state: run.state, reconcile: shouldReconcileDirectoryRetry(studio.root, run),
         target: run.snapshot.workflow!.publications![0], prepareContract: run.prepareContract,
@@ -274,6 +276,8 @@ export function planFanqieDirectoryAction(studio: Studio, action: string, input:
     return store.put("run", { ...run, state, reason, reasonDetail, updatedAt: studio.now().toISOString() });
   }
   if (run.stopRequested || !live.includes(run.state)) throw Error("STOP_REQUESTED");
+  const denied = studio.planCenterService().policyFailure(run.snapshot, run.source);
+  if (denied) throw new MembershipPolicyError(denied);
   const issue = planWorkflowPublicationIssue(studio.repo, run.snapshot);
   if (issue) throw Error(issue);
   if (action === "current" && run.state !== "blocked") return { id: run.id };

@@ -81,6 +81,10 @@ export class TianyinLyrics {
   ready() {
     return this.repo.settingsByPrefix(activePrefix).map(row => ({ requestId: String(row.requestId) }));
   }
+  dispatchContext(id: string) {
+    const job = this.status({ requestId: id });
+    return job && live(job) ? { owner: job.owner } : undefined;
+  }
 
   private requireAccount(accountId: string | undefined, allowLegacy: boolean) {
     const account = accountId && this.repo.maybe("accounts", accountId);

@@ -2,7 +2,7 @@ import { tianyinNeedsUpstream } from "../shared/plan-workflow-fields";
 import { randomUUID } from "node:crypto";
 import { CreationTaskDraftSchema } from "../shared/generation-config";
 import { artistProfileSchema, artistSongType, secondSingerSchema } from "../shared/local-artist";
-import { bestLyricVersion, canResumeLyricResponse, lyricCurrentVersion, lyricGenerationFormatRetrying, lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
+import { bestLyricVersion, canResumeLyricResponse, lyricFormatDetail, lyricGenerationFormatRetrying, lyricCurrentVersion, lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
 import { accountSupportsTarget } from "../shared/platform-accounts";
 import type { MiguCreationSnapshot, MiguTemplate } from "../shared/migu";
 import { publicationWorkflowHandler, workflowNodesCatalog } from "../shared/platform-directory";
@@ -364,7 +364,8 @@ export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: s
     if (music) mappedMusicDraft(plan, music.inputs, material, music.creationMode !== "text");
     return material;
   }
-  const job = repo.maybe("lyricJobs", jobId) as (LyricJob & { planAttemptId?: string; duplicateVersionIds?: string[] }) | undefined;
+  const job = repo.maybe("lyricJobs", jobId) as (LyricJob & { planAttemptId?: string; duplicateVersionIds?: string[];
+    compositionKind?: ReturnType<typeof workflowLyricComposition> }) | undefined;
   const migu = plan.workflowSnapshot?.miguCreation;
   const qishui = plan.workflow?.qishuiStudioSnapshot;
   if (!job || job.planAttemptId !== attemptId || job.state !== "complete" || job.songType !== plan.songType ||
@@ -377,7 +378,7 @@ export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: s
     throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
   const hasLyrics = typeof version.lyrics === "string" && !!version.lyrics.trim();
   if (job.pipelineVersion === 1) {
-    const composition = workflowLyricComposition(plan.songType, plan.workflow);
+    const composition = job.compositionKind ?? workflowLyricComposition(plan.songType, plan.workflow);
     const review = job.draft?.review;
     const scored = review && typeof review.analysis === "string" &&
       Number.isInteger(review.score) && review.score >= 0 && review.score <= 100;
@@ -403,7 +404,7 @@ export function verifiedPlanLyrics(repo: Repository, attemptId: string, jobId: s
   // Validate mapped values while recording the lyric result, before a music attempt can be claimed.
   const music = workflowBrowserMusic(plan.workflow);
   if (music) mappedMusicDraft(plan, music.inputs, material, music.creationMode !== "text");
-  return material;
+  return { ...material, lyrics: material.lyrics ?? null };
 }
 
 const puleDraftSchema = z.strictObject(puleSongFields);
@@ -469,6 +470,7 @@ export function workflowCreationDraft(run: PlanCenterRun, item: PlanCenterItem, 
 }
 
 function lyricProgress(job: LyricJob) {
+  if (lyricFormatDetail(job.textIssue)) return "LYRIC_FORMAT_RETRYING";
   if (job.titleRepairPending) return "LYRIC_TITLE_REPAIRING";
   if (job.reason === lyricGenerationFormatRetrying) return lyricGenerationFormatRetrying;
   if (job.phase === "score") return "LYRIC_OPTIMIZING_AND_SCORING";
@@ -479,6 +481,7 @@ function lyricProgress(job: LyricJob) {
 function lyricStageResult(job: LyricJob) {
   return {
     ...(job.pipelineVersion === 1 ? { lyricPipelineVersion: 1, lyricPhase: job.phase,
+      lyricFormatIssue: lyricFormatDetail(job.textIssue),
       ...(job.draft?.review ? { hasLyricReview: true } : {}) } : {}),
     ...(job.referenceTitles?.length || job.blueprint?.tracks.length ? { hasLyricBlueprint: true } : {}),
   };

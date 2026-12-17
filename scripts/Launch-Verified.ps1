@@ -1,7 +1,8 @@
-param([switch]$ValidateOnly)
+param([switch]$ValidateOnly,[string]$InviteUrl)
 if($PSVersionTable.PSVersion.Major -ne 7){throw 'PowerShell 7 required'}
 $ErrorActionPreference='Stop'
 try {
+if($InviteUrl -and $InviteUrl -notmatch '\Arainfall-studio://invite/[A-Za-z0-9]{8}/?\z'){throw 'INVITATION_LINK_INVALID'}
 $manifest=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'verified-desktop.json') -Raw -Encoding utf8|ConvertFrom-Json
 if($manifest.format -ne 1 -or $manifest.validation -ne 'accepted' -or $manifest.sourceCommit -notmatch '^[a-f0-9]{40}$'){throw 'VERIFIED_DELIVERY_REQUIRED'}
 foreach($name in @('executable','dataRoot','packageRoot')){if(-not [IO.Path]::IsPathRooted($manifest.$name)){throw 'ABSOLUTE_PATH_REQUIRED'}}
@@ -21,7 +22,9 @@ function Start-VerifiedClient([switch]$ActivationOnly){
  try{
   $env:RAINFALL_DATA_ROOT=$manifest.dataRoot;$env:RAINFALL_MODE='production';Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
   $windowStyle=if($ActivationOnly){'Hidden'}else{'Normal'}
-  Start-Process -FilePath $manifest.executable -WorkingDirectory $manifest.packageRoot -WindowStyle $windowStyle -PassThru
+  $launchArguments=@{}
+  if($InviteUrl){$launchArguments.ArgumentList=$InviteUrl}
+  Start-Process -FilePath $manifest.executable -WorkingDirectory $manifest.packageRoot -WindowStyle $windowStyle -PassThru @launchArguments
  }finally{$env:RAINFALL_DATA_ROOT=$beforeRoot;$env:RAINFALL_MODE=$beforeMode;$env:ELECTRON_RUN_AS_NODE=$beforeNode}
 }
 $main=@(Get-Process -Name RainfallStudioCandidate,RainfallStudio -ErrorAction SilentlyContinue|Where-Object {$_.MainWindowHandle -ne 0})
@@ -42,9 +45,10 @@ if($existing){
 using System;using System.Runtime.InteropServices;public static class VerifiedRainfallWindow{[DllImport("user32.dll")]public static extern bool ShowWindowAsync(IntPtr window,int command);[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr window);}
 '@
  $window=$existing.MainWindowHandle
+ if($InviteUrl){$null=Start-VerifiedClient -ActivationOnly}
  if($window -eq [IntPtr]::Zero){
   # Electron's single-instance event can reveal a hidden window even when its handle is unavailable.
-  $null=Start-VerifiedClient -ActivationOnly
+  if(-not $InviteUrl){$null=Start-VerifiedClient -ActivationOnly}
   $until=[DateTime]::UtcNow.AddSeconds(8)
   do{
    Start-Sleep -Milliseconds 200

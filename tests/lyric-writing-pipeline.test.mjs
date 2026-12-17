@@ -10,6 +10,7 @@ const { outputFiles } = await build({
     "export { Repository } from './src/core/database';",
     "export { LyricWritingService } from './src/core/lyric-writing';",
     "export { readLyricGeneration } from './src/core/lyric-pipeline';",
+    "export { workflowLyricComposition } from './src/shared/plan-workflow-fields';",
     "export { LyricReferenceHistory } from './src/core/lyric-reference-history';",
   ].join("\n"), resolveDir: process.cwd() },
   bundle: true, platform: "node", packages: "external", format: "cjs", write: false,
@@ -18,7 +19,7 @@ const compiled = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
   compiled, compiled.exports, createRequire(import.meta.url), process.cwd(),
 );
-const { Repository, LyricWritingService, LyricReferenceHistory, readLyricGeneration } = compiled.exports;
+const { Repository, LyricWritingService, LyricReferenceHistory, readLyricGeneration, workflowLyricComposition } = compiled.exports;
 const style = "中阮、骨笛 | 慢板叙事";
 const referenceHeading = "借鉴蓝本需要排除的歌名：";
 const titleHeading = "需要排除的歌名：";
@@ -100,25 +101,27 @@ test("作词格式不完整最多重试三次，第四次合格后才生成两�
   const f = setup(t, "无需参考任何蓝本。");
   const input = f.input();
   f.service.start(input);
-  const replies = [{ 歌词: initial }, { 风格描述: style }, { 风格描述: " ", 歌词: initial }];
-  const issues = ["LYRIC_DRAFT_STYLE_MISSING", "LYRIC_DRAFT_LYRICS_MISSING", "LYRIC_DRAFT_STYLE_MISSING"];
+  const replies = [{ 歌词: initial }, { 风格描述: null }, { 风格描述: " " }];
   const operations = [];
   for (const [index, reply] of replies.entries()) {
     const request = f.service.claim(input.id);
     operations.push(request.operationId);
     const waiting = f.record(request, reply);
     assert.equal(waiting.state, "ready");
-    assert.equal(waiting.reason, "LYRIC_GENERATION_FORMAT_RETRYING");
+    assert.equal(waiting.textIssue?.reason, "LYRIC_FORMAT_STYLE_REQUIRED");
+    assert.equal(waiting.textIssue?.retries, index);
     assert.equal(waiting.phase, "generate");
     assert.deepEqual(waiting.versions, []);
-    assert.equal(waiting.requestLogs.at(-1).reason, issues[index]);
+    assert.equal(waiting.requestLogs.at(-1).reason, "LYRIC_FORMAT_STYLE_REQUIRED");
   }
   const restored = new LyricWritingService(f.repo, f.clock);
   const fourth = restored.claim(input.id);
   operations.push(fourth.operationId);
   assert.equal(new Set(operations).size, 4);
   assert.match(fourth.messages[1].content, /缺少有效的风格描述[\s\S]*最外层直接填写 "style"/u);
-  assert.equal(f.record(fourth, { 风格描述: style, 歌词: initial }, {}, restored).phase, "score");
+  const accepted = f.record(fourth, { 风格描述: style }, {}, restored);
+  assert.equal(accepted.phase, "score");
+  assert.equal(accepted.draft.lyrics, initial);
   assert.equal(f.record(restored.claim(input.id), { analysis: "保留", lyrics: optimized, score: 95 }, {}, restored).phase, "title");
   const incomplete = f.record(restored.claim(input.id), { 歌名1: "骨笛过山" }, {}, restored);
   assert.equal(incomplete.phase, "title");
@@ -279,7 +282,62 @@ test("无词回复兼容缺省类型和占位，带词回复仍必须提供有�
   assert.deepEqual(readLyricGeneration(JSON.stringify({ kind: "vocal", style }), "auto").draft, { style });
 });
 
-test("并行生成时事务复核蓝本，重复回复重做初稿并发送最新窗口", t => {
+test("固定草稿契约补齐缺失歌词并保留已校验风格", t => {
+  const f = setup(t, "无需使用任何蓝本。请写带词歌曲。");
+  const {id} = f.input();
+  f.service.start(f.input({ id }));
+  const first = f.service.claim(id);
+  assert.match(first.messages[0].content, /"lyrics"\s*:/);
+  const rejected = f.record(first, { style, lyrics: null });
+  assert.equal(rejected.state, "ready");
+  assert.equal(rejected.textIssue?.reason, "LYRIC_FORMAT_LYRICS_REQUIRED");
+  const next = new LyricWritingService(f.repo, f.clock).claim(id);
+  assert.equal(next.phase, "generate");
+  assert.ok(next.messages[1].content.includes(style));
+  const recovered = f.record(next, { lyrics: initial });
+  assert.equal(recovered.phase, "score");
+  assert.deepEqual(recovered.draft, { style, lyrics: initial, language: undefined });
+});
+
+test("草稿格式错误首次请求后只追加三次，并保留明确失败字段", t => {
+  const f = setup(t, "无需使用任何蓝本。");
+  const input = f.input();
+  f.service.start(input);
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const result = f.record(f.service.claim(input.id), { style: ["中阮"], lyrics: initial });
+    assert.equal(result.state, attempt < 4 ? "ready" : "blocked");
+    assert.equal(result.textIssue?.reason, "LYRIC_FORMAT_STYLE_REQUIRED");
+    assert.equal(result.textIssue?.retries, attempt - 1);
+  }
+  assert.equal(f.service.read(input.id).reason, "LYRIC_FORMAT_STYLE_REQUIRED");
+});
+
+test("缺少歌名二时保留草稿和歌名一，仅补名并兼容中文字段", t => {
+  const f = setup(t, "无需使用任何蓝本。");
+  const input = f.input({ mode: "inspiration", artistId: null, templateId: f.engine.slice(9) });
+  f.service.start(input);
+  f.record(f.service.claim(input.id), { style, lyrics: null });
+  const partial = f.record(f.service.claim(input.id), { 歌名一: "檐下雨" });
+  assert.equal(partial.textIssue?.reason, "LYRIC_FORMAT_TITLE_B_REQUIRED");
+  const repair = f.service.claim(input.id);
+  assert.equal(repair.phase, "title");
+  assert.match(repair.messages[1].content, /檐下雨/u);
+  const done = f.record(repair, { 歌名二: "纸灯微亮" });
+  assert.equal(done.state, "complete");
+  assert.equal(done.versions[0].title, "檐下雨");
+  assert.equal(done.versions[0].style, style);
+});
+
+test("妙响按字段关联区分仅风格、仅歌词和混合灵感", () => {
+  const mode = (inspiration, songType = "vocal") => workflowLyricComposition(songType,
+    { qishuiStudio: { writingMode: "ai", aiInputs: { inspiration } } });
+  assert.equal(mode(["style"]), "inspiration");
+  assert.equal(mode(["lyrics"]), "vocal");
+  assert.equal(mode(["style", "lyrics"]), "auto");
+  assert.equal(mode(["style", "lyrics"], "instrumental"), "instrumental");
+});
+
+test("并行生成时记录重复蓝本，保留有效初稿并更新后续窗口", t => {
   const f = setup(t);
   const a = f.input(), b = f.input();
   f.service.start(a);
@@ -288,12 +346,12 @@ test("并行生成时事务复核蓝本，重复回复重做初稿并发送最�
   assert.deepEqual(exclusions(second, referenceHeading), []);
   f.record(first, { lyrics: initial, style, referenceTitles: ["Ａ曲"] });
   const duplicate = f.record(second, { lyrics: optimized, style, referenceTitles: ["A 曲"] });
-  assert.equal(duplicate.phase, "generate");
-  assert.equal(duplicate.draft, undefined);
-  const replacement = f.service.claim(b.id);
-  assert.deepEqual(exclusions(replacement, referenceHeading), ["Ａ曲"]);
-  f.record(replacement, { lyrics: optimized, style, referenceTitles: ["其他蓝本"] });
-  assert.deepEqual(f.history.recent(f.engine), ["Ａ曲", "其他蓝本"]);
+  assert.equal(duplicate.phase, "score");
+  assert.equal(duplicate.draft.lyrics, optimized);
+  assert.deepEqual(duplicate.referenceIssue, { kind: "recent", titles: ["A 曲"] });
+  const following = f.input();
+  f.service.start(following);
+  assert.deepEqual(exclusions(f.service.claim(following.id), referenceHeading), ["A 曲"]);
 });
 
 test("第501次创作收到前500首蓝本，入账后第一个才释放", t => {
@@ -364,29 +422,22 @@ test("命名排除最近500首的两个歌名，且不会覆盖并行任务刚�
   assert.equal(done.versions[0].alternateTitle, "画梦成笺");
 });
 
-test("三次重新作词仍取不到有效歌名时保留最后一稿，并可手动补名", t => {
+test("不合格式的歌名补跑三次后保留原稿，并可手动补名", t => {
   const f = setup(t, "直接原创。");
   const start = f.input({ mode: "inspiration", artistId: null });
   f.service.start(start);
-  let service = f.service;
-  for (let round = 0; round <= 3; round++) {
-    const request = service.claim(start.id);
-    assert.equal(request.phase, "generate");
-    assert.equal(request.revisionId, null);
-    f.record(request, { style: `${style} ${round}` }, {}, service);
-    for (const title of ["COM1", "夜".repeat(41), "《🎵！？》"]) {
-      const naming = service.claim(start.id);
-      assert.equal(naming.phase, "title");
-      const result = f.record(naming, { title, alternateTitle: "灯火长夜" }, {}, service);
-      assert.equal(result.versions.length, 0);
-    }
-    service = new LyricWritingService(f.repo, f.clock);
+  f.record(f.service.claim(start.id), { style });
+  for (const title of ["COM1", "夜".repeat(41), "《🎵！？》", ""]) {
+    const naming = f.service.claim(start.id);
+    assert.equal(naming.phase, "title");
+    assert.equal(f.record(naming, { title, alternateTitle: "灯火长夜" }).versions.length, 0);
   }
+  const service = new LyricWritingService(f.repo, f.clock);
   const blocked = service.read(start.id);
-  assert.equal(blocked.reason, "LYRIC_TITLE_DUPLICATE_EXHAUSTED");
+  assert.equal(blocked.reason, "LYRIC_FORMAT_TITLE_A_REQUIRED");
   assert.equal(blocked.state, "blocked");
-  assert.equal(blocked.draft.style, `${style} 3`);
-  assert.equal(blocked.requestLogs.filter(log => log.phase === "generate").length, 4);
+  assert.equal(blocked.draft.style, style);
+  assert.equal(blocked.requestLogs.filter(log => log.phase === "generate").length, 1);
   assert.deepEqual(service.ready(), []);
   const resumed = service.retryTitle({ id: start.id, consent: true });
   assert.equal(resumed.state, "ready");

@@ -3,6 +3,13 @@ import { platformTargets, type PlatformTarget } from "./platform-config";
 
 export const accountProviders = [...platformTargets, "miaoxiang", "tme", "suno", "suno_cn", "yourmusic", "doubao_web", "netease_tianyin"] as const;
 export const AccountProviderSchema = z.enum(accountProviders);
+export const PlatformAccountSaveSchema = z.object({
+  id: z.uuid().optional(),
+  requestId: z.uuid().optional(),
+  provider: AccountProviderSchema,
+  name: z.string().trim().min(1).max(100),
+  dailyLimit: z.number().int().min(0).max(10000),
+});
 export const PlatformAccountIdSchema = z.strictObject({ accountId: z.uuid() });
 export const AccountWorkWindowSchema = PlatformAccountIdSchema.extend({artistId:z.uuid().optional()});
 export const defaultFanqieAccountId = "ea76a486-a79d-4ee7-aa4d-c68e4577f975";

@@ -15,6 +15,7 @@ import { DateTime } from "luxon";
 import {PlanCenterService,isLegacyOwned} from './plan-center';
 import {assertLegacyScheduleEditable} from './plan-center-ownership';
 import {createPlanCenterService,executePlanCenter,executePlanCenterRunDetail,tickPlanCenter} from './plan-center-integration';
+import { MembershipPolicyError, membershipPolicyFailure, type MembershipPolicySnapshot } from "../shared/membership-policy";
 import {executePlanMaterialFileAction,isPlanMaterialFileAction} from './plan-center-assets';
 import {selectWorkAsset} from './work-asset-selection';
 import {callPublicationTasks,tickPublicationTasks} from './publication-task-integration';
@@ -245,6 +246,29 @@ export class Studio {
   private liveText?: LiveTextService;
   private productionFlow?: ProductionFlowService;
   private planCenter?: PlanCenterService;
+  membershipPolicy() { return this.options.membershipPolicy?.(); }
+  savePlatformAccount({ id, provider, name, dailyLimit }: { id?: string; provider: string; name: string; dailyLimit: number },
+    reservedId?: string) {
+    const old = id ? this.get("accounts", id) : undefined;
+    const policy = this.membershipPolicy();
+    const denied = membershipPolicyFailure(policy, "platform-accounts", [provider]);
+    if (denied) throw new MembershipPolicyError(denied);
+    if (policy && !policy.accounts[provider]?.enabled) throw new MembershipPolicyError({
+      code: "MODULE_NOT_OPEN", platformKey: provider, policyRevision: policy.policyRevision,
+      message: (policy.accounts[provider]?.label ?? provider) + "模块暂时未开放",
+    });
+    if (policy && !old && !reservedId) throw Error("ACCOUNT_SLOT_REQUIRED");
+    if (old && old.provider !== provider) throw Error("IDENTITY_IMMUTABLE");
+    return this.save("accounts", {
+      authStatus: this.mode === "simulation" ? "simulation" : "not_connected",
+      remoteSubject: null,
+      scopes: [],
+      providerBalance: null,
+      ...old,
+      provider, name, dailyLimit,
+      id: id ?? reservedId ?? randomUUID(),
+    });
+  }
   private planAlbum?:PlanAlbumService;
   planAlbumService(){
     if(!this.planAlbum||this.planAlbum.repo!==this.repo)this.planAlbum=this.options.albumServiceFactory?.(this)??createPlanAlbumService(this);
@@ -442,7 +466,7 @@ export class Studio {
   constructor(
     public root: string,
     public mode: Mode,
-    private options: { now?: () => Date;musicAdapter?:MusicAdapter;accountIdentityAdapter?:AccountIdentityAdapter;albumServiceFactory?:(studio:Studio)=>PlanAlbumService;onLyricWorkReady?:()=>void;onDoubaoWorkChanged?:()=>void;onTianyinWorkChanged?:()=>void;onPlanOutcomePending?:(repo:Repository)=>void;onCorePerformance?:Studio["emitCorePerformance"];inboxCheckpoint?:InboxScanCheckpoint } = {},
+    private options: { now?: () => Date;musicAdapter?:MusicAdapter;accountIdentityAdapter?:AccountIdentityAdapter;albumServiceFactory?:(studio:Studio)=>PlanAlbumService;onLyricWorkReady?:()=>void;onDoubaoWorkChanged?:()=>void;onTianyinWorkChanged?:()=>void;onPlanOutcomePending?:(repo:Repository)=>void;onCorePerformance?:Studio["emitCorePerformance"];inboxCheckpoint?:InboxScanCheckpoint;membershipPolicy?:()=>MembershipPolicySnapshot|null } = {},
   ) {
     const startupStartedAt = performance.now();
     const recordStartup = (name: 'repository-open' | 'recovery' | 'studio-init', startedAt: number) => {
@@ -918,21 +942,7 @@ export class Studio {
       });
       case "artist.delete":
         return deleteLocalArtist(this.repo, v.id, v.expected);
-      case "account.save": {
-        const old = v.id ? this.get("accounts", v.id) : null;
-        if (old && old.provider !== v.provider)
-          throw Error("IDENTITY_IMMUTABLE");
-        return this.save("accounts", {
-          authStatus:
-            this.mode === "simulation" ? "simulation" : "not_connected",
-          remoteSubject: null,
-          scopes: [],
-          providerBalance: null,
-          ...old,
-          ...v,
-          id: v.id || randomUUID(),
-        });
-      }
+      case "account.save": return this.savePlatformAccount(v);
       case "account.delete":
         if (this.repo.maybe("accounts", v.accountId)?.provider !== "doubao_web")
           return deletePlatformAccount(this.repo, v.accountId);

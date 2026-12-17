@@ -181,6 +181,59 @@ test("the workflow editor exposes a count and a canvas", async () => {
   assert.match(qishui(false), /旧风格/u);
 });
 
+test("a platform closed after the palette loaded cannot be clicked or dragged into the workflow", async t => {
+  const { outputFiles } = await build({
+    stdin: { resolveDir: project, loader: "tsx", contents: `
+      import React, { useState } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { Context } from './src/renderer/context';
+      import PlanWorkflowForm from './src/renderer/components/PlanWorkflowForm';
+      import { workflowNodesCatalog } from './src/shared/platform-directory';
+      const policy = enabled => ({ required: true, policy: {
+        protocolVersion: 1, policyRevision: enabled ? 1 : 2,
+        modules: { plans: { enabled: true } },
+        platforms: { netease_tianyin: { enabled } }, accounts: {},
+      } });
+      window.platformOpen = false;
+      window.policyChecks = 0;
+      window.rainfall = { call: async () => {
+        ++window.policyChecks;
+        return { ok:true, value:policy(window.platformOpen) };
+      } };
+      function Fixture() {
+        const [message, notify] = useState('');
+        const data = { mode:'simulation', accounts:[],
+          platformWorkflow:{ nodes:workflowNodesCatalog, profiles:[], defaults:{} } };
+        return <Context.Provider value={{ data, membershipPolicy: policy(true), call:async()=>[], notify }}>
+          <output>{message}</output>
+          <PlanWorkflowForm busy={false} error="" onClose={()=>{}} onSave={()=>{}} />
+        </Context.Provider>;
+      }
+      createRoot(document.body).render(<Fixture />);
+    ` }, bundle:true, write:false,
+  });
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addScriptTag({ content: outputFiles[0].text });
+  const node = page.getByRole("group", { name: "流程模块" }).getByRole("button", { name: "网易天音", exact:true });
+  const canvas = page.getByRole("group", { name: "工作流程画布" });
+  await node.click();
+  await expect(page.getByRole("status").filter({ hasText: "该功能还未开发完成" })).toBeVisible();
+  await expect(canvas.getByText("网易天音", { exact:true })).toHaveCount(0);
+
+  const dataTransfer = await page.evaluateHandle(() => new DataTransfer());
+  await node.dispatchEvent("dragstart", { dataTransfer });
+  await expect(canvas).toHaveClass(/is-droppable/);
+  await canvas.dispatchEvent("drop", { dataTransfer });
+  await expect.poll(() => page.evaluate(() => window.policyChecks)).toBe(2);
+  await expect(canvas.getByText("网易天音", { exact:true })).toHaveCount(0);
+
+  await page.evaluate(() => { window.platformOpen = true; });
+  await node.click();
+  await expect(canvas.getByText("网易天音", { exact:true })).toBeVisible();
+});
+
 async function openQishuiPlanEditor(t) {
   const { outputFiles } = await build({
     stdin: { resolveDir: project, loader: "tsx", contents: `

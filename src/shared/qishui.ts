@@ -234,6 +234,7 @@ export type QishuiStudioReleaseSource = {
 };
 const qishuiStudioWarningLabels: Record<string, string> = {
   ...credentialFailureMessages,
+  QISHUI_AI_MODEL_FALLBACK_AUTO: "指定音乐模型暂不可用，本次已切换到妙响自动选模型",
   AI_LYRICS_UNAVAILABLE_A: "第一首歌词未能从本次对话读取，请在官网核对并补存",
   AI_LYRICS_UNAVAILABLE_B: "第二首歌词未能从本次对话读取，请在官网核对并补存",
   QISHUI_COVER_ARCHIVE_FAILED: "封面处理未完成",
@@ -266,6 +267,7 @@ const qishuiStudioWarningLabels: Record<string, string> = {
   DOWNLOAD_ROOT_UNAVAILABLE: "下载目录不可用",
 };
 export function qishuiStudioWarningMessage(warnings: string[]) {
+  const modelDetails: string[] = [];
   const coverDetails: string[] = [];
   const otherDetails: string[] = [];
   for (const warning of warnings) {
@@ -273,13 +275,16 @@ export function qishuiStudioWarningMessage(warnings: string[]) {
     const variant = separator >= 0 ? warning.slice(0, separator) : "";
     const code = separator >= 0 ? warning.slice(separator + 1) : warning;
     const version = variant === "A" ? "歌名一" : variant === "B" ? "歌名二" : undefined;
-    if (version || code.startsWith("IMAGE_") || code.startsWith("HTTP_") || code.startsWith("DOWNLOAD_")) {
+    if (code === "QISHUI_AI_MODEL_FALLBACK_AUTO") {
+      modelDetails.push(qishuiStudioWarningLabels[code] + "。");
+    } else if (version || code.startsWith("IMAGE_") || code.startsWith("HTTP_") || code.startsWith("DOWNLOAD_")) {
       coverDetails.push(`${version ? `${version}封面：` : "封面："}${qishuiStudioWarningLabels[code] ?? code}`);
     } else {
       otherDetails.push(qishuiStudioWarningLabels[code] ?? code);
     }
   }
   return [
+    ...modelDetails,
     ...(coverDetails.length ? [`音频和歌词已保存，但${coverDetails.join("；")}。请检查封面文件或图像配置。`] : []),
     ...otherDetails.map(detail => `歌曲文件已保存，但${detail}。请刷新执行记录核对状态。`),
   ].join(" ");
@@ -303,6 +308,12 @@ export const QishuiStudioCheckpointSchema = account.extend({
 export type QishuiStudioCheckpoint = z.infer<typeof QishuiStudioCheckpointSchema>;
 
 export const qishuiStudioCreationErrors = {
+  QISHUI_AI_MODEL_CONTROL_UNAVAILABLE: "妙响写歌区未找到可用的「选择模型」按钮。",
+  QISHUI_AI_MODEL_PANEL_UNAVAILABLE: "妙响模型面板暂未就绪，请查看官网窗口。",
+  QISHUI_AI_MODEL_AUTO_CONTROL_UNAVAILABLE: "无法确认妙响的自动选模型开关，创作请求未发送。",
+  QISHUI_AI_MODEL_CATEGORY_UNAVAILABLE: "妙响模型面板未显示所选类别。",
+  QISHUI_AI_MODEL_UNAVAILABLE: "妙响模型列表未显示指定型号。",
+  QISHUI_AI_MODEL_SELECTION_UNVERIFIED: "妙响未确认选中的模型，创作请求未发送。",
   QISHUI_PROJECT_TAB_UNAVAILABLE: "资产页未能打开「工程文件」标签。",
   QISHUI_PROJECT_MUSIC_TAB_UNAVAILABLE: "工程文件页未能打开「音乐」标签。",
   QISHUI_PROJECT_LIST_UNAVAILABLE: "工程列表未能载入，未执行删除。",
@@ -328,6 +339,7 @@ export const qishuiStudioCreationErrors = {
   QISHUI_RELEASE_CLIP_RETRY_UNAVAILABLE: "音频片段上传失败，无法确认本曲的重试按钮。",
   QISHUI_RELEASE_CLIP_RETRY_EXHAUSTED: "音频片段重试 3 次后，官网仍显示上传高光片段失败。",
   QISHUI_RELEASE_MATERIALS_UNVERIFIED: "补填后汽水仍提示缺少歌词或封面，请核对发布页。",
+  QISHUI_RELEASE_SONG_FORM_UNAVAILABLE: "无法展开「上传歌曲」并核对必填项，请查看官网窗口。",
   QISHUI_PROJECT_URL_UNVERIFIED: "作品已导出，但浏览器地址栏未出现可定位本次工程的完整地址。",
   QISHUI_AI_CONVERSATION_URL_UNVERIFIED: "歌曲已生成，但汽水尚未给出可用于接续的对话地址。请在原页面核对本次对话。",
   QISHUI_RELEASE_LINK_INVALID: "跳转链接须为本次任务的妙响工程或对话地址，请核对所选上游字段。",

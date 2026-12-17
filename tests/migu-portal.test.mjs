@@ -77,18 +77,13 @@ test("publishes only verified batch rows and deletes only the explicitly failed 
     captures.push(error.message);
   };
   input.verifyLogin = async marker => {
-    assert.equal(marker, "creator:9999990001");
+    assert.equal(marker, "account:模拟账号");
     assert.deepEqual((await report()).uploads, []);
     checks.push("login");
   };
   input.beforeFileUpload = async paths => {
     assert.equal((await report()).uploads.length, checks.length - 1);
     checks.push(paths.map(file => basename(file)));
-  };
-  input.onStep = async step => {
-    if (step === "uploading-lyrics") await page.locator(".video-login-head [role=button]").evaluate(element => {
-      element.textContent = "改名后的模拟账号";
-    });
   };
   const result = await runMiguPortal(page, input);
   assert.deepEqual(result, { publishedTitles: ["模拟歌曲一"], failedTitles: ["模拟歌曲二"] });
@@ -266,6 +261,50 @@ test("finds same-title older work beyond the first page before supplying files t
   await assert.rejects(() => runMiguPortal(page, input), /同名/u);
   assert.deepEqual((await report()).uploads, []);
   assert.deepEqual((await report()).deleted, []);
+});
+
+test("retries every failed audio row and follows the original batch when the popup closes", { timeout: 20_000 }, async t => {
+  const { runMiguPortal, page, input, report } = await fixture(t, {
+    audioRetryFailures: [1, 3], audioDialogAutoCloses: true,
+  });
+  const result = await runMiguPortal(page, input);
+  assert.deepEqual(await page.evaluate(() => window.miguAudioRetries), [
+    "模拟歌曲一.wav", "模拟歌曲二.wav", "模拟歌曲二.wav", "模拟歌曲二.wav",
+  ]);
+  assert.deepEqual((await report()).uploads.map(([kind]) => kind), ["audio", "lyrics", "cover"]);
+  assert.deepEqual(result.publishedTitles, ["模拟歌曲一", "模拟歌曲二"]);
+});
+
+test("stops after three batch retry rounds and captures the failure before release", { timeout: 20_000 }, async t => {
+  const { runMiguPortal, page, input, report } = await fixture(t, { audioRetryFailures: [4, 5] });
+  const captures = [];
+  input.onFailure = async (failedPage, error) => {
+    assert.equal(failedPage, page);
+    assert.equal(await page.locator(".batch-audio-upload-dialog").isVisible(), true);
+    captures.push(error.message);
+  };
+  await assert.rejects(() => runMiguPortal(page, input), /整批已重试 3 轮/u);
+  assert.deepEqual(await page.evaluate(() => window.miguAudioRetries), [
+    "模拟歌曲一.wav", "模拟歌曲二.wav", "模拟歌曲一.wav", "模拟歌曲二.wav", "模拟歌曲一.wav", "模拟歌曲二.wav",
+  ]);
+  assert.equal(captures.length, 1);
+  assert.deepEqual((await report()).submitted, []);
+  assert.deepEqual((await report()).uploads.map(([kind]) => kind), ["audio"]);
+});
+
+test("waits for the whole retry round and gives a late failure only the remaining batch rounds", { timeout: 20_000 }, async t => {
+  const { runMiguPortal, page, input, report } = await fixture(t, {
+    audioRetryFailures: [4, 3],
+    audioRetryInitialDelays: [0, 600],
+    audioRetryResultDelays: [1_400, 150],
+  });
+  await assert.rejects(() => runMiguPortal(page, input), /整批已重试 3 轮/u);
+  assert.deepEqual(await page.evaluate(() => window.miguAudioRetries), [
+    "模拟歌曲一.wav",
+    "模拟歌曲一.wav", "模拟歌曲二.wav",
+    "模拟歌曲一.wav", "模拟歌曲二.wav",
+  ]);
+  assert.deepEqual((await report()).submitted, []);
 });
 
 test("continues after the official upload dialog removes successful rows and closes itself", { timeout: 20_000 }, async t => {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { lyricStyleLimit, lyricTitleLimit, lyricTitleSchema, type LyricWritingDraft } from "../shared/lyric-writing";
+import { lyricStyleLimit, lyricTitleLimit, lyricTitleSchema, type LyricFormatIssue, type LyricWritingDraft } from "../shared/lyric-writing";
 import type { ProviderTextRequest } from "../shared/provider-text";
 
 export type LyricPipelineKind = "vocal" | "instrumental" | "inspiration";
@@ -8,6 +8,7 @@ export type LyricPipelineDraft = LyricWritingDraft;
 export type LyricNamePair = { title: string; alternateTitle: string };
 type Messages = ProviderTextRequest["messages"];
 type ReferenceCount = 0 | 1 | 2;
+export type LyricDraftFields = Partial<Pick<LyricWritingDraft, "style" | "lyrics">>;
 
 export const lyricPipelineLyricsLimit = 20_000;
 const types = { vocal: "带歌词歌曲", instrumental: "纯音乐", inspiration: "创作灵感" };
@@ -18,13 +19,7 @@ const style = z.string().trim().min(1).max(lyricStyleLimit);
 const referenceTitles = z.array(z.string().trim().min(1).max(180)).max(20);
 const referenceTheme = z.string().trim().min(1).max(lyricStyleLimit);
 const lyricKind = z.enum(["vocal", "instrumental", "inspiration"]);
-const generated = z.object({
-  kind: lyricKind.nullish(),
-  style, lyrics: z.string().max(lyricPipelineLyricsLimit).nullish(),
-  language: z.string().trim().max(200).nullish(),
-  referenceTitles: referenceTitles.nullish(),
-  blueprints: referenceTitles.nullish(),
-});
+const languageField = z.string().trim().max(200);
 const reviewed = z.object({
   analysis: z.string().max(5000), lyrics: lyric, score: z.number().int().min(0).max(100),
   styleMatches: z.boolean().optional(), themeMatches: z.boolean().optional(),
@@ -35,15 +30,6 @@ const draftStyleKeys = ["style", "styleDescription", "style_description", "风�
 const draftLyricKeys = ["lyrics", "歌词", "歌词与排练谱", "【歌词】", "【歌词与排练谱】"];
 const draftContainers = ["result", "output", "data", "完整输出"];
 const draftReportSections = /^(?:#{1,6}[ \t]+)?【(本次生成报告|风格描述|歌词与排练谱|歌词|Suno Prompt(?: 技法指令追加版)?|文学校验报告)】[ \t]*$/gimu;
-
-export const lyricDraftFormatFeedback = {
-  LYRIC_DRAFT_FORMAT_UNRECOGNIZED: "请返回一个有效 JSON 对象，使用顶层字段 style、lyrics 和必要的蓝本信息。",
-  LYRIC_DRAFT_STYLE_MISSING: "缺少有效的风格描述。请在顶层 style 字段返回非空字符串。",
-  LYRIC_DRAFT_STYLE_TOO_LONG: `风格描述超过 ${lyricStyleLimit} 字。请压缩 style，保留曲风、节奏、配器与演唱特征。`,
-  LYRIC_DRAFT_LYRICS_MISSING: "本次需要歌词。请在顶层 lyrics 字段返回完整唱词。",
-  LYRIC_DRAFT_FIELDS_INVALID: "有字段类型不正确。style、lyrics 和 language 使用字符串，referenceTitles 使用曲名字符串数组。",
-} as const;
-type LyricDraftFormatIssue = keyof typeof lyricDraftFormatFeedback;
 
 function parseObject(content: string) {
   const text = content.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/iu, "$1");
@@ -107,6 +93,7 @@ export function lyricGenerationMessages(input: {
   context?: Record<string, unknown>;
   guidance?: string;
   feedback?: string;
+  retained?: LyricDraftFields;
   lyricsLimit?: number;
 }): Messages {
   const kind = input.kind === "auto" ? undefined : input.kind;
@@ -114,17 +101,18 @@ export function lyricGenerationMessages(input: {
     kind ? `本次创作类型为${types[kind]}（${kind}）。` :
       "按引擎明确要求选择创作类型。带词歌曲用 vocal，纯音乐用 instrumental，只构思灵感用 inspiration。";
   const referenceRule = input.referenceCount === 0
-    ? "本次直接创作，省略 referenceTitles。"
+    ? "本次直接创作，referenceTitles 填空数组。"
     : input.referenceCount === undefined
-      ? "完整引擎要求借鉴时才选取蓝本。直接生成时省略 referenceTitles。"
+      ? "完整引擎要求借鉴时才选取蓝本。直接生成时 referenceTitles 填空数组。"
       : `本次须在 referenceTitles 返回实际借鉴的 ${input.referenceCount} 首曲名。`;
   const system = [
     "根据完整提示词引擎与本次创作资料写一首原创作品。只输出一个 JSON 对象。第一步只提供风格与按需歌词，歌名稍后单独生成。",
     "引擎负责创作内容，本系统消息规定返回格式。引擎要求的完整模块、排练谱、报告和输出模板仅供创作参考；不要按其版式回传，不要将结果套进报告、其他对象或 Markdown。",
+    '固定键名与类型示例：{"style":"慢板民谣，木吉他与大提琴","lyrics":null,"language":null,"referenceTitles":[],"referenceTheme":null}。引擎和资料用于决定内容，JSON 字段、类型和创作模式由本系统约定。示例内容不可照抄。',
     category, songStyle, structure,
     input.kind === "auto"
-      ? "style 是必填的风格描述。按提示词引擎完成创作，有歌词时将唱词放在 lyrics，可附带 language。"
-      : "kind 为创作类型，style 是必填的风格描述。带词歌返回 lyrics 和 language。纯音乐或灵感省略 lyrics。",
+      ? "style 是必填字符串。有唱词时 lyrics 返回完整歌词字符串，无唱词时填写 null。language 不明时填写 null。"
+      : "style 是必填字符串。带词歌的 lyrics 返回完整歌词字符串。纯音乐或灵感令 lyrics 为 null。language 不明时填写 null。",
     `style 最长 ${lyricStyleLimit} 字，lyrics 最长 ${input.lyricsLimit ?? lyricPipelineLyricsLimit} 字。`,
     referenceRule,
     "referenceTitles 只填写实际参考的歌曲名称。候选须为你能确认的真实曲名，并排除清单里和本次已选的曲名，固定示例也适用。",
@@ -139,7 +127,7 @@ export function lyricGenerationMessages(input: {
   sections.push("优先遵循本次主题和当前引擎明确的创作要求。艺人默认的曲风、情绪、口吻、系列故事及唱法只补充引擎未指定的内容。");
   sections.push("以当前引擎和本次创作资料为准。随机选蓝本时跳过仅用于演示的曲名。格式或技法示例只用于理解标记、结构和技法。");
   if (kind && kind !== "vocal") {
-    sections.push('本次只需要风格描述。请用 JSON 键 "style" 返回风格，按需附带蓝本曲名，省略歌词。');
+    sections.push('本次只需要风格描述。请用 JSON 键 "style" 返回风格，按需附带蓝本曲名，令 lyrics 为 null。');
   } else {
     sections.push(
       "歌词题材以本次主题和当前引擎的创作要求为准。不要仅凭曲风或用途套用固定故事。",
@@ -147,45 +135,52 @@ export function lyricGenerationMessages(input: {
     );
   }
   if (input.guidance) sections.push("[本次平台调整要求]\n" + input.guidance);
+  if (input.retained && Object.keys(input.retained).length) sections.push("保留以下已校验字段，原样返回并补齐其他字段：" + JSON.stringify(input.retained));
   if (input.feedback) sections.push("本轮更正：" + input.feedback);
   sections.push('[本次回传格式]\n只输出一个 JSON 对象，在最外层直接填写 "style"，有歌词时直接填写 "lyrics"。按上述创作类型和蓝本规则返回其余必要字段。');
   return [{ role: "system", content: system }, { role: "user", content: sections.join("\n\n") }];
 }
 
-export function readLyricGenerationResponse(content: string, expectedKind?: LyricCompositionMode, requiredReferences?: ReferenceCount) {
-  const invalid = (issue: LyricDraftFormatIssue) => ({ value: null, issue } as const);
+export function inspectLyricGeneration(content: string, expectedKind?: LyricCompositionMode, retained: LyricDraftFields = {}) {
+  const failure = (issue: LyricFormatIssue, fields = retained) => ({ ok: false as const, issue, fields });
   const object = draftObject(content);
-  if (!object) return invalid("LYRIC_DRAFT_FORMAT_UNRECOGNIZED");
-  const styleText = draftStyle(object);
-  if (!styleText) return invalid("LYRIC_DRAFT_STYLE_MISSING");
-  if (styleText.trim().length > lyricStyleLimit) return invalid("LYRIC_DRAFT_STYLE_TOO_LONG");
-  const lyricsText = expectedKind === "instrumental" || expectedKind === "inspiration"
-    ? undefined : draftLyricKeys.map(key => object[key]).find(value => value !== undefined && value !== null);
-  // A fixed mode controls the output. Auto mode derives the result kind from the lyrics themselves.
-  const kindOverride = expectedKind === "auto" ? { kind: undefined } : expectedKind ? { kind: expectedKind } : {};
-  const result = generated.safeParse({ ...object, ...kindOverride, style: styleText, lyrics: lyricsText });
-  if (!result.success) return invalid("LYRIC_DRAFT_FIELDS_INVALID");
-  const { kind, lyrics, style, language } = result.data;
-  const referenceTitles = result.data.referenceTitles ?? result.data.blueprints ?? [];
-  const text = lyrics?.trim();
+  if (!object) return failure("LYRIC_FORMAT_JSON");
+  const styleText = retained.style ?? draftStyle(object);
+  // Explicit non-vocal modes keep the usable style even if the model supplies unsolicited lyrics.
+  const lyrics = expectedKind === "instrumental" || expectedKind === "inspiration" ? undefined
+    : retained.lyrics ?? draftLyricKeys.map(key => object[key]).find(value => value != null);
+  const text = typeof lyrics === "string" ? lyrics.trim() : undefined;
   const hasLyrics = !!text && !/^(?:无歌词|不适用|N\/A)$/iu.test(text);
-  const category = kind ?? (hasLyrics ? "vocal" : "inspiration");
-  if (category === "vocal" && !hasLyrics) return invalid("LYRIC_DRAFT_LYRICS_MISSING");
-  if ((category === "vocal" ? !lyric.safeParse(lyrics).success : hasLyrics) ||
-      (requiredReferences !== undefined && referenceTitles.length !== requiredReferences))
-    return invalid("LYRIC_DRAFT_FIELDS_INVALID");
-  const theme = category === "vocal" && referenceTitles.length ? referenceTheme.safeParse(object.referenceTheme).data : undefined;
+  const category = (expectedKind === "auto" ? undefined : expectedKind ?? lyricKind.safeParse(object.kind).data) ??
+    (hasLyrics ? "vocal" : "inspiration");
+  const parsedStyle = style.safeParse(styleText);
+  const parsedLyrics = hasLyrics ? lyric.safeParse(lyrics).data : undefined;
+  const fields: LyricDraftFields = { ...(parsedStyle.success ? { style: parsedStyle.data } : {}),
+    ...(category === "vocal" && parsedLyrics ? { lyrics: parsedLyrics } : {}) };
+  if (!parsedStyle.success) return failure(typeof styleText === "string" && styleText.trim().length > lyricStyleLimit
+    ? "LYRIC_FORMAT_STYLE_TOO_LONG" : "LYRIC_FORMAT_STYLE_REQUIRED", fields);
+  if (lyrics != null && typeof lyrics !== "string") return failure("LYRIC_FORMAT_LYRICS_INVALID", fields);
+  if (category === "vocal" && !hasLyrics) return failure("LYRIC_FORMAT_LYRICS_REQUIRED", fields);
+  if (category !== "vocal" && hasLyrics) return failure("LYRIC_FORMAT_LYRICS_UNEXPECTED", fields);
+  if (hasLyrics && !parsedLyrics) return failure("LYRIC_FORMAT_LYRICS_INVALID", fields);
+  const references = referenceTitles.safeParse(object.referenceTitles ?? object.blueprints ?? []);
+  if (!references.success) return failure("LYRIC_FORMAT_REFERENCES_INVALID", fields);
+  const language = languageField.safeParse(object.language).data;
+  const titles = references.data;
+  const theme = category === "vocal" && titles.length ? referenceTheme.safeParse(object.referenceTheme).data : undefined;
   const draft: LyricPipelineDraft = {
-    style,
-    ...(category === "vocal" && typeof lyrics === "string" ? { lyrics } : {}),
+    style: parsedStyle.data,
+    ...(parsedLyrics ? { lyrics: parsedLyrics } : {}),
     ...(language ? { language } : {}),
     ...(theme ? { referenceTheme: theme } : {}),
   };
-  return { value: { kind: category, draft, referenceTitles }, issue: null } as const;
+  return { ok: true as const, value: { kind: category, draft, referenceTitles: titles } };
 }
 
 export function readLyricGeneration(content: string, expectedKind?: LyricCompositionMode, requiredReferences?: ReferenceCount) {
-  return readLyricGenerationResponse(content, expectedKind, requiredReferences).value;
+  const result = inspectLyricGeneration(content, expectedKind);
+  if (!result.ok || requiredReferences !== undefined && result.value.referenceTitles.length !== requiredReferences) return null;
+  return result.value;
 }
 
 export function lyricReviewMessages(draft: LyricPipelineDraft, options: {
@@ -202,6 +197,7 @@ export function lyricReviewMessages(draft: LyricPipelineDraft, options: {
     "只修订本稿，保留本次主题、曲风、语种、结构、演唱标记和有效内容。没有实质问题可保留原稿。只返回 JSON 对象。",
     "引擎正文仅供核对本首风格、题材、语种和结构。按引擎指定的借鉴范围使用本次已选蓝本及其题材资料。不要重选蓝本、写入范词或编造参考依据。",
     "analysis 是歌词分析结果，lyrics 是优化后的完整歌词，score 是给优化稿的 0 至 100 整数评分。",
+    '固定键名与类型示例：{"analysis":"简短分析","lyrics":"[主歌]\\n实际唱词","score":90,"styleMatches":true,"themeMatches":true}。',
     "styleMatches 表示优化稿是否符合风格描述及引擎明确的风格要求。themeMatches 表示是否符合本次主题及引擎要求保留的蓝本主题方向。分别返回 true 或 false。",
     "lyrics 最长 " + (options.lyricsLimit ?? lyricPipelineLyricsLimit) + " 字，包含段落标记和换行。",
   ].join("\n");

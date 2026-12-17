@@ -10,6 +10,13 @@ const output = configuredOutput
   ? path.resolve(projectRoot, configuredOutput)
   : path.join(projectRoot, "build");
 const updateFeedUrl = (process.env.RAINFALL_UPDATE_FEED_URL ?? "").trim();
+const membershipReleaseUrl = (process.env.RAINFALL_MEMBERSHIP_RELEASE_URL ?? "").trim();
+if (membershipReleaseUrl) {
+  const origin = new URL(membershipReleaseUrl);
+  if (origin.protocol !== "https:" || origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) {
+    throw Error("RAINFALL_MEMBERSHIP_RELEASE_URL must be an HTTPS origin");
+  }
+}
 if (updateFeedUrl) {
   let parsed;
   try { parsed = new URL(updateFeedUrl); } catch { throw Error("Invalid RAINFALL_UPDATE_FEED_URL"); }
@@ -27,6 +34,7 @@ for (const [name, source] of Object.entries({
   "tme-uia-host.ps1": "src/main/tme/uia-host.ps1",
   "tme-ai-uia-host.ps1": "src/main/tme/ai-uia-host.ps1",
   "uia-grid.ps1": "src/main/tme/uia-grid.ps1",
+  "Set-MembershipEndpoint.ps1": "scripts/Set-MembershipEndpoint.ps1",
 })) {
   await fs.copyFile(path.join(projectRoot, source), path.join(output, name));
 }
@@ -54,7 +62,10 @@ for (const [name, entry] of Object.entries({
     sourcemap: true,
     ...(name === "core" ? { minifyWhitespace: true, minifySyntax: true } : {}),
     ...(name === "main" ? {
-      define: { "process.env.RAINFALL_UPDATE_FEED_URL": JSON.stringify(updateFeedUrl) },
+      define: {
+        "process.env.RAINFALL_UPDATE_FEED_URL": JSON.stringify(updateFeedUrl),
+        "process.env.RAINFALL_MEMBERSHIP_RELEASE_URL": JSON.stringify(membershipReleaseUrl),
+      },
     } : {}),
   });
 }

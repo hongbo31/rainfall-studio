@@ -639,7 +639,7 @@ export class FanqieDirectoryTrace {
     }finally{page.off('framenavigated',detectNavigation);}
   }
 
-  private append(round:number,entry:TraceEntry,page?:Page,evidence?:ScreenshotEvidence){
+  private append(round:number,entry:TraceEntry,page?:Page,evidence?:ScreenshotEvidence,reportFailure=true){
     const at=new Date().toISOString();
     const observedUrl=entry.event==='error'?page?.url():undefined;
     const key=traceKey(this.file);
@@ -650,7 +650,7 @@ export class FanqieDirectoryTrace {
       const {bytes,...image}=captured;
       await fs.promises.appendFile(this.file,JSON.stringify({at,sequence,round,...entry,...(evidence?.signing?{page:'signing'}:{}),...image})+'\n',
         {encoding:'utf8',flush:true});
-      if(entry.event==='error'&&page&&this.automation){
+      if(reportFailure&&entry.event==='error'&&page&&this.automation){
         await recordAutomationFailure(this.automation.root,'fanqie',entry.step,{bytes,reason:image.screenshotReason},entry.code,this.automation.runId);
       }
     });
@@ -672,8 +672,11 @@ export class FanqieDirectoryTrace {
     const backgroundError=(page:Page,code:string,control?:string,evidence?:ScreenshotEvidence)=>{
       const at=currentStep(steps.get(page))??{step:evidence?.signing?'contract:verification-window':'page',songIndex:null};
       const match=typeof control==='string'?songField.exec(control):null;
+      // Fanqie can show a toast while accepting a songwriting credit. The confirm step separately
+      // verifies the selected credit and reports a failure if its readback cannot be verified.
+      const creditConfirmationToast=code==='FANQIE_ARCO_TOAST_ERROR'&&/^credit:(?:lyricist|composer):confirm$/u.test(at.step);
       void this.append(number,{...at,event:'error',code,
-        songIndex:(match?slot(Number(match[1])):null)??at.songIndex,field:match?.[2]},page,evidence).catch(()=>{});
+        songIndex:(match?slot(Number(match[1])):null)??at.songIndex,field:match?.[2]},page,evidence,!creditConfirmationToast).catch(()=>{});
     };
     const startWatching=(page:Page,registry:WeakMap<Page,PageWatcher>,signing?:SigningScope)=>{
       const key='__rainfallFanqieTrace_'+randomUUID();

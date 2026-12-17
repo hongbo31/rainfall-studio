@@ -1,5 +1,6 @@
 import {z} from 'zod';
 import {pendingFanqieContractId,type FanqieCatalogRow} from '../shared/fanqie-catalog';
+import { MembershipPolicyError, membershipPolicyFailure } from "../shared/membership-policy";
 import type {Studio} from './studio';
 import {resolveFanqieWork,withFreshFanqieMaterials,type FanqieWorkSelection} from './fanqie-work';
 import {syncPlanMaterials} from './plan-center-assets';
@@ -139,8 +140,15 @@ export function isPlanFanqieFileAction(action:string):action is FanqieFileAction
 function workSelection(job:Record<string,any>):FanqieWorkSelection{
  return {workId:job.workId,variant:job.variant,...(job.useVersionMetadata?{useVersionMetadata:true as const}:{})};
 }
+function assertFanqiePolicy(s:Studio,runId?:string){
+ const run=runId&&new CenterStore(s.repo).get('run',runId);
+ const denied=run?s.planCenterService().policyFailure(run.snapshot,run.source):
+  membershipPolicyFailure(s.membershipPolicy?.(),'publish',['fanqie']);
+ if(denied)throw new MembershipPolicyError(denied);
+}
 function batchFileScope(s:Studio,value:z.output<typeof batchScope>,claim:boolean){
  const scope=batchJobs(s,value.runId);
+ if(claim)assertFanqiePolicy(s,scope.run?.id??scope.jobs[0]?.publicationRunId);
  if(scope.stopped)throw Error('STOP_REQUESTED');
  const expected=claim?'ready':'dispatching';
  if(!scope.previousSettled||!scope.jobs.every(job=>job.state===expected))throw Error('FANQIE_PLAN_NOT_READY');
@@ -158,7 +166,10 @@ function finishBatchFiles(s:Studio,view:Studio,state:ReturnType<typeof batchFile
   }
   if(resolveFanqieWork(view,workSelection(job)).fingerprint!==job.fingerprint)throw Error('FANQIE_WORK_CHANGED');
  }
- if(claim)for(const job of jobs)saveBatchJob(s,job,{state:'dispatching'});
+ if(claim){
+  assertFanqiePolicy(s,run?.id??jobs[0]?.publicationRunId);
+  for(const job of jobs)saveBatchJob(s,job,{state:'dispatching'});
+ }
  return {runId,...scope,...(prepareContract===undefined?{}:{prepareContract}),items:jobs.map(job=>({...workSelection(job),fingerprint:job.fingerprint}))};
 }
 function singleFileScope(s:Studio,id:string,claim:boolean){
@@ -166,11 +177,13 @@ function singleFileScope(s:Studio,id:string,claim:boolean){
  if(job.state!==(claim?'ready':'dispatching'))throw Error('FANQIE_PLAN_NOT_READY');
  const run=new CenterStore(s.repo).get('run',job.runId);
  if(!run||run.stopRequested||!run.snapshot.authorization.publish||!run.snapshot.fanqie)throw Error('STOP_REQUESTED');
+ if(claim)assertFanqiePolicy(s,run.id);
  return {row,job,run,selection:{workId:job.workId,variant:job.variant} as FanqieWorkSelection};
 }
-function finishSingleFile(s:Studio,view:Studio,{row,job,selection}:ReturnType<typeof singleFileScope>,claim:boolean){
+function finishSingleFile(s:Studio,view:Studio,{row,job,run,selection}:ReturnType<typeof singleFileScope>,claim:boolean){
  if(resolveFanqieWork(view,selection).fingerprint!==job.fingerprint)throw Error('FANQIE_WORK_CHANGED');
  if(!claim)return job;
+ assertFanqiePolicy(s,run.id);
  const claimed={...job,state:'dispatching',dispatchedAt:s.now().toISOString()};
  s.save('settings',{...row,value:claimed});
  return claimed;
@@ -198,6 +211,7 @@ export function retryPlanFanqieBatch(s:Studio,input:unknown){
   return s.repo.transaction(()=>{
     const {run,jobs,stopped}=batchJobs(s,runId);
     const owner=jobs[0]?.publicationRunId;
+    assertFanqiePolicy(s,run?.id??owner);
     const graph=owner?readWorkflowPublication(s.repo,owner):undefined;
     if((!run&&!jobs.every(job=>graph?.dispatch?.fanqieIds.includes(job.id)))||stopped||!jobs.every(job=>job.state==='unknown'))
       throw Error('FANQIE_PLAN_NOT_READY');

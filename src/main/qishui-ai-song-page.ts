@@ -6,7 +6,7 @@ import { randomInt, randomUUID } from "node:crypto";
 import type { Download, ElementHandle, Locator, Page } from "playwright-core";
 import type { QishuiAiSongInput, QishuiStudioInput } from "../shared/qishui";
 import { QishuiAiConversationUrlSchema, QishuiAiPublishUrlSchema, QishuiProjectUrlSchema, qishuiExportResultTimeoutMs,
-  qishuiOrigin } from "../shared/qishui";
+  qishuiAiVideoModels, qishuiModels, qishuiOrigin } from "../shared/qishui";
 import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
 import { clickQishuiSongDetailAction, qishuiFullSongReleaseName, qishuiSongDetailEditor,
   qishuiDetailRetryDelayMs, retryQishuiDetailAction, waitForQishuiReleaseAction } from "./qishui-song-detail-action";
@@ -288,24 +288,164 @@ export async function configureQishuiAiSongMaterials(page: Page, materials: Qish
   if (resolved.style) await configureNamedMaterial(page, "风格", resolved.style, guard);
 }
 
-export async function selectQishuiAiSongModel(page: Page, request: QishuiAiSongRequest, guard: Guard) {
-  if (request.modelCategory === "auto") return;
-  if (!request.model?.trim()) throw Error("QISHUI_AI_MODEL_REQUIRED");
+const modelWaitMs = 5_000;
+const modelControlError = "QISHUI_AI_MODEL_CONTROL_UNAVAILABLE";
+const modelPanelError = "QISHUI_AI_MODEL_PANEL_UNAVAILABLE";
+const modelAutoError = "QISHUI_AI_MODEL_AUTO_CONTROL_UNAVAILABLE";
+const modelCategoryError = "QISHUI_AI_MODEL_CATEGORY_UNAVAILABLE";
+const modelChoiceError = "QISHUI_AI_MODEL_UNAVAILABLE";
+const modelStateError = "QISHUI_AI_MODEL_SELECTION_UNVERIFIED";
+const recoverableModelErrors = new Set([modelControlError, modelPanelError, modelAutoError,
+  modelCategoryError, modelChoiceError, modelStateError]);
+
+async function clickModelControl(control: Locator, guard: Guard, code: string) {
+  await waitUntil(guard, async () => await control.count() === 1 && await control.isEnabled(), modelWaitMs, code);
   guard();
-  await (await uniqueVisible(page, page.getByRole("button", { name: "选择模型", exact: true }),
-    "QISHUI_AI_MODEL_CONTROL_UNAVAILABLE")).click();
-  const popup = await uniqueVisible(page, page.getByRole("dialog").filter({ hasText: "模型选择" }),
-    "QISHUI_AI_MODEL_PANEL_UNAVAILABLE");
-  const automatic = popup.getByRole("switch").filter({ visible: true });
-  if (await automatic.count() !== 1) throw Error("QISHUI_AI_MODEL_AUTO_CONTROL_UNAVAILABLE");
-  if (await automatic.getAttribute("aria-checked") === "true") await automatic.click();
-  const category = request.modelCategory === "music" ? "音乐" : "视频";
-  await (await uniqueVisible(page, popup.getByText(category, { exact: true }),
-    "QISHUI_AI_MODEL_CATEGORY_UNAVAILABLE")).click();
-  const modelName = request.model === "modelName-aATc2D" ? "Seedance 2.5" : request.model;
-  await (await uniqueVisible(page, popup.getByText(modelName, { exact: true }),
-    "QISHUI_AI_MODEL_UNAVAILABLE")).click();
+  await control.click({ timeout: modelWaitMs }).catch(error => {
+    guard();
+    if (error instanceof Error && error.name === "TimeoutError") throw Error(code, { cause: error });
+    throw error;
+  });
+}
+
+async function openAiModelPanel(page: Page, trigger: Locator, guard: Guard) {
+  await waitUntil(guard, async () => await trigger.count() === 1, modelWaitMs, modelControlError);
+  const heading = page.getByText("模型选择", { exact: true });
+  const findPanel = async () => {
+    const controlledId = await trigger.evaluate(button => button.closest("[aria-controls]")?.getAttribute("aria-controls"),
+      undefined, { timeout: modelWaitMs });
+    if (controlledId && /^[\w:.-]+$/u.test(controlledId)) {
+      const controlled = page.locator(`[id="${controlledId}"]`).filter({ has: heading, visible: true });
+      if (await controlled.count() === 1) return controlled;
+    }
+    const dialog = page.getByRole("dialog").filter({ has: heading, visible: true });
+    if (await dialog.count() === 1) return dialog;
+    const popup = heading.filter({ visible: true }).locator(
+      'xpath=ancestor::*[not(self::body or self::html) and .//*[@role="switch" or @aria-checked or self::input[@type="checkbox"]]][1]',
+    ).filter({ visible: true });
+    if (await popup.count() === 1) return popup;
+  };
+  let panel = await findPanel();
+  if (panel) return panel;
+  const expanded = await trigger.evaluate(button =>
+    button.getAttribute("aria-expanded") === "true" || button.closest("[aria-controls]")?.getAttribute("aria-expanded") === "true",
+  undefined, { timeout: modelWaitMs });
+  if (!expanded) await clickModelControl(trigger, guard, modelControlError);
+  await waitUntil(guard, async () => Boolean(panel = await findPanel()), modelWaitMs, modelPanelError);
+  return panel!;
+}
+
+async function setAiModelAuto(page: Page, trigger: Locator, guard: Guard, enabled: boolean) {
+  const auto = async (panel: Locator) => {
+    const named = panel.getByRole("switch", { name: "自动", exact: true })
+      .or(panel.getByRole("checkbox", { name: "自动", exact: true })).filter({ visible: true });
+    if (await named.count()) return named;
+    const switches = panel.getByRole("switch").filter({ visible: true });
+    if (await switches.count()) return switches;
+    return panel.getByText("自动", { exact: true }).locator("..").locator('button[aria-checked], input[type="checkbox"]')
+      .filter({ visible: true });
+  };
+  let panel = await openAiModelPanel(page, trigger, guard);
+  const read = async () => {
+    const control = await auto(panel);
+    if (await control.count() !== 1) return;
+    return control.evaluate(node => node instanceof HTMLInputElement ? node.checked :
+      node.getAttribute("aria-checked") === "true" ? true : node.getAttribute("aria-checked") === "false" ? false : undefined,
+    undefined, { timeout: modelWaitMs });
+  };
+  let state: boolean | undefined;
+  await waitUntil(guard, async () => (state = await read()) !== undefined, modelWaitMs, modelAutoError);
+  if (state !== enabled) {
+    await clickModelControl(await auto(panel), guard, modelAutoError);
+    await waitUntil(guard, async () => {
+      if (!await panel.count()) panel = await openAiModelPanel(page, trigger, guard);
+      return await read() === enabled;
+    }, modelWaitMs, modelAutoError);
+  }
+  return panel;
+}
+
+const selectedModelState = '[aria-selected="true"], [aria-checked="true"], [aria-pressed="true"], ' +
+  '[data-selected="true"], [data-state="checked"], [data-state="selected"]';
+
+async function isSelectedAiModel(option: Locator) {
+  if (await option.count() !== 1) return false;
+  return option.evaluate((label, { selected, knownNames }) => {
+    const row = label.closest('button, [role="option"], [role="radio"], [role="menuitemradio"], ' +
+      '[class*="modelItem-"], [class*="modelOption-"]');
+    const marker = '[aria-label="tick"], [aria-label="check"], [data-testid="selected-model-check"], [class*="selectedIcon-"], [class*="checkIcon-"]';
+    const selectedRow = (row: Element) => row.matches(selected) ||
+      Array.from(row.classList).some(name => /^(?:selected|is-selected|modelItemSelected|modelOptionSelected)(?:-|$)/u.test(name)) ||
+      Array.from(row.querySelectorAll(marker)).some(icon => icon.checkVisibility());
+    if (label.matches(selected)) return true;
+    if (row) return selectedRow(row);
+    // Custom rows may omit ARIA roles. Never read a neighboring option's checkmark.
+    for (let parent = label.parentElement, depth = 0; parent && depth < 3; parent = parent.parentElement, depth++) {
+      const otherOption = Array.from(parent.querySelectorAll("span,div,p")).some(node =>
+        !node.contains(label) && knownNames.includes(node.textContent?.trim() ?? ""));
+      if (otherOption) break;
+      if (selectedRow(parent)) return true;
+    }
+    return false;
+  }, { selected: selectedModelState, knownNames: [...qishuiModels, ...qishuiAiVideoModels, "Seedance 2.5"] }, { timeout: modelWaitMs });
+}
+
+export async function selectQishuiAiSongModel(page: Page, request: QishuiAiSongRequest, check: Guard) {
+  const guard = () => {
+    check();
+    if (page.isClosed() || !aiStudioRoute(new URL(page.url()))) throw Error("QISHUI_AI_STUDIO_PAGE_UNAVAILABLE");
+  };
   guard();
+  const toolbar = page.locator('[data-composer-left-actions="true"]').filter({ visible: true });
+  const scope = await toolbar.count() ? toolbar : page;
+  const trigger = scope.getByRole("button", { name: /^(?:选择模型|模型选择)$/u }).filter({ visible: true });
+  // Older composer layouts have no model controls and use the site's default.
+  if (request.modelCategory === "auto" && scope === page && !await trigger.count()) return "auto";
+  const closePanel = async (panel: Locator) => {
+    if (!await panel.count()) return;
+    await clickModelControl(trigger, guard, modelControlError);
+    await waitUntil(guard, async () => !await panel.count(), modelWaitMs, modelPanelError);
+  };
+
+  const modelName = request.model === "modelName-aATc2D" ? "Seedance 2.5" : request.model?.trim();
+  if (request.modelCategory !== "auto" && !modelName) throw Error("QISHUI_AI_MODEL_REQUIRED");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const panel = await setAiModelAuto(page, trigger, guard, request.modelCategory === "auto");
+      if (request.modelCategory !== "auto" && modelName) {
+        const categoryName = request.modelCategory === "music" ? "音乐" : "视频";
+        const tab = panel.getByRole("tab", { name: categoryName, exact: true }).filter({ visible: true });
+        const category = await tab.count() ? tab : panel.getByText(categoryName, { exact: true }).filter({ visible: true });
+        if (await category.count() !== 1 || await category.getAttribute("aria-selected") !== "true") {
+          await clickModelControl(category, guard, modelCategoryError);
+          await waitUntil(guard, async () => await category.count() === 1 &&
+            await category.getAttribute("aria-selected") !== "false", modelWaitMs, modelCategoryError);
+        }
+        const option = panel.getByText(modelName, { exact: true }).filter({ visible: true });
+        if (!await isSelectedAiModel(option)) {
+          await clickModelControl(option, guard, modelChoiceError);
+          await waitUntil(guard, async () => !await panel.count() || await isSelectedAiModel(option), modelWaitMs, modelStateError);
+        }
+        const reopened = await openAiModelPanel(page, trigger, guard);
+        await waitUntil(guard, () => isSelectedAiModel(reopened.getByText(modelName, { exact: true }).filter({ visible: true })),
+          modelWaitMs, modelStateError);
+        await closePanel(reopened);
+        return "selected";
+      }
+      await closePanel(panel);
+      return "auto";
+    } catch (error) {
+      guard();
+      const code = error instanceof Error ? (error.name === "TimeoutError" ? modelStateError : error.message) : "";
+      if (!recoverableModelErrors.has(code)) throw error;
+      if (attempt === 1 && request.modelCategory !== "music") throw Error(code, { cause: error });
+      await recordBrowserStep("wait", "error", "ai-verify-model-selection", { code });
+    }
+  }
+  const fallback = await setAiModelAuto(page, trigger, guard, true);
+  await closePanel(fallback);
+  await recordBrowserStep("wait", "ok", "ai-model-fallback-to-auto", { target: "model-auto-switch" });
+  return "fallback";
 }
 
 function aiSongInstrumental(input: AiInput) {
@@ -327,7 +467,7 @@ async function sendAiComposerText(page: Page, text: string, guard: Guard, dispat
 }
 
 export async function sendQishuiAiSongPrompt(page: Page, input: AiInput, guard: Guard,
-  dispatched: () => void | Promise<void>) {
+  dispatched: () => void | Promise<void>, onModelFallback?: () => void) {
   const request = aiRequest(input);
   const inspiration = request.inspiration.trim();
   if (!inspiration || inspiration.length > 50_000) throw Error("QISHUI_AI_INSPIRATION_INVALID");
@@ -337,7 +477,7 @@ export async function sendQishuiAiSongPrompt(page: Page, input: AiInput, guard: 
   await requireAiSongLogin(page);
   if (!aiStudioRoute(new URL(page.url())))
     throw Error("QISHUI_AI_STUDIO_PAGE_UNAVAILABLE");
-  await selectQishuiAiSongModel(page, request, guard);
+  if (await selectQishuiAiSongModel(page, request, guard) === "fallback") onModelFallback?.();
   if (request.materials) await configureQishuiAiSongMaterials(page, request.materials, guard);
   const baseline = new Set((await readMessages(page)).flatMap(replyKeys));
   await sendAiComposerText(page, prompt, guard, dispatched);
@@ -655,10 +795,11 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
 }
 
 export async function generateQishuiAiSongs(page: Page, input: AiInput, guard: Guard,
-  dispatched: () => void | Promise<void>, onConversation?: (url: string) => void): Promise<[QishuiAiSongCandidate, QishuiAiSongCandidate]> {
+  dispatched: () => void | Promise<void>, onConversation?: (url: string) => void,
+  onModelFallback?: () => void): Promise<[QishuiAiSongCandidate, QishuiAiSongCandidate]> {
   const existingNotices = await qishuiGenerationFailureNotices(page).elementHandles();
   try {
-    const baseline = await sendQishuiAiSongPrompt(page, input, guard, dispatched);
+    const baseline = await sendQishuiAiSongPrompt(page, input, guard, dispatched, onModelFallback);
     const suppliedLyrics = /(?:【歌词】|^\s*歌词\s*[：:]|^\s*\[(?:verse|chorus|主歌|副歌)[^\]]*\])[\t ]*\r?\n\s*\S/imu
       .test(aiRequest(input).inspiration);
     return await traceBrowserOperation("wait", "ai-wait-song-pair", "current-song-reply", generationTimeout,

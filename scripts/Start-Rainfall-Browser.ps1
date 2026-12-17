@@ -113,6 +113,7 @@ $fingerprintParts = [System.Collections.Generic.List[string]]::new()
 $fingerprintParts.Add("node=$version")
 $fingerprintParts.Add("lock=$lockHash")
 $fingerprintParts.Add("updateFeed=$($env:RAINFALL_UPDATE_FEED_URL)")
+$fingerprintParts.Add("membershipRelease=$($env:RAINFALL_MEMBERSHIP_RELEASE_URL)")
 foreach ($name in @('src','assets','scripts','templates','package.json','package-lock.json','tsconfig.json')) {
     $item = Join-Path $snapshot $name
     if (Test-Path -LiteralPath $item -PathType Container) {
@@ -263,6 +264,9 @@ if ($env:RAINFALL_WEB_DATA_ROOT) {
 }
 $env:RAINFALL_DATA_ROOT = [IO.Path]::GetFullPath($dataRoot)
 $env:RAINFALL_MODE = 'production'
+if (!$env:RAINFALL_MEMBERSHIP_URL -and !$env:RAINFALL_MEMBERSHIP_RELEASE_URL) {
+    $env:RAINFALL_MEMBERSHIP_URL = 'http://127.0.0.1:8118'
+}
 Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 Write-Host "Rainfall data: $env:RAINFALL_DATA_ROOT"
 Write-Host 'Keep this window open while using Rainfall Studio.'
