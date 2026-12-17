@@ -2562,11 +2562,17 @@ const inlineAstraRelease = title => astraRelease(title).split('<button data-acti
   </script>`;
 
 test("汽水页内授权先勾选协议，等待按钮启用后仅提交一次", async t => {
-  const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
+  const withLegacyPerformer = title => inlineAstraRelease(title).replace('<div id="review" hidden>',
+    `<div id="performer-required">请选择表演者</div>
+     <button type="button" aria-checked="false" onclick="this.setAttribute('aria-checked', 'true');
+        document.querySelector('#performer-required').hidden=true;">我是表演者</button>
+     <div id="review" hidden>`);
+  const { page, settings, guard } = await setup(t, studio, withLegacyPerformer);
   const title = "本次候选";
   await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
   const terms = await prepareQishuiAuthorization(page, title, settings, guard);
   assert.match(terms, /汽水音乐合作平台授权协议/u);
+  assert.equal(await page.getByRole("button", { name: "我是表演者", exact: true }).getAttribute("aria-checked"), "true");
   const checkbox = page.getByRole("checkbox", { name: "我已阅读并同意", exact: true });
   const button = page.getByRole("button", { name: "确认授权并发布", exact: true });
   const events = async () => JSON.parse(await page.locator("body").getAttribute("data-events") ?? "[]");

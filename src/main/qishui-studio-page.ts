@@ -1723,7 +1723,9 @@ async function readPublishValidation(page: Page, songType: QishuiStudioSettings[
 }
 
 async function selectSelfAsAuthor(page: Page, label: "我是表演者" | "我是词作者" | "我是曲作者", guard: Guard) {
-  const checkbox = page.getByRole("checkbox", { name: label, exact: true }).filter({ visible: true });
+  const namedCheckbox = page.getByRole("checkbox", { name: label, exact: true });
+  const performerButton = page.locator("button[aria-checked]").filter({ hasText: /^我是表演者$/u });
+  const checkbox = (label === "我是表演者" ? namedCheckbox.or(performerButton) : namedCheckbox).filter({ visible: true });
   if (await checkbox.count() !== 1) throw Error("QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE");
   const checked = async () => await checkbox.getAttribute("aria-checked") === "true";
   if (!await checked()) {
