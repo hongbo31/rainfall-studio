@@ -2561,6 +2561,74 @@ const inlineAstraRelease = title => astraRelease(title).split('<button data-acti
     }
   </script>`;
 
+test("汽水确认授权并发布前重新等待完整版和高光片段上传", async t => {
+  const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
+  const title = "暖罄鸣弦";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  await page.evaluate(() => {
+    const full = document.querySelector('[data-audio-row="full"]');
+    const clips = document.querySelector('[data-clips-slot]');
+    const notice = document.createElement("div");
+    notice.setAttribute("role", "alert");
+    notice.textContent = "第 1 首《暖罄鸣弦》-高光片段: 尚未上传完成, 请等待上传完成";
+    document.body.append(notice);
+    full.setAttribute("aria-busy", "true");
+    clips.setAttribute("aria-busy", "true");
+    setTimeout(() => {
+      full.removeAttribute("aria-busy");
+      document.body.dataset.fullUploaded = "yes";
+    }, 700);
+    setTimeout(() => {
+      clips.removeAttribute("aria-busy");
+      document.body.dataset.clipUploaded = "yes";
+    }, 1300);
+    setTimeout(() => notice.remove(), 2300);
+  });
+  let dispatches = 0;
+  await authorizeQishuiRelease(page, title, terms, settings, guard, async () => {
+    dispatches++;
+    const { fullUploaded, clipUploaded } = await page.locator("body").evaluate(body => body.dataset);
+    assert.equal(fullUploaded, "yes");
+    assert.equal(clipUploaded, "yes");
+    assert.equal(await page.getByRole("alert").count(), 0);
+  });
+  assert.equal(dispatches, 1);
+  assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+});
+
+test("汽水记录提交后音频再次上传时仍等到就绪才点击发布", async t => {
+  const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
+  const title = "青灯听晚风";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  await authorizeQishuiRelease(page, title, terms, settings, guard, async () => {
+    await page.locator('[data-audio-row="full"]').evaluate(row => {
+      row.setAttribute("data-uploading", "true");
+      const button = document.querySelector('[data-action="submit"]');
+      button.addEventListener("click", () => {
+        document.body.dataset.fullUploadingAtClick = row.getAttribute("data-uploading") ?? "no";
+      });
+      setTimeout(() => row.removeAttribute("data-uploading"), 1100);
+    });
+  });
+  assert.equal(await page.locator("#review").isVisible(), true);
+  assert.equal(await page.locator("body").getAttribute("data-full-uploading-at-click"), "no");
+  assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+});
+
+test("汽水官网拒绝未上传完成的音频时保留原因且不重复发布", async t => {
+  const { page, settings, guard } = await setup(t, studio, title => inlineAstraRelease(title)
+    .replace("document.querySelector('#review').hidden = false;",
+      `document.body.insertAdjacentHTML('beforeend', '<div role="alert">高光片段: 尚未上传完成, 请等待上传完成</div>');`));
+  const title = "本次候选";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  await assert.rejects(authorizeQishuiRelease(page, title, terms, settings, guard, () => {}),
+    { message: "QISHUI_RELEASE_AUDIO_NOT_READY" });
+  assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+});
+
 test("汽水页内授权先勾选协议，等待按钮启用后仅提交一次", async t => {
   const withLegacyPerformer = title => inlineAstraRelease(title).replace('<div id="review" hidden>',
     `<div id="performer-required">请选择表演者</div>
@@ -2603,6 +2671,48 @@ test("汽水页内授权勾选被官网重置后阻止提交", async t => {
   }), /QISHUI_AUTHORIZATION_UNVERIFIED/u);
   assert.equal(await page.locator("#review").isVisible(), false);
 });
+
+test("汽水已点发布后发现页面报错，为待对账步骤保存截图", { timeout: 35_000 }, async t => {
+  const { page, input, settings, guard } = await setup(t, studio, title => inlineAstraRelease(title)
+    .replace("document.querySelector('#review').hidden = false;",
+      "document.body.insertAdjacentHTML('beforeend', '<div role=\"alert\">发布失败，请稍后查看</div>');"));
+  const root = await studioLogRoot(t);
+  const checkpoints = [];
+  const runner = new QishuiStudio(root, async record => { checkpoints.push(record.phase); });
+  await runner.releaseCandidate(input.accountId, input.requestId, { id: "301_302", title: "历史作品" },
+    settings, guard, async () => page, undefined, undefined, { runId: randomUUID(), check: async () => {} });
+  await waitForRound(runner, input.accountId);
+  const result = runner.status(input.accountId);
+  assert.equal(result.state, "unknown");
+  assert.equal(result.step, "waiting-review");
+  assert.equal(result.reason, "QISHUI_RELEASE_REVIEW_PAGE_ERROR");
+  assert.ok(result.screenshotId);
+  assert.equal(result.screenshotReason, undefined);
+  const evidence = JSON.parse(await readFile(path.join(root, "diagnostics", "automation", result.screenshotId + ".json"), "utf8"));
+  assert.equal(evidence.hasScreenshot, true);
+  assert.equal(evidence.step, "waiting-review");
+  assert.equal(evidence.runId, input.requestId);
+  assert.deepEqual(checkpoints, ["releasing", "submitting"]);
+  assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+});
+
+for (const restored of [true, false]) test(`汽水已点发布后等待本次窗口登录${restored ? "恢复" : "确认"}且只提交一次`,
+  { timeout: 30_000 }, async t => {
+    const { page, settings, guard } = await setup(t, studio, title => inlineAstraRelease(title)
+      .replace("document.querySelector('#review').hidden = false;", `
+        document.body.insertAdjacentHTML('beforeend', '<div role="dialog" id="login"><input placeholder="请输入手机号"></div>');
+        ${restored ? "setTimeout(() => { document.querySelector('#login').remove(); document.querySelector('#review').hidden = false; }, 700);" : ""}
+      `));
+    const title = "本次候选";
+    await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+    const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+    let dispatches = 0;
+    const publish = authorizeQishuiRelease(page, title, terms, settings, guard, () => { dispatches++; });
+    if (restored) await publish;
+    else await assert.rejects(publish, /QISHUI_RELEASE_REVIEW_LOGIN_REQUIRED/u);
+    assert.equal(dispatches, 1);
+    assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+  });
 
 function collapsedInlineRelease(title, renamedControls = false) {
   return inlineAstraRelease(title)
@@ -2737,7 +2847,7 @@ for (const [noticeTiming, label] of [
 }
 
 for (const recovers of [true, false]) {
-  test(`汽水音频片段失败时只重试本曲，${recovers ? "第三次恢复后继续" : "三次仍失败时停止"}`, { timeout: 16_000 }, async t => {
+  test(`汽水音频片段失败时只重试本曲，${recovers ? "第三次恢复后继续" : "三次仍失败时停止"}`, { timeout: 24_000 }, async t => {
     const { page, settings, guard } = await setup(t, studio, astraRelease);
     const title = "空山候";
     await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
@@ -2783,7 +2893,7 @@ for (const recovers of [true, false]) {
       };
     }, recovers);
 
-    const deadline = Date.now() + 12_000;
+    const deadline = Date.now() + 18_000;
     const result = prepareQishuiAuthorization(page, title, settings, () => {
       guard();
       if (Date.now() > deadline) throw Error("HIGHLIGHT_TEST_DEADLINE");
@@ -2851,6 +2961,28 @@ for (const lastAudio of ["完整版音频", "音频片段"]) {
     assert.equal(await page.getByRole("checkbox").isChecked(), false);
   });
 }
+
+test("汽水发布按钮已启用时仍等待重新上传的片段", async t => {
+  const { page, settings, guard } = await setup(t, studio, astraRelease);
+  const title = "暖罄鸣弦";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  await page.evaluate(() => {
+    const button = document.querySelector('[data-action="submit"]');
+    const clips = document.querySelector('[data-clips-slot]');
+    button.addEventListener("mouseenter", () => {
+      clips.setAttribute("data-upload-status", "uploading");
+      setTimeout(() => {
+        clips.removeAttribute("data-upload-status");
+        document.body.dataset.clipUploaded = "yes";
+      }, 1300);
+    }, { once: true });
+    button.addEventListener("click", () => {
+      document.body.dataset.clipReadyAtClick = document.body.dataset.clipUploaded || "no";
+    });
+  });
+  assert.equal(await prepareQishuiAuthorization(page, title, settings, guard), "本次授权条款");
+  assert.equal(await page.locator("body").getAttribute("data-clip-ready-at-click"), "yes");
+});
 
 for (const [scenario, reason] of [
   ["发布前", "QISHUI_RELEASE_PREFILLED_AUDIO_INVALID"],

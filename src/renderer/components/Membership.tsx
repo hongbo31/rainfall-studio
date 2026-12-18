@@ -2,7 +2,8 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import qrcode from "qrcode-generator";
 import { normalizeInvitationCode } from "../../shared/membership";
 import type {
-  MemberAccount, MemberReferralProfile, MemberWallet, MembershipOrder, MembershipPackage, MembershipPayment, MembershipStatus, MemberWithdrawal,
+  MemberAccount, MemberReferralProfile, MemberWallet, MembershipLoginFields, MembershipOrder, MembershipPackage,
+  MembershipPayment, MembershipStatus, MemberWithdrawal,
 } from "../../shared/membership";
 import "./membership.css";
 
@@ -131,6 +132,8 @@ function SignIn({ status, refresh }: { status: MembershipStatus; refresh: Status
   const [username, setUsername] = useState("");
   const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
+  const [bindPassword, setBindPassword] = useState("");
+  const [remember, setRemember] = useState(true);
   const [code, setCode] = useState("");
   const [invite, setInvite] = useState(() => normalizeInvitationCode(new URLSearchParams(window.location.search).get("invite")) ?? "");
   const [message, setMessage] = useState("");
@@ -138,6 +141,8 @@ function SignIn({ status, refresh }: { status: MembershipStatus; refresh: Status
   const [retryAt, setRetryAt] = useState(0);
   const [now, setNow] = useState(Date.now);
   const submitting = useRef(false);
+  const loginEdited = useRef(false);
+  const passwordFilled = useRef(false);
   const inviteEdited = useRef(false);
   const remaining = Math.max(0, Math.ceil((retryAt - now) / 1000));
   const run = async (operation: () => Promise<void>) => {
@@ -155,12 +160,12 @@ function SignIn({ status, refresh }: { status: MembershipStatus; refresh: Status
   const start = () => void run(async () => {
     await request("startWechat");
     setCode("");
-    setPassword("");
+    setBindPassword("");
     setRetryAt(0);
     setStage("waiting");
   });
   const returnToPassword = () => {
-    setPassword("");
+    setBindPassword("");
     setMessage("");
     setStage("initial");
   };
@@ -169,6 +174,17 @@ function SignIn({ status, refresh }: { status: MembershipStatus; refresh: Status
       inviteEdited.current = true;
       setInvite(event.target.value);
     }} /></label>;
+  useEffect(() => {
+    if (!status.passwordSignIn) return;
+    let active = true;
+    void request<MembershipLoginFields | null>("rememberedLogin").then(saved => {
+      if (!active || loginEdited.current || !saved) return;
+      setUsername(saved.username);
+      setPassword(saved.password);
+      passwordFilled.current = true;
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [status.passwordSignIn]);
   useEffect(() => {
     const url = new URL(window.location.href);
     if (url.searchParams.has("invite")) {
@@ -229,8 +245,8 @@ function SignIn({ status, refresh }: { status: MembershipStatus; refresh: Status
         void run(async () => {
           const inviteCode = invite.trim() ? normalizeInvitationCode(invite) : undefined;
           if (invite.trim() && !inviteCode) throw Error("请输入 8 位字母或数字组成的邀请码。");
-          await request("bindPhone", { phone, code, password, inviteCode: inviteCode ?? "" });
-          setPassword("");
+          await request("bindPhone", { phone, code, password: bindPassword, inviteCode: inviteCode ?? "" });
+          setBindPassword("");
           await refresh();
         });
       }}>
@@ -245,8 +261,8 @@ function SignIn({ status, refresh }: { status: MembershipStatus; refresh: Status
             setRetryAt(time + value.retryAfterSeconds * 1000);
           })}>{remaining ? remaining + " 秒后重发" : "获取验证码"}</button>
         </div>
-        <label>设置密码<input type="password" autoComplete="new-password" minLength={10} required value={password}
-          aria-describedby="membership-password-hint" onChange={event => setPassword(event.target.value)} /></label>
+        <label>设置密码<input type="password" autoComplete="new-password" minLength={10} required value={bindPassword}
+          aria-describedby="membership-password-hint" onChange={event => setBindPassword(event.target.value)} /></label>
         <small id="membership-password-hint">至少 10 个字符。</small>
         {invitationInput}
         <button className="primary" disabled={busy}>注册并登录</button>
@@ -256,18 +272,37 @@ function SignIn({ status, refresh }: { status: MembershipStatus; refresh: Status
         className="membership-stack" onSubmit={event => {
           event.preventDefault();
           void run(async () => {
-            await request("password", { username, password });
+            await request("password", { username, password, remember });
             setPassword("");
             await refresh();
           });
         }}>
         <label>账号名或手机号
           <input autoComplete="username" autoCapitalize="none" spellCheck={false} required maxLength={32}
-            value={username} onChange={event => setUsername(event.target.value)} />
+            value={username} onChange={event => {
+              loginEdited.current = true;
+              setUsername(event.target.value);
+              if (passwordFilled.current) {
+                passwordFilled.current = false;
+                setPassword("");
+              }
+            }} />
         </label>
         <label>密码
           <input type="password" autoComplete="current-password" required
-            value={password} onChange={event => setPassword(event.target.value)} />
+            value={password} onChange={event => {
+              loginEdited.current = true;
+              passwordFilled.current = false;
+              setPassword(event.target.value);
+            }} />
+        </label>
+        <label className="membership-remember">
+          <input type="checkbox" checked={remember} disabled={busy} onChange={event => {
+            loginEdited.current = true;
+            setRemember(event.target.checked);
+            if (!event.target.checked) void request("forgetRememberedLogin").catch(() => undefined);
+          }} />
+          记住账号密码
         </label>
         <button className="primary" disabled={busy || !status.serviceAvailable}>登录</button>
         {status.wechatSignIn && <button type="button" disabled={busy} onClick={start}>微信扫码登录</button>}

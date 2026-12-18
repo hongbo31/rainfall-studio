@@ -3,7 +3,7 @@ import { doubaoLyricSchemas, type DoubaoLyricStart, type DoubaoLyricRun } from "
 import type { LyricBlueprintCount } from "../shared/lyric-blueprints";
 import { recordDoubaoTitles, recentEngineTitles } from "./doubao-lyrics-history";
 import {
-  lyricGenerationMessages, lyricNamingMessages, lyricReviewMessages, lyricReviewScopeCorrection,
+  lyricGenerationMessages, lyricNamingMessages, lyricReviewMessages,
   readLyricGeneration, readLyricNames, readLyricReview, type LyricCompositionMode, type LyricNamePair, type LyricPipelineDraft,
 } from "./lyric-pipeline";
 import { requestedLyricReferenceCount } from "./lyric-blueprints";
@@ -147,7 +147,7 @@ export class DoubaoLyrics {
     const previousReview = job.reviews?.at(-1);
     const savedReview = previousReview && previousReview.lyrics === generated.draft.lyrics
       ? readLyricReview(JSON.stringify(previousReview)) : null;
-    const review = savedReview?.matchesScope ? savedReview.review : null;
+    const review = savedReview?.review;
     return {
       ...next, referenceTitles: generated.referenceTitles,
       draft: review ? { ...generated.draft, review } : generated.draft,
@@ -195,7 +195,6 @@ export class DoubaoLyrics {
       if (!live(job) || !job.turnId || job.turnId !== turnId) return publicRun(job);
       if (job.workflow !== "compose-review-name") return this.fail(id, "DOUBAO_REPLY_INTERRUPTED", turnId);
       let correction = "回复格式或字段不符合要求，请按指定 JSON 完整返回。";
-      let reason = "DOUBAO_REPLY_INVALID";
       if (job.phase === "generate") {
         const reply = readLyricGeneration(raw, job.kind, job.requiredCount);
         if (reply && this.references.accept(job.promptTemplateId, job.requestId, reply.referenceTitles)) {
@@ -205,7 +204,7 @@ export class DoubaoLyrics {
         if (reply) correction = "请从排除清单以外重新选择借鉴歌曲，确保名称不重复。";
       } else if (job.phase === "review") {
         const result = readLyricReview(raw);
-        if (result?.matchesScope) {
+        if (result) {
           const { lyrics, review } = result;
           const { score } = review;
           const draft = { ...job.draft!, lyrics, review };
@@ -213,10 +212,6 @@ export class DoubaoLyrics {
           return this.save({ ...job, draft, ...reviewOutcome(job.reviewSettings, round, score), round, score,
             reviews: [...(job.reviews ?? []), { round, ...review, lyrics }],
             turnId: undefined, corrections: 0, correction: undefined });
-        }
-        if (result) {
-          correction = lyricReviewScopeCorrection;
-          reason = "LYRIC_STYLE_OR_THEME_MISMATCH";
         }
       } else {
         const excludedTitles = this.recentTitles(job);
@@ -235,7 +230,7 @@ export class DoubaoLyrics {
         job.retained = retained;
         correction = "请换一个符合文件名规则、区别于另一个名称和近期排除清单的新歌名，只调整缺少的名称。";
       }
-      if (job.corrections >= 2) return this.fail(id, reason, turnId);
+      if (job.corrections >= 2) return this.fail(id, "DOUBAO_REPLY_INVALID", turnId);
       return this.save({ ...job, turnId: undefined, corrections: job.corrections + 1, correction });
     });
   }

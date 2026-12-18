@@ -25,7 +25,7 @@ import { recentEngineTitles } from "./doubao-lyrics-history";
 import { readGenerationConfig } from "./generation-config";
 import { requestedLyricReferenceCount } from "./lyric-blueprints";
 import {
-  lyricGenerationMessages, lyricNamingMessages, lyricPipelineLyricsLimit, lyricReviewMessages, lyricReviewScopeCorrection,
+  lyricGenerationMessages, lyricNamingMessages, lyricPipelineLyricsLimit, lyricReviewMessages,
   inspectLyricGeneration, readLyricNames, readLyricReview, lyricTitleQualityIssue,
   type LyricNamePair, type LyricCompositionMode, type LyricDraftFields,
 } from "./lyric-pipeline";
@@ -592,8 +592,6 @@ export class LyricWritingService {
     if (!job.draft?.lyrics) return { state: "blocked", reason: "LYRIC_DRAFT_REQUIRED" };
     const review = readLyricReview(content);
     if (!review) return this.retryFormat(job, "score", result, "LYRIC_FORMAT_REVIEW_INVALID");
-    if (!review.matchesScope) return { ...this.retryResponse({ ...job, textIssue: undefined }, "score",
-      "LYRIC_STYLE_OR_THEME_MISMATCH", lyricReviewScopeCorrection), textIssue: undefined };
     if (this.exceedsLyricLimit(job, review.lyrics)) return this.retryResponse(job, "score", "WORKFLOW_LYRICS_TOO_LONG",
       "优化稿超出音乐平台字数限制，请在限制内返回完整歌词；不要删除段落或演唱标记来凑字数。");
     return {

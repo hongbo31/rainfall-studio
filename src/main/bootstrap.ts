@@ -119,6 +119,7 @@ import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiStudioSche
 import type { PlanCenterRun } from "../shared/plan-center";
 import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
 import { createMembershipAccess } from "./membership";
+import { createMembershipLoginStore } from "./membership-login-store";
 import { membershipServiceConfigPath, readMembershipServiceEndpoint } from "./membership-endpoint";
 import { membershipInvitationFromArguments, membershipInvitationHandler, membershipInvitationScheme } from "./membership-invite";
 import { createManagedAccountSlots } from "./membership-account-slots";
@@ -131,6 +132,8 @@ const membershipAccess = createMembershipAccess(
   {
     openExternal: url => shell.openExternal(url),
     getDeviceId: () => readMembershipDeviceId(membershipDevicePath(app.getPath("appData"))),
+    loginStore: createMembershipLoginStore(
+      path.join(path.dirname(membershipDevicePath(app.getPath("appData"))), "membership-login.bin"), safeStorage),
   },
 );
 const startingInvitation = membershipInvitationFromArguments(process.argv);

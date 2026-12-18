@@ -8,6 +8,8 @@ export type MemberAccount = {
   serverTime: string;
 };
 
+export type MembershipLoginFields = { username: string; password: string };
+
 export function normalizeInvitationCode(value: unknown) {
   if (typeof value !== "string") return null;
   const code = value.trim();

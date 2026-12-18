@@ -5,6 +5,7 @@ import type { Page } from "playwright-core";
 import { z } from "zod";
 import { automationAttemptIdSchema, automationFailureSchema, sunoWavDiagnosticSchema, type AutomationFailure, type AutomationFailureHistory, type AutomationEvidencePlatform, type SunoWavDiagnostic } from "../shared/automation-browser";
 import { isMiguLoginStep } from "../shared/migu-login";
+import { isQishuiLoginPage } from "./qishui-session";
 
 const origins: Record<AutomationEvidencePlatform, readonly string[]> = {
   fanqie: ["https://www.novelfm.com", "https://novelfm.com"],
@@ -42,16 +43,27 @@ async function capturePage(page: Page | undefined, platform: AutomationEvidenceP
   let navigated = false;
   const onNavigation = (frame: ReturnType<Page["mainFrame"]>) => { if (frame === page.mainFrame()) navigated = true; };
   page.on("framenavigated", onNavigation);
+  const pageChanged = () => navigated || page.url() !== before;
   try {
-    const privateForm = await page.evaluate(selector =>
+    const hasPrivateForm = async () => (platform === "qishui" && await isQishuiLoginPage(page)) || await page.evaluate(selector =>
       [...document.querySelectorAll(selector)].some(node => node.getClientRects().length > 0) ||
       /(?:数据安全验证|请输入.{0,8}验证码|扫码登录|签署人身份证)/u.test(document.body?.innerText ?? ""), privateFields);
-    if (privateForm) return { reason: "private-page" };
+    if (await hasPrivateForm()) return { reason: "private-page" };
     const bytes = await page.screenshot({ type: "png", timeout: 2500, scale: "css", caret: "hide", style: screenshotStyle });
-    return navigated || page.url() !== before ? { reason: "page-navigated" } : { bytes };
+    if (pageChanged()) return { reason: "page-navigated" };
+    if (await hasPrivateForm()) return { reason: "private-page" };
+    return pageChanged() ? { reason: "page-navigated" } : { bytes };
+  } catch (error) {
+    if (!page.isClosed() && pageChanged()) return { reason: "page-navigated" };
+    throw error;
   } finally {
     page.off("framenavigated", onNavigation);
   }
+}
+
+async function captureStablePage(page: Page | undefined, platform: AutomationEvidencePlatform) {
+  const snapshot = await capturePage(page, platform);
+  return snapshot.reason === "page-navigated" ? capturePage(page, platform) : snapshot;
 }
 
 export async function captureAutomationFailure(root: string, platform: AutomationEvidencePlatform, step: string, page: Page | undefined,
@@ -65,7 +77,7 @@ export async function captureAutomationFailure(root: string, platform: Automatio
       timeout.unref();
     });
     const snapshot = platform === "qishui" && (step === "contract" || step === "accept") ? { reason: "private-page" }
-      : await Promise.race([capturePage(page, platform).catch(error => ({
+      : await Promise.race([captureStablePage(page, platform).catch(error => ({
         reason: page?.isClosed() ? "no-page" : error instanceof Error && error.name === "TimeoutError"
           ? "capture-timeout" : "capture-unreadable",
       })), deadline]);

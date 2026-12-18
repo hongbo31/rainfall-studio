@@ -2,14 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {build} from 'esbuild';
 import {chromium} from 'playwright-core';
+import {launchHeadlessChromium} from '../scripts/lib/headless-chromium.mjs';
 
 test('Qishui requires official visible release controls and tolerates closing tabs',async t=>{
   const built=await build({entryPoints:['src/main/qishui-session.ts'],bundle:true,platform:'node',format:'esm',write:false});
-  const {inspectQishuiSession}=await import('data:text/javascript;base64,'+Buffer.from(built.outputFiles[0].contents).toString('base64'));
-  const browser=await chromium.launch({channel:'chrome',headless:true});
+  const {inspectQishuiSession,readQishuiSessionStorage,restoreQishuiSessionStorage}=await import(
+    'data:text/javascript;base64,'+Buffer.from(built.outputFiles[0].contents).toString('base64'));
+  const browser=await launchHeadlessChromium(chromium);
   t.after(()=>browser.close());
-  const page=await browser.newPage();
-  await page.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<body></body>'}));
+  const context=await browser.newContext();
+  const page=await context.newPage();
+  await context.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<body></body>'}));
   await page.goto('https://music.douyin.com/console/publish');
   assert.equal(await inspectQishuiSession(page),'unverified');
   await page.setContent('<input placeholder="请输入手机号"><button>发布全曲</button>');
@@ -33,6 +36,23 @@ test('Qishui requires official visible release controls and tolerates closing ta
   assert.equal(await inspectQishuiSession(page),'release_form');
   await page.setContent('<h2>发布全曲</h2><input aria-label="歌曲标题*"><button>cloud_upload_stroked 上传完整版</button><button>登录/注册</button>');
   assert.equal(await inspectQishuiSession(page),'login_required');
+  await page.setContent('<div data-e2e-authenticated="true"><h2>发布全曲</h2><input aria-label="歌曲标题*"></div><button>登录/注册</button>');
+  assert.equal(await inspectQishuiSession(page),'release_form');
+  await page.locator('body').evaluate(el => el.insertAdjacentHTML('beforeend', '<div role="dialog"><input placeholder="请输入手机号"></div>'));
+  assert.equal(await inspectQishuiSession(page),'login_required');
+  await page.goto('https://music.douyin.com/login');
+  assert.equal(await inspectQishuiSession(page),'login_required');
+  await page.goto('https://music.douyin.com/studio');
+  await page.evaluate(() => sessionStorage.setItem('fixture-session', 'active-tab'));
+  const target=await context.newPage();
+  await restoreQishuiSessionStorage(target,await readQishuiSessionStorage(page));
+  await target.goto('https://fixture.invalid/');
+  assert.equal(await target.evaluate(() => sessionStorage.getItem('fixture-session')),null);
+  await target.goto('https://music.douyin.com/console/complete-publish');
+  assert.equal(await target.evaluate(() => sessionStorage.getItem('fixture-session')),'active-tab');
+  await target.evaluate(() => sessionStorage.setItem('fixture-session','refreshed'));
+  await target.reload();
+  assert.equal(await target.evaluate(() => sessionStorage.getItem('fixture-session')),'refreshed');
   await page.close();
   assert.equal(await inspectQishuiSession(page),'closed');
 });

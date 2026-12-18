@@ -3,7 +3,7 @@ import path from "node:path";
 import {randomUUID} from "node:crypto";
 import { spawn } from "node:child_process";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
-import { inspectQishuiSession } from "./qishui-session";
+import { inspectQishuiSession, readQishuiSessionStorage, restoreQishuiSessionStorage } from "./qishui-session";
 import { isQishuiStudioPage, markQishuiStudioPage } from "./qishui-browser-window";
 import { dismissPuleStartupPopups, inspectPuleSession, refreshPulePageForExitPrompt, waitForPulePageLoad } from "./pule-session";
 import { puleCreateUrl, puleLoginUrl, puleOrigin, type PuleSessionState } from "../shared/pule-browser";
@@ -568,9 +568,11 @@ export class PlatformBrowserSessions {
             }),
             origins: state.origins.filter(entry => entry.origin === qishuiOrigin),
           };
-          const page = source.pages().find(tab => !tab.isClosed() && tab.url().startsWith(qishuiOrigin + "/"));
-          savedSessionStorage = page ? await page.evaluate(origin => location.origin === origin
-            ? Object.entries(window.sessionStorage) : [], qishuiOrigin).catch(() => []) : [];
+          const pages = source.pages().filter(tab => !tab.isClosed() && tab.url().startsWith(qishuiOrigin + "/"));
+          const states = await Promise.all(pages.map(inspectQishuiSession));
+          const verified = states.findIndex(state => state === "studio_ready" || state === "release_page" || state === "release_form");
+          const page = pages[verified >= 0 ? verified : states.findIndex(state => state === "unverified")];
+          if (page) savedSessionStorage = await readQishuiSessionStorage(page);
         } finally {
           if (!canonical) await source.close().catch(() => undefined);
         }
@@ -625,13 +627,7 @@ export class PlatformBrowserSessions {
     let page: Page;
     try { page = existing ?? await session.context.newPage(); }
     finally { session.openingPages--; }
-    if (session.sessionStorage.length) await page.addInitScript(({ origin, values }) => {
-      if (window !== window.top || location.origin !== origin) return;
-      const restored = "__rainfall_qishui_session_restored__";
-      if (sessionStorage.getItem(restored)) return;
-      for (const [key, value] of values) if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, value);
-      sessionStorage.setItem(restored, "1");
-    }, { origin: qishuiOrigin, values: session.sessionStorage });
+    await restoreQishuiSessionStorage(page, session.sessionStorage);
     if (studio) markQishuiStudioPage(page);
     try {
       if (!existing || page.url() !== url)

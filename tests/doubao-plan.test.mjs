@@ -118,7 +118,8 @@ for (const provider of ["yourmusic", "suno_cn"]) {
     assert.deepEqual([reviewed.phase, reviewed.targetMet], ["review", undefined]);
     const refine = jobs.next(jobId);
     assert.ok(refine.prompt.includes(finalLyrics));
-    const passed = jobs.answer(jobId, JSON.stringify({ analysis: "保留段落与演唱记号", lyrics: finalLyrics, score: 94 }), refine.turnId);
+    const passed = jobs.answer(jobId, JSON.stringify({ analysis: "保留段落与演唱记号", lyrics: finalLyrics, score: 94,
+      styleMatches: false, themeMatches: false }), refine.turnId);
     assert.deepEqual([passed.phase, passed.round, passed.targetMet], ["title", 2, true]);
     const naming = jobs.next(jobId);
     assert.equal(naming.phase, "title");

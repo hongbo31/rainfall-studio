@@ -22,9 +22,8 @@ const lyricKind = z.enum(["vocal", "instrumental", "inspiration"]);
 const languageField = z.string().trim().max(200);
 const reviewed = z.object({
   analysis: z.string().max(5000), lyrics: lyric, score: z.number().int().min(0).max(100),
-  styleMatches: z.boolean().optional(), themeMatches: z.boolean().optional(),
 });
-export const lyricReviewScopeCorrection = "请依据本首风格、主题和已选蓝本，修正偏离要求的段落，再核对 styleMatches 和 themeMatches。";
+const legacyScopeFeedback = "请依据本首风格、主题和已选蓝本，修正偏离要求的段落，再核对 styleMatches 和 themeMatches。";
 const reservedName = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]|CONIN|CONOUT)$/iu;
 const draftStyleKeys = ["style", "styleDescription", "style_description", "风格描述", "【风格描述】"];
 const draftLyricKeys = ["lyrics", "歌词", "歌词与排练谱", "【歌词】", "【歌词与排练谱】"];
@@ -197,8 +196,7 @@ export function lyricReviewMessages(draft: LyricPipelineDraft, options: {
     "只修订本稿，保留本次主题、曲风、语种、结构、演唱标记和有效内容。没有实质问题可保留原稿。只返回 JSON 对象。",
     "引擎正文仅供核对本首风格、题材、语种和结构。按引擎指定的借鉴范围使用本次已选蓝本及其题材资料。不要重选蓝本、写入范词或编造参考依据。",
     "analysis 是歌词分析结果，lyrics 是优化后的完整歌词，score 是给优化稿的 0 至 100 整数评分。",
-    '固定键名与类型示例：{"analysis":"简短分析","lyrics":"[主歌]\\n实际唱词","score":90,"styleMatches":true,"themeMatches":true}。',
-    "styleMatches 表示优化稿是否符合风格描述及引擎明确的风格要求。themeMatches 表示是否符合本次主题及引擎要求保留的蓝本主题方向。分别返回 true 或 false。",
+    '固定键名与类型示例：{"analysis":"简短分析","lyrics":"[主歌]\\n实际唱词","score":90}。',
     "lyrics 最长 " + (options.lyricsLimit ?? lyricPipelineLyricsLimit) + " 字，包含段落标记和换行。",
   ].join("\n");
   const sections = [`[风格描述]\n${draft.style}`, `[歌词]\n${draft.lyrics ?? ""}`];
@@ -209,7 +207,7 @@ export function lyricReviewMessages(draft: LyricPipelineDraft, options: {
   }));
   if (options.template) sections.push("[本次引擎正文，仅供核对]\n" + options.template);
   if (options.guidance) sections.push("[本次平台调整要求]\n" + options.guidance);
-  if (options.feedback) sections.push("[本轮更正]\n" + options.feedback);
+  if (options.feedback && options.feedback !== legacyScopeFeedback) sections.push("[本轮更正]\n" + options.feedback);
   return [{ role: "system", content: system }, { role: "user", content: sections.join("\n") }];
 }
 
@@ -217,7 +215,7 @@ export function readLyricReview(content: string) {
   const result = reviewed.safeParse(parseObject(content));
   if (!result.success) return null;
   const { lyrics, ...review } = result.data;
-  return { lyrics, review, matchesScope: review.styleMatches !== false && review.themeMatches !== false };
+  return { lyrics, review };
 }
 
 export function lyricNamingMessages(draft: LyricPipelineDraft, options: {

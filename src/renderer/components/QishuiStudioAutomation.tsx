@@ -40,7 +40,6 @@ const errors: Record<string, string> = {
   QISHUI_RELEASE_SETTINGS_PANEL_UNVERIFIED: "已点击发布设置，但发行范围控件未显示，请查看官网窗口或截图。",
   QISHUI_AUTHORIZATION_CHANGED: "官网授权内容已发生变化，请打开官网窗口核对。",
   QISHUI_AUTHORIZATION_UNVERIFIED: "未能核对官网协议勾选框或授权发布按钮，请查看官网窗口。",
-  QISHUI_RELEASE_RECEIPT_UNKNOWN: "尚未确认审核回执，请查看官网作品状态。",
   QISHUI_EXPORT_ARCHIVE_UNAVAILABLE: "没有可用的发布归档配置，请检查发布账号、模板和下载目录。",
   QISHUI_EXPORT_EDITOR_TIMEOUT: "候选歌曲进入编辑器超时，请检查汽水专属窗口。",
   QISHUI_EXPORT_RENAME_UNAVAILABLE: "没有找到可重命名的音轨。",

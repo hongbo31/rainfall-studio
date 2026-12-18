@@ -10,7 +10,7 @@ import { QishuiAiConversationUrlSchema, QishuiAiPublishUrlSchema, QishuiProjectU
 import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
 import { clickQishuiSongDetailAction, qishuiFullSongReleaseName, qishuiSongDetailEditor,
   qishuiDetailRetryDelayMs, retryQishuiDetailAction, waitForQishuiReleaseAction } from "./qishui-song-detail-action";
-import { isQishuiLoginPage } from "./qishui-session";
+import { waitForQishuiLoginRecovery } from "./qishui-session";
 import { qishuiGenerationFailureNotices } from "./qishui-generation-notices";
 import { configureQishuiExportDialog, findQishuiExportDialog,
   qishuiExportDialogTimeout as exportFormTimeout } from "./qishui-editor-export-dialog";
@@ -106,12 +106,7 @@ const readMessages = (page: Page) => readSongReplies(editorReplies(page));
 const replyKeys = ({ id, aliases }: Message) => [id, ...aliases];
 const aiStudioRoute = (url: URL) => url.origin === qishuiOrigin && !url.username && !url.password &&
   (/^\/studio(?:\/agent)?\/?$/u.test(url.pathname) || QishuiAiConversationUrlSchema.safeParse(url.href).success);
-const loginRoute = (url: URL) => url.origin === qishuiOrigin && /^\/(?:login|signin|sign-in)(?:\/|$)/iu.test(url.pathname);
 const aiSongLoginExpired = "QISHUI_AI_CONVERSATION_LOGIN_EXPIRED";
-
-async function requireAiSongLogin(page: Page, reason = "QISHUI_STUDIO_LOGIN_REQUIRED") {
-  if (loginRoute(new URL(page.url())) || await isQishuiLoginPage(page)) throw Error(reason);
-}
 
 async function uniqueVisible(page: Page, selector: ReturnType<Page["locator"]>, code: string) {
   const matching = selector.filter({ visible: true });
@@ -454,13 +449,13 @@ function aiSongInstrumental(input: AiInput) {
 
 async function sendAiComposerText(page: Page, text: string, guard: Guard, dispatched?: Guard | (() => Promise<void>)) {
   const loginError = dispatched ? "QISHUI_STUDIO_LOGIN_REQUIRED" : aiSongLoginExpired;
-  await requireAiSongLogin(page, loginError);
+  await waitForQishuiLoginRecovery(page, guard, loginError);
   const editor = await uniqueVisible(page, page.getByTestId("agent-composer-editor"), "QISHUI_AI_COMPOSER_UNAVAILABLE");
   guard();
   await editor.fill(text);
   const send = await uniqueVisible(page, page.getByRole("button", { name: "发送", exact: true }), "QISHUI_AI_SEND_UNAVAILABLE");
   await waitUntil(guard, () => send.isEnabled(), 10_000, "QISHUI_AI_SEND_UNAVAILABLE");
-  await requireAiSongLogin(page, loginError);
+  await waitForQishuiLoginRecovery(page, guard, loginError);
   await dispatched?.();
   guard();
   await send.click({ timeout: 10_000 });
@@ -474,7 +469,7 @@ export async function sendQishuiAiSongPrompt(page: Page, input: AiInput, guard: 
   const instruction = aiSongInstrumental(input) ? "请创作纯音乐，不添加人声或歌词。"
     : "请按下方的主题和风格创作一首带歌词的原创歌曲。已有完整歌词就沿用，没有歌词请先生成完整歌词，再用这版歌词和风格进入歌曲生成。提供的素材可用作创作参考，无需另查榜单或输出分析报告。";
   const prompt = `${instruction}\n\n${inspiration}`.slice(0, 50_000).replace(/[\uD800-\uDBFF]$/u, "");
-  await requireAiSongLogin(page);
+  await waitForQishuiLoginRecovery(page, guard, "QISHUI_STUDIO_LOGIN_REQUIRED");
   if (!aiStudioRoute(new URL(page.url())))
     throw Error("QISHUI_AI_STUDIO_PAGE_UNAVAILABLE");
   if (await selectQishuiAiSongModel(page, request, guard) === "fallback") onModelFallback?.();
@@ -589,7 +584,6 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
     check();
     if (page.isClosed()) throw Error("QISHUI_AI_CONVERSATION_PAGE_CLOSED");
     const url = new URL(page.url());
-    if (loginRoute(url)) throw Error(aiSongLoginExpired);
     const current = url.searchParams.get("session_id") || /^\/studio\/agent\/([^/]+)\/?$/u.exec(url.pathname)?.[1] || null;
     if (!aiStudioRoute(url) || sessionId && sessionId !== current) throw Error("QISHUI_AI_CONVERSATION_CHANGED");
     if (!savedConversation && current && url.searchParams.get("locate_type") !== "music_project" &&
@@ -621,8 +615,8 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
   const currentReplies = async () => (await readMessages(page)).filter(message => message.id && !baseline.has(message.id) &&
     !message.aliases.some(id => baseline.has(id)));
   while (Date.now() < deadline) {
+    await waitForQishuiLoginRecovery(page, check, aiSongLoginExpired);
     guard();
-    await requireAiSongLogin(page, aiSongLoginExpired);
     const current = await currentReplies();
     const latest = current.at(-1);
     const snapshot = latest && aiReplySnapshot(latest);
@@ -702,8 +696,8 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
           refreshWaiting = undefined;
           await traceBrowserOperation("click", "ai-retry-song-generation", "failed-song-retry-button", clickTimeout,
             () => refresh.click({ timeout: clickTimeout }).catch(async error => {
+              await waitForQishuiLoginRecovery(page, check, aiSongLoginExpired);
               guard();
-              await requireAiSongLogin(page, aiSongLoginExpired);
               if (error instanceof Error && error.name === "TimeoutError")
                 throw Error("QISHUI_AI_SONG_REFRESH_UNCONFIRMED", { cause: error });
               throw error;

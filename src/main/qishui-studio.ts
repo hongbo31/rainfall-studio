@@ -9,6 +9,7 @@ import { markBrowserStage, recordBrowserStep, traceBrowserOperation, withBrowser
 import { navigatePlatformPage } from "./browser-navigation";
 import { openBackgroundOfficialPage, openRelatedBrowserWindow } from "./background-page";
 import { markQishuiStudioPage, setQishuiWindowMode } from "./qishui-browser-window";
+import { readQishuiSessionStorage, restoreQishuiSessionStorage, waitForQishuiLoginRecovery } from "./qishui-session";
 import { canRetryQishuiAiRelease, QishuiAiConversationUrlSchema, QishuiProjectUrlSchema, QishuiStudioJumpUrlSchema, qishuiAiStudioUrl, qishuiCreateUrl, qishuiGenerationRetryableRejection, qishuiGenerationRetryableTimeout,
   qishuiOrigin, qishuiProjectIdFromUrl, qishuiReleaseRetryableCutoff, qishuiReleaseWorkInfoFailed } from "../shared/qishui";
 import { exportQishuiAiSong, generateQishuiAiSongs, openQishuiAiReleaseEntry, openQishuiProjectReleaseLink, sameQishuiAiSongTitle,
@@ -563,6 +564,7 @@ export class QishuiStudio {
               await page.waitForLoadState("load", { timeout: 70_000 });
           });
         }
+        await waitForQishuiLoginRecovery(page, task.guard, "QISHUI_STUDIO_LOGIN_REQUIRED");
         const requested = new URL(link);
         const projectId = qishuiProjectIdFromUrl(link);
         const conversationGuard = () => {
@@ -634,8 +636,11 @@ export class QishuiStudio {
         markQishuiStudioPage(release);
         this.trackPage(task, release);
         if (release !== entry && !directReleaseUrl) {
-          if (!openRelease)
+          if (!openRelease) {
+            if (release.context() === entry.context() && release.url() === "about:blank")
+              await restoreQishuiSessionStorage(release, await readQishuiSessionStorage(entry));
             await navigatePlatformPage(release, releaseUrl, 20_000, { platform: "ACCOUNT", origin: qishuiOrigin, guard: task.guard });
+          }
           if (entry === page) {
             await navigatePlatformPage(page, link, 20_000, { platform: "ACCOUNT", origin: qishuiOrigin, guard: task.guard })
               .catch(() => task.guard());
@@ -879,7 +884,7 @@ export class QishuiStudio {
           : "QISHUI_STUDIO_CONTROL_CHANGED";
     const originalTimeout = reason === qishuiGenerationRetryableTimeout || reason === "QISHUI_GENERATION_TIMEOUT_RECHECK_FAILED";
     const { screenshotId, screenshotReason } = (originalTimeout ? task.timeoutScreenshot : undefined) ??
-      await captureAutomationFailure(this.root, "qishui", task.authorizing ? "accept" : task.view.step,
+      await captureAutomationFailure(this.root, "qishui", task.view.step,
         task.page, reason, task.view.requestId);
     let retryReason = reason;
     let refreshed = false;

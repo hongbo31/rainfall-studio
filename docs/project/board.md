@@ -1,6 +1,10 @@
 # Rainfall Studio 项目台账
 
-2026-12-18，准备 preview.36，合入汽水、妙响、谱乐、苏诺、番茄、咪咕自动化、作词和会员服务接入。[发布交接](../../handoff/2026-12-18-preview36-release.md)
+2026-12-18，准备 preview.37，合入汽水音频就绪与会话恢复、作词优化及会员凭据回填。[发布交接](../../handoff/2026-12-18-preview37-release.md)
+
+2026-12-18，AI 作词取消优化稿风格与主题匹配拦截，DeepSeek 和豆包可继续命名并交付下游，历史失败可从原稿续跑。44 项定向用例与 Windows 后台构建通过。[交接](../../handoff/2026-12-18-lyric-review-accept-generated-draft.md)
+
+2026-12-18，Windows preview.36 已发布为 Latest，安装包、差分还原和公开更新源通过核验，独立性能回归仍有失败。[发布结果](../../handoff/2026-12-18-preview36-release.md)
 
 2026-12-18，汽水发布全曲增加音频就绪、折叠表单与页内授权的状态识别。新版官网 HTML 隔离回放已走到待授权。后台候选 `source-a3e389ab`。[验收范围](../../handoff/2026-12-18-qishui-release-page-state.md)
 

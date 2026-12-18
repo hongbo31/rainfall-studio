@@ -1,20 +1,54 @@
 import type { Page } from "playwright-core";
+import { setTimeout as delay } from "node:timers/promises";
 import { qishuiOrigin, type QishuiSessionState } from "../shared/qishui";
 import { qishuiFullSongReleaseName } from "./qishui-song-detail-action";
 
 export async function isQishuiLoginPage(page: Page): Promise<boolean> {
   try {
-    if (page.isClosed() || new URL(page.url()).origin !== qishuiOrigin) return false;
-    const indicators = [
-      page.getByText(/^\s*登录\s*[/／]\s*注册\s*$/u).filter({ visible: true }),
-      page.getByText(/^\s*登录后创作\s*$/u).filter({ visible: true }),
-      page.getByPlaceholder(/请输入.*(?:手机号|手机号码)/u).filter({ visible: true }),
-    ];
-    for (const indicator of indicators) if (await indicator.count()) return true;
-    return false;
+    if (page.isClosed()) return false;
+    const url = new URL(page.url());
+    if (url.origin !== qishuiOrigin) return false;
+    if (/^\/(?:login|signin|sign-in)(?:\/|$)/iu.test(url.pathname)) return true;
+    const loginLabel = /^\s*(?:登录\s*[/／]\s*注册|登录后创作)\s*$/u;
+    const phone = /请输入.*(?:手机号|手机号码)/u;
+    const dialog = page.getByRole("dialog").filter({ visible: true });
+    if (await dialog.getByPlaceholder(phone).filter({ visible: true }).count() ||
+        await dialog.getByText(loginLabel).filter({ visible: true }).count()) return true;
+    if (await page.locator('[data-e2e-authenticated="true"]').filter({ visible: true }).count()) return false;
+    return !!(await page.getByText(loginLabel).filter({ visible: true }).count() ||
+      await page.getByPlaceholder(phone).filter({ visible: true }).count());
   } catch {
     return false;
   }
+}
+
+export async function waitForQishuiLoginRecovery(page: Page, check: () => void, code: string) {
+  check();
+  if (!await isQishuiLoginPage(page)) return;
+  // The site can briefly render its signed-out shell while hydrating the existing session.
+  const deadline = performance.now() + 5_000;
+  do {
+    await delay(250);
+    check();
+    if (!await isQishuiLoginPage(page)) return;
+  } while (performance.now() < deadline);
+  throw Error(code);
+}
+
+export async function readQishuiSessionStorage(page: Page) {
+  return page.evaluate(origin => location.origin === origin ? Object.entries(window.sessionStorage) : [], qishuiOrigin)
+    .catch(() => []);
+}
+
+export async function restoreQishuiSessionStorage(page: Page, values: [string, string][]) {
+  if (!values.length) return;
+  await page.addInitScript(({ origin, values }) => {
+    if (window !== window.top || location.origin !== origin) return;
+    const restored = "__rainfall_qishui_session_restored__";
+    if (sessionStorage.getItem(restored)) return;
+    for (const [key, value] of values) if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, value);
+    sessionStorage.setItem(restored, "1");
+  }, { origin: qishuiOrigin, values });
 }
 
 export async function inspectQishuiSession(page: Page): Promise<QishuiSessionState> {

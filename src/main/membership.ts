@@ -1,4 +1,5 @@
 import type { RpcResult } from "../shared/contracts";
+import type { MembershipLoginStore } from "./membership-login-store";
 import { normalizeInvitationCode, type MemberAccount, type MembershipStatus } from "../shared/membership";
 import type { MembershipPolicyRequest, MembershipPolicySnapshot } from "../shared/membership-policy";
 
@@ -34,10 +35,11 @@ export function membershipOrigin(value: string): URL | undefined {
 }
 
 export function createMembershipAccess(endpoint: string, {
-  openExternal, getDeviceId, fetcher = fetch, now = () => performance.now(),
+  openExternal, getDeviceId, loginStore, fetcher = fetch, now = () => performance.now(),
 }: {
   openExternal(url: string): Promise<unknown>;
   getDeviceId(): Promise<string>;
+  loginStore?: MembershipLoginStore;
   fetcher?: typeof fetch;
   now?: () => number;
 }) {
@@ -222,6 +224,14 @@ export function createMembershipAccess(endpoint: string, {
       if (method === "status") return { ok: true, value: await status() };
       if (method === "capabilities") return { ok: true, value: { required: Boolean(origin), policy: await readPolicy() } };
       if (!origin) return denied();
+      if (method === "rememberedLogin") {
+        const value = !session && !signInBusy ? await loginStore?.read(origin.origin) : null;
+        return { ok: true, value: revision === generation && !session ? value ?? null : null };
+      }
+      if (method === "forgetRememberedLogin") {
+        await loginStore?.forget(origin.origin);
+        return { ok: true, value: null };
+      }
       if (method === "invite") return { ok: true, value: { inviteCode: invitation } };
       const payload = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
       if (method === "logout") {
@@ -243,7 +253,13 @@ export function createMembershipAccess(endpoint: string, {
             const result = await request("/v1/auth/password", {
               username: payload.username, password: payload.password, deviceId: await deviceForSignIn(),
             });
-            if (revision === generation) signedIn(result);
+            if (revision === generation) {
+              signedIn(result);
+              if (payload.remember === false) await loginStore?.forget(origin.origin);
+              else if (payload.remember === true && account) {
+                await loginStore?.remember(origin.origin, account.id, payload.username, payload.password);
+              }
+            }
             return { ok: true, value: null };
           }
           if (method === "startWechat") {
@@ -290,6 +306,7 @@ export function createMembershipAccess(endpoint: string, {
           if (!/^[a-f\d]{64}$/i.test(result.token)) throw Error("MEMBERSHIP_TOKEN_INVALID");
           session = result.token;
           revision++;
+          if (account) await loginStore?.changePassword(origin.origin, account.id, payload.password);
           return { ok: true, value: null };
         } finally {
           if (rotatingKey === key) rotatingKey = undefined;

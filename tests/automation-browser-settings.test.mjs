@@ -74,3 +74,26 @@ test("captures a real headless official-page error and masks protected inputs", 
   assert.deepEqual([...data], [255, 255, 255]);
   assert.equal((await listAutomationFailures(root))[0].code, "FIXTURE_ERROR");
 });
+
+test("retries a changed screenshot page once and excludes a redirect to login", async t => {
+  const root = await fixture(t);
+  for (const login of [false, true]) {
+    let url = "https://music.douyin.com/console/complete-publish-astra";
+    let shots = 0;
+    const page = { url: () => url, isClosed: () => false, async evaluate() { return false; },
+      mainFrame: () => ({}), on() {}, off() {}, async screenshot() {
+        if (++shots === 1) url = "https://music.douyin.com/" + (login ? "login" : "console/review");
+        return Buffer.from(shots === 1 ? "discard this" : "stable screenshot");
+      },
+    };
+    const result = await captureAutomationFailure(root, "qishui", "waiting-review", page, "QISHUI_RELEASE_RECEIPT_UNKNOWN");
+    if (login) {
+      assert.equal(result.screenshotReason, "private-page");
+      assert.equal(result.screenshotId, undefined);
+      assert.equal(shots, 1);
+    } else {
+      assert.equal(await fs.readFile(result.screenshotPath, "utf8"), "stable screenshot");
+      assert.equal(shots, 2);
+    }
+  }
+});

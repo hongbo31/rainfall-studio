@@ -1436,6 +1436,35 @@ test("a plan resumes from its saved lyric after repeated malformed reviews", t =
   assert.equal(x.center.next({ runId: run.id }).stage, "music_submit");
 });
 
+test("a plan resumes a historical style or theme review failure and forwards the new revision", t => {
+  const x = fixture(t);
+  const { run, tick, stages, claim, reply, store, item } = planLyricFixture(x);
+  tick();
+  const original = { style: "民谣", language: "中文", lyrics: "雨落在窗边" };
+  const drafted = reply(claim(), original);
+  const old = x.repo.get("lyricJobs", drafted.id);
+  x.repo.save("lyricJobs", { ...old, state: "blocked", reason: "LYRIC_STYLE_OR_THEME_MISMATCH",
+    feedback: "请依据本首风格、主题和已选蓝本，修正偏离要求的段落，再核对 styleMatches 和 themeMatches。" });
+  tick();
+  const [failed] = stages();
+  assert.equal(failed.reason, "LYRIC_STYLE_OR_THEME_MISMATCH");
+  x.rpc("retry", { attemptId: failed.id });
+  tick();
+  const review = claim();
+  assert.equal(review.phase, "score");
+  assert.match(review.messages[1].content, /雨落在窗边/u);
+  assert.doesNotMatch(review.messages.map(message => message.content).join("\n"), /styleMatches|themeMatches/u);
+  const revised = "雨滴拍着窗沿";
+  reply(review, { analysis: "改写副歌", score: 91, lyrics: revised, styleMatches: false, themeMatches: false });
+  reply(claim(), { title: "雨滴拍窗沿", alternateTitle: "雨还没有停" });
+  tick();
+  assert.deepEqual(stages()[0], failed);
+  assert.equal(stages()[1].state, "succeeded");
+  assert.equal(store.get("item", item.id).material.lyrics, revised);
+  assert.equal(store.get("item", item.id).material.musicPrompt, original.style);
+  assert.equal(x.center.next({ runId: run.id }).stage, "music_submit");
+});
+
 test("a plan resumes naming from its saved review without scanning unrelated executions", t => {
   const x = fixture(t);
   const { run, tick, stages, claim, reply } = planLyricFixture(x);
@@ -1927,8 +1956,12 @@ function musicFixture(t, { secondSinger, instrumental, vocalGender, count, graph
     }, withMusicAdapter: async (_scope, f) => f(adapter) },
     rpc: async (method, raw) => {
       if (method === "internal.planPule.assets") observeAssets?.(raw.songs);
-      if (method === "internal.planCenter.stepLogs") return { ok: true, value: x.center.appendStepLogs(raw) };
-      try { return { ok: true, value: await planPuleAction(x.studio, method.split(".").at(-1), raw) }; }
+      try {
+        const value = method === "internal.planCenter.stepLog" ? x.center.appendStepLog(raw)
+          : method === "internal.planCenter.stepLogs" ? x.center.appendStepLogs(raw)
+          : await planPuleAction(x.studio, method.split(".").at(-1), raw);
+        return { ok: true, value };
+      }
       catch (error) { fixtureErrors.push(error.message); return { ok: false, error: { code: error.message } }; }
     } });
   const writeLyrics = (n, words = "灯下等你 " + n, style = "吉他民谣") => {

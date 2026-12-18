@@ -196,8 +196,28 @@ async function postFixture(pathname, body) {
 let host;
 let browser;
 let desktop;
+let exitRequest;
+async function closeTestClient() {
+  await desktop?.close();
+  desktop = undefined;
+  await browser?.close();
+  browser = undefined;
+  if (host && host.exitCode === null && host.signalCode === null) {
+    const exited = once(host, "exit");
+    await fs.writeFile(exitRequest, "");
+    let timer;
+    try {
+      await Promise.race([exited, new Promise(resolve => {
+        timer = setTimeout(() => { host.kill(); resolve(); }, 5000);
+      })]);
+      await exited;
+    } finally { clearTimeout(timer); }
+  }
+  host = undefined;
+}
 try {
   const app = path.join(run, "app");
+  exitRequest = path.join(app, "exit-request");
   await fs.mkdir(app);
   await fs.writeFile(path.join(app, "package.json"), JSON.stringify({ name: "rainfall-membership-test", version: "0.0.0", main: "test-host.cjs" }));
   await fs.writeFile(path.join(app, "test-host.cjs"), `
@@ -206,6 +226,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const fail = error => { console.error(error); app.exit(1); };
 process.on("uncaughtException", fail);
+const exitRequest = path.join(__dirname, "exit-request");
+setInterval(() => {
+  if (!fs.existsSync(exitRequest)) return;
+  fs.unlinkSync(exitRequest);
+  app.quit();
+}, 100).unref();
 shell.openExternal = async raw => {
   const url = new URL(raw);
   if (url.origin !== "https://open.weixin.qq.com" || url.pathname !== "/connect/qrconnect" ||
@@ -236,39 +262,42 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
   delete env.RAINFALL_MEMBERSHIP_RELEASE_URL;
   let page;
   let browserLaunchUrl;
-  if (native) {
-    desktop = await _electron.launch({ executablePath: electron, args: [app, "--membership-native-qa"], env, cwd: run });
-    page = await desktop.firstWindow();
-    assert.equal(await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(window => window.isVisible())), false);
-  } else {
-    host = spawn(electron, [app, "--rainfall-browser", "--rainfall-browser-no-open", "--rainfall-browser-fresh"], {
-      env, windowsHide: true, cwd: run, stdio: ["ignore", "pipe", "pipe"],
-    });
-    browserLaunchUrl = await new Promise((resolve, reject) => {
-      let output = "";
-      const timer = setTimeout(() => reject(Error("Browser workbench startup timed out. " + output.slice(-3500))), 35_000);
-      host.stderr.on("data", data => { output += data.toString(); });
-      host.stdout.on("data", data => {
-        output += data.toString();
-        const match = /^RAINFALL_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+\/#\S+)/m.exec(output);
-        if (match) { clearTimeout(timer); resolve(match[1]); }
-      });
-      host.once("exit", code => { clearTimeout(timer); reject(Error("Browser workbench exited " + code + ". " + output.slice(-3500))); });
-      host.once("error", error => { clearTimeout(timer); reject(error); });
-    });
-    browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
-    page = await browser.newPage();
-    await page.goto(browserLaunchUrl);
-  }
   const pageErrors = [];
-  page.on("pageerror", error => pageErrors.push(error.message));
-  await page.waitForFunction(() => typeof window.rainfall?.call === "function");
+  async function launchTestClient() {
+    if (native) {
+      desktop = await _electron.launch({ executablePath: electron, args: [app, "--membership-native-qa"], env, cwd: run });
+      page = await desktop.firstWindow();
+      assert.equal(await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(window => window.isVisible())), false);
+    } else {
+      host = spawn(electron, [app, "--rainfall-browser", "--rainfall-browser-no-open", "--rainfall-browser-fresh"], {
+        env, windowsHide: true, cwd: run, stdio: ["ignore", "pipe", "pipe"],
+      });
+      browserLaunchUrl = await new Promise((resolve, reject) => {
+        let output = "";
+        const timer = setTimeout(() => reject(Error("Browser workbench startup timed out. " + output.slice(-3500))), 35_000);
+        host.stderr.on("data", data => { output += data.toString(); });
+        host.stdout.on("data", data => {
+          output += data.toString();
+          const match = /^RAINFALL_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+\/#\S+)/m.exec(output);
+          if (match) { clearTimeout(timer); resolve(match[1]); }
+        });
+        host.once("exit", code => { clearTimeout(timer); reject(Error("Browser workbench exited " + code + ". " + output.slice(-3500))); });
+        host.once("error", error => { clearTimeout(timer); reject(error); });
+      });
+      browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
+      page = await browser.newPage();
+      await page.goto(browserLaunchUrl);
+    }
+    page.on("pageerror", error => pageErrors.push(error.message));
+    await page.waitForFunction(() => typeof window.rainfall?.call === "function");
+  }
+  await launchTestClient();
   const publicStatus = await page.evaluate(() => window.rainfall.call("membership.status"));
   assert.equal(publicStatus.value?.required, true, "the client should use the configured membership backend");
   await page.getByRole("heading", { name: "登录工作台" }).waitFor();
   const blocked = await page.evaluate(() => window.rainfall.call("snapshot"));
   assert.equal(blocked.error?.code, "MEMBERSHIP_REQUIRED");
-  const memberButton = page.getByRole("button", { name: "我的会员", exact: true });
+  let memberButton = page.getByRole("button", { name: "我的会员", exact: true });
   assert.equal(await page.getByRole("button", { name: "注册账号", exact: true }).count(), 0);
   const disabledRegistration = await page.evaluate(() => window.rainfall.call("membership.register", {}));
   assert.equal(disabledRegistration.ok, false);
@@ -290,6 +319,25 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
   assert.equal(passwordStatus.value.account.username, "fixture_member");
   assert.equal(JSON.stringify(passwordStatus).includes(passwordMember.token), false);
   await logoutPasswordMember();
+  const encrypted = await fs.readFile(path.join(localProfile, "RainfallStudio", "membership-login.bin"));
+  assert.equal(encrypted.includes("test password 123"), false);
+  assert.equal(encrypted.includes("fixture_member"), false);
+  const passwordCalls = calls.filter(url => url === "/v1/auth/password").length;
+  await closeTestClient();
+  await launchTestClient();
+  memberButton = page.getByRole("button", { name: "我的会员", exact: true });
+  await page.getByRole("heading", { name: "登录工作台" }).waitFor();
+  const loginName = page.getByLabel("账号名或手机号", { exact: true });
+  const loginPassword = page.getByLabel("密码", { exact: true });
+  await page.waitForFunction(() => document.querySelector('input[autocomplete="current-password"]')?.value === "test password 123");
+  assert.equal(await loginName.inputValue(), "fixture_member");
+  assert.equal(calls.filter(url => url === "/v1/auth/password").length, passwordCalls);
+  await loginName.fill("another_member");
+  assert.equal(await loginPassword.inputValue(), "");
+  await page.getByRole("checkbox", { name: "记住账号密码" }).uncheck();
+  await page.waitForFunction(async () => (await window.rainfall.call("membership.rememberedLogin")).value === null);
+  await fs.access(path.join(localProfile, "RainfallStudio", "membership-login.bin")).then(
+    () => assert.fail("remembered credential still exists"), error => assert.equal(error.code, "ENOENT"));
   async function captureBrowserOpens() {
     try {
       return (await fs.readFile(path.join(app, "wechat-opens.log"), "utf8")).trim().split("\n").filter(Boolean);
@@ -442,13 +490,7 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
   assert.deepEqual(pageErrors, []);
   console.log(native ? "Hidden Windows native password and WeChat membership smoke passed" : "Windows Browser Studio password and WeChat membership smoke passed");
 } finally {
-  await desktop?.close();
-  await browser?.close();
-  if (host && host.exitCode === null) {
-    const exited = once(host, "exit").catch(() => {});
-    host.kill();
-    await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]);
-  }
+  await closeTestClient();
   service.closeAllConnections();
   await new Promise(resolve => service.close(resolve));
 }

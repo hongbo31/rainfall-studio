@@ -209,7 +209,7 @@ test("不同引擎共用文本配置时，各自使用选定的模板和蓝本�
   assert.doesNotMatch(review.messages[1].content, /苦情|旧针脚|箱底压着/u);
 });
 
-test("评分核对冻结引擎、风格与本首蓝本题材，明确不符的高分稿也不能进入命名", t => {
+test("评分使用冻结的创作资料，出现不匹配标记时仍继续命名", t => {
   const f = setup(t, "创作欢快的国风节庆歌曲，选取一首真实歌曲作为蓝本。");
   const templateId = f.engine.slice(9);
   const artist = f.repo.get("accountLocalArtists", f.artistId);
@@ -230,18 +230,19 @@ test("评分核对冻结引擎、风格与本首蓝本题材，明确不符的�
     assert.ok(review.messages[1].content.includes(text), text);
   }
   assert.doesNotMatch(review.messages[1].content, /历史排除曲|另一版本|艺人默认悲凉/u);
-  const rejected = "[Verse 1]\n苦等归期，只见孤灯\n";
-  const staged = f.record(review, { analysis: "曲风不符", lyrics: rejected, score: 99, styleMatches: false, themeMatches: true });
-  assert.equal(staged.phase, "score");
-  assert.equal(staged.draft.lyrics, original);
-  const retry = f.service.claim(input.id);
-  assert.match(retry.messages[1].content, /本轮更正[\s\S]*styleMatches 和 themeMatches/u);
-  assert.ok(retry.messages[1].content.includes(original));
-  assert.ok(!retry.messages[1].content.includes(rejected));
-  const failed = f.record(retry, { analysis: "主题不符", lyrics: rejected, score: 100, styleMatches: true, themeMatches: false });
-  assert.equal(failed.state, "blocked");
-  assert.equal(failed.reason, "LYRIC_STYLE_OR_THEME_MISMATCH");
-  assert.equal(failed.versions.length, 0);
+  assert.doesNotMatch(review.messages[0].content, /styleMatches|themeMatches/u);
+  const revised = "[Verse 1]\n苦等归期，只见孤灯\n";
+  const staged = f.record(review, { analysis: "换了叙事方向", lyrics: revised, score: 99, styleMatches: false, themeMatches: false });
+  assert.equal(staged.phase, "title");
+  assert.deepEqual(staged.draft.review, { analysis: "换了叙事方向", score: 99 });
+  assert.equal(staged.draft.lyrics, revised);
+  const naming = f.service.claim(input.id);
+  assert.ok(naming.messages[1].content.includes(revised));
+  const done = f.record(naming, { title: "雪落灯前", alternateTitle: "等到灯凉" });
+  assert.equal(done.state, "complete");
+  assert.equal(done.versions[0].lyrics, revised);
+  assert.equal(done.versions[0].style, "欢快国风锣鼓");
+  assert.deepEqual(done.requestLogs.map(log => log.phase), ["generate", "score", "title"]);
 });
 
 for (const kind of ["instrumental", "inspiration"]) test(kind + " 直达命名，最终含必填风格，缺省歌词和蓝本", t => {

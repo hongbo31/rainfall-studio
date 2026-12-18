@@ -92,7 +92,7 @@ test("评分格式不合规时留在评审，取得有效结果才生成歌名",
   assert.deepEqual(run.reviews.map(x => x.score), [75]);
 });
 
-test("豆包只用本首的蓝本题材评审，明确偏离曲风或题材的稿件不采用", t => {
+test("豆包按本首资料评审，兼容返回旧匹配标记的优化稿", t => {
   const template = "参照一首真实歌曲，写节庆国风。";
   const f = setup(t, template);
   new LyricReferenceHistory(f.repo).accept(f.promptTemplateId, randomUUID(), ["历史旧蓝本"]);
@@ -100,18 +100,16 @@ test("豆包只用本首的蓝本题材评审，明确偏离曲风或题材的�
   let run = send(f.core, f.start(), draft({ referenceTitles: ["当前蓝本"], referenceTheme: theme }));
   const review = f.core.next(run.requestId);
   for (const text of [template, "当前蓝本", theme, rawLyrics]) assert.ok(review.prompt.includes(text), text);
-  assert.doesNotMatch(review.prompt, /历史旧蓝本/u);
-  const offTopic = { analysis: "题材偏离", lyrics: "另一首歌的唱词", score: 100, styleMatches: true, themeMatches: false };
-  run = f.core.answer(run.requestId, JSON.stringify(offTopic), review.turnId);
-  assert.equal(run.phase, "review");
-  assert.equal(run.round, 0);
-  const retry = f.core.next(run.requestId);
-  assert.ok(retry.prompt.includes(rawLyrics));
-  assert.ok(!retry.prompt.includes(offTopic.lyrics));
-  run = f.core.answer(run.requestId, JSON.stringify({ analysis: "校对主题后收尾", lyrics: rawLyrics, score: 85,
-    styleMatches: true, themeMatches: true }), retry.turnId);
+  assert.doesNotMatch(review.prompt, /历史旧蓝本|styleMatches|themeMatches/u);
+  const revised = "[Outro]\n灯火照着另一条路\n";
+  run = f.core.answer(run.requestId, JSON.stringify({ analysis: "换了题材", lyrics: revised, score: 100,
+    styleMatches: "未知", themeMatches: false }), review.turnId);
   assert.equal(run.phase, "title");
-  assert.equal(run.reviews[0].themeMatches, true);
+  assert.deepEqual(run.reviews, [{ round: 1, score: 100, analysis: "换了题材", lyrics: revised }]);
+  run = send(f.core, run, { title: "另一条路", alternateTitle: "灯火未远" });
+  assert.equal(run.state, "completed");
+  assert.equal(run.result.lyrics, revised);
+  assert.equal(run.result.style, draft().style);
 });
 
 test("旧配置里不同的评审轮数和目标分不会让新流程重复评分", t => {
