@@ -3,18 +3,19 @@ import test from "node:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
-const { outputFiles } = await build({ stdin: { contents: 'export * from "./src/main/qishui-ai-song-page"; export { openQishuiReleaseFromButton } from "./src/main/qishui-studio-page";',
+const { outputFiles } = await build({ stdin: { contents: 'export * from "./src/main/qishui-ai-song-page"; export { openQishuiReleaseFromButton } from "./src/main/qishui-studio-page"; export { readBrowserStepLogs, withBrowserStepLog } from "./src/main/browser-step-log";',
   resolveDir: process.cwd() }, bundle: true, write: false, platform: "node", format: "esm" });
 const { generateQishuiAiSongs, sendQishuiAiSongPrompt, waitForQishuiAiSongPair, openQishuiAiSongEditor,
   splitQishuiAiSongTwoTracks, exportQishuiAiSong, resolveQishuiAiMaterials,
   findQishuiSourceWaveform, qishuiEditorTrackVolumes, saveQishuiEditorExportDownload,
   configureQishuiAiSongMaterials, readQishuiAiSongLyrics,
   selectQishuiAiSongModel, waitForQishuiEditorExportReady, openQishuiAiReleaseEntry,
-  openQishuiReleaseFromButton } = await import("data:text/javascript;base64," +
+  openQishuiReleaseFromButton, readBrowserStepLogs, withBrowserStepLog } = await import("data:text/javascript;base64," +
   Buffer.from(outputFiles[0].contents).toString("base64"));
 
 async function setup(t, body = "") {
@@ -1347,6 +1348,89 @@ for (const scenario of ["success", "exhausted", "unconfirmed"]) test(`音轨分�
   }
   assert.deepEqual(await page.evaluate(() => [window.splitRequests, window.retries, window.unrelatedRetries]),
     [1, scenario === "unconfirmed" ? 1 : 3, 0]);
+});
+
+test("源轨已显示分轨失败时只点本曲片段的重试并等待人声和伴奏", async t => {
+  const page = await setup(t, `
+    <button onclick="document.body.dataset.wrongRetry='1'">重试</button>
+    <div data-track-id="source"><div data-testid="track-volume-slider" style="height:12px"></div></div>
+    <div data-tracks-container="true"><div data-track-id="source"><div data-clip-id="clip" aria-busy="true">
+      <button onclick="retrySource()"><span>重试</span></button>
+    </div></div></div>
+    <script>
+      function retrySource() {
+        document.body.dataset.sourceRetry = String(Number(document.body.dataset.sourceRetry || 0) + 1);
+        document.querySelector('[data-clip-id="clip"]').textContent = '正在分离音轨';
+        setTimeout(() => document.body.insertAdjacentHTML('beforeend',
+          '<div data-testid="track-volume-slider" style="height:12px"></div>'.repeat(2)), 200);
+      }
+    </script>`);
+  await splitQishuiAiSongTwoTracks(page, () => {}, 3_000);
+  assert.equal(await page.locator("body").getAttribute("data-source-retry"), "1");
+  assert.equal(await page.locator("body").getAttribute("data-wrong-retry"), null);
+});
+
+test("新版波形样式被遮挡时从同一个片段唤起分轨菜单，未知回执不重发", async t => {
+  const page = await setup(t, `
+    <div data-track-id="source"><div data-testid="track-volume-slider" style="height:12px"></div></div>
+    <div data-tracks-container="true"><div data-track-id="source"><div data-clip-id="clip">
+      <canvas class="changed-waveform" width="120" height="50" oncontextmenu="openTrackMenu(event)"></canvas>
+    </div></div></div>
+    <div style="position:fixed;inset:0;z-index:9"></div>
+    <script>
+      function openTrackMenu(event) {
+        event.preventDefault();
+        document.body.insertAdjacentHTML('beforeend',
+          '<button style="position:fixed;z-index:10" onclick="this.remove();showTwoTracks()">音轨拆分 AI</button>');
+      }
+      function showTwoTracks() {
+        document.body.insertAdjacentHTML('beforeend', '<button onclick="this.remove();submitSplit()">双轨（人声＋伴奏）</button>');
+      }
+      function submitSplit() {
+        document.body.dataset.splitCount = String(Number(document.body.dataset.splitCount || 0) + 1);
+        void fetch('/fixture-editor-request').catch(() => {});
+      }
+    </script>`);
+  await page.route("**/fixture-editor-request", route => route.abort("timedout"));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "qishui-stem-network-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const requestId = randomUUID();
+  await assert.rejects(withBrowserStepLog(root, "qishui", requestId, () => splitQishuiAiSongTwoTracks(page, () => {}, 600)),
+    { message: "QISHUI_AI_SPLIT_RESULT_UNCONFIRMED" });
+  assert.equal(await page.locator("body").getAttribute("data-split-count"), "1");
+  const evidence = (await readBrowserStepLogs(root, { requestId })).find(row => row.step === "editor-network-evidence");
+  assert.equal(evidence?.code, "QISHUI_EDITOR_NETWORK_ERR_TIMED_OUT");
+});
+
+test("分轨后官网仅保留人声和伴奏两条轨道时可继续", async t => {
+  const page = await setup(t, ["人声-本轮歌曲", "伴奏-本轮歌曲"].map(name =>
+    `<div data-testid="track-header"><span>${name}</span><div data-testid="track-volume-slider" style="height:12px"></div></div>`).join(""));
+  await splitQishuiAiSongTwoTracks(page, () => {}, 600);
+  assert.equal(await qishuiEditorTrackVolumes(page).count(), 2);
+});
+
+test("分轨回执超时后打开已核对的原工程收取迟到结果，提交次数仍为一次", async t => {
+  const slider = '<div data-testid="track-volume-slider" style="height:12px"></div>';
+  const page = await setup(t, `${slider}<canvas width="120" height="50" oncontextmenu="showSplit(event)"></canvas>
+    <script>
+      function showSplit(event) {
+        event.preventDefault();
+        document.body.insertAdjacentHTML('beforeend', '<button>音轨分离</button><button onclick="submitSplit(this)">2轨（人声+伴奏）</button>');
+      }
+      function submitSplit(button) {
+        button.remove();
+        sessionStorage.setItem('fixtureSplitSubmissions', String(Number(sessionStorage.getItem('fixtureSplitSubmissions') || 0) + 1));
+      }
+    </script>`);
+  const projectUrl = new URL("https://music.douyin.com/studio/agent?session_id=fixture&locate_type=music_project");
+  projectUrl.searchParams.set("locate_payload", JSON.stringify({ project_id: "12345" }));
+  let opened = 0;
+  await page.route(url => url.href === projectUrl.href, route => ++opened === 1 ? route.fallback()
+    : route.fulfill({ contentType: "text/html", body: slider.repeat(3) }));
+  await page.goto(projectUrl.href);
+  await splitQishuiAiSongTwoTracks(page, () => {}, 600);
+  assert.equal(opened, 2);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("fixtureSplitSubmissions")), "1");
 });
 
 async function installExportFixture(page, confirmDelayMs = 0, formDelayMs = 0, styleDelayMs = 0,

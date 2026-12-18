@@ -27,6 +27,7 @@ export type MemberReferralProfile = {
 export type MembershipPayment = "wechat" | "alipay";
 export type MembershipStatus = {
   required: boolean;
+  membershipEnabled: boolean;
   account: MemberAccount | null;
   access: boolean;
   signInNotice?: string;

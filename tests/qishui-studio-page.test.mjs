@@ -15,7 +15,8 @@ const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
   findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, splitQishuiClassicTwoTracks,
-  deleteQishuiMusicProjects, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction, readBrowserStepLogs, withBrowserStepLog,
+  deleteQishuiMusicProjects, releaseAudioReadiness, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction,
+  readBrowserStepLogs, withBrowserStepLog,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const origin = "https://music.douyin.com";
@@ -262,23 +263,34 @@ test("导出两次点击均无请求和页面变化时明确停止", async t => 
 });
 
 for (const platform of ["qishui", "fanqie"]) {
-  test(`经典新版导出成功后按发布平台完成交接（${platform}）`, async t => {
+  const name = platform === "fanqie" ? "02:22 回放：第一首已下载，第二首从空工程恢复后分轨并导出"
+    : "经典新版导出成功后交接汽水音乐";
+  test(name, async t => {
     const { page, input } = await setup(t);
+    const candidate = platform === "fanqie" ? { id: "301_303", title: "本轮第二首" }
+      : { id: "301_302", title: "本轮经典候选" };
+    if (platform === "fanqie") await page.evaluate(() => sessionStorage.setItem("fixtureFirstSong", "downloaded"));
     if (platform === "fanqie") page.once("download", transfer => {
       transfer.failure = async () => "canceled";
     });
     let phase = "打开候选编辑器";
     const phases = [];
-    const deadline = Date.now() + 40_000;
+    const deadline = Date.now() + (platform === "fanqie" ? 70_000 : 40_000);
     const guard = () => { assert.ok(Date.now() < deadline, `经典新版导出等待超时：${phase}`); };
     const title = "测试导出歌名";
     const projectUrl = `${origin}/studio/agent?locate_type=music_project&session_id=test-session&locate_payload=` +
       encodeURIComponent(JSON.stringify({ v: 1, project_id: "7718520900253223720", request_id: "music-editor-fixture" }));
     const releaseUrl = `${origin}/console/complete-publish-astra?enter_from=astra&issuedId=${randomUUID()}`;
-    await page.evaluate(({ title, releaseUrl, projectUrl, retryExport }) => {
-      const source = document.querySelector('[data-library-material-id="301_302"]');
-      source.textContent = "本轮经典候选";
-      source.dataset.title = source.textContent;
+    const installEditorFixture = ({ candidate, title, releaseUrl, projectUrl, retryExport }) => {
+      const first = document.querySelector('[data-library-material-id="301_302"]');
+      if (retryExport) {
+        first.textContent = first.dataset.title = "本轮第一首";
+        first.addEventListener("click", () => sessionStorage.setItem("fixtureFirstSong", "reopened"));
+        document.querySelector('[data-testid="create-song-button"]').onclick = () =>
+          sessionStorage.setItem("fixtureGenerateClicked", "true");
+      }
+      const source = retryExport ? addCard(candidate.id, candidate.title, 120000) : first;
+      source.textContent = source.dataset.title = candidate.title;
       const details = document.querySelector("#details");
       const editorButton = document.createElement(retryExport ? "div" : "button");
       if (retryExport) {
@@ -298,54 +310,53 @@ for (const platform of ["qishui", "fanqie"]) {
       }, { once: true });
       const openEditor = () => {
         const editor = document.createElement("section");
-        editor.innerHTML = '<div data-testid="track-header"><span title="双击重命名">本轮经典候选</span></div>' +
+        editor.innerHTML = '<div data-testid="track-header"><span title="双击重命名"></span></div>' +
           '<button data-audio-control-bar-button-type="export">发布</button>' +
           '<section class="chatPanel-current" data-parked="false"></section>' +
-          '<div style="height:10px" data-testid="track-volume-slider"></div>'.repeat(retryExport ? 3 : 1);
+          '<div style="height:10px" data-testid="track-volume-slider"></div>';
         document.body.append(editor);
-        if (!retryExport) {
-          const slider = editor.querySelector('[data-testid="track-volume-slider"]');
-          const header = editor.querySelector('[data-testid="track-header"]');
-          header.dataset.trackId = "target-track";
-          header.append(slider);
-          editor.insertAdjacentHTML("beforeend", '<canvas width="150" height="30" id="other-canvas"></canvas>' +
-            '<div id="tracks-direct-container" data-tracks-container="true">' +
-              '<div data-track-id="other-track"><div data-clip-id="other-clip"><canvas class="waveformCanvas-other" width="120" height="30"></canvas></div></div>' +
-              '<div data-track-id="target-track"><div data-clip-id="offscreen" data-offscreen="true"><canvas class="waveformCanvas-offscreen" width="120" height="30"></canvas></div>' +
-              '<div data-clip-id="target-clip" aria-busy="false"><canvas class="waveformCanvas-target" width="120" height="30"></canvas></div></div></div>');
-          const clip = editor.querySelector('[data-clip-id="target-clip"]');
-          for (const canvas of editor.querySelectorAll("canvas:not(.waveformCanvas-target)")) {
-            canvas.oncontextmenu = () => { document.body.dataset.wrongWaveform = "true"; };
-          }
-          slider.onclick = () => {
-            clip.setAttribute("aria-busy", "true");
-            clip.replaceChildren();
-            setTimeout(() => {
-              clip.innerHTML = '<canvas class="waveformCanvas-updated" width="120" height="30"></canvas>'.repeat(2);
-              clip.setAttribute("aria-busy", "false");
-            }, 650);
-          };
-          clip.oncontextmenu = event => {
-            event.preventDefault();
-            const menu = document.createElement("button");
-            menu.textContent = "音轨分离";
-            menu.onmouseenter = () => {
-              if (editor.querySelector("#split-option")) return;
-              const two = document.createElement("button");
-              two.id = "split-option";
-              two.textContent = "2轨（人声+伴奏）";
-              two.onclick = () => {
-                document.body.dataset.sourceSplit = String(Number(document.body.dataset.sourceSplit ?? "0") + 1);
-                editor.insertAdjacentHTML("beforeend", '<div style="height:10px" data-testid="track-volume-slider"></div>'.repeat(2));
-                document.body.dataset.splitTracksReadyAt = String(performance.now());
-                two.remove();
-                menu.remove();
-              };
-              editor.append(two);
-            };
-            editor.append(menu);
-          };
+        editor.querySelector('[title="双击重命名"]').textContent = candidate.title;
+        const slider = editor.querySelector('[data-testid="track-volume-slider"]');
+        const header = editor.querySelector('[data-testid="track-header"]');
+        header.dataset.trackId = "target-track";
+        header.append(slider);
+        editor.insertAdjacentHTML("beforeend", '<canvas width="150" height="30" id="other-canvas"></canvas>' +
+          '<div id="tracks-direct-container" data-tracks-container="true">' +
+            '<div data-track-id="other-track"><div data-clip-id="other-clip"><canvas class="waveformCanvas-other" width="120" height="30"></canvas></div></div>' +
+            '<div data-track-id="target-track"><div data-clip-id="offscreen" data-offscreen="true"><canvas class="waveformCanvas-offscreen" width="120" height="30"></canvas></div>' +
+            '<div data-clip-id="target-clip" aria-busy="false"><canvas class="waveformCanvas-target" width="120" height="30"></canvas></div></div></div>');
+        const clip = editor.querySelector('[data-clip-id="target-clip"]');
+        for (const canvas of editor.querySelectorAll("canvas:not(.waveformCanvas-target)")) {
+          canvas.oncontextmenu = () => { document.body.dataset.wrongWaveform = "true"; };
         }
+        slider.onclick = () => {
+          clip.setAttribute("aria-busy", "true");
+          clip.replaceChildren();
+          setTimeout(() => {
+            clip.innerHTML = '<canvas class="waveformCanvas-updated" width="120" height="30"></canvas>'.repeat(2);
+            clip.setAttribute("aria-busy", "false");
+          }, 650);
+        };
+        clip.oncontextmenu = event => {
+          event.preventDefault();
+          const menu = document.createElement("button");
+          menu.textContent = "音轨分离";
+          menu.onmouseenter = () => {
+            if (editor.querySelector("#split-option")) return;
+            const two = document.createElement("button");
+            two.id = "split-option";
+            two.textContent = "2轨（人声+伴奏）";
+            two.onclick = () => {
+              document.body.dataset.sourceSplit = String(Number(document.body.dataset.sourceSplit ?? "0") + 1);
+              editor.insertAdjacentHTML("beforeend", '<div style="height:10px" data-testid="track-volume-slider"></div>'.repeat(2));
+              document.body.dataset.splitTracksReadyAt = String(performance.now());
+              two.remove();
+              menu.remove();
+            };
+            editor.append(two);
+          };
+          editor.append(menu);
+        };
         const trackTitle = editor.querySelector('[title="双击重命名"]');
         trackTitle.ondblclick = () => {
           const field = document.createElement("input");
@@ -473,6 +484,11 @@ for (const platform of ["qishui", "fanqie"]) {
       };
       editorButton.onclick = () => {
         if (!retryExport) return openEditor();
+        if (!sessionStorage.getItem("fixtureBlankEditor")) {
+          sessionStorage.setItem("fixtureBlankEditor", "1");
+          document.body.insertAdjacentHTML("beforeend", "<section><h2>未命名工程 1</h2><p>将音频片段/文件直接拖拽到此处</p></section>");
+          return;
+        }
         const dialog = document.createElement("div");
         dialog.setAttribute("role", "dialog");
         dialog.innerHTML = '<h5><span>是否打开新的编辑器</span></h5>' +
@@ -484,12 +500,18 @@ for (const platform of ["qishui", "fanqie"]) {
         };
         document.body.append(dialog);
       };
-    }, { title, releaseUrl, projectUrl, retryExport: platform === "fanqie" });
-    const result = await exportQishuiCandidate(page, { id: "301_302", title: "本轮经典候选" }, title,
+    };
+    const fixture = { candidate, title, releaseUrl, projectUrl, retryExport: platform === "fanqie" };
+    if (platform === "fanqie") page.on("domcontentloaded", () => {
+      void page.evaluate(installEditorFixture, fixture).catch(() => undefined);
+    });
+    await page.evaluate(installEditorFixture, fixture);
+    const result = await exportQishuiCandidate(page, candidate, title,
       { ...input, publication: { platform }, exportMode: "mixing-mastering", masteringStyle: "standard" }, guard,
       step => { phase = step; phases.push(step); });
     const state = await page.locator("body").evaluate(body => ({ ...body.dataset }));
     assert.equal(state.editorSaved, platform === "fanqie" ? "true" : undefined);
+    assert.equal(phases.includes("editor-reopening-1"), platform === "fanqie");
     assert.equal(state.exportedTitle, title);
     assert.equal(state.exportClicks, "1");
     assert.equal(state.exportRetryClicks, platform === "fanqie" ? "1" : undefined);
@@ -499,9 +521,9 @@ for (const platform of ["qishui", "fanqie"]) {
     assert.equal(state.modalPublish, undefined);
     assert.equal(state.historicalMore, undefined);
     assert.equal(state.wrongWaveform, undefined);
+    assert.equal(state.sourceSplit, "1");
+    assert.ok(Number(state.editorPublishClickedAt) - Number(state.splitTracksReadyAt) >= 10_000);
     if (platform === "qishui") {
-      assert.equal(state.sourceSplit, "1");
-      assert.ok(Number(state.editorPublishClickedAt) - Number(state.splitTracksReadyAt) >= 10_000);
       assert.deepEqual(result, { projectUrl });
       assert.ok(phases.includes("export-reading-project-link"));
       assert.equal(state.exportClosed, undefined);
@@ -514,6 +536,12 @@ for (const platform of ["qishui", "fanqie"]) {
     } else {
       t.after(() => rm(result.file, { force: true }));
       assert.equal(await readFile(result.file, "utf8"), "classic export audio");
+      const fixtureState = await page.evaluate(() => ({
+        firstSong: sessionStorage.getItem("fixtureFirstSong"),
+        regenerateClicked: sessionStorage.getItem("fixtureGenerateClicked"),
+      }));
+      assert.deepEqual(fixtureState, { firstSong: "downloaded", regenerateClicked: null });
+      assert.deepEqual(phases.filter(step => step.startsWith("editor-reopening-")), ["editor-reopening-1"]);
       assert.equal(result.lyrics, input.lyrics);
       assert.equal(state.downloaded, "true");
       assert.equal(state.downloadClicks, "2");
@@ -552,6 +580,17 @@ test("经典模式音轨定位错误不会刷新并重提操作", async () => {
     throw Error("QISHUI_AI_TRACK_CANVAS_AMBIGUOUS");
   }, async () => { refreshes++; }), /QISHUI_AI_TRACK_CANVAS_AMBIGUOUS/);
   assert.equal(refreshes, 0);
+});
+
+test("经典模式源轨未加载时重开原候选，分轨回执未确认时停止重发", async () => {
+  let attempts = 0;
+  let restores = 0;
+  await assert.rejects(splitQishuiClassicTwoTracks(() => {}, async () => {
+    if (++attempts === 1) throw Error("QISHUI_AI_TRACK_CANVAS_UNAVAILABLE");
+    throw Error("QISHUI_AI_SPLIT_RESULT_UNCONFIRMED");
+  }, async () => { restores++; }), /QISHUI_AI_SPLIT_RESULT_UNCONFIRMED/u);
+  assert.equal(attempts, 2);
+  assert.equal(restores, 1);
 });
 
 test("汽水导出弹窗分批挂载时等全部字段稳定后才写歌名", async t => {
@@ -2597,6 +2636,93 @@ test("汽水确认授权并发布前重新等待完整版和高光片段上传",
   assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
 });
 
+test("汽水片段类型标签在93%和进度消失但无法播放时均不能确认就绪", async t => {
+  const { page } = await setup(t, studio, inlineAstraRelease);
+  const title = "旧时光慢趟";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const audio = releaseAudioReadiness(page, title);
+  const clip = page.locator('[data-audio-row="clips"] [data-variant="filled"]');
+  await clip.evaluate(row => {
+    row.querySelector(".CB0O9").innerHTML = '<span class="spinGrey-D91e_i" aria-hidden="true"></span>';
+    row.insertAdjacentHTML("beforeend", '<div class="progressBar-if_yu_"><div class="progress-a3SHGC" style="width: 93%"></div></div>');
+  });
+  assert.equal(await audio.pending(), "release-audio-loading");
+  await clip.evaluate(row => {
+    row.querySelector(".CB0O9").innerHTML = '<svg class="playStatusIcon-yT8Of4"></svg>';
+    row.querySelector('[class^="progressBar-"]').firstElementChild.style.width = "100%";
+  });
+  assert.equal(await audio.pending(), "release-audio-loading");
+  await clip.evaluate(row => {
+    row.querySelector('[class^="progressBar-"]').remove();
+    row.querySelector(".CB0O9").innerHTML = "";
+  });
+  assert.equal(await audio.pending(), "release-clip-unverified");
+  await clip.evaluate(row => { row.querySelector(".CB0O9").innerHTML = '<svg class="playStatusIcon-yT8Of4"></svg>'; });
+  assert.equal(await audio.pending(), undefined);
+  const full = page.locator('[data-audio-row="full"]');
+  await full.evaluate(row => {
+    row.insertAdjacentHTML("beforeend", '<div class="detectingMessage-QXLV7Q">完整版音频检测中，请稍后</div>');
+  });
+  assert.equal(await audio.pending(), "release-audio-loading");
+  await full.getByText("完整版音频检测中，请稍后", { exact: true }).evaluate(message => message.remove());
+  const clips = page.locator('[data-audio-row="clips"]');
+  await clips.evaluate(row => {
+    row.insertAdjacentHTML("beforeend", '<div data-variant="filled" id="another-clip">另一段音频<span>剪辑版</span></div>');
+  });
+  assert.equal(await audio.pending(), "release-clip-unverified");
+  await clips.locator("#another-clip").evaluate(row => {
+    row.insertAdjacentHTML("beforeend", '<button aria-label="播放"></button>');
+  });
+  assert.equal(await audio.pending(), undefined);
+});
+
+test("汽水完整版检测和片段上传未结束时不点击确认授权并发布", async t => {
+  const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
+  const title = "旧时光慢趟";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  await page.evaluate(() => {
+    const full = document.querySelector('[data-audio-row="full"]');
+    const clip = document.querySelector('[data-audio-row="clips"] [data-variant="filled"]');
+    const fullIcon = full.querySelector(".CB0O9");
+    const clipIcon = clip.querySelector(".CB0O9");
+    const spinner = '<span class="spinGrey-D91e_i" aria-hidden="true"><img class="spinGreyRing-wOsMcN" alt=""></span>';
+    const playable = '<svg class="playStatusIcon-yT8Of4" aria-hidden="true"></svg>';
+    fullIcon.className = clipIcon.className = "playIconArea-CB0O9o";
+    fullIcon.innerHTML = clipIcon.innerHTML = spinner;
+    full.insertAdjacentHTML("beforeend", '<div class="detectingMessage-QXLV7Q">完整版音频检测中，请稍后</div>');
+    clip.insertAdjacentHTML("beforeend", '<div class="progressBar-if_yu_"><div class="progress-a3SHGC" style="width: 4%"></div></div>');
+    const progress = clip.querySelector(".progressBar-if_yu_");
+    document.body.dataset.audioStage = "detecting-and-4";
+    document.querySelector('[data-action="submit"]').addEventListener("click", () => {
+      document.body.dataset.audioStageAtClick = document.body.dataset.audioStage;
+    });
+    setTimeout(() => {
+      fullIcon.innerHTML = playable;
+      full.querySelector('[class^="detectingMessage-"]').remove();
+      progress.firstElementChild.style.width = "93%";
+      document.body.dataset.audioStage = "full-ready-clip-93";
+    }, 600);
+    setTimeout(() => {
+      progress.firstElementChild.style.width = "100%";
+      clipIcon.innerHTML = playable;
+      document.body.dataset.audioStage = "clip-100-progress-still-visible";
+    }, 1800);
+    setTimeout(() => {
+      progress.remove();
+      clipIcon.innerHTML = "";
+      document.body.dataset.audioStage = "clip-label-only";
+    }, 3100);
+    setTimeout(() => {
+      clipIcon.innerHTML = playable;
+      document.body.dataset.audioStage = "both-playable";
+    }, 4300);
+  });
+  await authorizeQishuiRelease(page, title, terms, settings, guard, () => {});
+  assert.equal(await page.locator("body").getAttribute("data-audio-stage-at-click"), "both-playable");
+  assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+});
+
 test("汽水记录提交后音频再次上传时仍等到就绪才点击发布", async t => {
   const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
   const title = "青灯听晚风";
@@ -2722,8 +2848,8 @@ function collapsedInlineRelease(title, renamedControls = false) {
     .replace('const submit = document.querySelector(\'[data-action="submit"]\');', 'const submit = document.querySelector("[data-test-submit]");')
     .replace('<span>确认授权并发布</span></button>', '<span>确认授权并发布</span></button></div><div>')
     .replace('<div id="review" hidden>', '</footer><div id="review" hidden>')
-    .replaceAll('class="CB0O9"><svg class="yT8Of"', renamedControls ? 'class="wave-a"><svg class="icon-b"' :
-      'class="playIconArea-CB0O9o"><svg class="playStatusIcon-yT8Of4"')
+    .replaceAll('class="CB0O9"><svg class="yT8Of"></svg>', renamedControls ? 'class="wave-a"><button aria-label="播放"></button>' :
+      'class="playIconArea-CB0O9o"><svg class="playStatusIcon-yT8Of4"></svg>')
     .replace('<span data-popupid="full-title">' + title + '</span>',
       '<span data-popupid="full-title">' + title + '</span><span>完整版</span><span role="img" aria-label="scissors_stroked"></span>')
     .replace('<span>(剪辑版)</span>', '<span>（剪辑版）</span>')
@@ -2847,7 +2973,7 @@ for (const [noticeTiming, label] of [
 }
 
 for (const recovers of [true, false]) {
-  test(`汽水音频片段失败时只重试本曲，${recovers ? "第三次恢复后继续" : "三次仍失败时停止"}`, { timeout: 24_000 }, async t => {
+  test(`汽水音频片段失败时只重试本曲，${recovers ? "第三次恢复后继续" : "三次仍失败时停止"}`, { timeout: 40_000 }, async t => {
     const { page, settings, guard } = await setup(t, studio, astraRelease);
     const title = "空山候";
     await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
@@ -2893,10 +3019,9 @@ for (const recovers of [true, false]) {
       };
     }, recovers);
 
-    const deadline = Date.now() + 18_000;
     const result = prepareQishuiAuthorization(page, title, settings, () => {
+      t.signal.throwIfAborted();
       guard();
-      if (Date.now() > deadline) throw Error("HIGHLIGHT_TEST_DEADLINE");
     });
     if (recovers) assert.equal(await result, "本次授权条款");
     else await assert.rejects(result, /QISHUI_RELEASE_CLIP_RETRY_EXHAUSTED/u);

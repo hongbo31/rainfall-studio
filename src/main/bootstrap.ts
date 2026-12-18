@@ -125,12 +125,15 @@ import { membershipInvitationFromArguments, membershipInvitationHandler, members
 import { createManagedAccountSlots } from "./membership-account-slots";
 import { membershipDevicePath, readMembershipDeviceId } from "./membership-device";
 const offlineAcceptance=offlineAcceptanceEnabled();
-const membershipServiceEndpoint = process.env.RAINFALL_MEMBERSHIP_URL?.trim() ||
-  readMembershipServiceEndpoint(membershipServiceConfigPath()) || process.env.RAINFALL_MEMBERSHIP_RELEASE_URL || "";
+const membershipServiceEndpoint = !offlineAcceptance
+  ? process.env.RAINFALL_MEMBERSHIP_URL?.trim() || readMembershipServiceEndpoint(membershipServiceConfigPath()) ||
+    process.env.RAINFALL_MEMBERSHIP_RELEASE_URL || ""
+  : "";
 const membershipAccess = createMembershipAccess(
-  offlineAcceptance ? "" : membershipServiceEndpoint,
+  membershipServiceEndpoint,
   {
     openExternal: url => shell.openExternal(url),
+    membershipEnabled: process.env.RAINFALL_MEMBERSHIP_ENABLED === "1",
     getDeviceId: () => readMembershipDeviceId(membershipDevicePath(app.getPath("appData"))),
     loginStore: createMembershipLoginStore(
       path.join(path.dirname(membershipDevicePath(app.getPath("appData"))), "membership-login.bin"), safeStorage),
@@ -141,7 +144,7 @@ if (startingInvitation) membershipAccess.acceptInvitation(startingInvitation);
 const managedAccountSlots = createManagedAccountSlots(membershipAccess, (method, input) => rpc(method, input), () => coreGeneration);
 
 async function syncMembershipPolicy(allowed = membershipAccess.canUse()) {
-  if (!membershipAccess.required) return true;
+  if (!membershipAccess.entitlementsEnabled) return allowed;
   const member = membershipAccess.memberId();
   const policy = allowed ? await membershipAccess.readPolicy() : null;
   const fresh = Boolean(policy) && allowed && membershipAccess.canUse() && member === membershipAccess.memberId();
@@ -154,6 +157,10 @@ async function syncMembershipPolicy(allowed = membershipAccess.canUse()) {
 
 async function requirePlatform(platformKeys: string[], moduleKey = "platform-management", operation = "open", opening = false) {
   if (!membershipAccess.required) return;
+  if (!membershipAccess.entitlementsEnabled) {
+    if (!await membershipAccess.authorizeWorkspace()) return membershipAccess.denied();
+    return;
+  }
   const result = await membershipAccess.checkOperation({ operation, moduleKey, platformKeys });
   if (result.ok) return;
   if (opening && result.error.code === "MODULE_NOT_OPEN") return {
@@ -230,6 +237,7 @@ function registerHandler(channel: string, handler: Handler) {
         await syncMembershipPolicy(false);
         return membershipAccess.denied();
       }
+      if (!membershipAccess.entitlementsEnabled) return invoke(event, ...args);
       if (channel === "rainfall:call" && typeof method === "string") {
         const failure = await checkDirectPlatform(method, args[1]);
         if (failure) return failure;
@@ -440,6 +448,10 @@ const automationBrowsers = createAutomationBrowserSettings(root);
 const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get);
 async function checkBrowserLyricDispatch(kind: "doubaoLyrics" | "tianyinLyrics", requestId: string) {
   if (!membershipAccess.required) return;
+  if (!membershipAccess.entitlementsEnabled) {
+    if (!await membershipAccess.authorizeWorkspace()) throw Error("SIGN_IN_REQUIRED");
+    return;
+  }
   const permission = await rpc(`internal.${kind}.canDispatch`, { requestId });
   if (!permission.ok || permission.value !== true) throw Error("MODULE_NOT_OPEN");
 }
@@ -1181,7 +1193,7 @@ function platformSessionError(error: unknown) {
 }
 async function openManagedPlatformSession(input: unknown): Promise<RpcResult> {
   try {
-    if (membershipAccess.required) {
+    if (membershipAccess.entitlementsEnabled) {
       const { accountId, artistId } = AccountWorkWindowSchema.parse(input);
       const account = await browserAccount(accountId, artistId);
       const permission = await managedAccountSlots.authorize(accountId, account.provider);
@@ -1424,7 +1436,7 @@ function startCore() {
     const coreForkStartedAt = performance.now();
     child = utilityProcess.fork(
       path.join(__dirname, "core.cjs"),
-      [root, mode, ...(membershipAccess.required ? ["--rainfall-membership-gated"] : [])],
+      [root, mode, ...(membershipAccess.entitlementsEnabled ? ["--rainfall-membership-gated"] : [])],
       { stdio: "pipe", serviceName: "Rainfall Core" },
     );
     const worker = child;
@@ -1523,7 +1535,7 @@ async function rpc(method: string, input: any = {}, traceId = performanceTraceCo
     throw error;
   }
   const worker = child;
-  if (membershipAccess.required && (
+  if (membershipAccess.entitlementsEnabled && (
     method === "account.save" || method === "internal.membershipAccount.create" ||
     /^(internal\.(providerText|lyricWriting)\.context|internal\.(doubaoLyrics|tianyinLyrics)\.canDispatch)$/u.test(method) ||
     /^(planCenter|publicationTasks|creationTasks)\.(save|start|run|retry|resume|enable|toggle)/u.test(method) ||
@@ -1939,13 +1951,13 @@ function handlers() {
           return {ok:true,value:await platformSession(method,parsed)};
         } catch(error){return {ok:false,error:platformSessionError(error)};}
       }
-      if (membershipAccess.required && method === "account.save") {
+      if (membershipAccess.entitlementsEnabled && method === "account.save") {
         return managedAccountSlots.save(parsed as Parameters<typeof managedAccountSlots.save>[0]);
       }
-      if (membershipAccess.required && method === "account.delete") {
+      if (membershipAccess.entitlementsEnabled && method === "account.delete") {
         return managedAccountSlots.remove(parsed as Parameters<typeof managedAccountSlots.remove>[0]);
       }
-      if (membershipAccess.required && method === "binding.save") {
+      if (membershipAccess.entitlementsEnabled && method === "binding.save") {
         const { accountId } = parsed as { accountId: string };
         const local = await rpc("internal.membershipAccount.get", { id: accountId });
         if (!local.ok) return local;
@@ -2236,7 +2248,7 @@ function handlers() {
         return { ok: true, value };
       }
       if (action === "open" || action === "uploadPage") {
-        if (membershipAccess.required) {
+        if (membershipAccess.entitlementsEnabled) {
           const permission = await managedAccountSlots.authorize(accountId, "netease");
           if (!permission.ok) return permission;
         }
@@ -2256,7 +2268,7 @@ function handlers() {
       if (!selection.success) throw Error("TIANYIN_ACCOUNT_REQUIRED");
       const { accountId } = selection.data;
       const { account, guard } = await tianyinAccountScope(accountId);
-      if (membershipAccess.required && ["open", "writers", "generate"].includes(action)) {
+      if (membershipAccess.entitlementsEnabled && ["open", "writers", "generate"].includes(action)) {
         const permission = await managedAccountSlots.authorize(accountId, "netease_tianyin");
         if (!permission.ok) return permission;
       }

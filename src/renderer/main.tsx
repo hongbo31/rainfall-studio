@@ -11,7 +11,7 @@ import "./account-style.css";
 import { initializeTheme } from "./theme";
 import ThemeToggle from "./components/ThemeToggle";
 import HelpHint from "./components/HelpHint";
-import MembershipWorkspace, { MembershipAvatar, MembershipButton } from "./components/Membership";
+import MembershipWorkspace, { MembershipAvatar, MembershipButton, useMembershipEntitlements } from "./components/Membership";
 import { Context, Badge } from "./context";
 import { createSelectionWriter } from "./publish-selection";
 import { createSnapshotRefresh, shouldPollWorkspaceSnapshot } from "./snapshot-refresh";
@@ -56,7 +56,8 @@ function policyPage(page: string) {
   return page;
 }
 
-function App({ checkMembershipPolicy = false }: { checkMembershipPolicy?: boolean }) {
+function App() {
+  const checkMembershipPolicy = useMembershipEntitlements();
   const [data, setData] = useState<any>(null),
     [runtime, setRuntime] = useState<any>({}),
     [page, setPage] = useState("overview"),
@@ -442,7 +443,7 @@ if (document.querySelector('meta[name="rainfall-browser-studio"]') && !connectBr
     <p>请使用启动文件重新打开浏览器工作台。</p></div>);
 } else {
   const workbench = document.querySelector('meta[name="rainfall-membership"]')
-    ? <MembershipWorkspace><App checkMembershipPolicy /></MembershipWorkspace> : <App />;
+    ? <MembershipWorkspace><App /></MembershipWorkspace> : <App />;
   root.render(window.rainfall ? workbench : <Suspense fallback={<div className="route-loading" role="status" aria-busy="true">浏览器工作台加载中…</div>}><BrowserPublishWorkbench /></Suspense>);
 }
 installPerformanceObserver();

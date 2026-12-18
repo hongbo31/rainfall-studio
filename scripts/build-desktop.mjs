@@ -10,6 +10,7 @@ const output = configuredOutput
   ? path.resolve(projectRoot, configuredOutput)
   : path.join(projectRoot, "build");
 const updateFeedUrl = (process.env.RAINFALL_UPDATE_FEED_URL ?? "").trim();
+const membershipEnabled = process.env.RAINFALL_MEMBERSHIP_ENABLED === "1";
 const membershipReleaseUrl = (process.env.RAINFALL_MEMBERSHIP_RELEASE_URL ?? "").trim();
 if (membershipReleaseUrl) {
   const origin = new URL(membershipReleaseUrl);
@@ -64,6 +65,7 @@ for (const [name, entry] of Object.entries({
     ...(name === "main" ? {
       define: {
         "process.env.RAINFALL_UPDATE_FEED_URL": JSON.stringify(updateFeedUrl),
+        "process.env.RAINFALL_MEMBERSHIP_ENABLED": JSON.stringify(membershipEnabled ? "1" : "0"),
         "process.env.RAINFALL_MEMBERSHIP_RELEASE_URL": JSON.stringify(membershipReleaseUrl),
       },
     } : {}),

@@ -113,6 +113,7 @@ $fingerprintParts = [System.Collections.Generic.List[string]]::new()
 $fingerprintParts.Add("node=$version")
 $fingerprintParts.Add("lock=$lockHash")
 $fingerprintParts.Add("updateFeed=$($env:RAINFALL_UPDATE_FEED_URL)")
+$fingerprintParts.Add("membershipEnabled=$($env:RAINFALL_MEMBERSHIP_ENABLED)")
 $fingerprintParts.Add("membershipRelease=$($env:RAINFALL_MEMBERSHIP_RELEASE_URL)")
 foreach ($name in @('src','assets','scripts','templates','package.json','package-lock.json','tsconfig.json')) {
     $item = Join-Path $snapshot $name

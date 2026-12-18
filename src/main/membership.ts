@@ -35,15 +35,17 @@ export function membershipOrigin(value: string): URL | undefined {
 }
 
 export function createMembershipAccess(endpoint: string, {
-  openExternal, getDeviceId, loginStore, fetcher = fetch, now = () => performance.now(),
+  openExternal, getDeviceId, loginStore, fetcher = fetch, now = () => performance.now(), membershipEnabled = true,
 }: {
   openExternal(url: string): Promise<unknown>;
   getDeviceId(): Promise<string>;
   loginStore?: MembershipLoginStore;
   fetcher?: typeof fetch;
+  membershipEnabled?: boolean;
   now?: () => number;
 }) {
   const origin = membershipOrigin(endpoint);
+  const entitlementsEnabled = Boolean(origin) && membershipEnabled;
   let session: string | undefined;
   let account: MemberAccount | undefined;
   let verifiedUntil = 0;
@@ -65,12 +67,13 @@ export function createMembershipAccess(endpoint: string, {
   let expiryDeadline = 0;
 
   function canUse() {
-    return !origin || Boolean(session && account && expiryDeadline > now() && verifiedUntil > now());
+    return !origin || Boolean(session && account && verifiedUntil > now() && (!entitlementsEnabled || expiryDeadline > now()));
   }
   function denied(): RpcResult {
     return { ok: false, error: replaced
       ? { code: "SESSION_REPLACED", message: replacedMessage }
-      : { code: "MEMBERSHIP_REQUIRED", message: "请登录并开通会员或试用后继续。" } };
+      : entitlementsEnabled ? { code: "MEMBERSHIP_REQUIRED", message: "请登录并开通会员或试用后继续。" }
+        : { code: "SIGN_IN_REQUIRED", message: "请先登录工作台。" } };
   }
   function clearSession(wasReplaced = false) {
     revision++;
@@ -141,7 +144,7 @@ export function createMembershipAccess(endpoint: string, {
   }
   async function readPolicy() {
     const key = session;
-    if (!origin || !key) return null;
+    if (!entitlementsEnabled || !key) return null;
     const generation = revision;
     if (policyRequest?.generation === generation) return policyRequest.pending;
     const pending = request("/v1/member/capabilities", undefined, key).then(value => {
@@ -156,7 +159,7 @@ export function createMembershipAccess(endpoint: string, {
 
   async function policyAction(path: string, input: object, memberId = account?.id): Promise<RpcResult> {
     const key = session;
-    if (!key || !memberId || memberId !== account?.id) return denied();
+    if (!entitlementsEnabled || !key || !memberId || memberId !== account?.id) return denied();
     const generation = revision;
     try {
       const value = await request("/v1/member/" + path, input, key);
@@ -185,7 +188,7 @@ export function createMembershipAccess(endpoint: string, {
       capabilities = {
         passwordSignIn: value.passwordSignIn === true,
         wechatSignIn: value.wechatSignIn === true,
-        paymentChannels: Array.isArray(value.paymentChannels)
+        paymentChannels: entitlementsEnabled && Array.isArray(value.paymentChannels)
           ? value.paymentChannels.filter((channel: unknown) => channel === "wechat" || channel === "alipay")
           : [],
       };
@@ -202,7 +205,7 @@ export function createMembershipAccess(endpoint: string, {
       if (session) await refresh();
     }
     return {
-      required: Boolean(origin), serviceAvailable, account: account ?? null, access: canUse(),
+      required: Boolean(origin), membershipEnabled: entitlementsEnabled, serviceAvailable, account: account ?? null, access: canUse(),
       signInNotice: replaced ? replacedMessage : undefined, ...capabilities,
     } satisfies MembershipStatus;
   }
@@ -222,7 +225,7 @@ export function createMembershipAccess(endpoint: string, {
     const generation = revision;
     try {
       if (method === "status") return { ok: true, value: await status() };
-      if (method === "capabilities") return { ok: true, value: { required: Boolean(origin), policy: await readPolicy() } };
+      if (method === "capabilities") return { ok: true, value: { required: entitlementsEnabled, policy: await readPolicy() } };
       if (!origin) return denied();
       if (method === "rememberedLogin") {
         const value = !session && !signInBusy ? await loginStore?.read(origin.origin) : null;
@@ -290,6 +293,8 @@ export function createMembershipAccess(endpoint: string, {
       }
       const key = session;
       if (!key) return denied();
+      if (!entitlementsEnabled && (method === "openAlipay" || Object.hasOwn(signedInMethods, method)))
+        return { ok: false, error: { code: "MEMBERSHIP_PAUSED", message: "会员功能暂未开放。" } };
       if (method === "openAlipay") {
         if (!await refresh()) return denied();
         const url = typeof payload.id === "string" ? checkoutLinks.get(payload.id) : undefined;
@@ -335,7 +340,7 @@ export function createMembershipAccess(endpoint: string, {
     }
   }
   return {
-    required: Boolean(origin), canUse, authorizeWorkspace, denied, handle, readPolicy,
+    required: Boolean(origin), entitlementsEnabled, canUse, authorizeWorkspace, denied, handle, readPolicy,
     acceptInvitation(value: string) {
       const code = normalizeInvitationCode(value);
       if (origin && !session && code) invitation = code;

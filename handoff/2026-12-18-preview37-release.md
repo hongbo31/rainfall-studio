@@ -14,3 +14,14 @@ Windows 安装客户端可在「配置中心 → 客户端更新」点击「检�
 ## 回退
 
 保留 preview.36 的发布安装包和更新资产。更新结果以发布工作流与公开清单核验为准。会员服务和真实平台发布需独立验收。
+
+## 发布实测结果
+
+- GitHub main 与正式构建提交为 `73eb2fc548aa8cf8c4b7341eff344e2c5ac154e7`，远端源码文件树和隔离打包副本一致。开发检出保留本地改动。
+- [Windows 发布流程](https://github.com/hongbo31/rainfall-studio/actions/runs/50196539517)成功。3,566 个安装载荷清单文件、随包组件和 53 项打包检查通过。从已发布的 preview.36 完整包还原差分内容并校验。
+- [GitHub Release](https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.37)于北京时间 2026-12-18 09:02 设为 Latest，含 10 项通过校验的发布资产。
+- [Windows x64 安装程序](https://github.com/hongbo31/rainfall-studio/releases/download/v0.12.0-preview.37/RainfallStudio-0.12.0-preview.37-73eb2fc548aa-win-x64-Setup.exe)为 563,532,800 字节，SHA-256 `5bd49354dba875e57fb28c17c25a1dfb72d756fb1e9a19848ba31710f06ba864`。
+- 完整更新包 564,768,001 字节，SHA-256 `94efd267215d7aba77ad710f9fc5f9b85a054db6055a37fceedafe6ba03248b1`。从 preview.36 更新的差分包为 2,338,586 字节，SHA-256 `e88c77f9f26a4a6c8c99ad04c2d55b1f9898733a14bd4c4f466e53fb083c368f`。
+- 公开 Latest 的 RELEASES、差分索引、校验文件及三个二进制文件首尾范围下载均已核对。
+- 本地 TypeScript 检查通过，50 项作词、会员和会话检查、1 项旧作词任务续跑、8 项汽水发布与高光片段回放通过。[独立性能回归](https://github.com/hongbo31/rainfall-studio/actions/runs/50196539536)仍存在测试目录清理标记、夹具缺工作流连线和报告路径失败。
+- 本轮没有进行可见 Windows 客户端的真实点击升级，亦未触发正式平台发布或会员后台配置。

@@ -10,6 +10,7 @@ import { _electron, chromium } from "playwright-core";
 const project = path.resolve(import.meta.dirname, "..");
 const build = path.resolve(process.argv[2] || path.join(project, "build"));
 const native = process.argv.includes("--native");
+const membershipPaused = process.argv.includes("--membership-paused");
 const temp = path.resolve(project, "..", path.basename(project) + "-build");
 const executablePath = process.env.RAINFALL_TEST_BROWSER;
 await fs.access(path.join(build, "main.cjs"));
@@ -24,8 +25,8 @@ const memberSessions = new Map();
 const passwordMember = {
   inviteCode: "PASSWORD1",
   snapshot: {
-    id: randomUUID(), username: "fixture_member", phone: null, state: "trial",
-    serverTime: new Date().toISOString(), expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    id: randomUUID(), username: "fixture_member", phone: null, state: membershipPaused ? "expired" : "trial",
+    serverTime: new Date().toISOString(), expiresAt: new Date(Date.now() + (membershipPaused ? -86_400_000 : 86_400_000)).toISOString(),
   },
 };
 let checkoutId;
@@ -215,7 +216,7 @@ async function closeTestClient() {
   }
   host = undefined;
 }
-try {
+async function testClient() {
   const app = path.join(run, "app");
   exitRequest = path.join(app, "exit-request");
   await fs.mkdir(app);
@@ -254,12 +255,18 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
   const roamingProfile = path.join(run, "roaming-profile");
   const env = { ...process.env, NODE_PATH: path.join(project, "node_modules"),
     LOCALAPPDATA: localProfile, APPDATA: roamingProfile,
-    RAINFALL_DATA_ROOT: path.join(run, "data"), RAINFALL_MODE: "simulation",
+    RAINFALL_DATA_ROOT: path.join(run, "data"), RAINFALL_MODE: membershipPaused ? "production" : "simulation",
     RAINFALL_MEMBERSHIP_URL: serviceOrigin };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.RAINFALL_PREVIEW_DATA_ROOT;
   delete env.RAINFALL_OFFLINE_ACCEPTANCE;
   delete env.RAINFALL_MEMBERSHIP_RELEASE_URL;
+  if (membershipPaused && native) {
+    const oldConfig = path.join(localProfile, "RainfallStudio");
+    await fs.mkdir(oldConfig, { recursive: true });
+    await fs.writeFile(path.join(oldConfig, "membership-service.json"), JSON.stringify({ version: 1, url: serviceOrigin }));
+    delete env.RAINFALL_MEMBERSHIP_URL;
+  }
   let page;
   let browserLaunchUrl;
   const pageErrors = [];
@@ -293,7 +300,48 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
   }
   await launchTestClient();
   const publicStatus = await page.evaluate(() => window.rainfall.call("membership.status"));
-  assert.equal(publicStatus.value?.required, true, "the client should use the configured membership backend");
+  if (membershipPaused) {
+    assert.equal(publicStatus.value?.required, true);
+    assert.equal(publicStatus.value?.membershipEnabled, false);
+    assert.equal(publicStatus.value?.access, false);
+    await page.getByRole("heading", { name: "登录工作台" }).waitFor();
+    await page.getByRole("button", { name: "微信扫码登录" }).waitFor();
+    const blocked = await page.evaluate(() => window.rainfall.call("snapshot.workspace"));
+    assert.equal(blocked.error?.code, "SIGN_IN_REQUIRED");
+    await page.getByLabel("账号名或手机号", { exact: true }).fill("fixture_member");
+    await page.getByLabel("密码", { exact: true }).fill("test password 123");
+    await page.getByRole("button", { name: "登录", exact: true }).click();
+    const plans = page.getByRole("navigation").getByRole("button", { name: "计划中心" });
+    await plans.waitFor();
+    assert.equal(await plans.getAttribute("aria-disabled"), null);
+    assert.equal(await page.getByRole("button", { name: "我的会员", exact: true }).count(), 0);
+    await page.getByLabel("账号菜单", { exact: true }).click();
+    await page.getByRole("button", { name: "个人信息", exact: true }).click();
+    const profile = page.getByRole("dialog", { name: "个人信息" });
+    await profile.getByRole("heading", { name: "账户密码" }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "推荐", exact: true }).count(), 0);
+    const [workspace, status, checkout, withdraw, policy] = await page.evaluate(() => Promise.all([
+      window.rainfall.call("snapshot.workspace"), window.rainfall.call("membership.status"),
+      window.rainfall.call("membership.checkout", {}), window.rainfall.call("membership.withdraw", {}),
+      window.rainfall.call("membership.capabilities"),
+    ]));
+    assert.equal(workspace.ok, true);
+    assert.equal(status.value?.account?.state, "expired");
+    assert.equal(status.value?.access, true);
+    assert.deepEqual(status.value?.paymentChannels, []);
+    assert.equal(checkout.error?.code, "MEMBERSHIP_PAUSED");
+    assert.equal(withdraw.error?.code, "MEMBERSHIP_PAUSED");
+    assert.deepEqual(policy.value, { required: false, policy: null });
+    await profile.getByRole("button", { name: "退出登录" }).click();
+    await page.getByRole("heading", { name: "登录工作台" }).waitFor();
+    assert.equal((await page.evaluate(() => window.rainfall.call("snapshot.workspace"))).error?.code, "SIGN_IN_REQUIRED");
+    assert.ok(calls.includes("/v1/auth/password") && calls.includes("/v1/auth/logout"));
+    assert.deepEqual(calls.filter(url => url.startsWith("/v1/member/")), []);
+    assert.deepEqual(pageErrors, []);
+    console.log(native ? "Hidden Windows login with paused membership passed" : "Browser login with paused membership passed");
+    return;
+  }
+  assert.equal(publicStatus.value?.required, true, "the enabled test build should use the configured membership backend");
   await page.getByRole("heading", { name: "登录工作台" }).waitFor();
   const blocked = await page.evaluate(() => window.rainfall.call("snapshot"));
   assert.equal(blocked.error?.code, "MEMBERSHIP_REQUIRED");
@@ -489,6 +537,9 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
     native ? "an explicit invite should override the prefilled share link" : "the invite link should submit the prefilled inviter code");
   assert.deepEqual(pageErrors, []);
   console.log(native ? "Hidden Windows native password and WeChat membership smoke passed" : "Windows Browser Studio password and WeChat membership smoke passed");
+}
+try {
+  await testClient();
 } finally {
   await closeTestClient();
   service.closeAllConnections();

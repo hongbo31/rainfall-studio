@@ -197,13 +197,13 @@ export function planStageStatus(state: string, reason?: string, stage?: string) 
  if (reason === 'QISHUI_CANDIDATE_UNAVAILABLE') return '歌曲已生成 · 未打开全曲发行';
  if (reason === 'QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE' || reason === 'QISHUI_AI_EDITOR_ENTRY_UNAVAILABLE' ||
      reason === 'QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT') return '歌曲已生成 · 编辑器待打开';
- if (reason === 'QISHUI_AI_EDITOR_START_UNAVAILABLE' || reason === 'QISHUI_AI_EDITOR_LOAD_TIMEOUT' ||
-     reason === 'QISHUI_EXPORT_EDITOR_TIMEOUT' || reason === 'QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE')
+ if (reason === 'QISHUI_EDITOR_SOURCE_EMPTY' || reason === 'QISHUI_EXPORT_EDITOR_TIMEOUT' ||
+     reason === 'QISHUI_AI_EDITOR_START_UNAVAILABLE' || reason === 'QISHUI_AI_EDITOR_LOAD_TIMEOUT' ||
+     reason === 'QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE' ||
+     reason === 'QISHUI_EDITOR_SWITCH_CONFIRMATION_UNAVAILABLE')
    return '歌曲已生成 · 编辑器待核对';
- if (reason === 'QISHUI_AI_SPLIT_TIMEOUT' || reason === 'QISHUI_CLASSIC_SPLIT_TIMEOUT' ||
-     reason === 'QISHUI_AI_SPLIT_RETRY_EXHAUSTED' || reason === 'QISHUI_AI_SPLIT_RETRY_UNCONFIRMED' ||
-     reason === 'QISHUI_AI_SPLIT_RETRY_UNAVAILABLE')
-   return '歌曲已生成 · 音轨分离待核对';
+ if (reason && /^QISHUI_(?:AI_SPLIT_|CLASSIC_SPLIT_|AI_SOURCE_TRACK_|AI_TRACK_CANVAS_)/u.test(reason))
+   return '歌曲已生成 · 分轨待核对';
  if (reason === 'QISHUI_EDITOR_ISSUE_MENU_UNAVAILABLE') return '歌曲已导出 · 发行菜单待核对';
  if (reason === 'QISHUI_EXPORT_RETRY_UNCONFIRMED') return '导出重试待核对';
  if (reason === 'QISHUI_AI_EXPORT_DIALOG_UNAVAILABLE' || reason === 'QISHUI_AI_EXPORT_FORM_UNAVAILABLE' ||

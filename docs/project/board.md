@@ -1,5 +1,7 @@
 # Rainfall Studio 项目台账
 
+2026-12-18，准备发布 preview.40。保留账号登录，暂停会员权益，纳入妙响工程恢复及汽水上传就绪核对。[交接](../../handoff/2026-12-18-preview40-release.md)
+
 2026-12-18，准备 preview.37，合入汽水音频就绪与会话恢复、作词优化及会员凭据回填。[发布交接](../../handoff/2026-12-18-preview37-release.md)
 
 2026-12-18，AI 作词取消优化稿风格与主题匹配拦截，DeepSeek 和豆包可继续命名并交付下游，历史失败可从原稿续跑。44 项定向用例与 Windows 后台构建通过。[交接](../../handoff/2026-12-18-lyric-review-accept-generated-draft.md)

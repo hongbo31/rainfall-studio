@@ -9,7 +9,11 @@ import "./membership.css";
 
 type StatusRefresh = () => Promise<void>;
 type MembershipPanel = "center" | "profile" | "referral";
-const MembershipContext = createContext<{ account: MemberAccount; show: (panel: MembershipPanel) => void } | null>(null);
+const MembershipContext = createContext<{ account: MemberAccount; membershipEnabled: boolean; show: (panel: MembershipPanel) => void } | null>(null);
+
+export function useMembershipEntitlements() {
+  return useContext(MembershipContext)?.membershipEnabled === true;
+}
 const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
 const money = (amount: number) => currency.format(amount / 100);
 const date = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
@@ -33,7 +37,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : "
 
 export function MembershipButton() {
   const membership = useContext(MembershipContext);
-  return membership ? <button onClick={() => membership.show("center")}>我的会员</button> : null;
+  return membership?.membershipEnabled ? <button onClick={() => membership.show("center")}>我的会员</button> : null;
 }
 
 export function MembershipAvatar() {
@@ -51,13 +55,13 @@ export function MembershipAvatar() {
     menu.current.open = false;
     toggle.current?.focus();
   }}>
-    <summary ref={toggle} aria-label="会员账号菜单">
+    <summary ref={toggle} aria-label={membership.membershipEnabled ? "会员账号菜单" : "账号菜单"}>
       <span className="membership-persona-mark" aria-hidden="true" />
       <span className="membership-persona-name">{membership.account.username ?? membership.account.phone}</span>
     </summary>
     <div className="membership-persona-menu">
       <button type="button" onClick={() => open("profile")}>个人信息</button>
-      <button type="button" onClick={() => open("referral")}>推荐</button>
+      {membership.membershipEnabled && <button type="button" onClick={() => open("referral")}>推荐</button>}
     </div>
   </details>;
 }
@@ -97,17 +101,22 @@ export default function MembershipWorkspace({ children }: React.PropsWithChildre
   </div>;
   if (!status.required) return <>{children}</>;
   if (!status.account) return <SignIn status={status} refresh={refresh} />;
-  return <MembershipContext.Provider value={{ account: status.account, show: setOpen }}>
+  const visiblePanel = status.membershipEnabled || open === "profile" ? open : null;
+  return <MembershipContext.Provider value={{ account: status.account, membershipEnabled: status.membershipEnabled, show: setOpen }}>
     {status.access ? children : <div className="membership-screen">
       <div className="membership-renewal">
         <MembershipAvatar />
-        <Center key={status.account.id} status={status} refresh={refresh} />
+        {status.membershipEnabled ? <Center key={status.account.id} status={status} refresh={refresh} /> :
+          <section className="membership-card">
+            <h1>账号验证暂不可用</h1>
+            <button type="button" onClick={() => void refresh()}>重试</button>
+          </section>}
       </div>
     </div>}
-    {open && <MembershipDialog key={open + ":" + status.account.id} label={open === "center" ? "我的会员" : open === "profile" ? "个人信息" : "推荐"}
-      compact={open !== "center"} onClose={close}>
-      {open === "center" ? <Center status={status} refresh={refresh} close={close} /> :
-        <MemberProfile account={status.account} panel={open} close={close} />}
+    {visiblePanel && <MembershipDialog key={visiblePanel + ":" + status.account.id} label={visiblePanel === "center" ? "我的会员" : visiblePanel === "profile" ? "个人信息" : "推荐"}
+      compact={visiblePanel !== "center"} onClose={close}>
+      {visiblePanel === "center" ? <Center status={status} refresh={refresh} close={close} /> :
+        <MemberProfile account={status.account} membershipEnabled={status.membershipEnabled} panel={visiblePanel} refresh={refresh} close={close} />}
     </MembershipDialog>}
   </MembershipContext.Provider>;
 }
@@ -338,8 +347,8 @@ function PasswordForm({ busy, passwordSet, save }: {
   </form>;
 }
 
-function MemberProfile({ account, panel, close }: {
-  account: MemberAccount; panel: "profile" | "referral"; close: () => void;
+function MemberProfile({ account, membershipEnabled, panel, refresh, close }: {
+  account: MemberAccount; membershipEnabled: boolean; panel: "profile" | "referral"; refresh: StatusRefresh; close: () => void;
 }) {
   const [profile, setProfile] = useState<MemberReferralProfile>();
   const [loadError, setLoadError] = useState("");
@@ -350,6 +359,7 @@ function MemberProfile({ account, panel, close }: {
   const codeInput = useRef<HTMLInputElement>(null);
   const linkInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
+    if (!membershipEnabled) return;
     let active = true;
     void request<MemberReferralProfile>("referralProfile").then(value => {
       if (active) setProfile(value);
@@ -357,7 +367,7 @@ function MemberProfile({ account, panel, close }: {
       if (active) setLoadError(errorText(error));
     });
     return () => { active = false; };
-  }, [retry]);
+  }, [membershipEnabled, retry]);
   const savePassword = async (input: Record<string, unknown>, form: HTMLFormElement) => {
     if (saving.current) return;
     saving.current = true;
@@ -391,21 +401,30 @@ function MemberProfile({ account, panel, close }: {
       <h1>{panel === "profile" ? "个人信息" : "推荐"}</h1>
       <button type="button" onClick={close}>关闭</button>
     </div>
-    {!profile && (loadError ? <div className="membership-row">
+    {membershipEnabled && !profile && (loadError ? <div className="membership-row">
       <p role="alert" className="membership-error">{loadError}</p>
       <button type="button" onClick={() => { setLoadError(""); setRetry(value => value + 1); }}>重试</button>
     </div> : <p role="status">正在读取账号资料…</p>)}
-    {profile && (panel === "profile" ? <>
+    {(profile || !membershipEnabled) && panel === "profile" && <>
       <dl className="membership-profile-facts">
         {account.username && <div><dt>账号名</dt><dd>{account.username}</dd></div>}
         {account.phone && <div><dt>手机号</dt><dd>{account.phone}</dd></div>}
-        <div><dt>登录方式</dt><dd>{profile.loginMethod === "password" ? "账号密码" : "微信扫码"}</dd></div>
-        <div><dt>我的邀请码</dt><dd>{profile.inviteCode}</dd></div>
-        {profile.inviterCode && <div><dt>上级邀请码</dt><dd>{profile.inviterCode}</dd></div>}
+        {profile && <>
+          <div><dt>登录方式</dt><dd>{profile.loginMethod === "password" ? "账号密码" : "微信扫码"}</dd></div>
+          <div><dt>我的邀请码</dt><dd>{profile.inviteCode}</dd></div>
+          {profile.inviterCode && <div><dt>上级邀请码</dt><dd>{profile.inviterCode}</dd></div>}
+        </>}
       </dl>
       <h2>账户密码</h2>
-      <PasswordForm busy={busy} passwordSet={profile.passwordSet} save={(input, form) => void savePassword(input, form)} />
-    </> : <div className="membership-stack">
+      <PasswordForm busy={busy} passwordSet={profile?.passwordSet} save={(input, form) => void savePassword(input, form)} />
+      {!membershipEnabled && <button type="button" disabled={busy} onClick={async () => {
+        setBusy(true);
+        try { await request("logout"); close(); await refresh(); }
+        catch (error) { setFeedback({ text: errorText(error), error: true }); }
+        finally { setBusy(false); }
+      }}>退出登录</button>}
+    </>}
+    {profile && panel === "referral" && <div className="membership-stack">
       <div className="membership-row membership-invite">
         <label>我的邀请码<input ref={codeInput} readOnly value={profile.inviteCode} /></label>
         <button type="button" onClick={() => void copy(codeInput.current, "邀请码")}>复制邀请码</button>
@@ -414,7 +433,7 @@ function MemberProfile({ account, panel, close }: {
         <label>推荐链接<input ref={linkInput} readOnly value={profile.inviteUrl} /></label>
         <button type="button" onClick={() => void copy(linkInput.current, "推荐链接")}>复制推荐链接</button>
       </div>
-    </div>)}
+    </div>}
     {feedback && <p role={feedback.error ? "alert" : "status"} className={feedback.error ? "membership-error" : "membership-notice"}>{feedback.text}</p>}
   </section>;
 }
