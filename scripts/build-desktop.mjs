@@ -41,7 +41,6 @@ for (const [name, source] of Object.entries({
 }
 for (const [name, entry] of Object.entries({
   main: "src/main/bootstrap.ts",
-  "file-retention": "src/main/file-retention-cli.ts",
   preload: "src/preload/index.ts",
   core: "src/core/index.ts",
   'dot-inbox-host': "src/core/inbox/headless-host.ts",

@@ -3,10 +3,8 @@ import { PlatformTargetSchema, type PlatformTarget } from "./platform-config";
 
 const searchText = z.string().trim().max(500).optional();
 export const publicationHistoryStatuses = ["contract_pending", "submitted", "reviewing", "published", "rejected", "withdrawn"] as const;
-const publicationHistoryFilters = z.strictObject({
+export const PublicationHistoryQuerySchema = z.strictObject({
   day: z.iso.date().optional(),
-  fromDay: z.iso.date().optional(),
-  toDay: z.iso.date().optional(),
   platform: PlatformTargetSchema.or(z.literal("tme")).optional(),
   accountId: searchText,
   officialWorkId: searchText,
@@ -14,16 +12,10 @@ const publicationHistoryFilters = z.strictObject({
   singer: searchText,
   promptEngine: searchText,
   title: searchText,
-});
-const validDateRange = (value: { fromDay?: string; toDay?: string }) =>
-  !value.fromDay || !value.toDay || value.fromDay <= value.toDay;
-export const PublicationHistoryQuerySchema = publicationHistoryFilters.extend({
   page: z.number().int().positive().max(1_000_000).default(1),
   fresh: z.boolean().optional(),
-}).refine(validDateRange, { message: "PUBLICATION_HISTORY_DATE_RANGE_INVALID", path: ["toDay"] });
-export const PublicationHistoryExportQuerySchema = publicationHistoryFilters.extend({
-  scope: z.enum(["all", "filtered"]).optional(),
-}).refine(validDateRange, { message: "PUBLICATION_HISTORY_DATE_RANGE_INVALID", path: ["toDay"] });
+});
+export const PublicationHistoryExportQuerySchema = PublicationHistoryQuerySchema.omit({ page: true, fresh: true });
 export type PublicationHistoryQuery = z.input<typeof PublicationHistoryQuerySchema>;
 export type PublicationHistoryExportQuery = z.input<typeof PublicationHistoryExportQuerySchema>;
 export type PublicationHistoryPlatform = NonNullable<PublicationHistoryQuery["platform"]>;

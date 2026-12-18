@@ -19,7 +19,7 @@
   <button onclick="creditReward.close(); eventLog('reward-closed')">关闭</button>
 </dialog>
 <button role="tab" onclick="showForm()">自定义模式</button>
-<main id="creation-area">
+<main id="creation-area" hidden>
   <div>
     <div>
   <button onclick="upload.showModal()">上传音频</button>
@@ -82,16 +82,6 @@
 </dialog>
 <script>
   const config = __TEST_OPTIONS__;
-  if (config.coverControls) {
-    const blocker = document.createElement("style");
-    blocker.textContent = `
-      body::after, dialog::after {
-        content: ""; position: fixed; inset: 0; z-index: 2147483647; pointer-events: auto;
-      }
-    `;
-    document.head.append(blocker);
-  }
-  if (config.disabledMakeSong) makeSong.disabled = true;
   oldCover.hidden = !config.oldCover;
   const eventLog = value => console.log("fixture:" + value);
   let tone = "";
@@ -252,13 +242,6 @@
         newSongName.value = heading.textContent;
         editSongName.showModal();
       };
-      if (config.downloadExportGroup) {
-        const group = document.createElement("button");
-        group.textContent = "下载导出";
-        entry.hidden = true;
-        group.onclick = () => { entry.hidden = false; eventLog("download-export:" + id); };
-        menu.append(group);
-      }
       menu.append(entry, coverEntry, spacer, rename);
       document.body.append(menu);
     };
@@ -377,6 +360,7 @@
     }, 100);
   }
   function showForm() {
+    document.querySelector("main").hidden = false;
     if (config.emptyHistory) emptySongs.hidden = false;
     else addSong("old", config.previousTitle ?? "之前的歌曲");
     for (const song of config.savedSongs ?? []) addSong(song.id, song.title);

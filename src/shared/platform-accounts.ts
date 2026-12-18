@@ -27,14 +27,3 @@ export type PlatformAccount = {
 export function accountSupportsTarget(provider: string, target: PlatformTarget) {
   return provider === target || (provider === "tme" && (target === "qqmusic" || target === "kugou"));
 }
-
-export function usesLocalStyleTemplates(provider: AccountProvider) {
-  return provider === "fanqie" || provider === "netease";
-}
-
-export function fanqieStyleTemplateName(promptId: string | null | undefined,
-  prompts: readonly { id: string; name: string }[] | undefined, readFailed: boolean) {
-  if (!promptId) return "未关联提示词引擎";
-  return prompts?.find(prompt => prompt.id === promptId)?.name
-    ?? (readFailed ? "提示词引擎读取失败" : prompts ? "提示词引擎不可用" : "正在读取提示词引擎…");
-}

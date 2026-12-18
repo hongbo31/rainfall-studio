@@ -13,8 +13,6 @@ const promptId = "00000000-0000-4000-8000-000000000017";
 const miguId = "00000000-0000-4000-8000-000000000014";
 const miguTemplateId = "00000000-0000-4000-8000-000000000015";
 const coverAssetId = "00000000-0000-4000-8000-000000000016";
-const tianyinId = "00000000-0000-4000-8000-000000000019";
-const neteaseId = "00000000-0000-4000-8000-000000000020";
 const fixture = build({
   stdin: { resolveDir: project, loader: "tsx", contents: `
     import React from 'react';
@@ -28,8 +26,6 @@ const fixture = build({
       { id: '${miaoxiangId}', name: '妙响账号', provider: 'miaoxiang' },
       { id: '${qishuiId}', name: '汽水账号', provider: 'qishui' },
       { id: '${miguId}', name: '咪咕账号', provider: 'migu' },
-      { id: '${tianyinId}', name: '网易天音测试账号', provider: 'netease_tianyin' },
-      { id: '${neteaseId}', name: '网易云音乐测试账号', provider: 'netease' },
     ], platformWorkflow: { nodes: workflowNodesCatalog, profiles: [
       { id: '00000000-0000-4000-8000-000000000018', kind: 'text', providerId: 'deepseek',
         label: '文本 API', modelId: 'test', textPricing: {} }],
@@ -59,7 +55,7 @@ const linkedPlan = { ...legacyPlan, workflow: { ...legacyPlan.workflow,
   graph: { nodes: ["lyrics", "music:qishui_studio"], edges: [{ from: "lyrics", to: "music:qishui_studio" }] } },
   outputs: { lyrics: true, cover: false, music: true } };
 
-async function setup(t, initial = legacyPlan, songType = "vocal", readyLabel = "妙响写歌模式") {
+async function setup(t, initial = legacyPlan, songType = "vocal") {
   const { outputFiles } = await fixture;
   const browser = await launchHeadlessChromium(chromium);
   const pageErrors = [];
@@ -85,91 +81,9 @@ async function setup(t, initial = legacyPlan, songType = "vocal", readyLabel = "
   await page.goto(origin);
   await page.addScriptTag({ content: outputFiles[0].text });
   await page.evaluate(value => window.renderPlan(value), initial);
-  await expect(page.getByLabel(readyLabel, { exact: true })).toBeVisible();
+  await expect(page.getByLabel("妙响写歌模式")).toBeVisible();
   return page;
 }
-
-test("Tianyin selects the template engine, upstream field, or custom prompt in the canvas", async t => {
-  const page = await setup(t, { ...linkedPlan, workflow: { ...linkedPlan.workflow,
-    graph: { nodes: ["tianyin_lyrics", "music:qishui_studio"],
-      edges: [{ from: "tianyin_lyrics", to: "music:qishui_studio" }] },
-  } });
-  await page.getByLabel("妙响写歌模式").selectOption("ai");
-  await page.getByRole("button", { name: "配置网易天音", exact: true }).click();
-  const source = page.getByLabel("作词文案来源");
-  const save = page.getByRole("button", { name: "保存计划" });
-  await expect(page.getByLabel("网易天音账号")).toHaveValue(tianyinId);
-  await expect(page.getByLabel("网易天音账号").locator(`option[value="${neteaseId}"]`)).toHaveCount(0);
-  await expect(source).toHaveValue("engine");
-  await expect(save).toBeEnabled();
-  await save.click();
-  assert.deepEqual(await page.evaluate(() => window.savedPlan.workflow.tianyinLyrics.promptSource), { kind: "engine" });
-
-  await page.getByRole("button", { name: "AI作词", exact: true }).click();
-  await page.getByRole("button", { name: "AI作词输出", exact: true }).press("Enter");
-  const tianyinInput = page.getByRole("button", { name: "网易天音输入", exact: true });
-  await expect(tianyinInput).toBeEnabled();
-  await tianyinInput.press("Enter");
-  await page.getByRole("button", { name: "配置网易天音", exact: true }).click();
-  await expect(source).toHaveValue("upstream");
-  await page.getByLabel("上游返回字段").selectOption("style");
-  await expect(save).toBeEnabled();
-  await save.click();
-  const upstream = await page.evaluate(() => window.savedPlan);
-  assert.deepEqual(upstream.workflow.tianyinLyrics.promptSource, { kind: "upstream", field: "style" });
-  assert.equal(upstream.routing.text.source, "override");
-
-  await source.selectOption("custom");
-  await expect(save).toBeDisabled();
-  await page.getByRole("textbox", { name: "作词文案", exact: true }).fill("自定义作词主题");
-  await expect(save).toBeEnabled();
-  await save.click();
-  const custom = await page.evaluate(() => window.savedPlan);
-  assert.deepEqual(custom.workflow.tianyinLyrics.promptSource, { kind: "custom" });
-  assert.equal(custom.workflow.tianyinLyrics.prompt, "自定义作词主题");
-  assert.equal(custom.routing.text.source, "default");
-});
-
-for (const [provider, label] of [["qishui_studio", "妙响 · 生成歌曲"], ["suno_cn", "苏诺之音"], ["yourmusic", "谱乐 AI"]]) {
-  test(`Tianyin and earlier AI lyric outputs can both be selected in ${label}`, async t => {
-    const musicNode = "music:" + provider;
-    const isQishui = provider === "qishui_studio";
-    const initial = { ...linkedPlan, workflow: { ...linkedPlan.workflow,
-      graph: { nodes: ["lyrics", "tianyin_lyrics", musicNode], edges: [
-        { from: "lyrics", to: "tianyin_lyrics" }, { from: "tianyin_lyrics", to: musicNode },
-      ] },
-      qishuiStudio: isQishui ? { ...linkedPlan.workflow.qishuiStudio, creationMode: "professional" } : undefined,
-      browserMusic: isQishui ? undefined : { provider, creationMode: "custom", inputs: {} },
-      tianyinLyrics: { accountId: tianyinId, writer: "云疏月", prompt: "本轮文案" },
-    } };
-    const page = await setup(t, initial, "vocal", isQishui ? "妙响写歌模式" : `配置${label}`);
-    if (!isQishui) await page.getByRole("button", { name: `配置${label}`, exact: true }).press("Enter");
-    const group = page.getByRole("group", { name: `${label}节点配置`, exact: true });
-    const fields = group.getByRole("combobox").filter({ has: page.locator('option[value="lyrics.style"]') });
-    await expect(fields).toHaveCount(4);
-    for (const field of await fields.all()) {
-      await expect(field.locator('option[value="title"]')).toHaveText("网易天音-歌名");
-      await expect(field.locator('option[value="lyrics"]')).toHaveText("网易天音-歌词");
-      await expect(field.locator('option[value="lyrics.style"]')).toHaveText("AI作词-风格描述");
-      await expect(field.locator('option[value="lyrics.alternateTitle"]')).toHaveText("AI作词-歌名二");
-    }
-  });
-}
-
-test("Tianyin keeps only the existing legacy Netease binding in a saved plan", async t => {
-  const page = await setup(t, { ...linkedPlan, workflow: { ...linkedPlan.workflow,
-    graph: { nodes: ["tianyin_lyrics", "music:qishui_studio"],
-      edges: [{ from: "tianyin_lyrics", to: "music:qishui_studio" }] },
-    tianyinLyrics: { accountId: neteaseId, writer: "叶峰", prompt: "保留旧文案" },
-  } });
-  await page.getByRole("button", { name: "配置网易天音", exact: true }).click();
-  const account = page.getByLabel("网易天音账号");
-  await expect(account).toHaveValue(neteaseId);
-  await expect(account.locator(`option[value="${neteaseId}"]`)).toHaveText(/旧版网易云音乐关联/);
-  await account.selectOption(tianyinId);
-  await expect(account).toHaveValue(tianyinId);
-  await expect(page.getByRole("textbox", { name: "作词文案", exact: true })).toHaveValue("保留旧文案");
-});
 
 test("旧妙响计划默认经典创作，切换 AI 写歌后保存可解析配置", async t => {
   const page = await setup(t);

@@ -796,8 +796,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
         {conversationLink?.success&&<label>汽水作曲对话地址<input readOnly value={conversationLink.data}
           onFocus={event=>event.currentTarget.select()}/></label>}
         <ExecutionStepLogs logs={a.stepLogs}/>
-        {['lyric_write','music_submit','music_assets','publication'].includes(a.stage)&&
-          <BrowserExecutionStepLogs requestIds={[a.externalTaskId?.replace(/^suno-cn:/u,''),a.runId]}/>}
+        {['lyric_write','music_submit','music_assets','publication'].includes(a.stage)&&<BrowserExecutionStepLogs requestIds={[a.externalTaskId,a.runId]}/>}
         {(diagnostics||setupDiagnostic||browserError||!!a.observations?.length)&&<details className="plan-stage-diagnostics">
          <summary>阶段诊断</summary>
          {diagnostics&&<p>{diagnostics}</p>}

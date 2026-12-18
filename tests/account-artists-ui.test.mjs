@@ -39,8 +39,13 @@ test("account management scopes the artist roster and edits it in a right panel"
   const otherNetease = await addAccount("网易云账号乙", "netease");
   const openedAccounts = [];
   const deletedAccounts = [];
-  const artistWindows = [];
-  const legacyArtistSubmissions = [];
+  const createdProfiles = [];
+  const avatarProfiles = [
+    { id: randomUUID(), kind: "image", providerId: "zhipu_image", label: "默认图像 API",
+      modelId: "cogview-3-flash", revision: 1, executionEnabled: false },
+    { id: randomUUID(), kind: "image", providerId: "doubao_image", label: "方舟图像 API",
+      modelId: "doubao-seedream-5-5-261028", revision: 3, executionEnabled: false },
+  ];
   const loginStates = new Map([[first.id, "valid"], [second.id, "expired"]]);
   await call("platformConfig.setAccount", { target: "fanqie", accountId: second.id, expectedRevision: 0 });
   await call("downloadArchive.setAccount", { accountId: second.id, expectedRevision: 0 });
@@ -68,15 +73,18 @@ test("account management scopes the artist roster and edits it in a right panel"
     uploadCalls.push({ action, input });
     return { ok: true, value: { configuration: null } };
   });
+  await page.exposeFunction("artistFixtureCredentialStatus", ({ profileId }) => {
+    const configured = profileId === avatarProfiles[1].id;
+    return { ok: true, value: { profileId, configured, state: configured ? "stored_unverified" : "absent" } };
+  });
   await page.exposeFunction("artistFixtureCall", async (method, input = {}) => {
     if (method === "runtime") return { ok: true, value: {} };
-    if (method === "fanqie.artistOpen") {
-      artistWindows.push(input);
-      return { ok: true, value: null };
-    }
     if (method === "fanqie.artistCreate") {
-      legacyArtistSubmissions.push(input);
-      return { ok: false, error: { code: "FANQIE_ARTIST_CREATE_UNCONFIRMED", message: "艺人提交结果待核对" } };
+      createdProfiles.push(input);
+      return { ok: true, value: { artists: [
+        { version: "A", name: "素素的歌手", status: "existing" },
+        { version: "B", name: "B 版演唱者", status: "created" },
+      ] } };
     }
     if (method === "accountSession.open" || method === "accountSession.status") {
       if (method === "accountSession.open") openedAccounts.push(input);
@@ -93,7 +101,7 @@ test("account management scopes the artist roster and edits it in a right panel"
       resources: { finished: 0, cost: { available: 0, reserved: 0 }, candidate: { available: 0, reserved: 0, spent: 0 } },
       accountLocalArtists: await call("accountLocalArtist.list"), artists: studio.all("artists"),
       platformConfigurations: await call("platformConfig.list"),
-      platformWorkflow: { profiles: [], defaults: {} },
+      platformWorkflow: { profiles: avatarProfiles, defaults: { image: avatarProfiles[0].id } },
     } };
     try {
       if (!method.startsWith("accountLocalArtist.") && !["account.save", "account.delete", "promptLibrary.list"].includes(method))
@@ -108,7 +116,8 @@ test("account management scopes the artist roster and edits it in a right panel"
   await page.route("**/*", route => route.request().url() === url
     ? route.fulfill({ contentType: "text/html; charset=utf-8", body: '<!doctype html><html lang="zh-CN"><div id="root"></div></html>' })
     : route.abort());
-  await page.addInitScript(() => { window.rainfall = { call: window.artistFixtureCall, fanqieUpload: window.fanqieFixtureUpload }; });
+  await page.addInitScript(() => { window.rainfall = { call: window.artistFixtureCall, fanqieUpload: window.fanqieFixtureUpload,
+    apiCredentialStatus: window.artistFixtureCredentialStatus }; });
   await page.goto(url);
   await page.addStyleTag({ content: renderer.outputFiles.find(file => file.path.endsWith(".css")).text });
   await page.addScriptTag({ content: renderer.outputFiles.find(file => file.path.endsWith(".js")).text });
@@ -222,14 +231,27 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect(copy.profile).toMatchObject({
     singer: "素素的歌手", gender: "female", voicePersona: "清亮", timbreWeight: 0, styleWeight: 72.5,
   });
+  const original = studio.all("accountLocalArtists").find(row => row.name === "素素的歌手");
   const createProfile = roster.getByRole("button", { name: "艺人创建 素素的歌手", exact: true });
   await createProfile.click();
-  await expect.poll(() => artistWindows).toEqual([{ accountId: first.id }]);
-  await expect(page.getByRole("dialog", { name: "番茄艺人创建" })).toHaveCount(0);
-  await expect(createProfile).toBeEnabled();
-  await createProfile.click();
-  await expect.poll(() => artistWindows).toEqual([{ accountId: first.id }, { accountId: first.id }]);
-  expect(legacyArtistSubmissions).toEqual([]);
+  const creation = page.getByRole("dialog", { name: "番茄艺人创建" });
+  await expect(creation.getByText("A 版 · 素素的歌手", { exact: true })).toBeVisible();
+  await expect(creation.getByText("B 版 · B 版演唱者", { exact: true })).toBeVisible();
+  await expect(creation.getByText("女性头像", { exact: true })).toBeVisible();
+  const model = creation.getByRole("combobox", { name: "图像模型", exact: true });
+  const confirmCreation = creation.getByRole("button", { name: "确认创建", exact: true });
+  await expect(model).toHaveValue("");
+  await expect(confirmCreation).toBeDisabled();
+  await model.selectOption("cogview-3-flash");
+  await expect(creation.getByText(/保存该提供商的 API Key/)).toBeVisible();
+  await expect(confirmCreation).toBeDisabled();
+  expect(createdProfiles).toEqual([]);
+  await model.selectOption("doubao-seedream-5-0-pro-260628");
+  await confirmCreation.click();
+  await expect(roster.getByRole("status")).toContainText("A 版已存在 · B 版已创建");
+  expect(createdProfiles).toEqual([{ accountId: first.id, artistId: original.id, expectedRevision: original.revision, confirmed: true,
+    avatarImage: { profileId: avatarProfiles[1].id, expectedRevision: 3, providerId: "doubao_image",
+      modelId: "doubao-seedream-5-0-pro-260628" } }]);
   await accountList.getByRole("button", { name: "其他账号", exact: true }).click();
   await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(1);
 
@@ -344,9 +366,8 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect(uploadCalls).toEqual([]);
   expect((await call("downloadArchive.read")).accountId).toBeNull();
 
-  await provider.selectOption({ label: "网易云音乐" });
+  await provider.selectOption("netease");
   await accountList.getByRole("button", { name: netease.name, exact: true }).click();
-  await expect(page.getByRole("button", { name: "打开网易天音", exact: true })).toHaveCount(0);
   await expect(roster.getByText(neteaseArtist.name, { exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "艺人信息", exact: true })).toHaveCount(0);
   await roster.getByRole("button", { name: `编辑 ${neteaseArtist.name}`, exact: true }).click();
@@ -359,30 +380,6 @@ test("account management scopes the artist roster and edits it in a right panel"
   await login.click();
   expect(openedAccounts.slice(-2)).toEqual([{ accountId: netease.id }, { accountId: otherNetease.id }]);
   expect(studio.get("accountLocalArtists", neteaseArtist.id).accountId).toBe(netease.id);
-
-  await provider.selectOption({ label: "网易天音" });
-  await expect(accountList.getByRole("button", { name: netease.name, exact: true })).toHaveCount(0);
-  await expect(roster).toHaveCount(0);
-  await accountList.getByRole("button", { name: "＋ 添加账号", exact: true }).click();
-  await accountList.getByRole("textbox", { name: "新账号备注" }).fill("网易天音测试账号");
-  await accountList.getByRole("button", { name: "保存账号", exact: true }).click();
-  await expect(accountList.getByRole("button", { name: "网易天音测试账号", exact: true })).toBeVisible();
-  await login.click();
-  const tianyin = studio.all("accounts").find(row => row.provider === "netease_tianyin");
-  expect(openedAccounts.at(-1)).toEqual({ accountId: tianyin.id });
-  await expect(page.getByText("默认发布账号", { exact: true })).toHaveCount(0);
-  await page.getByRole("button", { name: "编辑账号备注" }).click();
-  await page.getByRole("textbox", { name: "账号备注", exact: true }).fill("网易天音备注");
-  await page.getByRole("button", { name: "保存备注" }).click();
-  await expect(accountList.getByRole("button", { name: "网易天音备注", exact: true })).toBeVisible();
-  await accountList.getByRole("button", { name: "删除账号 网易天音备注", exact: true }).click();
-  await page.getByRole("button", { name: "确认删除", exact: true }).click();
-  await expect(accountList.getByRole("button", { name: "网易天音备注", exact: true })).toHaveCount(0);
-  expect(studio.repo.maybe("accounts", tianyin.id)).toBeUndefined();
-
-  await provider.selectOption({ label: "网易云音乐" });
-  await expect(accountList.getByRole("button", { name: netease.name, exact: true })).toBeVisible();
-  await expect(accountList.getByRole("button", { name: otherNetease.name, exact: true })).toBeVisible();
 });
 
 test("Netease publication opens and closes only the selected account session", async t => {
@@ -434,7 +431,7 @@ test("Netease publication opens and closes only the selected account session", a
 });
 
 test("platform cards require a managed account and Tianyin opens the selected account only", async t => {
-  const accounts = ["天音甲", "天音乙"].map(name => ({ id: randomUUID(), name, provider: "netease_tianyin" }));
+  const accounts = ["网易云甲", "网易云乙"].map(name => ({ id: randomUUID(), name, provider: "netease" }));
   const { outputFiles } = await build({
     stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
       import React from "react";

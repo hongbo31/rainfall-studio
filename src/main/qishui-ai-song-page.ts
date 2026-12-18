@@ -1045,13 +1045,13 @@ export async function readQishuiAiSongLyrics(page: Page, candidate: QishuiAiSong
 
 /** Open this batch's exact card, without hitting its play, favorite or more buttons. */
 async function openQishuiAiSongDetail(page: Page, candidate: QishuiAiSongCandidate, guard: Guard,
-  forEditor = true, pair?: SavedSongPair, timeout = songDetailTimeout) {
+  requireEditor = true, pair?: SavedSongPair, timeout = songDetailTimeout) {
   let card = await locateQishuiAiSongCard(page, candidate, guard, pair);
   // Older layouts opened the editor through the card menu and had no detail panel.
   if (await card.locator(songCardTitle).filter({ visible: true }).count() === 0) return false;
   const body = page.getByTestId("agent-song-workspace-body").filter({ visible: true });
   const footer = page.getByTestId("agent-song-workspace-footer").filter({ visible: true });
-  const cover = !forEditor && await card.evaluateAll((nodes, rowSelector) => {
+  const cover = !requireEditor && await card.evaluateAll((nodes, rowSelector) => {
     if (nodes.length !== 1) return;
     const selector = 'img[class*="songCover-"]';
     const selected = nodes[0].querySelector<HTMLImageElement>(selector)?.src;
@@ -1085,7 +1085,7 @@ async function openQishuiAiSongDetail(page: Page, candidate: QishuiAiSongCandida
       let failure = detailUnavailable;
       try {
         await waitUntil(guard, async () => {
-          const available = await body.count() === 1 && (forEditor || await footer.count() === 1);
+          const available = await body.count() === 1 && await footer.count() === 1;
           const detailMatches = available && await matchesAiSongDetail(page, candidate);
           failure = available ? "QISHUI_AI_SONG_DETAIL_MISMATCH" : detailUnavailable;
           stable = detailMatches ? stable + 1 : 0;
@@ -1208,23 +1208,23 @@ export async function openQishuiAiSongEditor(page: Page, candidate: QishuiAiSong
     return id ? [id] : [];
   }));
   const previousIds = await trackIds();
-  const openCardMenu = async () => {
+  if (fromDetail) {
+    const verifyTarget = () => verifyAiSongDetail(page, candidate);
+    await verifyTarget();
+    const footer = page.getByTestId("agent-song-workspace-footer").filter({ visible: true });
+    const editor = qishuiSongDetailEditor(footer);
+    const unavailable = "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE";
+    await retryQishuiDetailAction(guard, "ai-open-current-song-editor", [unavailable], retry =>
+      clickQishuiSongDetailAction(page, editor, guard, retry ? qishuiDetailRetryDelayMs : actionTimeout,
+        unavailable, "ai-open-current-song-editor", { verifyTarget }));
+  } else {
     const card = await locateQishuiAiSongCard(page, candidate, guard);
     const more = await uniqueVisible(page, card.getByRole("button", { name: "更多操作", exact: true }),
       "QISHUI_AI_CANDIDATE_MENU_UNAVAILABLE");
+    guard();
+    await more.click();
     const unavailable = "QISHUI_AI_EDITOR_ENTRY_UNAVAILABLE";
     const editorEntry = page.getByRole("menuitem", { name: /编辑器/u }).filter({ visible: true });
-    if (await editorEntry.count()) throw Error(unavailable);
-    guard();
-    await traceBrowserOperation("click", "ai-open-current-song-menu", "original-conversation-song-card", editorControlTimeout,
-      async () => {
-        try {
-          await more.click({ timeout: editorControlTimeout });
-        } catch (error) {
-          if (error instanceof Error && error.name === "TimeoutError") throw Error(unavailable, { cause: error });
-          throw error;
-        }
-      });
     await retryQishuiDetailAction(guard, "ai-open-editor-menu-item", [unavailable], async retry => {
       const timeout = retry ? qishuiDetailRetryDelayMs : editorControlTimeout;
       await waitUntil(guard, async () => {
@@ -1240,26 +1240,6 @@ export async function openQishuiAiSongEditor(page: Page, candidate: QishuiAiSong
         throw error;
       }
     });
-  };
-  if (fromDetail) {
-    const verifyTarget = () => verifyAiSongDetail(page, candidate);
-    await verifyTarget();
-    const footer = page.getByTestId("agent-song-workspace-footer").filter({ visible: true });
-    const editor = qishuiSongDetailEditor(footer);
-    const unavailable = "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE";
-    await retryQishuiDetailAction(guard, "ai-open-current-song-editor", [unavailable], async retry => {
-      try {
-        await clickQishuiSongDetailAction(page, editor, guard, retry ? qishuiDetailRetryDelayMs : actionTimeout,
-          unavailable, "ai-open-current-song-editor", { verifyTarget, editorFallback: true });
-      } catch (error) {
-        if (!(error instanceof Error) || error.message !== unavailable || await editor.count()) throw error;
-        await verifyTarget();
-        // Some detail layouts omit the editor entry. Reuse the same candidate's card menu.
-        await openCardMenu();
-      }
-    });
-  } else {
-    await openCardMenu();
   }
   const editorReady = async () => {
     if (await volumes.count() !== 1 && !await hasQishuiSplitResults(page, volumes)) return false;
@@ -1547,7 +1527,7 @@ async function splitQishuiSourceTrack(page: Page, guard: Guard, timeout: number)
   if (activeSource) return waitForQishuiSplitTracks(page, tracks, activeSource, guard, timeout);
   if (!waveform) throw Error("QISHUI_AI_TRACK_CANVAS_UNAVAILABLE");
   const target = waveform;
-  const sourceBeforeMenu = (await locateQishuiSourceClip(page, tracks))?.clip;
+  const source = (await locateQishuiSourceClip(page, tracks))?.clip;
   const separation = page.getByText(/^(?:音轨分离|音轨拆分|分离音轨)(?:\s*(?:✦\s*)?AI)?$/iu).filter({ visible: true });
   guard();
   await traceBrowserOperation("click", "editor-open-track-menu", "track-waveform-canvas", editorTimeout,
@@ -1595,15 +1575,6 @@ async function splitQishuiSourceTrack(page: Page, guard: Guard, timeout: number)
   await traceBrowserOperation("wait", "editor-confirm-split-submenu", "two-track-option", menuTimeout,
     () => waitUntil(guard, async () => await twoTracks.count() === 1 && await twoTracks.isEnabled(), menuTimeout,
       "QISHUI_AI_SPLIT_TWO_TRACKS_UNAVAILABLE"));
-  const identity = await target.evaluateAll(nodes => {
-    const clip = nodes.length === 1 ? nodes[0].closest("[data-clip-id]") : undefined;
-    const trackId = clip?.closest("[data-track-id]")?.getAttribute("data-track-id");
-    const clipId = clip?.getAttribute("data-clip-id");
-    return trackId && clipId ? { trackId, clipId } : undefined;
-  });
-  const source = identity ? page.locator(
-    `[data-track-id=${cssAttribute(identity.trackId)}] [data-clip-id=${cssAttribute(identity.clipId)}]:not([data-offscreen="true"])`,
-  ).filter({ visible: true }) : sourceBeforeMenu;
   guard();
   if (await visibleQishuiSplitModal(page) || await tracks.count() !== 1 || !await target.count() ||
       await twoTracks.count() !== 1 || !await twoTracks.isEnabled()) throw Error("QISHUI_AI_SPLIT_TWO_TRACKS_UNAVAILABLE");

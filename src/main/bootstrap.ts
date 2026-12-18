@@ -16,7 +16,6 @@ import {
   Menu,
   crashReporter,
   autoUpdater,
-  powerMonitor,
 } from "electron";
 import path from "node:path";
 import fs from "node:fs";
@@ -93,7 +92,6 @@ import { createAutomationBrowserSettings } from './automation-browser-settings';
 import { automationScreenshotFile, captureAutomationFailure, listAutomationFailures, readAutomationFailureHistory } from './automation-diagnostics';
 import { browserStepQuery, markBrowserStage, readBrowserStepLogs, recordBrowserStep, traceBrowserOperation, withBrowserStepLog } from './browser-step-log';
 import {cleanupExpiredCrashReports} from './runtime-artifact-retention';
-import {sweepOwnedTemporaryDirectories} from './owned-temp-retention';
 import {sweepPreparedRetention} from './fanqie/prepared-retention';
 import {schedulePreparedRetention} from './fanqie/prepared-retention-schedule';
 import {PerformanceTelemetry} from './performance-telemetry';
@@ -175,7 +173,7 @@ function workbenchPlatform(method: string, input: any) {
   if (method.startsWith("publish.qishui.")) return ["qishui"];
   if (method.startsWith("puleBrowser.")) return ["yourmusic"];
   if (method.startsWith("sunoCnBrowser.")) return ["suno_cn"];
-  if (method === "fanqie.artistCreate" || method === "fanqie.artistOpen") return ["fanqie"];
+  if (method === "fanqie.artistCreate") return ["fanqie"];
   if (method === "publish.simple" && Array.isArray(input?.targets)) return input.targets as string[];
   if (method === "platformImage.generate" && typeof input?.providerId === "string") {
     return typeof input.platform === "string" ? [input.providerId, input.platform] : [input.providerId];
@@ -944,11 +942,6 @@ async function pumpQishuiPlans() {
         status = { requestId: input.requestId, state: "failed", step: "opening-studio",
           reason: /^QISHUI_[A-Z0-9_]{1,70}$/u.test(reason) ? reason : "QISHUI_STUDIO_CONTROL_CHANGED" };
       }
-      if (status.state === "completed") {
-        // Retire this round's browser before Core advances to the next node.
-        await accountBrowsers.closeQishuiPlanSessions(runId).catch(() => undefined);
-        guard();
-      }
       await importPlanBrowserSteps(rpc, root, attemptId, "qishui", input.requestId).catch(() => undefined);
       guard();
       const { terms: _terms, ...progress } = status;
@@ -1151,17 +1144,6 @@ async function fanqieWorkIdAction(method: FanqieWorkIdMethod, { accountId }: { a
     }
   } catch (error) { return { ok: false, error: fanqieCatalogError(error) }; }
 }
-async function openFanqieArtistRoster(raw:unknown):Promise<RpcResult> {
-  try {
-    const generation=coreGeneration;
-    if(!fanqieWorkIdAvailable())throw Error('PRODUCTION_REQUIRED');
-    const {accountId}=PlatformAccountIdSchema.parse(raw);
-    const {catalog}=await fanqieAccount(accountId);
-    if(generation!==coreGeneration||!fanqieWorkIdAvailable())throw Error('WORKSPACE_CHANGED');
-    await catalog.openArtistRoster();
-    return {ok:true,value:null};
-  }catch(error){return {ok:false,error:fanqieCatalogError(error)};}
-}
 async function fanqieArtistCreation(raw:unknown) {
   try {
     const input=FanqieArtistCreationSchema.parse(raw), generation=coreGeneration;
@@ -1238,7 +1220,7 @@ async function platformSession(method:string,input:unknown){
     const opening = method === "accountSession.open";
     if (opening) {
       if (offlineAcceptance) throw Error("TIANYIN_OFFLINE");
-      await accountBrowsers.withTianyinPage(account, guard, openTianyin, { windowMode: "visible" });
+      await accountBrowsers.withTianyinPage(account, guard, openTianyin);
     }
     const status = await accountBrowsers.neteaseStatus(accountId);
     guard();
@@ -1320,7 +1302,6 @@ async function workbenchDispatch({channel,method,input}:WorkbenchRequest){
     if (failure) return failure;
     if(method==='publicationTasks.stop'||method==='planCenter.stop')return stopPlanWindows(method,parsed);
     if(method==='accountSession.open')return openManagedPlatformSession(parsed);
-    if(method==='fanqie.artistOpen')return openFanqieArtistRoster(parsed);
     if(method==='publish.qishui.prepare')return prepareQishuiRelease(parsed);
     if(method.startsWith('publish.qishui.'))return qishuiAction(method,parsed);
     if(method==='publish.simple')return publishRequest(method,parsed);
@@ -1561,13 +1542,6 @@ async function rpc(method: string, input: any = {}, traceId = performanceTraceCo
     worker.postMessage({ id, traceId: requestTraceId, method, input });
   });
 }
-function scheduleWorkspaceRetention(sweep:()=>void|Promise<void>){
-  const stop=schedulePreparedRetention(sweep,{onResume:callback=>{
-    powerMonitor.on('resume',callback);
-    return ()=>powerMonitor.removeListener('resume',callback);
-  }});
-  app.once('will-quit',stop);
-}
 function scheduleDiagnosticRetention(){
   let running=false;
   const sweep=async()=>{
@@ -1578,17 +1552,14 @@ function scheduleDiagnosticRetention(){
       if(report.failures)console.warn('DIAGNOSTIC_RETENTION_INCOMPLETE',report.failures);
       const crashes=await cleanupExpiredCrashReports(root);
       if(crashes.errors)console.warn('CRASH_REPORT_RETENTION_INCOMPLETE',crashes.errors);
-      const temp=await sweepOwnedTemporaryDirectories(root);
-      if(temp.errors)console.warn('OWNED_TEMP_RETENTION_INCOMPLETE',temp.errors);
       const miguPlans=await planMiguDirectoryPublisher.prune();
       if(miguPlans.errors)console.warn('MIGU_PLAN_STATUS_RETENTION_INCOMPLETE',miguPlans.errors);
       console.info('RUNTIME_ARTIFACT_RETENTION',{diagnosticsDeleted:report.deleted,
-        diagnosticsTrimmed:report.trimmed,crashReportsRemoved:crashes.removed,miguPlanStatusesRemoved:miguPlans.removed,
-        ownedTemporary:temp});
+        diagnosticsTrimmed:report.trimmed,crashReportsRemoved:crashes.removed,miguPlanStatusesRemoved:miguPlans.removed});
     }catch{console.warn('DIAGNOSTIC_RETENTION_INCOMPLETE');}
     finally{running=false;}
   };
-  scheduleWorkspaceRetention(sweep);
+  schedulePreparedRetention(sweep);
 }
 function scheduleLocalAudioRetention(){
   const sweep=async()=>{
@@ -1651,7 +1622,7 @@ function scheduleFanqiePreparedRetention(){
     }catch{console.warn('FANQIE_PREPARED_RETENTION_INCOMPLETE');}
     finally{running=false;}
   };
-  scheduleWorkspaceRetention(sweep);
+  schedulePreparedRetention(sweep);
 }
 function trusted(event: Invocation) {
   if (event === browserCaller) return;
@@ -1930,7 +1901,6 @@ function handlers() {
           return { ok: false, error: platformImageFailure(error) };
         }
       }
-      if(method==='fanqie.artistOpen')return openFanqieArtistRoster(parsed);
       if(method==='fanqie.artistCreate')return fanqieArtistCreation(parsed);
       if (method.startsWith("puleBrowser.") || method.startsWith("sunoCnBrowser.")) {
         const jobs = method.startsWith("sunoCnBrowser.") ? sunoCnJobs : puleJobs;

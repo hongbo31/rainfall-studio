@@ -15,7 +15,7 @@ const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
   findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, splitQishuiClassicTwoTracks,
-  deleteQishuiMusicProjects, releaseAudioReadiness, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction,
+  deleteQishuiUntitledProjects, releaseAudioReadiness, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction,
   readBrowserStepLogs, withBrowserStepLog,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
@@ -983,31 +983,41 @@ test("汽水计划接续历史候选，自动提交授权并记录审核回执",
   assert.deepEqual(checkPhases, ["releasing", "releasing"]);
 });
 
-test("汽水计划只在生成节点执行时打开自己的创作窗口", async t => {
+test("汽水计划实际开始时按最新配置校正预开窗口模式", async t => {
   const { page, input, settings, guard } = await setup(t);
   const runId = randomUUID();
-  const waitingRunId = randomUUID();
-  const otherPage = await page.context().newPage();
+  const modes = [];
   const automation = new QishuiStudio("", async () => {});
-  const opened = [];
-  automation.start(input, settings, guard, async () => {
-    opened.push(runId);
+  await automation.preparePlan(input.accountId, runId, guard, async () => {
+    modes.push("background");
     return page;
-  }, { runId, check: async () => {} }, "visible", async (target, mode) => {
-    assert.equal(target, page);
-    opened.push(mode);
   });
-  for (let attempt = 0; attempt < 40 && opened.length < 2; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
-  assert.deepEqual(opened, [runId, "visible"]);
-  assert.equal(automation.stopPlan(waitingRunId), true);
-  await automation.closePlanPages(waitingRunId);
-  assert.equal(page.isClosed(), false);
-  assert.equal(otherPage.isClosed(), false);
+  automation.start(input, settings, guard, async () => page,
+    { runId, check: async () => {} }, "visible", async (_page, mode) => { modes.push(mode); });
+  for (let attempt = 0; attempt < 40 && modes.length < 2; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(modes, ["background", "visible"]);
   const closed = page.waitForEvent("close", { timeout: 7000 });
   automation.stopPlan(runId);
   await automation.closePlanPages(runId);
   await closed;
+});
+
+test("停止等待作词的汽水计划只关闭本次预先打开的创作页", async t => {
+  const { page, input, guard } = await setup(t);
+  const runId = randomUUID();
+  const otherRunId = randomUUID();
+  const otherPage = await page.context().newPage();
+  const automation = new QishuiStudio("", async () => {});
+  await automation.preparePlan(input.accountId, runId, guard, async () => page);
+  await automation.preparePlan(input.accountId, otherRunId, guard, async () => otherPage);
+  assert.equal(page.isClosed(), false);
+  const closed = page.waitForEvent("close");
+  automation.stopPlan(runId);
+  await closed;
   assert.equal(otherPage.isClosed(), false);
+  const otherClosed = otherPage.waitForEvent("close");
+  automation.stopPlan(otherRunId);
+  await otherClosed;
 });
 
 test("汽水计划接续多首历史候选，每轮关闭独立发行页并保留用户标签", async t => {
@@ -1560,10 +1570,7 @@ test("汽水详情入口在模态弹窗或禁用状态下不会自动点击", as
   const editor = page.getByRole("button", { name: "编辑器" });
   const root = await studioLogRoot(t), requestId = randomUUID();
   const click = timeout => withBrowserStepLog(root, "qishui", requestId,
-    () => clickQishuiSongDetailAction(page, editor, guard, timeout, "TEST_BLOCKED", "editor", {
-      editorFallback: true,
-      verifyTarget: async () => assert.equal(await editor.count(), 1),
-    }));
+    () => clickQishuiSongDetailAction(page, editor, guard, timeout, "TEST_BLOCKED", "editor"));
   await assert.rejects(click(1100),
     { message: "TEST_BLOCKED" });
   await page.evaluate(() => {
@@ -1584,50 +1591,6 @@ test("汽水详情可以点击使用 ARIA 按钮角色的编辑器入口", async
   assert.equal(await editor.isVisible(), true);
   await clickQishuiSongDetailAction(page, editor, guard, 600, "TEST_BLOCKED", "editor");
   assert.equal(await page.evaluate(() => document.body.dataset.clicked), "1");
-});
-
-test("汽水详情入口命中探测无结果时最多补一次真实输入点击", async t => {
-  const { page, guard } = await setup(t, '<button id="editor" onclick="document.body.dataset.clicks=String(Number(document.body.dataset.clicks||0)+1)">编辑器</button>');
-  const editor = page.getByRole("button", { name: "编辑器", exact: true });
-  const root = await studioLogRoot(t), requestId = randomUUID();
-  await page.evaluate(() => Object.defineProperty(Document.prototype, "elementFromPoint", {
-    configurable: true, value: () => null,
-  }));
-  await withBrowserStepLog(root, "qishui", requestId,
-    () => clickQishuiSongDetailAction(page, editor, guard, 1_000, "TEST_BLOCKED", "editor"));
-  assert.equal(await page.evaluate(() => document.body.dataset.clicks), "1");
-  const logs = await readBrowserStepLogs(root, { requestId });
-  assert.equal(logs.filter(row => row.step === "song-detail-action-pointer-fallback" && row.phase === "ok").length, 1);
-});
-
-for (const hit of ["null", "overlay", "editor"]) test(`汽水编辑器被遮挡时只激活已核对的入口（命中探测 ${hit}）`, async t => {
-  const { page, guard } = await setup(t, `
-    <button id="editor" style="position:fixed;inset:50px auto auto 50px;width:100px;height:40px">编辑器</button>
-    <div id="overlay" style="position:fixed;inset:40px auto auto 40px;width:120px;height:60px;z-index:2"></div>`);
-  await page.evaluate(hit => {
-    const editor = document.querySelector("#editor");
-    const overlay = document.querySelector("#overlay");
-    const hitTest = document.elementFromPoint.bind(document);
-    document.elementFromPoint = (x, y) => {
-      const target = hitTest(x, y);
-      return target !== overlay ? target : hit === "null" ? null : hit === "editor" ? editor : overlay;
-    };
-    editor.onclick = event => {
-      document.body.dataset.clicked = String(Number(document.body.dataset.clicked || 0) + 1);
-      document.body.dataset.trusted = String(event.isTrusted);
-    };
-    overlay.onclick = () => { document.body.dataset.overlayClicked = "true"; };
-  }, hit);
-  const root = await studioLogRoot(t), requestId = randomUUID();
-  await withBrowserStepLog(root, "qishui", requestId,
-    () => clickQishuiSongDetailAction(page, page.locator("#editor"), guard, 4_000, "TEST_BLOCKED", "editor", {
-      editorFallback: true,
-      verifyTarget: async () => assert.equal(await page.locator("#editor").count(), 1),
-    }));
-  assert.deepEqual(await page.evaluate(() => [document.body.dataset.clicked, document.body.dataset.trusted,
-    document.body.dataset.overlayClicked]), ["1", "false", undefined]);
-  const logs = await readBrowserStepLogs(root, { requestId });
-  assert.equal(logs.filter(row => row.step === "song-detail-editor-activation" && row.phase === "ok").length, 1);
 });
 
 test("汽水发行全曲入口被推荐问卷遮挡时先关闭问卷再继续", async t => {
@@ -1817,7 +1780,7 @@ const astraRelease = (title, clipTitle = title) => release(title)
   .replace('<button onclick="document.querySelector(\'#agreement\').hidden=false">',
     '</section><button data-action="submit" data-ready="true" onclick="document.querySelector(\'#agreement\').hidden=false">');
 
-test("旧版工程列表加载后逐个删除音乐工程，只确认当前工程并保留有链接的工程", async t => {
+test("工程文件等待四秒并逐项删除，只确认当前工程，保留有链接的工程", async t => {
   const { page } = await setup(t);
   const removed = [];
   await page.exposeFunction("saveRemovedProject", (id, elapsed) => {
@@ -1837,12 +1800,9 @@ test("旧版工程列表加载后逐个删除音乐工程，只确认当前工�
         const tabOpened = performance.now();
         const list = document.querySelector('section');
         setTimeout(() => {
-          list.innerHTML = [
-            ["old-1", "新项目"], ["protected", "未命名工程"], ["old-2", "未命名工程"], ["named", "正式工程"],
-          ].map(([id, title]) =>
-            '<article data-fixture-id="' + id + '"><div data-project-id="' + id + '">' +
-            '<div><div><div><div class="project-title">' + title + '</div></div></div></div>' +
-            '<div aria-label="更多操作">更多</div></div></article>').join('');
+          list.innerHTML = ["old-1", "protected", "old-2"].map(id =>
+            '<article aria-label="新项目" data-project-id="' + id + '"><div>新项目</div><div></div>' +
+            '<div><div aria-label="更多操作">更多</div></div></article>').join('');
           for (const row of list.children) row.querySelector('[aria-label="更多操作"]').onclick = () => {
             setTimeout(() => {
               const menu = document.createElement("div");
@@ -1852,13 +1812,12 @@ test("旧版工程列表加载后逐个删除音乐工程，只确认当前工�
               menu.onclick = () => {
                 menu.remove();
                 const modal = document.createElement("div");
-                if (row.dataset.fixtureId === "old-1" || row.dataset.fixtureId === "old-2") {
+                if (row.dataset.projectId === "old-1") {
                   modal.className = "semi-modal-content";
                   modal.setAttribute("role", "dialog");
                   modal.setAttribute("aria-labelledby", "semi-modal-title");
                   modal.innerHTML = '<h5 id="semi-modal-title"><div>确定删除工程文件？</div></h5>' +
-                    '<div>确认删除<span class="deleteConfirmTarget-fixture">' +
-                    row.querySelector('.project-title').textContent + '</span>吗？删除后将进入回收站。</div>' +
+                    '<div>确认删除<span class="deleteConfirmTarget-fixture">新项目</span>吗？删除后将进入回收站。</div>' +
                     '<button aria-label="cancel"><span>取消</span></button><button aria-label="confirm" disabled>' +
                     '<span class="semi-button-content">删除</span></button>';
                 } else {
@@ -1869,7 +1828,7 @@ test("旧版工程列表加载后逐个删除音乐工程，只确认当前工�
                 const action = modal.querySelector("button:last-child");
                 setTimeout(() => { action.disabled = false; }, 250);
                 action.onclick = async () => {
-                  await saveRemovedProject(row.dataset.fixtureId, performance.now() - tabOpened);
+                  await saveRemovedProject(row.dataset.projectId, performance.now() - tabOpened);
                   setTimeout(() => {
                     row.remove();
                     modal.remove();
@@ -1883,89 +1842,12 @@ test("旧版工程列表加载后逐个删除音乐工程，只确认当前工�
         }, 750);
       };
     </script>` }));
-  await deleteQishuiMusicProjects(page, () => {}, new Set(["protected"]));
-  assert.deepEqual(removed, ["old-1", "old-2", "named"]);
-  assert.deepEqual(await page.locator("section article").evaluateAll(rows => rows.map(row => row.getAttribute("data-fixture-id"))),
-    ["protected", null]);
+  await deleteQishuiUntitledProjects(page, () => {}, new Set(["protected"]));
+  assert.deepEqual(removed, ["old-1", "old-2"]);
+  assert.equal(await page.locator('article[aria-label="新项目"]').count(), 2);
   assert.equal(await page.evaluate(() => window.wrongDelete), undefined);
   assert.equal(await page.evaluate(() => window.wrongConfirm), undefined);
   assert.equal(await page.evaluate(() => window.wrongDialogDelete), undefined);
-});
-
-test("按官网音乐工程列表的初始卡片 ID 逐个删除，包含同名和已命名工程", { timeout: 35_000 }, async t => {
-  const { page } = await setup(t);
-  const protectedId = "8000000000000000001";
-  const firstId = "8000000000000000002";
-  const secondId = "8000000000000000003";
-  const namedId = "8000000000000000004";
-  const newlyLoadedId = "8000000000000000005";
-  const entries = [[protectedId, "已命名作品"], [firstId, "未命名工程 1"], [secondId, "已命名作品"], [namedId, "手动命名的工程"]];
-  await page.context().route("**/studio/assets", route => route.fulfill({ contentType: "text/html; charset=utf-8", body: [
-    '<button id="project-tab">工程文件</button>',
-    '<div data-testid="assets-page-v2-secondary-tabs-host" hidden><button role="tab" aria-selected="false">音乐</button>',
-    '<button role="tab" aria-selected="true">MV</button></div>',
-    '<div data-testid="assets-page-v2-tab-content">',
-    '<section id="mv" hidden><div role="list" aria-label="工程文件列表"><div role="listitem" data-asset-id="mv">',
-    '<article aria-label="新项目"><div aria-label="更多操作" onclick="window.wrongDelete = true">更多</div></article></div></div></section>',
-    '<section data-testid="assets-page-v2-projects-music-tab-panel" hidden aria-busy="true">',
-    '<div role="list" aria-label="工程文件列表"></div></section></div>',
-    '<style>article:not(:hover) [aria-label="更多操作"] { visibility:hidden }</style>',
-    '<script>',
-    'const music = document.querySelector(\'[data-testid="assets-page-v2-projects-music-tab-panel"]\');',
-    'const list = music.querySelector("[role=list]");',
-    'window.deletedProjects = [];',
-    'function append(id, title) {',
-    '  const row = document.createElement("div");',
-    '  row.setAttribute("role", "listitem");',
-    '  row.dataset.assetId = id;',
-    '  row.innerHTML = \'<article aria-label="\' + title + \'"><div>封面</div><div><div><div>\' + title +',
-    '    \'</div></div></div><div><div><div role="button" aria-label="更多操作">更多</div></div></div></article>\';',
-    '  row.querySelector(\'[aria-label="更多操作"]\').onclick = () => {',
-    '    const menu = document.createElement("div");',
-    '    menu.setAttribute("role", "menu");',
-    '    menu.innerHTML = "<span>删除</span>";',
-    '    document.body.append(menu);',
-    '    menu.onclick = () => {',
-    '      menu.remove();',
-    '      const modal = document.createElement("div");',
-    '      modal.setAttribute("role", "dialog");',
-    '      modal.innerHTML = \'<h5>确定删除工程文件？</h5><div>确认删除<span class="deleteConfirmTarget-fixture">\' + title +',
-    '        \'</span>吗？</div><button aria-label="confirm"><span>删除</span></button>\';',
-    '      document.body.append(modal);',
-    '      modal.querySelector("button").onclick = () => {',
-    '        window.deletedProjects.push(id);',
-    '        setTimeout(() => {',
-    '          row.remove();',
-    '          modal.remove();',
-    '          if (id === "' + firstId + '") append("' + newlyLoadedId + '", "新项目");',
-    '        }, 180);',
-    '      };',
-    '    };',
-    '  };',
-    '  list.append(row);',
-    '}',
-    'document.getElementById("project-tab").onclick = () => {',
-    '  document.querySelector("[role=tab]").parentElement.hidden = false;',
-    '  document.querySelector("#mv").hidden = false;',
-    '};',
-    'document.querySelector("[role=tab]").onclick = event => {',
-    '  event.currentTarget.setAttribute("aria-selected", "true");',
-    '  event.currentTarget.nextElementSibling.setAttribute("aria-selected", "false");',
-    '  document.querySelector("#mv").hidden = true;',
-    '  music.hidden = false;',
-    '  setTimeout(() => {',
-    JSON.stringify(entries) + '.forEach(([id, title]) => append(id, title));',
-    '    music.setAttribute("aria-busy", "false");',
-    '  }, 200);',
-    '};',
-    '</script>',
-  ].join("\n") }));
-  const deadline = Date.now() + 20_000;
-  await deleteQishuiMusicProjects(page, () => { if (Date.now() > deadline) throw Error("FIXTURE_CLEANUP_TIMEOUT"); }, new Set([protectedId]));
-  assert.deepEqual(await page.evaluate(() => window.deletedProjects), [firstId, secondId, namedId]);
-  assert.deepEqual(await page.getByRole("listitem").evaluateAll(rows => rows.map(row => row.dataset.assetId)),
-    [protectedId, newlyLoadedId]);
-  assert.equal(await page.evaluate(() => window.wrongDelete), undefined);
 });
 
 for (const mode of ["点击链接", "链接被遮挡", "手填工程链接", "手填工程授权提交", "计划授权提交", "计划截断重跑"]) test(`汽水工程跳转从当前作品更多菜单等待本次 AI 回复，再进入发布设置（${mode}）`, { timeout: 45_000 }, async t => {
@@ -2756,17 +2638,11 @@ test("汽水官网拒绝未上传完成的音频时保留原因且不重复发�
 });
 
 test("汽水页内授权先勾选协议，等待按钮启用后仅提交一次", async t => {
-  const withLegacyPerformer = title => inlineAstraRelease(title).replace('<div id="review" hidden>',
-    `<div id="performer-required">请选择表演者</div>
-     <button type="button" aria-checked="false" onclick="this.setAttribute('aria-checked', 'true');
-        document.querySelector('#performer-required').hidden=true;">我是表演者</button>
-     <div id="review" hidden>`);
-  const { page, settings, guard } = await setup(t, studio, withLegacyPerformer);
+  const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
   const title = "本次候选";
   await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
   const terms = await prepareQishuiAuthorization(page, title, settings, guard);
   assert.match(terms, /汽水音乐合作平台授权协议/u);
-  assert.equal(await page.getByRole("button", { name: "我是表演者", exact: true }).getAttribute("aria-checked"), "true");
   const checkbox = page.getByRole("checkbox", { name: "我已阅读并同意", exact: true });
   const button = page.getByRole("button", { name: "确认授权并发布", exact: true });
   const events = async () => JSON.parse(await page.locator("body").getAttribute("data-events") ?? "[]");

@@ -8,7 +8,7 @@ import type { PulePageHooks, PulePageInput } from "./pule-browser-page";
 import { browserConnectionFailure, navigatePlatformPage } from "./browser-navigation";
 import type { SunoWavDiagnostic } from "../shared/automation-browser";
 import { sizeOpenedBrowserPage } from "./browser-window";
-import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
+import { traceBrowserOperation } from "./browser-step-log";
 
 // WAV preparation can remain pending on the provider after generation has completed.
 // Keep it separate from generation time and allow callers to override it per execution.
@@ -368,7 +368,6 @@ type SunoBrowserOptions = Partial<typeof timeouts> & {
   resumeRows?: PlanPuleSunoRows;
   prepareRetryDelays?: readonly number[];
   frequencyCooldown?: number;
-  providerCooldownMs?: number;
 };
 type SunoWavAttempt = Omit<SunoWavDiagnostic, "version" | "phase" | "elapsedMs"> & {
   startedAt: number;
@@ -378,7 +377,6 @@ type SunoDownloadState = {
   resumeRows?: PlanPuleSunoRows;
   pendingVersions: Set<PuleVersion>;
   attempts: Partial<Record<PuleVersion, SunoWavAttempt>>;
-  cooldownVersions: Set<PuleVersion>;
   menuRefreshes: number;
   pageVersion?: PuleVersion;
   renamePending?: boolean;
@@ -392,7 +390,7 @@ class SunoFrequencyLimit extends Error {
 }
 
 const pagesWithRepeatedRequests = new WeakSet<Page>();
-const downloadTabs = new WeakMap<Page, { active?: Page; retained: Set<Page> }>();
+const downloadTabs = new WeakMap<Page, { active?: Page }>();
 const failedDownloadPages = new WeakMap<Error, Page>();
 
 export function sunoDiagnosticPage(owner: Page | undefined, error?: unknown) {
@@ -402,37 +400,28 @@ export function sunoDiagnosticPage(owner: Page | undefined, error?: unknown) {
   return active && !active.isClosed() ? active : owner;
 }
 
-async function openSunoDownloadTab(owner: Page, source: Page, preservePrevious: boolean) {
+async function openSunoDownloadTab(owner: Page, source: Page, control: number, preservePrevious: boolean) {
   let tabs = downloadTabs.get(owner);
   if (!tabs) {
-    const owned: { active?: Page; retained: Set<Page> } = { retained: new Set() };
+    const owned: { active?: Page } = {};
     downloadTabs.set(owner, owned);
-    owner.once("close", () => {
-      for (const page of [owned.active, ...owned.retained]) void page?.close().catch(() => undefined);
-    });
+    owner.once("close", () => { void owned.active?.close().catch(() => undefined); });
     tabs = owned;
   }
-  const values = await source.evaluate(origin => location.origin === origin ? Object.entries(sessionStorage) : undefined, sunoCnOrigin);
-  if (!values) throw Error("SUNO_CN_PAGE_CHANGED");
-  const tab = await owner.context().newPage();
-  try {
-    if (owner.isClosed()) throw Error("WORKFLOW_MUSIC_WINDOW_CLOSED");
-    if (values.length) await tab.addInitScript(({ origin, values }) => {
-      if (window !== window.top || location.origin !== origin) return;
-      const restored = "__rainfall_suno_download_session_restored__";
-      if (sessionStorage.getItem(restored)) return;
-      for (const [key, value] of values) if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, value);
-      sessionStorage.setItem(restored, "1");
-    }, { origin: sunoCnOrigin, values });
-    await sizeOpenedBrowserPage(tab.context(), tab);
-    if (owner.isClosed()) throw Error("WORKFLOW_MUSIC_WINDOW_CLOSED");
-  } catch (error) {
+  // Opening through the owned page keeps the same profile and clones only its session storage.
+  const [tab] = await Promise.all([
+    source.waitForEvent("popup", { timeout: control }),
+    source.evaluate(() => { window.open("about:blank", "_blank"); }),
+  ]);
+  if (owner.isClosed()) {
     await tab.close().catch(() => undefined);
-    throw error;
+    throw Error("WORKFLOW_MUSIC_WINDOW_CLOSED");
   }
   const previous = tabs.active;
   tabs.active = tab;
-  if (previous && preservePrevious) tabs.retained.add(previous);
+  await sizeOpenedBrowserPage(tab.context(), tab);
+  await tab.evaluate(() => { window.opener = null; });
+  if (previous && preservePrevious) owner.once("close", () => { void previous.close().catch(() => undefined); });
   else await previous?.close().catch(() => undefined);
   return tab;
 }
@@ -455,33 +444,26 @@ export async function runSunoCnBrowser(page: Page, input: PulePageInput, hooks: 
     resumeRows: options.resumeRows,
     pendingVersions: new Set(versions),
     attempts: {},
-    cooldownVersions: new Set(),
     menuRefreshes: 0,
     renamePending: !options.resumeRows,
   };
   let active = page;
   let reopening = false;
   let frequencyRefreshed = false;
-  const providerTimeouts = new Map<PuleVersion, SunoWavFailure>();
-  let cooledDown = false;
+  let providerTimeout: SunoWavFailure | undefined;
   const switchTab = async (retryVersion?: PuleVersion, preservePrevious = false) => {
     await hooks.guard();
-    const version = retryVersion ?? sunoVersions.find(version => downloadState.pendingVersions.has(version));
-    if (!version) throw Error("SUNO_CN_RESULT_UNCLEAR");
-    try {
-      active = await traceBrowserOperation("wait", `open-wav-retry-tab-${version}`, "same-account-browser-tab",
-        undefined, () => openSunoDownloadTab(page, active, preservePrevious));
-    } catch (error) {
-      await hooks.guard();
-      if (error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message)) throw error;
-      throw Error(`SUNO_CN_WAV_RETRY_TAB_UNAVAILABLE_${version}`, { cause: error });
-    }
+    const control = options.control ?? timeouts.control;
+    const attempt = retryVersion && downloadState.attempts[retryVersion];
+    const budget = attempt ? Math.max(1, Math.min(control, Math.ceil(attempt.deadline - performance.now()))) : control;
+    active = await openSunoDownloadTab(page, active, budget, preservePrevious);
     downloadState.pageVersion = retryVersion;
     reopening = false;
   };
   for (;;) {
     try {
       await runSunoCnBrowserPass(active, input, hooks, options, downloadState, reopening);
+      break;
     } catch (error) {
       if (error instanceof SunoFrequencyLimit) {
         const cooldown = options.frequencyCooldown ?? 60_000;
@@ -499,49 +481,23 @@ export async function runSunoCnBrowser(page: Page, input: PulePageInput, hooks: 
         reopening = true;
       } else if (error instanceof ReopenSunoDownloadPage) reopening = true;
       else if (error instanceof SwitchSunoDownloadTab) await switchTab(error.retryVersion);
-      else if (error instanceof SunoWavFailure && error.message === "SUNO_CN_WAV_PROVIDER_TIMEOUT_" + error.wav.version &&
-          downloadState.resumeRows) {
+      else if (error instanceof SunoWavFailure && error.message === "SUNO_CN_WAV_PROVIDER_TIMEOUT_" + error.wav.version) {
+        if (providerTimeout) throw Object.assign(Error("SUNO_CN_WAV_PROVIDER_TIMEOUT_AB", { cause: error }), { wav: error.wav });
+        if (!downloadState.resumeRows || downloadState.pendingVersions.size < 2) throw error;
         // This version timed out on the provider. The other verified row can still have an available WAV.
         failedDownloadPages.set(error, active);
-        providerTimeouts.set(error.wav.version, error);
+        providerTimeout = error;
         downloadState.pendingVersions.delete(error.wav.version);
-        if (downloadState.pendingVersions.size) await switchTab(undefined, true);
+        await switchTab(undefined, true);
       } else throw error;
-      if (downloadState.pendingVersions.size) continue;
     }
-    const cooldown = options.providerCooldownMs ?? 0;
-    if (cooledDown || cooldown <= 0 || !providerTimeouts.size) break;
-    const missing = [...providerTimeouts.keys()];
-    for (const version of missing) await hooks.audioProgress?.("provider-cooldown", version);
-    await traceBrowserOperation("wait", "wait-wav-provider-cooldown", "original-wav", cooldown, async () => {
-      const until = performance.now() + cooldown;
-      while (performance.now() < until) {
-        await hooks.guard();
-        if (active.isClosed()) throw Error("WORKFLOW_MUSIC_WINDOW_CLOSED");
-        await delay(Math.min(1000, options.poll ?? timeouts.poll, Math.max(1, Math.ceil(until - performance.now()))));
-      }
-    });
-    cooledDown = true;
-    for (const version of missing) {
-      downloadState.pendingVersions.add(version);
-      downloadState.cooldownVersions.add(version);
-    }
-    providerTimeouts.clear();
-    await switchTab(undefined, true);
-  }
-  const providerFailure = [...providerTimeouts.values()].at(-1);
-  if (providerFailure) {
-    if (providerTimeouts.size === 1) throw providerFailure;
-    const combined = Object.assign(Error("SUNO_CN_WAV_PROVIDER_TIMEOUT_AB", { cause: providerFailure }), { wav: providerFailure.wav });
-    failedDownloadPages.set(combined, active);
-    throw combined;
   }
   const tabs = downloadTabs.get(page);
-  if (tabs) {
-    await Promise.all([tabs.active, ...tabs.retained].map(tab => tab?.close().catch(() => undefined)));
+  if (tabs?.active) {
+    await tabs.active.close().catch(() => undefined);
     tabs.active = undefined;
-    tabs.retained.clear();
   }
+  if (providerTimeout) throw providerTimeout;
   if (options.prepareOnly) return;
   await hooks.step("cover");
   for (const version of versions) {
@@ -1280,10 +1236,6 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           deadline: performance.now() + (prepare + Math.min(downloadStart, configuredControl)) * (puleDownloadRetryLimit + 1) + configuredControl * 2,
           prepareRequests: 0, menuRetries: 0, providerRetries: 0, providerRefreshes: 0, stalledRefreshes: 0, receiveRetries: 0,
         };
-        if (downloadState.cooldownVersions.delete(version)) {
-          attempt.providerCooldownRetry = true;
-          attempt.deadline = performance.now() + prepare + Math.min(downloadStart, configuredControl) + configuredControl * 2;
-        }
         let wavClickAt: number | undefined;
         const recordPreparationSignal = () => {
           if (wavClickAt !== undefined)
@@ -1346,17 +1298,14 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           return "stalled";
         };
         const retryReceive = () => {
-          if (attempt.providerCooldownRetry || attempt.receiveRetries >= puleDownloadRetryLimit || performance.now() >= attempt.deadline) return false;
+          if (attempt.receiveRetries >= puleDownloadRetryLimit || performance.now() >= attempt.deadline) return false;
           attempt.receiveRetries++;
           return true;
         };
         const waitAfterProviderNotice = async (notice: NonNullable<SunoWavDiagnostic["providerNotice"]>) => {
           attempt.providerNotice = notice;
-          await recordBrowserStep("wait", "error", `wav-provider-notice-${version}`, {
-            target: "official-wav-before-file-transfer", code: noticeFailure().message,
-          });
           const backoff = (options.prepareRetryDelays ?? providerRetryDelays)[attempt.providerRetries];
-          if (attempt.providerCooldownRetry || backoff === undefined || performance.now() + backoff >= attempt.deadline) throw noticeFailure();
+          if (backoff === undefined || performance.now() + backoff >= attempt.deadline) throw noticeFailure();
           const late = await waitForNativeDownload(timeLeft(backoff));
           if (late) return late;
           if (await dialog.count()) return capturedDownload;
@@ -1420,8 +1369,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
                 continue;
               }
               if (state === "stalled") {
-                if (attempt.providerCooldownRetry || !downloadState.resumeRows || attempt.stalledRefreshes >= puleDownloadRetryLimit ||
-                    performance.now() >= attempt.deadline) throw stalled();
+                if (!downloadState.resumeRows || attempt.stalledRefreshes >= puleDownloadRetryLimit || performance.now() >= attempt.deadline) throw stalled();
                 const stoppedAt = await progress();
                 const late = await waitForNativeDownload(timeLeft(Math.min(downloadStart, control)));
                 if (late) return late;
@@ -1476,13 +1424,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
 
         beginDownloadCapture();
         const stopNetworkObservation = observeSunoWavNetwork(page, attempt);
-        const file = await traceBrowserOperation("wait", `prepare-wav-${version}`, "official-wav-before-file-transfer",
-          undefined, prepareDownload).catch(async error => {
-          await hooks.guard();
-          if (error instanceof SwitchSunoDownloadTab || error instanceof ReopenSunoDownloadPage ||
-            error instanceof Error && /^[A-Z0-9_]+$/u.test(error.message)) throw error;
-          throw failure(`SUNO_CN_WAV_BROWSER_INTERRUPTED_${version}`, "prepare", error);
-        }).finally(stopNetworkObservation);
+        const file = await prepareDownload().finally(stopNetworkObservation);
         await assertSong(row, title);
         await hooks.audioProgress?.("downloading", version);
         await hooks.step("receive");

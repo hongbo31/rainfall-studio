@@ -14,3 +14,13 @@ Windows 安装客户端可在「配置中心 → 客户端更新」点击「检�
 ## 验证与回退
 
 发布结果以 GitHub Actions、公开 Release 和更新清单为准。正式会员服务和可见客户端更新另行验收。保留 preview.35 发布资产用于回退。
+
+## 发布实测结果
+
+- GitHub main 和正式构建为 `6881ad42c2440e708cb7e8d613bde5c414203d98`，远端发布源码文件树与隔离副本一致。原开发检出的未提交改动继续保留。
+- [Windows 发布流程](https://github.com/hongbo31/rainfall-studio/actions/runs/50127795010)验证 3,566 个安装载荷清单文件、随包组件、42 项更新和清理用例、11 项更新器和进度界面用例。首次候选在发现汽水旧式表演者按钮兼容缺口后取消，新候选补齐并通过回放。
+- [GitHub Releases v0.12.0-preview.36](https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.36)于北京时间 2026-12-18 02:43 设为 Latest。10 项发布资产通过校验。
+- [Windows x64 安装程序](https://github.com/hongbo31/rainfall-studio/releases/download/v0.12.0-preview.36/RainfallStudio-0.12.0-preview.36-6881ad42c244-win-x64-Setup.exe)为 563,529,728 字节，SHA-256 `8783a83993df590dafc772bac54da388c07f5cf227451b874fbae5563f6f36ab`。
+- 完整更新包为 564,765,441 字节，SHA-256 `b69648355f173eb324c29c6ce0478a09f8c7e6455a5d352d4dcb6bfc40712813`。preview.35 差分包为 2,374,449 字节，SHA-256 `f1928ec675ad1c19f6c176f1fe9a2645dafe0dcb19aa91bf3efd0a164d07ab05`。公开 Latest 更新清单、差分索引、校验文件及三项二进制首尾字节下载均已核对。
+- 本机 TypeScript、7 项天音计划回归及汽水旧式表演者按钮的页内授权回放通过。咪咕三项旧断言、汽水历史候选和生成按钮遮挡共五项在 preview.35 也失败。汽水音频片段第三次恢复在原 12 秒夹具时限下失败，宽限回放约 12.87 秒完成并保留三次重试与回执检查。该结果表明本轮回放耗时增加。
+- [独立性能回归](https://github.com/hongbo31/rainfall-studio/actions/runs/50127794176)仍有测试目录清理标记、测试夹具缺工作流连线和报告路径失败。本轮未进行可见客户端的实际安装或升级，也未启用正式会员后端。

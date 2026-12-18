@@ -14,7 +14,7 @@ import { canRetryQishuiAiRelease, QishuiAiConversationUrlSchema, QishuiProjectUr
   qishuiOrigin, qishuiProjectIdFromUrl, qishuiReleaseRetryableCutoff, qishuiReleaseWorkInfoFailed } from "../shared/qishui";
 import { exportQishuiAiSong, generateQishuiAiSongs, openQishuiAiReleaseEntry, openQishuiProjectReleaseLink, sameQishuiAiSongTitle,
   type QishuiAiSongCandidate } from "./qishui-ai-song-page";
-import { authorizeQishuiRelease, deleteQishuiMusicProjects, findAlternateQishuiCandidate, generateQishuiCandidate, openQishuiCandidateRelease,
+import { authorizeQishuiRelease, deleteQishuiUntitledProjects, findAlternateQishuiCandidate, generateQishuiCandidate, openQishuiCandidateRelease,
   exportQishuiCandidate, openQishuiReleaseFromButton, prepareQishuiAuthorization, prepareQishuiCreation } from "./qishui-studio-page";
 
 type OwnedPages = { accountId: string; tabs: Set<Page>; studio?: Page };
@@ -62,6 +62,7 @@ async function waitForQishuiCandidate(page: Page, candidate: { id: string }, gua
 }
 type OpenStudio = (guard: () => void) => Promise<Page>;
 export type OpenQishuiStudioRelease = (url: string, guard: () => void, editor: Page) => Promise<Page>;
+type PreparedStudio = { accountId: string; stopped: boolean; page: Promise<Page | undefined> };
 export type QishuiPlanExecution = {
   runId: string; check: () => Promise<void>; promptEngine?: string;
   releaseSource?: { field: string } | { value: string };
@@ -75,6 +76,7 @@ const active = (task?: Task) => task?.view.state === "running" || task?.view.sta
 export class QishuiStudio {
   private readonly tasks = new Map<string, Task>();
   private readonly cleaningAccounts = new Set<string>();
+  private readonly prepared = new Map<string, PreparedStudio>();
   private readonly planPages = new Map<string, OwnedPages>();
 
   constructor(private readonly root: string,
@@ -133,6 +135,24 @@ export class QishuiStudio {
     return task.view;
   }
 
+  preparePlan(accountId: string, runId: string, workspace: () => void, open: OpenStudio) {
+    const existing = this.prepared.get(runId);
+    if (existing) return existing.accountId === accountId ? existing.page : undefined;
+    if (this.planPages.get(runId)?.accountId === accountId) return;
+    const entry: PreparedStudio = { accountId, stopped: false, page: Promise.resolve().then(() => open(() => {
+      workspace();
+      if (entry.stopped) throw Error("QISHUI_STUDIO_STOPPED");
+    })).catch(() => undefined) };
+    this.prepared.set(runId, entry);
+    return entry.page;
+  }
+
+  private closePrepared(runId: string, entry: PreparedStudio) {
+    entry.stopped = true;
+    this.prepared.delete(runId);
+    void entry.page.then(page => page?.close()).catch(() => undefined);
+  }
+
   private trackPage(task: Task, page: Page) {
     task.page = page;
     if (task.pages.tabs.has(page) || page.isClosed()) return;
@@ -154,7 +174,7 @@ export class QishuiStudio {
     const context = page.context();
     const { accountId } = task.settings;
     task.finishedWithEditor = true;
-    // The music projects list belongs to the account and may contain projects from another active task.
+    // Untitled projects belong to the account, so only sweep once no other active task needs the editor.
     const canClean = !this.cleaningAccounts.has(accountId) &&
       !this.accountTasks(accountId).some(other => other !== task && active(other) && !other.finishedWithEditor);
     if (canClean) this.cleaningAccounts.add(accountId);
@@ -170,10 +190,10 @@ export class QishuiStudio {
       if (projectId) protectedIds.add(projectId);
       task.guard();
       if (keepConversation) cleanupPage = await openBackgroundOfficialPage(page);
-      await deleteQishuiMusicProjects(cleanupPage, task.guard, protectedIds);
+      await deleteQishuiUntitledProjects(cleanupPage, task.guard, protectedIds);
     } catch (error) {
       await recordBrowserStep("wait", "error", "project-files-cleanup", {
-        target: "music-projects", code: error instanceof Error ? error.message : undefined });
+        target: "untitled-projects", code: error instanceof Error ? error.message : undefined });
       task.view = { ...task.view, warnings: [...(task.view.warnings ?? []), "QISHUI_PROJECT_CLEANUP_UNVERIFIED"] };
     } finally {
       try {
@@ -231,6 +251,8 @@ export class QishuiStudio {
     open: OpenStudio) {
     await withBrowserStepLog(this.root, "qishui", task.view.requestId, async () => {
     try {
+      const planRunId = task.planRunId;
+      const entry = planRunId ? this.prepared.get(planRunId) : undefined;
       let page: Page | undefined;
       const studio = task.pages.studio;
       if (studio && !studio.isClosed() && new URL(studio.url()).origin === qishuiOrigin) {
@@ -245,6 +267,13 @@ export class QishuiStudio {
           task.guard();
           if (!studio.isClosed()) throw error;
           page = undefined;
+        }
+      } else if (planRunId && entry?.accountId === input.accountId) {
+        const ready = await entry.page;
+        task.guard();
+        if (this.prepared.get(planRunId) === entry) {
+          this.prepared.delete(planRunId);
+          if (ready && !ready.isClosed()) page = ready;
         }
       }
       page ??= await open(task.guard);
@@ -757,6 +786,8 @@ export class QishuiStudio {
   }
 
   stopPlan(runId: string) {
+    const prepared = this.prepared.get(runId);
+    if (prepared) this.closePrepared(runId, prepared);
     for (const task of this.tasks.values()) {
       if (task.planRunId !== runId) continue;
       if (task.authorizing) return false;
@@ -766,6 +797,7 @@ export class QishuiStudio {
   }
 
   invalidate() {
+    for (const [runId, entry] of this.prepared) this.closePrepared(runId, entry);
     for (const task of this.tasks.values()) task.stopped = true;
     this.tasks.clear();
     this.planPages.clear();

@@ -26,10 +26,6 @@
 <div class="menu_popover" id="menu" hidden><button id="edit">编辑管理</button><button id="export">下载导出</button></div>
 <div class="menu_popover_sub" id="rename-menu" hidden><button id="rename">修改歌曲名称</button></div>
 <div class="menu_popover_sub" id="wave-menu" hidden><button id="wave-request">下载wav音频</button></div>
-<div class="mega-menu" id="mega-menu" data-testid="more-menu-mega" hidden>
-  <div data-testid="mega-section-manage"><span>编辑管理</span><button id="mega-rename">修改歌曲名称</button></div>
-  <div data-testid="mega-section-download"><span>下载导出</span><button id="mega-wave-request">下载 WAV 音频</button></div>
-</div>
 <div role="dialog" id="rename-dialog" hidden><span>修改歌曲名称</span><input id="new-title"><button id="confirm">确定</button></div>
 <div class="download-dialog-body" id="wave-dialog" hidden>
   <span>WAV 音频下载</span>
@@ -139,7 +135,6 @@ let activeSong, voice = "随机", timbre = "";
 if (scenario === "wav-label-variant") byId("wave-request").textContent = "下载 WAV 音频";
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") popup.hidden = byId("rename-menu").hidden = byId("wave-menu").hidden = true;
-  if (event.key === "Escape") byId("mega-menu").hidden = true;
 });
 if (scenario === "signed-out" || scenario === "login-hydration") {
   const login = document.createElement("button");
@@ -259,7 +254,6 @@ byId("create").onclick = () => {
     return;
   }
   const title = byId("title").value;
-  if (menuScenario || latestUi) sessionStorage.setItem(pairKey, JSON.stringify([title, title]));
   log({ title, lyrics: byId("lyrics").value, style: byId("style").value, voice, timbre,
     instrumental: byId("pure").getAttribute("aria-checked") === "true",
     weights: ["weight", "style-weight"].map(id => Math.round(Number(byId(id).value) * 100)) });
@@ -327,14 +321,6 @@ byId("rename").onclick = () => {
   if (siteMenuPreopened) activeSong.querySelector('[data-testid="work-more-btn"]').setAttribute("aria-expanded", "false");
   byId("new-title").value = activeSong.querySelector(".song-title").textContent;
   byId("rename-dialog").hidden = false;
-};
-byId("mega-rename").onclick = () => {
-  byId("mega-menu").hidden = true;
-  byId("rename").click();
-};
-byId("mega-wave-request").onclick = () => {
-  byId("mega-menu").hidden = true;
-  byId("wave-request").click();
 };
 byId("confirm").onclick = () => {
   const title = byId("new-title").value;

@@ -14,3 +14,12 @@
 ## 回退
 
 保留公开 preview.37 安装包与更新资产。未配置账号服务的公开包保留本地工作台入口。正式平台账号、支付和可见客户端升级需独立验收。
+
+## 正式发布验证
+
+- GitHub main 及构建源码为 `6ac56fd655acfcd626bf39ebaeab8bf0603c9e43`。正式包保留最新 preview.40 的账号登录与会员暂停逻辑，并纳入独立候选里已核验的汽水音频上传识别和妙响编辑器兼容。原有开发检出的工作区改动保留。
+- [Windows 发布流程](https://github.com/hongbo31/rainfall-studio/actions/runs/50225301690)成功，53 项打包检查与 3,566 个安装载荷清单文件通过。TypeScript、8 项汽水和妙响回放、7 项账号定向检查通过。
+- [GitHub Release](https://github.com/hongbo31/rainfall-studio/releases/tag/v0.12.0-preview.40)于北京时间 2026-12-18 12:39 设为 Latest。10 项发布资产通过校验。
+- [Windows x64 安装程序](https://github.com/hongbo31/rainfall-studio/releases/download/v0.12.0-preview.40/RainfallStudio-0.12.0-preview.40-6ac56fd655ac-win-x64-Setup.exe)为 563,537,408 字节，SHA-256 为 `11a42aef6f99cdbe307ec5a8eb5c4e711d74bd0ab769e547048a7d919f497571`。
+- 完整更新包为 564,772,461 字节，SHA-256 为 `76ed43bf19ce179e4d1ef5798d05c2c1c17c6b9cd316db56dd0328f4d567e435`。公开 preview.37 基线的差分包为 2,324,659 字节，SHA-256 为 `449074d5bc7dc49c44a1b19452114b060c624df5a5ca5d83370d9fd62f0ef91b`。公开 Latest 的 RELEASES、差分索引、校验文件和二进制首尾范围下载均已核对。
+- [独立性能回归](https://github.com/hongbo31/rainfall-studio/actions/runs/50225301650)仍有测试目录清理标记、夹具工作流连线和报告路径失败。正式客户端未做可见窗口的实际升级，未切换桌面入口。

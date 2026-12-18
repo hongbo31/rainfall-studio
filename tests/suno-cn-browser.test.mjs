@@ -221,8 +221,7 @@ for (const scenario of ["rename", "download", "still limited", "missing identity
   });
 }
 
-const cooldownScenarios = ["cooldown recovers B", "cooldown recovers A", "cooldown exhausted", "cooldown stopped", "cooldown resumes B only"];
-for (const scenario of ["menu hydration", "network evidence", "retry", "reload recovers", "fresh tab recovers B", "fresh tab with blocked popup", "A blocked", "both blocked", "exhausted", "stalled", "still stalled", "late download", "cross-version", "progress", "stop", "transfer", ...cooldownScenarios]) {
+for (const scenario of ["menu hydration", "network evidence", "retry", "reload recovers", "fresh tab recovers B", "A blocked", "both blocked", "exhausted", "stalled", "still stalled", "late download", "cross-version", "progress", "stop", "transfer"]) {
   test(`苏诺原 WAV 准备恢复 ${scenario}`, { timeout: 16_000 }, async t => {
     const browser = await launchHeadlessChromium(chromium);
     t.after(() => browser.close());
@@ -238,11 +237,6 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
       const body = html.replace("SCENARIO", "default").replace("</script>", `
         list.replaceChildren(song("A", firstTitle), song("B", originalTitle, createdAt));
         const fixtureCase = ${JSON.stringify(scenario)};
-        if (fixtureCase === "fresh tab with blocked popup") {
-          window.open = () => null;
-          if (${documents} === 1) sessionStorage.setItem("fixture-login", "active");
-          log("login:" + (sessionStorage.getItem("fixture-login") ?? "missing"));
-        }
         if (fixtureCase === "menu hydration") {
           const openExport = byId("export").onmouseenter;
           byId("export").onmouseenter = () => {
@@ -301,10 +295,8 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
             if (version === "B") setTimeout(() => { waveReady.hidden = false; }, 610);
             return;
           }
-          const failedVersion = scenario === "both blocked" || version === (["A blocked", "cooldown recovers A"].includes(scenario) ? "A" : "B");
-          if (["cooldown recovers A", "cooldown recovers B", "cooldown resumes B only"].includes(scenario) && attempt === 5)
-            return menuClick();
-          if ((scenario === "fresh tab recovers B" || scenario === "fresh tab with blocked popup") && version === "B") {
+          const failedVersion = scenario === "both blocked" || version === (scenario === "A blocked" ? "A" : "B");
+          if (scenario === "fresh tab recovers B" && version === "B") {
             const freshTab = !window.name;
             window.name = "wav-request-used";
             if (attempt >= 3 && freshTab) return menuClick();
@@ -337,8 +329,6 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
       return route.fulfill({ contentType: "text/html; charset=utf-8", body });
     });
     const trace = [], saved = [];
-    const cooldown = 190;
-    let cooldownAt;
     context.on("console", message => {
       if (message.text().startsWith("fixture:")) trace.push(JSON.parse(message.text().slice(8)));
     });
@@ -349,16 +339,8 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
     const run = runSunoCnBrowser(page, input, {
       guard: () => {
         if (scenario === "stop" && trace.includes("timeout:B")) throw Error("PULE_STOPPED");
-        if (scenario === "cooldown stopped" && cooldownAt !== undefined) throw Error("PULE_STOPPED");
       },
       step: () => {}, validateAudio: () => {},
-      audioProgress: async (phase, version) => {
-        if (phase === "provider-cooldown") {
-          assert.equal(version, scenario === "cooldown recovers A" ? "A" : "B");
-          assert.equal(cooldownAt, undefined);
-          cooldownAt = performance.now();
-        }
-      },
       beforeGeneration: () => assert.fail("Recovery submitted generation"),
       beforeCharge: () => assert.fail("Recovery charged for generation"),
       identify: () => assert.fail("Recovery replaced receipt"),
@@ -372,33 +354,10 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
     }, {
       control: 850, prepare: 700, downloadStart: 350,
       prepareRetryDelays: scenario === "network evidence" ? [] : [140, 170, 210], poll: 20,
-      providerCooldownMs: cooldownScenarios.includes(scenario) ? cooldown : 0,
-      ...(scenario === "cooldown resumes B only" ? { versions: ["B"] } : {}),
       resumeRows: [{ providerId: "A", title: input.title }, { title: "Spring Water Meditation", createdAt: "2026-01-02 03:04:05" }],
     });
     const first = { version: "A", id: input.requestId + ":A", title: input.title, sample: 100 };
     const second = { version: "B", id: input.requestId + ":B", title: input.alternateTitle, sample: 200 };
-    if (cooldownScenarios.includes(scenario)) {
-      const failed = scenario === "cooldown recovers A" ? "A" : "B";
-      if (scenario === "cooldown exhausted") {
-        await assert.rejects(run, error => error.message === "SUNO_CN_WAV_PROVIDER_TIMEOUT_B" &&
-          error.wav.providerCooldownRetry && error.wav.prepareRequests === 5);
-        assert.deepEqual(saved, [first]);
-      } else if (scenario === "cooldown stopped") {
-        await assert.rejects(run, { message: "PULE_STOPPED" });
-        assert.deepEqual(saved, [first]);
-      } else {
-        await run;
-        assert.deepEqual(saved, failed === "A" ? [second, first] : scenario === "cooldown resumes B only" ? [second] : [first, second]);
-        assert.deepEqual(context.pages(), [page]);
-      }
-      assert.notEqual(cooldownAt, undefined);
-      assert.equal(trace.filter(event => event.startsWith(`request:${failed}:`)).length, scenario === "cooldown stopped" ? 4 : 5);
-      assert.equal(trace.filter(event => event.startsWith(`request:${failed === "A" ? "B" : "A"}:`)).length,
-        scenario === "cooldown resumes B only" ? 0 : 1);
-      if (scenario !== "cooldown stopped") assert.ok(performance.now() - cooldownAt >= cooldown);
-      return;
-    }
     if (scenario === "network evidence") {
       await assert.rejects(run, error => {
         assert.equal(error.message, "SUNO_CN_WAV_PROVIDER_TIMEOUT_B");
@@ -453,16 +412,14 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
         assert.equal(trace.includes("clicked-too-early:B"), false);
         assert.ok(trace.indexOf("menu-ready:B") < trace.indexOf("request:B:1"));
       }
-      if (scenario === "fresh tab with blocked popup")
-        assert.deepEqual(trace.filter(event => event.startsWith("login:")), Array(3).fill("login:active"));
     }
     assert.equal(documents, ["still stalled", "exhausted"].includes(scenario) ? 4
       : ["stalled", "reload recovers", "retry"].includes(scenario) ? 2
-      : ["cross-version", "fresh tab recovers B", "fresh tab with blocked popup"].includes(scenario) ? 3 : 1);
+      : ["cross-version", "fresh tab recovers B"].includes(scenario) ? 3 : 1);
     assert.equal(trace.filter(event => event.startsWith("request:A:")).length, scenario === "cross-version" ? 2 : 1);
     const expectedB = ["exhausted", "still stalled"].includes(scenario) ? 4
       : ["retry", "stalled", "reload recovers"].includes(scenario) ? 2
-      : ["fresh tab recovers B", "fresh tab with blocked popup"].includes(scenario) ? 3 : 1;
+      : scenario === "fresh tab recovers B" ? 3 : 1;
     assert.equal(trace.filter(event => event.startsWith("request:B:")).length, expectedB);
   });
 }
@@ -1053,9 +1010,7 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "lat
         download: 3600, downloadStart: 550, menuOpen: 20, prepareRetryDelays: [140, 170, 210], poll: 30 }),
     });
     const title = scenario === "unchanged" ? "旧歌" : "窗边的灯";
-    const lyrics = scenario === "long-cover-prompt"
-      ? "[Verse]\n我在窗边等你\n" + "雨滴落在窗台上\n".repeat(93)
-      : "我在窗边等你";
+    const lyrics = scenario === "long-cover-prompt" ? "[Verse]\n我在窗边等你\n" + "雨滴落在窗台上\n".repeat(93) : "我在窗边等你";
     const style = scenario === "long-cover-prompt" ? "怀旧慢板，老电影的褪色光影".repeat(40) : "怀旧慢板";
     const input = { requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom", title,
       alternateTitle: "灯外的雨", lyrics: instrumental ? "" : lyrics, style, instrumental,

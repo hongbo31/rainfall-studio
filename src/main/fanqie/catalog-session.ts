@@ -206,31 +206,6 @@ export class FanqieCatalogSession {
     });
   }
 
-  async openArtistRoster() {
-    if (this.opening) await this.opening;
-    const opening = this.openWindow('visible', true, undefined, undefined, fanqieArtistUrl);
-    this.opening = opening;
-    try { await opening; }
-    finally { if (this.opening === opening) this.opening = undefined; }
-  }
-
-  private async showArtistRoster(context: BrowserContext, destination: typeof fanqieArtistUrl, generation: number) {
-    const guard = () => {
-      this.assertCurrent(generation);
-      if (this.context !== context) throw Error('FANQIE_BROWSER_CONNECTION_REQUIRED');
-    };
-    const pages = context.pages().filter(page => !page.isClosed());
-    const existing = pages.find(page => page.url().split(/[?#]/u, 1)[0] === destination) ??
-      pages.find(page => isOfficialSignInRoute(page.url(), fanqieOrigin));
-    const page = existing ?? pages.find(page => page.url() === 'about:blank') ?? await context.newPage();
-    guard();
-    if (!existing) await navigatePlatformPage(page, destination, 20_000, { platform: 'FANQIE', origin: fanqieOrigin, guard });
-    guard();
-    await showBrowserPage(page);
-    guard();
-    this.mark('已打开番茄艺人窗口');
-  }
-
   async verifyWorkIdPageAccount(page: Page, guard: () => void, expected?: string) {
     return withFanqieReadFrame(page, guard, async frame => {
       const response = await navigatePlatformPage(frame, accountPage, 12_000, {platform: 'FANQIE', origin: fanqieOrigin, guard});
@@ -460,10 +435,9 @@ export class FanqieCatalogSession {
     if (this.opening) await this.opening;
     return this.openWindow('visible', true);
   }
-  private async openWindow(requested:BrowserMode, foreground:boolean, trace?:FanqieDirectoryTracePort,
-    onStartupPage?: (page:Page)=>void, artistRoster?: typeof fanqieArtistUrl) {
+  private async openWindow(requested:BrowserMode, foreground:boolean, trace?:FanqieDirectoryTracePort, onStartupPage?: (page:Page)=>void) {
     const generation = this.options.generation(); this.assertCurrent(generation);
-    if (this.busy || (artistRoster && this.directoryOperations > 0)) throw Error('FANQIE_BROWSER_BUSY');
+    if (this.busy) throw Error('FANQIE_BROWSER_BUSY');
     this.busy = true;
     try {
       this.mark('正在连接番茄工作窗口');
@@ -480,10 +454,6 @@ export class FanqieCatalogSession {
         this.assertCurrent(generation);
       }
       if (this.context) {
-        if (artistRoster) {
-          await this.showArtistRoster(this.context, artistRoster, generation);
-          return {...this.status(), busy: false};
-        }
         const page = this.context.pages().find(p => !p.isClosed());
         if (page) {
           if (foreground) await showBrowserPage(page);
@@ -510,10 +480,6 @@ export class FanqieCatalogSession {
         }
       });
       this.assertCurrent(generation);
-      if (artistRoster) {
-        await this.showArtistRoster(context, artistRoster, generation);
-        return {...this.status(), busy: false};
-      }
       const page = context.pages().find(p => !p.isClosed()) ?? await context.newPage();
       // A new session starts at Home. Never navigate an existing upload or contract editor.
       const unwatch=trace?.watch(page);

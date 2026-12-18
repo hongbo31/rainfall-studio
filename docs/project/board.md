@@ -1,10 +1,20 @@
 # Rainfall Studio 项目台账
 
-2026-12-18，主分支同步计划音频七天保留和妙响发送回执。[音频清理](../../handoff/2026-12-18-local-song-audio-retention.md) · [发送回执](../../handoff/2026-12-18-qishui-ai-send-receipt.md)
+2026-12-18，妙响补齐只有新会话地址、草稿仍保留的回放。发送回执未确认时保持待核对，Windows 后台构建通过。详见 [现场与回归](../../handoff/2026-12-18-qishui-ai-send-receipt.md)。
 
-2026-12-18，准备发布 preview.40。保留账号登录，暂停会员权益，纳入妙响工程恢复及汽水上传就绪核对。[交接](../../handoff/2026-12-18-preview40-release.md)
+2026-12-18，妙响 AI 写歌先确认发送回执再等待歌曲，回执缺失时保留待核对。[交接](../../handoff/2026-12-18-qishui-ai-send-receipt.md)
 
-2026-12-18，准备 preview.37，合入汽水音频就绪与会话恢复、作词优化及会员凭据回填。[发布交接](../../handoff/2026-12-18-preview37-release.md)
+2026-12-18，Windows preview.40 已发布为 GitHub Latest，保留账号登录，暂停会员权益，纳入妙响工程恢复及汽水上传等待。安装包和更新源核验通过。[发布结果](../../handoff/2026-12-18-preview40-release.md)
+
+2026-12-18，Windows preview.40 保留工作台登录，暂停会员到期拦截及购买提现。浏览器和隐藏 Windows 回归及完整包核验通过。[交接](../../handoff/2026-12-18-login-with-membership-paused.md)
+
+2026-12-18，Windows preview.39 默认暂停工作台会员入口和到期限制。浏览器和隐藏 Windows 回归及完整包核验通过。[交接](../../handoff/2026-12-18-membership-paused.md)
+
+2026-12-18，Windows preview.38 完整验收包已通过解包、随包组件和 11 项妙响测试。02:22 原任务的官网续跑待核对第二首身份。[验收记录](../../handoff/2026-12-18-qishui-source-track-recovery.md)
+
+2026-12-18，妙响补齐空工程恢复、分轨菜单兼容、源轨重试与同工程回执核对。02:22 无头回放复现并修复空提示文案漏匹配，5 项定向用例通过。此前 17 项回归通过，Windows 后台候选 `qishui-editor-split-recovery-84aa1280`。[交接](../../handoff/2026-12-18-qishui-source-track-recovery.md)
+
+2026-12-18，Windows preview.37 发布为 Latest，安装包、差分和公开更新源通过核验。独立性能回归仍有失败。[发布结果](../../handoff/2026-12-18-preview37-release.md)
 
 2026-12-18，AI 作词取消优化稿风格与主题匹配拦截，DeepSeek 和豆包可继续命名并交付下游，历史失败可从原稿续跑。44 项定向用例与 Windows 后台构建通过。[交接](../../handoff/2026-12-18-lyric-review-accept-generated-draft.md)
 
@@ -31,60 +41,6 @@
 2026-12-17，会员后台开放管控与客户端执行校验完成隔离验收。覆盖模块及平台开关、账号额度、关闭后阻止画布新增及旧计划和任务执行。正式后台及桌面入口待部署验收。[权限管控交接](../../handoff/2026-12-17-membership-capability-controls.md)
 
 2026-12-17，会员后台管控与客户端接入方案进入评审。覆盖平台开关、跨设备账号额度、旧流程及两中心执行校验、微信唯一登录、八位默认邀请码 `00000000`、总览钱包和商户运营账户出款。[方案与交接](../../handoff/PROJECT-HANDOFF.md#会员后台管控与客户端接入方案2026-12-17)
-2026-12-16，Windows preview.35 已发布为 GitHub Latest，更新界面、安装包和差分更新源校验通过。独立性能回归仍有失败。[发布记录](../../handoff/2026-12-16-preview35-release.md)
-
-2026-12-16，谱乐 AI 官网自动化按钮支持遮挡兜底，覆盖登录、制作、上传和双首原 WAV 下载。无头整链回归和 Windows 后台构建通过。[交接](../../handoff/2026-12-16-pule-covered-controls.md)
-
-2026-12-16，苏诺计划下载在官网 WAV 准备超时后冷却 5 分钟，仅补取缺失版，保留原曲回执和已验证文件。28 项回归和 Windows 后台构建通过。[交接](../../handoff/2026-12-16-suno-wav-provider-cooldown.md)
-
-2026-12-16，妙响音轨分离失败时在同一源轨片段最多重试 3 次，成功后继续原候选导出，计划记录显示分轨待核对原因。14 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-16-qishui-source-clip-split-retry.md)
-
-2026-12-16，妙响经典模式和 AI 写歌恢复已生成歌曲的编辑器入口。AI 写歌同名候选与第二首遮挡回归通过，计划中心显示编辑器待打开或待核对。19 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-16-qishui-editor-recovery.md)
-
-2026-12-15，计划中心按平台、账号与模板绑定显示账号管理中的风格模板名称，区分咪咕下载模板和提示词引擎。8 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-plan-account-style-template-names.md)
-
-2026-12-15，番茄艺人创建改为直接打开所选账号的官网艺人信息页。7 项定向回归及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-fanqie-artist-manual-browser.md)
-
-2026-12-15，七天文件清理已启用本机后台扫描并完成首批 3.62 GiB 中断构建清理。归属、回归和保护要求接入工作约定。[交接](../../handoff/2026-12-15-file-retention-implementation.md)
-
-2026-12-15，AI 作词兼容故事引擎报告，提取风格描述与歌词，并在 DeepSeek 请求明细记录具体字段问题。14 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-lyric-story-report-format.md)
-
-2026-12-15，AI 作词回包格式不完整时最多自动重试 3 次，成稿须包含两个歌名与风格，歌词按实际用途校验。18 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-lyric-format-retry-and-required-fields.md)
-
-2026-12-15，xb 联合后端、QA 和数据分析完成七天文件清理盘点，登记覆盖缺口、分批实施与保护规则。方案待实施。[审计](../../handoff/2026-12-15-file-retention-audit.md)
-
-
-2026-12-15，客户端更新进度确立为长期交付约束，安装包显示流量/进度/速度并由 Windows 安装构建自动运行更新器与 UI 回归门禁；浏览器预览继续提示不支持原生客户端内更新。[交接](../../handoff/2026-12-15-client-update-progress-contract.md)
-
-2026-12-15，妙响音乐工程清理覆盖当前列表中的各类名称，逐条确认并保留发行引用。6 项定向回归及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-clean-current-music-projects.md)
-
-2026-12-15，Windows preview.34 已发布为 GitHub Latest。苏诺原 WAV 中断恢复、下载步骤诊断及妙响工程按官方项目 ID 清理已纳入；差分更新包 2.31 MB，Release 10 项资产已核验。另有性能回归 workflow 因测试夹具缺少 workflow connections 失败，详见交接。[交接](../../handoff/2026-12-15-preview34-release.md)
-
-2026-12-15，修复妙响工程清理误取整表和漏读官网项目 ID。真实页面确认请求已核对并拦截写入，6 项回归及后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-project-cleanup-live-debug.md)
-
-2026-12-15，苏诺 WAV 重试在当前登录会话内直接打开新标签页，保留已校验文件，计划详情可查看下载页面操作。22 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-suno-second-round-wav-diagnostics.md)
-
-2026-12-15，发布 Windows preview.33。汽水详情编辑器入口回归、TypeScript 和 Build-Latest 隔离安装验证通过；GitHub Actions 发布成功，Latest 已切换，preview.32 → preview.33 差分包 2.36 MB。[交接](../../handoff/2026-12-15-preview33-release.md)
-
-2026-12-15，妙响工程文件清理更新为统计「新项目」和「未命名工程」并逐项确认删除。4 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-miaoxiang-untitled-project-cleanup.md)
-
-2026-12-15，网易天音在首页填写文案、选词人并生成，待回复页加载后读取新回复。9 项定向测试及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-tianyin-submit-from-home.md)
-
-2026-12-15，移除妙响创作窗口的提前打开，网易天音统一通过首页进入作词。10 项定向测试和 Windows 后台构建通过。[交接](../../handoff/2026-12-15-plan-node-browser-scope-tianyin-home.md)
-
-2026-12-15，网易天音兼容新作品卡已到、右侧仍停在上一首的情况，确认切换后才回传。9 项定向测试和 Windows 后台构建通过。[交接](../../handoff/2026-12-15-tianyin-expand-new-card-over-old-panel.md)
-
-2026-12-15，网易天音按本轮文案读取最新回复，计划节点成功后关闭天音浏览器。10 项定向用例及 Windows 后台构建通过。[交接](../../handoff/2026-12-15-tianyin-latest-reply-and-browser-close.md)
-
-2026-12-15，网易天音回传实际歌名与歌词，三个歌曲生成节点支持混用已连接的上游作词结果。15 项定向测试及后台构建通过。[交接](../../handoff/2026-12-15-tianyin-workflow-output-bindings.md)
-
-2026-12-15，网易云音乐和网易天音拆分账号维护与登录会话，旧天音计划保留已绑定账号。14 项定向回归及后台构建通过。[交接](../../handoff/2026-12-15-netease-tianyin-account-separation.md)
-
-2026-12-15，计划中心网易天音接通账号维护和三种作词文案来源，已有手填计划可继续运行。10 项定向用例通过，Windows 后台候选 `source-e67b0808`。[交接](../../handoff/2026-12-15-tianyin-plan-prompt-sources.md)
-
-2026-12-15，汽水《浮光筏》详情「编辑器」按钮在失败截图中可见，执行明细却连续记录指针命中阻塞。为唯一、可见、启用的详情按钮增加一次性 Playwright 输入点击回退；发行按钮不受影响。TypeScript 与差异检查通过，未跑自动化测试、官网验收或客户端构建。[交接](../../handoff/2026-12-15-qishui-editor-pointer-fallback.md)
-
-2026-12-15，preview.32 已发布并设为 GitHub Latest：数据看板增加北京时间日期范围和完整/筛选 XLSX 导出；AI 作词 TXT 使用独立「作词原稿」子目录；preview.31→.32 差分包 2,405,590 字节。安装载荷 3,565 项与随包组件核验通过；性能回归 2 项既有用例失败，客户端可见按钮未实测。[交接](../../handoff/2026-12-15-preview32-release.md)
 
 2026-12-15，谱乐识别内容审核提示后从作词重跑当前歌曲，补跑一次。Windows 后台候选 `source-ba65f653`。[交接](../../handoff/2026-12-15-pule-content-warning-canvas-retry.md)
 
@@ -664,8 +620,6 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 
 ## 基线证据
 
-- 2026-12-11 苏诺之音页面元素适配：生成后结果校验补充当前 `work-more-btn`，识别新版 mega 菜单；无头双首生成、改名、WAV 下载及封面归档场景通过，真实账号和在用客户端待验收。[交接](../../handoff/2026-12-11-suno-current-page-controls.md)
-
 - 番茄目录上传会在当前上传表单搜索并确认署名，原有同名作品跳过逻辑经过模拟回归。[番茄目录上传交接](../../handoff/2026-11-23-fanqie-directory-live-credits.md)
 - 同一个计划可以在两个中心各自启动、记录结果及停止。[任务中心与计划中心并行执行](../../handoff/2026-11-22-plan-task-parallel.md)
 - 音乐生成的原回执恢复与下载问题已有对应变更和验证记录。[谱乐 AI 交接](../../handoff/2026-11-23-pule-browser-receipt-recovery.md) [苏诺之音交接](../../handoff/2026-11-23-suno-task-vocal-and-receipts.md)
@@ -687,13 +641,6 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 
 2026-12-14 汽水发行字段改称“描述”：计划节点支持选择上游歌词/风格描述，平台管理手动输入保持文本框；复用既有保存键以兼容旧计划。未运行测试或客户端验收。[交接](../../handoff/2026-12-14-qishui-description-field.md)
 
-2026-12-15 平台账号名称可编辑：所有平台账号均可通过账号管理改名，账号 ID 与默认账号关联保持稳定；新名称用于当前账号列表，历史执行快照保留原名。未做测试或客户端验收。[交接](../../handoff/2026-12-15-platform-account-rename.md)
-
-2026-12-16 网易天音慢网适配：页面导航后等待可操作控件，提示词写入完成后再继续，等待作词人选项及生成按钮就绪后提交。未做自动化测试或账号验收。[交接](../../handoff/2026-12-16-tianyin-page-readiness.md)
-
-2026-12-16 打包安装 exe 加入每小时清理检查，执行前需已有后续验收版本且包龄满七天，并验证登记及 SHA-256。当前、回退、运行引用和未知产物保留。未做真实清理。[交接](../../handoff/2026-12-16-package-exe-retention.md)
-
-2026-12-16 汽水发布全曲流程新增表演者校验，结合词作者/曲作者未选状态自动勾选后重试页面校验。未做账号发布验收。[交接](../../handoff/2026-12-16-qishui-performer-publish-validation.md)
 2026-12-17 侧栏移除“本地素材 · 独立存储”和版本/开发运行信息，保留账号与试听状态栏。未能运行类型检查，环境缺少 npm；未做可视验收。[交接](../../handoff/2026-12-17-remove-sidebar-storage-version.md)
 
 2026-12-17 推荐分佣修复：所有中间层默认 10%，末级推荐人保留 10%；任意深度可配置分支抽成，创建关系前校验末级比例。后台 API 测试 12 项通过；未做可视化后台验收，既有超深关系保留。[交接](../../handoff/2026-12-17-referral-commission-depth-fix.md)

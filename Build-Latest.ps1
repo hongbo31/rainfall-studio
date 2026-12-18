@@ -154,7 +154,7 @@ $verified = $false
 $ownsRun = $false
 $originalPath = $env:Path
 $originalEnvironment = @{}
-foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_SMS_APK_DIR', 'RAINFALL_UPDATE_FEED_URL', 'RAINFALL_TEST_CHROME')) {
+foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_SMS_APK_DIR', 'RAINFALL_UPDATE_FEED_URL')) {
   $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
@@ -246,9 +246,6 @@ try {
     [IO.Compression.ZipFile]::ExtractToDirectory($mediaArchive, $scratch)
 
     Write-Host '[4/6] 构建 Windows 免安装版'
-    Invoke-BuildCommand $node @('--test', 'tests/fanqie-prepared-startup.test.mjs', 'tests/owned-temp-retention.test.mjs',
-      'tests/suno-staging-retention.test.mjs', 'tests/runtime-artifact-retention.test.mjs', 'tests/app-update-delta.test.mjs') `
-      '七天文件清理回归测试失败' | Out-Host
     $env:RAINFALL_SMS_APK_DIR = if ($originalEnvironment['RAINFALL_SMS_APK_DIR']) {
       [IO.Path]::GetFullPath($originalEnvironment['RAINFALL_SMS_APK_DIR'], $PSScriptRoot)
     } else {
@@ -263,12 +260,6 @@ try {
       }
       $chromeArchive = Get-BuildArchive "https://storage.googleapis.com/chrome-for-testing-public/$browserVersion/win64/chrome-win64.zip" '220021ecfdad08c116fc71a153e65e3861ba841c531afc4f7acc7bd5d44b41db'
       [IO.Compression.ZipFile]::ExtractToDirectory($chromeArchive, $scratch)
-      $env:RAINFALL_TEST_CHROME = Join-Path $scratch 'chrome-win64\chrome.exe'
-      if (!(Test-Path -LiteralPath $env:RAINFALL_TEST_CHROME -PathType Leaf)) {
-        throw '缺少安装包配套的 Chrome，无法验证客户端更新进度。'
-      }
-      Write-Host '运行 Windows 客户端更新器和进度条回归测试。'
-      Invoke-BuildCommand $node @('--test', 'tests/app-updater.test.mjs', 'tests/app-updater-ui.test.mjs') '客户端更新回归测试失败' | Out-Host
       $pwshVersion = '7.6.6'
       $pwshArchive = Get-BuildArchive "https://github.com/PowerShell/PowerShell/releases/download/v$pwshVersion/PowerShell-$pwshVersion-win-x64.zip" '02fe458be20493fbdf43f61ea20610b811ee6c738ab1676c61b9cfcd1a33c860'
       $pwshFolder = Join-Path $scratch 'pwsh'

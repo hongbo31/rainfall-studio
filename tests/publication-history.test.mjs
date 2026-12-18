@@ -467,7 +467,7 @@ test("the browser dashboard refreshes confirmed uploads and combines independent
   const history = page.getByRole("region", { name: "歌曲上传记录" });
   await expect(history.getByRole("status")).toHaveText("共 3 条上传记录");
   await expect(history.getByLabel("发布平台", { exact: true })).toHaveValue("fanqie");
-  const exportButton = history.getByRole("button", { name: "导出筛选结果", exact: true });
+  const exportButton = history.getByRole("button", { name: "导出查询结果", exact: true });
   await history.getByLabel("账号", { exact: true }).selectOption(accountId);
   await history.getByLabel("作品ID", { exact: true }).fill("7619704199712094351");
   await expect(history.getByRole("status")).toHaveText("共 1 条上传记录");
@@ -486,7 +486,7 @@ test("the browser dashboard refreshes confirmed uploads and combines independent
   await expect(history.getByRole("columnheader")).toHaveText(["歌曲", "发布平台", "上传时间（北京时间）"]);
   await expect(history.getByText("咪咕的歌", { exact: true })).toBeVisible();
   await expect(history.getByLabel("作品ID", { exact: true })).toHaveCount(0);
-  await history.getByRole("button", { name: "重置筛选", exact: true }).click();
+  await history.getByRole("button", { name: "清空筛选", exact: true }).click();
   await expect(history.getByLabel("发布平台", { exact: true })).toHaveValue("fanqie");
   await expect(history.getByRole("status")).toHaveText("共 3 条上传记录");
   assert.equal(historyFreshRequests[0].fresh, false, "initial dashboard load should use the bounded automatic cache");

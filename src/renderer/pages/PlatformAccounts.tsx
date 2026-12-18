@@ -3,7 +3,6 @@ import {
   AccountProviderSchema,
   accountProviders,
   accountSupportsTarget,
-  usesLocalStyleTemplates,
   type AccountProvider,
   type PlatformAccount,
 } from "../../shared/platform-accounts";
@@ -14,7 +13,7 @@ import { featureNotOpen, membershipPolicyIssue } from "../membership-policy-view
 import { isRendererQueryCancelled, rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
 import AccountBinding from "../components/AccountBinding";
 import ChoiceButtons from "../components/ChoiceButtons";
-import LocalArtistCreator, { type LocalArtist } from "../components/LocalArtistCreator";
+import LocalArtistCreator, { usesLocalStyleTemplates, type LocalArtist } from "../components/LocalArtistCreator";
 import MiguLoginCredentials from "../components/MiguLoginCredentials";
 import { miguErrorText } from "../components/MiguTemplateSelection";
 import MiguTemplates from "../components/MiguTemplates";
@@ -128,7 +127,8 @@ function AccountDetails({ account, artists, status, onStatus }: {
           >
             {tianyin ? "打开网易天音" : "打开专属登录窗口"}
           </button>
-          <button type="button" disabled={busy} onClick={() => setAccountName(account.name)}>修改账号名称</button>
+          {(netease || tianyin) &&
+            <button type="button" disabled={busy} onClick={() => setAccountName(account.name)}>编辑账号备注</button>}
           {miguProduction && <button type="button" ref={credentialsButton} aria-haspopup="dialog" disabled={busy}
             onClick={() => setLoginCredentialsOpen(true)}>账号密码</button>}
           {fanqie && (
@@ -143,13 +143,13 @@ function AccountDetails({ account, artists, status, onStatus }: {
           {(qishui || migu || netease || tianyin) && <button type="button" disabled={!production || busy}
             onClick={() => void checkPublishingSession()}>{netease || tianyin ? "刷新登录状态" : "核对发布后台"}</button>}
         </div>
-        {accountName !== undefined && <form className="account-rename" onSubmit={event => {
+        {(netease || tianyin) && accountName !== undefined && <form className="account-rename" onSubmit={event => {
           event.preventDefault();
           if (accountName.trim()) void rename();
         }}>
-          <label>账号名称<input value={accountName} required maxLength={100}
+          <label>账号备注<input value={accountName} required maxLength={100}
             onChange={event => setAccountName(event.target.value)} /></label>
-          <button type="submit" disabled={busy || !accountName.trim()}>保存名称</button>
+          <button type="submit" disabled={busy || !accountName.trim()}>保存备注</button>
           <button type="button" disabled={busy} onClick={() => setAccountName(undefined)}>取消</button>
         </form>}
         {miguProduction && loginCredentialsOpen && <MiguLoginCredentials accountId={account.id} accountName={account.name}

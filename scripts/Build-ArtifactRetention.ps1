@@ -236,7 +236,6 @@ function Remove-RainfallSupersededBuilds([string]$RecordsRoot, [string]$RunsRoot
     throw '新包校验记录不完整，保留现有历史产物。'
   }
   $archives = 0
-  $installers = 0
   $runs = 0
   $keptCommits = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   [void]$keptCommits.Add($Verified.sourceCommit)
@@ -245,7 +244,6 @@ function Remove-RainfallSupersededBuilds([string]$RecordsRoot, [string]$RunsRoot
   foreach ($record in $records) {
     try {
       $record = Get-RainfallArtifactChild $RecordsRoot $record.FullName
-      if ($record.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddDays(-7)) { continue }
       $old = Get-Content -LiteralPath $record.FullName -Raw | ConvertFrom-Json
       if ($old.kind -ne 'rainfall-studio-verified-build' -or $record.BaseName -ne $old.id -or
           $old.id -notmatch '^rsb-[0-9a-f]{8}$' -or $old.id -eq $Verified.id -or
@@ -261,21 +259,6 @@ function Remove-RainfallSupersededBuilds([string]$RecordsRoot, [string]$RunsRoot
       if ((Get-RainfallArchiveSha $item.FullName) -ne $old.sha256 -or
           (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ne $old.sha256) { continue }
       if ($Protection.Commits.Contains($old.sourceCommit) -and $keptCommits.Add($old.sourceCommit)) { continue }
-      if ($old.installerName -and $old.installerSha256 -match '^[0-9a-f]{64}$' -and
-          $old.installerName -match '^RainfallStudio-[0-9A-Za-z.-]+-win-x64(?:-[0-9a-f]{8})?-Setup\.exe$') {
-        $installer = Join-Path $Verified.outputDirectory $old.installerName
-        if (Test-Path -LiteralPath $installer -PathType Leaf) {
-          $installerItem = Get-RainfallArtifactChild $Verified.outputDirectory $installer
-          $installerSidecar = "$installer.sha256"
-          if ((Test-RainfallArtifactProtected $installerItem.FullName $Protection) -or
-              (Test-RainfallArtifactProtected $installerSidecar $Protection) -or
-              (Get-RainfallArchiveSha $installer) -ne $old.installerSha256 -or
-              (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $old.installerSha256) { continue }
-          Remove-Item -LiteralPath $installerItem.FullName -Force
-          if (Test-Path -LiteralPath $installerSidecar -PathType Leaf) { Remove-Item -LiteralPath $installerSidecar -Force }
-          $installers++
-        }
-      }
       Remove-Item -LiteralPath $item.FullName -Force
       Remove-Item -LiteralPath "$($item.FullName).sha256" -Force
       Remove-Item -LiteralPath $record.FullName -Force
@@ -288,5 +271,5 @@ function Remove-RainfallSupersededBuilds([string]$RecordsRoot, [string]$RunsRoot
     catch { Write-Warning "保留无法安全清理的验证目录 $($run.Name)。$($_.Exception.Message)" }
   }
   $cacheBytes = if ($CacheRoot) { Remove-RainfallBuildCaches $CacheRoot $Verified.outputDirectory $Protection } else { 0L }
-  [pscustomobject]@{ Archives = $archives; Installers = $installers; Runs = $runs; CacheBytes = $cacheBytes }
+  [pscustomobject]@{ Archives = $archives; Runs = $runs; CacheBytes = $cacheBytes }
 }

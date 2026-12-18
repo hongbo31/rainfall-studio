@@ -62,7 +62,6 @@ const errors: Record<string, string> = {
   TEXT_MODEL_UNVERIFIED: "模型响应与所选配置不一致，请核对返回模型 ID。",
   LYRIC_INPUT_TOO_LARGE: "创作输入过长，请缩短灵感或提示词。",
   LYRIC_RESULT_INVALID: "模型返回的内容格式不完整，请核对配置后重新作词。",
-  LYRIC_GENERATION_FORMAT_RETRYING: "模型返回的作词内容格式不完整，正在重新生成。",
   LYRIC_BLUEPRINT_DUPLICATE: "借鉴曲目与该引擎近期记录重复，请核对曲名诊断。",
   LYRIC_BLUEPRINT_SAME_RESPONSE: "本轮选择的借鉴曲目彼此重复，请核对曲名诊断。",
   LYRIC_BLUEPRINT_INVALID: "模型返回的借鉴蓝本格式有误，请核对提示词引擎。",

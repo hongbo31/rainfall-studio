@@ -97,7 +97,7 @@ async function click(locator: Locator, guard: Guard, code?: string, waitTimeout 
   });
 }
 
-export async function deleteQishuiMusicProjects(page: Page, check: Guard, protectedProjectIds: ReadonlySet<string> = new Set()) {
+export async function deleteQishuiUntitledProjects(page: Page, check: Guard, protectedProjectIds: ReadonlySet<string> = new Set()) {
   const assetsUrl = qishuiOrigin + "/studio/assets";
   const error = "QISHUI_PROJECT_CLEANUP_UNVERIFIED";
   const guard = () => {
@@ -123,86 +123,54 @@ export async function deleteQishuiMusicProjects(page: Page, check: Guard, protec
   }, readyTimeout, "QISHUI_PROJECT_TAB_UNAVAILABLE");
   await click(tab, guard, "QISHUI_PROJECT_TAB_UNAVAILABLE", readyTimeout, "project-files-tab");
 
-  const musicPanel = page.getByTestId("assets-page-v2-projects-music-tab-panel");
-  const secondaryTabs = page.getByTestId("assets-page-v2-secondary-tabs-host");
-  const modernAssets = Boolean(await page.getByTestId("assets-page-v2-tab-content").count() || await secondaryTabs.count());
-  if (modernAssets) {
-    const musicTab = secondaryTabs.getByRole("tab", { name: "音乐", exact: true }).filter({ visible: true });
-    await ready(musicTab, guard, "QISHUI_PROJECT_MUSIC_TAB_UNAVAILABLE");
-    if (await musicTab.getAttribute("aria-selected") !== "true")
-      await click(musicTab, guard, "QISHUI_PROJECT_MUSIC_TAB_UNAVAILABLE", readyTimeout, "project-music-tab");
-    await waitFor(guard, async () => await musicPanel.isVisible() ? true : undefined,
-      readyTimeout, "QISHUI_PROJECT_LIST_UNAVAILABLE");
-  }
-
-  const more = page.locator('[aria-label="更多操作"]');
-  const assetList = '[role="list"][aria-label="工程文件列表"]';
-  const list = (modernAssets ? musicPanel : page).locator(assetList).filter({ visible: true });
-  const listedProjects = list.locator(':scope > [role="listitem"]').filter({ has: page.locator("article") });
-  const legacyCards = page.locator(`article:not(${assetList} article)`).filter({ has: more });
-  const panels = modernAssets ? musicPanel : page.getByRole("tabpanel").filter({ visible: true });
+  const more = 'xpath=./div[3]//div[@aria-label="更多操作"]';
+  const projects = page.locator('article[aria-label="新项目"]').filter({ visible: true, has: page.locator(more) });
+  const panels = page.getByRole("tabpanel").filter({ visible: true });
   const loading = '[aria-busy="true"], .semi-spin-spinning, .semi-skeleton-active';
   const waitingSince = performance.now();
-  let previousList: boolean | undefined;
-  let previousCount = -1;
+  let previousCount: number | undefined;
   let stableSince = 0;
-  const { count, projects } = await waitFor(guard, async () => {
+  const count = await waitFor(guard, async () => {
     if (performance.now() - waitingSince < 4_000) return;
-    if (modernAssets && !await musicPanel.isVisible()) throw Error("QISHUI_PROJECT_LIST_UNAVAILABLE");
-    const visibleLists = await list.count();
-    if (visibleLists > 1) throw Error("QISHUI_PROJECT_LIST_UNAVAILABLE");
-    const useList = modernAssets || visibleLists === 1;
-    const candidates = useList ? listedProjects : legacyCards;
-    const current = await candidates.filter({ visible: true }).count();
-    const panelBusy = await panels.and(page.locator(loading)).count() > 0 ||
+    const current = await projects.locator(more).count();
+    const panelBusy = await panels.and(page.locator('[aria-busy="true"]')).count() > 0 ||
       await panels.locator(loading).filter({ visible: true }).count() > 0;
-    const projectBusy = await list.and(page.locator(loading)).count() > 0 ||
-      await candidates.evaluateAll((rows, selectors) => rows.some(row => !!row.closest(selectors)), loading);
-    if (panelBusy || projectBusy) {
-      previousCount = -1;
+    const projectBusy = await projects.evaluateAll((rows, selectors) =>
+      rows.some(row => !!row.closest(selectors)), loading);
+    if (panelBusy || projectBusy || await projects.count() !== current) {
+      previousCount = undefined;
       return;
     }
-    if (current !== previousCount || useList !== previousList) {
-      previousList = useList;
+    if (current !== previousCount) {
       previousCount = current;
       stableSince = performance.now();
     }
-    if (performance.now() - stableSince >= 1_000) return { count: current, projects: candidates };
+    if (performance.now() - stableSince >= 1_000) return current;
   }, readyTimeout, "QISHUI_PROJECT_LIST_UNAVAILABLE");
-  await recordBrowserStep("wait", "ok", "project-files-count", { target: `music-project-count:${count}` });
+  await recordBrowserStep("wait", "ok", "project-files-count", { target: `untitled-project-count:${count}` });
   if (count === 0) return;
 
   const deleteAction = exactSpan(/^删除$/u);
   const scopedDelete = deleteAction.and(page.locator('[role="menu"] span, .semi-dropdown-menu span'));
   const deleteDialog = page.locator('[role="dialog"], [role="alertdialog"], .semi-modal-content, [aria-modal="true"]')
     .filter({ has: page.getByText(/^确定删除工程文件[？?]$/u) }).filter({ visible: true });
+  const deleteTarget = deleteDialog.locator('[class*="deleteConfirmTarget-"]').filter({ hasText: /^新项目$/u })
+    .or(deleteDialog.getByText(/确认删除\s*新项目\s*吗[？?]/u)).filter({ visible: true });
   // The current modal uses aria-label="confirm" with "删除" as its visible text.
   const dialogDelete = deleteDialog.getByRole("button").filter({ has: deleteAction }).filter({ visible: true });
   const confirm = page.getByRole("button", { name: "确定", exact: true })
     .or(page.locator('xpath=//button[span[text()="确定"]]')).filter({ visible: true });
   const dialogConfirm = deleteDialog.getByRole("button").and(confirm);
-  const modalButtons = page.locator('[role="dialog"] button, [role="alertdialog"] button, ' +
-    '.semi-modal-content button, .semi-popconfirm button, [aria-modal="true"] button').filter({ visible: true });
-  const scopedConfirm = modalButtons.and(confirm).or(modalButtons.filter({ has: deleteAction }));
+  const scopedConfirm = confirm.and(page.locator('[role="dialog"] button, [role="alertdialog"] button, ' +
+    '.semi-modal-content button, .semi-popconfirm button, [aria-modal="true"] button'));
   const removeProject = async (project: Locator, removed: () => Promise<boolean>) => {
     guard();
     if (await project.count() !== 1 || await deleteDialog.count() || await scopedConfirm.count()) throw Error(error);
-    const title = await project.evaluate(row => {
-      const card = row.matches("article") ? row : row.querySelector("article");
-      return (card?.getAttribute("aria-label") ?? card?.querySelector('[class*="cardTitle-"], [class*="project-title"]')?.textContent ??
-        card?.querySelector(":scope > div:first-child > div:first-child > div:first-child > div:first-child > div:first-child")?.textContent)?.trim();
-    });
-    if (!title) throw Error(error);
-    const titlePattern = title.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-    const deleteTarget = deleteDialog.locator('[class*="deleteConfirmTarget-"]')
-      .and(deleteDialog.getByText(title, { exact: true }))
-      .or(deleteDialog.getByText(new RegExp("确认删除\\s*" + titlePattern + "\\s*吗[？?]", "u")))
-      .filter({ visible: true });
     const unrelatedDelete = await deleteAction.count();
     if (await scopedDelete.count()) throw Error("QISHUI_PROJECT_DELETE_MENU_UNAVAILABLE");
     const trigger = project.locator(more).filter({ visible: true });
     await project.hover({ timeout: readyTimeout });
-    await click(trigger, guard, "QISHUI_PROJECT_MORE_UNAVAILABLE", readyTimeout, "music-project-more");
+    await click(trigger, guard, "QISHUI_PROJECT_MORE_UNAVAILABLE", readyTimeout, "untitled-project-more");
     const remove = await waitFor(guard, async () => {
       if (await scopedDelete.count() === 1) return scopedDelete;
       if (unrelatedDelete === 0 && await deleteAction.count() === 1) return deleteAction;
@@ -229,48 +197,33 @@ export async function deleteQishuiMusicProjects(page: Page, check: Guard, protec
       if (removalChecks >= 2) return true;
     }, readyTimeout, "QISHUI_PROJECT_DELETE_RECEIPT_UNKNOWN");
   };
-  const marker = "data-rainfall-cleanup-row";
-  const identities = await projects.filter({ visible: true }).evaluateAll((rows, marker) => rows.map((row, index) => {
-    row.setAttribute(marker, String(index));
-    return {
-      // The official list item stores the project ID in data-asset-id.
-      assetId: row.matches('[aria-label="工程文件列表"] > [role="listitem"]')
-        ? row.getAttribute("data-asset-id")?.trim() : undefined,
-      dataIds: [row, ...row.querySelectorAll("[data-project-id]")].map(node => node.getAttribute("data-project-id")?.trim()),
-      links: [...row.querySelectorAll("a[href]")].map(anchor => anchor.getAttribute("href") ?? ""),
-    };
-  }), marker);
-  if (identities.length !== count) throw Error(error);
-  const entries = identities.map(({ assetId, dataIds, links }, index) => {
-    const navigation = links.find(link => qishuiProjectIdFromUrl(link));
-    const ids = new Set([assetId, ...dataIds, ...links.map(qishuiProjectIdFromUrl)].filter(Boolean));
-    const id = ids.size === 1 ? [...ids][0] : undefined;
-    return { id, assetId, dataIds, navigation, index, conflicting: ids.size > 1 };
-  });
-
-  const attribute = (value: string) => `"${value.replace(/[\\"\n\r\f]/gu, ch => `\\${ch.codePointAt(0)!.toString(16)} `)}"`;
-  let unverified = 0;
-  let protectedCount = 0;
-  let removed = 0;
-  for (const { id, assetId, dataIds, navigation, conflicting, index } of entries) {
-    if (conflicting || !id && protectedProjectIds.size) { unverified++; continue; }
-    if (id && protectedProjectIds.has(id)) { protectedCount++; continue; }
-    let project = projects.and(page.locator(`[${marker}="${index}"]`));
-    if (id) {
-      const idLocator = page.locator(`[data-project-id=${attribute(id)}]`);
-      project = assetId === id
-        ? projects.and(page.locator(`[data-asset-id=${attribute(id)}]`))
-        : navigation && !dataIds.includes(id)
-          ? projects.filter({ has: page.locator(`a[href=${attribute(navigation)}]`) })
-          : projects.and(idLocator).or(projects.filter({ has: idLocator }));
+  if (!protectedProjectIds.size) {
+    for (let remaining = count; remaining > 0; remaining--) {
+      if (await projects.count() !== remaining) throw Error(error);
+      await removeProject(projects.first(), async () => await projects.count() === remaining - 1);
     }
-    await removeProject(project, async () => (!modernAssets || await musicPanel.isVisible()) && await project.count() === 0);
-    removed++;
+    return;
   }
-  await recordBrowserStep("wait", "ok", "project-files-cleanup-summary", {
-    target: `removed:${removed}:linked:${protectedCount}:unidentified:${unverified}`,
-  });
-  if (unverified) throw Error(error);
+
+  // Asset rows without a verified ID may be one of the saved jump links.
+  const identities = await projects.evaluateAll(rows => rows.map(row => ({
+    dataId: row.getAttribute("data-project-id"),
+    links: [...row.querySelectorAll("a[href]")].map(anchor => anchor.getAttribute("href") ?? ""),
+  })));
+  const attribute = (value: string) => `"${value.replace(/[\\"\n\r\f]/gu, ch => `\\${ch.codePointAt(0)!.toString(16)} `)}"`;
+  let skipped = false;
+  for (const { dataId, links } of identities) {
+    const navigation = links.filter(link => qishuiProjectIdFromUrl(link));
+    const ids = new Set([dataId?.trim(), ...navigation.map(qishuiProjectIdFromUrl)].filter(Boolean));
+    if (ids.size !== 1) { skipped = true; continue; }
+    const [id] = ids;
+    if (!id || protectedProjectIds.has(id)) continue;
+    const project = dataId?.trim()
+      ? projects.and(page.locator(`[data-project-id=${attribute(dataId)}]`))
+      : projects.filter({ has: page.locator(`a[href=${attribute(navigation[0])}]`) });
+    await removeProject(project, async () => await project.count() === 0);
+  }
+  if (skipped) throw Error(error);
 }
 
 async function clickAt(locator: Locator, point: PointerPoint, guard: Guard, code: string, target = code) {
@@ -1076,9 +1029,7 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
     try {
       await retryQishuiDetailAction(guard, "editor-button", [unavailable], attempt =>
         clickQishuiSongDetailAction(page, editor, guard, attempt ? qishuiDetailRetryDelayMs : readyTimeout,
-          unavailable, "editor-button", { editorFallback: true, verifyTarget: async () => {
-            if (await details.count() !== 1) throw Error(unavailable);
-          }, dismissSurvey: () => dismissBlockingRecommendationSurvey(page, editor) }));
+          unavailable, "editor-button", { dismissSurvey: () => dismissBlockingRecommendationSurvey(page, editor) }));
       await confirmQishuiEditorSwitch(page, guard, async () => {
         const count = await sliders.count();
         if (!count || await rename.count() !== 1 || await sliders.evaluateAll((nodes, prior) => nodes.some(node => node === prior), previous)) return false;
@@ -1721,7 +1672,7 @@ async function readPublishValidation(page: Page, songType: QishuiStudioSettings[
   const skipLyrics = await releaseSkipsLyrics(page, songType);
   return {
     cutoff: await visible(releaseCutoffMessage),
-    performer: await visible("请选择表演者") || await page.locator("xpath=//div[contains(text(),'请选择表演者')]").filter({ visible: true }).count() > 0,
+    performer: await visible("请选择表演者"),
     lyricist: !skipLyrics && await visible("请选择作词"),
     composer: await visible("请选择作曲"),
     materials: await releaseMaterialIssue(page, skipLyrics),
@@ -1729,9 +1680,7 @@ async function readPublishValidation(page: Page, songType: QishuiStudioSettings[
 }
 
 async function selectSelfAsAuthor(page: Page, label: "我是表演者" | "我是词作者" | "我是曲作者", guard: Guard) {
-  const namedCheckbox = page.getByRole("checkbox", { name: label, exact: true });
-  const performerButton = page.locator("button[aria-checked]").filter({ hasText: /^我是表演者$/u });
-  const checkbox = (label === "我是表演者" ? namedCheckbox.or(performerButton) : namedCheckbox).filter({ visible: true });
+  const checkbox = page.getByRole("checkbox", { name: label, exact: true }).filter({ visible: true });
   if (await checkbox.count() !== 1) throw Error("QISHUI_RELEASE_AUTHOR_CONTROL_UNAVAILABLE");
   const checked = async () => await checkbox.getAttribute("aria-checked") === "true";
   if (!await checked()) {
@@ -1759,7 +1708,7 @@ async function openIncompleteInlineSongForm(page: Page, guard: Guard) {
 async function submitReleaseAndReadAuthorization(page: Page, title: string, publish: Locator, guard: Guard,
   progress: ReleaseProgress | undefined, retryCanvasOnCutoff: boolean, clipRetries: ReleaseClipRetries,
   songType: QishuiStudioSettings["songType"], releaseLyrics?: string, coverRepaired = false) {
-  const authorsRetried = new Set<string>();
+  let authorsRetried = false;
   let lyricsRepaired = false;
   let publishClicked = false;
   const planCutoff = retryCanvasOnCutoff ? page.getByText(releaseCutoffMessage, { exact: true })
@@ -1845,16 +1794,11 @@ async function submitReleaseAndReadAuthorization(page: Page, title: string, publ
       await repairMaterials(result.validation.materials);
       continue;
     }
-    const roles = [
-      ...(result.validation.performer ? [["performer", () => selectSelfAsAuthor(page, "我是表演者", guard)] as const] : []),
-      ...(result.validation.lyricist ? [["lyricist", () => selectSelfAsAuthor(page, "我是词作者", guard)] as const] : []),
-      ...(result.validation.composer ? [["composer", () => selectSelfAsAuthor(page, "我是曲作者", guard)] as const] : []),
-    ];
-    if (roles.some(([role]) => authorsRetried.has(role))) throw Error("QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
-    for (const [role, select] of roles) {
-      authorsRetried.add(role);
-      await select();
-    }
+    if (authorsRetried) throw Error("QISHUI_RELEASE_AUTHOR_SELECTION_FAILED");
+    authorsRetried = true;
+    if (result.validation.performer) await selectSelfAsAuthor(page, "我是表演者", guard);
+    if (result.validation.lyricist) await selectSelfAsAuthor(page, "我是词作者", guard);
+    if (result.validation.composer) await selectSelfAsAuthor(page, "我是曲作者", guard);
   }
 }
 

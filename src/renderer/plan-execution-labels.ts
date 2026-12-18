@@ -74,7 +74,6 @@ const musicAssetProgress:Record<string,string>={
  MUSIC_ASSETS_PREPARING_B:'正在准备 B 版下载',
  MUSIC_ASSETS_DOWNLOADING_A:'正在下载 A 版',
  MUSIC_ASSETS_DOWNLOADING_B:'正在下载 B 版',
- MUSIC_ASSETS_SUNO_PROVIDER_COOLDOWN:'官网获取 WAV 超时 · 5 分钟后补下载',
  MUSIC_ASSETS_ARCHIVING:'正在归档原曲',
 };
 export const musicAssetProgressLabel=(reason?:string)=>reason?musicAssetProgress[reason]:undefined;
@@ -126,8 +125,6 @@ function sunoWavRecoveryMessage(code?:string) {
 const sunoWavFailures:Record<string,string>={
  PROVIDER_TIMEOUT:'官网获取原 WAV 超时',
  PREPARATION_STALLED:'原 WAV 准备窗口长时间未更新',
- BROWSER_INTERRUPTED:'准备原 WAV 时浏览器操作中断',
- RETRY_TAB_UNAVAILABLE:'未能打开原 WAV 重试页',
  NOT_STARTED:'浏览器下载未开始',
  TRANSFER_INCOMPLETE:'原 WAV 文件传输未完成',
  VALIDATION_FAILED:'原 WAV 文件不完整或格式异常',
@@ -196,11 +193,8 @@ export function planStageStatus(state: string, reason?: string, stage?: string) 
      reason === 'QISHUI_RELEASE_WAITING_ACCOUNT')) return planExecutionMessage(reason);
  if (reason === 'QISHUI_AI_SEND_DRAFT_RETAINED' || reason === 'QISHUI_AI_SEND_RECEIPT_UNKNOWN') return '创作文案发送待核对';
  if (reason === 'QISHUI_CANDIDATE_UNAVAILABLE') return '歌曲已生成 · 未打开全曲发行';
- if (reason === 'QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE' || reason === 'QISHUI_AI_EDITOR_ENTRY_UNAVAILABLE' ||
-     reason === 'QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT') return '歌曲已生成 · 编辑器待打开';
  if (reason === 'QISHUI_EDITOR_SOURCE_EMPTY' || reason === 'QISHUI_EXPORT_EDITOR_TIMEOUT' ||
-     reason === 'QISHUI_AI_EDITOR_START_UNAVAILABLE' || reason === 'QISHUI_AI_EDITOR_LOAD_TIMEOUT' ||
-     reason === 'QISHUI_CLASSIC_SPLIT_EDITOR_UNAVAILABLE' ||
+     reason === 'QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT' || reason === 'QISHUI_AI_EDITOR_LOAD_TIMEOUT' ||
      reason === 'QISHUI_EDITOR_SWITCH_CONFIRMATION_UNAVAILABLE')
    return '歌曲已生成 · 编辑器待核对';
  if (reason && /^QISHUI_(?:AI_SPLIT_|CLASSIC_SPLIT_|AI_SOURCE_TRACK_|AI_TRACK_CANVAS_)/u.test(reason))
@@ -436,12 +430,6 @@ Object.assign(reasons, {
  TEXT_CONTENT_INVALID:'模型回复为空或格式不完整',
  TEXT_CONTENT_FILTERED:'模型服务拦截了本次内容',
  LYRIC_RESULT_INVALID:'模型返回的作词内容格式不完整',
- LYRIC_GENERATION_FORMAT_RETRYING:'模型返回的作词内容格式不完整，正在重新生成',
- LYRIC_DRAFT_FORMAT_UNRECOGNIZED:'未识别到作词结果的 JSON 或报告字段',
- LYRIC_DRAFT_STYLE_MISSING:'作词结果缺少风格描述',
- LYRIC_DRAFT_STYLE_TOO_LONG:'风格描述超过长度限制',
- LYRIC_DRAFT_LYRICS_MISSING:'当前计划需要歌词，本次回包未提供',
- LYRIC_DRAFT_FIELDS_INVALID:'作词结果的字段类型或格式不符合要求',
  WORKFLOW_DOWNLOAD_STOPPED:'已停止下载',
  WORKFLOW_STAGE_STOPPED:'已停止后续阶段',
  MUSIC_ROUTE_CONFIRMATION_MISMATCH:'音乐配置已变化，请重新核对授权',

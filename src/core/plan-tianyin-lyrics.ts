@@ -152,7 +152,7 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
           }
           if (upstream.state === "unknown") {
             if (existing?.state !== "unknown") center.record({ attemptId: attempt.id, status: "unknown",
-              reason: upstream.reason ?? "TEXT_OUTCOME_UNKNOWN", result: stageResult });
+              reason: upstream.reason ?? "TEXT_OUTCOME_UNKNOWN", result: existing?.result });
             return;
           }
           throw Error(upstream.reason ?? "TIANYIN_UPSTREAM_FAILED");

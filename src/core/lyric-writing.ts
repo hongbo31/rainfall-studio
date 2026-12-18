@@ -10,7 +10,7 @@ import { publicationPlatforms } from "../shared/platform-config";
 import { qishuiStudioSchemas } from "../shared/qishui";
 import {
   bestLyricVersion, canResumeLyricResponse, comparableLyricTitle, limitLyricStyle,
-  isLyricFormatIssue, lyricGenerationFormatRetrying, lyricFormatIssues, lyricFormatRequestLimit, lyricPhaseRequestLimit, lyricResultVersion, lyricStyleLimit,
+  isLyricFormatIssue, lyricFormatIssues, lyricFormatRequestLimit, lyricPhaseRequestLimit, lyricResultVersion, lyricStyleLimit,
   lyricTitleRegenerationLimit, LyricInspirationStartSchema, LyricMiguStartSchema,
   LyricQishuiStartSchema, LyricRetryTitleSchema, LyricStartFieldsSchema, LyricStartSchema,
   type LyricJob, type LyricJobHistoryCursor, type LyricJobSummary, type LyricJobSummaryPage,
@@ -364,9 +364,8 @@ export class LyricWritingService {
       throw Error("LYRIC_RETRY_DRAFT_UNAVAILABLE");
     // An explicit retry can start the new pipeline for an old terminal record.
     if (prior.pipelineVersion !== 1) return {};
-    const upgradedQishuiMode = !!job.qishuiCreation &&
-      (job.compositionKind === "auto" && (prior.compositionKind === "inspiration" || prior.compositionKind === "vocal") ||
-       (job.compositionKind === "inspiration" || job.compositionKind === "vocal") && prior.compositionKind === "auto");
+    const upgradedQishuiMode = !!job.qishuiCreation && prior.compositionKind !== job.compositionKind &&
+      (prior.compositionKind === "auto" || job.compositionKind === "auto");
     if (prior.profileId !== job.profileId || prior.profileRevision !== job.profileRevision ||
         prior.promptEngineId !== job.promptEngineId || prior.template !== job.template ||
         (prior.compositionKind !== job.compositionKind && !upgradedQishuiMode) ||
@@ -497,8 +496,7 @@ export class LyricWritingService {
         if (job.state !== "ready" || job.stopRequested || job.pipelineVersion !== 1) throw Error("LYRIC_STATE_NOT_READY");
         const phase = compositionPhase(job);
         const count = job.attempts?.[phase] ?? 0;
-        const formatRetry = phase === "generate" && job.reason === lyricGenerationFormatRetrying;
-        if (count >= phaseRequestLimit(job, phase) && !formatRetry) throw Error("LYRIC_REQUEST_LIMIT_REACHED");
+        if (count >= phaseRequestLimit(job, phase)) throw Error("LYRIC_REQUEST_LIMIT_REACHED");
         this.profile(job.profileId, job.profileRevision);
         const messages = this.messages(job, phase);
         const { maxOutputTokens, reservedMicros } = this.requestCost(job, phase, messages);
@@ -519,8 +517,7 @@ export class LyricWritingService {
           },
         ] : job.requestLogs;
         this.save({ ...job, attempts: { ...job.attempts, [phase]: count + 1 }, state: "dispatching",
-          operationId, reservedMicros, claimedOutputTokens: maxOutputTokens,
-          reason: formatRetry ? lyricGenerationFormatRetrying : null, requestLogs });
+          operationId, reservedMicros, claimedOutputTokens: maxOutputTokens, reason: null, requestLogs });
         return parsed.data;
       });
       return request;
@@ -556,7 +553,7 @@ export class LyricWritingService {
   private retryFormat(job: Job, phase: Phase, result: ProviderTextResult, reason: LyricFormatIssue, feedback?: string) {
     const textIssue = { ...issueFor(job, result, reason), retries: Math.max(0, (job.attempts?.[phase] ?? 1) - 1) };
     const retry = this.retryResponse({ ...job, textIssue }, phase, reason, feedback ?? `${lyricFormatIssues[reason]}。请补齐对应字段，并按固定键名返回 JSON。`);
-    return { ...retry, textIssue, requestLogs: this.updateLog(job, job.operationId, { reason }) };
+    return { ...retry, textIssue };
   }
 
   private acceptGeneration(job: Job, content: string, result: ProviderTextResult): Partial<Job> {

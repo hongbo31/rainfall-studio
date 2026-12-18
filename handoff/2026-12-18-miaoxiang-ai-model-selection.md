@@ -8,6 +8,6 @@
 
 ## 官网账号验收
 
-2026-12-18 使用用户指定的「已配置的汽水账号」既有会话，在隔离的无头窗口打开妙响官网并确认已登录。直接执行工作坊的模型选择函数。选择 `MiniMax v2.6` 后重新展开官方面板，确认「自动」关闭且该型号右侧显示勾选标记。再向模型选择函数传入故意不存在的本地测试型号，确认按原流程重试后切回自动，重新展开面板核实「自动」已启用。验收到模型设置，未输入提示词或调用歌曲生成。仅保留两个模型面板截图。[指定模型](../../rainfall-studio-build/miaoxiang-model-live-rrQQNW/01-minimax-selected.png) [自动模式](../../rainfall-studio-build/miaoxiang-model-live-rrQQNW/02-auto-fallback.png)
+2026-12-18 使用用户指定的「汽水音乐-素素」既有会话，在隔离的无头窗口打开妙响官网并确认已登录。直接执行工作坊的模型选择函数。选择 `MiniMax v2.6` 后重新展开官方面板，确认「自动」关闭且该型号右侧显示勾选标记。再向模型选择函数传入故意不存在的本地测试型号，确认按原流程重试后切回自动，重新展开面板核实「自动」已启用。验收到模型设置，未输入提示词或调用歌曲生成。仅保留两个模型面板截图。[指定模型](../../rainfall-studio-build/miaoxiang-model-live-rrQQNW/01-minimax-selected.png) [自动模式](../../rainfall-studio-build/miaoxiang-model-live-rrQQNW/02-auto-fallback.png)
 
 回退时撤销上述源码和定向用例的对应变更并重新构建，保留计划、账号和作品库。

@@ -25,10 +25,6 @@ const reviewed = z.object({
 });
 const legacyScopeFeedback = "请依据本首风格、主题和已选蓝本，修正偏离要求的段落，再核对 styleMatches 和 themeMatches。";
 const reservedName = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]|CONIN|CONOUT)$/iu;
-const draftStyleKeys = ["style", "styleDescription", "style_description", "风格描述", "【风格描述】"];
-const draftLyricKeys = ["lyrics", "歌词", "歌词与排练谱", "【歌词】", "【歌词与排练谱】"];
-const draftContainers = ["result", "output", "data", "完整输出"];
-const draftReportSections = /^(?:#{1,6}[ \t]+)?【(本次生成报告|风格描述|歌词与排练谱|歌词|Suno Prompt(?: 技法指令追加版)?|文学校验报告)】[ \t]*$/gimu;
 
 function parseObject(content: string) {
   const text = content.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/iu, "$1");
@@ -36,43 +32,6 @@ function parseObject(content: string) {
     const value: unknown = JSON.parse(text);
     return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
   } catch { return null; }
-}
-
-function draftStyle(object: Record<string, unknown>) {
-  return draftStyleKeys.map(key => object[key]).find((value): value is string => typeof value === "string" && !!value.trim());
-}
-
-function draftFromReport(content: string) {
-  const headers = [...content.matchAll(draftReportSections)];
-  if (headers.filter(header => header[1] === "歌词" || header[1] === "歌词与排练谱").length > 1) return;
-  const readSection = (...labels: string[]) => {
-    const matches = headers.filter(header => labels.includes(header[1]));
-    if (matches.length !== 1) return undefined;
-    const header = matches[0];
-    const text = content.slice(header.index + header[0].length, headers[headers.indexOf(header) + 1]?.index)
-      .replace(/^[ \t]*(?:={3,}|-{3,}|`{3}(?:text|markdown)?)[ \t]*\r?$/gmu, "").trim();
-    return /^[_＿\s]+$/u.test(text) ? undefined : text;
-  };
-  const style = readSection("风格描述");
-  return style ? { style, lyrics: readSection("歌词", "歌词与排练谱") } : undefined;
-}
-
-function draftObject(content: string): Record<string, unknown> | null {
-  const object = parseObject(content);
-  if (!object) return draftFromReport(content) ?? null;
-  if (draftStyle(object)) return object;
-  for (const field of draftContainers) {
-    const value = object[field];
-    if (value && typeof value === "object" && !Array.isArray(value)) {
-      const nested = value as Record<string, unknown>;
-      if (draftStyle(nested)) return { ...object, ...nested, style: draftStyle(nested) };
-    }
-    if (typeof value === "string") {
-      const nested = parseObject(value) ?? draftFromReport(value);
-      if (nested && draftStyle(nested)) return { ...object, ...nested, style: draftStyle(nested) };
-    }
-  }
-  return object;
 }
 
 export function lyricReferenceCount(template: string | null): ReferenceCount | undefined {
@@ -106,7 +65,6 @@ export function lyricGenerationMessages(input: {
       : `本次须在 referenceTitles 返回实际借鉴的 ${input.referenceCount} 首曲名。`;
   const system = [
     "根据完整提示词引擎与本次创作资料写一首原创作品。只输出一个 JSON 对象。第一步只提供风格与按需歌词，歌名稍后单独生成。",
-    "引擎负责创作内容，本系统消息规定返回格式。引擎要求的完整模块、排练谱、报告和输出模板仅供创作参考；不要按其版式回传，不要将结果套进报告、其他对象或 Markdown。",
     '固定键名与类型示例：{"style":"慢板民谣，木吉他与大提琴","lyrics":null,"language":null,"referenceTitles":[],"referenceTheme":null}。引擎和资料用于决定内容，JSON 字段、类型和创作模式由本系统约定。示例内容不可照抄。',
     category, songStyle, structure,
     input.kind === "auto"
@@ -136,18 +94,16 @@ export function lyricGenerationMessages(input: {
   if (input.guidance) sections.push("[本次平台调整要求]\n" + input.guidance);
   if (input.retained && Object.keys(input.retained).length) sections.push("保留以下已校验字段，原样返回并补齐其他字段：" + JSON.stringify(input.retained));
   if (input.feedback) sections.push("本轮更正：" + input.feedback);
-  sections.push('[本次回传格式]\n只输出一个 JSON 对象，在最外层直接填写 "style"，有歌词时直接填写 "lyrics"。按上述创作类型和蓝本规则返回其余必要字段。');
   return [{ role: "system", content: system }, { role: "user", content: sections.join("\n\n") }];
 }
 
 export function inspectLyricGeneration(content: string, expectedKind?: LyricCompositionMode, retained: LyricDraftFields = {}) {
   const failure = (issue: LyricFormatIssue, fields = retained) => ({ ok: false as const, issue, fields });
-  const object = draftObject(content);
+  const object = parseObject(content);
   if (!object) return failure("LYRIC_FORMAT_JSON");
-  const styleText = retained.style ?? draftStyle(object);
-  // Explicit non-vocal modes keep the usable style even if the model supplies unsolicited lyrics.
-  const lyrics = expectedKind === "instrumental" || expectedKind === "inspiration" ? undefined
-    : retained.lyrics ?? draftLyricKeys.map(key => object[key]).find(value => value != null);
+  const styleText = retained.style ?? [object.style, object.styleDescription, object.style_description, object["风格描述"]]
+    .find(value => typeof value === "string" && !!value.trim());
+  const lyrics = retained.lyrics ?? object.lyrics ?? object["歌词"];
   const text = typeof lyrics === "string" ? lyrics.trim() : undefined;
   const hasLyrics = !!text && !/^(?:无歌词|不适用|N\/A)$/iu.test(text);
   const category = (expectedKind === "auto" ? undefined : expectedKind ?? lyricKind.safeParse(object.kind).data) ??
@@ -256,18 +212,15 @@ export function lyricNamingMessages(draft: LyricPipelineDraft, options: {
 export function readLyricNames(content: string): Partial<LyricNamePair> {
   const raw = parseObject(content);
   if (!raw) return {};
+  const candidates = { title: [raw.title, raw["歌名一"], raw["歌名1"]],
+    alternateTitle: [raw.alternateTitle, raw["歌名二"], raw["歌名2"]] };
   const names: Partial<LyricNamePair> = {};
-  const fields = [
-    ["title", "歌名一", "歌名1"],
-    ["alternateTitle", "歌名二", "歌名2"],
-  ] as const;
-  for (const [field, ...aliases] of fields) {
-    for (const key of [field, ...aliases]) {
-      const value = lyricTitleSchema.safeParse(raw[key]);
-      if (value.success && !reservedName.test(value.data.normalize("NFKC"))) {
-        names[field] = value.data;
-        break;
-      }
+  for (const field of ["title", "alternateTitle"] as const) {
+    for (const candidate of candidates[field]) {
+      const value = lyricTitleSchema.safeParse(candidate);
+      if (!value.success || reservedName.test(value.data.normalize("NFKC"))) continue;
+      names[field] = value.data;
+      break;
     }
   }
   return names;

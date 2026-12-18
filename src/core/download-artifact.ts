@@ -42,11 +42,10 @@ export function downloadArtifact(s: Studio, kind: ConfiguredDownloadKind, input:
       if (!result || result.id !== versionId || !exportable || rejectedDuplicate)
         throw Error("LYRIC_DOWNLOAD_CHANGED");
       const filename = safeWorkFilenameStem(result.title) + ".txt";
-      const singerFolder = resolveNamedDownloadFolder(s.repo, job.musicianName, job.templateName);
       return saveConfiguredDownload(s.repo, filename, file => {
         fs.writeFileSync(file, "\uFEFF" + lyricResultText(result), { flag: "wx" });
         return {};
-      }, singerFolder ? [...singerFolder, "作词原稿"] : ["作词原稿"]);
+      }, resolveNamedDownloadFolder(s.repo, job.musicianName, job.templateName));
     }
     case "cover": {
       const selection = coverSelection.parse(input);

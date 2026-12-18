@@ -229,7 +229,7 @@ export async function pruneExpiredAutomationFailures(root: string, now = Date.no
       for (const file of [capture.screenshot, capture.metadata]) {
         if (!file) continue;
         const stat = await regularEvidenceFile(file);
-        if (!stat || (capturedAt ?? stat.mtimeMs) > cutoff) continue;
+        if (!stat || (capturedAt ?? stat.mtimeMs) >= cutoff) continue;
         try {
           await fs.unlink(file);
           report.deleted++;

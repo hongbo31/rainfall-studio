@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import {createOwnedTemporaryDirectory} from '../shared/owned-temp';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DateTime} from 'luxon';
@@ -409,8 +408,7 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
       throw Error('PULE_SAVED_SONG_TITLE_CHANGED');
     return task;
   };
-  const task=verify();
-  const {service,run,item,brief,modelId,receipt,draft,custom,retention,browser,lyricsFormat}=task;
+  const {service,run,item,brief,modelId,receipt,draft,custom,retention,browser}=verify();
   const count=input.songs.filter(Boolean).length;
   if(retention?.kind==='pair'&&count!==2)throw Error('WORKFLOW_TWO_RECORDINGS_REQUIRED');
   if(retention?.kind==='single'&&count!==1)throw Error('WORKFLOW_RECORDING_SELECTION_INVALID');
@@ -424,7 +422,8 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
   assertNewTitle();
   const staging=path.join(s.root,'staging');
   fs.mkdirSync(staging,{recursive:true});
-  let temporary:Awaited<ReturnType<typeof createOwnedTemporaryDirectory>>|undefined;
+  let folder:string|undefined;
+  const files:string[]=[];
   try{
     const audio:Array<{version:'A'|'B';assetId:string;sha256:string;externalId:string;lyrics:string}>=[];
     const suno=browser?.provider==='suno_cn'?readSunoBrowserReceipt(receipt):undefined;
@@ -439,8 +438,8 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
         verify();
         file=checked.file;
       }else{
-        temporary??=await createOwnedTemporaryDirectory(staging,'plan-pule');
-        file=path.join(temporary.directory,role+'.'+extensions[song.mime]);
+        folder??=fs.mkdtempSync(path.join(staging,'plan-pule-'));
+        file=path.join(folder,role+'.'+extensions[song.mime]);files.push(file);
         fs.writeFileSync(file,song.bytes,{flag:'wx'});
       }
       const asset=await s.importFile(file,role,undefined,()=>{verify();});
@@ -454,8 +453,7 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
         prompt:draft?.musicPrompts.yourmusic.positiveStyle??brief.prompt,
         parameters:draft?{...run.snapshot.artistSnapshot?.defaults,genre:draft.style,voice:'instrumental',duration:draft.musicPrompts.yourmusic.durationTarget}:{},
         rights:draft?'音频由谱乐生成，按计划已保存的发行授权设置使用。':'歌词和音乐由谱乐生成，按计划已保存的发行授权设置使用。'};
-      const work=s.saveWork({...fields,...(lyricsFormat&&custom?.lyrics?{lyricsFormat}:{}),
-        ai:custom&&!custom.instrumental&&!run.snapshot.workflow?'assisted':'generated',
+      const work=s.saveWork({...fields,ai:custom&&!custom.instrumental&&!run.snapshot.workflow?'assisted':'generated',
         source:'external',provider:browser?.provider??'yourmusic',providerSongIds:retention?audio.map(version=>version.externalId):receipt!.songIds,
         model:modelId??(browser?.provider==='suno_cn'?'suno_cn_browser':'pule_browser'),
         selectedAudioVariant:selectedVersion},{kind:'generation_input'},{run,item});
@@ -469,7 +467,8 @@ async function saveSong(s:Studio,input:z.infer<typeof planPuleAttempt>&{songs:z.
       return service.record({attemptId:input.attemptId,status:'succeeded',evidenceId:work.id,result:{versions,workId:work.id}});
     });
   }finally{
-    await temporary?.dispose().catch(()=>undefined);
+    for(const file of files)if(fs.existsSync(file))fs.unlinkSync(file);
+    if(folder)fs.rmdirSync(folder);
   }
 }
 

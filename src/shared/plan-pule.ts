@@ -52,7 +52,6 @@ export type PlanPuleReceipt=z.infer<typeof planPuleReceipt>;
 export const planPuleAssetProgress=z.enum([
   'MUSIC_ASSETS_CHECKING','MUSIC_ASSETS_PREPARING_A','MUSIC_ASSETS_PREPARING_B',
   'MUSIC_ASSETS_DOWNLOADING_A','MUSIC_ASSETS_DOWNLOADING_B','MUSIC_ASSETS_ARCHIVING',
-  'MUSIC_ASSETS_SUNO_PROVIDER_COOLDOWN',
 ]);
 export type PlanPuleAssetProgress=z.infer<typeof planPuleAssetProgress>;
 export function readSunoBrowserReceipt(raw: unknown) {

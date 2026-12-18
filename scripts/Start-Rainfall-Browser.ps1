@@ -50,14 +50,6 @@ $env:npm_config_prefer_offline = 'true'
 $env:npm_package_config_node_gyp_devdir = Join-Path $workspace 'cache/node-gyp'
 $env:electron_config_cache = Join-Path $workspace 'cache/electron'
 $env:TEMP = $env:TMP = Join-Path $workspace 'temp'
-$workspaceLease = $null
-$leaseDeadline = [DateTimeOffset]::UtcNow.AddSeconds(45)
-do {
-    $workspaceLease = Open-RainfallBrowserWorkspaceLease -Workspace $workspace
-    if (!$workspaceLease) { Start-Sleep -Milliseconds 500 }
-} while (!$workspaceLease -and [DateTimeOffset]::UtcNow -lt $leaseDeadline)
-if (!$workspaceLease) { throw 'Another Rainfall maintenance or startup operation is using this workspace.' }
-try {
 New-Item -ItemType Directory -Path $dependencies,$env:TEMP -Force | Out-Null
 
 # Hold the dependency lock only while preparing the pinned runtime.
@@ -80,10 +72,6 @@ try {
             & $node 'node_modules/electron/install.js'
             if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $electron)) { throw 'Electron runtime installation failed.' }
             Set-Content -LiteralPath $ready -Value $lockHash -Encoding utf8NoBOM
-            $electronVersion = (Get-Content -LiteralPath (Join-Path $dependencies 'node_modules/electron/package.json') -Raw |
-                ConvertFrom-Json).version
-            try { Sync-RainfallBrowserCacheOwnership -Workspace $workspace -NodeVersion ($version -split '-')[2] -ElectronVersion $electronVersion }
-            catch { Write-Warning "Could not register preview caches: $($_.Exception.Message)" }
         } finally {
             Pop-Location
         }
@@ -91,7 +79,6 @@ try {
 } finally {
     $prepareLock.Dispose()
 }
-(Get-Item -LiteralPath $ready).LastWriteTimeUtc = [datetime]::UtcNow
 
 # Each launch reads a private snapshot so a rebuild cannot change files an active session uses.
 $snapshot = Join-Path $dependencies ('source-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -147,7 +134,7 @@ $buildCacheMarker = Join-Path $buildCache '.build-ready'
 $requiredBuildFiles = @(
     'build/main.cjs','build/preload.cjs','build/core.cjs','build/dot-inbox-host.cjs',
     'build/vault.cjs','build/api-credentials.cjs','build/live-music.cjs','build/quality.cjs',
-    'build/tme-browser.cjs','build/file-retention.cjs','build/ui/index.html'
+    'build/tme-browser.cjs','build/ui/index.html'
 )
 $cacheHit = $false
 if (Test-Path -LiteralPath $buildCacheMarker -PathType Leaf) {
@@ -157,10 +144,7 @@ if (Test-Path -LiteralPath $buildCacheMarker -PathType Leaf) {
         (Test-Path -LiteralPath (Join-Path $buildCache 'build/ui/assets') -PathType Container)
 }
 if ($cacheHit) {
-    try {
-        Copy-Item -LiteralPath (Join-Path $buildCache 'build') -Destination $snapshot -Recurse
-        (Get-Item -LiteralPath $buildCacheMarker).LastWriteTimeUtc = [datetime]::UtcNow
-    }
+    try { Copy-Item -LiteralPath (Join-Path $buildCache 'build') -Destination $snapshot -Recurse }
     catch { $cacheHit = $false; Write-Warning 'The reusable build cache could not be copied; rebuilding this private session.' }
 }
 if ($cacheHit) { Write-Output "RAINFALL_BUILD_CACHE=hit:$buildFingerprint" }
@@ -211,21 +195,6 @@ if (!$cacheHit) {
 } else {
     $env:RAINFALL_SMS_APK_DIR = $originalSmsApkDirectory
 }
-$retentionToolDirectory = Join-Path $workspace 'tools/file-retention'
-Assert-RainfallPhysicalPath $retentionToolDirectory
-New-Item -ItemType Directory -Path $retentionToolDirectory -Force | Out-Null
-$retentionToolTarget = Join-Path $retentionToolDirectory 'current.json'
-Assert-RainfallPhysicalPath $retentionToolTarget
-$retentionToolTemporary = Join-Path $retentionToolDirectory ('.new-' + [guid]::NewGuid().ToString('N'))
-try {
-    $toolHash = (Get-FileHash -LiteralPath (Join-Path $snapshot 'build/file-retention.cjs') -Algorithm SHA256).Hash
-    @{ format = 1; snapshot = $snapshot; sha256 = $toolHash; fingerprint = $buildFingerprint } |
-        ConvertTo-Json -Compress | Set-Content -LiteralPath $retentionToolTemporary -Encoding utf8NoBOM
-    [IO.File]::Move($retentionToolTemporary, $retentionToolTarget, $true)
-} finally {
-    if (Test-Path -LiteralPath $retentionToolTemporary) { Remove-Item -LiteralPath $retentionToolTemporary -Force }
-}
-} finally { $workspaceLease.Dispose() }
 Write-Output "RAINFALL_STAGED_SOURCE=$snapshot"
 if ($BuildOnly) { return }
 
@@ -283,22 +252,17 @@ function Invoke-BrowserRetentionSweep {
         if (Test-Path -LiteralPath $qaBuildRoot -PathType Container) {
             $qaReport = Invoke-RainfallQaArtifactRetention -BuildRoot $qaBuildRoot
             Write-Host "RAINFALL_QA_ARTIFACT_RETENTION $($qaReport | ConvertTo-Json -Compress)"
-            $buildRunReport = Invoke-RainfallBuildRunRetention -BuildRoot $qaBuildRoot
-            Write-Host "RAINFALL_BUILD_RUN_RETENTION $($buildRunReport | ConvertTo-Json -Compress)"
         }
     } catch {
         Write-Warning "Browser artifact retention skipped: $($_.Exception.Message)"
     }
 }
 $retentionDay = Get-RainfallBeijingRetentionDay
-$retentionLastSweep = [DateTimeOffset]::UtcNow
 Invoke-BrowserRetentionSweep
 while (!$process.WaitForExit(30000)) {
     $today = Get-RainfallBeijingRetentionDay
-    $now = [DateTimeOffset]::UtcNow
-    if ($today -ne $retentionDay -or $now -lt $retentionLastSweep -or $now -ge $retentionLastSweep.AddHours(1)) {
+    if ($today -ne $retentionDay) {
         $retentionDay = $today
-        $retentionLastSweep = $now
         Invoke-BrowserRetentionSweep
     }
 }

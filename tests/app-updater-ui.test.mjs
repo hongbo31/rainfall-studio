@@ -49,21 +49,13 @@ test("Configuration Center reports a stalled update and continues observing the 
   await check.click();
   await expect(panel.getByRole("status")).toContainText("正在检查更新");
   status = { ...initial, state: "downloading", pending: true, download: {
-    kind: "delta", receivedBytes: 1_150_000, totalBytes: 2_309_692, bytesPerSecond: 1_150_000, idleSeconds: 0,
+    kind: "full", receivedBytes: 20_480, totalBytes: 102_400, bytesPerSecond: 10_240, idleSeconds: 0,
   } };
   await page.clock.runFor(1500);
-  await expect(panel.getByRole("progressbar", { name: "客户端下载进度" })).toHaveAttribute("value", "1150000");
-  await expect(panel).toContainText("已下载 1.2 MB / 2.3 MB");
-  await expect(panel).toContainText("49.8%");
-  await expect(panel).toContainText("1.2 MB/s");
-  status = { ...status, download: {
-    kind: "full", receivedBytes: 275_000_000, totalBytes: 550_000_000, bytesPerSecond: 10_240_000, idleSeconds: 0,
-  } };
-  await page.clock.runFor(1500);
-  await expect(panel.getByRole("progressbar", { name: "客户端下载进度" })).toHaveAttribute("value", "275000000");
-  await expect(panel).toContainText("已下载 275 MB / 550 MB");
-  await expect(panel).toContainText("50.0%");
-  await expect(panel).toContainText("10.2 MB/s");
+  await expect(panel.getByRole("progressbar", { name: "客户端下载进度" })).toHaveAttribute("value", "20480");
+  await expect(panel).toContainText("20 KB / 100 KB");
+  await expect(panel).toContainText("20.0%");
+  await expect(panel).toContainText("10 KB/s");
   status = { ...status, download: { ...status.download, bytesPerSecond: 0, idleSeconds: 12 } };
   await page.clock.runFor(1500);
   await expect(panel).toContainText("12 秒未收到新数据");

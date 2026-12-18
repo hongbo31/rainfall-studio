@@ -2,7 +2,7 @@ import { tianyinNeedsUpstream } from "../shared/plan-workflow-fields";
 import { randomUUID } from "node:crypto";
 import { CreationTaskDraftSchema } from "../shared/generation-config";
 import { artistProfileSchema, artistSongType, secondSingerSchema } from "../shared/local-artist";
-import { bestLyricVersion, canResumeLyricResponse, lyricFormatDetail, lyricGenerationFormatRetrying, lyricCurrentVersion, lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
+import { bestLyricVersion, canResumeLyricResponse, lyricFormatDetail, lyricCurrentVersion, lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
 import { accountSupportsTarget } from "../shared/platform-accounts";
 import type { MiguCreationSnapshot, MiguTemplate } from "../shared/migu";
 import { publicationWorkflowHandler, workflowNodesCatalog } from "../shared/platform-directory";
@@ -116,17 +116,9 @@ function withWorkflowArtist(repo: Repository, plan: PlanCenterPlan, artist: Row,
   return { ...withArtistSnapshot(plan, { ...artist, defaults, profile, secondSinger, accountLocalArtist: true }),
     songType, outputs: { ...plan.outputs, lyrics: songType === "vocal", ...(downloadTemplate && { cover: true }) },
     workflowSnapshot: { accountName, artist: profile, secondSinger: secondSinger ?? undefined,
-      styleTemplateName: accountArtistStyleName(repo, plan, artist),
       ...(downloadTemplate && { downloadTemplateName: downloadTemplate.name, downloadTemplateRevision: downloadTemplate.revision }),
       template: template ? { id: template.id, name: template.name, revision: template.revision } : null },
   };
-}
-
-function accountArtistStyleName(repo: Repository, plan: PlanCenterPlan, artist: Row) {
-  const platform = plan.workflow?.platform;
-  if (platform === "fanqie")
-    return (artist.promptTemplateId && repo.maybe("promptTemplates", artist.promptTemplateId)?.name) || null;
-  if (platform === "netease") return artist.name;
 }
 
 function withMiguCreation(plan: PlanCenterPlan, accountName: string, miguCreation: MiguCreationSnapshot): PlanCenterPlan {
@@ -208,11 +200,10 @@ export function refreshPlanArtist(repo: Repository, plan: PlanCenterPlan): PlanC
   const promptId = downloadTemplate?.promptTemplateId ?? artist.promptTemplateId;
   const prompt = plan.workflowSnapshot && promptId ? repo.maybe("promptTemplates", promptId) : undefined;
   const promptUnchanged = savedPrompt?.id === prompt?.id && savedPrompt?.revision === prompt?.revision;
-  const styleNameUnchanged = plan.workflowSnapshot?.styleTemplateName === accountArtistStyleName(repo, plan, artist);
   const downloadUnchanged = !downloadTemplate || (downloadTemplate.revision === plan.workflowSnapshot?.downloadTemplateRevision &&
     savedPrompt?.id === downloadTemplate.promptTemplateId &&
     (!workflowPublicationPlatforms(plan.workflow?.graph).includes("migu") || saved?.defaults.coverResolution === downloadTemplate.coverResolution));
-  if (saved && saved.id === artist.id && saved.revision === artist.revision && styleNameUnchanged && downloadUnchanged &&
+  if (saved && saved.id === artist.id && saved.revision === artist.revision && downloadUnchanged &&
       (promptUnchanged || savedPrompt?.id === promptId && !prompt)) return plan;
   if (!plan.workflow) return withArtistSnapshot(plan, { ...artist, accountLocalArtist: true });
   if (!plan.workflowSnapshot || artist.accountId && artist.accountId !== plan.workflow.accountId) return plan;
@@ -472,7 +463,6 @@ export function workflowCreationDraft(run: PlanCenterRun, item: PlanCenterItem, 
 function lyricProgress(job: LyricJob) {
   if (lyricFormatDetail(job.textIssue)) return "LYRIC_FORMAT_RETRYING";
   if (job.titleRepairPending) return "LYRIC_TITLE_REPAIRING";
-  if (job.reason === lyricGenerationFormatRetrying) return lyricGenerationFormatRetrying;
   if (job.phase === "score") return "LYRIC_OPTIMIZING_AND_SCORING";
   if (job.phase === "title") return "LYRIC_GENERATING_TITLES";
   return "LYRIC_CREATING_DRAFT";

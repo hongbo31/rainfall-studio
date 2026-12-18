@@ -205,7 +205,7 @@ export function workflowLyricComposition(songType?: SongType, workflow?: {
   const music = workflowBrowserMusic(workflow);
   if (music?.creationMode === "text") {
     const { title, alternateTitle, style, inspiration } = music.inputs;
-    if (![title, alternateTitle, style ?? inspiration].some(workflowSourceIsLyrics)) return "inspiration";
+    if (![title, alternateTitle, style, inspiration].some(workflowSourceIsLyrics)) return "inspiration";
   }
   return "vocal";
 }

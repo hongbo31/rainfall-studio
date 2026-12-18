@@ -389,21 +389,19 @@ test("platform cards open their configured pages and execute through the matchin
   assert.match(labels[lyricsIndex + 3], /任务中心$/);
   const platforms = page.getByRole("region", { name: "发布平台", exact: true });
   await expect(platforms.getByRole("heading", { level: 3 })).toHaveText([
-    "网易云音乐", "汽水音乐", "QQ 音乐", "酷狗音乐", "抖音视频", "番茄音乐", "咪咕音乐",
+    "网易云音乐", "汽水音乐", "QQ 音乐", "酷狗音乐", "抖音视频", "番茄音乐",
   ]);
   await expect(platforms.getByText("支持工作流发布", { exact: true })).toHaveCount(3);
   await expect(platforms.getByText("暂不支持工作流发布", { exact: true })).toHaveCount(2);
   await expect(platforms.getByRole("article", { name: "汽水音乐", exact: true })
     .getByText("支持计划工作流发布", { exact: true })).toBeVisible();
-  await expect(platforms.getByRole("article", { name: "咪咕音乐", exact: true })
-    .getByText("支持目录发布", { exact: true })).toBeVisible();
   const qq = platforms.getByRole("article", { name: "QQ 音乐", exact: true });
   const openPage = card => card.getByRole("button", { name: /^打开 .* 页面$/u });
   const execute = card => card.getByRole("button", { name: "执行", exact: true });
   const allCards = page.locator(".platform-management-grid > article").filter({
     has: page.getByRole("button", { name: "执行", exact: true }),
   });
-  await expect(allCards).toHaveCount(16);
+  await expect(allCards).toHaveCount(15);
   for (const card of await allCards.all()) {
     const header = card.locator(":scope > .platform-management-card-header");
     await expect(openPage(header)).toBeVisible();
@@ -437,7 +435,7 @@ test("platform cards open their configured pages and execute through the matchin
   await openPage(platforms.getByRole("article", { name: "网易云音乐", exact: true })).click();
   await expect.poll(() => opened).toEqual(["netease"]);
 
-  await expect(platforms.getByRole("button", { name: "执行", exact: true })).toHaveCount(7);
+  await expect(platforms.getByRole("button", { name: "执行", exact: true })).toHaveCount(6);
   const openDebug = async title => {
     await platforms.getByRole("article", { name: title, exact: true }).getByRole("button", { name: "执行", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: title + (title === "番茄音乐" ? " · 目录上传" : " · 自动化调试") });

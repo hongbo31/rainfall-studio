@@ -7,48 +7,13 @@ import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
-const { outputFiles } = await build({ stdin: { contents: 'export { QishuiStudio } from "./src/main/qishui-studio"; export { openQishuiAiSongEditor } from "./src/main/qishui-ai-song-page";',
+const { outputFiles } = await build({ stdin: { contents: 'export { QishuiStudio } from "./src/main/qishui-studio";',
   resolveDir: process.cwd() }, bundle: true, write: false, platform: "node", format: "esm" });
-const { QishuiStudio, openQishuiAiSongEditor } = await import("data:text/javascript;base64," +
+const { QishuiStudio } = await import("data:text/javascript;base64," +
   Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const fixtureConversationPath = "/studio/agent?enter_from=astra_home_page_new&session_id=fixture-session";
 const fixtureConversationUrl = "https://music.douyin.com" + fixtureConversationPath;
-
-test("AI 写歌详情缺少编辑器时从当前同名候选的卡片菜单打开", async t => {
-  const browser = await launchHeadlessChromium(chromium);
-  t.after(() => browser.close());
-  const page = await browser.newPage();
-  await page.setContent(`
-    <div class="assistantMessageRow-test" data-agent-message-id="generated-pair">
-      <div class="songCard-test songCompletedCard-test" aria-label="同名测试曲"><span class="duration-test">3:10</span>
-        <button aria-label="更多操作" onclick="openMenu('first')">更多</button></div>
-      <div class="songCard-test songCompletedCard-test" aria-label="同名测试曲"><span class="duration-test">3:47</span>
-        <button aria-label="更多操作" onclick="openMenu('second')">更多</button></div>
-    </div>
-    <section data-testid="agent-song-workspace-body"><div class="songTitle-test">同名测试曲</div><div class="sourceMeta-test">3:10</div></section>
-    <footer data-testid="agent-song-workspace-footer"><button>发行全曲</button></footer>
-    <script>
-      function openMenu(candidate) {
-        const item = document.createElement('button');
-        item.setAttribute('role', 'menuitem');
-        item.textContent = '编辑器';
-        item.onclick = () => {
-          document.body.dataset.editor = candidate;
-          item.remove();
-          document.body.insertAdjacentHTML('beforeend', '<div data-testid="track-header"><span>同名测试曲</span></div>' +
-            '<div data-testid="track-volume-slider" style="height:12px"></div>');
-        };
-        document.body.append(item);
-      }
-    </script>`);
-  const candidate = { messageId: "generated-pair", ordinal: 1, title: "同名测试曲", duration: "3:47" };
-  const open = () => openQishuiAiSongEditor(page, candidate, () => {}, true, 300);
-  await assert.rejects(open(), { message: "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED" });
-  await page.locator(".sourceMeta-test").evaluate(element => { element.textContent = "3:47"; });
-  await open();
-  assert.equal(await page.evaluate(() => document.body.dataset.editor), "second");
-});
 
 for (const [scenario, reason, expectedState] of [
   ["quota", "QISHUI_AI_CONVERSATION_QUOTA_REACHED", "failed"],
@@ -128,14 +93,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
           const footer = document.createElement('footer');
           footer.dataset.testid = 'agent-song-workspace-footer';
           footer.innerHTML = '<button>编辑器</button><button>发行全曲</button>';
-          const overlay = list && index === 1 ? document.createElement('div') : null;
-          if (overlay) {
-            footer.style.cssText = 'position:fixed;right:24px;bottom:24px';
-            overlay.style.cssText = 'position:fixed;right:16px;bottom:16px;width:220px;height:54px;z-index:8';
-            document.body.append(overlay);
-          }
           footer.querySelector('button').onclick = () => {
-            overlay?.remove();
             if (!list || index === 0) return openEditor();
             setTimeout(() => {
               const dialog = document.createElement('div');
@@ -178,11 +136,10 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
         function openEditor() {
           document.body.dataset.editors = String(Number(document.body.dataset.editors || 0) + 1);
           document.querySelector('[role="menuitem"]')?.remove();
-          document.querySelectorAll('[data-testid="track-volume-slider"], [data-testid="track-header"], [data-tracks-container], .editor-publish')
+          document.querySelectorAll('[data-testid="track-volume-slider"], [data-testid="track-header"], canvas, .editor-publish')
             .forEach(node => node.remove());
           const header = document.createElement('div');
           header.dataset.testid = 'track-header';
-          header.dataset.trackId = 'source-' + index;
           const trackTitle = document.createElement('span');
           trackTitle.textContent = index ? '生成乙' : '生成甲';
           header.append(trackTitle);
@@ -190,28 +147,10 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
           const slider = document.createElement('div');
           slider.dataset.testid = 'track-volume-slider';
           slider.style.height = '12px';
-          header.append(slider);
-          const timeline = document.createElement('div');
-          timeline.dataset.tracksContainer = 'true';
-          const track = document.createElement('div');
-          track.dataset.trackId = header.dataset.trackId;
-          const clip = document.createElement('div');
-          clip.dataset.clipId = 'clip-' + index;
-          track.append(clip);
-          timeline.append(track);
-          document.body.append(timeline);
+          document.body.append(slider);
           const canvas = document.createElement('canvas');
           canvas.width = 100;
           canvas.height = 100;
-          canvas.className = 'waveformCanvas-test';
-          const finishSplit = () => {
-            for (let count = 0; count < 2; count++) {
-              const stem = document.createElement('div');
-              stem.dataset.testid = 'track-volume-slider';
-              stem.style.height = '12px';
-              document.body.append(stem);
-            }
-          };
           canvas.oncontextmenu = event => {
             event.preventDefault();
             const split = document.createElement('div');
@@ -222,22 +161,20 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
               two.setAttribute('role', 'menuitem');
               two.textContent = '2轨 (人声 + 伴奏)';
               two.onclick = () => {
+                for (let count = 0; count < 2; count++) {
+                  const stem = document.createElement('div');
+                  stem.dataset.testid = 'track-volume-slider';
+                  stem.style.height = '12px';
+                  document.body.append(stem);
+                }
                 split.remove();
                 two.remove();
-                if (window.virtualizedConversation && index === 0) {
-                  clip.innerHTML = '<button><span>重试</span></button>';
-                  clip.querySelector('button').onclick = () => {
-                    retriedFixtureSplit(trackTitle.textContent);
-                    clip.textContent = '分离中';
-                    setTimeout(finishSplit, 100);
-                  };
-                } else finishSplit();
               };
               document.body.append(two);
             };
             document.body.append(split);
           };
-          clip.append(canvas);
+          document.body.append(canvas);
           const publish = document.createElement('button');
           publish.className = 'editor-publish';
           publish.textContent = '发布';
@@ -337,18 +274,13 @@ const projects = `<meta charset="utf-8"><span onclick="openProjects()">工程文
     const list = document.querySelector('#projects');
     list.setAttribute('aria-busy', 'true');
     setTimeout(() => {
-      const items = [['新项目', 'old'], ['已命名工程', 'named'], ['未命名工程', 'current']];
+      const items = [['新项目', 'old'], ['保留的工程', 'keep'], ['新项目', 'current']];
       if (window.fixtureUnidentifiedProject) items.push(['新项目', 'unknown']);
       for (const [name, id] of items) {
         const card = document.createElement('article');
-        if (name === '未命名工程') {
-          card.innerHTML = '<div data-project-id="' + id + '"><div><div><div><div>' + name +
-            '</div></div></div></div><div aria-label="更多操作">更多</div></div>';
-        } else {
-          card.setAttribute('aria-label', name);
-          if (id !== 'unknown') card.dataset.projectId = id;
-          card.innerHTML = '<div></div><div></div><div><div aria-label="更多操作">更多</div></div>';
-        }
+        card.setAttribute('aria-label', name);
+        if (id !== 'unknown') card.dataset.projectId = id;
+        card.innerHTML = '<div></div><div></div><div><div aria-label="更多操作">更多</div></div>';
         card.querySelector('[aria-label="更多操作"]').onclick = () => {
           const menu = document.createElement('div');
           menu.innerHTML = '<span>删除</span>';
@@ -357,8 +289,7 @@ const projects = `<meta charset="utf-8"><span onclick="openProjects()">工程文
             setTimeout(() => {
               const dialog = document.createElement('div');
               dialog.setAttribute('role', 'dialog');
-              const action = name === '未命名工程' ? '删除' : '确定';
-              dialog.innerHTML = '<p>确定删除工程吗？</p><button><span>' + action + '</span></button>';
+              dialog.innerHTML = '<p>确定删除工程吗？</p><button><span>确定</span></button>';
               dialog.querySelector('button').onclick = async () => {
                 await deletedProject(id);
                 dialog.remove();
@@ -481,8 +412,6 @@ for (const [scenario, title] of [
     `<div data-field="songs.0.lyricText"><textarea>${polishedLyrics}</textarea></div>` : releaseForm;
   let projectsTabOpenedAt;
   let historyRestored = 0;
-  const splitRetries = [];
-  await page.exposeFunction("retriedFixtureSplit", title => { splitRetries.push(title); });
   await context.exposeFunction("openedFixtureProjects", () => { projectsTabOpenedAt = performance.now(); });
   await page.exposeFunction("openedFixtureSong", title => { openedSongs.push(title); });
   await page.exposeFunction("savedFixtureEditor", title => { savedEditors.push(title); });
@@ -579,7 +508,6 @@ for (const [scenario, title] of [
   if (scenario === "download") {
     assert.deepEqual(archived.map(item => item.lyrics), ["甲歌独立歌词", "乙歌独立歌词"]);
     assert.deepEqual(openedSongs, ["生成甲", "生成乙"]);
-    assert.deepEqual(splitRetries, ["生成甲"]);
     assert.deepEqual(savedEditors, ["生成乙"]);
     assert.equal(historyRestored, 1);
   } else {
@@ -627,7 +555,7 @@ for (const [scenario, title] of [
       await studio.closePlanPages(plan.runId);
       assert.equal(page.isClosed(), true);
       assert.equal(otherTab.isClosed(), false);
-      assert.deepEqual(deleted, ["old", "named", "current"]);
+      assert.deepEqual(deleted, ["old", "current"]);
       assert.equal(sends, 1);
       return;
     }
@@ -653,7 +581,7 @@ for (const [scenario, title] of [
       assert.equal(sends, 1);
     }
   }
-  const expectedDeleted = scenario === "instrumental-empty" ? [] : scenario === "publish" ? ["named", "current"] : ["old", "named", "current"];
+  const expectedDeleted = scenario === "instrumental-empty" ? [] : scenario === "publish" ? ["current"] : ["old", "current"];
   assert.deepEqual(deleted, expectedDeleted);
   if (scenario === "instrumental-empty") {
     assert.ok(projectsTabOpenedAt !== undefined && performance.now() - projectsTabOpenedAt >= 4_000);

@@ -133,7 +133,7 @@ export function pruneFanqieTraceFile(file:string,cutoff:number):Promise<boolean>
       try{
         const row=JSON.parse(line) as {at?:unknown};
         const at=typeof row.at==='string'?Date.parse(row.at):NaN;
-        if(Number.isFinite(at)&&at>cutoff)retained.push(line);
+        if(Number.isFinite(at)&&at>=cutoff)retained.push(line);
       }catch{/* Drop malformed rows because their age cannot be established. */}
       if(index>0&&index%512===0)await new Promise<void>(resolve=>setImmediate(resolve));
     }

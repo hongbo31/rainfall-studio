@@ -8,7 +8,7 @@ import { isQishuiStudioPage, markQishuiStudioPage } from "./qishui-browser-windo
 import { dismissPuleStartupPopups, inspectPuleSession, refreshPulePageForExitPrompt, waitForPulePageLoad } from "./pule-session";
 import { puleCreateUrl, puleLoginUrl, puleOrigin, type PuleSessionState } from "../shared/pule-browser";
 import {QishuiAiPublishUrlSchema,QishuiStudioJumpUrlSchema,qishuiCreateUrl,qishuiOrigin,qishuiPublishUrl} from '../shared/qishui';
-import { platformAccountLoginUrl, platformPageUrls, sunoCnOrigin } from "../shared/platform-directory";
+import { platformAccountLoginUrl, sunoCnOrigin } from "../shared/platform-directory";
 import {
   PlatformAccountIdSchema,
   AccountWorkWindowSchema,
@@ -73,7 +73,7 @@ export async function launchAccountBrowser(profile: string, provider?: PlatformA
   return context;
 }
 
-type LaunchAccountTaskWindow = (provider: Parameters<LaunchTaskMusicWindow>[0] | "migu" | "doubao_web" | "netease_tianyin", state?: BrowserLoginState,
+type LaunchAccountTaskWindow = (provider: Parameters<LaunchTaskMusicWindow>[0] | "migu" | "doubao_web", state?: BrowserLoginState,
   headless?: boolean) => ReturnType<LaunchTaskMusicWindow>;
 
 const launchTaskMusicWindow: LaunchAccountTaskWindow = async (provider, storageState, headless = false) => {
@@ -392,47 +392,24 @@ export class PlatformBrowserSessions {
   }
 
   async withTianyinPage<T>(account: Pick<PlatformAccount, "id" | "provider">, guard: () => void,
-    action: (page: Page) => Promise<T>, options?: { closeAfterSuccess?: boolean; windowMode?: AutomationBrowserMode }) {
+    action: (page: Page) => Promise<T>, options?: { closeAfterSuccess?: boolean }) {
     const accountId = account.id;
     guard();
     if (account.provider !== "netease_tianyin" && account.provider !== "netease") throw Error("TIANYIN_ACCOUNT_REQUIRED");
     if (this.tianyinTasks.has(accountId)) throw Error("TIANYIN_ACCOUNT_BUSY");
-    const headless = (options?.windowMode ?? this.automationMode() ?? defaultAutomationBrowserMode) === "background";
-    const legacy = account.provider === "netease";
-    const existing = this.contexts.get(accountId);
-    const temporaryLegacyProfile = legacy && !existing && headless;
     this.tianyinTasks.add(accountId);
-    let context: BrowserContext | undefined;
-    let isolated: Awaited<ReturnType<LaunchAccountTaskWindow>> | undefined;
     try {
-      if (existing && this.contextHeadless.get(accountId) !== headless) {
-        if (legacy) {
-          // The same legacy account may have a NetEase publishing tab in use.
-          const source = await existing;
-          const origin = new URL(platformPageUrls.netease_tianyin).origin;
-          const state = await source.storageState({ indexedDB: true });
-          const cookies = await source.cookies(origin);
-          guard();
-          isolated = await this.launchTask("netease_tianyin", {
-            cookies, origins: state.origins.filter(entry => entry.origin === origin),
-          }, headless);
-        } else {
-          await (await existing).close();
-          guard();
-        }
-      }
-      context = isolated?.context ?? await this.openContext(accountId, account.provider, headless);
+      const context = await this.openContext(accountId, account.provider);
       guard();
       const current = this.tianyinPages.get(context);
       const page = current && !current.isClosed() ? current :
         context.pages().find(tab => !tab.isClosed() && tab.url() === "about:blank") ?? await context.newPage();
       this.tianyinPages.set(context, page);
-      if (!headless) await showBrowserPage(page).catch(() => undefined);
       guard();
       const result = await action(page);
       guard();
-      if (options?.closeAfterSuccess && !isolated && !temporaryLegacyProfile) {
-        const shared = legacy && context.pages().some(tab =>
+      if (options?.closeAfterSuccess) {
+        const shared = account.provider === "netease" && context.pages().some(tab =>
           tab !== page && !tab.isClosed() && tab.url() !== "about:blank");
         if (!shared) await context.close().catch(() => undefined);
         if (!page.isClosed()) await page.close().catch(() => undefined);
@@ -440,8 +417,6 @@ export class PlatformBrowserSessions {
       }
       return result;
     } finally {
-      if (isolated) await isolated.close().catch(() => undefined);
-      else if (temporaryLegacyProfile) await context?.close().catch(() => undefined);
       this.tianyinTasks.delete(accountId);
     }
   }
@@ -791,7 +766,6 @@ export class PlatformBrowserSessions {
       };
     }
     if (this.contextHeadless.get(account.id)) {
-      if (account.provider === "netease" && this.tianyinTasks.has(account.id)) throw Error("TIANYIN_ACCOUNT_BUSY");
       if (account.provider === "suno_cn") throw Error("SUNO_CN_BROWSER_MODE_CONFLICT");
       if (account.provider === "yourmusic") throw Error("PULE_BROWSER_MODE_CONFLICT");
       if (account.provider === "migu") throw Error("MIGU_RUN_BUSY");

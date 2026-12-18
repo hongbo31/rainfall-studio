@@ -1,11 +1,11 @@
 # 谱乐 AI 真实生成与双 WAV 下载验证
 
-2026-12-18 01:47 至 01:55，使用计划「谱乐 AI 国风计划」绑定的真实 DeepSeek 和谱乐账号，在隔离库后台执行一次。验收范围为作词、谱乐生成和双曲下载。生产计划与账号原始文件用于只读取得当前配置和浏览器资料。运行记录和文件输出保存在隔离验收目录。
+2026-12-18 01:47 至 01:55，使用计划「谱乐AI_国风技法随机结构」绑定的真实 DeepSeek 和谱乐账号，在隔离库后台执行一次。运行 ID 为 `84a507a6-5a81-4ce8-abf2-cd0aaba227ae`，范围为作词、谱乐生成和双曲下载。生产计划与账号原始文件用于只读取得当前配置和浏览器资料。运行记录和文件输出保存在隔离验收目录。
 
 ## 结果
 
 - DeepSeek 正常完成作词、评分和取名。谱乐在 01:48:03 记录唯一一次生成派发，01:49:22 确认两个独立的曲目 ID。
-- 两首官网下载、导入及归档已通过。A 版《A 版》为 390.6935 秒、75,013,326 字节，B 版《B 版》为 356.3335 秒、68,416,206 字节。两份为 48 kHz 双声道 PCM WAV，全量解码通过，归档文件 SHA-256 与库内音频版本相符。
+- 两首官网下载、导入及归档已通过。A 版《石桥东》为 390.6935 秒、75,013,326 字节，B 版《旧信封缄》为 356.3335 秒、68,416,206 字节。两份为 48 kHz 双声道 PCM WAV，全量解码通过，归档文件 SHA-256 与库内音频版本相符。
 - 整轮计划停在「待封面」，本轮验收到音乐资产成功为止。
 
 ## 异常与恢复
@@ -17,8 +17,8 @@
 
 ## 验收证据
 
-- 执行记录（本地验收资料）
-- A 版页面元素（本地验收资料）
-- B 版页面元素（本地验收资料）
-- A 版 WAV（本地验收资料）
-- B 版 WAV（本地验收资料）
+- [执行记录](E:/WYX/wyx/rainfall-studio-build/pule-live-plan-4n6hAq/report.json)
+- [A 版页面元素](E:/WYX/wyx/rainfall-studio-build/pule-live-plan-4n6hAq/download-probe-moMWKg/page-elements.json)
+- [B 版页面元素](E:/WYX/wyx/rainfall-studio-build/pule-live-plan-4n6hAq/download-probe-L020xy/page-elements.json)
+- [石桥东 WAV](E:/WYX/wyx/rainfall-studio-build/pule-live-plan-4n6hAq/downloads/番茄音乐/素素/锤七叶/石桥东.wav)
+- [旧信封缄 WAV](E:/WYX/wyx/rainfall-studio-build/pule-live-plan-4n6hAq/downloads/番茄音乐/素素/锤七夜/旧信封缄.wav)
