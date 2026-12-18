@@ -472,6 +472,10 @@ export const qishuiStudioCreationErrors = {
   QISHUI_AI_SPLIT_RETRY_UNAVAILABLE: "本次源轨显示重试，点击未完成。请查看原工程。",
   QISHUI_AI_SPLIT_RETRY_UNCONFIRMED: "本次源轨已尝试重试，官网尚未确认结果。请查看原工程。",
   QISHUI_AI_SPLIT_RETRY_EXHAUSTED: "本次源轨的分轨在三次重试后仍显示失败。请查看原工程。",
+  QISHUI_AI_DRAFT_UNVERIFIED: "未能核对输入框中的本轮创作文案。",
+  QISHUI_AI_SEND_UNAVAILABLE: "创作文案已填写，发送按钮暂不可点击。",
+  QISHUI_AI_SEND_DRAFT_RETAINED: "已尝试发送，文案仍在输入框，官网未返回新对话或回复。请先核对对话记录。",
+  QISHUI_AI_SEND_RECEIPT_UNKNOWN: "未收到本轮发送回执。请先核对官网对话记录。",
   QISHUI_AI_SONG_PAIR_TIMEOUT: "已等待 AI 写歌 10 分钟，仍未确认两首歌曲生成完成。请在汽水官网核对本次对话。",
   QISHUI_AI_CONVERSATION_CONFIRMATION_EXHAUSTED: "已在本次对话自动回复 4 次，官网仍要求确认。请打开原对话查看。",
   QISHUI_AI_REPLY_ACTION_UNAVAILABLE: "AI 回复后的操作按钮一直未就绪。请打开本次对话核对。",
@@ -491,6 +495,7 @@ export const qishuiStudioCreationErrors = {
 export const qishuiStudioStepLabels: Record<string, string> = {
   "ai-preparing": "正在配置 AI 写歌模型和素材",
   "ai-conversation-ready": "两首歌已生成，汽水对话地址已准备好",
+  "ai-awaiting-send": "正在等待汽水确认收到创作文案",
   "ai-generating": "AI 正在创作并生成两首歌曲（最多等待 10 分钟）",
   "ai-locating-release-song": "歌曲已生成，正在核对本轮候选（最多 30 秒）",
   "ai-waiting-release-detail": "正在确认本首歌曲详情和底部「发行全曲」",

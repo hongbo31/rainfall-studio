@@ -48,6 +48,7 @@ const lyricsCards = "[class*='lyricsCard-']";
 const aiReplyStreaming = '[aria-busy="true"], [data-streaming="true"], [data-testid="agent-reply-loading"], .semi-spin-spinning';
 const aiReplyStableMs = 1_200;
 const generationTimeout = 10 * 60_000;
+const aiPromptReceiptTimeout = 25_000;
 const songRetryControlTimeout = 10_000;
 const editorTimeout = 5 * 60_000;
 const editorControlTimeout = 30_000;
@@ -449,18 +450,46 @@ function aiSongInstrumental(input: AiInput) {
   return "songType" in input && input.songType === "instrumental";
 }
 
+const aiComposer = (page: Page) => page.getByTestId("agent-composer-editor");
+const composerTextKey = (text: string) => text.replace(/\s+/gu, " ").trim();
+const aiConversationId = (url: URL) => url.searchParams.get("session_id") ||
+  /^\/studio\/agent\/([^/]+)\/?$/u.exec(url.pathname)?.[1] || null;
+
 async function sendAiComposerText(page: Page, text: string, guard: Guard, dispatched?: Guard | (() => Promise<void>)) {
   const loginError = dispatched ? "QISHUI_STUDIO_LOGIN_REQUIRED" : aiSongLoginExpired;
   await waitForQishuiLoginRecovery(page, guard, loginError);
-  const editor = await uniqueVisible(page, page.getByTestId("agent-composer-editor"), "QISHUI_AI_COMPOSER_UNAVAILABLE");
+  const editor = await uniqueVisible(page, aiComposer(page), "QISHUI_AI_COMPOSER_UNAVAILABLE");
+  const startingUrl = page.url();
   guard();
-  await editor.fill(text);
+  const expected = composerTextKey(text);
+  const readDraft = async () => await editor.count() === 1 && composerTextKey(await editor.innerText({ timeout: 1_000 })) === expected;
+  await traceBrowserOperation("fill", "ai-fill-composer", "current-ai-composer", 10_000, async () => {
+    await editor.fill(text, { timeout: 10_000 });
+    await waitUntil(guard, readDraft, 2_000, "QISHUI_AI_DRAFT_UNVERIFIED");
+  });
   const send = await uniqueVisible(page, page.getByRole("button", { name: "发送", exact: true }), "QISHUI_AI_SEND_UNAVAILABLE");
   await waitUntil(guard, () => send.isEnabled(), 10_000, "QISHUI_AI_SEND_UNAVAILABLE");
   await waitForQishuiLoginRecovery(page, guard, loginError);
+  await traceBrowserOperation("wait", "ai-wait-send-button", "current-send-button", 10_000, async () => {
+    try { await send.click({ trial: true, timeout: 10_000 }); }
+    catch (error) {
+      guard();
+      if (error instanceof Error && error.name === "TimeoutError") throw Error("QISHUI_AI_SEND_UNAVAILABLE", { cause: error });
+      throw error;
+    }
+    if (!await readDraft()) throw Error("QISHUI_AI_DRAFT_UNVERIFIED");
+  });
   await dispatched?.();
   guard();
-  await send.click({ timeout: 10_000 });
+  if (page.url() !== startingUrl || !await readDraft()) throw Error("QISHUI_AI_DRAFT_UNVERIFIED");
+  await traceBrowserOperation("click", "ai-send-prompt", "current-send-button", 10_000, async () => {
+    try { await send.click({ timeout: 10_000 }); }
+    catch (error) {
+      guard();
+      if (error instanceof Error && error.name === "TimeoutError") throw Error("QISHUI_AI_SEND_RECEIPT_UNKNOWN", { cause: error });
+      throw error;
+    }
+  });
 }
 
 export async function sendQishuiAiSongPrompt(page: Page, input: AiInput, guard: Guard,
@@ -574,20 +603,24 @@ function aiSongReply(text: string, instrumental: boolean, lyricsReady: boolean) 
 }
 
 export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<string>, check: Guard,
-  { instrumental = false, suppliedLyrics = false, onConversation, existingNotices }: {
+  { instrumental = false, suppliedLyrics = false, onConversation, existingNotices, submission }: {
     instrumental?: boolean; suppliedLyrics?: boolean; onConversation?: (url: string) => void;
     existingNotices?: readonly ElementHandle<Node>[];
+    submission?: { startingSession: string | null; onAccepted?: () => void };
   } = {}):
   Promise<[QishuiAiSongCandidate, QishuiAiSongCandidate]> {
-  const deadline = Date.now() + generationTimeout;
+  const startedAt = Date.now();
+  let deadline = startedAt + generationTimeout;
+  let awaitingReceipt = Boolean(submission);
   let sessionId: string | null = null;
   let savedConversation = false;
   const guard = () => {
     check();
     if (page.isClosed()) throw Error("QISHUI_AI_CONVERSATION_PAGE_CLOSED");
     const url = new URL(page.url());
-    const current = url.searchParams.get("session_id") || /^\/studio\/agent\/([^/]+)\/?$/u.exec(url.pathname)?.[1] || null;
+    const current = aiConversationId(url);
     if (!aiStudioRoute(url) || sessionId && sessionId !== current) throw Error("QISHUI_AI_CONVERSATION_CHANGED");
+    if (awaitingReceipt) return;
     if (!savedConversation && current && url.searchParams.get("locate_type") !== "music_project" &&
         QishuiAiConversationUrlSchema.safeParse(url.href).success) {
       onConversation?.(url.href);
@@ -595,6 +628,7 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
     }
     sessionId ??= current;
   };
+  const visibleComposer = aiComposer(page).filter({ visible: true });
   let refreshCount = 0;
   let refreshPending: { ids: readonly string[]; ordinal: number; existingReplies: ReadonlySet<string> } | undefined;
   let refreshWaiting: { ids: readonly string[]; ordinal: number; since: number } | undefined;
@@ -639,6 +673,29 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
       oldNotices = undefined;
       return readNotices();
     });
+    if (awaitingReceipt) {
+      const url = new URL(page.url());
+      const observedSession = aiConversationId(url);
+      const openedNewConversation = observedSession && observedSession !== submission?.startingSession &&
+        url.searchParams.get("locate_type") !== "music_project" && QishuiAiConversationUrlSchema.safeParse(url.href).success;
+      const drafts = openedNewConversation ? await visibleComposer.allTextContents() : undefined;
+      const composerCleared = drafts?.length === 1 && !composerTextKey(drafts[0] ?? "");
+      if (current.length || openedNewConversation && composerCleared) {
+        awaitingReceipt = false;
+        guard();
+        deadline = Date.now() + generationTimeout;
+        await recordBrowserStep("wait", "ok", "ai-confirm-send-receipt", {
+          target: current.length ? "new-assistant-reply" : "new-conversation-and-cleared-composer", elapsedMs: Date.now() - startedAt });
+        submission?.onAccepted?.();
+      } else if (!newNotices.length && Date.now() - startedAt >= aiPromptReceiptTimeout) {
+        const currentDrafts = drafts ?? await visibleComposer.allTextContents();
+        const code = currentDrafts.length === 1 && composerTextKey(currentDrafts[0] ?? "")
+          ? "QISHUI_AI_SEND_DRAFT_RETAINED" : "QISHUI_AI_SEND_RECEIPT_UNKNOWN";
+        await recordBrowserStep("wait", "error", "ai-confirm-send-receipt", {
+          target: "new-conversation-or-reply", timeoutMs: aiPromptReceiptTimeout, elapsedMs: Date.now() - startedAt, code });
+        throw Error(code);
+      }
+    }
     const currentText = !replying ? latest?.text ?? "" : "";
     const rejectedDescription = [currentText, ...newNotices].some(text => unsupportedSongDescription.test(text));
     const rejected = newNotices.length > 0 || rejectedSongReply.test(currentText);
@@ -792,7 +849,8 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
 
 export async function generateQishuiAiSongs(page: Page, input: AiInput, guard: Guard,
   dispatched: () => void | Promise<void>, onConversation?: (url: string) => void,
-  onModelFallback?: () => void): Promise<[QishuiAiSongCandidate, QishuiAiSongCandidate]> {
+  onModelFallback?: () => void, onAccepted?: () => void): Promise<[QishuiAiSongCandidate, QishuiAiSongCandidate]> {
+  const startingSession = aiConversationId(new URL(page.url()));
   const existingNotices = await qishuiGenerationFailureNotices(page).elementHandles();
   try {
     const baseline = await sendQishuiAiSongPrompt(page, input, guard, dispatched, onModelFallback);
@@ -801,6 +859,7 @@ export async function generateQishuiAiSongs(page: Page, input: AiInput, guard: G
     return await traceBrowserOperation("wait", "ai-wait-song-pair", "current-song-reply", generationTimeout,
       () => waitForQishuiAiSongPair(page, baseline, guard, {
         instrumental: aiSongInstrumental(input), suppliedLyrics, onConversation, existingNotices,
+        submission: { startingSession, onAccepted },
       }));
   } finally {
     await Promise.allSettled(existingNotices.map(notice => notice.dispose()));

@@ -95,6 +95,7 @@ export default function Overview() {
           </strong>
           <span>
             {summary.audioA} 首已有音频
+            <HelpNote label="本地音频保留期">计划生成音频在作品库内保留 7 天。</HelpNote>
           </span>
         </div>
         <div>

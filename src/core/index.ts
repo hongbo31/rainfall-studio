@@ -68,6 +68,7 @@ import {executePlanMaterialFileAction,isPlanMaterialFileAction} from './plan-cen
 import {selectWorkAsset} from './work-asset-selection';
 import {importManagedFile,isManagedImportRole} from './managed-asset-import';
 import {createMediaAssetLookup} from './media-asset-lookup';
+import {cleanupLocalSongAudio} from './local-audio-retention';
 import {isLyricFileMethod} from './lyrics';
 import {executeTmeAiSubmission,executeTmeSubmissionFileAction,inspectTmeAiSubmissionWorkAsync,isTmeSubmissionFileAction} from './tme-ai-submission-integration';
 import {createAccountIdentityBridge} from './account-identity-channel';
@@ -558,6 +559,11 @@ if (!startFanqieDownloadWorker() && port) {
         missingAudio: p.missingAudio,
         sourceHash: p.sourceHash,
       };
+    }
+    if (method === "internal.localAudio.retention") {
+      if (pendingWorkspaceRestore || pendingManagedImports.size || pendingConfiguredExports.size)
+        return { deferred: true };
+      return cleanupLocalSongAudio(studio);
     }
     if (method === "internal.close") {
       fanqieScanner.close();

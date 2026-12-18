@@ -417,12 +417,12 @@ export class QishuiStudio {
       await this.waitForGenerationTurn(task, "ai");
       await this.dispatch(task, "generating");
       task.dispatched = true;
-      this.progress(task, "ai-generating");
+      this.progress(task, "ai-awaiting-send");
     }, conversationUrl => {
       task.view = { ...task.view, conversationUrl };
     }, () => {
       task.view = { ...task.view, warnings: [...(task.view.warnings ?? []), "QISHUI_AI_MODEL_FALLBACK_AUTO"] };
-    });
+    }, () => this.progress(task, "ai-generating"));
     task.generationMode = undefined;
     if (input.publication.platform === "qishui") {
       const candidate = this.aiCheckpointCandidate(candidates[0]);

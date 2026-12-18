@@ -1,5 +1,7 @@
 # Rainfall Studio 项目台账
 
+2026-12-18，主分支同步计划音频七天保留和妙响发送回执。[音频清理](../../handoff/2026-12-18-local-song-audio-retention.md) · [发送回执](../../handoff/2026-12-18-qishui-ai-send-receipt.md)
+
 2026-12-18，准备发布 preview.40。保留账号登录，暂停会员权益，纳入妙响工程恢复及汽水上传就绪核对。[交接](../../handoff/2026-12-18-preview40-release.md)
 
 2026-12-18，准备 preview.37，合入汽水音频就绪与会话恢复、作词优化及会员凭据回填。[发布交接](../../handoff/2026-12-18-preview37-release.md)

@@ -184,7 +184,7 @@ export function WorkCard({ work }: { work: any }) {
       </div>
       <div className="card-meta">
         <small>
-          {work.assets.audio_A ? "受管音频 · 可试听" : "缺少音频 · 等待导入"}
+          {work.assets.audio_A ? "受管音频 · 可试听" : work.localAudioExpiredAt ? "本地音频已到期清理" : "缺少音频 · 等待导入"}
         </small>
         <button
           aria-label={"试听 " + work.title}

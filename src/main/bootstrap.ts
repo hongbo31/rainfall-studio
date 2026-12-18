@@ -1590,6 +1590,19 @@ function scheduleDiagnosticRetention(){
   };
   scheduleWorkspaceRetention(sweep);
 }
+function scheduleLocalAudioRetention(){
+  const sweep=async()=>{
+    if(mode!=='production'||switching||closing)return;
+    const result=await rpc('internal.localAudio.retention');
+    if(result.ok&&result.value.deferred){
+      setTimeout(()=>void sweep().catch(()=>console.warn('LOCAL_AUDIO_RETENTION_INCOMPLETE')),60_000).unref();
+      return;
+    }
+    if(!result.ok){console.warn('LOCAL_AUDIO_RETENTION_INCOMPLETE',result.error.code);return;}
+    console.info('LOCAL_AUDIO_RETENTION',result.value);
+  };
+  schedulePreparedRetention(sweep);
+}
 function scheduleFanqiePreparedRetention(){
   let running=false;
   const sweep=async()=>{
@@ -2431,7 +2444,7 @@ app
     }
     if (browserOnly) {
       await coreReady;
-      if(!offlineAcceptance)scheduleFanqiePreparedRetention();
+      if(!offlineAcceptance){scheduleFanqiePreparedRetention();scheduleLocalAudioRetention();}
       const url = await openBrowserStudio(!browserNoOpen);
       performanceTelemetry.record('main', {kind:'main-startup',name:'browser-ready',durationMs:performance.now()-startupStartedAt});
       if (browserNoOpen) console.log("RAINFALL_BROWSER_URL=" + url);
@@ -2445,7 +2458,7 @@ app
       });
       const [, nativeWindow] = await Promise.all([coreReady, windowReady]);
       performanceTelemetry.record('main', {kind:'main-startup',name:'desktop-ready',durationMs:performance.now()-startupStartedAt});
-      if(!offlineAcceptance)scheduleFanqiePreparedRetention();
+      if(!offlineAcceptance){scheduleFanqiePreparedRetention();scheduleLocalAudioRetention();}
       if (!performanceHeadless && (!process.argv.includes("--rainfall-background") || !sessionRuntime.status().backgroundEnabled)) nativeWindow.show();
     }
   })

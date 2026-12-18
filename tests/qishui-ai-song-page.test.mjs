@@ -368,6 +368,62 @@ test("AI 写歌发送后只接收新回复中的两首完成歌曲", async t => 
   ]);
 });
 
+for (const [scenario, retainDraft, newSession] of [
+  ["草稿保留", true, false], ["草稿清空", false, false], ["只有新会话地址", true, true],
+]) {
+  test("AI 写歌缺少发送回执时提前结束并保留待核对（" + scenario + "）",
+    { timeout: 10_000 }, async t => {
+      const page = await setup(t);
+      await page.evaluate(({ retainDraft, newSession }) => {
+        history.replaceState(null, "", "/studio/agent");
+        const button = document.querySelector('[aria-label="发送"]');
+        button.dataset.actionState = "send";
+        button.setAttribute("aria-disabled", "false");
+        button.onclick = () => {
+          document.body.dataset.sends = String(Number(document.body.dataset.sends ?? 0) + 1);
+          if (!retainDraft) document.querySelector('[data-testid="agent-composer-editor"]').replaceChildren();
+          if (newSession) history.replaceState(null, "", "/studio/agent?session_id=empty-fixture");
+        };
+      }, { retainDraft, newSession });
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
+      let accepted = 0;
+      const outcome = generateQishuiAiSongs(page, { inspiration: "【风格描述】\n缓慢古琴与自然声景", modelCategory: "auto" },
+        () => {}, () => {}, () => assert.fail("新对话未确认"), undefined, () => { accepted++; });
+      const checked = assert.rejects(outcome, { message: retainDraft ? "QISHUI_AI_SEND_DRAFT_RETAINED" : "QISHUI_AI_SEND_RECEIPT_UNKNOWN" });
+      await page.locator('body[data-sends="1"]').waitFor();
+      await new Promise(resolve => setTimeout(resolve, 650));
+      now += 26_000;
+      await checked;
+      assert.equal(accepted, 0);
+      assert.equal(await page.locator("body").getAttribute("data-sends"), "1");
+    });
+}
+
+test("AI 写歌先确认新对话，再等待本轮两首完成", { timeout: 9_000 }, async t => {
+  const page = await setup(t);
+  await page.evaluate(() => {
+    document.querySelector('[aria-label="发送"]').onclick = () => {
+      document.body.dataset.sends = String(Number(document.body.dataset.sends ?? 0) + 1);
+      history.replaceState({}, "", "/studio/agent?session_id=receipt-fixture");
+      document.querySelector('[data-testid="agent-composer-editor"]').replaceChildren();
+    };
+  });
+  let readReceipt;
+  const receipt = new Promise(resolve => { readReceipt = resolve; });
+  const urls = [];
+  const pending = generateQishuiAiSongs(page, { inspiration: "缓慢古琴", modelCategory: "auto" },
+    () => {}, () => {}, url => urls.push(url), undefined, () => readReceipt());
+  await receipt;
+  assert.deepEqual(urls, ["https://music.douyin.com/studio/agent?session_id=receipt-fixture"]);
+  await page.evaluate(() => document.body.insertAdjacentHTML("beforeend",
+    '<div data-agent-message-id="new" class="assistantMessageRow-test">' +
+    '<div class="songCard-test songCompletedCard-test" aria-label="新曲甲"></div>' +
+    '<div class="songCard-test songCompletedCard-test" aria-label="新曲乙"></div></div>'));
+  assert.deepEqual((await pending).map(song => song.title), ["新曲甲", "新曲乙"]);
+  assert.equal(await page.locator("body").getAttribute("data-sends"), "1");
+});
+
 test("AI 写歌两首处于生成中时等待同一回复变成可用歌曲", async t => {
   const page = await setup(t, `<div data-agent-message-id="new" class="assistantMessageRow-test">
     <div class="songCard-test" aria-label="生成中甲"></div><div class="songCard-test" aria-label="生成中乙"></div></div>`);
@@ -644,14 +700,16 @@ test("AI 写歌空歌词卡有生成按钮时仍先要求写词", { timeout: 10_
 test("AI 写歌点击后迟迟无回执时保留原结果待核对，禁止重提", { timeout: 8_000 }, async t => {
   const page = await setup(t, `<div data-agent-message-id="params" class="assistantMessageRow-test">
     <h3>歌曲参数</h3><button onclick="document.body.dataset.clicks=String(Number(document.body.dataset.clicks||0)+1)">生成歌曲</button></div>`);
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
+  const realNow = Date.now.bind(Date);
+  let offset = 0;
+  t.mock.method(Date, "now", () => realNow() + offset);
   const outcome = waitForQishuiAiSongPair(page, new Set(["old"]), () => {}, { suppliedLyrics: true });
-  await page.locator('body[data-clicks="1"]').waitFor({ timeout: 3000 });
-  now += 599_000;
+  await page.locator('body[data-clicks="1"]').waitFor({ timeout: 4_000 });
+  const timedOut = assert.rejects(outcome, { message: "QISHUI_AI_SONG_PAIR_TIMEOUT" });
+  offset += 590_000;
   await new Promise(resolve => setTimeout(resolve, 650));
-  now += 1_000;
-  await assert.rejects(outcome, { message: "QISHUI_AI_SONG_PAIR_TIMEOUT" });
+  offset += 11_000;
+  await timedOut;
   assert.equal(await page.locator("body").getAttribute("data-clicks"), "1");
   assert.equal(await page.locator("body").getAttribute("data-sent"), null);
 });
