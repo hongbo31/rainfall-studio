@@ -7,7 +7,7 @@ import { browserConnectionFailure, navigatePlatformPage } from "../browser-navig
 import { traceBrowserOperation } from "../browser-step-log";
 import {
   clickMigu, exactText, miguControl, miguDialogTimeout, miguDraftArea, miguDraftRow, MiguPortalError, miguName, miguPage, miguPortalLoginMarker, miguText,
-  miguPageLoading, waitMiguDialogClosed, waitMiguDialogReady,
+  miguPageLoading, miguPortalCreatorId, waitMiguDialogClosed, waitMiguDialogReady,
   openMiguDrafts, pollMigu, scanMiguDrafts, selectMiguDrafts, showMiguDraftPage, verifyMiguMaterialTargets, verifyMiguSelection, waitMigu, waitMiguPortalReady, type MiguPortalPage,
 } from "./portal-page";
 import {
@@ -296,17 +296,18 @@ async function runMiguPortalSteps(page: Page, input: MiguPortalInput, reportFail
     }
     login = state.marker;
   }
-  const strictLoginCheck = input.passwordLogin ? async () => {
+  const initialCreatorId = await miguPortalCreatorId(page);
+  const verifyPasswordSession = input.passwordLogin ? async () => {
     await checkAuthorization?.();
     await verifyMiguAuthenticated(page, login, signal);
   } : undefined;
-  const portal = miguPage(page, login, signal, input.beforeFileUpload, strictLoginCheck);
+  const portal = miguPage(page, login, signal, input.beforeFileUpload, verifyPasswordSession, initialCreatorId);
   const maskedAccount = input.verifyLogin && input.passwordLogin ? await readMiguMaskedAccount(page) : undefined;
   await input.verifyLogin?.(login, portal.verifyAccount, maskedAccount);
   await portal.verifyAccount();
 
   await stage("opening-audio-upload");
-  if (strictLoginCheck) await portal.verifyAccount();
+  if (verifyPasswordSession) await portal.verifyAccount();
   await openMiguAudioUpload(portal);
   await stage("checking-duplicate-titles");
   await openMiguDrafts(portal);

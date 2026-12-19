@@ -35,7 +35,7 @@ export function membershipOrigin(value: string): URL | undefined {
 }
 
 export function createMembershipAccess(endpoint: string, {
-  openExternal, getDeviceId, loginStore, fetcher = fetch, now = () => performance.now(), membershipEnabled = true,
+  openExternal, getDeviceId, loginStore, fetcher = fetch, now = () => performance.now(), membershipEnabled = true, resolveEndpoint,
 }: {
   openExternal(url: string): Promise<unknown>;
   getDeviceId(): Promise<string>;
@@ -43,6 +43,7 @@ export function createMembershipAccess(endpoint: string, {
   fetcher?: typeof fetch;
   membershipEnabled?: boolean;
   now?: () => number;
+  resolveEndpoint?: () => Promise<URL>;
 }) {
   const origin = membershipOrigin(endpoint);
   const entitlementsEnabled = Boolean(origin) && membershipEnabled;
@@ -61,6 +62,7 @@ export function createMembershipAccess(endpoint: string, {
   let signInBusy = false;
   let replaced = false;
   let rotatingKey: string | undefined;
+  let accountCheck: { generation: number; key: string; pending: Promise<boolean> } | undefined;
   let deviceId: string | undefined;
   const checkoutLinks = new Map<string, string>();
   let policyRequest: { generation: number; pending: Promise<MembershipPolicySnapshot | null> } | undefined;
@@ -87,7 +89,7 @@ export function createMembershipAccess(endpoint: string, {
   }
   async function request(path: string, payload?: unknown, key?: string) {
     if (!origin) throw Error("MEMBERSHIP_SERVICE_NOT_SET");
-    const response = await fetcher(new URL(path, origin), {
+    const response = await fetcher(new URL(path, resolveEndpoint ? await resolveEndpoint() : origin), {
       method: payload === undefined ? "GET" : "POST",
       headers: { ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
         ...(key ? { Authorization: "Bearer " + key } : {}) },
@@ -123,6 +125,15 @@ export function createMembershipAccess(endpoint: string, {
     const key = session;
     if (!key || rotatingKey === key) return false;
     const generation = revision;
+    if (accountCheck?.generation === generation && accountCheck.key === key) return accountCheck.pending;
+    const pending = checkAccount(key, generation).finally(() => {
+      if (accountCheck?.pending === pending) accountCheck = undefined;
+    });
+    accountCheck = { generation, key, pending };
+    return pending;
+  }
+
+  async function checkAccount(key: string, generation: number) {
     try {
       const value = await request("/v1/account", undefined, key);
       if (revision !== generation) return false;

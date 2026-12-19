@@ -2,6 +2,7 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto'),sharp=require('sharp');
 const {createPlanFanqiePublisher,recoverPlanFanqie,planFanqieAction,planFanqieBatchSettled,YourMusicAdapter,Studio,planPuleAction,
  tickPlanCenter,planCoverImage,scanCoverInbox,recoverCoverImages,createPlanCoverImageRunner,ApiCredentials,openAiCoverModel,setDownloadDirectory}=require('../output/plan-fanqie/index.cjs');
+const drainPublisher = () => new Promise(resolve => setImmediate(resolve));
 function harness(){
  const jobs=[1,2].map(i=>({id:'item'+i,workId:'work'+i,variant:'A',accountKey:'a'.repeat(64),configurationHash:'b'.repeat(64),fingerprint:'c'.repeat(64),state:'ready'}));
  const calls=[];let writes=0,fail=false,stopped=false,epoch=1;
@@ -18,7 +19,8 @@ function harness(){
 }
 test('scheduled publisher drains two distinct works once and never replays receipts',async()=>{
  const h=harness(),p=createPlanFanqiePublisher({rpc:h.rpc,upload:h.upload,available:()=>true,generation:()=>h.epoch});
- await p.pump();await p.pump();assert.equal(h.writes,2);assert.deepEqual(h.jobs.map(j=>j.state),['uploaded','uploaded']);
+ await p.pump();await drainPublisher();await p.pump();await drainPublisher();
+ assert.equal(h.writes,2);assert.deepEqual(h.jobs.map(j=>j.state),['uploaded','uploaded']);
 });
 test('scheduled publisher sends explicitly scoped jobs to that account and preserves the legacy default',async()=>{
  const h=harness(),accountId='00000000-0000-4000-8000-000000000013',routed=[];
@@ -30,14 +32,15 @@ test('scheduled publisher sends explicitly scoped jobs to that account and prese
  const p=createPlanFanqiePublisher({rpc:h.rpc,upload:h.upload,available:()=>true,generation:()=>h.epoch,
   forAccount:async id=>{assert.equal(id,accountId);return other;}});
  await p.pump();
+ await drainPublisher();
  assert.equal(h.writes,1);
  assert.deepEqual(routed,['work2']);
  assert.deepEqual(h.jobs.map(j=>j.state),['uploaded','uploaded']);
 });
 test('uncertain upload pauses remaining works; restart does not dispatch unknown intent',async()=>{
  const h=harness();h.fail();const options={rpc:h.rpc,upload:h.upload,available:()=>true,generation:()=>h.epoch};
- await createPlanFanqiePublisher(options).pump();assert.deepEqual(h.jobs.map(j=>j.state),['unknown','ready']);
- await createPlanFanqiePublisher(options).pump();assert.equal(h.writes,0);assert.deepEqual(h.jobs.map(j=>j.state),['unknown','ready']);
+ await createPlanFanqiePublisher(options).pump();await drainPublisher();assert.deepEqual(h.jobs.map(j=>j.state),['unknown','ready']);
+ await createPlanFanqiePublisher(options).pump();await drainPublisher();assert.equal(h.writes,0);assert.deepEqual(h.jobs.map(j=>j.state),['unknown','ready']);
 });
 test('scheduled legacy uploads cannot claim work after their local account was deleted',async()=>{
  const h=harness(),publisher=createPlanFanqiePublisher({rpc:h.rpc,upload:h.upload,available:()=>true,
@@ -49,6 +52,7 @@ test('scheduled legacy uploads cannot claim work after their local account was d
 });
 test('stop check is executed before browser writes',async()=>{
  const h=harness();h.stop();await createPlanFanqiePublisher({rpc:h.rpc,upload:h.upload,available:()=>true,generation:()=>h.epoch}).pump();
+ await drainPublisher();
  assert.equal(h.writes,0);assert.equal(h.jobs[0].reason,'STOP_REQUESTED');
 });
 test('manual publisher lock prevents scheduled claims for the same account',async()=>{
@@ -59,12 +63,12 @@ test('scheduled publisher checks the in-memory busy state without reading upload
  const h=harness();h.upload.status=()=>assert.fail('status would synchronously scan upload job files');h.upload.isBusy=()=>false;
  const publisher=createPlanFanqiePublisher({rpc:h.rpc,upload:h.upload,available:()=>true,generation:()=>h.epoch});
  await publisher.pump();await publisher.pump();
- await new Promise(resolve=>setImmediate(resolve));
+ await drainPublisher();
  assert.equal(h.writes,2,JSON.stringify({jobs:h.jobs,calls:h.calls}));
 });
 test('concurrent timer ticks share a single publisher and do not double claim',async()=>{
  const h=harness(),p=createPlanFanqiePublisher({rpc:h.rpc,upload:h.upload,available:()=>true,generation:()=>h.epoch});
- await Promise.all([p.pump(),p.pump()]);assert.equal(h.writes,2);
+ await Promise.all([p.pump(),p.pump()]);await drainPublisher();assert.equal(h.writes,2);
 });
 test('the plan publisher verifies pending contract generation by the original work and account',async()=>{
  const accountId=randomUUID(),accountKey='a'.repeat(64);
@@ -72,8 +76,9 @@ test('the plan publisher verifies pending contract generation by the original wo
  const job={accountId,accountKey,record,state:'uploaded',authorization:'awaiting_signature',continueAfterContract:true};
  const generated={...record,contract:{state:'awaiting_signature',id:'80001'}};
  const observed=[];
+ const upload={status:()=>({busy:false}),publishScheduled:()=>assert.fail('replayed upload')};
  const publisher=createPlanFanqiePublisher({
-  available:()=>true,generation:()=>1,upload:{status:()=>({busy:false}),publishScheduled:()=>assert.fail('replayed upload')},
+  available:()=>true,generation:()=>1,upload,forAccount:async id=>{assert.equal(id,accountId);return upload;},
   rpc:async(method,input)=>{
    if(method.endsWith('.list'))return {ok:true,value:[job]};
    assert.equal(method,'internal.planFanqie.observeAuthorization');
@@ -87,6 +92,7 @@ test('the plan publisher verifies pending contract generation by the original wo
   },
  });
  await publisher.pump();
+ await drainPublisher();
  assert.deepEqual(observed,[{accountId,accountKey,records:[generated]}]);
 });
 test('a complete unsigned batch needs the same generated contract for each pending song',()=>{

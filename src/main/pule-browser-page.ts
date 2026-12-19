@@ -774,6 +774,7 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       let selected = await openSongAction(song, wavAction, "PULE_DOWNLOAD_UNAVAILABLE");
       let attempt = await startAttempt(selected);
       let retriedUnconfirmedAction = false;
+      let responseObservedAt: number | undefined;
       for (;;) {
         await check();
         const now = performance.now();
@@ -795,7 +796,11 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
             return { confirm: exactDownloadButton, deadline: attempt.deadline };
           const preparedDownload = preparation.downloadObserved();
           if (preparedDownload) return { deadline: attempt.deadline, preparedDownload };
-          if (preparation.responseStatus() !== undefined) return { deadline: attempt.deadline };
+          if (preparation.responseStatus() !== undefined) {
+            // A successful response can arrive just before the filename dialog is mounted.
+            responseObservedAt ??= now;
+            if (now - responseObservedAt >= time.afterWavClick) return { deadline: attempt.deadline };
+          }
           if (!retriedUnconfirmedAction && now >= retryAt) {
             if (preparation.requestObserved()) {
               // Let the already-started WAV request finish; never issue its POST twice.
@@ -825,6 +830,10 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     const { control, preparedSongId, preparedRequest, preparedDownload } = await preparePuleWave(page,
       preparation => prepareDownload(song, version, preparation));
     const confirm = control?.confirm;
+    const dialogFiles = visible(downloadDialog.getByText(/^[^\r\n]+\.wav$/iu));
+    const filenames = await dialogFiles.allTextContents();
+    if (filenames.length && (filenames.length !== 1 || filenames[0].trim() !== `${song.title}.wav`))
+      throw Error("PULE_WAV_IDENTITY_UNCONFIRMED");
     const preparationDeadline = control?.deadline ?? performance.now() + time.download;
     if (preparedSongId) {
       const owner = downloadOwners.get(preparedSongId);

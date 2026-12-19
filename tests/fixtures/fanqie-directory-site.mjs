@@ -16,7 +16,7 @@ function songCard(index, nestedCover, showAttributes) {
     const transfer = `<div id="${nested ? id : id + suffix}" data-transfer="${role}">${trigger}</div>`;
     return field(key, label, nested ? `<div id="${id}${suffix}">${transfer}</div>` : transfer);
   };
-  const credit = (key, label) => field(key, label, `<div data-credit="${key}"><div role="combobox"><input placeholder="搜索或选择艺人"></div></div>`);
+  const credit = (key, label) => field(key, label, `<div data-credit="${key}"><div role="combobox" class="artist-autocomplete-select" aria-controls="credit-${index}-${key}" aria-expanded="false"><input class="arco-input-tag-input" placeholder="搜索或选择艺人"></div></div>`);
   return `<section data-index="${index}"><div class="song-item">
     <div class="song-header"><span class="name">歌曲${index + 1}: </span><svg class="delete-icon" width="24" height="24">
       <rect width="24" height="24"></rect></svg></div><div class="song-content">
@@ -254,13 +254,33 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
         const field = credit.querySelector('input');
         const combo = credit.firstElementChild;
         const role = credit.dataset.credit;
-        reset[role] = () => { field.value = ''; credit.replaceChildren(combo); };
+        const popupId = combo.getAttribute('aria-controls');
+        const arrow = '<svg class="serial-fm-icon-bold_arrow1_right" width="18" height="18"><rect width="18" height="18"/></svg>';
+        const openDetails = (artist) => {
+          const details = dialog('艺人详情', '<div class="arco-modal-title">艺人详情</div><div class="artist-info"><p class="artist-name"></p></div><div class="arco-modal-footer"><button class="confirm-button" type="button">确认选择</button></div>');
+          details.className = 'arco-modal artist-detail-modal';
+          details.setAttribute('aria-modal', 'true');
+          const title = details.querySelector('.arco-modal-title');
+          title.id = popupId + '-detail';
+          details.setAttribute('aria-labelledby', title.id);
+          details.querySelector('p').textContent = artist;
+          return details;
+        };
+        reset[role] = () => {
+          field.value = '';
+          combo.setAttribute('aria-expanded', 'false');
+          credit.replaceChildren(combo);
+        };
         let interacted = false;
         field.onclick = () => { interacted = true; };
         field.oninput = () => {
           if (index > 0 && !interacted) return;
           const menu = document.createElement('div');
+          document.getElementById(popupId)?.remove();
           menu.className = 'arco-select-popup-inner';
+          menu.id = popupId;
+          menu.setAttribute('role', 'listbox');
+          combo.setAttribute('aria-expanded', 'true');
           const artist = artistNames.find(credits => credits[role] === field.value)?.[role] ?? artistNames[index]?.[role];
           const candidates = role === 'singer_id_list' && singerOptions[field.value];
           if (candidates) {
@@ -275,11 +295,12 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
                 artistName.className = 'name';
                 artistName.textContent = artist;
                 label.append(artistName);
+                label.insertAdjacentHTML("beforeend", arrow);
                 label.__reactFiber$fixture = {return: {memoizedProps: {artist: {id: candidate.id, name: artist}}}};
                 item.append(label);
                 label.onclick = () => {
                   menu.remove();
-                  const details = dialog('艺人详情', '<p></p><button type="button">确认选择</button>');
+                  const details = openDetails(artist);
                   details.querySelector('p').textContent = artist;
                   const detailId = candidate.detailId ?? candidate.id;
                   if (detailId) void fetch('/api/author/home/get_song_list/v0/?page_no=0&artist_id=' + encodeURIComponent(detailId));
@@ -306,14 +327,19 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
           }
           for (const [name, exact, visible] of [[artist + '合作', false, true], [artist, false, false], [artist, true, true]]) {
             const item = document.createElement(index === 0 ? 'div' : 'label');
-            if (index === 0) item.setAttribute('role', 'option');
+            item.setAttribute('role', 'option');
             item.hidden = !visible;
             const span = document.createElement('span');
             span.textContent = name;
-            item.append(span);
+            const label = document.createElement('div');
+            label.className = 'artist-autocomplete-item-left';
+            span.className = 'name';
+            label.append(span);
+            label.insertAdjacentHTML('beforeend', arrow);
+            item.append(label);
             item.onclick = () => {
               menu.remove();
-              const details = dialog('艺人详情', '<p></p><button type="button">确认选择</button>');
+              const details = openDetails(name);
               details.querySelector('p').textContent = name;
               details.querySelector('button').onclick = async () => {
                 await events({kind: exact ? 'credit' : 'wrong-credit', index: Number(card.dataset.index), role, name});
@@ -377,9 +403,6 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
           const status = region.querySelector('[class^="main-detail-info-content-status-"]');
           const filename = role === 'audio' && index === 0 ? file.name.slice(0, file.name.lastIndexOf('.')) : file.name;
           name.textContent = ${JSON.stringify(mismatchedAudio)} && role === 'audio' ? filename + '错' : filename;
-          if (role === 'audio' && !${JSON.stringify(mismatchedAudio)}) {
-            title.addEventListener('input', () => { name.textContent = title.value; }, {once: true});
-          }
           setTimeout(async () => {
             const format = role === 'audio' || role === 'proof' ? file.name.split('.').pop().toUpperCase() + '｜' : '';
             await events({kind: 'receipt', index, role});
@@ -441,7 +464,7 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
         }
         const titles = cards.map(card => card.querySelector('[data-title]').value);
         if (${JSON.stringify(changeTitle)}) titles[titles.length - 1] = '偏移的其他作品';
-        document.body.innerHTML = '<h2>选择签约模式</h2><h3>授权信息·' + titles.length + '</h3><div class="auth-rights-list"></div><button id="sign">签署合同</button>';
+        document.body.innerHTML = '<div><h3>选择签约模式</h3><div><div>签约模式</div><div>作品存档</div></div></div><h3>授权信息·' + titles.length + '</h3><div class="auth-rights-list"></div><button id="sign">签署合同</button>';
         document.querySelector('#sign').onclick = () => events({kind: 'sign'});
         setTimeout(() => {
           for (const title of titles) {

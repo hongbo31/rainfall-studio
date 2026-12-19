@@ -1,5 +1,27 @@
 # Rainfall Studio 项目台账
 
+2026-12-19，修复咪咕页面重绘后的达人 ID 核对和谱乐错曲 WAV 下载。咪咕网页定向 5/5、计划和定时 19/19，谱乐 WAV 定向 6/6，浏览器与 Windows 隐藏窗口的平台管理入口通过。番茄和苏诺的测试夹具与等待预算已定向复验。线上发布仍待授权账号验收。[巡检与交接](../../handoff/2026-12-19-platform-daily-run.md)
+
+2026-12-18，修复登录后慢网校验持续卡住及代理连接复用，preview.44 私有试用包经浏览器和 Windows 慢网验收通过，会员权益保持暂停。[交接](../../handoff/2026-12-18-windows-release-login-gate.md#慢网会话校验)
+
+2026-12-18，修复异地试用登录故障。原 cpolar 公网地址出现 404 和超时，切换到 China Top 后，现有 preview.43 经物理网卡取址并恢复密码登录链路。BAT 增加随机域名国内节点故障切换。[交接](../../handoff/2026-12-18-windows-release-login-gate.md#preview43-国内实网换址验收)
+
+2026-12-18，生产会员后台 BAT 重启后接管 cpolar 并核对 Gitee 签名配置，现有 preview.43 经物理以太网使用真实试用账号进入工作台，会员权益保持暂停。此前同一客户端已从两个实际地址完成换址前后两次登录。[交接](../../handoff/2026-12-18-windows-release-login-gate.md#preview43-国内实网换址验收)
+
+2026-12-18，cpolar 国内临时 HTTPS 登录代理直连通过，已生成 preview.42 试用安装包。隔离 Windows 从 preview.40 实际差分更新并启动新版，首先显示登录页，会员权益继续暂停。真实试用账号登录待验。[交接](../../handoff/2026-12-18-windows-release-login-gate.md#cpolar-国内-https-试用)
+
+2026-12-18，私有 HTTPS 登录入口与 preview.41 试用安装包验收通过。Windows 原生 Squirrel 从 preview.40 应用差分，启动新版后显示登录页，会员权益保持暂停。实际试用账号登录待验。[交接](../../handoff/2026-12-18-windows-release-login-gate.md#私网体验包和原生更新)
+
+2026-12-18，会员后台 BAT 同时启动仅登录代理并复用私有 HTTPS，隔离 BAT、代理生命周期和 5 项回归通过。[交接](../../handoff/2026-12-18-windows-release-login-gate.md#后台-bat-一并启动客户端入口)
+
+2026-12-18，本机试用入口已启动仅登录回环代理并验证四个账号接口的范围，私有 HTTPS 接入待就绪。[交接](../../handoff/2026-12-18-windows-release-login-gate.md)
+
+2026-12-18，Windows 正式安装构建缺少账号服务 HTTPS 地址时退出，会员权益继续暂停。preview.40 与隔离 preview.41 登录页对照已通过，外网试用地址待就绪。[交接](../../handoff/2026-12-18-windows-release-login-gate.md)
+
+2026-12-18，计划列表新增「画布流程」列。列表定向回归与浏览器 HTTP、Windows 隐藏 Electron 验证通过。[交接](../../handoff/2026-12-18-plan-list-canvas-flow.md)
+
+2026-12-18，平台后台巡检修正番茄计划与腾讯回执测试环境及夹具。网易云上传入口、番茄署名、咪咕页面切换和谱乐归档存在待验项。[逐平台巡检记录](../../handoff/2026-12-18-platform-daily-run.md)
+
 2026-12-18，妙响补齐只有新会话地址、草稿仍保留的回放。发送回执未确认时保持待核对，Windows 后台构建通过。详见 [现场与回归](../../handoff/2026-12-18-qishui-ai-send-receipt.md)。
 
 2026-12-18，妙响 AI 写歌先确认发送回执再等待歌曲，回执缺失时保留待核对。[交接](../../handoff/2026-12-18-qishui-ai-send-receipt.md)

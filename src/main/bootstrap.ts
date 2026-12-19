@@ -117,21 +117,23 @@ import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiStudioSche
 import type { PlanCenterRun } from "../shared/plan-center";
 import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
 import { createMembershipAccess } from "./membership";
+import { createMembershipDiscovery } from "./membership-discovery";
 import { createMembershipLoginStore } from "./membership-login-store";
 import { membershipServiceConfigPath, readMembershipServiceEndpoint } from "./membership-endpoint";
 import { membershipInvitationFromArguments, membershipInvitationHandler, membershipInvitationScheme } from "./membership-invite";
 import { createManagedAccountSlots } from "./membership-account-slots";
 import { membershipDevicePath, readMembershipDeviceId } from "./membership-device";
 const offlineAcceptance=offlineAcceptanceEnabled();
-const membershipServiceEndpoint = !offlineAcceptance
-  ? process.env.RAINFALL_MEMBERSHIP_URL?.trim() || readMembershipServiceEndpoint(membershipServiceConfigPath()) ||
-    process.env.RAINFALL_MEMBERSHIP_RELEASE_URL || ""
-  : "";
+const membershipOverride = offlineAcceptance ? "" : process.env.RAINFALL_MEMBERSHIP_URL?.trim() ||
+  readMembershipServiceEndpoint(membershipServiceConfigPath()) || "";
+const membershipServiceEndpoint = offlineAcceptance ? "" : membershipOverride || process.env.RAINFALL_MEMBERSHIP_RELEASE_URL || "";
 const membershipAccess = createMembershipAccess(
   membershipServiceEndpoint,
   {
     openExternal: url => shell.openExternal(url),
     membershipEnabled: process.env.RAINFALL_MEMBERSHIP_ENABLED === "1",
+    resolveEndpoint: offlineAcceptance || membershipOverride ? undefined : createMembershipDiscovery(
+      process.env.RAINFALL_MEMBERSHIP_DISCOVERY_URL || "", process.env.RAINFALL_MEMBERSHIP_DISCOVERY_KEY || ""),
     getDeviceId: () => readMembershipDeviceId(membershipDevicePath(app.getPath("appData"))),
     loginStore: createMembershipLoginStore(
       path.join(path.dirname(membershipDevicePath(app.getPath("appData"))), "membership-login.bin"), safeStorage),
@@ -2390,6 +2392,7 @@ app
       watchFullDownload: offlineAcceptance ? undefined : (feedUrl, signal, report) =>
         watchNativeAppUpdate({ feedUrl, packagesDirectory, fetch: fetchUpdate }, signal, report),
     });
+    if (!offlineAcceptance) appUpdater.startAutomaticChecks();
     protocol.handle("app", async (request) => {
       const url = new URL(request.url);
       const rel = decodeURIComponent(url.pathname);
@@ -2439,6 +2442,7 @@ app
 let closing = false;
 let shutdownComplete = false;
 app.on("before-quit", (e) => {
+  appUpdater?.stopAutomaticChecks();
   if (shutdownComplete) return;
   e.preventDefault();
   if (closing) return;

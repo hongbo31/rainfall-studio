@@ -6,6 +6,8 @@ const phaseSettings = {
   downloading: { deadline: 60 * 60_000, failure: "download-failed", timeout: "download-timeout" },
 } as const;
 type UpdatePhase = keyof typeof phaseSettings;
+const firstAutomaticCheckDelayMs = 15_000;
+const automaticCheckIntervalMs = 6 * 60 * 60_000;
 type PreparedUpdateFeed = { url: string; dispose: () => Promise<void> };
 export type UpdateByteProgress = (receivedBytes: number, totalBytes: number) => void;
 type Transfer = Omit<AppUpdateDownloadProgress, "idleSeconds"> & { lastBytesAt: number; sampleAt: number; sampleBytes: number };
@@ -36,6 +38,8 @@ export function createAppUpdater(options: {
   status(): AppUpdateStatus;
   check(): AppUpdateStatus;
   install(): void;
+  startAutomaticChecks(): void;
+  stopAutomaticChecks(): void;
 } {
   const supported = options.squirrelInstalled;
   const feedUrl = validatedFeedUrl(options.feedUrl);
@@ -53,6 +57,9 @@ export function createAppUpdater(options: {
   let transfer: Transfer | undefined;
   let fullObservation: AbortController | undefined;
   const checkAvailableAt = options.squirrelFirstRun ? Date.now() + 10_000 : 0;
+  let automaticChecks = false;
+  let automaticTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastCheckAt = -Infinity;
 
   function reportTransfer(kind: Transfer["kind"], receivedBytes: number, totalBytes: number) {
     if (!Number.isSafeInteger(receivedBytes) || !Number.isSafeInteger(totalBytes) ||
@@ -181,6 +188,7 @@ export function createAppUpdater(options: {
       supported,
       state,
       currentVersion: options.currentVersion,
+      ...(automaticChecks ? { automatic: true } : {}),
       ...(releaseName ? { releaseName } : {}),
       ...(failure ? { failure } : {}),
       ...(phase ? { pending: true } : {}),
@@ -188,27 +196,52 @@ export function createAppUpdater(options: {
     };
   };
 
+  function check(): AppUpdateStatus {
+    if (!supported || !feedUrl || phase || state === "downloaded") return snapshot();
+    if (Date.now() < checkAvailableAt) {
+      state = "initializing";
+      return snapshot();
+    }
+    lastCheckAt = Date.now();
+    const prepareDeltaFeed = options.prepareDeltaFeed;
+    if (prepareDeltaFeed) {
+      observe("checking");
+      void Promise.resolve().then(() => prepareDeltaFeed(feedUrl, (received, total) => {
+        if (nativeRunning || !phase) return;
+        if (phase === "checking") observe("downloading");
+        reportTransfer("delta", received, total);
+      })).then(prepared => {
+        deltaFeed = prepared;
+        startNative(prepared?.url ?? feedUrl);
+      }, () => startNative(feedUrl));
+    } else startNative(feedUrl);
+    return snapshot();
+  }
+
+  function scheduleAutomaticCheck(delay: number) {
+    if (!automaticChecks || state === "downloaded") return;
+    automaticTimer = setTimeout(() => {
+      automaticTimer = undefined;
+      if (state === "downloaded") return;
+      const remaining = automaticCheckIntervalMs - (Date.now() - lastCheckAt);
+      if (remaining <= 0) check();
+      scheduleAutomaticCheck(remaining > 0 ? remaining : automaticCheckIntervalMs);
+    }, delay);
+    automaticTimer.unref?.();
+  }
+
   return {
     status: snapshot,
-    check() {
-      if (!supported || !feedUrl || phase || state === "downloaded") return snapshot();
-      if (Date.now() < checkAvailableAt) {
-        state = "initializing";
-        return snapshot();
-      }
-      const prepareDeltaFeed = options.prepareDeltaFeed;
-      if (prepareDeltaFeed) {
-        observe("checking");
-        void Promise.resolve().then(() => prepareDeltaFeed(feedUrl, (received, total) => {
-          if (nativeRunning || !phase) return;
-          if (phase === "checking") observe("downloading");
-          reportTransfer("delta", received, total);
-        })).then(prepared => {
-          deltaFeed = prepared;
-          startNative(prepared?.url ?? feedUrl);
-        }, () => startNative(feedUrl));
-      } else startNative(feedUrl);
-      return snapshot();
+    check,
+    startAutomaticChecks() {
+      if (automaticChecks || !supported || !feedUrl) return;
+      automaticChecks = true;
+      scheduleAutomaticCheck(Math.max(firstAutomaticCheckDelayMs, checkAvailableAt - Date.now()));
+    },
+    stopAutomaticChecks() {
+      automaticChecks = false;
+      if (automaticTimer) clearTimeout(automaticTimer);
+      automaticTimer = undefined;
     },
     install() {
       if (state !== "downloaded") throw new Error("APP_UPDATE_NOT_READY");

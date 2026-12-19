@@ -136,6 +136,55 @@ test("only an eligible installed client can request an update", () => {
   assert.equal(fresh.checks.length, 1);
 });
 
+test("installed clients automatically check after startup and download in the background without restarting", () => {
+  const { updater, squirrel, checks, installs, advances } = fixture({ squirrelFirstRun: true });
+  updater.startAutomaticChecks();
+  updater.startAutomaticChecks();
+  assert.equal(updater.status().automatic, true);
+  advances(14_999);
+  assert.equal(checks.length, 0);
+  advances(1);
+  assert.equal(checks.length, 1);
+  squirrel.emit("update-available");
+  assert.equal(updater.status().state, "downloading");
+  squirrel.emit("update-downloaded", {}, undefined, "1.0.1");
+  assert.equal(updater.status().state, "downloaded");
+  advances(12 * 60 * 60_000);
+  assert.equal(checks.length, 1);
+  assert.deepEqual(installs, []);
+});
+
+test("automatic checks share an in-flight or recent manual check and repeat after six hours", () => {
+  const { updater, squirrel, checks, advances } = fixture();
+  updater.startAutomaticChecks();
+  advances(5_000);
+  updater.check();
+  advances(10_000);
+  assert.equal(checks.length, 1);
+  squirrel.emit("update-not-available");
+  advances(6 * 60 * 60_000 - 10_001);
+  assert.equal(checks.length, 1);
+  advances(1);
+  assert.equal(checks.length, 2);
+  squirrel.emit("error", new Error("temporary proxy failure"));
+  advances(6 * 60 * 60_000);
+  assert.equal(checks.length, 3);
+  updater.stopAutomaticChecks();
+  squirrel.emit("update-not-available");
+  advances(6 * 60 * 60_000);
+  assert.equal(checks.length, 3);
+});
+
+test("automatic checks never start for developer builds or an unconfigured source", () => {
+  for (const options of [{ squirrelInstalled: false }, { feedUrl: "" }]) {
+    const { updater, advances, checks } = fixture(options);
+    updater.startAutomaticChecks();
+    advances(12 * 60 * 60_000);
+    assert.equal(updater.status().automatic, undefined);
+    assert.deepEqual(checks, []);
+  }
+});
+
 const stagedFeedUrl = "C:\\updates\\rainfall-delta-test";
 const standardFeedUrl = "https://updates.example.test/releases/";
 

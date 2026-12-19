@@ -41,7 +41,6 @@ const errors: Record<string, string> = {
   QISHUI_AUTHORIZATION_CHANGED: "官网授权内容已发生变化，请打开官网窗口核对。",
   QISHUI_AUTHORIZATION_UNVERIFIED: "未能核对官网协议勾选框或授权发布按钮，请查看官网窗口。",
   QISHUI_EXPORT_ARCHIVE_UNAVAILABLE: "没有可用的发布归档配置，请检查发布账号、模板和下载目录。",
-  QISHUI_EXPORT_EDITOR_TIMEOUT: "候选歌曲进入编辑器超时，请检查汽水专属窗口。",
   QISHUI_EXPORT_RENAME_UNAVAILABLE: "没有找到可重命名的音轨。",
   QISHUI_EXPORT_RENAME_UNVERIFIED: "汽水没有确认新的歌曲名称。",
   QISHUI_EXPORT_BUTTON_UNAVAILABLE: "没有找到导出按钮。",
@@ -242,7 +241,9 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
     ...savedFailure, requestId: requestScope, state: "unknown",
   } : undefined;
   const scopedRun = !statusRequestId || candidate?.requestId === statusRequestId ? candidate : undefined;
-  const run = savedRun && (!scopedRun || scopedRun.reason === "QISHUI_GENERATION_RECEIPT_UNKNOWN") ? savedRun : scopedRun;
+  const genericCheckpoint = scopedRun?.state === "unknown" &&
+    (scopedRun.reason === "QISHUI_GENERATION_RECEIPT_UNKNOWN" || scopedRun.reason === "QISHUI_EXPORT_RECEIPT_UNKNOWN");
+  const run = savedRun && (!scopedRun || genericCheckpoint) ? savedRun : scopedRun;
   const active = run?.state === "running" || run?.state === "authorization" ||
     !!projectExecutionId && !run && progress.loading;
   const releaseSources = (generated.value ?? []).filter(source => source.writingMode === "ai");
@@ -719,7 +720,7 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
       {mode !== "release" && run.projectUrl && <label>汽水工程跳转链接<input readOnly value={run.projectUrl} onFocus={event => event.currentTarget.select()} /></label>}
       {run.conversationUrl && <label>汽水作曲对话地址<input readOnly value={run.conversationUrl}
         onFocus={event => event.currentTarget.select()} /></label>}
-      {run.reason && <p role="alert">{run.reason !== "QISHUI_CANDIDATE_UNAVAILABLE" && `${steps[run.step]} · `}
+      {run.reason && <p role="alert">{!["QISHUI_CANDIDATE_UNAVAILABLE", "QISHUI_EXPORT_EDITOR_TIMEOUT"].includes(run.reason) && `${steps[run.step]} · `}
         {errors[run.reason] ?? `官网操作失败（${run.reason}），请查看对应窗口。`}</p>}
       {coverState?.key === `${accountId}:${run.requestId}` && mode === "generate" && <p role="status">{coverState.label}</p>}
       {(!requestScope && mode === "release" || !!requestScope && !!(run.releaseUrl || run.conversationUrl)) &&

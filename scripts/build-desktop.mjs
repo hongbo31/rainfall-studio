@@ -3,6 +3,7 @@ import { build as viteBuild } from "vite";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { stageRemoteAssistApk } from "../src/main/remote-assist-apk.ts";
+import { createMembershipDiscovery } from "../src/main/membership-discovery.ts";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
 const configuredOutput = (process.env.RAINFALL_BUILD_OUTPUT_DIR ?? "").trim();
@@ -12,6 +13,16 @@ const output = configuredOutput
 const updateFeedUrl = (process.env.RAINFALL_UPDATE_FEED_URL ?? "").trim();
 const membershipEnabled = process.env.RAINFALL_MEMBERSHIP_ENABLED === "1";
 const membershipReleaseUrl = (process.env.RAINFALL_MEMBERSHIP_RELEASE_URL ?? "").trim();
+const membershipDiscoveryUrl = (process.env.RAINFALL_MEMBERSHIP_DISCOVERY_URL ?? "").trim();
+const membershipDiscoveryKey = (process.env.RAINFALL_MEMBERSHIP_DISCOVERY_KEY ?? "").trim();
+const membershipDiscovery = createMembershipDiscovery(membershipDiscoveryUrl, membershipDiscoveryKey);
+if (membershipDiscovery && (membershipReleaseUrl !== "https://gitee.com" || membershipEnabled) ||
+    membershipReleaseUrl === "https://gitee.com" && !membershipDiscovery) {
+  throw Error("Gitee 登录试用构建需要同时配置地址、验签公钥，并暂停会员权益。");
+}
+if (updateFeedUrl && !membershipReleaseUrl) {
+  throw Error("RAINFALL_MEMBERSHIP_RELEASE_URL is required for desktop builds with an update feed");
+}
 if (membershipReleaseUrl) {
   const origin = new URL(membershipReleaseUrl);
   if (origin.protocol !== "https:" || origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) {
@@ -66,6 +77,8 @@ for (const [name, entry] of Object.entries({
         "process.env.RAINFALL_UPDATE_FEED_URL": JSON.stringify(updateFeedUrl),
         "process.env.RAINFALL_MEMBERSHIP_ENABLED": JSON.stringify(membershipEnabled ? "1" : "0"),
         "process.env.RAINFALL_MEMBERSHIP_RELEASE_URL": JSON.stringify(membershipReleaseUrl),
+        "process.env.RAINFALL_MEMBERSHIP_DISCOVERY_URL": JSON.stringify(membershipDiscoveryUrl),
+        "process.env.RAINFALL_MEMBERSHIP_DISCOVERY_KEY": JSON.stringify(membershipDiscoveryKey),
       },
     } : {}),
   });

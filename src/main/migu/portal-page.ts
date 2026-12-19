@@ -116,12 +116,13 @@ export function miguPage(
   signal?: AbortSignal,
   beforeFileUpload?: (paths: readonly string[]) => void | Promise<void>,
   strictLoginCheck?: () => Promise<void>,
+  initialCreatorId?: string,
 ): MiguPortalPage {
   const guard = () => {
     signal?.throwIfAborted();
     if (page.isClosed() || new URL(page.url()).origin !== miguOrigin) throw new MiguPortalError("咪咕创作者页面已关闭或离开");
   };
-  const verifyAccount = strictLoginCheck ?? (async () => {
+  const verifySession = strictLoginCheck ?? (async () => {
     const identity = await pollMigu(signal, stepTimeout, async () => {
       guard();
       const state = await miguPortalLoginState(page);
@@ -132,10 +133,18 @@ export function miguPage(
     if (!identity) throw Error("MIGU_IDENTITY_LOADING_TIMEOUT");
     if (identity.marker !== loginMarker) throw new MiguPortalError("咪咕登录状态已变化，请在账号管理核对");
   });
+  const verifyAccount = async () => {
+    await verifySession();
+    if (!initialCreatorId) return;
+    const creatorId = await miguPortalCreatorId(page);
+    guard();
+    // Some upload views hide the creator sidebar. Verify the ID whenever it is displayed.
+    if (creatorId && creatorId !== initialCreatorId) throw Error("MIGU_IDENTITY_UNVERIFIED");
+  };
   return { page, loginMarker, signal, guard, verifyAccount, async verifyFiles(paths) {
     await verifyAccount();
     await beforeFileUpload?.(paths);
-    if (strictLoginCheck) await strictLoginCheck();
+    if (strictLoginCheck || initialCreatorId) await verifyAccount();
     guard();
   } };
 }

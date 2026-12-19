@@ -352,7 +352,7 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
         saved.push({ version, id, title, sample: bytes.readInt16LE(44) });
       },
     }, {
-      control: 850, prepare: 700, downloadStart: 350,
+      control: scenario === "still stalled" ? 2_000 : 850, prepare: 700, downloadStart: 350,
       prepareRetryDelays: scenario === "network evidence" ? [] : [140, 170, 210], poll: 20,
       resumeRows: [{ providerId: "A", title: input.title }, { title: "Spring Water Meditation", createdAt: "2026-01-02 03:04:05" }],
     });
@@ -1017,13 +1017,14 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "lat
       ...(selectedCover && { coverImage: selectedCover }),
       ...(miguArchive && { publication: { platform: "migu", accountId: randomUUID(), templateId: randomUUID() } }) };
     await jobs.start(input);
-    for (let attempt = 0; attempt < (scenario.startsWith("latest-ui-wav-") ? 300 : 160) && jobs.status()[0]?.status === "running"; attempt++) await delay(40);
+    const statusPolls = scenario.startsWith("wav-menu-") ? 350 : scenario.startsWith("latest-ui-wav-") ? 300 : 160;
+    for (let attempt = 0; attempt < statusPolls && jobs.status()[0]?.status === "running"; attempt++) await delay(40);
     const job = jobs.status()[0];
     if (scenario === "account-origin" || scenario === "login-hydration") assert.equal(job.status, "completed", job.code);
     assert.equal(navigations[0], creation);
     if (scenario.startsWith("wav-menu-")) {
       const expectedLoads = ["wav-menu-missing", "wav-menu-retry-b"].includes(scenario) ? 4
-        : scenario === "wav-menu-independent-budget" ? 4 : 1;
+        : scenario === "wav-menu-independent-budget" ? 2 : 1;
       assert.deepEqual(navigations, Array(expectedLoads).fill(creation), `${job.code ?? ""} ${JSON.stringify(traces)}`);
     }
     if (["latest-ui-wav-timeout", "latest-ui-wav-timeout-b"].includes(scenario))

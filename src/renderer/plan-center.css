@@ -139,7 +139,7 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 }
 .plan-table {
   width: 100%;
-  min-width: 47rem;
+  min-width: 58rem;
   border-collapse: collapse;
   text-align: left;
 }
@@ -157,7 +157,7 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 }
 .plan-table tbody tr:last-child > * { border-bottom: 0; }
 .plan-table tbody th {
-  width: 30%;
+  width: 22%;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -165,6 +165,12 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.plan-table-workflow {
+  width: 27%;
+  min-width: 11rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .plan-table .plan-table-empty {
   padding: 40px 16px;

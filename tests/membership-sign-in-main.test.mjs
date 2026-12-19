@@ -18,6 +18,37 @@ const module = { exports: {} };
 compileFunction(source, ["module", "exports", "require"])(module, module.exports, createRequire(import.meta.url));
 const { createMembershipAccess, membershipInvitationFromArguments } = module.exports;
 
+test("workspace calls share a slow account check and still require a valid session", async () => {
+  const account = { id: "trial-id", state: "trial", expiresAt: null, serverTime: "2026-12-18T12:00:00Z" };
+  let finish;
+  let checks = 0;
+  const access = createMembershipAccess("https://members.example.test", {
+    membershipEnabled: false,
+    openExternal: async () => {},
+    getDeviceId: async () => "test-device",
+    fetcher: async url => {
+      if (url.pathname === "/v1/status") return Response.json({ passwordSignIn: true });
+      if (url.pathname === "/v1/auth/password") return Response.json({ token: "f".repeat(64), account });
+      assert.equal(url.pathname, "/v1/account");
+      checks++;
+      return new Promise(resolve => { finish = resolve; });
+    },
+  });
+  assert.equal((await access.handle("password", { username: "trial", password: "fixture" })).ok, true);
+  const status = access.handle("status");
+  const workspace = Array.from({ length: 5 }, () => access.authorizeWorkspace());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(checks, 1);
+  finish(Response.json(account));
+  assert.deepEqual(await Promise.all(workspace), Array(5).fill(true));
+  assert.equal((await status).value.access, true);
+  const followup = access.authorizeWorkspace();
+  assert.equal(checks, 2);
+  finish(Response.json({ code: "SESSION_REPLACED" }, { status: 401 }));
+  assert.equal(await followup, false);
+  assert.equal(access.canUse(), false);
+});
+
 test("Windows invitation arguments accept only an unambiguous eight-character code", () => {
   assert.equal(membershipInvitationFromArguments(["--other", "rainfall-studio://invite/abc12DEF"]), "ABC12DEF");
   assert.equal(membershipInvitationFromArguments(["rainfall-studio://invite/00000000/"]), "00000000");

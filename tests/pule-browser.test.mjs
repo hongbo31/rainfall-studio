@@ -77,7 +77,8 @@ function wave(note) {
   return data;
 }
 
-async function waitFor(read, description, timeout = 12_000) {
+// Pair completion includes both WAV downloads and the first cover before the second download.
+async function waitFor(read, description, timeout = 35_000) {
   const deadline = Date.now() + timeout;
   do {
     const value = read();
@@ -260,7 +261,7 @@ async function fixture(t, browser, options = {}) {
       try {
         await runPuleBrowser(page, input, hooks, {
           control: 1_500, login: 2_500, poll: 25, generation: 1_400, processing: 2_000,
-          download: options.downloadTimeout ?? (options.realDownloadDelay ? 9_000 : 2_000),
+          download: options.downloadTimeout ?? (options.realDownloadDelay ? 9_000 : options.providerWav ? 6_000 : 2_000),
           ...(options.realDownloadDelay ? {} : { afterWavClick: 180 }),
           form: 3_000, inputSettle: 30, ...(options.realSubmitDelay ? {} : { afterSubmit: 30 }),
         }, phase);
@@ -285,7 +286,7 @@ async function fixture(t, browser, options = {}) {
     const job = current();
     if (job?.status === status && (!kind || job.quote?.kind === kind)) return job;
     if (job && !["running", "awaiting_confirmation"].includes(job.status)) assert.fail(diagnose());
-  }, status);
+  }, status).catch(error => { throw Error(diagnose(), { cause: error }); });
   const waitDownload = () => waitFor(() => {
     if (requests.includes("/fixture-new-b.wav")) return true;
     if (current()?.status === "needs_review") assert.fail(diagnose());

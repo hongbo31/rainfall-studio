@@ -4,7 +4,7 @@ import type { AppUpdateFailure, AppUpdateStatus } from "../../shared/app-update"
 import { isRendererQueryCancelled } from "../query-scheduler";
 
 const stateLabels: Record<AppUpdateStatus["state"], string> = {
-  unsupported: "此运行方式不支持客户端内更新。",
+  unsupported: "此运行方式不支持客户端内更新。Windows 安装版支持自动更新。",
   "not-configured": "此安装包尚未配置更新源。",
   initializing: "安装初始化中，请稍后再检查。",
   idle: "点击检查更新，获取可用版本。",
@@ -46,10 +46,12 @@ export default function SoftwareUpdateSettings() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!status?.pending && status?.state !== "checking" && status?.state !== "downloading" && status?.state !== "initializing") return;
-    const timer = window.setInterval(() => void refresh(true), 1200);
+    const inProgress = status?.pending || status?.state === "checking" ||
+      status?.state === "downloading" || status?.state === "initializing";
+    if (!inProgress && (!status?.automatic || status.state === "downloaded")) return;
+    const timer = window.setInterval(() => void refresh(true), inProgress ? 1200 : 5000);
     return () => window.clearInterval(timer);
-  }, [refresh, status?.state, status?.pending]);
+  }, [refresh, status?.state, status?.pending, status?.automatic]);
 
   const check = async () => {
     setMessage("");
@@ -81,6 +83,9 @@ export default function SoftwareUpdateSettings() {
     (status.pending ? "更新程序仍在处理，请稍候。" : "请检查网络或系统代理后重试。") :
     receivingDone ? "更新包接收完成，正在校验并准备安装。" :
     download?.kind === "delta" ? "正在下载差分更新包…" :
+    status?.automatic && status.state === "idle" ? "已启用自动检查更新。" :
+    status?.automatic && status.state === "downloading" ? "正在下载新版，完成后将在下次启动时自动应用。" :
+    status?.automatic && status.state === "downloaded" ? "新版已下载，下次启动时自动应用。" :
     status ? stateLabels[status.state] : "正在读取更新状态…";
 
   return (

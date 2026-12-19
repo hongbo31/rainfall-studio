@@ -130,7 +130,10 @@ test("a video-only uploads page reports missing audio access before touching any
   };
   await assert.rejects(() => runMiguPortal(page, input), { message: "MIGU_AUDIO_TAB_UNAVAILABLE" });
   assert.deepEqual(captures, ["MIGU_AUDIO_TAB_UNAVAILABLE"]);
-  assert.deepEqual(steps.map(([step]) => step), ["checking-login", "opening-audio-upload", "checking-duplicate-titles"]);
+  assert.deepEqual(steps, [
+    ["checking-login", undefined], ["checking-login", "already-authenticated"],
+    ["opening-audio-upload", undefined], ["checking-duplicate-titles", undefined],
+  ]);
   const log = await report();
   assert.deepEqual(log.uploads, []);
   assert.deepEqual(log.submitted, []);
@@ -151,8 +154,8 @@ test("waits for the official audio tab to become visible and verifies the upload
   assert.deepEqual(result.publishedTitles, ["模拟歌曲一", "模拟歌曲二"]);
   assert.deepEqual((await report()).submitted, result.publishedTitles);
   assert.equal(await page.evaluate(() => window.miguAudioTabClicks), 2);
-  assert.deepEqual(steps.slice(0, 5).map(([step]) => step), [
-    "checking-login", "opening-audio-upload", "checking-duplicate-titles", "uploading-audio", "checking-uploaded-audio",
+  assert.deepEqual(steps.slice(0, 6).map(([step]) => step), [
+    "checking-login", "checking-login", "opening-audio-upload", "checking-duplicate-titles", "uploading-audio", "checking-uploaded-audio",
   ]);
 });
 
@@ -311,7 +314,13 @@ test("continues after the official upload dialog removes successful rows and clo
   const { runMiguPortal, page, input, report } = await fixture(t, { audioDialogAutoCloses: true });
   const controller = new AbortController();
   input.signal = controller.signal;
-  const deadline = setTimeout(() => controller.abort(), 8_000);
+  let deadline;
+  const recordStep = input.onStep;
+  input.onStep = async (step, detail) => {
+    if (step === "uploading-audio") deadline = setTimeout(() => controller.abort(), 8_000);
+    if (step === "checking-uploaded-audio") clearTimeout(deadline);
+    await recordStep(step, detail);
+  };
   t.after(() => clearTimeout(deadline));
   const result = await runMiguPortal(page, input);
   assert.deepEqual(result.publishedTitles, ["模拟歌曲一", "模拟歌曲二"]);

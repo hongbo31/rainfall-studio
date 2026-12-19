@@ -97,7 +97,7 @@ test("retention skips shared audio, active plans, items awaiting reconciliation 
   work("linked-path", [linked]);
   work("unknown-origin", [unknown], { providerSongIds: [] });
   repo.save("settings", { id: "plan-center:run:active", value: { id: "active", state: "running" } });
-  repo.save("settings", { id: "plan-center:item:active", value: { workId: "active-plan", runId: "active", state: "completed" } });
+  repo.save("settings", { id: "plan-center:item:active", value: { workId: "active-plan", runId: "active", state: "waiting_workflow" } });
   repo.save("settings", { id: "plan-center:item:uncertain", value: { workId: "awaiting-reconciliation", state: "unknown" } });
   const outside = path.join(root, "elsewhere");
   fs.renameSync(path.dirname(linked.file), outside);
@@ -106,6 +106,32 @@ test("retention skips shared audio, active plans, items awaiting reconciliation 
   assert.equal(report.files, 0);
   assert.equal(repo.workSummary().audioA, 6);
   assert.ok(fs.existsSync(path.join(outside, path.basename(linked.file))));
+});
+
+test("completed songs expire within blocked plans while incomplete, unreconciled, and publishing songs stay", t => {
+  const { repo, studio, recording, work } = fixture(t);
+  const completed = [recording("completed-A", 8), recording("completed-B", 8)];
+  work("completed-song", completed);
+  work("unfinished-song", [recording("unfinished", 8)]);
+  work("published-unknown", [recording("published-unknown", 8)]);
+  work("generation-unknown", [recording("generation-unknown", 8)]);
+  repo.save("settings", { id: "plan-center:run:batch", value: { id: "batch", state: "blocked" } });
+  for (const [id, state, runId] of [
+    ["completed-song", "completed", "batch"],
+    ["unfinished-song", "blocked", "batch"],
+    ["published-unknown", "completed", "batch"],
+    ["generation-unknown", "unknown", "finished-run"],
+  ]) {
+    repo.save("settings", { id: "plan-center:item:" + id, value: { id, state, runId, workId: id } });
+  }
+  repo.save("settings", { id: "plan-center:publish:uncertain", value: { itemId: "published-unknown", state: "unknown" } });
+  const report = cleanupLocalSongAudio(studio, now);
+  assert.equal(report.works, 1);
+  assert.equal(report.files, 2);
+  assert.ok(completed.every(asset => !fs.existsSync(asset.file)));
+  assert.ok(!repo.get("works", "completed-song").assets.audio_A);
+  for (const id of ["unfinished-song", "published-unknown", "generation-unknown"])
+    assert.ok(repo.get("works", id).assets.audio_A);
 });
 
 test("retries a locked file without deleting a newer replacement and bypasses simulation", t => {

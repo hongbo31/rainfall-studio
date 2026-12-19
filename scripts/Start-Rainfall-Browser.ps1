@@ -102,6 +102,8 @@ $fingerprintParts.Add("lock=$lockHash")
 $fingerprintParts.Add("updateFeed=$($env:RAINFALL_UPDATE_FEED_URL)")
 $fingerprintParts.Add("membershipEnabled=$($env:RAINFALL_MEMBERSHIP_ENABLED)")
 $fingerprintParts.Add("membershipRelease=$($env:RAINFALL_MEMBERSHIP_RELEASE_URL)")
+$fingerprintParts.Add("membershipDiscovery=$($env:RAINFALL_MEMBERSHIP_DISCOVERY_URL)")
+$fingerprintParts.Add("membershipDiscoveryKey=$($env:RAINFALL_MEMBERSHIP_DISCOVERY_KEY)")
 foreach ($name in @('src','assets','scripts','templates','package.json','package-lock.json','tsconfig.json')) {
     $item = Join-Path $snapshot $name
     if (Test-Path -LiteralPath $item -PathType Container) {

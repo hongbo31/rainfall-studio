@@ -19,6 +19,15 @@ if ($UpdateBaseSha256 -and (!$Installer -or $UpdateBaseSha256 -cnotmatch '^[0-9a
 if ($PSVersionTable.PSVersion.Major -ne 7 -or !$IsWindows -or ![Environment]::Is64BitOperatingSystem) {
   throw '请使用 64 位 Windows 和 PowerShell 7。'
 }
+if ($Installer) {
+  $membershipEndpoint = $null
+  if (![Uri]::TryCreate($env:RAINFALL_MEMBERSHIP_RELEASE_URL, [UriKind]::Absolute, [ref]$membershipEndpoint) -or
+      $membershipEndpoint.Scheme -ne 'https' -or $membershipEndpoint.IsLoopback -or
+      $membershipEndpoint.AbsolutePath -ne '/' -or $membershipEndpoint.UserInfo -or
+      $membershipEndpoint.Query -or $membershipEndpoint.Fragment) {
+    throw '正式安装包需要 RAINFALL_MEMBERSHIP_RELEASE_URL。请配置外部可访问且不含路径、凭证或参数的 HTTPS 根地址。'
+  }
+}
 $git = (Get-Command git.exe -ErrorAction SilentlyContinue).Source
 if (!$git) { throw '请先安装 Git for Windows，并重新打开 PowerShell 7。' }
 . (Join-Path $PSScriptRoot 'scripts/Build-ArtifactRetention.ps1')
@@ -154,7 +163,7 @@ $verified = $false
 $ownsRun = $false
 $originalPath = $env:Path
 $originalEnvironment = @{}
-foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_SMS_APK_DIR', 'RAINFALL_UPDATE_FEED_URL')) {
+foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_SMS_APK_DIR', 'RAINFALL_UPDATE_FEED_URL', 'RAINFALL_MEMBERSHIP_ENABLED')) {
   $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
@@ -173,6 +182,7 @@ try {
   $env:ELECTRON_CACHE = Join-Path $buildCache 'electron'
   $env:ELECTRON_SKIP_BINARY_DOWNLOAD = '1'
   if ($updateFeedUrl) { $env:RAINFALL_UPDATE_FEED_URL = $updateFeedUrl }
+  if ($Installer) { $env:RAINFALL_MEMBERSHIP_ENABLED = '0' }
   Write-Host "构建与验证：$scratch"
   Write-Host "缓存：$buildCache"
   Write-Host "成品：$output"

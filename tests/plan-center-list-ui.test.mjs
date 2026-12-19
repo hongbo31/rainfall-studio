@@ -30,6 +30,8 @@ test("Plan Center filters by platform and name, pages results and restores the s
         mode: 'simulation',
         artists: [],
         platformWorkflow: { nodes: [
+          { id: 'lyrics', label: 'AI作词', kind: 'lyrics', available: true },
+          { id: 'creation', label: '创作中心', kind: 'creation', available: true },
           { id: 'publish:migu', label: '咪咕音乐', kind: 'publish', available: true },
           { id: 'publish:fanqie', label: '番茄音乐', kind: 'publish', available: true },
         ] },
@@ -51,6 +53,11 @@ test("Plan Center filters by platform and name, pages results and restores the s
     ...fixturePlans("fanqie", "夜雨番茄", 12),
     ...fixturePlans("fanqie", "秋风番茄", 4),
   ];
+  rows[0].plan.workflow.graph = {
+    nodes: ["publish:migu", "lyrics", "creation"],
+    edges: [{ from: "creation", to: "publish:migu" }, { from: "lyrics", to: "creation" }],
+  };
+  rows[55].plan.workflow.graph = { nodes: ["publish:fanqie"], edges: [] };
   rows[0].latest = { id: "latest-run", state: "failed", source: "manual", createdAt: "2026-12-05T17:23:00Z" };
   rows[0].active = { id: "older-run", state: "waiting", source: "manual", createdAt: "2026-12-05T15:00:00Z" };
   const requests = [];
@@ -96,11 +103,13 @@ test("Plan Center filters by platform and name, pages results and restores the s
   const view = await openPlanCenter();
   await expect(view.names).toHaveCount(50);
   const table = view.page.getByRole("table", { name: "计划列表" });
-  await expect(table.getByRole("columnheader")).toHaveText(["名称", "创建时间", "最新执行时间", "执行结果", "操作"]);
+  await expect(table.getByRole("columnheader")).toHaveText(["名称", "画布流程", "创建时间", "最新执行时间", "执行结果", "操作"]);
   const recent = table.getByRole("row").filter({ has: view.page.getByRole("rowheader", { name: "秋风咪咕1", exact: true }) });
+  await expect(recent.getByRole("cell").first()).toHaveText("AI作词 → 创作中心 → 咪咕音乐");
   await expect(recent.locator('time[datetime="2026-12-05T17:23:00Z"]')).toHaveText("2026/12/06 01:23");
   const notRun = table.getByRole("row").filter({ has: view.page.getByRole("rowheader", { name: "秋风咪咕2", exact: true }) });
-  await expect(notRun.getByRole("cell").nth(1)).toHaveText("—");
+  await expect(notRun.getByRole("cell").first()).toHaveText("无画布");
+  await expect(notRun.getByRole("cell").nth(2)).toHaveText("—");
 
   const toolbar = view.page.getByRole("search", { name: "查询计划" });
   await expect(toolbar).toBeVisible();
@@ -144,6 +153,8 @@ test("Plan Center filters by platform and name, pages results and restores the s
 
   await view.platform.selectOption("fanqie");
   await expect(view.names.first()).toHaveText("夜雨番茄1");
+  const single = table.getByRole("row").filter({ has: view.page.getByRole("rowheader", { name: "夜雨番茄1", exact: true }) });
+  await expect(single.getByRole("cell").first()).toHaveText("番茄音乐");
   await expect.poll(latestDashboard).toEqual({ page: 1, query: "", platform: "fanqie", pageSize: 10 });
   await next.click();
   await expect(view.names.first()).toHaveText("夜雨番茄11");

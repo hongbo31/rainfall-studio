@@ -19,13 +19,13 @@ const fixture = build({
     ] };
     const value = { data, runtime: {}, call: window.fixtureCall, go: () => {} };
     createRoot(document.getElementById('root')).render(<Context.Provider value={value}>
-      <QishuiStudioAutomation accountId="miaoxiang-account" onBusy={() => {}} />
+      <QishuiStudioAutomation accountId="miaoxiang-account" {...window.fixtureScope} onBusy={() => {}} />
     </Context.Provider>);
   ` },
   bundle: true, write: false,
 });
 
-async function setup(t) {
+async function setup(t, scope) {
   const { outputFiles } = await fixture;
   const browser = await launchHeadlessChromium(chromium);
   const pageErrors = [];
@@ -42,7 +42,8 @@ async function setup(t) {
     if (method === "migu.templates.list") return [{ id: "migu-template", accountId: "migu-account", name: "静态封面模板",
       instrumental: true, gender: "female", language: "中文", genres: ["国风"], aName: "甲", bName: "乙",
       generateCover: false, coverAssetId: "00000000-0000-4000-8000-000000000001", promptTemplateId: null }];
-    if (method === "qishui.studio.status" || method === "qishui.studio.start") return null;
+    if (method === "qishui.studio.status") return scope?.checkpoint ?? null;
+    if (method === "qishui.studio.start") return null;
     throw Error(`Unexpected fixture call: ${method}`);
   });
   const origin = "http://127.0.0.1/";
@@ -50,10 +51,24 @@ async function setup(t) {
     ? route.fulfill({ contentType: "text/html; charset=utf-8", body: '<html lang="zh-CN"><div id="root"></div></html>' })
     : route.abort());
   await page.goto(origin);
+  if (scope) await page.evaluate(({ requestScope, savedFailure }) => {
+    window.fixtureScope = { requestScope, savedFailure };
+  }, scope);
   await page.addScriptTag({ content: outputFiles[0].text });
-  await expect(page.getByLabel("写歌模式")).toBeVisible();
+  if (!scope) await expect(page.getByLabel("写歌模式")).toBeVisible();
   return { page, calls };
 }
+
+test("妙响任务详情显示已保存的编辑器错误，通用导出检查点不覆盖它", async t => {
+  const requestScope = "00000000-0000-4000-8000-000000000001";
+  const { page, calls } = await setup(t, { requestScope,
+    checkpoint: { requestId: requestScope, state: "unknown", step: "exporting-first", reason: "QISHUI_EXPORT_RECEIPT_UNKNOWN" },
+    savedFailure: { step: "editor-reopening-3", reason: "QISHUI_EXPORT_EDITOR_TIMEOUT", title: "大锅热气" },
+  });
+  await expect.poll(() => calls.filter(call => call.method === "qishui.studio.status").length).toBeGreaterThan(0);
+  await expect(page.getByText(/仍未确认编辑器加载了原音轨/u)).toBeVisible();
+  await expect(page.getByText(/上次执行在等待导出回执时中断/u)).toHaveCount(0);
+});
 
 test("妙响写歌模式切换保留经典创作表单，并按类别显示 AI 模型和素材", async t => {
   const { page } = await setup(t);

@@ -484,7 +484,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
   {!detail&&selected&&!!runQuery.error&&<p className="plan-error" role="alert">{message(errorCode(runQuery.error))}</p>}
   <div className="plan-table-frame">
    <table className="plan-table" aria-label="计划列表" aria-busy={listLoading}>
-    <thead><tr><th scope="col">名称</th><th scope="col">创建时间</th><th scope="col">最新执行时间</th><th scope="col">执行结果</th><th scope="col">操作</th></tr></thead>
+    <thead><tr><th scope="col">名称</th><th scope="col">画布流程</th><th scope="col">创建时间</th><th scope="col">最新执行时间</th><th scope="col">执行结果</th><th scope="col">操作</th></tr></thead>
     <tbody>
      {pagePlans.map(({plan,active:running,latest:recent,deleteBlocked:locked})=>{
       const latest=recent??running;
@@ -492,6 +492,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
       const opening=pending?.kind==='edit'&&pending.id===plan.id;
       return <tr key={plan.id} id={`plan-${plan.id}`}>
        <th scope="row">{plan.title}</th>
+       <td className="plan-table-workflow">{plan.workflow?.graph?planWorkflowLabel(plan.workflow.graph,workflowCatalog):'无画布'}</td>
        <td>{plan.createdAt?<time dateTime={plan.createdAt} title="北京时间">{formatTime(plan.createdAt)}</time>:'—'}</td>
        <td>{latest?.createdAt?<time dateTime={latest.createdAt} title="北京时间">{formatTime(latest.createdAt)}</time>:'—'}</td>
        <td><span className={latest?`plan-run-status is-${latest.state}`:'plan-run-status'}>{latest?message(latest.state):'未执行'}</span></td>
@@ -509,7 +510,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
        </div></td>
       </tr>;
      })}
-     {pagePlans.length===0&&<tr><td colSpan={5} className="plan-table-empty" role="status">
+     {pagePlans.length===0&&<tr><td colSpan={6} className="plan-table-empty" role="status">
       {listLoading?<LoadingIndicator label="正在读取计划…" />:dashboard.value
        ?(search.trim()||platform?'未找到匹配的计划':'暂无计划')
        :<><span>计划列表读取失败</span> <button type="button" onClick={()=>void dashboard.refresh()}>重试</button></>}

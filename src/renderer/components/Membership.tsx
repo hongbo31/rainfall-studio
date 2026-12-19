@@ -70,18 +70,18 @@ export default function MembershipWorkspace({ children }: React.PropsWithChildre
   const [status, setStatus] = useState<MembershipStatus>();
   const [failure, setFailure] = useState("");
   const [open, setOpen] = useState<MembershipPanel | null>(null);
-  const refreshSequence = useRef(0);
-  const refresh = useCallback(async () => {
-    const sequence = ++refreshSequence.current;
-    try {
-      const next = await request<MembershipStatus>("status");
-      if (sequence !== refreshSequence.current) return;
+  const refreshPending = useRef<Promise<void> | null>(null);
+  const refresh = useCallback(() => {
+    if (refreshPending.current) return refreshPending.current;
+    const pending = request<MembershipStatus>("status").then(next => {
       setStatus(next);
       if (!next.account) setOpen(null);
       setFailure("");
-    } catch (error) {
-      if (sequence === refreshSequence.current) setFailure(errorText(error));
-    }
+    }).catch(error => setFailure(errorText(error))).finally(() => {
+      if (refreshPending.current === pending) refreshPending.current = null;
+    });
+    refreshPending.current = pending;
+    return pending;
   }, []);
   const close = useCallback(() => setOpen(null), []);
   useEffect(() => {

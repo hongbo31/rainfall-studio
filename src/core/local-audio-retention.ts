@@ -19,7 +19,9 @@ function protectedWorks(s: Studio) {
     .filter(({ value }) => ["dispatching", "submitted", "reviewing", "unknown"].includes(value.state))
     .map(({ value }) => value.itemId));
   for (const { value: item } of s.repo.settingsByPrefix("plan-center:item:")) {
-    if (item.workId && (activeRuns.has(item.runId) || unsettledItems.has(item.id) || item.state === "unknown"))
+    // A completed song can expire independently of other songs in the same run.
+    const unfinishedInActiveRun = item.state !== "completed" && activeRuns.has(item.runId);
+    if (item.workId && (unfinishedInActiveRun || unsettledItems.has(item.id) || item.state === "unknown"))
       protectedIds.add(item.workId);
   }
   const pendingPublications = [

@@ -95,6 +95,9 @@ async function setup(t, options = {}) {
     trace(step, phase, page, songIndex, error, details) {
       timeline.push({kind: 'trace', step, phase, page, songIndex, error, details, at: performance.now()});
     },
+    archiveObserved() {
+      timeline.push({kind: 'archive-observed'});
+    },
     watch(page) {
       timeline.push({kind: 'watch', page});
       return () => timeline.push({kind: 'unwatch', page});
@@ -110,6 +113,7 @@ test('native directory form uses four scoped temporary file choosers for each of
   const {context, originalPage, openedPages, first, second, timeline, site, callbacks} = await setup(t, {nestedCover: true, secondWithLyricsAndProof: true});
   const page = await execute(context, [first, second], callbacks);
   assert.equal(page, originalPage);
+  assert.equal(timeline.filter(event => event.kind === 'archive-observed').length, 1);
   assert.deepEqual(context.pages(), [originalPage]);
   assert.deepEqual(openedPages, [], 'the upload form and account checks reuse the original tab');
   assert.deepEqual(site.requests.filter(url => ['/creator/music/home', '/creator/music/publishWorks',
