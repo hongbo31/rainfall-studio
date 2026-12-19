@@ -1,4 +1,9 @@
 # Rainfall Studio 项目交接
+
+## Windows 自动更新安装版（2026-12-19）
+
+preview.45 接入安装版自动检查，沿用正式 Windows 更新源。隔离安装位置与生产作品库分离。[更新机制](2026-12-19-client-automatic-updates.md)
+
 ## 计划生成音频保留七天（2026-12-18）
 
 总览对应的计划生成音频加入启动及北京时间 00:00 清理。C、E 均完成 TypeScript 和 SQLite 定向验证，E 原工作台入口已构建。真实库只读盘点，本轮没有删除真实文件。[清理范围、验证及回退](2026-12-18-local-song-audio-retention.md)

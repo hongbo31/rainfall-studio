@@ -23,6 +23,7 @@ export interface AppUpdateStatus {
   supported: boolean;
   state: AppUpdateState;
   currentVersion: string;
+  automatic?: true;
   releaseName?: string;
   failure?: AppUpdateFailure;
   pending?: true;

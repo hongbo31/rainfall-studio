@@ -82,6 +82,19 @@ test("Configuration Center reports a stalled update and continues observing the 
   await expect(install).toBeEnabled();
   assert.deepEqual([checks, installs], [1, 0]);
 
+  status = { ...initial, state: "idle", automatic: true };
+  await page.getByRole("tab", { name: "外观", exact: true }).click();
+  await page.getByRole("tab", { name: "客户端更新", exact: true }).click();
+  await expect(panel.getByRole("status")).toContainText("已启用自动检查更新");
+  status = { ...initial, state: "downloading", automatic: true, pending: true };
+  await page.clock.runFor(5500);
+  await expect(panel.getByRole("status")).toContainText("将在下次启动时自动应用");
+  status = { ...initial, state: "downloaded", automatic: true, releaseName: "1.0.2" };
+  await page.clock.runFor(1500);
+  await expect(panel.getByRole("status")).toContainText("下次启动时自动应用");
+  await expect(panel.getByRole("status")).toContainText("1.0.2");
+  assert.deepEqual([checks, installs], [1, 0]);
+
   status = { ...initial, supported: false, state: "unsupported" };
   await page.getByRole("tab", { name: "外观", exact: true }).click();
   await page.getByRole("tab", { name: "客户端更新", exact: true }).click();

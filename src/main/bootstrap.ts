@@ -2390,6 +2390,7 @@ app
       watchFullDownload: offlineAcceptance ? undefined : (feedUrl, signal, report) =>
         watchNativeAppUpdate({ feedUrl, packagesDirectory, fetch: fetchUpdate }, signal, report),
     });
+    if (!offlineAcceptance) appUpdater.startAutomaticChecks();
     protocol.handle("app", async (request) => {
       const url = new URL(request.url);
       const rel = decodeURIComponent(url.pathname);
@@ -2439,6 +2440,7 @@ app
 let closing = false;
 let shutdownComplete = false;
 app.on("before-quit", (e) => {
+  appUpdater?.stopAutomaticChecks();
   if (shutdownComplete) return;
   e.preventDefault();
   if (closing) return;
