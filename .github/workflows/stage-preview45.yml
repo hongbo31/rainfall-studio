@@ -1,0 +1,113 @@
+name: Stage Windows automatic-update release
+
+on:
+  push:
+    branches: [codex/windows-auto-update-preview45]
+    paths: [.github/workflows/stage-preview45.yml]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stage-windows-preview45
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RAINFALL_MEMBERSHIP_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ba0f85c90212eabc0c4d87b52f231a36c3fbd94f
+
+      - name: Build and verify installer and differential update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '0.12.0-preview.45'
+          if ((Get-Content package.json -Raw | ConvertFrom-Json).version -cne $version) { throw 'Unexpected version' }
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'rainfall-studio-build'
+          $baseOutput = Join-Path $buildRoot 'published-preview40'
+          $baseFeedName = '0.12.0-preview.40-df129401'
+          $baseFolder = Join-Path $baseOutput "update-feed/$baseFeedName"
+          New-Item -ItemType Directory -Path $baseFolder -Force | Out-Null
+          $baseName = 'RainfallStudioClient-0.12.0-preview40-full.nupkg'
+          $baseHash = '76ed43bf19ce179e4d1ef5798d05c2c1c17c6b9cd316db56dd0328f4d567e435'
+          foreach ($file in @($baseName,'RELEASES')) {
+            gh release download v0.12.0-preview.40 --repo $env:GITHUB_REPOSITORY --dir $baseFolder --pattern $file
+            if ($LASTEXITCODE -ne 0) { throw "Cannot obtain official base asset $file" }
+          }
+          if ((Get-FileHash -LiteralPath (Join-Path $baseFolder $baseName)).Hash -ine $baseHash) { throw 'Official preview.40 hash mismatch' }
+          $sha = (Get-FileHash -LiteralPath (Join-Path $baseFolder 'RELEASES')).Hash.ToLowerInvariant()
+          if ($sha -cne '9bc022591e7463ceca78cc67fc6c10b1a226c1ee541d95d655c88ba8a7ff0d61') { throw 'Official RELEASES hash mismatch' }
+          $records = Join-Path $buildRoot 'records'
+          New-Item -ItemType Directory -Path $records -Force | Out-Null
+          @{
+            kind='rainfall-studio-verified-build';id='rsb-df129401';lane='main';outputDirectory=$baseOutput
+            sourceCommit='6ac56fd655acfcd626bf39ebaeab8bf0603c9e43'
+            installerVerifiedFiles=3568;updateFeedDirectory="update-feed/$baseFeedName"
+            updatePackageName=$baseName;updatePackageSha256=$baseHash;updateReleasesSha256=$sha
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $records 'rsb-df129401.json') -Encoding utf8
+          $apk = Join-Path $buildRoot 'android-sms'
+          New-Item -ItemType Directory -Path $apk -Force | Out-Null
+          foreach ($file in @('Rainfall-SMS.apk','Rainfall-SMS.apk.sha256')) {
+            Copy-Item -LiteralPath ".github/release-assets/$file" -Destination $apk
+          }
+          $out = Join-Path $buildRoot 'preview45'
+          & ./Build-Latest.ps1 -Local -Installer -DeferCleanup -BuildRoot $buildRoot -OutputDirectory $out -UpdateBaseSha256 $baseHash
+          if ($LASTEXITCODE -ne 0) { throw 'Windows build verification failed' }
+          $out | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-output.txt')
+
+      - name: Upload verified assets to the existing draft
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source='ba0f85c90212eabc0c4d87b52f231a36c3fbd94f'
+          $tag='v0.12.0-preview.45'
+          $draftId=489053628
+          $draft=gh api "repos/$env:GITHUB_REPOSITORY/releases/$draftId" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$draft.draft -or $draft.tag_name -cne $tag -or $draft.target_commitish -cne $source) {
+            throw 'The intended draft was changed'
+          }
+          $out=Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-output.txt')
+          $feeds=@(Get-ChildItem -LiteralPath (Join-Path $out 'update-feed') -Directory)
+          $setup=@(Get-ChildItem -LiteralPath $out -Filter '*-Setup.exe' -File)
+          if ($feeds.Count -ne 1 -or $setup.Count -ne 1) { throw 'Incomplete delivery' }
+          $feed=$feeds[0].FullName
+          $index=Get-Content -LiteralPath (Join-Path $feed 'rainfall-update-delta.json') -Raw | ConvertFrom-Json
+          if ($index.baseVersion -cne '0.12.0-preview.40' -or $index.targetVersion -cne '0.12.0-preview.45') {
+            throw 'Incorrect update base or target'
+          }
+          foreach ($name in @($index.delta.name,'rainfall-update-delta.json')) {
+            $file=Get-Item -LiteralPath (Join-Path $feed $name)
+            $hash=(Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            "$hash  $name" | Set-Content -LiteralPath "$($file.FullName).sha256" -Encoding ascii
+          }
+          $paths=@($setup[0].FullName,($setup[0].FullName+'.sha256')) + @(foreach($name in @('RELEASES','RELEASES.sha256',
+            $index.full.name,($index.full.name+'.sha256'),$index.delta.name,($index.delta.name+'.sha256'),
+            'rainfall-update-delta.json','rainfall-update-delta.json.sha256')) {Join-Path $feed $name})
+          $existing=gh api "repos/$env:GITHUB_REPOSITORY/releases/$draftId/assets" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect draft assets' }
+          foreach ($path in $paths) {
+            $item=Get-Item -LiteralPath $path
+            $digest='sha256:'+ (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()
+            $current=@($existing | Where-Object name -ceq $item.Name)
+            if ($current.Count -eq 1 -and $current[0].state -eq 'uploaded' -and $current[0].digest -ceq $digest) { continue }
+            gh release upload $tag $item.FullName --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Upload failed: $($item.Name)" }
+          }
+          $actual=gh api "repos/$env:GITHUB_REPOSITORY/releases/$draftId/assets" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $actual.Count -ne $paths.Count) { throw 'Incomplete draft' }
+          foreach ($path in $paths) {
+            $item=Get-Item -LiteralPath $path
+            $digest='sha256:'+ (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()
+            $remote=@($actual | Where-Object name -ceq $item.Name)
+            if ($remote.Count -ne 1 -or $remote[0].state -ne 'uploaded' -or $remote[0].size -ne $item.Length -or $remote[0].digest -cne $digest) {
+              throw "Digest verification failed: $($item.Name)"
+            }
+          }
+          Write-Host 'All 10 assets passed remote verification. The release remains a draft.'
