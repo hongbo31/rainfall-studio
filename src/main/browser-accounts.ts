@@ -30,7 +30,7 @@ import { inspectMiguPortalLogin } from "./migu/portal";
 import { miguPortalLoginMarker } from "./migu/portal-page";
 import { doubaoLoginState, doubaoOrigin, prepareDoubaoChat, type DoubaoChat } from "./doubao-browser";
 import type { DoubaoLyricOptions } from "../shared/doubao-lyrics";
-import { inspectNeteaseSession, neteaseUploadUrl } from "./netease/session";
+import { inspectNeteaseSession, neteaseUploadUrl, openNeteaseUploadPage } from "./netease/session";
 
 export function scopedDirectory(root: string, ...parts: string[]) {
   let directory = root;
@@ -795,7 +795,10 @@ export class PlatformBrowserSessions {
       (sunoTask ? undefined : pages.find(tab => tab.url() === "about:blank"));
     const page = existing ?? (sunoTask ? await openSunoProfileWindow(context) : await context.newPage());
     guard();
-    if (!existing || page.url() === "about:blank")
+    const neteaseUpload = account.provider === "netease" && url === neteaseUploadUrl;
+    const reuse = !!existing && page.url() !== "about:blank";
+    const uploadFallback = neteaseUpload ? await openNeteaseUploadPage(page, reuse, guard) : false;
+    if (!neteaseUpload && !reuse)
       await navigatePlatformPage(page, url, 20_000, {
         platform: "ACCOUNT", origin: url === platformAccountLoginUrl(account.provider) ? new URL(url).origin : undefined,
         waitUntil: account.provider === "yourmusic" ? "commit" : undefined, guard,
@@ -808,6 +811,7 @@ export class PlatformBrowserSessions {
     return {
       ...this.status(account.id),
       workWindow: this.workWindow(account,artistId,true),
+      ...(neteaseUpload ? { uploadFallback } : {}),
       ...(account.provider === "qishui" ? { qishuiState: await inspectQishuiSession(page) } : {}),
       ...(account.provider === "yourmusic" ? { puleState: await inspectPuleSession(page) } : {}),
       ...(account.provider === "migu" ? await this.miguStatus(account.id) : {}),

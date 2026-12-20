@@ -2,7 +2,6 @@ import { build } from "esbuild";
 import { build as viteBuild } from "vite";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { stageRemoteAssistApk } from "../src/main/remote-assist-apk.ts";
 import { createMembershipDiscovery } from "../src/main/membership-discovery.ts";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
@@ -38,8 +37,6 @@ if (updateFeedUrl) {
   if (!parsed.pathname.endsWith("/")) parsed.pathname += "/";
 }
 await fs.mkdir(output, { recursive: true });
-await stageRemoteAssistApk(path.resolve(projectRoot, process.env.RAINFALL_SMS_APK_DIR ||
-  path.join("..", `${path.basename(projectRoot)}-build`, "android-sms")), output);
 for (const [name, source] of Object.entries({
   "dot-rename-exclusive.ps1": "src/core/inbox/dot-rename-exclusive.ps1",
   "dot-volume-facts.ps1": "src/core/inbox/dot-volume-facts.ps1",

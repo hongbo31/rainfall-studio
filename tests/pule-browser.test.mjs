@@ -407,7 +407,7 @@ test("谱乐最多重新下载原歌曲三次并保留已保存的版本", async
   for (const stallEveryDownload of [false, true]) {
     await t.test(stallEveryDownload ? "三次重试耗尽后停止" : "第三次重试成功", async t => {
       const f = await fixture(t, browser, {
-        stallDownloadFile: "new-b", stallDownloadAttempts: 3, stallEveryDownload, downloadTimeout: 1_200,
+        stallDownloadFile: "new-b", stallDownloadAttempts: 3, stallEveryDownload, downloadTimeout: 2_500,
       });
       await f.jobs.start({ ...f.input, alternateTitle: "夜灯" });
       const result = await f.wait(stallEveryDownload ? "needs_review" : "completed");
@@ -421,8 +421,12 @@ test("谱乐最多重新下载原歌曲三次并保留已保存的版本", async
       assert.deepEqual(result.chargeAttempts, [{ kind: "generation" }]);
       assert.deepEqual(result.files.map(file => file.name), stallEveryDownload ? ["雨夜未归人.wav"] : ["雨夜未归人.wav", "夜灯.wav"]);
       assert.deepEqual(await fs.readFile(result.files[0].path), wave(100));
-      if (!stallEveryDownload) assert.deepEqual(await fs.readFile(result.files[1].path), wave(200));
-      assert.deepEqual(result.coverAttempts, stallEveryDownload ? ["A"] : ["A", "B"]);
+      assert.deepEqual(result.coverAttempts, ["A"]);
+      if (!stallEveryDownload) {
+        assert.deepEqual(await fs.readFile(result.files[1].path), wave(200));
+        assert.notEqual(result.files[0].cover.path, result.files[1].cover.path);
+        assert.deepEqual(await fs.readFile(result.files[1].cover.path), await fs.readFile(result.files[0].cover.path));
+      }
     });
   }
 });

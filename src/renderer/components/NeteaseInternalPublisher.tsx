@@ -46,7 +46,10 @@ export default function NeteaseInternalPublisher({ accountId }: { accountId: str
       if (action === "close") {
         setNotice("已关闭网易云窗口。");
       } else {
-        setNotice(action === "open" ? "已在窗口打开网易音乐人后台。" : "已打开上传作品页面。");
+        const fallback = (result.value as { uploadFallback?: boolean }).uploadFallback;
+        setNotice(action === "open" ? "已在窗口打开网易音乐人后台。" : fallback
+          ? "上传直达页已失效。已打开音乐人首页，请登录后从后台进入作品发布。"
+          : "已打开上传作品页面。");
       }
       await read();
     } catch (cause) {

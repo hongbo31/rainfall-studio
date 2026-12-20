@@ -10,6 +10,14 @@ const writerItemSelector = '[data-log*="btn_web_aisong_lyric_writer_item"]';
 const lyricNavSelector = '[data-log*="btn_web_aisong_nav_lyric"]';
 const lyricInputSelector = 'textarea[data-log*="btn_web_aisong_lyrics_input_focus"], textarea.ai-lyric-input';
 
+function unavailableNotice(page: Page) {
+  return page.getByText(/^网络开小差了[，,]\s*请稍后重试[。！!]?$/u).filter({ visible: true }).first();
+}
+
+async function assertTianyinAvailable(page: Page) {
+  if (await unavailableNotice(page).isVisible()) throw Error("TIANYIN_SITE_UNAVAILABLE");
+}
+
 export type TianyinState = {
   opened: boolean;
   url: string;
@@ -39,7 +47,9 @@ async function loginVisible(page: Page) {
 }
 
 async function gotoHome(page: Page) {
-  await page.goto(tianyinHome, { waitUntil: "domcontentloaded", timeout: 45_000 });
+  const response = await page.goto(tianyinHome, { waitUntil: "domcontentloaded", timeout: 45_000 });
+  if (response && response.status() >= 500) throw Error("TIANYIN_SITE_UNAVAILABLE");
+  await assertTianyinAvailable(page);
 }
 
 function isWriterPage(url: URL) {
@@ -48,7 +58,7 @@ function isWriterPage(url: URL) {
 }
 
 function lyricComposer(page: Page) {
-  return page.locator(lyricInputSelector).first();
+  return page.locator(lyricInputSelector).filter({ visible: true }).first();
 }
 
 export async function enterTianyinWriterPage(page: Page) {
@@ -56,12 +66,15 @@ export async function enterTianyinWriterPage(page: Page) {
   if (await loginVisible(page)) return;
   if (!isWriterPage(new URL(page.url()))) {
     const nav = page.locator(lyricNavSelector).or(page.getByText("AI作词", { exact: true })).filter({ visible: true }).first();
+    await nav.or(unavailableNotice(page)).first().waitFor({ state: "visible", timeout: 15_000 });
+    await assertTianyinAvailable(page);
     await nav.click({ timeout: 15_000 });
     await page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href),
       { waitUntil: "domcontentloaded", timeout: 20_000 });
   }
   if (await loginVisible(page)) return;
-  await lyricComposer(page).waitFor({ state: "visible", timeout: 20_000 });
+  await lyricComposer(page).or(unavailableNotice(page)).first().waitFor({ state: "visible", timeout: 20_000 });
+  await assertTianyinAvailable(page);
 }
 
 /** 「AI作词」旁边的作词人按钮（下拉容器前面的那个 button）。 */
@@ -216,6 +229,8 @@ export async function writeTianyinLyrics(page: Page, input: { writer: string; pr
 
   const box = page.getByPlaceholder(/^说说你的想法或故事/u).filter({ visible: true }).first();
   try {
+    await box.or(unavailableNotice(page)).first().waitFor({ state: "visible", timeout: 20_000 });
+    await assertTianyinAvailable(page);
     await box.fill(input.prompt, { timeout: 20_000 });
   } catch (error) {
     if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;

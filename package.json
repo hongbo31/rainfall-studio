@@ -29,13 +29,11 @@
     "test:plan-fanqie": "node scripts/test-plan-fanqie.mjs"
   },
   "dependencies": {
-    "@peculiar/x509": "3.1.0",
     "archiver": "8.0.0",
     "better-sqlite3": "13.0.3",
     "electron-squirrel-startup": "1.0.1",
     "luxon": "3.7.2",
     "playwright-core": "1.64.1",
-    "reflect-metadata": "0.2.2",
     "sharp": "0.35.5",
     "yauzl": "3.4.0",
     "zod": "4.6.7"

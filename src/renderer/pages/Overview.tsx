@@ -1,4 +1,5 @@
 import HelpNote from "../components/HelpNote";
+import OverviewReferrals from "../components/OverviewReferrals";
 import React, { useCallback, useState } from "react";
 import { useStudio, PageHead, WorkCard, Badge, label } from "../context";
 import { accountSupportsTarget, type PlatformAccount } from "../../shared/platform-accounts";
@@ -6,6 +7,7 @@ import { platformTargets } from "../../shared/platform-config";
 import { useCenterQuery } from "../use-center-query";
 import { useWorksByIds } from "../use-works";
 import { useSeriesPage, type SeriesItem } from "../use-series";
+import "../overview.css";
 
 function SeriesWorkTitles({ workIds }: { workIds: string[] }) {
   const query = useWorksByIds(workIds ?? []);
@@ -86,44 +88,48 @@ export default function Overview() {
           </div>
         }
       />
-      <div className="stats">
-        <div>
-          <small>本地作品</small>
-          <strong>
-            {summary.total}
-            <em>首</em>
-          </strong>
-          <span>
-            {summary.audioA} 首已有音频
-            <HelpNote label="本地音频保留期">计划生成音频在作品库内保留 7 天。</HelpNote>
-          </span>
+      <OverviewReferrals />
+      <section className="overview-creation-data" aria-labelledby="overview-creation-data-title">
+        <h2 id="overview-creation-data-title">创作数据</h2>
+        <div className="stats">
+          <div>
+            <small>本地作品</small>
+            <strong>
+              {summary.total}
+              <em>首</em>
+            </strong>
+            <span>
+              {summary.audioA} 首已有音频
+              <HelpNote label="本地音频保留期">计划生成音频在作品库内保留 7 天。</HelpNote>
+            </span>
+          </div>
+          <div>
+            <small>成品目标进度</small>
+            <strong>
+              {r.finished}
+              <em>首成品</em>
+            </strong>
+            <HelpNote label="成品计数">版本和平台数量不重复计数。</HelpNote>
+          </div>
+          <div>
+            <small>生成预算 · 本地上限</small>
+            <strong>¥ {(r.cost.available / 100).toFixed(0)}</strong>
+            <span>
+              预占 ¥ {(r.cost.reserved / 100).toFixed(2)} · 平台余额未知
+            </span>
+          </div>
+          <div>
+            <small>今日候选预算</small>
+            <strong>
+              {r.candidate.available}
+              <em>个可用</em>
+            </strong>
+            <span>
+              已用 {r.candidate.spent} · 预占 {r.candidate.reserved}
+            </span>
+          </div>
         </div>
-        <div>
-          <small>成品目标进度</small>
-          <strong>
-            {r.finished}
-            <em>首成品</em>
-          </strong>
-          <HelpNote label="成品计数">版本和平台数量不重复计数。</HelpNote>
-        </div>
-        <div>
-          <small>生成预算 · 本地上限</small>
-          <strong>¥ {(r.cost.available / 100).toFixed(0)}</strong>
-          <span>
-            预占 ¥ {(r.cost.reserved / 100).toFixed(2)} · 平台余额未知
-          </span>
-        </div>
-        <div>
-          <small>今日候选预算</small>
-          <strong>
-            {r.candidate.available}
-            <em>个可用</em>
-          </strong>
-          <span>
-            已用 {r.candidate.spent} · 预占 {r.candidate.reserved}
-          </span>
-        </div>
-      </div>
+      </section>
       <section className="series">
         <div>
           <h2>{series[0]?.title || "系列与专辑"}</h2>

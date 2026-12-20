@@ -361,10 +361,6 @@
   }
   function showForm() {
     document.querySelector("main").hidden = false;
-    if (config.emptyHistory) emptySongs.hidden = false;
-    else addSong("old", config.previousTitle ?? "之前的歌曲");
-    for (const song of config.savedSongs ?? []) addSong(song.id, song.title);
-    if (config.oldSameTitle) addSong("old-same-title", "雨夜未归人");
     if (config.slowFields) {
       for (const field of [songTitle, lyrics, style]) {
         field.readOnly = true;
@@ -441,5 +437,9 @@
     }, 55);
     setTimeout(() => { busy.remove(); eventLog("settled"); }, 200);
   }
+  if (config.emptyHistory) emptySongs.hidden = false;
+  else addSong("old", config.previousTitle ?? "之前的歌曲");
+  for (const song of config.savedSongs ?? []) addSong(song.id, song.title);
+  if (config.oldSameTitle) addSong("old-same-title", "雨夜未归人");
 </script>
 </html>

@@ -57,6 +57,7 @@ export const tianyinReasonLabels: Record<string, string> = {
   TIANYIN_RESULT_TITLE_MISSING: "网易天音未返回可识别的歌名，请在官网窗口核对本轮结果",
   TIANYIN_RESULT_TIMEOUT: "等待网易天音返回歌词超时，请在该窗口核对结果",
   TIANYIN_BROWSER_UNAVAILABLE: "无法打开网易天音页面，请检查网络",
+  TIANYIN_SITE_UNAVAILABLE: "网易天音页面暂不可用，请在官网恢复后重试",
   TIANYIN_BROWSER_ACTION_FAILED: "网易天音网页操作失败，请在该窗口核对进度后再重试",
   TIANYIN_RUN_MISSING: "找不到该次网易天音作词记录",
 };

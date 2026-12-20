@@ -738,7 +738,7 @@ export async function generateQishuiCandidate(page: Page, guard: CreationGuard, 
     // same point avoids Playwright's second actionability trial, which used to
     // move/re-evaluate the pointer after the page's hover animation began.
     const finalCheck = await findGenerateButtonPoints(submit, point);
-    if (finalCheck.points.length === 0 || finalCheck.visualState !== check.visualState ||
+    if (!finalCheck.points.some(hit => hit.x === point.x && hit.y === point.y) || finalCheck.visualState !== check.visualState ||
       !sameGenerateButtonBounds(check.bounds, finalCheck.bounds)) {
       lastButtonFailure = finalCheck.state === "not-ready" ? "not-ready" : "obscured";
       hoveredPoint = undefined;
@@ -754,7 +754,7 @@ export async function generateQishuiCandidate(page: Page, guard: CreationGuard, 
     await dispatched();
     if (await queueBusy()) return false;
     const dispatchCheck = await findGenerateButtonPoints(submit, point);
-    if (dispatchCheck.points.length === 0 || dispatchCheck.visualState !== finalCheck.visualState ||
+    if (!dispatchCheck.points.some(hit => hit.x === point.x && hit.y === point.y) || dispatchCheck.visualState !== finalCheck.visualState ||
       !sameGenerateButtonBounds(finalCheck.bounds, dispatchCheck.bounds)) {
       lastButtonFailure = dispatchCheck.state === "not-ready" ? "not-ready" : "obscured";
       hoveredPoint = undefined;
@@ -772,8 +772,7 @@ export async function generateQishuiCandidate(page: Page, guard: CreationGuard, 
     // automation independent of other top-level desktop windows (for example
     // Sandboxie compatibility prompts) covering the visible browser window.
     // The DOM hit-test above still rejects overlays inside the website itself.
-    await traceBrowserOperation("click", "generate-song", "generate-song-button", readyTimeout,
-      () => submit.click({ force: true, timeout: readyTimeout }));
+    await clickAt(submit, point, guard, "generate-song", "generate-song-button");
     generationDispatchedAt = Date.now();
     return true;
   }, readyTimeout, "QISHUI_GENERATE_BUTTON_OBSCURED").catch(error => {

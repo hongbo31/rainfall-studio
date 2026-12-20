@@ -41,7 +41,9 @@ run("media/ffmpeg.exe", ["-loglevel", "error", "-f", "lavfi", "-i", "sine=durati
 assert.match(run("media/ffprobe.exe", ["-v", "error", "-show_entries", "format=format_name", audio]), /format_name=wav/);
 const png = await appRequire("sharp")({ create: { width: 8, height: 8, channels: 3, background: "#ff6600" } }).png().toBuffer();
 assert.equal(png.toString("ascii", 1, 4), "PNG");
-fs.accessSync(path.join(app, "build/Rainfall-Remote-Assist.apk"));
+for (const file of ["Rainfall-Remote-Assist.apk", "Rainfall-SMS.apk"]) {
+  assert.equal(fs.existsSync(path.join(app, "build", file)), false, "Retired Android package in the Windows build");
+}
 const browser = await appRequire("playwright-core").chromium.launch({
   executablePath: path.join(app, "tools/chromium/chrome.exe"), headless: true, chromiumSandbox: true, timeout: 25000,
 });
@@ -50,7 +52,7 @@ try {
   await page.goto("data:text/html,<h1>Rainfall Studio</h1>");
   assert.equal(await page.locator("h1").textContent(), "Rainfall Studio");
 } finally { await browser.close(); }
-console.log("Verified bundled SQLite, PowerShell 7 helper, FFmpeg/FFprobe, Sharp, Chromium and Android APK layout");
+console.log("Verified bundled SQLite, PowerShell 7 helper, FFmpeg/FFprobe, Sharp and Chromium");
 })().catch(error => { console.error(error); process.exitCode = 1; });
 `;
 const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1", RAINFALL_DATA_ROOT: dataRoot };

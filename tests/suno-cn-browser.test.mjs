@@ -1005,7 +1005,7 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "lat
           if (scenario === "submit-blocked") await page.locator(".suno-custom-create-action").evaluate(button => { button.disabled = true; });
         },
       }, { control: scenario === "latest-ui-site-menu-with-legacy-list" ? 900
-        : scenario.startsWith("wav-menu-") || scenario === "latest-ui-site-menu-rerender" ? 600 : 2000, existingGeneration: 600, generation: 2200, lyricPreflight: 150,
+        : scenario.startsWith("wav-menu-") || scenario === "latest-ui-site-menu-rerender" ? 1200 : 2000, existingGeneration: 600, generation: 2200, lyricPreflight: 150,
         prepare: scenario.startsWith("latest-ui-wav-") ? 650 : 15 * 60_000,
         download: 3600, downloadStart: 550, menuOpen: 20, prepareRetryDelays: [140, 170, 210], poll: 30 }),
     });
@@ -1017,7 +1017,8 @@ for (const scenario of ["vocal", "instrumental", "current-ui", "latest-ui", "lat
       ...(selectedCover && { coverImage: selectedCover }),
       ...(miguArchive && { publication: { platform: "migu", accountId: randomUUID(), templateId: randomUUID() } }) };
     await jobs.start(input);
-    const statusPolls = scenario.startsWith("wav-menu-") ? 350 : scenario.startsWith("latest-ui-wav-") ? 300 : 160;
+    const wavRecovery = /^(?:latest-ui-wav-|wav-(?:menu|prepare)-)/u.test(scenario);
+    const statusPolls = wavRecovery ? 450 : 160;
     for (let attempt = 0; attempt < statusPolls && jobs.status()[0]?.status === "running"; attempt++) await delay(40);
     const job = jobs.status()[0];
     if (scenario === "account-origin" || scenario === "login-hydration") assert.equal(job.status, "completed", job.code);

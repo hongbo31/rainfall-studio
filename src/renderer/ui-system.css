@@ -140,6 +140,179 @@ dialog.text-api-profile-dialog {
   border-color: var(--line);
 }
 
+/* Keep the workspace rail and the main player in separate columns. */
+:root {
+  --studio-sidebar-width: 224px;
+  --studio-sidebar-inset: 20px;
+  --studio-player-height: 80px;
+}
+
+.studio-sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 11;
+  display: flex;
+  flex-direction: column;
+  width: var(--studio-sidebar-width);
+  padding: 30px var(--studio-sidebar-inset) 0;
+  overflow: visible;
+}
+
+.studio-sidebar > nav {
+  display: grid;
+  flex: 1 1 auto;
+  align-content: start;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.studio-sidebar > nav > button {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.studio-sidebar > :is(.brand, .workspace, .aside-bottom) {
+  flex-shrink: 0;
+}
+
+.studio-main {
+  margin-inline-start: var(--studio-sidebar-width);
+}
+
+.studio-sidebar .membership-persona-menu {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.studio-sidebar-account {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: center;
+  height: var(--studio-player-height);
+  margin-inline: calc(0px - var(--studio-sidebar-inset));
+  padding-inline: var(--studio-sidebar-inset);
+  border-top: 1px solid var(--line);
+}
+
+.studio-sidebar-account:empty {
+  display: none;
+}
+
+.studio-player #now {
+  grid-column: 1;
+  min-width: 0;
+}
+
+.studio-player .player-track {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.studio-player {
+  left: var(--studio-sidebar-width);
+  height: var(--studio-player-height);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr);
+}
+
+.studio-player > audio {
+  grid-column: 2;
+  max-width: 100%;
+}
+
+.studio-player > span {
+  grid-column: 3;
+  justify-self: end;
+  text-align: end;
+}
+
+@media (max-width: 1050px) {
+  :root {
+    --studio-sidebar-width: 180px;
+    --studio-sidebar-inset: 12px;
+  }
+}
+
+@media (max-width: 760px) {
+  :root {
+    --studio-sidebar-width: 104px;
+    --studio-sidebar-inset: 8px;
+    --studio-player-height: 68px;
+  }
+
+  .studio-sidebar {
+    padding-top: 16px;
+  }
+
+  .studio-sidebar > .brand {
+    display: flex;
+    gap: 5px;
+    font-size: 17px;
+  }
+
+  .studio-sidebar > .brand b {
+    font-size: 13px;
+    letter-spacing: 0;
+  }
+
+  .studio-sidebar > .workspace {
+    display: block;
+    margin: 16px 0 10px;
+    white-space: nowrap;
+    font-size: 11px;
+  }
+
+  .studio-sidebar > nav {
+    gap: 4px;
+  }
+
+  .studio-sidebar > nav > button {
+    gap: 5px;
+    min-height: 36px;
+    padding: 4px 5px;
+    font-size: 11px;
+  }
+
+  .studio-sidebar > nav > button span {
+    display: inline-flex;
+    flex: 0 0 15px;
+    font-size: 13px;
+  }
+
+  .studio-main > header {
+    height: auto;
+    min-height: 60px;
+  }
+
+  .studio-main > header .header-right {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .studio-player {
+    gap: 2px;
+    padding-block: 4px;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .studio-player #now {
+    font-size: 11px;
+  }
+
+  .studio-player > audio {
+    grid-column: 1;
+    justify-self: center;
+  }
+
+  .studio-player > span {
+    display: none;
+  }
+}
+
 @layer system {
   :root {
     --font-ui:

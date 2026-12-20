@@ -163,7 +163,7 @@ $verified = $false
 $ownsRun = $false
 $originalPath = $env:Path
 $originalEnvironment = @{}
-foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_SMS_APK_DIR', 'RAINFALL_UPDATE_FEED_URL', 'RAINFALL_MEMBERSHIP_ENABLED')) {
+foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_UPDATE_FEED_URL', 'RAINFALL_MEMBERSHIP_ENABLED')) {
   $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
@@ -256,11 +256,6 @@ try {
     [IO.Compression.ZipFile]::ExtractToDirectory($mediaArchive, $scratch)
 
     Write-Host '[4/6] 构建 Windows 免安装版'
-    $env:RAINFALL_SMS_APK_DIR = if ($originalEnvironment['RAINFALL_SMS_APK_DIR']) {
-      [IO.Path]::GetFullPath($originalEnvironment['RAINFALL_SMS_APK_DIR'], $PSScriptRoot)
-    } else {
-      Join-Path $buildRoot 'android-sms'
-    }
     $packageArgs = @('scripts/package-portable.mjs', '--media-tools-dir', (Join-Path $scratch $mediaName))
     if ($Installer) {
       $browserVersion = '156.0.8078.4'

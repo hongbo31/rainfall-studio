@@ -51,7 +51,7 @@ async function setup(t, options = {}) {
   const second = {
     workId: 'second', title: '目录原创', scope, musicType: 'original', songAttribute: 'original', ai: false, instrumental: true,
     rightsConfirmed: true, lyricsMatchConfirmed: true,
-    authors: {lyricist: '', composer: '器乐作者', singer: '目录歌手二'},
+    authors: {lyricist: '器乐词作者', composer: '器乐作者', singer: '目录歌手二'},
     assets: {audio: asset('take-2.mp3', 'synthetic MP3 bytes'), cover: asset('cover-2.png', Buffer.concat([cover, Buffer.from('second fixture')]))},
   };
   if (options.secondWithLyricsAndProof) {
@@ -66,7 +66,7 @@ async function setup(t, options = {}) {
       ...second,
       workId: `song-${index + 1}`, title: `虚拟列表第 ${index + 1} 首`,
       instrumental: true, copyrightProof: undefined,
-      authors: {lyricist: '', composer: `器乐曲作者${index + 1}`, singer: `目录歌手${index + 1}`},
+      authors: {lyricist: `器乐词作者${index + 1}`, composer: `器乐曲作者${index + 1}`, singer: `目录歌手${index + 1}`},
       assets: {audio: asset(`take-${index + 1}.mp3`, `synthetic bytes ${index + 1}`), cover: asset(`cover-${index + 1}.png`, cover)},
     });
   }
@@ -176,9 +176,19 @@ test('native directory form uses four scoped temporary file choosers for each of
 });
 
 test('directory form logs a missing live credit at its song and field before confirmation', {timeout: 40_000}, async t => {
-  const {context, first, site, timeline, callbacks} = await setup(t);
+  let searchStarted;
+  const clock = {now: () => {
+    const now = performance.now();
+    return searchStarted === undefined ? now : searchStarted + (now - searchStarted) * 10;
+  }};
+  const executeWithClock = await loadDirectoryForm(clock);
+  const {context, first, site, timeline, callbacks} = await setup(t, {
+    onIntent(_page, step) {
+      if (step === 'credit:singer:search') searchStarted ??= performance.now();
+    },
+  });
   first.authors.singer = '搜不到的歌手';
-  await assert.rejects(execute(context, [first], callbacks), /FANQIE_AUTHOR_NOT_FOUND/u);
+  await assert.rejects(executeWithClock(context, [first], callbacks), /FANQIE_AUTHOR_SEARCH_TIMEOUT/u);
   assert.ok(timeline.some(event => event.step === 'credit:singer:search' && event.songIndex === 0 && event.phase === 'error'));
   assert.equal(site.events.some(event => event.kind === 'next' || event.kind === 'confirm' || event.name === '目录歌手一' && event.role === 'singer_id_list'), false);
 });

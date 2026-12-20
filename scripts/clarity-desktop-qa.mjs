@@ -165,7 +165,7 @@ try {
       { method, input },
     );
   await page.getByRole("button", { name: "聊聊新想法", exact: true }).waitFor();
-  await expect(page.getByTestId("player-state")).toContainText("尚未选择试听");
+  await expect(page.getByTestId("player-state")).toHaveCount(0);
   assert(await page.locator("#audio").isHidden());
   await screenshot('home.png');
   await page.getByRole("button", { name: "聊聊新想法", exact: true }).click();

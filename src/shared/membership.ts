@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 export type MemberAccount = {
   id: string;
   phone: string | null;
@@ -23,6 +25,17 @@ export type MemberReferralProfile = {
   loginMethod: "wechat" | "password";
   passwordSet: boolean;
 };
+
+export const MemberReferralSummarySchema = z.object({
+  inviteCode: z.string().regex(/^[A-Z0-9]{8}$/u).nullable(),
+  inviterCode: z.string().regex(/^[A-Z0-9]{8}$/u).nullable(),
+  isRoot: z.boolean(),
+  direct: z.int().nonnegative(),
+  downstream: z.int().nonnegative(),
+  asOf: z.iso.datetime(),
+}).refine(summary => summary.direct <= summary.downstream);
+
+export type MemberReferralSummary = z.infer<typeof MemberReferralSummarySchema>;
 
 export type MembershipPayment = "wechat" | "alipay";
 export type MembershipStatus = {

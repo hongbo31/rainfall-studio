@@ -1,6 +1,6 @@
 import type { RpcResult } from "../shared/contracts";
 import type { MembershipLoginStore } from "./membership-login-store";
-import { normalizeInvitationCode, type MemberAccount, type MembershipStatus } from "../shared/membership";
+import { MemberReferralSummarySchema, normalizeInvitationCode, type MemberAccount, type MembershipStatus } from "../shared/membership";
 import type { MembershipPolicyRequest, MembershipPolicySnapshot } from "../shared/membership-policy";
 
 const capabilityRefreshMs = 25_000;
@@ -304,6 +304,11 @@ export function createMembershipAccess(endpoint: string, {
       }
       const key = session;
       if (!key) return denied();
+      if (method === "referralSummary") {
+        const value = await request("/v1/member/referral-summary", undefined, key);
+        if (revision !== generation) return denied();
+        return { ok: true, value: MemberReferralSummarySchema.parse(value) };
+      }
       if (!entitlementsEnabled && (method === "openAlipay" || Object.hasOwn(signedInMethods, method)))
         return { ok: false, error: { code: "MEMBERSHIP_PAUSED", message: "会员功能暂未开放。" } };
       if (method === "openAlipay") {
@@ -356,6 +361,7 @@ export function createMembershipAccess(endpoint: string, {
       const code = normalizeInvitationCode(value);
       if (origin && !session && code) invitation = code;
     },
+    tokenForOrigin: (target: URL) => target.origin === origin?.origin && canUse() ? session : undefined,
     memberId: () => account?.id,
     checkOperation: (input: MembershipPolicyRequest) => policyAction("operation-check", input),
     accountSlot: (action: "reserve" | "confirm" | "release", input: object, memberId: string) =>

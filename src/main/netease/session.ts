@@ -1,4 +1,6 @@
 import type { BrowserContext, Page } from "playwright-core";
+import { platformPageUrls } from "../../shared/platform-directory";
+import { navigatePlatformPage } from "../browser-navigation";
 
 export type NeteaseSessionState = {
   opened: boolean;
@@ -8,6 +10,21 @@ export type NeteaseSessionState = {
 };
 
 export const neteaseUploadUrl = "https://music.163.com/st/musician/upload";
+
+export async function openNeteaseUploadPage(page: Page, reuse: boolean, guard: () => void) {
+  const scope = { platform: "ACCOUNT", origin: new URL(neteaseUploadUrl).origin, guard } as const;
+  const response = reuse ? null : await navigatePlatformPage(page, neteaseUploadUrl, 20_000, scope);
+  const missing = response?.status() === 404 || response?.status() === 410 ||
+    await page.getByText("很抱歉，你要查找的网页找不到", { exact: true }).first().isVisible();
+  if (!missing) {
+    if (response && !response.ok()) throw Error("NETEASE_ACTION_UNAVAILABLE");
+    return false;
+  }
+  guard();
+  const fallback = await navigatePlatformPage(page, platformPageUrls.netease, 20_000, scope);
+  if (fallback && !fallback.ok()) throw Error("NETEASE_ACTION_UNAVAILABLE");
+  return true;
+}
 
 function isMusicHost(url: string) {
   try {

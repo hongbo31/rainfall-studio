@@ -20,8 +20,6 @@ const approved = {
   "main/fanqie/catalog-lookup.ts": ["fetch"],
   "main/publish-workbench.ts": ["node:http"],
   "main/pule-wav-transfer.ts": ["fetch"],
-  "main/remote-assist-apk.ts": ["node:http"],
-  "main/remote-assist-server.ts": ["node:http", "node:https", "node:net"],
   "main/session-runtime.ts": ["node:net"],
   "main/tme/ai-cloud-session.ts": ["WebSocket", "node:http"],
   "renderer/browser-studio.ts": ["fetch"],

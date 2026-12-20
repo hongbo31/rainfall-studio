@@ -8,6 +8,7 @@ import {
   ipcMain,
   protocol,
   dialog,
+  clipboard,
   shell,
   utilityProcess,
   net,
@@ -28,7 +29,7 @@ import { generatedAudioSizeError } from "../shared/music-download";
 import type { Mode, RpcResult } from "../shared/contracts";
 import { startBrowserStudio } from "./browser-studio";
 import { createManagedMediaResponse } from "./managed-media-response";
-import { RemoteAssistServer } from "./remote-assist-server";
+import { createInternetRemoteAssist, resolveInternetRemoteSettings } from "./internet-remote-assist";
 import { isBridgeChannel, type BridgeChannel } from "../shared/bridge";
 import { CredentialVault } from "./credentials";
 import {
@@ -139,6 +140,13 @@ const membershipAccess = createMembershipAccess(
       path.join(path.dirname(membershipDevicePath(app.getPath("appData"))), "membership-login.bin"), safeStorage),
   },
 );
+const internetRemoteAssist = createInternetRemoteAssist({
+  ...resolveInternetRemoteSettings(),
+  tokenForOrigin: membershipAccess.tokenForOrigin,
+  available: () => mode === "production" && !switching && !closing && !offlineAcceptance && membershipAccess.canUse(),
+  openExternal: url => shell.openExternal(url),
+  writeClipboard: text => clipboard.writeText(text),
+});
 const startingInvitation = membershipInvitationFromArguments(process.argv);
 if (startingInvitation) membershipAccess.acceptInvitation(startingInvitation);
 const managedAccountSlots = createManagedAccountSlots(membershipAccess, (method, input) => rpc(method, input), () => coreGeneration);
@@ -329,20 +337,6 @@ let switching = false;
 let restarts = 0;
 let mode: Mode =
   process.env.RAINFALL_MODE === "simulation" ? "simulation" : "production";
-const remoteAssistServer = new RemoteAssistServer({
-  directory: path.join(root, "runtime", "remote-assist"),
-  legacyDirectory: path.join(root, "runtime", "sms-inbox"),
-  apkDirectory: __dirname,
-  available: () => mode === "production" && !offlineAcceptance && !switching && !closing,
-  protectKey: key => {
-    if (!safeStorage.isEncryptionAvailable()) throw Error("ASSIST_SECURE_STORAGE_REQUIRED");
-    return safeStorage.encryptString(key).toString("base64");
-  },
-  openKey: key => {
-    try { return safeStorage.decryptString(Buffer.from(key, "base64")); }
-    catch { throw Error("ASSIST_SECURE_STORAGE_REQUIRED"); }
-  },
-});
 let child: ReturnType<typeof utilityProcess.fork>;
 let window: BrowserWindow | undefined;
 const showOpenDialog = (options: Electron.OpenDialogOptions) =>
@@ -1648,7 +1642,6 @@ async function shutdownWorkspaceForUpdate() {
     sunoCnJobs.close(),
     accountBrowsers.close(),
     fanqieAccounts.close(),
-    remoteAssistServer.close(),
     tmeAiCloud.disconnect(),
     liveManagerForUpdate?.dispose(),
   ]);
@@ -1684,48 +1677,14 @@ const official: Record<string, string> = {
   yourmusicWorks: "https://app.yourmusic.fun/personal",
 };
 function handlers() {
+  registerHandler("rainfall:internet-remote-assist", (event, action, input) => safe(async () => {
+    trusted(event);
+    return internetRemoteAssist(action, input);
+  }));
   registerHandler('rainfall:performance-telemetry', (event, batch) => safe(async () => {
     trusted(event);
     const accepted = performanceTelemetry.recordBatch('renderer', batch);
     return { ok: true, value: { accepted, ...performanceTelemetry.stats() } };
-  }));
-  registerHandler("rainfall:remote-assist", (event, action, input) => safe(async () => {
-    trusted(event);
-    try { return { ok: true, value: await remoteAssistServer.remoteUi(action, input) }; }
-    catch (error) {
-      const messages: Record<string, string> = {
-        ASSIST_PRODUCTION_REQUIRED: "请切换到真实本地库后使用远控。",
-        ASSIST_STORE_UNAVAILABLE: "无法读取已配对设备，请检查本地数据目录。",
-        ASSIST_RECEIVER_REQUIRED: "请先在远控页点击「启动连接」。",
-        ASSIST_DEVICE_REQUIRED: "请重新选择已配对的手机。",
-        ASSIST_BUSY: "请先结束当前远控会话。",
-        ASSIST_EXPIRED: "会话已结束，请重新发起。",
-        ASSIST_VIEW_ONLY: "此会话只共享画面。",
-        ASSIST_FRAME_CHANGED: "画面已更新，请重试操作。",
-        ASSIST_INPUT_PENDING: "上一项操作处理中。",
-      };
-      const code = error instanceof Error && Object.hasOwn(messages, error.message) ? error.message : "ASSIST_REQUEST_REJECTED";
-      return { ok: false, error: { code, message: messages[code] ?? "请检查远控设置后重试。" } };
-    }
-  }));
-  registerHandler("rainfall:remote-assist-connection", (event, action, input) => safe(async () => {
-    trusted(event);
-    try { return { ok: true, value: await remoteAssistServer.connectionUi(action, input) }; }
-    catch (error) {
-      const messages: Record<string, string> = {
-        ASSIST_PRODUCTION_REQUIRED: "请切换到真实本地库后使用远控。",
-        ASSIST_INTERFACE_REQUIRED: "请选择电脑当前可用的本地网卡。",
-        ASSIST_RECEIVER_REQUIRED: "请先启动连接。",
-        ASSIST_RECEIVER_BUSY: "连接服务正在切换，请稍后重试。",
-        ASSIST_RECEIVER_ALREADY_RUNNING: "请先停止连接，再切换网卡。",
-        ASSIST_RECEIVER_STOPPED: "连接服务已停止，请重新启动。",
-        ASSIST_PORT_UNAVAILABLE: "配对地址暂不可用，请检查所选网卡和端口。",
-        ASSIST_STORE_UNAVAILABLE: "无法读取已配对设备，请检查本地数据目录。",
-        ASSIST_SECURE_STORAGE_REQUIRED: "无法读取本机的加密配对凭据。",
-      };
-      const code = error instanceof Error && Object.hasOwn(messages, error.message) ? error.message : "ASSIST_REQUEST_REJECTED";
-      return { ok: false, error: { code, message: messages[code] ?? "请检查远控连接设置后重试。" } };
-    }
   }));
   registerHandler('rainfall:fanqie-upload',(event,action,input)=>safe(async()=>{
     trusted(event);
@@ -2174,7 +2133,6 @@ function handlers() {
         await miguPublication.close();
         await tmeAiCloud.disconnect();
         try {
-          await remoteAssistServer.close();
           await rpc("internal.close");
           child.kill();
           mode = next;
@@ -2452,7 +2410,7 @@ app.on("before-quit", (e) => {
   void tmeAiCloud.disconnect().catch(()=>{});
   tmeAiNative.interrupt();
   const cleanup = child
-    ? [rpc("internal.close"), miguPublication.close(), puleJobs.close(), sunoCnJobs.close(), accountBrowsers.close(), fanqieAccounts.close(), remoteAssistServer.close()]
+    ? [rpc("internal.close"), miguPublication.close(), puleJobs.close(), sunoCnJobs.close(), accountBrowsers.close(), fanqieAccounts.close()]
     : [];
   void Promise.allSettled(cleanup).then(async () => {
     child?.kill();

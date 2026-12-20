@@ -228,7 +228,6 @@ function App() {
   const updateCreation = useCallback((fields: Partial<CreationEditor>) => setCreationEditors(editors => ({
     ...editors, [data?.mode ?? "production"]: { ...(editors[data?.mode ?? "production"] ?? emptyCreationEditor), ...fields },
   })), [data?.mode]);
-  const openRemoteAssist = useCallback(() => go("remote-assist"), [go]);
   const onPageCommitted = useCallback((committedPage: string) => {
     const transition = pageChangeStartedAt.current;
     if (!transition || transition.page !== committedPage) return;
@@ -287,7 +286,7 @@ function App() {
           <p>当前任务正在安全保存，请稍候。</p>
         </div>
       )}
-      <aside>
+      <aside className="studio-sidebar">
         <div className="brand">
           ◒{" "}
           <b>
@@ -308,9 +307,11 @@ function App() {
             </button>
           ))}
         </nav>
-        <MembershipAvatar />
+        <div className="studio-sidebar-account">
+          <MembershipAvatar />
+        </div>
       </aside>
-      <main>
+      <main className="studio-main">
         <header>
           <div>
             工作空间 <span>/</span>
@@ -367,7 +368,7 @@ function App() {
         </header>
         <div id="content">
           {!membershipPolicyIssue(membershipPolicy, "modules", "remote-assist") &&
-            <MemoRemoteAssist key={data.mode} open={page === "remote-assist"} onOpen={openRemoteAssist} />}
+            page === "remote-assist" && <MemoRemoteAssist key={data.mode} />}
           <Suspense fallback={<div className="route-loading" role="status" aria-busy="true">页面加载中…</div>}>
             <RouteCommit
               page={page}
@@ -402,18 +403,13 @@ function App() {
           </Suspense>
         </div>
       </main>
-      <footer>
-        <div id="now" className="player-summary" data-testid="player-state">
-          ◒　
-          {audio
-            ? audio.title + " · " + (audio.slot === "audio_B" ? "B版" : "A版")
-            : "尚未选择试听"}
-          <HelpHint label="试听说明">
-            {audio
-              ? "受管本地文件 · 试听不改变发布音频"
-              : "在作品列表或详情选择试听 A / B"}
-          </HelpHint>
-        </div>
+      <footer className="studio-player">
+        {audio && <div id="now" className="player-summary" data-testid="player-state">
+          <span className="player-track" title={audio.title}>
+            {audio.title + " · " + (audio.slot === "audio_B" ? "B版" : "A版")}
+          </span>
+          <HelpHint label="试听说明">受管本地文件 · 试听不改变发布音频</HelpHint>
+        </div>}
         <audio
           ref={player}
           id="audio"

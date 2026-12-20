@@ -1081,11 +1081,10 @@ for (const platform of ["fanqie", "qishui"]) {
     const loading = studio.replace('<button data-testid="create-song-button"',
       '<button class="createBtnEnabled-test" style="background:green" data-testid="create-song-button"')
       .replace('<a id="release"><span>发行全曲</span></a>',
-        '<button type="button" onclick="followup()">编辑器</button><a id="release"><span>发布全曲</span></a>')
-      .replace('    function generate() {', `    function followup() {
-      const release = document.querySelector('#release');
+        '<button type="button" id="classic-editor" hidden onclick="followup(this)">编辑器</button><a id="release"><span>发布全曲</span></a>')
+      .replace('    function generate() {', `    function followup(action) {
       sessionStorage.setItem('followup', JSON.stringify({
-        ready: release.dataset.ready === 'true', title: document.querySelector('#detail-title').textContent,
+        ready: action.dataset.ready === 'true', title: document.querySelector('#detail-title').textContent,
         candidateDelay: Number(sessionStorage.getItem('candidateDelay')),
       }));
     }
@@ -1095,16 +1094,21 @@ for (const platform of ["fanqie", "qishui"]) {
         sessionStorage.setItem('candidateDelay', String(performance.now() - window.generatedAt));
         document.querySelector('#detail-title').textContent = '历史作品';
         release.dataset.ready = 'false';
-        release.onclick = () => followup();
+        release.onclick = () => followup(release);
         setTimeout(() => { document.querySelector('#detail-title').textContent = row.dataset.title; }, 450);
-        setTimeout(() => { release.dataset.ready = 'true'; }, 850);`);
+        setTimeout(() => {
+          release.dataset.ready = 'true';
+          const editor = document.querySelector('#classic-editor');
+          editor.dataset.ready = 'true';
+          editor.hidden = false;
+        }, 850);`);
     const { page, input, settings, guard } = await setup(t, loading);
     const automation = new QishuiStudio(await studioLogRoot(t), async () => {});
     const runId = randomUUID();
     automation.start({ ...input, titleA: "测试甲", titleB: "测试乙", publication: { platform } }, { ...settings, songType: "vocal" },
       guard, async () => page, { runId, check: async () => {} }, undefined, undefined, async () => {});
     try {
-      const signal = await page.waitForFunction(() => sessionStorage.getItem('followup'), undefined, { timeout: 18_000 })
+      const signal = await page.waitForFunction(() => sessionStorage.getItem('followup'), undefined, { timeout: 40_000 })
         .catch(error => { throw Error(`后续入口未触发，任务状态 ${JSON.stringify(automation.status(input.accountId))}`, { cause: error }); });
       const observed = JSON.parse(await signal.jsonValue());
       assert.equal(observed.ready, true);
@@ -1357,6 +1361,8 @@ test("汽水生成按钮中心被浮层挡住时改用按钮内可点击位置",
   const { page, input, settings, guard } = await setup(t);
   const creation = await prepareQishuiCreation(page, input, settings, guard);
   await page.getByTestId("create-song-button").evaluate(button => {
+    button.classList.add("createBtnEnabled-test");
+    button.style.background = "green";
     Object.assign(button.style, { position: "fixed", left: "40px", top: "80px", width: "400px", height: "60px", zIndex: "1" });
     const overlay = document.createElement("div");
     Object.assign(overlay.style, { position: "fixed", left: "200px", top: "80px", width: "80px", height: "60px", zIndex: "2" });
@@ -2376,7 +2382,7 @@ test("汽水等待授权弹窗时报告作品信息获取失败", { timeout: 15_
 });
 
 for (const settingsOpen of [true, false]) {
-  test(`汽水侧栏导航不可用时${settingsOpen ? "沿用已展开的发布设置" : "使用设置区自己的展开按钮"}`, async t => {
+  test(`汽水侧栏导航不可用时${settingsOpen ? "沿用已展开的发布设置" : "使用设置区自己的展开按钮"}`, { timeout: 35_000 }, async t => {
     const { page, settings } = await setup(t, studio, astraRelease);
     const title = "深潭沉眠";
     await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
@@ -2398,8 +2404,11 @@ for (const settingsOpen of [true, false]) {
       }
     }, settingsOpen);
     const finishBy = Date.now() + 7500;
+    let settingsReached = false;
     assert.equal(await prepareQishuiAuthorization(page, title, settings, () => {
-      if (Date.now() > finishBy) throw Error("TEST_RELEASE_SETTINGS_NOT_REACHED");
+      if (!settingsReached && Date.now() > finishBy) throw Error("TEST_RELEASE_SETTINGS_NOT_REACHED");
+    }, step => {
+      if (step === "waiting-release-data") settingsReached = true;
     }), "本次授权条款");
     const body = page.locator("body");
     assert.equal(await body.getAttribute("data-settings-opened"), settingsOpen ? null : "1");

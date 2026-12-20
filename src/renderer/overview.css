@@ -1,0 +1,59 @@
+.overview-referrals > h2,
+.overview-creation-data > h2 {
+  margin-bottom: 12px;
+}
+
+.overview-creation-data {
+  margin-block: 24px;
+}
+
+.overview-referral-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+
+.overview-referral-stats > div {
+  padding-inline: 12px;
+}
+
+.overview-referral-stats dt,
+.overview-referral-stats dd > small {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.overview-referral-stats dd {
+  margin: 6px 0 0;
+  font-size: 21px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-referral-stats code {
+  font-size: inherit;
+}
+
+.overview-referral-details {
+  margin-top: 8px;
+}
+
+.overview-referral-details > summary {
+  width: fit-content;
+  margin-inline-start: auto;
+}
+
+@media (max-width: 760px) {
+  .overview-referral-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .overview-referral-stats > div:first-child {
+    grid-column: 1 / -1;
+  }
+}

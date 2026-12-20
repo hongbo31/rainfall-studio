@@ -14,6 +14,9 @@ const MembershipContext = createContext<{ account: MemberAccount; membershipEnab
 export function useMembershipEntitlements() {
   return useContext(MembershipContext)?.membershipEnabled === true;
 }
+export function useMembershipAccount() {
+  return useContext(MembershipContext)?.account;
+}
 const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
 const money = (amount: number) => currency.format(amount / 100);
 const date = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";

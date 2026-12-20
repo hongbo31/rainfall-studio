@@ -295,6 +295,10 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
                 artistName.className = 'name';
                 artistName.textContent = artist;
                 label.append(artistName);
+                const avatar = document.createElement('img');
+                avatar.className = 'arco-image-img';
+                avatar.src = 'https://artists-fixture.byteimg.com/avatar/' + candidate.id + '~small';
+                label.append(avatar);
                 label.insertAdjacentHTML("beforeend", arrow);
                 label.__reactFiber$fixture = {return: {memoizedProps: {artist: {id: candidate.id, name: artist}}}};
                 item.append(label);
@@ -492,6 +496,8 @@ export async function installFanqieDirectorySite(context, options) {
   await context.route('**/*', route => {
     const request = route.request();
     const url = new URL(request.url());
+    if (request.method() === 'GET' && url.hostname === 'artists-fixture.byteimg.com' && url.pathname.startsWith('/avatar/'))
+      return route.fulfill({contentType: 'image/png', body: options.cover});
     if (request.method() !== 'GET' || url.origin !== 'https://www.novelfm.com') {
       refused.push(request.url());
       return route.abort();
@@ -515,6 +521,13 @@ export async function installFanqieDirectorySite(context, options) {
         </section>`).join('');
     } else if (url.pathname === '/creator/music/account/profile') {
       body = `<div class="profile-desc"><span>UID</span><div>${options.account()}</div></div>`;
+    } else if (url.pathname === '/creator/music/account/artist') {
+      body = '<div class="artist-search"><input placeholder="请输入艺人名"></div>' +
+        Object.entries(options.singerOptions ?? {}).flatMap(([name, candidates]) =>
+          candidates.map(({id}) => `<div class="artist-item"><span class="artist-name">${name}</span>
+            <span class="artist-id-text">ID：${id}</span>
+            <img class="artist-avatar" src="https://artists-fixture.byteimg.com/avatar/${id}~large"></div>`)
+        ).join('');
     } else if (url.pathname === formPath) {
       body = renderEditor(options);
     } else {

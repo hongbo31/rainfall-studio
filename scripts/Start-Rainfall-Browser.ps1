@@ -89,13 +89,6 @@ foreach ($name in @('src','assets','scripts','templates','package.json','package
 }
 # Keep each running browser session on its own source snapshot, but reuse the compiled
 # desktop output when the exact staged inputs are unchanged.
-$originalSmsApkDirectory = $env:RAINFALL_SMS_APK_DIR
-$resolvedSmsApkDirectory = if ($originalSmsApkDirectory) {
-    [IO.Path]::GetFullPath($originalSmsApkDirectory, $source)
-} else {
-    Join-Path (Split-Path $source -Parent) ((Split-Path $source -Leaf) + '-build/android-sms')
-}
-$env:RAINFALL_SMS_APK_DIR = $resolvedSmsApkDirectory
 $fingerprintParts = [System.Collections.Generic.List[string]]::new()
 $fingerprintParts.Add("node=$version")
 $fingerprintParts.Add("lock=$lockHash")
@@ -115,13 +108,6 @@ foreach ($name in @('src','assets','scripts','templates','package.json','package
         $relative = [IO.Path]::GetRelativePath($snapshot, $file.FullName).Replace('\','/')
         $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         $fingerprintParts.Add("$relative=$digest")
-    }
-}
-foreach ($name in @('Rainfall-Remote-Assist.apk','Rainfall-Remote-Assist.apk.sha256','Rainfall-SMS.apk','Rainfall-SMS.apk.sha256')) {
-    $file = Join-Path $resolvedSmsApkDirectory $name
-    if (Test-Path -LiteralPath $file -PathType Leaf) {
-        $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-        $fingerprintParts.Add("sms/$name=$digest")
     }
 }
 $fingerprintText = [string]::Join("`n", [string[]]$fingerprintParts)
@@ -173,7 +159,6 @@ if (!$cacheHit) {
         if ($LASTEXITCODE -ne 0) { throw 'Rainfall Studio build failed.' }
     } finally {
         Pop-Location
-        $env:RAINFALL_SMS_APK_DIR = $originalSmsApkDirectory
     }
     $cacheTemp = Join-Path $configuredBuildCache ('.building-' + $buildFingerprint + '-' + [guid]::NewGuid().ToString('N'))
     try {
@@ -194,8 +179,6 @@ if (!$cacheHit) {
         }
         Write-Warning 'The reusable build cache could not be written; this session will use its private build.'
     }
-} else {
-    $env:RAINFALL_SMS_APK_DIR = $originalSmsApkDirectory
 }
 Write-Output "RAINFALL_STAGED_SOURCE=$snapshot"
 if ($BuildOnly) { return }

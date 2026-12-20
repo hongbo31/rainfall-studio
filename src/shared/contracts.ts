@@ -44,8 +44,7 @@ export interface Bridge {
   productionFlow(action:'savePlan'|'enable'|'disable'|'trigger'|'list'|'context'|'next'|'approve'|'retry'|'capability'|'useManualAssets',input?:unknown):Promise<RpcResult>;
   liveText(action:'prepare'|'run'|'list'|'context',input?:unknown):Promise<RpcResult>;
   liveMusic(action:'stage'|'submit'|'status'|'import'|'recover'|'retryDownloads',input?:unknown):Promise<RpcResult>;
-  remoteAssistConnection(action: import("./remote-assist").RemoteAssistConnectionAction, input?: unknown): Promise<RpcResult>;
-  remoteAssist(action: import("./remote-assist").RemoteAssistAction, input?: unknown): Promise<RpcResult>;
+  internetRemoteAssist(action: import("./internet-remote-assist").InternetRemoteAction, input?: unknown): Promise<RpcResult>;
   tmeLive(action:'inspect'|'run'|'review'|'act'|'cancel'|'sync'|'reconcile',input:unknown):Promise<RpcResult>;
   tmeInspect(input?: unknown): Promise<RpcResult>;
   tmeSaveDraft(input: unknown): Promise<RpcResult>;

@@ -38,8 +38,11 @@ test('the full browser workbench authorizes its own session and preserves the br
   assert.equal((await post('rainfall:call', ['snapshot', {}], { ...credentials, Origin: 'https://other.invalid' })).status, 403);
   assert.equal((await post('rainfall:unknown', [], credentials)).status, 403);
   assert.equal((await post('rainfall:sms-inbox', ['status', {}], credentials)).status, 403);
-  const connection = await post('rainfall:remote-assist-connection', ['status', {}], credentials);
-  assert.deepEqual(await connection.json(), { ok: true, value: { channel: 'rainfall:remote-assist-connection', args: ['status', {}] } });
+  for (const legacy of ['rainfall:remote-assist', 'rainfall:remote-assist-connection']) {
+    assert.equal((await post(legacy, ['status', {}], credentials)).status, 403);
+  }
+  const connection = await post('rainfall:internet-remote-assist', ['status', {}], credentials);
+  assert.deepEqual(await connection.json(), { ok: true, value: { channel: 'rainfall:internet-remote-assist', args: ['status', {}] } });
   const call = await post('rainfall:call', ['snapshot', {}], credentials);
   assert.deepEqual(await call.json(), { ok: true, value: { channel: 'rainfall:call', args: ['snapshot', {}] } });
   const selection = { workId: '00000000-0000-4000-8000-000000000002', version: 'B', assetId: '00000000-0000-4000-8000-000000000001' };
