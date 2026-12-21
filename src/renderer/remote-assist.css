@@ -1,80 +1,370 @@
 .remote-assist-layout {
   display: grid;
-  grid-template-columns: minmax(250px, 320px) minmax(0, 1fr);
+  grid-template-columns: minmax(260px, 310px) minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
 
-.remote-assist-layout h2 {
-  margin: 0 0 12px;
+.remote-assist-layout > .panel {
+  min-width: 0;
+  margin: 0;
+  padding: 16px;
+  border-radius: 14px;
 }
 
-.remote-assist-actions,
-.remote-assist-heading {
+.remote-assist-panel-heading {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 38px;
+  margin-bottom: 14px;
+}
+
+.remote-assist-panel-heading h2 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.remote-assist-empty {
+  margin: 0;
+  padding: 18px 12px;
+  color: var(--muted);
+  text-align: center;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+}
+
+.remote-assist-devices {
+  display: grid;
   gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-.remote-assist-heading {
-  margin-top: 10px;
+.remote-assist-device {
+  display: grid;
+  grid-template-areas: "name action menu" "status action menu";
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
 }
 
-.remote-assist-setup h3 {
-  margin: 18px 0 8px;
+.remote-assist-device[data-selected="true"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 48%, var(--panel));
 }
 
-.remote-assist-setup label,
-.remote-assist-setup .remote-assist-help {
-  display: block;
-  margin-top: 12px;
+.remote-assist-device .remote-assist-device-name {
+  grid-area: name;
+  min-width: 0;
+  width: 100%;
+  min-height: 24px;
+  margin: 0;
+  padding: 3px 6px 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 650;
+}
+
+.remote-assist-device-status {
+  grid-area: status;
+  align-self: start;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-inline-start: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.remote-assist-device-status::before,
+.remote-assist-status-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.remote-assist-status-pill,
+.remote-assist-device-status[data-state="online"],
+.remote-assist-device-status[data-state="connected"] {
+  color: var(--success, var(--accent));
+}
+
+.remote-assist-device-status[data-state="pending"],
+.remote-assist-device-status[data-state="connecting"] {
+  color: var(--accent);
+}
+
+.remote-assist-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 30%, var(--line));
+  border-radius: 999px;
+}
+
+.remote-assist-device-action {
+  grid-area: action;
+}
+
+.remote-assist-device-menu {
+  position: relative;
+  grid-area: menu;
+}
+
+.remote-assist-device-menu > summary {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 36px;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+  border-radius: 8px;
+}
+
+.remote-assist-device-menu > summary:hover,
+.remote-assist-device-menu[open] > summary {
+  background: var(--control);
+  color: var(--text);
+}
+
+.remote-assist-device-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.remote-assist-device-menu > :not(summary) {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 5px);
+  right: 0;
+  width: max-content;
+  min-width: 92px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  box-shadow: 0 8px 20px color-mix(in srgb, var(--shadow-color) 17%, transparent);
+}
+
+.remote-assist-remove-actions {
+  display: flex;
+  gap: 6px;
+  padding: 6px;
+}
+
+.remote-assist-pairing {
+  position: relative;
+  padding: 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.remote-assist-pairing .remote-assist-pairing-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.remote-assist-pairing .remote-assist-pairing-close:hover {
+  background: var(--control);
+  color: var(--text);
+}
+
+.remote-assist-pairing label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 8px 0 0;
+  color: var(--muted);
+}
+
+.remote-assist-pairing input {
+  width: 100%;
+  min-width: 0;
+}
+
+.remote-assist-install {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.remote-assist-install summary {
+  padding: 3px 2px;
+  color: var(--muted);
+  cursor: pointer;
 }
 
 .remote-assist-qr {
   display: block;
-  width: 176px;
+  width: 152px;
   max-width: 100%;
   height: auto;
-  margin: 8px 0;
+  margin: 10px 0;
+  border-radius: 4px;
   image-rendering: pixelated;
 }
 
 .remote-assist-error {
+  overflow-wrap: anywhere;
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
   color: var(--danger);
 }
 
-.remote-assist-viewer {
-  min-width: 0;
-}
-
 .remote-assist-stage {
+  position: relative;
   display: grid;
   place-items: center;
-  min-height: 18rem;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  min-height: clamp(20rem, 46vh, 33rem);
   overflow: hidden;
-  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: radial-gradient(ellipse at top center, color-mix(in srgb, var(--accent-soft) 38%, var(--bg)), var(--bg) 74%);
 }
 
-.remote-assist-stage p {
+.remote-assist-stage > video {
+  width: 100%;
+  max-height: 68vh;
+  object-fit: contain;
+  touch-action: none;
+  user-select: none;
+}
+
+.remote-assist-stage:has(video:not([hidden])) {
+  min-height: 0;
+  background: #101115;
+}
+
+.remote-assist-stage-message {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
   color: var(--muted);
 }
 
-.remote-assist-sms {
-  margin-top: 16px;
+.remote-assist-stage-message strong {
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 650;
 }
 
-.remote-assist-sms .remote-assist-help {
-  margin-bottom: 10px;
+.remote-assist-phone-icon {
+  position: relative;
+  width: 28px;
+  height: 44px;
+  margin-bottom: 5px;
+  border: 2px solid var(--accent);
+  border-radius: 8px;
+  color: var(--accent);
 }
 
-.remote-assist-sms li + li {
+.remote-assist-phone-icon::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: 7px;
+  right: 7px;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.remote-assist-screen-message {
+  position: absolute;
+  bottom: 12px;
+  margin: 0;
+  padding: 5px 10px;
+  color: var(--text);
+  background: var(--panel);
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+.remote-assist-tools {
+  display: grid;
+  gap: 8px;
   margin-top: 12px;
 }
 
-.remote-assist-sms pre {
+.remote-assist-message-tool {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg);
+}
+
+.remote-assist-message-tool > summary {
+  padding: 10px 12px;
+  color: var(--text);
+  cursor: pointer;
+  font-weight: 620;
+}
+
+.remote-assist-message-tool > summary span {
+  margin-inline-start: 7px;
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.remote-assist-tool-content {
+  padding: 0 12px 12px;
+}
+
+.remote-assist-tool-content p {
+  margin: 0 0 10px;
+}
+
+.remote-assist-tool-content p:only-child {
+  margin: 0;
+}
+
+.remote-assist-tool-content p[role="status"] {
+  margin: 8px 0 0;
+}
+
+.remote-assist-sms-list {
+  margin: 12px 0 0;
+  padding-inline-start: 20px;
+}
+
+.remote-assist-sms-list li + li {
+  margin-top: 12px;
+}
+
+.remote-assist-sms-list pre {
   font: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -83,5 +373,13 @@
 @media (max-width: 850px) {
   .remote-assist-layout {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .remote-assist-stage {
+    min-height: 18rem;
+  }
+
+  .remote-assist-stage:has(video:not([hidden])) {
+    min-height: 0;
   }
 }

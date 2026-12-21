@@ -46,6 +46,7 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
     private static boolean running;
     private static boolean initialized;
     private static RemoteProjection current;
+    private static String status = "";
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private RemoteApi api;
@@ -65,10 +66,18 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
     private boolean answerSent;
     private boolean fullScreen;
     private boolean startedCapture;
+    private boolean controlAllowed;
+    private boolean connected;
+    private int captureWidth;
+    private int captureHeight;
+    private String failureCode;
     private long lastProof;
 
     static boolean isRunning() { return running; }
     static RemoteProjection current() { return current; }
+    static String lastStatus() { return status; }
+    static boolean isConnected() { return current != null && current.connected; }
+    static boolean allowsControl() { return current != null && current.controlAllowed && RemoteGestures.available(); }
 
     boolean beginSmsReview(Activity activity) {
         if (ending || current != this) return false;
@@ -109,20 +118,24 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || "end".equals(intent.getAction())) { end(); return START_NOT_STICKY; }
         if (running || ending) return START_NOT_STICKY;
+        status = "正在建立远控连接…";
         try {
-            startForeground(NOTIFICATION, notification());
-            running = true;
             api = RemoteApi.saved(this);
             JSONObject offer = new JSONObject(intent.getStringExtra("offer"));
             session = offer.getString("id");
             @SuppressWarnings("deprecation") Intent permission = intent.getParcelableExtra("capture");
-            if (api == null || permission == null || !RemoteGestures.available()) throw new IllegalStateException();
+            if (api == null || permission == null) throw new IllegalStateException();
+            controlAllowed = intent.getBooleanExtra("allowControl", true) && RemoteGestures.available();
+            startForeground(NOTIFICATION, notification());
+            running = true;
             connect(permission, offer);
             current = this;
             lastProof = SystemClock.elapsedRealtime();
+            network.execute(() -> reportProgress("preparing", null));
             main.post(heartbeat);
             main.postDelayed(checkProof, 1_000);
-        } catch (Exception | LinkageError failure) { end(); }
+            main.postDelayed(() -> { if (!ending && !connected) fail("PEER_FAILED", "等待电脑连接超时，请重新发起。"); }, 40_000);
+        } catch (Exception | LinkageError failure) { fail("SCREEN_CAPTURE_FAILED", "无法启动屏幕共享，请重新发起并确认系统录屏授权。"); }
         return START_NOT_STICKY;
     }
 
@@ -141,10 +154,16 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
     private Point display() { return RemoteGestures.displaySize(getSystemService(WindowManager.class)); }
 
     private void resize(Point size) {
-        if (!startedCapture || ending) return;
+        if (!startedCapture || ending || size.x <= 0 || size.y <= 0) return;
         double ratio = Math.min(1, 1280.0 / Math.max(size.x, size.y));
-        capture.changeCaptureFormat(Math.max(2, ((int) (size.x * ratio)) & ~1), Math.max(2, ((int) (size.y * ratio)) & ~1), 15);
+        int width = scaled(size.x, ratio), height = scaled(size.y, ratio);
+        if (width == captureWidth && height == captureHeight) return;
+        captureWidth = width;
+        captureHeight = height;
+        capture.changeCaptureFormat(width, height, 15);
     }
+
+    private static int scaled(int dimension, double ratio) { return Math.max(2, ((int) (dimension * ratio)) & ~1); }
 
     private void connect(Intent permission, JSONObject offer) throws Exception {
         if (!initialized) {
@@ -167,18 +186,22 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
             @Override public void onStop() { main.post(RemoteProjection.this::end); }
             @Override public void onCapturedContentResize(int width, int height) {
                 main.post(() -> {
+                    if (ending || width <= 0 || height <= 0) return;
                     Point screen = display();
                     fullScreen = screen.x == width && screen.y == height;
-                    if (!fullScreen) { end(); return; }
-                    resize(screen);
+                    // OEMs can report a content area smaller than the real display. Keep video, but map gestures only for a full display.
+                    try { resize(new Point(width, height)); }
+                    catch (RuntimeException failure) { fail("SCREEN_CAPTURE_FAILED", "屏幕共享无法继续，请重新连接。"); }
                 });
             }
         });
         capture.initialize(texture, getApplicationContext(), source.getCapturerObserver());
         Point size = display();
         double ratio = Math.min(1, 1280.0 / Math.max(size.x, size.y));
+        captureWidth = scaled(size.x, ratio);
+        captureHeight = scaled(size.y, ratio);
         startedCapture = true;
-        capture.startCapture(Math.max(2, ((int) (size.x * ratio)) & ~1), Math.max(2, ((int) (size.y * ratio)) & ~1), 15);
+        capture.startCapture(captureWidth, captureHeight, 15);
         getSystemService(DisplayManager.class).registerDisplayListener(this, main);
         video = factory.createVideoTrack("rainfall-screen", source);
         peer.addTrack(video, Collections.singletonList("rainfall-display"));
@@ -191,7 +214,7 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
                         peer.setLocalDescription(new SdpSteps() {
                             @Override public void onSetSuccess() { main.post(() -> {
                                 sendAnswer(false);
-                                main.postDelayed(() -> sendAnswer(true), 8_000);
+                                main.postDelayed(() -> sendAnswer(true), 14_000);
                             }); }
                         }, sdp);
                     }); }
@@ -218,12 +241,27 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
         if (ending || answerSent || peer.getLocalDescription() == null) return;
         if (!timeout && peer.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE) return;
         String sdp = peer.getLocalDescription().description;
-        if (!sdp.contains("a=candidate:")) { end(); return; }
+        if (!sdp.contains("a=candidate:")) { fail("ICE_FAILED", "手机未能连通远控中继，请检查网络后重试。"); return; }
         answerSent = true;
         network.execute(() -> {
-            try { api.post("answer", new JSONObject().put("id", session).put("sdp", sdp)); }
-            catch (Exception failure) { main.post(this::end); }
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try { api.post("answer", new JSONObject().put("id", session).put("sdp", sdp)); return; }
+                catch (Exception error) {
+                    // Retry network errors with the same answer. A rejected or expired request remains terminal.
+                    if (!(error instanceof java.io.IOException) ||
+                            error instanceof RemoteApi.ResponseError && ((RemoteApi.ResponseError) error).status < 500) break;
+                }
+            }
+            main.post(() -> fail("PEER_FAILED", "无法将手机连接结果返回工作坊，请重新连接。"));
         });
+    }
+
+    private void reportProgress(String stage, String failure) {
+        try {
+            JSONObject body = new JSONObject().put("id", session).put("stage", stage);
+            if (failure != null) body.put("failure", failure);
+            api.post("progress", body);
+        } catch (Exception ignored) { /* Older signaling services do not receive explicit progress. */ }
     }
 
     private final Runnable heartbeat = new Runnable() {
@@ -248,13 +286,27 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
     private final Runnable checkProof = new Runnable() {
         @Override public void run() {
             if (ending) return;
-            if (!RemoteGestures.available() || getSystemService(KeyguardManager.class).isKeyguardLocked() ||
-                    SystemClock.elapsedRealtime() - lastProof > 12_000) { end(); return; }
+            if (getSystemService(KeyguardManager.class).isKeyguardLocked()) { end(); return; }
+            if (SystemClock.elapsedRealtime() - lastProof > 20_000) {
+                fail("PEER_FAILED", "与工作坊失去连接，请检查手机网络后重试。"); return;
+            }
             main.postDelayed(this, 1_000);
         }
     };
 
-    private void end() { ending = true; stopSelf(); }
+    private void fail(String code, String explanation) {
+        if (ending) return;
+        failureCode = code;
+        status = explanation;
+        end();
+    }
+
+    private void end() {
+        if (ending) return;
+        ending = true;
+        if (failureCode == null) status = "";
+        stopSelf();
+    }
 
     @Override public void onDestroy() {
         ending = true;
@@ -273,7 +325,10 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
         if (factory != null) factory.dispose();
         if (egl != null) egl.release();
         if (api != null && session != null) network.execute(() -> {
-            try { api.post("stop", new JSONObject().put("id", session)); }
+            try {
+                if (failureCode != null) reportProgress("failed", failureCode);
+                else api.post("stop", new JSONObject().put("id", session));
+            }
             catch (Exception ignored) { /* A closed session also expires at the relay. */ }
         });
         network.shutdown();
@@ -287,8 +342,8 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
     private class SdpSteps implements SdpObserver {
         @Override public void onCreateSuccess(SessionDescription value) {}
         @Override public void onSetSuccess() {}
-        @Override public void onCreateFailure(String error) { main.post(RemoteProjection.this::end); }
-        @Override public void onSetFailure(String error) { main.post(RemoteProjection.this::end); }
+        @Override public void onCreateFailure(String error) { main.post(() -> fail("PEER_FAILED", "无法建立画面连接，请重新发起。")); }
+        @Override public void onSetFailure(String error) { main.post(() -> fail("PEER_FAILED", "无法建立画面连接，请重新发起。")); }
     }
 
     private final class Observer implements PeerConnection.Observer {
@@ -302,12 +357,17 @@ public final class RemoteProjection extends Service implements DisplayManager.Di
         @Override public void onRemoveStream(MediaStream stream) {}
         @Override public void onRenegotiationNeeded() {}
         @Override public void onConnectionChange(PeerConnection.PeerConnectionState state) {
-            if (state == PeerConnection.PeerConnectionState.FAILED) main.post(RemoteProjection.this::end);
+            main.post(() -> {
+                if (ending) return;
+                connected = state == PeerConnection.PeerConnectionState.CONNECTED;
+                if (connected) status = "";
+                else if (state == PeerConnection.PeerConnectionState.FAILED) fail("PEER_FAILED", "手机与电脑未能建立画面连接，请检查网络。");
+            });
         }
         @Override public void onDataChannel(DataChannel channel) {
             main.post(() -> {
                 if (!ending && sms == null && "sms-v1".equals(channel.label())) { sms = channel; return; }
-                if (ending || input != null || !"gesture".equals(channel.label())) { channel.dispose(); return; }
+                if (ending || !controlAllowed || input != null || !"gesture".equals(channel.label())) { channel.close(); channel.dispose(); return; }
                 input = channel;
                 channel.registerObserver(new DataChannel.Observer() {
                     @Override public void onBufferedAmountChange(long amount) {}

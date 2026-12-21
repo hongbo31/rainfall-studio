@@ -163,7 +163,7 @@ $verified = $false
 $ownsRun = $false
 $originalPath = $env:Path
 $originalEnvironment = @{}
-foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_UPDATE_FEED_URL', 'RAINFALL_MEMBERSHIP_ENABLED')) {
+foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_UPDATE_FEED_URL', 'RAINFALL_MEMBERSHIP_ENABLED', 'RAINFALL_TEST_CHROME')) {
   $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
@@ -265,6 +265,8 @@ try {
       }
       $chromeArchive = Get-BuildArchive "https://storage.googleapis.com/chrome-for-testing-public/$browserVersion/win64/chrome-win64.zip" '220021ecfdad08c116fc71a153e65e3861ba841c531afc4f7acc7bd5d44b41db'
       [IO.Compression.ZipFile]::ExtractToDirectory($chromeArchive, $scratch)
+      $env:RAINFALL_TEST_CHROME = Join-Path $scratch 'chrome-win64\chrome.exe'
+      Invoke-BuildCommand $node @('--test', 'tests/app-updater.test.mjs', 'tests/app-updater-ui.test.mjs', 'tests/membership-discovery.test.mjs', 'tests/membership-sign-in-main.test.mjs', 'tests/membership-remembered-login.test.mjs') '客户端更新和登录回归失败' | Out-Host
       $pwshVersion = '7.6.6'
       $pwshArchive = Get-BuildArchive "https://github.com/PowerShell/PowerShell/releases/download/v$pwshVersion/PowerShell-$pwshVersion-win-x64.zip" '02fe458be20493fbdf43f61ea20610b811ee6c738ab1676c61b9cfcd1a33c860'
       $pwshFolder = Join-Path $scratch 'pwsh'
@@ -282,6 +284,9 @@ try {
     if ($manifest.sourceCommit -ne $commit -or !$manifest.sourceCommitIsExact -or
         $manifest.kind -ne 'windows-x64-portable' -or !(Test-Path -LiteralPath $built.executable -PathType Leaf)) {
       throw '打包清单与本次检出的源码不一致。'
+    }
+    if ($Installer) {
+      Invoke-BuildCommand $node @('scripts/test-membership-ui.mjs', (Join-Path $package.FullName 'resources/app/build'), '--native', '--membership-paused') '安装包登录界面验收失败' | Out-Host
     }
   } finally {
     Pop-Location

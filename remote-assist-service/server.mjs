@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 const second = 1_000;
 const proof = /^[A-Za-z0-9_-]{43}$/;
 const uuid = /^[a-f0-9-]{36}$/;
+const phoneFailures = new Set(["SCREEN_CAPTURE_FAILED", "ICE_FAILED", "SCREEN_SHARE_DENIED", "PHONE_START_FAILED", "PEER_FAILED"]);
 const digest = value => createHash("sha256").update(value).digest("hex");
 const secret = () => randomBytes(32).toString("base64url");
 
@@ -54,9 +55,9 @@ export function createRemoteAssistService({ database, controllerKey, memberOrigi
   function prune() {
     const time = now();
     for (const [code, pair] of pairings) if (pair.expiresAt <= time) pairings.delete(code);
-    for (const [id, session] of sessions) if (session.expiresAt <= time ||
-      session.controllerSeen + 15 * second <= time ||
-      (session.answer && session.phoneSeen + 15 * second <= time)) sessions.delete(id);
+    for (const [id, session] of sessions) if (session.expiresAt <= time || (!session.failure && (
+      session.controllerSeen + 25 * second <= time ||
+      (session.answer && session.phoneSeen + 25 * second <= time)))) sessions.delete(id);
     for (const [id, lastSeen] of presence) if (lastSeen + 15 * second <= time) presence.delete(id);
   }
 
@@ -105,9 +106,10 @@ export function createRemoteAssistService({ database, controllerKey, memberOrigi
       requireValue(device, 401, "UNAUTHORIZED");
       presence.set(device.id, now());
       if (path === "/v1/remote/phone/poll") {
-        const session = [...sessions.values()].find(item => item.deviceId === device.id);
+        const session = [...sessions.values()].find(item => item.deviceId === device.id && !item.failure);
         if (!session) return { session: null };
         session.phoneSeen = now();
+        if (session.phoneStage === "requested") session.phoneStage = "received";
         return { session: { id: session.id, offer: session.offer, active: Boolean(session.answer), iceServers: session.iceServers, forceRelay } };
       }
       if (path === "/v1/remote/phone/unpair") {
@@ -117,11 +119,29 @@ export function createRemoteAssistService({ database, controllerKey, memberOrigi
         return {};
       }
       const session = ownedSession(input, item => item.deviceId === device.id);
+      if (path === "/v1/remote/phone/progress") {
+        if (input.stage === "failed") {
+          requireValue(phoneFailures.has(input.failure));
+          if (!session.failure) {
+            session.failure = input.failure;
+            session.expiresAt = now() + 30 * second;
+            session.answer = null;
+          }
+        } else {
+          requireValue(input.stage === "preparing" && input.failure === undefined);
+          requireValue(!session.failure, 404, "SESSION_ENDED");
+          session.phoneStage = "preparing";
+          session.phoneSeen = now();
+        }
+        return {};
+      }
       if (path.endsWith("/answer")) {
+        requireValue(!session.failure, 404, "SESSION_ENDED");
         const answer = description(input.sdp, "answer");
         requireValue(!session.answer || session.answer.sdp === answer.sdp, 409, "ALREADY_ANSWERED");
         if (!session.answer) session.expiresAt = now() + 4 * 60 * 60 * second;
         session.answer = answer;
+        session.phoneStage = "preparing";
         session.phoneSeen = now();
         return {};
       }
@@ -158,17 +178,17 @@ export function createRemoteAssistService({ database, controllerKey, memberOrigi
         requireValue(typeof input.deviceId === "string" && uuid.test(input.deviceId));
         requireValue(db.prepare("SELECT id FROM devices WHERE id = ? AND owner = ?").get(input.deviceId, owner), 404, "DEVICE_NOT_FOUND");
         requireValue(presence.has(input.deviceId), 409, "DEVICE_OFFLINE");
-        requireValue(![...sessions.values()].some(session => session.deviceId === input.deviceId), 409, "DEVICE_BUSY");
+        requireValue(![...sessions.values()].some(session => session.deviceId === input.deviceId && !session.failure), 409, "DEVICE_BUSY");
         requireValue(sessions.size < 1024, 429, "SERVICE_BUSY");
         const id = randomUUID(), expiresAt = now() + 90 * second;
         sessions.set(id, { id, deviceId: input.deviceId, owner, controllerHash: tokenHash,
-          offer: description(input.sdp, "offer"), answer: null, iceServers: ice(), expiresAt, controllerSeen: now() });
+          offer: description(input.sdp, "offer"), answer: null, phoneStage: "requested", failure: null, iceServers: ice(), expiresAt, controllerSeen: now() });
         return { id, expiresAt };
       }
       case "/v1/remote/desk/poll": {
         const session = ownedSession(input, item => item.owner === owner && item.controllerHash === tokenHash);
         session.controllerSeen = now();
-        return { answer: session.answer };
+        return { answer: session.answer, phoneStage: session.phoneStage, failure: session.failure };
       }
       case "/v1/remote/desk/stop": {
         const session = ownedSession(input, item => item.owner === owner && item.controllerHash === tokenHash);

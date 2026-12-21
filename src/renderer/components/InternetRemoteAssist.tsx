@@ -13,12 +13,25 @@ type Session = {
   copyNotice: string;
   screen: MediaStream | null;
   state: "pending" | "connecting" | "connected";
+  phoneStage?: "requested" | "received" | "preparing";
 };
 type Point = { x: number; y: number };
 
+const phoneFailures: Record<string, string> = {
+  SCREEN_SHARE_DENIED: "手机已取消屏幕共享。可重新发起连接。",
+  PHONE_START_FAILED: "手机未能启动共享，请保持 App 在前台后重试。",
+  SCREEN_CAPTURE_FAILED: "手机未能开始录屏，请重新发起并确认系统共享提示。",
+  ICE_FAILED: "手机未能连通远控中继，请检查手机网络后重试。",
+  PEER_FAILED: "手机已确认，但画面连接未建立。请重新连接。",
+};
+
+class RemoteRequestError extends Error {
+  constructor(readonly code: string, message: string) { super(message); }
+}
+
 async function request<T>(action: InternetRemoteAction, input: unknown = {}): Promise<T> {
   const result = await window.rainfall.internetRemoteAssist(action, input);
-  if (!result.ok) throw Error(result.error.message);
+  if (!result.ok) throw new RemoteRequestError(result.error.code, result.error.message);
   return result.value as T;
 }
 
@@ -152,6 +165,9 @@ export default function InternetRemoteAssist() {
       const { id } = await request<{ id: string }>("start", { deviceId, sdp: peer.localDescription!.sdp });
       if (lifetime.signal.aborted) { void request("stop", { id }).catch(() => undefined); return; }
       const session: Session = { id, peer, input, sms, smsBodies: [], smsAlerts: [], copyNotice: "", screen: null, state: "pending" };
+      const requestedAt = Date.now();
+      let answerAt: number | undefined;
+      let lastPoll = requestedAt;
       entries.set(deviceId, session);
       if (!selected || !entries.has(selected)) select(deviceId);
       render(value => value + 1);
@@ -192,16 +208,33 @@ export default function InternetRemoteAssist() {
       const poll = async () => {
         if (entries.get(deviceId) !== session || lifetime.signal.aborted) return;
         try {
-          const { answer } = await request<{ answer: RTCSessionDescriptionInit | null }>("poll", { id });
+          const { answer, phoneStage, failure } = await request<{
+            answer: RTCSessionDescriptionInit | null; phoneStage?: Session["phoneStage"]; failure?: string | null;
+          }>("poll", { id });
           if (entries.get(deviceId) !== session || lifetime.signal.aborted) return;
+          lastPoll = Date.now();
+          if (failure) throw Error(Object.hasOwn(phoneFailures, failure) ? phoneFailures[failure] : "手机侧连接未完成，请重新连接。");
+          if (phoneStage && phoneStage !== session.phoneStage) {
+            session.phoneStage = phoneStage;
+            render(value => value + 1);
+          }
           if (answer && !session.peer.remoteDescription) {
+            answerAt = Date.now();
             session.state = "connecting";
             render(value => value + 1);
             await session.peer.setRemoteDescription(answer);
           }
+          if (answerAt && !session.screen && Date.now() - answerAt > 35_000) {
+            throw Error("手机已确认，但 35 秒内未收到画面。请检查网络后重试。");
+          }
+          if (!answerAt && Date.now() - requestedAt > 90_000) throw Error("连接请求已超时，请重新发起。");
           window.setTimeout(poll, 1_500);
         } catch (failure) {
           if (entries.get(deviceId) !== session) return;
+          if (failure instanceof RemoteRequestError && failure.code === "REQUEST_FAILED" && Date.now() - lastPoll < 22_000) {
+            window.setTimeout(poll, 1_500);
+            return;
+          }
           disconnect(deviceId);
           if (!lifetime.signal.aborted) setError((failure as Error).message);
         }
@@ -279,71 +312,107 @@ export default function InternetRemoteAssist() {
   }
 
   const qr = invite && Date.now() < invite.expiresAt ? qrImage(invite.invite) : undefined;
+  const selectedDevice = devices.find(device => device.id === selected);
+  const waitingMessage = current?.state === "connecting" || current?.phoneStage === "preparing" ?
+    { title: "正在建立连接", detail: "请保持手机 App 打开，等待画面出现。" } :
+    current?.state === "pending" ? {
+      title: "等待手机确认",
+      detail: current.phoneStage === "received"
+        ? "请在手机 Rainfall App 接受请求，再确认系统的屏幕共享提示。"
+        : "请打开手机 Rainfall App，查看连接请求。",
+    } : current?.state === "connected" ?
+      { title: "等待手机画面", detail: "请确认手机仍在共享屏幕。" } : selectedDevice ?
+        { title: "尚未连接手机", detail: selectedDevice.online ? "在设备列表点击「连接」。" : "请先打开手机 Rainfall App。" } :
+        { title: "连接手机后显示画面", detail: devices.length ? "从设备列表选择手机并连接。" : "点击「配对手机」添加安卓设备。" };
 
   return <div className="remote-assist-layout">
     <section className="panel remote-assist-setup" aria-label="互联网远控设备">
-      <h2>安卓设备</h2>
+      <div className="remote-assist-panel-heading">
+        <h2>安卓设备</h2>
+        {configured && <button type="button" className="primary" onClick={() => void pair()}>配对手机</button>}
+      </div>
       {configured === false && <p role="status">公网远控服务尚未配置。</p>}
       {configured && <>
-        <div className="button-row remote-assist-actions">
-          {downloadUrl && <button type="button" onClick={() => void request("download").catch(failure => setError(failure.message))}>下载安卓 App</button>}
-          <button type="button" className="primary" onClick={() => void pair()}>配对手机</button>
-        </div>
-        {downloadUrl && <details className="remote-assist-help"><summary>手机扫码下载</summary>
-          <img className="remote-assist-qr" src={qrImage(downloadUrl)} alt="安卓 App 下载二维码" />
-        </details>}
-        {qr && invite && <div>
+        {qr && invite && <div className="remote-assist-pairing">
+          <button type="button" className="remote-assist-pairing-close" aria-label="收起配对链接"
+            onClick={() => setInvite(undefined)}>×</button>
           <img className="remote-assist-qr" src={qr} alt="安卓配对二维码" />
           <label>一次性配对链接<input readOnly value={invite.invite} onFocus={event => event.currentTarget.select()} /></label>
         </div>}
-        <h3>已配对设备</h3>
-        {!devices.length && <p className="muted">暂无已配对设备</p>}
-        {devices.map(device => {
-          const session = entries.get(device.id);
-          return <div key={device.id} className="remote-assist-heading">
-            <button type="button" aria-pressed={selected === device.id} onClick={() => select(device.id)}>{device.name}</button>
-            <small>{session ? { pending: "等手机确认", connecting: "连接中", connected: "已连接" }[session.state] : device.online ? "在线" : "离线"}</small>
-            {session ? <button type="button" onClick={() => disconnect(device.id)}>断开</button> :
-              <button type="button" disabled={!device.online || busy} onClick={() => void start(device.id)}>连接</button>}
-            {!session && (removing === device.id ? <>
-              <button type="button" onClick={() => void remove(device.id)}>确认移除</button>
-              <button type="button" onClick={() => setRemoving(undefined)}>取消</button>
-            </> : <button type="button" onClick={() => setRemoving(device.id)}>移除</button>)}
-          </div>;
-        })}
+        {!devices.length ? <p className="remote-assist-empty">暂无已配对设备</p> :
+          <ul className="remote-assist-devices" aria-label="已配对设备">
+            {devices.map(device => {
+              const session = entries.get(device.id);
+              const state = session?.state ?? (device.online ? "online" : "offline");
+              return <li key={device.id} className="remote-assist-device" data-selected={selected === device.id}>
+                <button type="button" className="remote-assist-device-name" aria-pressed={selected === device.id}
+                  onClick={() => select(device.id)}>{device.name}</button>
+                <small className="remote-assist-device-status" data-state={state}>
+                  {{ pending: session?.phoneStage === "preparing" ? "手机已确认" : "等手机确认", connecting: "连接中",
+                    connected: "已连接", online: "在线", offline: "离线" }[state]}
+                </small>
+                {session ? <button className="remote-assist-device-action" type="button" onClick={() => disconnect(device.id)}>
+                  {session.state === "connected" ? "断开" : "取消"}
+                </button> : <button className="remote-assist-device-action" type="button" disabled={!device.online || busy}
+                  onClick={() => void start(device.id)}>连接</button>}
+                {!session && <details className="remote-assist-device-menu">
+                  <summary aria-label={`管理 ${device.name}`}>⋯</summary>
+                  {removing === device.id ? <div className="remote-assist-remove-actions">
+                    <button type="button" onClick={() => void remove(device.id)}>确认移除</button>
+                    <button type="button" onClick={() => setRemoving(undefined)}>取消</button>
+                  </div> : <button type="button" onClick={() => setRemoving(device.id)}>移除设备</button>}
+                </details>}
+              </li>;
+            })}
+          </ul>}
+        {downloadUrl && <details className="remote-assist-install">
+          <summary>安装安卓 App</summary>
+          <img className="remote-assist-qr" src={qrImage(downloadUrl)} alt="安卓 App 下载二维码" />
+          <button type="button" onClick={() => void request("download").catch(failure => setError(failure.message))}>下载安卓 App</button>
+        </details>}
       </>}
       {(error || connectionError) && <p role="alert" className="remote-assist-error">{error || connectionError}</p>}
     </section>
     <section className="panel remote-assist-viewer" aria-label="互联网手机画面">
-      <h2>{devices.find(device => device.id === selected)?.name ?? "手机画面"}</h2>
+      <div className="remote-assist-panel-heading">
+        <h2>{selectedDevice?.name ?? "手机画面"}</h2>
+        {current?.state === "connected" && <span className="remote-assist-status-pill">{canControl ? "可操作" : "画面共享"}</span>}
+      </div>
       <div className="remote-assist-stage">
         <video ref={video} autoPlay muted playsInline draggable={false} hidden={!screen} data-control-ready={canControl}
-          style={{ width: "100%", maxHeight: "68vh", objectFit: "contain", touchAction: "none", userSelect: "none" }}
           onDragStart={event => event.preventDefault()}
           onPointerDown={pointerDown} onPointerUp={pointerUp} onPointerCancel={() => { gesture.current = undefined; }} />
-        {!screen && <p role="status">{current ? "等待手机画面" : "选择已连接的手机"}</p>}
-        {screen && !canControl && <p role="status">正在连接操作通道</p>}
+        {!screen && <div role="status" className="remote-assist-stage-message">
+          <span className="remote-assist-phone-icon" aria-hidden="true" />
+          <strong>{waitingMessage.title}</strong>
+          <span>{waitingMessage.detail}</span>
+        </div>}
+        {screen && !canControl && <p role="status" className="remote-assist-screen-message">正在连接操作通道</p>}
       </div>
-      <section className="remote-assist-sms" aria-label="短信正文">
-        <h3>短信正文</h3>
-        <details className="remote-assist-help">
-          <summary>如何导入短信</summary>
-          <p>连接手机后，在手机短信中长按一条普通短信，选择分享给 Rainfall，再确认发送。也可以复制正文，在手机端 Rainfall 的「导入短信正文」中粘贴发送。</p>
+      <div className="remote-assist-tools">
+        <details className="remote-assist-message-tool">
+          <summary>短信正文 {!!current?.smsBodies.length && <span>{current.smsBodies.length} 条</span>}</summary>
+          <section className="remote-assist-tool-content" aria-label="短信正文">
+            <p className="muted">手机上长按短信，分享给 Rainfall 并确认发送。</p>
+            <button type="button" disabled={!current?.smsBodies.length} onClick={() => current && exportSms(current.smsBodies)}>批量导出 TXT</button>
+            {current?.copyNotice && <p role="status">{current.copyNotice}</p>}
+            {!!current?.smsBodies.length && <ol className="remote-assist-sms-list">
+              {current.smsBodies.map((body, index) => <li key={index}>
+                <pre>{body}</pre>
+                <button type="button" aria-label={`复制第 ${index + 1} 条短信正文`} onClick={() => void copySms(current, body)}>复制正文</button>
+              </li>)}
+            </ol>}
+          </section>
         </details>
-        <button type="button" disabled={!current?.smsBodies.length} onClick={() => current && exportSms(current.smsBodies)}>批量导出 TXT</button>
-        {current?.copyNotice && <p role="status">{current.copyNotice}</p>}
-        {current?.smsBodies.length ? <ol>
-          {current.smsBodies.map((body, index) => <li key={index}>
-            <pre>{body}</pre>
-            <button type="button" aria-label={`复制第 ${index + 1} 条短信正文`} onClick={() => void copySms(current, body)}>复制正文</button>
-          </li>)}
-        </ol> : <p className="muted">暂无已导入短信</p>}
-      </section>
-      <section className="remote-assist-sms" aria-label="短信提醒">
-        <h3>短信提醒</h3>
-        {current?.smsAlerts.length ? <ul>{current.smsAlerts.map((item, index) => <li key={index}>{smsAlertLabels[item]}</li>)}</ul> :
-          <p className="muted">暂无匹配提醒。可在手机 Rainfall 的「短信提醒规则」设置关键词。</p>}
-      </section>
+        <details className="remote-assist-message-tool">
+          <summary>短信提醒 {!!current?.smsAlerts.length && <span>{current.smsAlerts.length} 条</span>}</summary>
+          <section className="remote-assist-tool-content" aria-label="短信提醒">
+            {current?.smsAlerts.length ? <ul className="remote-assist-sms-list">
+              {current.smsAlerts.map((item, index) => <li key={index}>{smsAlertLabels[item]}</li>)}
+            </ul> : <p className="muted">可在手机 App 的「短信提醒规则」设置关键词。</p>}
+          </section>
+        </details>
+      </div>
     </section>
   </div>;
 }

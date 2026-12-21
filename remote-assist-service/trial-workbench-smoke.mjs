@@ -100,7 +100,13 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
   }
   await page.getByRole("navigation").getByRole("button", { name: "远控", exact: true }).click({ timeout: 10_000 });
   await expect(page.getByRole("button", { name: "配对手机" })).toBeVisible({ timeout: 15_000 });
+  const install = page.getByText("安装安卓 App", { exact: true });
+  const installQr = page.getByAltText("安卓 App 下载二维码");
+  await expect(installQr).toBeHidden();
+  await install.click();
+  await expect(installQr).toBeVisible();
   await expect(page.getByRole("button", { name: "下载安卓 App" })).toBeVisible();
+  await install.click();
   for (const label of ["本地远控", "启动连接", "连接测试设备"]) {
     await expect(page.getByRole("button", { name: label, exact: true })).toHaveCount(0);
   }
@@ -154,6 +160,7 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
     await expect(controls.getByText("已连接", { exact: true })).toBeVisible({ timeout: 90_000 });
     await expect.poll(() => page.locator("video").evaluate(video => video.videoWidth > 0), { timeout: 15_000 }).toBe(true);
     console.log("HANDSET_WAITING_FOR_TWO_ORDINARY_MESSAGES");
+    await page.locator("summary").filter({ hasText: /^短信正文/u }).click();
     const inbox = page.getByRole("region", { name: "短信正文" });
     await expect.poll(() => inbox.locator("pre").count(), { timeout: 240_000 }).toBe(2);
     await checkSmsCopyAndFile(await inbox.locator("pre").allTextContents());
@@ -283,6 +290,8 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
       }
       await deliver(first, [...firstBodies, "测试验证码 123456"], [{ category: "parcel" }]);
       await deliver(second, [secondBody], [{ category: "device" }, { category: "other", text: "此字段必须拒绝" }]);
+      await page.locator("summary").filter({ hasText: /^短信正文/u }).click();
+      await page.locator("summary").filter({ hasText: /^短信提醒/u }).click();
       const inbox = page.getByRole("region", { name: "短信正文" });
       const alerts = page.getByRole("region", { name: "短信提醒" });
       await expect(inbox.locator("pre")).toHaveText([secondBody]);

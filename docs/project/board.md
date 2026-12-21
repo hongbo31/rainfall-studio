@@ -1,5 +1,7 @@
 # Rainfall Studio 项目台账
 
+2026-12-21，准备 Windows preview.46，启用工作台登录页，并纳入远控、账号与平台改动。[交接](../../handoff/2026-12-21-preview46-release.md)
+
 2026-12-20，总览「我的推荐」已接入后台本人只读摘要。浏览器与 Windows 隐藏窗口完成隔离联调，生产部署待安排。[交接](../../handoff/2026-12-20-overview-referral-summary.md)
 
 2026-12-20，工作坊左侧栏底部改为账号入口，试听摘要随播放器显示。浏览器和 Windows 隐藏窗口通过隔离验收。[交接](../../handoff/2026-12-20-sidebar-account-footer.md)
