@@ -23,7 +23,7 @@ const memberFixtures = new Map([
 const oauthAttempts = new Map();
 const memberSessions = new Map();
 const passwordMember = {
-  inviteCode: "PASSWORD1",
+  inviteCode: "PASS0001",
   snapshot: {
     id: randomUUID(), username: "fixture_member", phone: null, state: membershipPaused ? "expired" : "trial",
     serverTime: new Date().toISOString(), expiresAt: new Date(Date.now() + (membershipPaused ? -86_400_000 : 86_400_000)).toISOString(),
