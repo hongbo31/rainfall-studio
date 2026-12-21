@@ -759,14 +759,21 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
   const exactDownloadButton = visible(downloadButton);
 
   const useDownloadRetry = hooks.useDownloadRetry ?? downloadRetryBudget();
-  const prepareDownload = async (song: VerifiedSong, version: PuleVersion, preparation: PuleWavePreparationState) => {
+  const preparationTimeout = timeouts.download ?? wavPreparationTimeoutMs;
+  const prepareDownload = async (song: VerifiedSong, version: PuleVersion, preparation: PuleWavePreparationState, overallDeadline: number) => {
     const code = "PULE_DOWNLOAD_CONFIRM_UNAVAILABLE";
-    const preparationTimeout = timeouts.download ?? wavPreparationTimeoutMs;
-    const overallDeadline = performance.now() + preparationTimeout;
     const retryAt = performance.now() + Math.min(60_000, Math.max(1_000, Math.floor(preparationTimeout / 2)));
     const startAttempt = async (action: Locator) => {
       await hooks.guard();
-      await action.click({ timeout: Math.min(time.control, Math.max(1, overallDeadline - performance.now())) });
+      const remaining = overallDeadline - performance.now();
+      if (remaining <= 0) throw Error("PULE_DOWNLOAD_TIMEOUT");
+      try {
+        await action.click({ timeout: Math.min(time.control, Math.max(1, remaining)) });
+      } catch (error) {
+        if (error instanceof Error && error.name === "TimeoutError" && performance.now() >= overallDeadline)
+          throw Error("PULE_DOWNLOAD_TIMEOUT", { cause: error });
+        throw error;
+      }
       return { deadline: overallDeadline, checkAfter: performance.now() + time.afterWavClick };
     };
     preparingWav = true;
@@ -789,17 +796,17 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
           }
           const files = await fileAction.count();
           if (files > 1) throw Error(code);
-          if (files === 1) return { confirm: fileAction, deadline: attempt.deadline };
+          if (files === 1) return { confirm: fileAction };
           const exactFiles = await exactDownloadButton.count();
           const filename = visible(page.getByText(`${song.title}.wav`, { exact: true }));
           if (exactFiles === 1 && await filename.count() === 1)
-            return { confirm: exactDownloadButton, deadline: attempt.deadline };
+            return { confirm: exactDownloadButton };
           const preparedDownload = preparation.downloadObserved();
-          if (preparedDownload) return { deadline: attempt.deadline, preparedDownload };
+          if (preparedDownload) return { preparedDownload };
           if (preparation.responseStatus() !== undefined) {
             // A successful response can arrive just before the filename dialog is mounted.
             responseObservedAt ??= now;
-            if (now - responseObservedAt >= time.afterWavClick) return { deadline: attempt.deadline };
+            if (now - responseObservedAt >= time.afterWavClick) return {};
           }
           if (!retriedUnconfirmedAction && now >= retryAt) {
             if (preparation.requestObserved()) {
@@ -827,14 +834,14 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
     await step("download");
     await hooks.audioProgress?.("preparing", version);
     if (await downloadDialog.count()) throw Error("PULE_DOWNLOAD_CONFIRM_UNAVAILABLE");
+    const preparationDeadline = performance.now() + preparationTimeout;
     const { control, preparedSongId, preparedRequest, preparedDownload } = await preparePuleWave(page,
-      preparation => prepareDownload(song, version, preparation));
+      preparation => prepareDownload(song, version, preparation, preparationDeadline));
     const confirm = control?.confirm;
     const dialogFiles = visible(downloadDialog.getByText(/^[^\r\n]+\.wav$/iu));
     const filenames = await dialogFiles.allTextContents();
     if (filenames.length && (filenames.length !== 1 || filenames[0].trim() !== `${song.title}.wav`))
       throw Error("PULE_WAV_IDENTITY_UNCONFIRMED");
-    const preparationDeadline = control?.deadline ?? performance.now() + time.download;
     if (preparedSongId) {
       const owner = downloadOwners.get(preparedSongId);
       const filename = visible(page.getByText(`${song.title}.wav`, { exact: true }));

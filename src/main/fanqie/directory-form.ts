@@ -1172,12 +1172,10 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
             missingControl);
         // Click the upload icon inside the shared file area to keep the copyright guide link untouched.
         const control = role === 'cover' ? uploader : await one(uploader.locator('[class*="upload-input-icon-container-"]'), missingControl);
+        await account(tab);
         await writeSong(role === 'proof' ? 'upload:copyright-proof' :
           role === 'cover' && failedCoverCount ? 'upload:cover:retry' : 'upload:' + role);
         await chooseDirectoryFile(tab, area, control, role, asset, async () => {
-          // The account was verified before opening this form. Re-navigating a hidden
-          // account iframe around every local file selection can interrupt a long draft
-          // when the network changes; the form URL and owned card are the live scope here.
           assertScope();
           await cards.requireMounted(index, count);
           assertScope();
@@ -1193,7 +1191,10 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
             retries++;
             await traceSong(`upload:audio:retry:${retries}`, async () => {
               const {failedRows, controls} = failedTransferRetryControl(area);
-              if (await failedRows.count() !== 1 || await controls.count() !== 1) throw Error('FANQIE_UPLOAD_RETRY_CONTROL_UNVERIFIED');
+              const controlCount = await controls.count();
+              if (!controlCount) throw Error('FANQIE_UPLOAD_READBACK_REQUIRED');
+              if (controlCount !== 1 || await failedRows.count() !== 1) throw Error('FANQIE_UPLOAD_RETRY_CONTROL_UNVERIFIED');
+              await account(tab);
               await writeSong(`upload:audio:retry:${retries}`);
               await controls.click();
               await waitForTransferRetryStart(area, assertScope, callbacks.checkStopped);
@@ -1209,6 +1210,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
           await traceSong(`upload:lyrics:retry:${retries}`, async () => {
             const {failedRows, controls} = failedTransferRetryControl(area);
             if (await failedRows.count() !== 1 || await controls.count() !== 1) throw Error('FANQIE_UPLOAD_RETRY_CONTROL_UNVERIFIED');
+            await account(tab);
             await writeSong(`upload:lyrics:retry:${retries}`);
             await controls.click();
             await waitForTransferRetryStart(area, assertScope, callbacks.checkStopped);
@@ -1401,18 +1403,10 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
           const index = positionOf(entry);
           const card = await cards.card(index, order.length);
           const fields = repairFields(entry, index, await readDirectoryFieldErrors(card));
-          if (!fields.size && error.message === 'FANQIE_UPLOAD_READBACK_TIMEOUT') {
-            // A stalled transfer may leave the uploader blank without rendering a validation message.
-            // Re-read the visible draft before deciding; never infer success from the timeout itself.
-            const observed = await trace('upload:timeout-readback', () => readSong(entry), jobIndex);
-            if (!observed.size) continue;
-            const uploadFields = new Set([...observed].filter(field => field === 'audio' || field === 'lyrics' || field === 'cover'));
-            if (!uploadFields.size) throw error;
-            await repairSong({entry, fields: uploadFields});
-          } else {
-            if (!fields.size) throw error;
-            await repairSong({entry, fields}, true);
-          }
+          // Only a field rejection on this draft authorizes a replacement. A timeout
+          // without that rejection leaves the transfer outcome unknown.
+          if (!fields.size) throw error;
+          await repairSong({entry, fields}, true);
         }
       }
       for (;;) {

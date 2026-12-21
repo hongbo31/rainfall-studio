@@ -93,6 +93,44 @@ export async function dismissBookmarkReminder(page: Page, guard: Guard) {
   guard();
 }
 
+type PointerPoint = { x: number; y: number };
+
+function inspectDetailAction(button: Locator, requirePointer: boolean, activateCovered = false, fixedPoint?: PointerPoint) {
+  return button.evaluateAll((nodes, { activateCovered, requirePointer, fixedPoint, control }) => {
+    const [element] = nodes;
+    if (nodes.length > 1) return { state: "AMBIGUOUS" } as const;
+    if (!element) return { state: "NOT_FOUND" } as const;
+    if (!(element instanceof HTMLElement) || !element.matches(control)) return { state: "UNRECOGNIZED" } as const;
+    if ((requirePointer && window !== window.top) ||
+      element.closest(':disabled, [aria-disabled="true"], [aria-busy="true"], [inert], [aria-hidden="true"], [data-ready="false"]') ||
+      !element.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return { state: "NOT_READY" } as const;
+    if (!fixedPoint) element.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    const { x, y, width, height } = element.getBoundingClientRect();
+    if (width <= 0 || height <= 0) return { state: "NOT_READY" } as const;
+    const ratios = [.5, .25, .75, .15, .85];
+    const points = fixedPoint ? [fixedPoint] : ratios.flatMap(horizontal => [.5, .25, .75].map(vertical =>
+      ({ x: x + width * horizontal, y: y + height * vertical })));
+    const hitAt = (point: PointerPoint) => document.elementFromPoint(point.x, point.y);
+    const point = points.find(position => {
+      const hit = hitAt(position);
+      return !!hit && element.contains(hit) && hit.closest(control) === element;
+    });
+    const pointer = point && { state: "POINTER" as const, point, position: { x: point.x - x, y: point.y - y } };
+    if (pointer && !requirePointer) return pointer;
+    const hasModal = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], .semi-modal-mask')]
+      .some(dialog => !dialog.closest('[aria-hidden="true"], [inert]') &&
+        dialog.checkVisibility({ visibilityProperty: true }) && dialog.getClientRects().length > 0);
+    if (hasModal) return { state: "MODAL_BLOCKED" } as const;
+    if (pointer) return pointer;
+    if (!points.some(position => !!hitAt(position))) return { state: "POINTER_BLOCKED" } as const;
+    if (activateCovered) {
+      element.click();
+      return { state: "ACTIVATED" } as const;
+    }
+    return { state: "COVERED_BLOCKED" } as const;
+  }, { activateCovered, requirePointer, fixedPoint, control: detailActionControl });
+}
+
 export async function clickQishuiSongDetailAction(page: Page, button: Locator, guard: Guard, timeout: number,
   unavailable: string, target: string,
   { dismissSurvey, verifyTarget, isReady, beforeReleaseClick }: {
@@ -112,34 +150,8 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
           await dismissSurvey?.();
           await verifyTarget?.();
           guard();
-          const action = await button.evaluateAll((nodes, { activateCovered, requirePointer, control }) => {
-            const [element] = nodes;
-            if (nodes.length > 1) return { state: "AMBIGUOUS" } as const;
-            if (!element) return { state: "NOT_FOUND" } as const;
-            if (!(element instanceof HTMLElement) || !element.matches(control)) return { state: "UNRECOGNIZED" } as const;
-            if (element.closest(':disabled, [aria-disabled="true"], [inert], [aria-hidden="true"]') ||
-              element.getAttribute("data-ready") === "false") return { state: "NOT_READY" } as const;
-            element.scrollIntoView({ block: "nearest", inline: "nearest" });
-            const { x, y, width, height } = element.getBoundingClientRect();
-            if (width <= 0 || height <= 0) return { state: "NOT_READY" } as const;
-            const points = [.5, .25, .75].flatMap(horizontal => [.5, .25, .75].map(vertical =>
-              ({ x: width * horizontal, y: height * vertical })));
-            const hitAt = (point: { x: number; y: number }) => document.elementFromPoint(x + point.x, y + point.y);
-            const point = points.find(position => element.contains(hitAt(position)));
-            if (point && !requirePointer) return { state: "POINTER", point } as const;
-            // A floating panel can cover the entire button. Never activate through a modal.
-            const hasModal = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], .semi-modal-mask')]
-              .some(dialog => dialog.checkVisibility({ visibilityProperty: true }) && dialog.getClientRects().length > 0);
-            if (hasModal) return { state: "MODAL_BLOCKED" } as const;
-            if (point) return { state: "POINTER", point } as const;
-            if (!points.some(position => !!hitAt(position))) return { state: "POINTER_BLOCKED" } as const;
-            if (activateCovered) {
-              element.click();
-              return { state: "ACTIVATED" } as const;
-            }
-            return { state: "COVERED_BLOCKED" } as const;
-          }, { activateCovered: !beforeReleaseClick && blockedSince !== undefined && performance.now() - blockedSince >= 800,
-            requirePointer: !!beforeReleaseClick, control: detailActionControl });
+          const action = await inspectDetailAction(button, !!beforeReleaseClick,
+            !beforeReleaseClick && blockedSince !== undefined && performance.now() - blockedSince >= 800);
           if (action.state === "ACTIVATED") return;
           if (action.state === "POINTER") {
             await verifyTarget?.();
@@ -150,26 +162,35 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
             guard();
             reason = "QISHUI_SONG_DETAIL_ACTION_POINTER_BLOCKED";
             if (beforeReleaseClick) {
-              await button.click({ trial: true, position: action.point, timeout: 800 });
-              if (isReady && !await isReady()) {
+              const { x, y } = action.point;
+              const pointStillHits = async () => {
+                await verifyTarget?.();
+                if (isReady && !await isReady()) return false;
+                const verified = await inspectDetailAction(button, true, false, action.point);
+                reason = `QISHUI_SONG_DETAIL_ACTION_${verified.state}`;
+                return verified.state === "POINTER";
+              };
+              await page.mouse.move(x, y);
+              if (!await pointStillHits()) {
                 await delay(200);
                 continue;
               }
-              await verifyTarget?.();
               guard();
               await beforeReleaseClick();
+              // Re-check after the checkpoint without a Locator click re-scrolling or adding a border offset.
+              if (!await pointStillHits()) {
+                await delay(200);
+                continue;
+              }
               guard();
               try {
-                await button.click({ position: action.point, timeout: 800, noWaitAfter: true });
+                await page.mouse.click(x, y);
               } catch (error) {
-                // After a real click is attempted, let the caller check the destination before any repeat.
-                if (error instanceof Error && error.name === "TimeoutError")
-                  throw Error("QISHUI_RELEASE_CLICK_UNCONFIRMED", { cause: error });
-                throw error;
+                throw Error("QISHUI_RELEASE_CLICK_UNCONFIRMED", { cause: error });
               }
               return;
             }
-            await button.click({ position: action.point, timeout: 800, noWaitAfter: true });
+            await button.click({ position: action.position, timeout: 800, noWaitAfter: true });
             return;
           }
           reason = `QISHUI_SONG_DETAIL_ACTION_${action.state}`;

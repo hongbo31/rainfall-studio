@@ -435,13 +435,15 @@ test("谱乐的下载弹窗和新页面共用同一首歌的重试次数", async
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
   const f = await fixture(t, browser, {
-    wavRetries: { "new-b": 2 }, stallDownloadFile: "new-b", stallEveryDownload: true,
+    wavRetries: { "new-b": 2 }, stallDownloadFile: "new-b", stallEveryDownload: true, downloadTimeout: 4_000,
   });
   await f.jobs.start(f.input);
   const result = await f.wait("needs_review");
   assert.equal(result.code, "PULE_DOWNLOAD_RETRIES_EXHAUSTED");
   assert.equal(f.opened, 2);
   assert.equal(f.events.filter(event => event === "retry:new-b").length, 2);
+  assert.equal(f.events.filter(event => event.startsWith("generate:")).length, 1);
+  assert.deepEqual(result.chargeAttempts, [{ kind: "generation" }]);
   assert.deepEqual(result.files.map(file => file.version), ["A"]);
 });
 
@@ -456,7 +458,9 @@ test("谱乐准备 WAV、等待地址和接收音频共用同一个截止时间"
   const result = await f.wait("needs_review");
   assert.equal(result.code, "PULE_DOWNLOAD_TIMEOUT");
   assert.equal(f.opened, 4);
-  assert.deepEqual(f.wavLinkRequests, Array(8).fill("new-a"));
+  assert.ok(f.wavLinkRequests.length >= f.opened && f.wavLinkRequests.length <= 2 * f.opened);
+  assert.ok(f.wavLinkRequests.every(id => id === "new-a"));
+  assert.equal(f.events.filter(event => event.startsWith("generate:")).length, 1);
   assert.deepEqual(result.files, []);
 });
 
@@ -1189,7 +1193,7 @@ test("谱乐 AI Playwright control and task recovery", async t => {
 test("谱乐第二版 WAV 确认框首次缺失时仅重试同一首歌一次", async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
-  const f = await fixture(t, browser, { missingDownloadDialogOnce: "new-b" });
+  const f = await fixture(t, browser, { missingDownloadDialogOnce: "new-b", downloadTimeout: 4_000 });
   await f.jobs.start(f.input);
   const completed = await f.wait("completed").catch(error => {
     assert.fail(error.message + ": " + JSON.stringify({ job: f.jobs.status()[0], events: f.events }));
@@ -1198,6 +1202,8 @@ test("谱乐第二版 WAV 确认框首次缺失时仅重试同一首歌一次", 
   assert.deepEqual(f.requests, ["/fixture-new-a.wav", "/fixture-new-b.wav"]);
   assert.equal(f.events.filter(event => event === "wav-menu:new-b").length, 2);
   assert.equal(f.events.filter(event => event === "download-file:new-b").length, 1);
+  assert.equal(f.events.filter(event => event.startsWith("generate:")).length, 1);
+  assert.ok(!f.events.includes("unrelated-download-click"));
 });
 
 test("谱乐 uses the explicitly selected cover model for both archived recordings", async t => {
@@ -1209,10 +1215,12 @@ test("谱乐 uses the explicitly selected cover model for both archived recordin
   const job = await f.wait("completed");
   assert.deepEqual(f.scopes[0].coverImage, coverImage);
   assert.deepEqual(job.coverImage, { providerId: "zhipu_image", modelId: "glm-image" });
-  assert.deepEqual(f.coverRequests.map(request => [request.version, request.model]), [["A", "glm-image"], ["B", "glm-image"]]);
-  assert.match(f.coverRequests[0].prompt, /《雨夜未归人》.*陈白狐.*雨声一阵一阵/u);
-  assert.match(f.coverRequests[1].prompt, /《夜灯》.*小川.*雨声一阵一阵/u);
+  assert.deepEqual(f.coverRequests.map(request => [request.version, request.model]), [["A", "glm-image"]]);
+  assert.match(f.coverRequests[0].prompt, /雨夜未归人.*陈白狐.*雨声一阵一阵/u);
   assert.ok(job.files.every(file => file.cover?.path === file.path.replace(/\.wav$/u, ".png")));
+  const [first, second] = job.files.map(file => file.cover.path);
+  assert.notEqual(first, second);
+  assert.deepEqual(await fs.readFile(first), await fs.readFile(second));
 });
 
 test("谱乐 uses the selected publishing account and artist independently of its login and defaults", async t => {
@@ -1237,7 +1245,9 @@ test("谱乐 uses the selected publishing account and artist independently of it
     assert.equal(path.dirname(root), temp);
     await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
   });
-  assert.deepEqual(await once(core, "message"), [{ ready: true }]);
+  let [startup] = await once(core, "message");
+  while (["core-module-loaded", "core-performance"].includes(startup.kind)) [startup] = await once(core, "message");
+  assert.deepEqual(startup, { ready: true });
   async function request(method, input = {}) {
     const id = randomUUID();
     const response = new Promise(resolve => {

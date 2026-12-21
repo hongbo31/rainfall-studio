@@ -15,7 +15,9 @@ export const qishuiAiReleaseIdentityFailure = "QISHUI_AI_CANDIDATE_IDENTITY_CHAN
 export const qishuiAiOriginalReleaseRetry = "QISHUI_AI_ORIGINAL_RELEASE_RETRY";
 export const qishuiStudioProgressPrefix = "QISHUI_STUDIO_PROGRESS:";
 export function canRetryQishuiAiRelease(reason: string | undefined, step: unknown) {
-  if (reason === qishuiAiReleaseIdentityFailure && step === "opening-release") return true;
+  if (step === "opening-release")
+    return reason === qishuiAiReleaseIdentityFailure || reason === "QISHUI_RELEASE_ENTRY_UNAVAILABLE" ||
+      reason === "QISHUI_RELEASE_ENTRY_LOADING_TIMEOUT";
   if (step === "ai-locating-release-song")
     return reason === qishuiAiReleaseIdentityFailure || reason === "QISHUI_CANDIDATE_UNAVAILABLE";
   return step === "ai-waiting-release-detail" && (reason === qishuiAiReleaseIdentityFailure ||

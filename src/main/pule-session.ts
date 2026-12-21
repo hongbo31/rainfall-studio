@@ -243,7 +243,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
     // Only treat a dialog as a generic popup when it offers no affirmative or destructive action.
     const labels = await visible(dialog.locator("button")).evaluateAll(buttons => buttons.map(button =>
       (button.getAttribute("aria-label") ?? button.getAttribute("title") ?? button.textContent ?? "").trim()));
-    return labels.every(label => !!label && !/(?:确认|确定|继续|接受|同意|登录|提交|生成|发布|删除|购买|支付|confirm|continue|accept|submit|generate|publish|delete|buy|pay)/iu.test(label));
+    return labels.every(label => !!label && !/(?:确认|确定|继续|接受|同意|登录|提交|生成|发布|删除|购买|支付|重试|再试|confirm|continue|accept|submit|generate|publish|delete|buy|pay|retry|try again)/iu.test(label));
   };
   const getActivePopups = async () => {
     type PopupCandidate = { popup: Locator; knownPopup: boolean; zIndex: number; hitOrder: number;

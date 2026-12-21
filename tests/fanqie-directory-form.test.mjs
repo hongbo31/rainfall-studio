@@ -269,7 +269,8 @@ test('native directory form fills and reads back rows unmounted by the virtual l
   assert.ok(site.events.slice(tail + 1).some(event => event.kind === 'viewport' && event.mounted.includes(0) && !event.mounted.includes(8)));
   assert.deepEqual(timeline.filter(event => event.step === 'first-step:readback' && event.phase === 'ok').map(event => event.songIndex),
     [...indices, ...indices]);
-  for (const step of ['upload:lyrics:skipped-instrumental', 'credit:lyricist:skipped-instrumental', 'upload:copyright-proof:skipped']) {
+  assert.deepEqual(site.events.filter(event => event.kind === 'file' && event.role === 'lyrics').map(event => event.index), [0]);
+  for (const step of ['upload:lyrics:skipped-no-lyrics', 'upload:copyright-proof:skipped']) {
     assert.deepEqual(timeline.filter(event => event.step === step && event.phase === 'ok').map(event => event.songIndex), indices.slice(1));
   }
   assert.deepEqual(await page.locator('.auth-rights-list .song-name').allTextContents(), songs.map(song => song.title));
@@ -480,7 +481,7 @@ test('native directory form sends no bytes to a pre-existing chooser with the sa
 
 test('native directory form stops on a failed cover even after a local preview appears', {timeout: 30_000}, async t => {
   const {context, first, second, site, timeline, callbacks} = await setup(t, {coverFailure: true});
-  await assert.rejects(execute(context, [first, second], callbacks), /FANQIE_COVER_UPLOAD_FAILED/);
+  await assert.rejects(execute(context, [first, second], callbacks), /FANQIE_COVER_RETRY_CONTROL_UNVERIFIED/);
   assert.deepEqual(site.events.filter(event => event.kind === 'file').map(event => event.role), ['audio', 'lyrics', 'cover']);
   assert.deepEqual(site.events.filter(event => ['add', 'next'].includes(event.kind)).map(event => event.kind), ['add']);
   assert.ok(timeline.some(event => event.phase === 'error' && event.step === 'upload:cover' && event.songIndex === 0));

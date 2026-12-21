@@ -129,6 +129,76 @@ test("汽水等页面和歌曲详情加载稳定后才点击已经可见的发�
   assert.ok(observed.stableMs >= 2_000);
 });
 
+test("汽水详情的发行全曲使用已验证的屏幕坐标，避免边框偏移导致点击失败", { timeout: 14_000 }, async t => {
+  const page = await setup(t, `<aside data-testid="agent-right-workspace">
+    <div data-testid="agent-song-workspace-body"><div class="songTitle-test">发布歌名</div></div>
+    <div data-testid="agent-song-workspace-footer">
+      <button type="button" style="position:fixed;right:36px;bottom:24px;width:180px;height:44px;border:14px solid transparent"
+        onclick="sessionStorage.setItem('releaseTrusted', String(event.isTrusted));
+          sessionStorage.setItem('releaseClicks', Number(sessionStorage.getItem('releaseClicks') ?? '0') + 1);
+          location.href='/console/complete-publish-astra?issuedId=8105'"><span>发行全曲</span></button>
+    </div></aside>`);
+  const release = page.getByRole("button", { name: "发行全曲", exact: true });
+  await release.evaluate(button => {
+    const { x, y, width, height } = button.getBoundingClientRect();
+    const center = x + width / 2;
+    for (const [left, right] of [[x, center - 5], [center + 5, x + width]]) {
+      const covering = document.createElement("div");
+      covering.style.cssText = `position:fixed;z-index:5;left:${left}px;top:${y}px;width:${right - left}px;height:${height}px`;
+      covering.onclick = () => sessionStorage.setItem("wrongReleaseClick", "1");
+      document.body.append(covering);
+    }
+  });
+  let checkpoints = 0;
+  const target = await openQishuiReleaseFromButton(page, release, "发布歌名", () => {}, () => {}, () => {}, undefined, {
+    entryTimeout: 2800, beforeClick: async () => { checkpoints++; },
+  });
+  assert.match(target.url(), /issuedId=8105$/u);
+  assert.equal(checkpoints, 1);
+  assert.deepEqual(await target.evaluate(() => [
+    sessionStorage.getItem("releaseTrusted"), sessionStorage.getItem("releaseClicks"), sessionStorage.getItem("wrongReleaseClick"),
+  ]), ["true", "1", null]);
+});
+
+test("汽水发行检查点后遇到弹窗及按钮重绘，只在弹窗关闭后点击一次", { timeout: 13_000 }, async t => {
+  const page = await setup(t, `<aside data-testid="agent-right-workspace">
+    <div data-testid="agent-song-workspace-body"><div class="songTitle-test">发布歌名</div></div>
+    <div data-testid="agent-song-workspace-footer"><button type="button" style="position:fixed;right:20px;bottom:20px"
+      onclick="sessionStorage.setItem('releaseClicks', Number(sessionStorage.getItem('releaseClicks') ?? '0') + 1);
+        sessionStorage.setItem('releaseTrusted', String(event.isTrusted));
+        location.href='/console/complete-publish-astra?issuedId=8106'">发行全曲</button></div></aside>`);
+  const release = page.getByRole("button", { name: "发行全曲", exact: true });
+  let checkpoints = 0;
+  const target = await openQishuiReleaseFromButton(page, release, "发布歌名", () => {}, () => {}, () => {}, undefined, {
+    entryTimeout: 5000,
+    beforeClick: async () => {
+      checkpoints++;
+      await release.evaluate(button => {
+        const previous = button.getBoundingClientRect();
+        const replacement = button.cloneNode(true);
+        replacement.style.right = "180px";
+        button.replaceWith(replacement);
+        const modal = document.createElement("div");
+        modal.setAttribute("role", "dialog");
+        modal.setAttribute("aria-modal", "true");
+        modal.textContent = "测试弹窗";
+        modal.style.cssText = `position:fixed;z-index:10;left:${previous.x}px;top:${previous.y}px;
+          width:${previous.width}px;height:${previous.height}px`;
+        modal.onclick = () => sessionStorage.setItem("modalClicked", "1");
+        document.body.append(modal);
+        setTimeout(() => {
+          sessionStorage.setItem("modalClosed", "1");
+          modal.remove();
+        }, 600);
+      });
+    },
+  });
+  assert.match(target.url(), /issuedId=8106$/u);
+  assert.equal(checkpoints, 1);
+  assert.deepEqual(await target.evaluate(() => ["releaseTrusted", "releaseClicks", "modalClosed", "modalClicked"]
+    .map(key => sessionStorage.getItem(key))), ["true", "1", "1", null]);
+});
+
 test("汽水在对话底部等待同名双候选，并从正确时长的详情重试编辑器按钮", { timeout: 18_000 }, async t => {
   const page = await setup(t, `
     <section class="chatPanel-test">

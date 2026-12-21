@@ -1370,6 +1370,7 @@ export async function openQishuiReleaseFromButton(page: Page, release: Locator, 
         if (await detailTitle.count() !== 1 || !sameQishuiAiSongTitle(await detailTitle.innerText(), title))
           throw Error("QISHUI_AI_CANDIDATE_IDENTITY_CHANGED");
       });
+      let releaseCheckpointSaved = false;
       try {
         await retryQishuiDetailAction(guard, "release-song-button", [unavailable, "QISHUI_RELEASE_ENTRY_LOADING_TIMEOUT"],
           async retry => {
@@ -1381,7 +1382,11 @@ export async function openQishuiReleaseFromButton(page: Page, release: Locator, 
                 isReady,
                 dismissSurvey: () => dismissBlockingRecommendationSurvey(page, release),
                 verifyTarget,
-                beforeReleaseClick: async () => { await beforeClick?.(); },
+                beforeReleaseClick: async () => {
+                  if (releaseCheckpointSaved) return;
+                  await beforeClick?.();
+                  releaseCheckpointSaved = true;
+                },
               });
           });
       } catch (error) {
