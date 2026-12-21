@@ -122,6 +122,10 @@ const service = createServer(async (req, res) => {
   const { snapshot } = member;
   switch (req.url) {
     case "/v1/account": return json(200, snapshot);
+    case "/v1/member/referral-summary": return json(200, {
+      inviteCode: member.inviteCode, inviterCode: member.inviterCode ?? null,
+      isRoot: false, direct: 2, downstream: 3, asOf: new Date().toISOString(),
+    });
     case "/v1/member/referral-profile": return json(200, {
       inviteCode: member.inviteCode, inviterCode: member.inviterCode,
       inviteUrl: "https://membership.example.com/invite/" + member.inviteCode,
@@ -314,6 +318,8 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
     const plans = page.getByRole("navigation").getByRole("button", { name: "计划中心" });
     await plans.waitFor();
     assert.equal(await plans.getAttribute("aria-disabled"), null);
+    await page.getByRole("navigation").getByRole("button", { name: "总览", exact: true }).click();
+    await page.getByRole("region", { name: "我的推荐" }).getByText(passwordMember.inviteCode, { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "我的会员", exact: true }).count(), 0);
     await page.getByLabel("账号菜单", { exact: true }).click();
     await page.getByRole("button", { name: "个人信息", exact: true }).click();
@@ -336,7 +342,7 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
     await page.getByRole("heading", { name: "登录工作台" }).waitFor();
     assert.equal((await page.evaluate(() => window.rainfall.call("snapshot.workspace"))).error?.code, "SIGN_IN_REQUIRED");
     assert.ok(calls.includes("/v1/auth/password") && calls.includes("/v1/auth/logout"));
-    assert.deepEqual(calls.filter(url => url.startsWith("/v1/member/")), []);
+    assert.deepEqual([...new Set(calls.filter(url => url.startsWith("/v1/member/")))], ["/v1/member/referral-summary"]);
     assert.deepEqual(pageErrors, []);
     console.log(native ? "Hidden Windows login with paused membership passed" : "Browser login with paused membership passed");
     return;
