@@ -95,13 +95,7 @@ export default function MembershipWorkspace({ children }: React.PropsWithChildre
     return () => { clearInterval(timer); window.removeEventListener("focus", onFocus); };
   }, [refresh]);
 
-  if (!status) return <div className="membership-screen">
-    <section className="membership-card">
-      <h1>Rainfall Studio</h1>
-      <p role="status">{failure || "正在连接账号服务…"}</p>
-      {failure && <button onClick={() => void refresh()}>重试</button>}
-    </section>
-  </div>;
+  if (!status) return <SignIn failure={failure} refresh={refresh} />;
   if (!status.required) return <>{children}</>;
   if (!status.account) return <SignIn status={status} refresh={refresh} />;
   const visiblePanel = status.membershipEnabled || open === "profile" ? open : null;
@@ -139,7 +133,15 @@ function MembershipDialog({ children, label, compact, onClose }: React.PropsWith
   }}>{children}</dialog>;
 }
 
-function SignIn({ status, refresh }: { status: MembershipStatus; refresh: StatusRefresh }) {
+const pendingSignInStatus: MembershipStatus = {
+  required: true, membershipEnabled: false, serviceAvailable: false, account: null, access: false,
+  passwordSignIn: false, wechatSignIn: false, paymentChannels: [],
+};
+
+function SignIn({ status: confirmedStatus, failure, refresh }: {
+  status?: MembershipStatus; failure?: string; refresh: StatusRefresh;
+}) {
+  const status = confirmedStatus ?? pendingSignInStatus;
   const [stage, setStage] = useState<"initial" | "waiting" | "bind-phone">("initial");
   const [username, setUsername] = useState("");
   const [phone, setPhone] = useState("");
@@ -251,7 +253,10 @@ function SignIn({ status, refresh }: { status: MembershipStatus; refresh: Status
       <div className="membership-brand"><span aria-hidden="true">◒</span>Rainfall Studio</div>
       <h1>{stage === "bind-phone" ? "绑定手机号" : "登录工作台"}</h1>
       {status.signInNotice && <p className="membership-notice" role="status">{status.signInNotice}</p>}
-      {!status.serviceAvailable && <div className="membership-row"><span>账号服务暂不可用</span><button onClick={() => void refresh()}>重试</button></div>}
+      {!confirmedStatus && !failure && <p role="status">正在连接账号服务…</p>}
+      {(failure || confirmedStatus && !status.serviceAvailable) && <div className="membership-row">
+        <span role="status">{failure || "账号服务暂不可用"}</span><button onClick={() => void refresh()}>重试</button>
+      </div>}
       {stage === "bind-phone" ? <form className="membership-stack" onSubmit={event => {
         event.preventDefault();
         void run(async () => {
@@ -280,9 +285,10 @@ function SignIn({ status, refresh }: { status: MembershipStatus; refresh: Status
         <button className="primary" disabled={busy}>注册并登录</button>
         <button type="button" disabled={busy || !status.wechatSignIn} onClick={start}>重新扫码</button>
         {status.passwordSignIn && <button type="button" disabled={busy} onClick={returnToPassword}>返回账号密码登录</button>}
-      </form> : status.passwordSignIn && stage === "initial" ? <form
+      </form> : (!confirmedStatus || status.passwordSignIn) && stage === "initial" ? <form
         className="membership-stack" onSubmit={event => {
           event.preventDefault();
+          if (!status.serviceAvailable || !status.passwordSignIn) return;
           void run(async () => {
             await request("password", { username, password, remember });
             setPassword("");

@@ -5,6 +5,7 @@ import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 import { buildSync } from "esbuild";
+import { canRelaunchUpdateInBackground, showDesktopWindowOnStartup, updateRelaunchArguments } from "../src/main/app-update-relaunch.ts";
 
 const project = path.resolve(import.meta.dirname, "..");
 const source = buildSync({
@@ -12,6 +13,25 @@ const source = buildSync({
 }).outputFiles[0].text;
 const load = compileFunction(source, ["module", "exports", "Date", "setTimeout", "clearTimeout"]);
 const checkLimit = 60_000, downloadLimit = 60 * 60_000;
+
+test("automatic install waits for a workbench running in the background", () => {
+  const window = (visible, minimized = false) => ({ isVisible: () => visible, isMinimized: () => minimized });
+  assert.equal(canRelaunchUpdateInBackground(window(true), true), false);
+  assert.equal(canRelaunchUpdateInBackground(window(false), false), false);
+  assert.equal(canRelaunchUpdateInBackground(window(false), true), true);
+  assert.equal(canRelaunchUpdateInBackground(window(true, true), true), true);
+});
+
+test("the automatic update relaunch preserves the data root and suppresses the initial window", () => {
+  const dataRoot = path.resolve("test workspace");
+  const automatic = updateRelaunchArguments(dataRoot, true, false);
+  assert.equal(automatic[0], "--rainfall-data-root");
+  assert.equal(automatic[1], dataRoot);
+  assert.equal(showDesktopWindowOnStartup(automatic, true), false);
+  assert.equal(showDesktopWindowOnStartup(automatic, false), false);
+  assert.equal(showDesktopWindowOnStartup(updateRelaunchArguments(dataRoot, false, false), true), true);
+  assert.equal(showDesktopWindowOnStartup(updateRelaunchArguments(dataRoot, false, true), true), false);
+});
 
 function fixture(options = {}) {
   let now = 0;

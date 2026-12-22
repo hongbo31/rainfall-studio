@@ -98,7 +98,7 @@ test("Configuration Center tracks download progress and automatic installation",
   status = { ...status, autoInstall: "waiting" };
   await page.getByRole("tab", { name: "外观", exact: true }).click();
   await page.getByRole("tab", { name: "客户端更新", exact: true }).click();
-  await expect(panel.getByRole("status")).toContainText("等当前操作结束后自动重启更新");
+  await expect(panel.getByRole("status")).toContainText("工作台在后台且空闲时自动应用");
   await expect(install).toBeEnabled();
 
   status = { ...status, autoInstall: "scheduled" };

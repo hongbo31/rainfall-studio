@@ -104,7 +104,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
   // after Radix marks them aria-hidden; display-hidden and inert layers stay out.
   const popupCloseButton = async (scope: Page | Locator = page) => {
     const explicitClose = visible(
-      scope.locator('button[aria-label="关闭"],button[title="关闭"],button[aria-label="Close"],button[title="Close"]')
+      scope.locator('button[aria-label="关闭"],button[title="关闭"],button[aria-label="Close"],button[title="Close"],button[aria-label="Dismiss"]')
         .or(scope.locator("button").filter({ hasText: closeName })),
     );
     // Prefer a real close control. “稍后” is also present on announcement

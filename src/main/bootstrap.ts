@@ -87,6 +87,7 @@ import {createUnifiedPublishBroker,createTmeAiTransportProvider} from './tme/uni
 import {externalReceiptBarrier,persistExternalReceiptBarrier,persistExternalReceiptStop} from './tme/external-receipt-barrier';
 import {installNativeDiagnostics} from './native-diagnostics';
 import {createAppUpdater} from './app-updater';
+import {canRelaunchUpdateInBackground, showDesktopWindowOnStartup, updateRelaunchArguments} from './app-update-relaunch';
 import {createElectronDeltaFetcher, prepareAppUpdateDelta, watchNativeAppUpdate} from './app-update-delta';
 import type {AppUpdateStatus} from '../shared/app-update';
 import {cleanupExpiredDiagnostics} from './diagnostic-retention';
@@ -1638,23 +1639,27 @@ function trusted(event: Invocation) {
   )
     throw Error("IPC_SOURCE_REJECTED");
 }
-function desktopReadyForAutomaticUpdate() {
+function desktopReadyForUpdate() {
   const nativeWindow = window;
   return !!nativeWindow && !nativeWindow.isDestroyed() && !closing && !switching && !restoringWorkspace &&
     !browserStudio && !publishWorkbench && !mainOperationsInProgress && !pending.size &&
     !puleJobs.isBusy() && !sunoCnJobs.isBusy() && !miguPublication.isBusy() && !qishuiStudio.isBusy() &&
     !accountBrowsers.hasInteractiveWork() && !fanqieAccounts.hasActivePreparedMaterials() && !tmeWorkInProgress() &&
-    powerMonitor.getSystemIdleTime() >= 60 && !nativeWindow.webContents.isCurrentlyAudible() &&
+    !nativeWindow.webContents.isCurrentlyAudible() &&
     BrowserWindow.getAllWindows().every(candidate => candidate === nativeWindow || !candidate.isVisible());
 }
 
-async function prepareWorkspaceUpdate(automatic: boolean, shouldContinue: () => boolean) {
-  if (!automatic) {
-    await shutdownWorkspaceForUpdate();
-    return true;
-  }
+function desktopReadyForAutomaticUpdate() {
   const nativeWindow = window;
-  if (!nativeWindow || !shouldContinue() || !nativeWindow.webContents.getURL().startsWith("app://ui/")) return false;
+  return !!nativeWindow && desktopReadyForUpdate() &&
+    canRelaunchUpdateInBackground(nativeWindow, sessionRuntime.status().backgroundEnabled) &&
+    powerMonitor.getSystemIdleTime() >= 60;
+}
+
+async function prepareWorkspaceUpdate(automatic: boolean, shouldContinue: () => boolean) {
+  const nativeWindow = window;
+  const safeToLeave = () => desktopReadyForUpdate() && (!automatic || shouldContinue());
+  if (!nativeWindow || !safeToLeave() || !nativeWindow.webContents.getURL().startsWith("app://ui/")) return false;
   // Be conservative with local drafts while the renderer has an editor or prompt open,
   // even if the workspace window has been minimized.
   const hasInteractiveContent = await nativeWindow.webContents.executeJavaScript(
@@ -1669,11 +1674,11 @@ async function prepareWorkspaceUpdate(automatic: boolean, shouldContinue: () => 
         [...document.querySelectorAll("video")].some(video => !!video.srcObject && !video.ended);
     }).toString() + ")()"
   ).catch(() => true);
-  if (hasInteractiveContent || !shouldContinue()) return false;
+  if (hasInteractiveContent || !safeToLeave()) return false;
   let leaving = false;
   try {
     const reservation = await rpc("internal.update.prepare").catch(() => undefined);
-    if (!reservation?.ok || reservation.value !== true || !shouldContinue()) return false;
+    if (!reservation?.ok || reservation.value !== true || !safeToLeave()) return false;
     leaving = true;
     await shutdownWorkspaceForUpdate();
     return true;
@@ -1840,7 +1845,7 @@ function handlers() {
           return { ok: false, error: { code: "APP_UPDATE_NOT_READY", message: "新版尚未下载完成。" } };
         }
         if (!await updater.install())
-          return { ok: false, error: { code: "APP_UPDATE_INSTALLING", message: "更新已开始。" } };
+          return { ok: false, error: { code: "APP_UPDATE_BUSY", message: "工作台仍有操作进行中，请结束操作后再更新。" } };
         return { ok: true, value: null };
       }
       if (method === "automation.stepLogs")
@@ -2420,9 +2425,8 @@ app
             autoUpdater.quitAndInstall();
             return;
           }
-          const args = ["--rainfall-data-root", root];
-          if (sessionRuntime.status().backgroundEnabled && (!window?.isVisible() || window.isMinimized()))
-            args.push("--rainfall-background");
+          const background = !!window && canRelaunchUpdateInBackground(window, sessionRuntime.status().backgroundEnabled);
+          const args = updateRelaunchArguments(root, automatic, background);
           app.relaunch({ execPath: installedLauncher, args });
           app.quit();
         } catch (error) {
@@ -2482,7 +2486,8 @@ app
       const [, nativeWindow] = await Promise.all([coreReady, windowReady]);
       performanceTelemetry.record('main', {kind:'main-startup',name:'desktop-ready',durationMs:performance.now()-startupStartedAt});
       if(!offlineAcceptance){scheduleFanqiePreparedRetention();scheduleLocalAudioRetention();}
-      if (!performanceHeadless && (!process.argv.includes("--rainfall-background") || !sessionRuntime.status().backgroundEnabled)) nativeWindow.show();
+      if (!performanceHeadless && showDesktopWindowOnStartup(process.argv, sessionRuntime.status().backgroundEnabled))
+        nativeWindow.show();
     }
   })
   .catch((err) => {

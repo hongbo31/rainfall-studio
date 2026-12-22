@@ -24,7 +24,7 @@ const failureLabels: Record<AppUpdateFailure, string> = {
 };
 
 const autoInstallLabels: Record<NonNullable<AppUpdateStatus["autoInstall"]>, string> = {
-  waiting: "新版已下载，等当前操作结束后自动重启更新。",
+  waiting: "新版已下载，工作台在后台且空闲时自动应用。",
   scheduled: "即将自动重启并更新。",
   installing: "正在重启并更新…",
 };
