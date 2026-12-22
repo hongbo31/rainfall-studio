@@ -30,7 +30,7 @@ if ($Installer) {
 }
 $git = (Get-Command git.exe -ErrorAction SilentlyContinue).Source
 if (!$git) { throw '请先安装 Git for Windows，并重新打开 PowerShell 7。' }
-. (Join-Path $PSScriptRoot 'scripts/Build-ArtifactRetention.ps1')
+. (Join-Path $PSScriptRoot 'scripts/Build-CacheRetention.ps1')
 
 function Invoke-BuildCommand($File, [string[]]$Arguments, $Failure) {
   & $File @Arguments
@@ -92,7 +92,7 @@ $desktop = if (Test-Path -LiteralPath $pointerFile -PathType Leaf) {
   Get-Content -LiteralPath $pointerFile -Raw | ConvertFrom-Json
 }
 if (!$BuildRoot) {
-  $BuildRoot = Join-Path (Split-Path $PSScriptRoot -Parent) ((Split-Path $PSScriptRoot -Leaf) + '-build')
+  $BuildRoot = Get-RainfallSourceBuildRoot $PSScriptRoot
 }
 $buildRoot = Get-RainfallAbsolutePath ([IO.Path]::GetFullPath($BuildRoot, $PSScriptRoot))
 $output = if ($OutputDirectory) {
@@ -111,13 +111,20 @@ $downloadCache = Join-Path $buildCache 'downloads'
 $npmCache = Join-Path $buildCache 'npm'
 $runsRoot = Join-Path $buildRoot 'runs'
 $recordsRoot = Join-Path $buildRoot 'records'
-foreach ($directory in @($output, $runsRoot, $recordsRoot, $downloadCache, $npmCache)) {
+foreach ($directory in @($buildRoot, $output, $runsRoot, $recordsRoot)) {
   Assert-RainfallPhysicalPath $directory
   [void][IO.Directory]::CreateDirectory($directory)
 }
-$lockPath = Join-Path $buildRoot 'build.lock'
-Assert-RainfallPhysicalPath $lockPath
-$buildLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+$buildLock = Open-RainfallBuildLock $buildRoot -WaitSeconds 120
+try {
+  foreach ($directory in @($downloadCache, $npmCache)) {
+    Assert-RainfallPhysicalPath $directory
+    [void][IO.Directory]::CreateDirectory($directory)
+  }
+} catch {
+  $buildLock.Dispose()
+  throw
+}
 if ($CleanupInstalled) {
   try {
     if ($Local -or $DeferCleanup -or $Installer) { throw '清理已安装版本时只需要 -CleanupInstalled。' }
@@ -470,6 +477,10 @@ try {
   $record | ConvertTo-Json | Set-Content -LiteralPath $recordTemp -Encoding utf8
   [IO.File]::Move($recordTemp, (Join-Path $recordsRoot "$runId.json"))
   $verified = $true
+  if ($buildRoot -eq (Get-RainfallSourceBuildRoot $PSScriptRoot)) {
+    try { Register-RainfallBuildCacheSource $PSScriptRoot (Split-Path -Parent $pointerFile) }
+    catch { Write-Warning '无法登记本机定期构建缓存清理。' }
+  }
   if (!$DeferCleanup -and !$Installer) {
     try {
       $result = Remove-RainfallSupersededBuilds $recordsRoot $runsRoot $record (Get-RainfallArtifactProtection) -CacheRoot $buildCache

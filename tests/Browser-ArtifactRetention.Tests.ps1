@@ -11,14 +11,13 @@ $workspace = Join-Path $fixture 'preview'
 $runtime = Join-Path $workspace 'runtime/win32-x64-24.14.0-0123456789abcdef'
 $retiredRuntime = Join-Path $workspace 'runtime/win32-x64-24.13.0-fedcba9876543210'
 $media = Join-Path $workspace 'tools/media'
-$cache = Join-Path $fixture 'build/browser-preview-builds'
 $now = [DateTimeOffset]::Parse('2026-12-03T08:00:00+08:00')
 $old = $now.AddDays(-9).UtcDateTime
 $recent = $now.AddDays(-1).UtcDateTime
 try {
     Assert-True ((Get-RainfallBeijingRetentionDay ([DateTimeOffset]::Parse('2026-12-02T15:59:59Z'))) -eq '2026-12-02') 'Beijing day changed before midnight.'
     Assert-True ((Get-RainfallBeijingRetentionDay ([DateTimeOffset]::Parse('2026-12-02T16:00:00Z'))) -eq '2026-12-03') 'Beijing midnight was missed.'
-    New-Item -ItemType Directory -Path $runtime,$media,$cache,(Join-Path $retiredRuntime 'node_modules/electron/dist') -Force | Out-Null
+    New-Item -ItemType Directory -Path $runtime,$media,(Join-Path $retiredRuntime 'node_modules/electron/dist') -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $retiredRuntime '.dependencies-ready') -Value ('fedcba9876543210' + ('f' * 48))
     Set-Content -LiteralPath (Join-Path $retiredRuntime '.prepare.lock') -Value ''
     Set-Content -LiteralPath (Join-Path $retiredRuntime 'node_modules/electron/dist/electron.exe') -Value 'old'
@@ -57,15 +56,16 @@ try {
     New-Item -ItemType Directory -Path $freshNested | Out-Null
     (Get-Item -LiteralPath $freshNested).LastWriteTimeUtc = $recent
     (Get-Item -LiteralPath (Join-Path $temp 'playwright-artifacts-FRESH1')).LastWriteTimeUtc = $old
-    foreach ($name in @('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')) {
-        $folder = Join-Path $cache $name
-        New-Item -ItemType Directory -Path (Join-Path $folder 'build/ui/assets') -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $folder '.build-ready') -Value $name
-        Set-Content -LiteralPath (Join-Path $folder 'build/main.cjs') -Value 'build'
-        (Get-Item -LiteralPath $folder).CreationTimeUtc = $old
+    foreach ($folder in @($runtime, $retiredRuntime)) {
+        Get-ChildItem -LiteralPath $folder -Recurse -Force | Where-Object LinkType -EQ $null |
+            ForEach-Object { $_.LastWriteTimeUtc = $old }
     }
-
-    $report = Invoke-RainfallBrowserArtifactRetention -Workspace $workspace -CurrentSnapshot (Join-Path $runtime 'source-22222222') -BuildCacheRoot $cache -CurrentBuildFingerprint ('a' * 64) -Now $now -ProcessCommandLines @((Join-Path $runtime 'source-33333333'))
+    $edited = Join-Path $runtime 'source-99999999'
+    New-Item -ItemType Directory -Path (Join-Path $edited 'src') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $edited 'package.json') -Value '{}'
+    (Get-Item -LiteralPath $edited).CreationTimeUtc = $old
+    (Get-Item -LiteralPath $edited).LastWriteTimeUtc = $old
+    $report = Invoke-RainfallBrowserArtifactRetention -Workspace $workspace -CurrentSnapshot (Join-Path $runtime 'source-22222222') -Now $now -ProcessCommandLines @((Join-Path $runtime 'source-33333333'))
     Assert-True ($report.snapshotsRemoved -eq 2) 'Expired owned snapshots should be deleted, including marked QA output.'
     Assert-True ($report.dependenciesRemoved -eq 1) 'An empty retired dependency version was not deleted.'
     Assert-True (!(Test-Path -LiteralPath $retiredRuntime)) 'Retired dependency version remains.'
@@ -74,6 +74,7 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $runtime 'source-33333333')) 'Live process snapshot was deleted.'
     Assert-True (Test-Path -LiteralPath (Join-Path $runtime 'source-44444444')) 'Snapshot with an unknown marker should be retained.'
     Assert-True (Test-Path -LiteralPath (Join-Path $runtime 'source-55555555')) 'Fresh snapshot was deleted.'
+    Assert-True (Test-Path -LiteralPath $edited) 'Recently edited snapshot was deleted.'
     Assert-True (!(Test-Path -LiteralPath $marked)) 'Marked snapshot with extra regular QA output remains.'
     Assert-True (Test-Path -LiteralPath $malformed) 'Malformed ownership marker was accepted.'
     Assert-True (Test-Path -LiteralPath $linked) 'Marked snapshot with an unexpected junction was deleted.'
@@ -81,9 +82,35 @@ try {
     Assert-True ($report.tempRemoved -eq 2) 'Owned old temp directories were not cleaned.'
     Assert-True (Test-Path -LiteralPath (Join-Path $temp 'playwright-artifacts-FRESH1')) 'Temp directory with recent nested activity was deleted.'
     Assert-True (Test-Path -LiteralPath (Join-Path $temp 'other-app-ABC123')) 'Unknown temp directory was deleted.'
-    Assert-True ($report.buildCachesRemoved -eq 1) 'Old noncurrent build cache was not deleted.'
-    Assert-True (Test-Path -LiteralPath (Join-Path $cache ('a' * 64))) 'Current build cache was deleted.'
+    $lockfile = Join-Path $fixture 'package-lock.json'
+    Set-Content -LiteralPath $lockfile -Value '{"name":"verified-old-lockfile"}'
+    $hash = (Get-FileHash -LiteralPath $lockfile).Hash.ToLowerInvariant()
+    $mixed = Join-Path $workspace ('runtime/win32-x64-24.13.0-' + $hash.Substring(0, 16))
+    $modules = Join-Path $mixed 'node_modules'
+    $evidence = Join-Path $mixed 'qa-unclassified'
+    $privateChromium = Join-Path $temp 'playwright_chromiumdev_profile-ABC987/Default'
+    New-Item -ItemType Directory -Path $modules,$evidence,$privateChromium -Force | Out-Null
+    Copy-Item -LiteralPath $lockfile -Destination $mixed
+    Set-Content -LiteralPath (Join-Path $mixed '.dependencies-ready') -Value $hash
+    Set-Content -LiteralPath (Join-Path $mixed '.prepare.lock') -Value ''
+    Set-Content -LiteralPath (Join-Path $modules 'package.js') -Value 'rebuildable'
+    Set-Content -LiteralPath (Join-Path $evidence 'evidence.txt') -Value 'keep'
+    Set-Content -LiteralPath (Join-Path $privateChromium 'Login Data') -Value 'keep'
+    foreach ($base in @($mixed, (Split-Path -Parent $privateChromium))) {
+        Get-ChildItem -LiteralPath $base -Force -Recurse | ForEach-Object { $_.LastWriteTimeUtc = $old }
+        (Get-Item -LiteralPath $base).LastWriteTimeUtc = $old
+        (Get-Item -LiteralPath $base).CreationTimeUtc = $old
+    }
+    $options = @{ Workspace=$workspace; Now=$now; ProcessCommandLines=@() }
+    $retained = Invoke-RainfallBrowserArtifactRetention @options -CurrentLockHash $hash
+    Assert-True (Test-Path -LiteralPath $modules) 'Current pinned dependencies were deleted.'
+    $next = Invoke-RainfallBrowserArtifactRetention @options -CurrentLockHash ('a' * 64)
+    Assert-True ($next.detachedDependenciesRemoved -eq 1 -and !(Test-Path -LiteralPath $modules)) 'Verified retired dependency copy remains.'
+    Assert-True (Test-Path -LiteralPath $evidence) 'Sibling evidence was deleted with node_modules.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $privateChromium 'Login Data')) 'Browser account state was deleted.'
     Write-Output 'Browser artifact retention fixture passed.'
 } finally {
-    Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+    if ((Split-Path -Parent (Get-RainfallRetentionPath $fixture)) -eq (Get-RainfallRetentionPath ([IO.Path]::GetTempPath()))) {
+        Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

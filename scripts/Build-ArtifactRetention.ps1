@@ -77,6 +77,28 @@ function Get-RainfallArtifactProtection([string]$LauncherRoot = (Join-Path $env:
     }
     if ($reference.sourceCommit -match '^[0-9a-f]{40}$') { [void]$commits.Add($reference.sourceCommit) }
   }
+  $desktops = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory')) |
+    Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -Unique
+  $shortcuts = @(foreach ($desktop in $desktops) { Get-ChildItem -LiteralPath $desktop -File -Filter 'Rainfall*.lnk' })
+  if ($shortcuts.Count) {
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($shortcut in $shortcuts) {
+      $link = $shell.CreateShortcut($shortcut.FullName)
+      if ([IO.Path]::IsPathFullyQualified($link.TargetPath)) { $paths.Add((Split-Path -Parent $link.TargetPath)) }
+      if ([IO.Path]::IsPathFullyQualified($link.WorkingDirectory)) {
+        $directory = Get-RainfallAbsolutePath $link.WorkingDirectory
+        $paths.Add($directory)
+        $installedManifest = Join-Path $directory 'portable-manifest.json'
+        if (Test-Path -LiteralPath $installedManifest -PathType Leaf) {
+          $manifestFile = Get-RainfallArtifactChild $directory $installedManifest
+          if ($manifestFile.Length -le 4MB) {
+            $manifest = Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json
+            if ($manifest.sourceCommit -match '^[0-9a-f]{40}$') { [void]$commits.Add($manifest.sourceCommit) }
+          }
+        }
+      }
+    }
+  }
   [pscustomobject]@{ Paths = $paths; Commits = $commits; Processes = @($processes) }
 }
 
@@ -130,6 +152,18 @@ function Remove-RainfallBuildRun([string]$RunsRoot, [string]$Path, $Protection, 
   }
   $directory = Get-RainfallArtifactChild $RunsRoot $Path
   Get-RainfallArtifactFiles $directory | Out-Null
+  if (!$CurrentRun) {
+    foreach ($child in $directory.EnumerateDirectories()) {
+      $gitDirectory = Join-Path $child.FullName '.git'
+      if (!(Test-Path -LiteralPath $gitDirectory)) { continue }
+      # A linked worktree or edits in an old build checkout need explicit review.
+      if (!(Test-Path -LiteralPath $gitDirectory -PathType Container)) { return $false }
+      $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+      if (!$git) { return $false }
+      $changed = & $git.Source --no-optional-locks -C $child.FullName status --porcelain --untracked-files=normal 2>$null
+      if ($LASTEXITCODE -ne 0 -or $changed) { return $false }
+    }
+  }
   $directory = Get-RainfallArtifactChild $RunsRoot $directory.FullName
   Remove-Item -LiteralPath $directory.FullName -Recurse -Force
   $true
@@ -184,6 +218,14 @@ function Assert-RainfallPortableArchive([string]$Archive, [string]$Commit) {
   } finally { $zip.Dispose() }
 }
 
+function Test-RainfallCacheHasData([string]$Root, $Files) {
+  foreach ($file in $Files) {
+    $relative = [IO.Path]::GetRelativePath($Root, $file.FullName)
+    if ($relative -match '(?i)(^|[\\/])(?:backups?|browser-sessions|candidate-data|credentials|production|2026-10-15)([\\/]|$)|\.sqlite3?(?:[-.]\S+)?$') { return $true }
+  }
+  $false
+}
+
 function Remove-RainfallBuildCaches([string]$CacheRoot, [string]$OutputDirectory, $Protection) {
   Assert-RainfallPhysicalPath $CacheRoot
   $downloads = Join-Path $CacheRoot 'downloads'
@@ -191,10 +233,12 @@ function Remove-RainfallBuildCaches([string]$CacheRoot, [string]$OutputDirectory
   $entries = @(
     if (Test-Path -LiteralPath $downloads -PathType Container) {
       Get-ChildItem -LiteralPath $downloads -File -Force |
-        Where-Object Name -Match '^(node-v\d+\.\d+\.\d+-win-x64|electron-v\d+\.\d+\.\d+-win32-x64|ffmpeg-\d+(\.\d+)+-essentials_build)\.zip(\.partial-[0-9a-f]{8})?$' |
+        Where-Object Name -Match '^(?:(?:node-v\d+\.\d+\.\d+-win-x64|electron-v\d+\.\d+\.\d+-win32-x64|ffmpeg-\d+(\.\d+)+-essentials_build|PowerShell-\d+\.\d+\.\d+-win-x64|chrome-win64)\.zip|7z\d+-x64\.exe)(?:\.partial-[0-9a-f]{8})?$' |
         ForEach-Object FullName
     }
     Join-Path $CacheRoot 'npm/_cacache'
+    Join-Path $CacheRoot 'npm/_logs'
+    Join-Path $CacheRoot 'npm/_update-notifier-last-checked'
     Join-Path $CacheRoot 'electron'
   )
   $bytes = 0L
@@ -205,12 +249,14 @@ function Remove-RainfallBuildCaches([string]$CacheRoot, [string]$OutputDirectory
           (Test-RainfallArtifactProtected $entry $Protection)) { continue }
       $item = Get-RainfallArtifactChild (Split-Path -Parent $entry) $entry
       if ($item.PSIsContainer) {
-        $size = (Get-RainfallArtifactFiles $item | Measure-Object -Property Length -Sum).Sum
+        $files = @(Get-RainfallArtifactFiles $item)
+        if (Test-RainfallCacheHasData $item.FullName $files) { continue }
+        $size = ($files | Measure-Object -Property Length -Sum).Sum
         $item = Get-RainfallArtifactChild (Split-Path -Parent $entry) $entry
-        Remove-Item -LiteralPath $item.FullName -Recurse -Force
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
       } else {
         $size = $item.Length
-        Remove-Item -LiteralPath $item.FullName -Force
+        Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
       }
       $bytes += [long]$size
     } catch { Write-Warning "保留无法安全清理的构建缓存 $entry。$($_.Exception.Message)" }

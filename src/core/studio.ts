@@ -98,13 +98,15 @@ export class Studio {
   private readonly traceColdTick = process.env.RAINFALL_PERF_TRACE_COLD_TICK === '1';
   private coldTickTraced = false;
   private tracingColdTick = false;
-  private corePerformanceSamples: Array<{ at:string;kind:string;label:string;queueWaitMs:number;durationMs:number;queueDepth?:number;count?:number;rows?:number;bytes?:number;sqlMs?:number;jsonMs?:number;traceId?:string }> = [];
-  private emitCorePerformance?: (sample:{kind:string;name:string;queueWaitMs:number;durationMs:number;sqlMs?:number;jsonMs?:number;rows?:number;bytes?:number;at:string;count?:number;traceId?:string})=>void;
+  private corePerformanceSamples: Array<{ at:string;kind:string;label:string;queueWaitMs:number;durationMs:number;queueDepth?:number;count?:number;rows?:number;bytes?:number;sqlMs?:number;jsonMs?:number;traceId?:string;operationId?:string }> = [];
+  private emitCorePerformance?: (sample:{kind:string;name:string;queueWaitMs:number;durationMs:number;sqlMs?:number;jsonMs?:number;rows?:number;bytes?:number;at:string;count?:number;traceId?:string;operationId?:string})=>void;
   private readonly performanceTrace = new AsyncLocalStorage<{traceId?:string;name:string;count:number;rows:number;sqlMs:number;jsonMs:number;finalized:boolean}>();
-  recordCorePerformance(sample:{kind:string;label:string;queueWaitMs?:number;durationMs:number;queueDepth?:number;count?:number;rows?:number;bytes?:number;sqlMs?:number;jsonMs?:number;traceId?:string}) {
-    const at=this.now().toISOString();
+  recordCorePerformance(sample:{kind:string;label:string;queueWaitMs?:number;durationMs:number;queueDepth?:number;count?:number;rows?:number;bytes?:number;sqlMs?:number;jsonMs?:number;traceId?:string;operationId?:string;at?:string}) {
+    const at=sample.at??this.now().toISOString();
     const label=/^[A-Za-z0-9_.:-]{1,120}$/u.test(sample.label)?sample.label:'other';
-    const traceId=typeof sample.traceId==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(sample.traceId)?sample.traceId:undefined;
+    const diagnosticId=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+    const traceId=typeof sample.traceId==='string'&&diagnosticId.test(sample.traceId)?sample.traceId:undefined;
+    const operationId=sample.kind==='plan-work'&&typeof sample.operationId==='string'&&diagnosticId.test(sample.operationId)?sample.operationId:undefined;
     const queueDepth=Number.isInteger(sample.queueDepth)&&sample.queueDepth!>=0?Math.min(10_000_000,sample.queueDepth!):undefined;
     const count=Number.isInteger(sample.count)&&sample.count!>=0?Math.min(10_000_000,sample.count!):undefined;
     const rows=Number.isInteger(sample.rows)&&sample.rows!>=0?Math.min(10_000_000,sample.rows!):undefined;
@@ -113,14 +115,14 @@ export class Studio {
     const jsonMs=Number.isFinite(sample.jsonMs)&&sample.jsonMs!>=0?Math.min(3_600_000,sample.jsonMs!):undefined;
     const roundMs=(value:number)=>Math.round(value*100)/100;
     const entry={at,kind:sample.kind,label,...byteSample,
-      queueWaitMs:roundMs(sample.queueWaitMs??0),durationMs:roundMs(sample.durationMs),...(queueDepth!==undefined?{queueDepth}:{}),...(count!==undefined?{count}:{}),...(rows!==undefined?{rows}:{}),...(sqlMs!==undefined?{sqlMs:roundMs(sqlMs)}:{}),...(jsonMs!==undefined?{jsonMs:roundMs(jsonMs)}:{}),...(traceId?{traceId}:{})};
+      queueWaitMs:roundMs(sample.queueWaitMs??0),durationMs:roundMs(sample.durationMs),...(queueDepth!==undefined?{queueDepth}:{}),...(count!==undefined?{count}:{}),...(rows!==undefined?{rows}:{}),...(sqlMs!==undefined?{sqlMs:roundMs(sqlMs)}:{}),...(jsonMs!==undefined?{jsonMs:roundMs(jsonMs)}:{}),...(traceId?{traceId}:{}),...(operationId?{operationId}:{})};
     this.corePerformanceSamples.push(entry);
     if(this.corePerformanceSamples.length>100)this.corePerformanceSamples.splice(0,this.corePerformanceSamples.length-100);
     if(entry.queueWaitMs>=250||entry.durationMs>=250)console.warn('CORE_PERFORMANCE '+JSON.stringify(entry));
     const kind=sample.kind==='request'?'core-request':sample.kind==='tick'?'core-tick':
-      sample.kind==='tick-phase'?'core-tick-phase':sample.kind==='tick-error'?'core-tick-error':sample.kind==='query-phase'?'core-query-phase':sample.kind==='database'?'core-database':sample.kind==='database-query'?'core-database-query':undefined;
+      sample.kind==='tick-phase'?'core-tick-phase':sample.kind==='tick-error'?'core-tick-error':sample.kind==='query-phase'?'core-query-phase':sample.kind==='database'?'core-database':sample.kind==='database-query'?'core-database-query':sample.kind==='plan-work'?'core-plan-work':undefined;
     if(kind)try{this.emitCorePerformance?.({kind,name:label,queueWaitMs:entry.queueWaitMs,durationMs:entry.durationMs,at,...byteSample,
-      ...(count!==undefined?{count}:queueDepth!==undefined?{count:queueDepth}:{}),...(rows!==undefined?{rows}:{}),...(sqlMs!==undefined?{sqlMs}:{}),...(jsonMs!==undefined?{jsonMs}:{}),...(traceId?{traceId}:{})});}catch{/* Telemetry must never block Core work. */}
+      ...(count!==undefined?{count}:queueDepth!==undefined?{count:queueDepth}:{}),...(rows!==undefined?{rows}:{}),...(sqlMs!==undefined?{sqlMs}:{}),...(jsonMs!==undefined?{jsonMs}:{}),...(traceId?{traceId}:{}),...(operationId?{operationId}:{})});}catch{/* Telemetry must never block Core work. */}
   }
   private recordRepositoryQuery(sample:RepositoryQuerySample) {
     const trace=this.performanceTrace.getStore();

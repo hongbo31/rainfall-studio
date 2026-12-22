@@ -96,6 +96,7 @@ import { createAutomationBrowserSettings } from './automation-browser-settings';
 import { automationScreenshotFile, captureAutomationFailure, listAutomationFailures, readAutomationFailureHistory } from './automation-diagnostics';
 import { browserStepQuery, markBrowserStage, readBrowserStepLogs, recordBrowserStep, traceBrowserOperation, withBrowserStepLog } from './browser-step-log';
 import {cleanupExpiredCrashReports} from './runtime-artifact-retention';
+import {scheduleBuildCacheRetention} from './build-cache-retention';
 import {sweepPreparedRetention} from './fanqie/prepared-retention';
 import {schedulePreparedRetention} from './fanqie/prepared-retention-schedule';
 import {PerformanceTelemetry} from './performance-telemetry';
@@ -2400,6 +2401,7 @@ app
     startCore();
     const coreReady = ready.then(() => {
       performanceTelemetry.record('main', {kind:'main-startup',name:'core-ready',durationMs:performance.now()-coreStartedAt});
+      if (!offlineAcceptance) scheduleBuildCacheRetention(root, () => mode === "production" && !switching && !closing);
     });
     const updateExe = path.resolve(path.dirname(app.getPath("exe")), "..", "Update.exe");
     const currentVersion = app.getVersion();

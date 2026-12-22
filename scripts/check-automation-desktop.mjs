@@ -1,14 +1,14 @@
 // Isolated packaged-app acceptance. No provider keys, paid generation or site writes.
 import {_electron} from 'playwright-core';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import {openCreationWork} from './lib/open-creation-work.mjs';
+import {createQaArtifactDirectory} from './lib/qa-artifact-directory.mjs';
 const executablePath=path.resolve(process.argv[2]);
-const root=fs.mkdtempSync(path.join(os.tmpdir(),'rainfall-new-device-'));
-const out=path.resolve(import.meta.dirname,'../output/automation-desktop');fs.mkdirSync(out,{recursive:true});
+const out=createQaArtifactDirectory('rainfall-new-device-');
+const root=path.join(out,'candidate-data');fs.mkdirSync(root);
 const env={...process.env,ELECTRON_RUN_AS_NODE:undefined,RAINFALL_DATA_ROOT:root,RAINFALL_MODE:'production',RAINFALL_OFFLINE_ACCEPTANCE:'',CODEX_HOME:undefined};
 let app,page;
 const launch=async()=>{app=await _electron.launch({executablePath,env,timeout:30000});page=await app.firstWindow();page.setDefaultTimeout(10000);await page.getByRole('button',{name:/配置中心/}).waitFor();};

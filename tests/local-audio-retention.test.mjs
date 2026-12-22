@@ -9,17 +9,19 @@ import test from "node:test";
 import { buildSync } from "esbuild";
 
 const { outputFiles } = buildSync({
-  stdin: { contents: 'export { cleanupLocalSongAudio } from "./src/core/local-audio-retention"; export { Repository } from "./src/core/database";', resolveDir: process.cwd() },
+  stdin: { contents: 'export { cleanupLocalSongAudioInSlices } from "./src/core/local-audio-retention"; export { Repository } from "./src/core/database";', resolveDir: process.cwd() },
   bundle: true, write: false, platform: "node", format: "cjs", packages: "external",
 });
 const mod = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname", "__filename"])(
   mod, mod.exports, createRequire(import.meta.url), process.cwd(), path.resolve("package.json"),
 );
-const { cleanupLocalSongAudio, Repository } = mod.exports;
+const { cleanupLocalSongAudioInSlices, Repository } = mod.exports;
 const now = Date.parse("2026-12-18T02:00:00Z");
 const day = 86_400_000;
 const pending = "local-audio-retention:pending:";
+const checkpoint = async step => step();
+const cleanup = studio => cleanupLocalSongAudioInSlices(studio, checkpoint, () => true, now);
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "rainfall-audio-retention-"));
@@ -56,7 +58,7 @@ function fixture(t) {
   return { root, repo, studio, recording, work };
 }
 
-test("A/B recordings expire together; work information, cover, archive and playback counts are preserved consistently", t => {
+test("A/B recordings expire together; work information, cover, archive and playback counts are preserved consistently", async t => {
   const { root, repo, studio, recording, work } = fixture(t);
   const old = [recording("one-A", 8), recording("one-B", 9)];
   work("expired", old);
@@ -68,7 +70,7 @@ test("A/B recordings expire together; work information, cover, archive and playb
   repo.save("settings", { id: "download-archive:work:expired", value: { files: [archive] } });
   fs.writeFileSync(path.join(root, "untracked.wav"), "keep");
   assert.equal(repo.workSummary().audioA, 4);
-  assert.deepEqual(cleanupLocalSongAudio(studio, now), {
+  assert.deepEqual(await cleanup(studio), {
     works: 1, files: 2, bytes: old.reduce((total, part) => total + part.bytes, 0), failures: 0,
   });
   assert.ok(old.every(part => !fs.existsSync(part.file) && !repo.maybe("assets", part.id)));
@@ -83,10 +85,10 @@ test("A/B recordings expire together; work information, cover, archive and playb
   assert.equal(repo.workSummary().audioA, 3);
   assert.ok(fs.existsSync(archive));
   assert.ok(fs.existsSync(path.join(root, "untracked.wav")));
-  assert.deepEqual(cleanupLocalSongAudio(studio, now), { works: 0, files: 0, bytes: 0, failures: 0 });
+  assert.deepEqual(await cleanup(studio), { works: 0, files: 0, bytes: 0, failures: 0 });
 });
 
-test("retention skips shared audio, active plans, items awaiting reconciliation and files outside managed storage", t => {
+test("retention skips shared audio, active plans, items awaiting reconciliation and files outside managed storage", async t => {
   const { root, repo, studio, recording, work } = fixture(t);
   const [shared, active, uncertain, linked, unknown] =
     ["shared", "active", "uncertain", "linked", "unknown"].map(id => recording(id, 9));
@@ -102,13 +104,13 @@ test("retention skips shared audio, active plans, items awaiting reconciliation 
   const outside = path.join(root, "elsewhere");
   fs.renameSync(path.dirname(linked.file), outside);
   fs.symlinkSync(outside, path.dirname(linked.file), "junction");
-  const report = cleanupLocalSongAudio(studio, now);
+  const report = await cleanup(studio);
   assert.equal(report.files, 0);
   assert.equal(repo.workSummary().audioA, 6);
   assert.ok(fs.existsSync(path.join(outside, path.basename(linked.file))));
 });
 
-test("completed songs expire within blocked plans while incomplete, unreconciled, and publishing songs stay", t => {
+test("completed songs expire within blocked plans while incomplete, unreconciled, and publishing songs stay", async t => {
   const { repo, studio, recording, work } = fixture(t);
   const completed = [recording("completed-A", 8), recording("completed-B", 8)];
   work("completed-song", completed);
@@ -125,7 +127,7 @@ test("completed songs expire within blocked plans while incomplete, unreconciled
     repo.save("settings", { id: "plan-center:item:" + id, value: { id, state, runId, workId: id } });
   }
   repo.save("settings", { id: "plan-center:publish:uncertain", value: { itemId: "published-unknown", state: "unknown" } });
-  const report = cleanupLocalSongAudio(studio, now);
+  const report = await cleanup(studio);
   assert.equal(report.works, 1);
   assert.equal(report.files, 2);
   assert.ok(completed.every(asset => !fs.existsSync(asset.file)));
@@ -134,11 +136,11 @@ test("completed songs expire within blocked plans while incomplete, unreconciled
     assert.ok(repo.get("works", id).assets.audio_A);
 });
 
-test("retries a locked file without deleting a newer replacement and bypasses simulation", t => {
+test("retries a locked file without deleting a newer replacement and bypasses simulation", async t => {
   const { repo, studio, recording, work } = fixture(t);
   const old = recording("locked", 8);
   work("old-work", [old]);
-  assert.equal(cleanupLocalSongAudio({ ...studio, mode: "simulation" }, now).files, 0);
+  assert.equal((await cleanup({ ...studio, mode: "simulation" })).files, 0);
   assert.ok(fs.existsSync(old.file));
   const remove = fs.unlinkSync;
   try {
@@ -146,13 +148,88 @@ test("retries a locked file without deleting a newer replacement and bypasses si
       if (file === old.file) throw Object.assign(Error("busy"), { code: "EBUSY" });
       return remove(file);
     };
-    assert.equal(cleanupLocalSongAudio(studio, now).failures, 1);
+    assert.equal((await cleanup(studio)).failures, 1);
     assert.ok(repo.maybe("settings", pending + old.id));
     assert.ok(fs.existsSync(old.file));
   } finally { fs.unlinkSync = remove; }
   const restored = recording("locked", 0);
   work("restored-work", [restored]);
-  assert.equal(cleanupLocalSongAudio(studio, now).files, 0);
+  assert.equal((await cleanup(studio)).files, 0);
   assert.ok(fs.existsSync(old.file));
   assert.equal(repo.maybe("settings", pending + old.id), undefined);
+});
+
+test("cleanup yields between slices and refreshes ownership and protection from both SQLite connections", async t => {
+  const { root, repo, studio, recording, work } = fixture(t);
+  const old = Array.from({ length: 3 }, (_, i) => recording("sliced-" + i, 9));
+  for (let i = 0; i < old.length; i++) work("owner-" + i, [old[i]]);
+  const secondConnection = new Repository(path.join(root, "library.sqlite"));
+  const unlink = fs.unlinkSync;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  let interleaved = false;
+  fs.unlinkSync = file => {
+    if (file === old[0].file) Atomics.wait(pause, 0, 0, 35);
+    return unlink(file);
+  };
+  try {
+    const checkpoint = async step => {
+      if (!interleaved && !fs.existsSync(old[0].file)) {
+        interleaved = true;
+        work("new-owner", [old[1]], { source: "manual" });
+        secondConnection.save("settings", { id: "plan-center:item:new-reconciliation",
+          value: { workId: "owner-2", state: "unknown" } });
+      }
+      return step();
+    };
+    const report = await cleanupLocalSongAudioInSlices(studio, checkpoint, () => true, now);
+    assert.ok(interleaved);
+    assert.equal(report.files, 1);
+    assert.equal(report.failures, 0);
+    for (const i of [1, 2]) {
+      assert.ok(fs.existsSync(old[i].file));
+      assert.equal(repo.get("works", "owner-" + i).assets.audio_A, old[i].id);
+    }
+  } finally {
+    fs.unlinkSync = unlink;
+    secondConnection.close();
+  }
+});
+
+test("cleanup rechecks ownership after an external write during file verification", async t => {
+  const { root, repo, studio, recording, work } = fixture(t);
+  const old = recording("sliced-race", 9);
+  const original = work("sliced-race-owner", [old]);
+  const external = new Repository(path.join(root, "library.sqlite"));
+  const lstat = fs.lstatSync;
+  let ownershipChanged = false;
+  fs.lstatSync = (file, ...options) => {
+    if (file === old.file && !ownershipChanged) {
+      ownershipChanged = true;
+      external.save("works", { ...original, id: "sliced-race-shared", source: "manual" });
+    }
+    return lstat(file, ...options);
+  };
+  try {
+    const report = await cleanup(studio);
+    assert.ok(ownershipChanged);
+    assert.equal(report.files, 0);
+    assert.equal(report.failures, 0);
+    assert.ok(fs.existsSync(old.file));
+    assert.equal(repo.get("works", original.id).assets.audio_A, old.id);
+  } finally {
+    fs.lstatSync = lstat;
+    external.close();
+  }
+});
+
+test("cleanup checkpoints stop when the workspace scope changes", async t => {
+  const { repo, studio, recording, work } = fixture(t);
+  const old = recording("deferred", 9);
+  work("deferred-owner", [old]);
+  let checks = 0;
+  const report = await cleanupLocalSongAudioInSlices(studio, checkpoint, () => ++checks === 1, now);
+  assert.equal(report.deferred, true);
+  assert.equal(report.files, 0);
+  assert.ok(fs.existsSync(old.file));
+  assert.equal(repo.get("works", "deferred-owner").assets.audio_A, old.id);
 });

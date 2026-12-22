@@ -68,7 +68,7 @@ import {executePlanMaterialFileAction,isPlanMaterialFileAction} from './plan-cen
 import {selectWorkAsset} from './work-asset-selection';
 import {importManagedFile,isManagedImportRole} from './managed-asset-import';
 import {createMediaAssetLookup} from './media-asset-lookup';
-import {cleanupLocalSongAudio} from './local-audio-retention';
+import {cleanupLocalSongAudioInSlices} from './local-audio-retention';
 import {isLyricFileMethod} from './lyrics';
 import {executeTmeAiSubmission,executeTmeSubmissionFileAction,inspectTmeAiSubmissionWorkAsync,isTmeSubmissionFileAction} from './tme-ai-submission-integration';
 import {createAccountIdentityBridge} from './account-identity-channel';
@@ -294,6 +294,7 @@ if (!startFanqieDownloadWorker() && port) {
   let configuredExportAbort = new AbortController();
   const pendingConfiguredExports = new Set<Promise<void>>();
   const backupDatabaseTransfers = new Set<ReturnType<Studio["db"]["backup"]>>();
+  let localAudioSweepRunning = false;
   const publicationCheckpoint = <T>(step: () => T) => queue.enqueue(step, 'publication.preparationCheckpoint');
   const fanqieVerificationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
   const unifiedVerificationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
@@ -586,9 +587,15 @@ if (!startFanqieDownloadWorker() && port) {
       };
     }
     if (method === "internal.localAudio.retention") {
-      if (pendingWorkspaceRestore || pendingManagedImports.size || pendingConfiguredExports.size)
-        return { deferred: true };
-      return cleanupLocalSongAudio(studio);
+      if (localAudioSweepRunning) return { alreadyRunning: true };
+      const repo = studio.repo, restoreEpoch = workspaceRestoreEpoch;
+      const canContinue = () => studio.repo === repo && workspaceRestoreEpoch === restoreEpoch &&
+        !studio.closing && !restoreAbort.signal.aborted && !pendingWorkspaceRestore && !updatePrepared() &&
+        !pendingManagedImports.size && !pendingConfiguredExports.size;
+      const checkpoint = <T>(step: () => T) => queue.enqueue(step, "localAudio.retentionCheckpoint");
+      localAudioSweepRunning = true;
+      try { return await cleanupLocalSongAudioInSlices(studio, checkpoint, canContinue); }
+      finally { localAudioSweepRunning = false; }
     }
     if (method === "internal.close") {
       fanqieScanner.close();
@@ -971,7 +978,7 @@ if (!startFanqieDownloadWorker() && port) {
       // Preserve FIFO for publication preparations while releasing the Core
       // writer during each file operation.
       void publicationArchiveQueue.enqueue(() => respond(), data.method, traceId).catch(() => undefined);
-    } else if (data.method === 'internal.fanqie.downloads' || data.method === 'internal.fanqie.workIds.list') {
+    } else if (data.method === 'internal.localAudio.retention' || data.method === 'internal.fanqie.downloads' || data.method === 'internal.fanqie.workIds.list') {
       // Asynchronous filesystem reads leave the dashboard and scheduler queues free.
       const startedAt = performance.now();
       void respond().finally(() => studio.recordCorePerformance({

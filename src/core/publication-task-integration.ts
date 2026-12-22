@@ -353,6 +353,15 @@ function taskService(s: Studio) {
   const plansByIds = (ids: readonly string[]) => store.getMany("plan", ids).filter(isPublicationPlan).map(planOption);
   return { plans, plansByIds, planOption, store, service: new PublicationTaskService(s.repo, {
     trackPlanTimelines: true,
+    planLinked: ({ taskRunId, planRunId, predecessor }) => {
+      if (predecessor) s.recordCorePerformance({
+        kind: "plan-work", label: "task.plan-terminal-observed", at: predecessor.observedAt,
+        durationMs: performance.now() - predecessor.observedSince, traceId: predecessor.planRunId, operationId: taskRunId,
+      });
+      s.recordCorePerformance({
+        kind: "plan-work", label: "task.plan-linked", durationMs: 0, traceId: planRunId, operationId: taskRunId,
+      });
+    },
     now: s.now, plans: plansByIds,
     ...(s.membershipPolicy?.() === undefined ? {} : { permissionForPlans(planIds: readonly string[], linkedRunIds: readonly string[] = []) {
       const policy = s.membershipPolicy?.();

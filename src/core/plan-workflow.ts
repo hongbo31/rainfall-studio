@@ -1,5 +1,6 @@
 import { tianyinNeedsUpstream } from "../shared/plan-workflow-fields";
 import { randomUUID } from "node:crypto";
+import { recordPlanLyricPerformance } from "./plan-lyric-performance";
 import { CreationTaskDraftSchema } from "../shared/generation-config";
 import { artistProfileSchema, artistSongType, secondSingerSchema } from "../shared/local-artist";
 import { bestLyricVersion, canResumeLyricResponse, lyricFormatDetail, lyricCurrentVersion, lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
@@ -500,6 +501,7 @@ function startPlanLyricJob(s: Studio, run: PlanCenterRun, attemptId: string,
     expectedSongType: run.snapshot.songType, profileId: text.profileId, profileRevision: text.profileRevision,
     maxRewrites: 0, consent: true,
   };
+  recordPlanLyricPerformance(s, run, "lyric.local-start");
   return qishui
     ? lyricService.startQishuiForPlan({ ...input, artistId: null }, attemptId, qishui, retrySource, compositionGuidance)
     : workflowSnapshot?.miguCreation
@@ -586,7 +588,7 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
     return;
   }
   if (run.stopRequested || !["ready", "dispatching"].includes(next.state)) return;
-  s.repo.transaction(() => {
+  const linkedJobId = s.repo.transaction(() => {
     const attempt = existing ?? center.claim({ runId: run.id, itemId: item.id, stage: "lyric_write" });
     if (!("id" in attempt) || typeof attempt.id !== "string" || !("ordinal" in attempt) ||
         typeof attempt.ordinal !== "number" || attempt.state !== "dispatching") return;
@@ -604,7 +606,7 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
         (resumePhase === "title" && previous?.reason === "TEXT_BUDGET_INSUFFICIENT");
       const retrySource = previous?.externalTaskId && previous.state === "failed" && safelyResumable
         ? { jobId: previous.externalTaskId, attemptId: previous.id } : undefined;
-      s.repo.transaction(() => {
+      return s.repo.transaction(() => {
         setupPhase = "lyric-job-initialize";
         const job = startPlanLyricJob(s, run, attemptId, retrySource, compositionGuidance);
         setupPhase = "link-lyric-job-to-attempt";
@@ -612,10 +614,12 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
           attemptId, status: "waiting", externalTaskId: job.id,
           reason: lyricProgress(job), result: lyricStageResult(job),
         });
+        return job.id;
       });
     } catch (error) {
       const failure = lyricSetupFailure(error, setupPhase);
       center.record({ attemptId, status: "failed", reason: failure.reason, result: { localSetupDiagnostic: failure.diagnostic } });
     }
   });
+  if (linkedJobId) recordPlanLyricPerformance(s, run, "lyric.job-linked", linkedJobId);
 }

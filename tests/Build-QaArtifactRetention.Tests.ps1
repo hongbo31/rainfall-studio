@@ -70,7 +70,34 @@ try {
   $report = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Now $future -Protection $protected
   Assert-Equal (Test-Path -LiteralPath $nested) $true 'recent nested output retained'
 
-  Write-Output 'PASS: marked old, fresh, unmarked, tampered, reserved, process, install, nested freshness'
+  $history = New-TestDirectory $testRoot 'historic-qa'
+  $payload = New-TestDirectory $history 'packages'
+  $account = New-TestDirectory $history 'private-profile'
+  $proof = Join-Path $history 'proof.json'
+  Set-Content -LiteralPath $proof -Value '{"fixture":true}'
+  Set-Content -LiteralPath (Join-Path $payload 'trial.nupkg') -Value 'temporary package'
+  Set-Content -LiteralPath (Join-Path $account 'Cookies') -Value 'account data'
+  $digest = (Get-FileHash -LiteralPath $proof).Hash.ToLowerInvariant()
+  $null = Register-RainfallHistoricalQaArtifact -BuildRoot $testRoot -RelativePath 'historic-qa/packages' `
+    -Evidence 'historic-qa/proof.json' -EvidenceSha256 $digest -Protection $protected
+  $blocked = $false
+  try {
+    $null = Register-RainfallHistoricalQaArtifact -BuildRoot $testRoot -RelativePath 'historic-qa/private-profile' `
+      -Evidence 'historic-qa/proof.json' -EvidenceSha256 $digest -Protection $protected
+  } catch { $blocked = $true }
+  Assert-Equal $blocked $true 'account directory could not be registered'
+  $null = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Now ([datetime]::UtcNow) -Protection $protected
+  Assert-Equal (Test-Path -LiteralPath $payload) $true 'new historical registration gets a seven-day retention window'
+  Set-Content -LiteralPath $proof -Value '{"fixture":false}'
+  $null = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Now $future -Protection $protected
+  Assert-Equal (Test-Path -LiteralPath $payload) $true 'changed proof blocked historical cleanup'
+  Set-Content -LiteralPath $proof -Value '{"fixture":true}'
+  $null = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Now $future -Protection $protected
+  Assert-Equal (Test-Path -LiteralPath $payload) $false 'expired verified nested package cleared'
+  Assert-Equal (Test-Path -LiteralPath $proof) $true 'historical proof retained'
+  Assert-Equal (Test-Path -LiteralPath $account) $true 'account sibling retained'
+
+  Write-Output 'PASS: marked and historical ownership, proof validation, active paths, account safety and age'
 } finally {
   $resolved = [IO.Path]::GetFullPath($testRoot)
   $temporary = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())

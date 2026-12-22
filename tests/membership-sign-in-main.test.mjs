@@ -49,6 +49,65 @@ test("workspace calls share a slow account check and still require a valid sessi
   assert.equal(access.canUse(), false);
 });
 
+test("signed-in session retries transient reads and resumes after rate limiting without replaying sign-in", async () => {
+  const account = { id: "trial-id", state: "trial", expiresAt: null, serverTime: "2026-12-18T12:00:00Z" };
+  let clock = 1;
+  const reads = [];
+  const waits = [];
+  let replyAccount = () => Response.json(account);
+  const access = createMembershipAccess("https://members.example.test", {
+    membershipEnabled: false, now: () => clock, wait: async ms => { waits.push(ms); clock += ms; },
+    openExternal: async () => {}, getDeviceId: async () => "test-device",
+    fetcher: async url => {
+      reads.push(url.pathname);
+      if (url.pathname === "/v1/status") return Response.json({ passwordSignIn: true });
+      if (url.pathname === "/v1/auth/password") return Response.json({ token: "f".repeat(64), account });
+      assert.equal(url.pathname, "/v1/account");
+      return replyAccount();
+    },
+  });
+  assert.equal((await access.handle("password")).ok, true);
+  let outage = true;
+  replyAccount = () => {
+    if (!outage) return Response.json(account);
+    outage = false;
+    throw new TypeError("fetch failed");
+  };
+  assert.equal((await access.handle("status")).value.access, true);
+  assert.deepEqual(waits, [400]);
+  assert.deepEqual(reads, ["/v1/status", "/v1/auth/password", "/v1/account", "/v1/account"]);
+
+  replyAccount = () => new Response("throttled", { status: 429, headers: { "Retry-After": "7" } });
+  const limited = (await access.handle("status")).value;
+  assert.equal(limited.access, false);
+  assert.equal(limited.account.id, account.id);
+  assert.equal(access.denied().error.code, "MEMBERSHIP_SERVICE_UNAVAILABLE");
+  assert.equal(await access.authorizeWorkspace(), false);
+  assert.equal(reads.length, 5);
+  clock += 7_000;
+  replyAccount = () => Response.json(account);
+  assert.equal(await access.authorizeWorkspace(), true);
+  assert.equal(reads.length, 6);
+  replyAccount = () => Response.json({ code: "SIGN_IN_REQUIRED" }, { status: 401 });
+  assert.equal(await access.authorizeWorkspace(), false);
+  assert.equal(reads.length, 7);
+  assert.equal(access.denied().error.code, "SIGN_IN_REQUIRED");
+});
+
+test("a failed password POST is never retried automatically", async () => {
+  let posts = 0;
+  const access = createMembershipAccess("https://members.example.test", {
+    openExternal: async () => {}, getDeviceId: async () => "test-device",
+    fetcher: async url => {
+      if (url.pathname === "/v1/status") return Response.json({ passwordSignIn: true });
+      posts++;
+      throw new TypeError("fetch failed after POST");
+    },
+  });
+  assert.equal((await access.handle("password")).error.code, "MEMBERSHIP_SERVICE_UNAVAILABLE");
+  assert.equal(posts, 1);
+});
+
 test("Windows invitation arguments accept only an unambiguous eight-character code", () => {
   assert.equal(membershipInvitationFromArguments(["--other", "rainfall-studio://invite/abc12DEF"]), "ABC12DEF");
   assert.equal(membershipInvitationFromArguments(["rainfall-studio://invite/00000000/"]), "00000000");

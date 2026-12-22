@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createRequire, Module } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { _electron } from "@playwright/test";
+import { createQaArtifactDirectory, qaPerformanceRoot } from "../lib/qa-artifact-directory.mjs";
 import { exerciseMediaRanges, fetchMediaRangeBatch, mediaRangeEvents, recordMediaVerification } from "./media-range-journey.mjs";
 import { exercisePublicationTaskControls } from "./publication-task-controls.mjs";
 import { exercisePublicationPlanPicker } from "./publication-plan-picker.mjs";
@@ -81,19 +81,15 @@ function percentile(samples, fraction) {
 }
 
 export function createOfflineRoot({ configuredExport = false } = {}) {
-  const temp = fs.realpathSync(os.tmpdir());
-  const root = configuredExport
-    ? path.join(fs.mkdtempSync(path.join(temp, workAudioContainerPrefix)), workAudioWorkspaceName)
-    : fs.mkdtempSync(path.join(temp, fixturePrefix));
+  const directory = createQaArtifactDirectory(configuredExport ? workAudioContainerPrefix : fixturePrefix, qaPerformanceRoot);
+  const root = configuredExport ? path.join(directory, workAudioWorkspaceName) : directory;
   if (configuredExport) fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, "offline-acceptance.marker"), "synthetic performance fixture\n", { flag: "wx" });
   return root;
 }
 
 function fixtureTemp(dataRoot) {
-  if (path.basename(dataRoot) !== workAudioWorkspaceName) return {};
-  const parent = path.dirname(dataRoot);
-  fixtureRoot(dataRoot);
+  const parent = path.dirname(fixtureRoot(dataRoot));
   return { TEMP: parent, TMP: parent, TMPDIR: parent };
 }
 
@@ -108,11 +104,10 @@ export async function seedSyntheticWorkspace(coreBundle, dataRoot, projectRoot, 
 
 function fixtureRoot(dataRoot) {
   const absolute = path.resolve(dataRoot);
-  const temp = fs.realpathSync(os.tmpdir());
   const parent = path.dirname(absolute);
   const nestedAudio = path.basename(absolute) === workAudioWorkspaceName &&
-    path.basename(parent).startsWith(workAudioContainerPrefix) && path.dirname(parent) === temp;
-  if ((parent !== temp && !nestedAudio) || !path.basename(absolute).startsWith(fixturePrefix) ||
+    path.basename(parent).startsWith(workAudioContainerPrefix) && path.dirname(parent) === qaPerformanceRoot;
+  if ((parent !== qaPerformanceRoot && !nestedAudio) || !path.basename(absolute).startsWith(fixturePrefix) ||
       fs.realpathSync(absolute) !== absolute ||
       !fs.existsSync(path.join(absolute, "offline-acceptance.marker")))
     throw Error("ELECTRON_PERF_TEMP_ROOT_REJECTED");
@@ -351,7 +346,7 @@ export function cleanupElectronFixture(dataRoot, artifacts, { removeDataRoot = t
   const workspace = fixtureRoot(dataRoot);
   const parent = path.dirname(workspace);
   const sandbox = path.basename(workspace) === workAudioWorkspaceName && path.basename(parent).startsWith(workAudioContainerPrefix) &&
-    path.dirname(parent) === fs.realpathSync(os.tmpdir()) ? parent : workspace;
+    path.dirname(parent) === qaPerformanceRoot ? parent : workspace;
   fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 }
 

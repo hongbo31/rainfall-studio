@@ -1,4 +1,6 @@
 import type { RpcResult } from "../shared/contracts";
+import { setTimeout as delay } from "node:timers/promises";
+import { MembershipEndpointRateLimited } from "./membership-discovery";
 import type { MembershipLoginStore } from "./membership-login-store";
 import { MemberReferralSummarySchema, normalizeInvitationCode, type MemberAccount, type MembershipStatus } from "../shared/membership";
 import type { MembershipPolicyRequest, MembershipPolicySnapshot } from "../shared/membership-policy";
@@ -20,7 +22,17 @@ const signedInMethods: Record<string, readonly [string, "GET" | "POST"]> = {
 };
 
 class MembershipResponseError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+  constructor(readonly status: number, readonly code: string, message: string, readonly retryAfter?: string) { super(message); }
+}
+
+function retryDelay(error: unknown) {
+  if (!(error instanceof MembershipResponseError || error instanceof MembershipEndpointRateLimited)) return 400;
+  const status = error instanceof MembershipEndpointRateLimited ? 429 : error.status;
+  if (status !== 408 && status !== 429 && status < 500) return;
+  const header = error.retryAfter;
+  if (!header) return status === 429 ? 800 : 400;
+  const wait = /^\d+$/u.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+  return Number.isFinite(wait) ? Math.max(400, wait) : 800;
 }
 
 export function membershipOrigin(value: string): URL | undefined {
@@ -36,6 +48,7 @@ export function membershipOrigin(value: string): URL | undefined {
 
 export function createMembershipAccess(endpoint: string, {
   openExternal, getDeviceId, loginStore, fetcher = fetch, now = () => performance.now(), membershipEnabled = true, resolveEndpoint,
+  wait = delay,
 }: {
   openExternal(url: string): Promise<unknown>;
   getDeviceId(): Promise<string>;
@@ -44,6 +57,7 @@ export function createMembershipAccess(endpoint: string, {
   membershipEnabled?: boolean;
   now?: () => number;
   resolveEndpoint?: () => Promise<URL>;
+  wait?: (milliseconds: number) => Promise<void>;
 }) {
   const origin = membershipOrigin(endpoint);
   const entitlementsEnabled = Boolean(origin) && membershipEnabled;
@@ -54,6 +68,7 @@ export function createMembershipAccess(endpoint: string, {
     passwordSignIn: false, wechatSignIn: false, paymentChannels: [],
   };
   let serviceAvailable = true;
+  let verificationCooldown = 0;
   let attempt: { attemptId: string; pollToken: string; authorizeUrl: string; expiresAt: string } | undefined;
   let invitation: string | null = null;
   let capabilityCheck: Promise<void> | undefined;
@@ -74,6 +89,7 @@ export function createMembershipAccess(endpoint: string, {
   function denied(): RpcResult {
     return { ok: false, error: replaced
       ? { code: "SESSION_REPLACED", message: replacedMessage }
+      : session && !serviceAvailable ? { code: "MEMBERSHIP_SERVICE_UNAVAILABLE", message: "账号验证暂时中断，恢复连接后会自动重试。" }
       : entitlementsEnabled ? { code: "MEMBERSHIP_REQUIRED", message: "请登录并开通会员或试用后继续。" }
         : { code: "SIGN_IN_REQUIRED", message: "请先登录工作台。" } };
   }
@@ -96,12 +112,28 @@ export function createMembershipAccess(endpoint: string, {
       ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
       redirect: "error", signal: AbortSignal.timeout(12_000),
     });
-    const value = await response.json();
     if (!response.ok) {
-      throw new MembershipResponseError(response.status, typeof value.code === "string" ? value.code : "MEMBERSHIP_REQUEST_FAILED",
-        typeof value.message === "string" ? value.message : "账号服务请求失败。");
+      const value = await response.json().catch(() => null);
+      throw new MembershipResponseError(response.status, typeof value?.code === "string" ? value.code : "MEMBERSHIP_REQUEST_FAILED",
+        typeof value?.message === "string" ? value.message : "账号服务请求失败。", response.headers.get("Retry-After") ?? undefined);
     }
-    return value;
+    return response.json();
+  }
+  async function verifyRead(path: "/v1/account" | "/v1/status", generation: number, key?: string) {
+    if (now() < verificationCooldown) throw Error("MEMBERSHIP_VERIFICATION_COOLDOWN");
+    for (let attempt = 0; ; attempt++) {
+      if (revision !== generation) throw Error("MEMBERSHIP_SESSION_CHANGED");
+      try { return await request(path, undefined, key); }
+      catch (error) {
+        const interval = retryDelay(error);
+        if (interval === undefined || revision !== generation) throw error;
+        if (attempt || interval > 2_000) {
+          verificationCooldown = now() + Math.min(interval, 60_000);
+          throw error;
+        }
+        await wait(interval);
+      }
+    }
   }
   function applyAccount(value: MemberAccount) {
     const time = now();
@@ -135,13 +167,18 @@ export function createMembershipAccess(endpoint: string, {
 
   async function checkAccount(key: string, generation: number) {
     try {
-      const value = await request("/v1/account", undefined, key);
+      const value = await verifyRead("/v1/account", generation, key);
       if (revision !== generation) return false;
+      if (!account || typeof value?.id !== "string" || value.id !== account.id || !["trial", "member", "expired"].includes(value?.state) ||
+          typeof value?.serverTime !== "string" || !Number.isFinite(Date.parse(value.serverTime))) {
+        throw Error("MEMBERSHIP_ACCOUNT_RESPONSE_INVALID");
+      }
       applyAccount(value);
       return true;
     } catch (error) {
       if (revision !== generation) return false;
-      if (error instanceof MembershipResponseError && error.status === 401) {
+      if (error instanceof MembershipResponseError && error.status === 401 &&
+          ["SESSION_REPLACED", "SIGN_IN_REQUIRED"].includes(error.code)) {
         if (error.code === "SESSION_REPLACED" || rotatingKey !== key) clearSession(error.code === "SESSION_REPLACED");
       } else {
         verifiedUntil = 0;
@@ -195,7 +232,9 @@ export function createMembershipAccess(endpoint: string, {
   async function loadCapabilities() {
     if (capabilityCheck) return capabilityCheck;
     if (capabilityCheckedAt && now() - capabilityCheckedAt < capabilityRefreshMs) return;
-    const pending = request("/v1/status").then(value => {
+    const generation = revision;
+    const pending = verifyRead("/v1/status", generation).then(value => {
+      if (revision !== generation) return;
       capabilities = {
         passwordSignIn: value.passwordSignIn === true,
         wechatSignIn: value.wechatSignIn === true,
@@ -205,15 +244,15 @@ export function createMembershipAccess(endpoint: string, {
       };
       capabilityCheckedAt = now();
       serviceAvailable = true;
-    }).catch(() => { serviceAvailable = false; });
+    }).catch(() => { if (revision === generation) serviceAvailable = false; });
     capabilityCheck = pending;
     try { await pending; }
     finally { if (capabilityCheck === pending) capabilityCheck = undefined; }
   }
   async function status() {
     if (origin) {
-      await loadCapabilities();
       if (session) await refresh();
+      else await loadCapabilities();
     }
     return {
       required: Boolean(origin), membershipEnabled: entitlementsEnabled, serviceAvailable, account: account ?? null, access: canUse(),

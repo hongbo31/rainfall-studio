@@ -6,8 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-. (Join-Path $PSScriptRoot 'Browser-ArtifactRetention.ps1')
-. (Join-Path $PSScriptRoot 'Build-QaArtifactRetention.ps1')
+. (Join-Path $PSScriptRoot 'Build-CacheRetention.ps1')
 $workspace = if ($env:RAINFALL_WEB_WORKSPACE) {
     [IO.Path]::GetFullPath($env:RAINFALL_WEB_WORKSPACE, $source)
 } else {
@@ -50,7 +49,17 @@ $env:npm_config_prefer_offline = 'true'
 $env:npm_package_config_node_gyp_devdir = Join-Path $workspace 'cache/node-gyp'
 $env:electron_config_cache = Join-Path $workspace 'cache/electron'
 $env:TEMP = $env:TMP = Join-Path $workspace 'temp'
-New-Item -ItemType Directory -Path $dependencies,$env:TEMP -Force | Out-Null
+New-Item -ItemType Directory -Path $workspace -Force | Out-Null
+$runtimeLock = Open-RainfallBrowserRuntimeLock $workspace -WaitSeconds 30
+try {
+    New-Item -ItemType Directory -Path $dependencies,$env:TEMP -Force | Out-Null
+    # The new private snapshot keeps these dependencies live during preparation.
+    $snapshot = Join-Path $dependencies ('source-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $snapshot | Out-Null
+    New-RainfallBrowserSnapshotMarker -Snapshot $snapshot
+} finally {
+    $runtimeLock.Dispose()
+}
 
 # Hold the dependency lock only while preparing the pinned runtime.
 try {
@@ -81,9 +90,6 @@ try {
 }
 
 # Each launch reads a private snapshot so a rebuild cannot change files an active session uses.
-$snapshot = Join-Path $dependencies ('source-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-New-Item -ItemType Directory -Path $snapshot | Out-Null
-New-RainfallBrowserSnapshotMarker -Snapshot $snapshot
 foreach ($name in @('src','assets','scripts','templates','package.json','package-lock.json','tsconfig.json')) {
     Copy-Item -LiteralPath (Join-Path $source $name) -Destination $snapshot -Recurse
 }
@@ -112,74 +118,88 @@ foreach ($name in @('src','assets','scripts','templates','package.json','package
 }
 $fingerprintText = [string]::Join("`n", [string[]]$fingerprintParts)
 $buildFingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($fingerprintText))).ToLowerInvariant()
+$buildRoot = Get-RainfallSourceBuildRoot $source
 $configuredBuildCache = if ($env:RAINFALL_WEB_BUILD_CACHE) {
     [IO.Path]::GetFullPath($env:RAINFALL_WEB_BUILD_CACHE, $source)
 } else {
-    Join-Path (Split-Path $source -Parent) ((Split-Path $source -Leaf) + '-build/browser-preview-builds')
+    Join-Path $buildRoot 'browser-preview-builds'
 }
 $buildCache = Join-Path $configuredBuildCache $buildFingerprint
 $buildCacheMarker = Join-Path $buildCache '.build-ready'
 $requiredBuildFiles = @(
     'build/main.cjs','build/preload.cjs','build/core.cjs','build/dot-inbox-host.cjs',
     'build/vault.cjs','build/api-credentials.cjs','build/live-music.cjs','build/quality.cjs',
-    'build/tme-browser.cjs','build/ui/index.html'
+    'build/tme-browser.cjs','build/ui/index.html',
+    'build/build-cache-retention/Build-CacheRetention.ps1','build/build-cache-retention/Build-ArtifactRetention.ps1',
+    'build/build-cache-retention/Build-QaArtifactRetention.ps1','build/build-cache-retention/Build-OutputRetention.ps1',
+    'build/build-cache-retention/Browser-ArtifactRetention.ps1'
 )
-$cacheHit = $false
-if (Test-Path -LiteralPath $buildCacheMarker -PathType Leaf) {
-    $markerMatches = (Get-Content -LiteralPath $buildCacheMarker -Raw).Trim() -eq $buildFingerprint
-    $missingBuildFiles = @($requiredBuildFiles | Where-Object { !(Test-Path -LiteralPath (Join-Path $buildCache $_) -PathType Leaf) })
-    $cacheHit = $markerMatches -and $missingBuildFiles.Count -eq 0 -and
-        (Test-Path -LiteralPath (Join-Path $buildCache 'build/ui/assets') -PathType Container)
-}
-if ($cacheHit) {
-    try { Copy-Item -LiteralPath (Join-Path $buildCache 'build') -Destination $snapshot -Recurse }
-    catch { $cacheHit = $false; Write-Warning 'The reusable build cache could not be copied; rebuilding this private session.' }
-}
-if ($cacheHit) { Write-Output "RAINFALL_BUILD_CACHE=hit:$buildFingerprint" }
-else { Write-Output "RAINFALL_BUILD_CACHE=miss:$buildFingerprint" }
-# The source runtime uses the same bundled media tool layout as the portable release.
-$mediaTools = if ($env:RAINFALL_MEDIA_TOOLS) {
-    [IO.Path]::GetFullPath($env:RAINFALL_MEDIA_TOOLS, $source)
-} else {
-    Join-Path $workspace 'tools/media'
-}
-if ((Test-Path -LiteralPath (Join-Path $mediaTools 'ffmpeg.exe')) -and
-    (Test-Path -LiteralPath (Join-Path $mediaTools 'ffprobe.exe'))) {
-    $tools = Join-Path $snapshot 'tools'
-    New-Item -ItemType Directory -Path $tools -Force | Out-Null
-    $mediaLink = Join-Path $tools 'media'
-    if (!(Test-Path -LiteralPath $mediaLink)) { New-Item -ItemType Junction -Path $mediaLink -Target $mediaTools | Out-Null }
-} else {
-    Write-Warning 'For audio import and video export, set RAINFALL_MEDIA_TOOLS to a folder containing ffmpeg.exe and ffprobe.exe.'
-}
-if (!$cacheHit) {
-    Push-Location -LiteralPath $snapshot
-    try {
-        & $node 'scripts/build-desktop.mjs'
-        if ($LASTEXITCODE -ne 0) { throw 'Rainfall Studio build failed.' }
-    } finally {
-        Pop-Location
+$cacheLock = $null
+Assert-RainfallPhysicalPath $buildRoot
+Assert-RainfallPhysicalPath $configuredBuildCache
+[void][IO.Directory]::CreateDirectory($buildRoot)
+try { $cacheLock = Open-RainfallBuildLock $buildRoot }
+catch [IO.IOException] { Write-Host 'Rainfall build cache is busy. Building this session independently.' }
+try {
+    $cacheHit = $false
+    if ($cacheLock -and (Test-Path -LiteralPath $buildCacheMarker -PathType Leaf)) {
+        $markerMatches = (Get-Content -LiteralPath $buildCacheMarker -Raw).Trim() -eq $buildFingerprint
+        $missingBuildFiles = @($requiredBuildFiles | Where-Object { !(Test-Path -LiteralPath (Join-Path $buildCache $_) -PathType Leaf) })
+        $cacheHit = $markerMatches -and $missingBuildFiles.Count -eq 0 -and
+            (Test-Path -LiteralPath (Join-Path $buildCache 'build/ui/assets') -PathType Container)
     }
-    $cacheTemp = Join-Path $configuredBuildCache ('.building-' + $buildFingerprint + '-' + [guid]::NewGuid().ToString('N'))
-    try {
-        New-Item -ItemType Directory -Path $configuredBuildCache -Force | Out-Null
-        New-Item -ItemType Directory -Path $cacheTemp | Out-Null
-        Copy-Item -LiteralPath (Join-Path $snapshot 'build') -Destination $cacheTemp -Recurse
-        Set-Content -LiteralPath (Join-Path $cacheTemp '.build-ready') -Value $buildFingerprint -Encoding utf8NoBOM
-        try { [IO.Directory]::Move($cacheTemp, $buildCache) }
-        catch {
-            $publishedMarker = Test-Path -LiteralPath $buildCacheMarker -PathType Leaf
-            $publishedMissingFiles = @($requiredBuildFiles | Where-Object { !(Test-Path -LiteralPath (Join-Path $buildCache $_) -PathType Leaf) })
-            if (!$publishedMarker -or $publishedMissingFiles.Count -gt 0) { Write-Warning 'The compiled build could not be added to the reusable cache; this session will use its private build.' }
-            Remove-Item -LiteralPath $cacheTemp -Recurse -Force
-        }
-    } catch {
-        if (Test-Path -LiteralPath $cacheTemp -PathType Container) {
-            try { Remove-Item -LiteralPath $cacheTemp -Recurse -Force } catch { }
-        }
-        Write-Warning 'The reusable build cache could not be written; this session will use its private build.'
+    if ($cacheHit) {
+        try { Copy-Item -LiteralPath (Join-Path $buildCache 'build') -Destination $snapshot -Recurse }
+        catch { $cacheHit = $false; Write-Warning 'The reusable build cache could not be copied; rebuilding this private session.' }
     }
-}
+    if ($cacheHit) { Write-Output "RAINFALL_BUILD_CACHE=hit:$buildFingerprint" }
+    else { Write-Output "RAINFALL_BUILD_CACHE=miss:$buildFingerprint" }
+    # The source runtime uses the same bundled media tool layout as the portable release.
+    $mediaTools = if ($env:RAINFALL_MEDIA_TOOLS) {
+        [IO.Path]::GetFullPath($env:RAINFALL_MEDIA_TOOLS, $source)
+    } else {
+        Join-Path $workspace 'tools/media'
+    }
+    if ((Test-Path -LiteralPath (Join-Path $mediaTools 'ffmpeg.exe')) -and
+        (Test-Path -LiteralPath (Join-Path $mediaTools 'ffprobe.exe'))) {
+        $tools = Join-Path $snapshot 'tools'
+        New-Item -ItemType Directory -Path $tools -Force | Out-Null
+        $mediaLink = Join-Path $tools 'media'
+        if (!(Test-Path -LiteralPath $mediaLink)) { New-Item -ItemType Junction -Path $mediaLink -Target $mediaTools | Out-Null }
+    } else {
+        Write-Warning 'For audio import and video export, set RAINFALL_MEDIA_TOOLS to a folder containing ffmpeg.exe and ffprobe.exe.'
+    }
+    if (!$cacheHit) {
+        Push-Location -LiteralPath $snapshot
+        try {
+            & $node 'scripts/build-desktop.mjs'
+            if ($LASTEXITCODE -ne 0) { throw 'Rainfall Studio build failed.' }
+        } finally {
+            Pop-Location
+        }
+        if ($cacheLock) {
+            $cacheTemp = Join-Path $configuredBuildCache ('.building-' + $buildFingerprint + '-' + [guid]::NewGuid().ToString('N'))
+            try {
+                New-Item -ItemType Directory -Path $configuredBuildCache -Force | Out-Null
+                New-Item -ItemType Directory -Path $cacheTemp | Out-Null
+                Copy-Item -LiteralPath (Join-Path $snapshot 'build') -Destination $cacheTemp -Recurse
+                Set-Content -LiteralPath (Join-Path $cacheTemp '.build-ready') -Value $buildFingerprint -Encoding utf8NoBOM
+                try { [IO.Directory]::Move($cacheTemp, $buildCache) }
+                catch {
+                    $publishedMarker = Test-Path -LiteralPath $buildCacheMarker -PathType Leaf
+                    $publishedMissingFiles = @($requiredBuildFiles | Where-Object { !(Test-Path -LiteralPath (Join-Path $buildCache $_) -PathType Leaf) })
+                    if (!$publishedMarker -or $publishedMissingFiles.Count -gt 0) { Write-Warning 'The compiled build could not be added to the reusable cache; this session will use its private build.' }
+                    Remove-Item -LiteralPath $cacheTemp -Recurse -Force
+                }
+            } catch {
+                if (Test-Path -LiteralPath $cacheTemp -PathType Container) {
+                    try { Remove-Item -LiteralPath $cacheTemp -Recurse -Force } catch { }
+                }
+                Write-Warning 'The reusable build cache could not be written; this session will use its private build.'
+            }
+        }
+    }
+} finally { if ($cacheLock) { $cacheLock.Dispose() } }
 Write-Output "RAINFALL_STAGED_SOURCE=$snapshot"
 if ($BuildOnly) { return }
 
@@ -219,38 +239,22 @@ if ($env:RAINFALL_WEB_DATA_ROOT) {
 }
 $env:RAINFALL_DATA_ROOT = [IO.Path]::GetFullPath($dataRoot)
 $env:RAINFALL_MODE = 'production'
+$env:RAINFALL_BUILD_CACHE_PWSH = Join-Path $PSHOME 'pwsh.exe'
+$env:RAINFALL_BROWSER_BUILD_FINGERPRINT = $buildFingerprint
+$env:RAINFALL_BROWSER_RETENTION_WORKSPACE = $workspace
+$env:RAINFALL_BROWSER_RETENTION_SNAPSHOT = $snapshot
+try { Register-RainfallBuildCacheSource $source (Join-Path $env:LOCALAPPDATA 'RainfallStudioLauncher') }
+catch { Write-Warning 'The local build cache source could not be registered for scheduled cleanup.' }
 if (!$env:RAINFALL_MEMBERSHIP_URL -and !$env:RAINFALL_MEMBERSHIP_RELEASE_URL) {
     $env:RAINFALL_MEMBERSHIP_URL = 'http://127.0.0.1:8118'
 }
 Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 Write-Host "Rainfall data: $env:RAINFALL_DATA_ROOT"
 Write-Host 'Keep this window open while using Rainfall Studio.'
-$process = Start-Process -FilePath $electron -ArgumentList @(('"{0}"' -f $snapshot), '--rainfall-browser', '--rainfall-browser-fresh') `
+$process = Start-Process -FilePath $electron -ArgumentList @(('"{0}"' -f $snapshot), '--rainfall-browser', '--rainfall-browser-fresh',
+    "--rainfall-browser-build-fingerprint=$buildFingerprint") `
     -WorkingDirectory $snapshot -WindowStyle Hidden -PassThru
-function Invoke-BrowserRetentionSweep {
-    try {
-        Write-Host 'RAINFALL_BROWSER_ARTIFACT_RETENTION_START'
-        $report = Invoke-RainfallBrowserArtifactRetention -Workspace $workspace -CurrentSnapshot $snapshot `
-            -BuildCacheRoot $configuredBuildCache -CurrentBuildFingerprint $buildFingerprint
-        Write-Host "RAINFALL_BROWSER_ARTIFACT_RETENTION $($report | ConvertTo-Json -Compress)"
-        $qaBuildRoot = Join-Path (Split-Path $source -Parent) ((Split-Path $source -Leaf) + '-build')
-        if (Test-Path -LiteralPath $qaBuildRoot -PathType Container) {
-            $qaReport = Invoke-RainfallQaArtifactRetention -BuildRoot $qaBuildRoot
-            Write-Host "RAINFALL_QA_ARTIFACT_RETENTION $($qaReport | ConvertTo-Json -Compress)"
-        }
-    } catch {
-        Write-Warning "Browser artifact retention skipped: $($_.Exception.Message)"
-    }
-}
-$retentionDay = Get-RainfallBeijingRetentionDay
-Invoke-BrowserRetentionSweep
-while (!$process.WaitForExit(30000)) {
-    $today = Get-RainfallBeijingRetentionDay
-    if ($today -ne $retentionDay) {
-        $retentionDay = $today
-        Invoke-BrowserRetentionSweep
-    }
-}
+$process.WaitForExit()
 if ($process.ExitCode -eq 73) {
     throw '作品库正在被另一个 Rainfall Studio 实例使用。请从客户端或右下角托盘选择「退出应用」，然后再双击此 BAT。'
 }

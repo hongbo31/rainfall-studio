@@ -103,9 +103,10 @@ export default function MembershipWorkspace({ children }: React.PropsWithChildre
     {status.access ? children : <div className="membership-screen">
       <div className="membership-renewal">
         <MembershipAvatar />
-        {status.membershipEnabled ? <Center key={status.account.id} status={status} refresh={refresh} /> :
+        {status.membershipEnabled && status.serviceAvailable ? <Center key={status.account.id} status={status} refresh={refresh} /> :
           <section className="membership-card">
             <h1>账号验证暂不可用</h1>
+            <p role="status">正在重新连接账号服务，连接恢复后会自动返回工作台。</p>
             <button type="button" onClick={() => void refresh()}>重试</button>
           </section>}
       </div>

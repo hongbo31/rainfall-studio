@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { diagnosticRetentionMs } from "../shared/diagnostic-retention";
 import { assetPath } from "./assets";
 import type { Row } from "./database";
@@ -7,6 +8,7 @@ import type { Studio } from "./studio";
 
 const pendingPrefix = "local-audio-retention:pending:";
 const slots = ["audio_A", "audio_B"] as const;
+const writerSliceBudgetMs = 25;
 
 function fileIdentity(stat: fs.Stats) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
@@ -40,10 +42,9 @@ function protectedWorks(s: Studio) {
   return protectedIds;
 }
 
-/** Expire generated recordings; work metadata and export locations are independent. */
-export function cleanupLocalSongAudio(s: Studio, now = s.now().getTime()) {
+function createSweep(s: Studio, now: number) {
   const report = { works: 0, files: 0, bytes: 0, failures: 0 };
-  if (s.mode !== "production" || s.closing) return report;
+  if (s.mode !== "production" || s.closing) return { report, step: () => true };
   // Check the resolved media root too; a junction must not move the cleanup into another library.
   const root = fs.realpathSync.native(s.root);
   const ownedMedia = path.join(root, "media", "sha256");
@@ -58,35 +59,49 @@ export function cleanupLocalSongAudio(s: Studio, now = s.now().getTime()) {
         relative !== path.join(asset.sha256.slice(0, 2), path.basename(file))) throw Error("ASSET_PATH_REJECTED");
     return { file, stat };
   };
-  const removeRetiredFile = (row: Row) => {
+  const removeRetiredFile = (id: string) => {
     try {
-      const asset = row.value;
-      // An import could have reused this content since a previous attempt at unlinking.
-      if (!s.repo.assetsBySha256(asset.sha256).some(other => other.ext === asset.ext)) {
-        const target = inspect(asset);
-        if (target && fileIdentity(target.stat) === asset.identity) {
-          fs.unlinkSync(target.file);
-          report.files++;
-          report.bytes += target.stat.size;
+      s.repo.transaction(() => {
+        const current = s.repo.maybe("settings", id);
+        if (!current) return;
+        const asset = current.value;
+        // An import could have reused this content since a previous attempt at unlinking.
+        if (!s.repo.assetsBySha256(asset.sha256).some(other => other.ext === asset.ext)) {
+          const target = inspect(asset);
+          if (target && fileIdentity(target.stat) === asset.identity) {
+            fs.unlinkSync(target.file);
+            report.files++;
+            report.bytes += target.stat.size;
+          }
         }
-      }
-      s.db.prepare("DELETE FROM settings WHERE id=?").run(row.id);
+        s.db.prepare("DELETE FROM settings WHERE id=?").run(id);
+      });
     } catch { report.failures++; }
   };
-  for (const row of s.repo.settingsByPrefix(pendingPrefix)) removeRetiredFile(row);
-
-  const works = s.all("works");
-  const protectedIds = protectedWorks(s);
-  const owners = new Map<string, number>();
-  for (const work of works) {
-    const refs = new Set<string>([...Object.values<string>(work.assets ?? {}), ...(work.assetHistory ?? [])]);
-    for (const id of refs) owners.set(id, (owners.get(id) ?? 0) + 1);
+  const pendingIds = s.repo.settingsByPrefix(pendingPrefix).map(row => row.id);
+  let pendingOffset = 0, offset = 0;
+  let workIds: string[] | undefined;
+  let version: string | undefined;
+  const externalVersion = (value: string) => value.split(":", 1)[0];
+  let worksById = new Map<string, Row>();
+  let protectedIds = new Set<string>();
+  let owners = new Map<string, number>();
+  function refreshWorks() {
+    const works = s.all("works");
+    worksById = new Map(works.map(work => [work.id, work]));
+    workIds ??= works.map(work => work.id);
+    protectedIds = protectedWorks(s);
+    owners = new Map<string, number>();
+    for (const work of works) {
+      const refs = new Set<string>([...Object.values<string>(work.assets ?? {}), ...(work.assetHistory ?? [])]);
+      for (const id of refs) owners.set(id, (owners.get(id) ?? 0) + 1);
+    }
   }
-  for (const work of works) {
+  function expire(work: Row, snapshotVersion: string) {
     if (work.source !== "external" || !Array.isArray(work.providerSongIds) ||
-        !Array.isArray(work.audioVersions) || protectedIds.has(work.id)) continue;
+        !Array.isArray(work.audioVersions) || protectedIds.has(work.id)) return;
     const recordings = slots.flatMap(slot => work.assets?.[slot] ? [[slot, work.assets[slot]] as const] : []);
-    if (!recordings.length) continue;
+    if (!recordings.length) return;
     try {
       const retired: Row[] = [];
       const ids = new Set(recordings.map(([, id]) => id));
@@ -105,20 +120,64 @@ export function cleanupLocalSongAudio(s: Studio, now = s.now().getTime()) {
           identity: target ? fileIdentity(target.stat) : null,
         } });
       }
-      if (retired.length !== ids.size) continue;
+      if (retired.length !== ids.size) return;
       const assets = { ...work.assets };
       for (const [slot] of recordings) delete assets[slot];
-      s.repo.transaction(() => {
+      const committed = s.repo.transaction(() => {
+        // Other connections can write during file inspection. Take the write lock
+        // before validating the snapshot and keep the pending unlink durable.
+        if (externalVersion(s.repo.changeVersion()) !== snapshotVersion) return false;
         s.save("works", { ...work, assets, assetHistory: (work.assetHistory ?? []).filter((id: string) => !ids.has(id)),
           revision: work.revision + 1, localAudioExpiredAt: new Date(now).toISOString(), lyricsConfirmation: null });
         for (const row of retired) {
           s.save("settings", row);
           s.db.prepare("DELETE FROM assets WHERE id=?").run(row.value.id);
         }
+        return true;
       });
+      if (!committed) return false;
       report.works++;
-      for (const row of retired) removeRetiredFile(row);
+      for (const row of retired) removeRetiredFile(row.id);
     } catch { report.failures++; }
   }
-  return report;
+  function step() {
+    const deadline = performance.now() + writerSliceBudgetMs;
+    // Delayed deletion must use the current pending record, not one captured before a yield.
+    while (pendingOffset < pendingIds.length) {
+      removeRetiredFile(pendingIds[pendingOffset++]);
+      if (performance.now() >= deadline) return false;
+    }
+    const startVersion = s.repo.changeVersion();
+    if (version !== startVersion) refreshWorks();
+    const ids = workIds ?? [];
+    const snapshotVersion = externalVersion(startVersion);
+    while (offset < ids.length) {
+      const work = worksById.get(ids[offset]);
+      if (work && expire(work, snapshotVersion) === false) {
+        version = undefined;
+        return false;
+      }
+      offset++;
+      if (performance.now() >= deadline) break;
+    }
+    const endVersion = s.repo.changeVersion();
+    // Our own retirements update the writer connection. If another connection committed
+    // during this slice, do not carry its ownership snapshot into the next slice.
+    version = snapshotVersion === externalVersion(endVersion) ? endVersion : undefined;
+    return offset === ids.length;
+  }
+  return { report, step };
+}
+
+/** Expire generated recordings, yielding between writer slices so foreground work can proceed. */
+export async function cleanupLocalSongAudioInSlices(s: Studio, checkpoint: <T>(run: () => T) => Promise<T>,
+  canContinue: () => boolean, now = s.now().getTime()) {
+  const sweep = await checkpoint(() => canContinue() ? createSweep(s, now) : undefined);
+  if (!sweep) return { deferred: true };
+  while (true) {
+    const state = await checkpoint(() => canContinue() ? sweep.step() : "deferred");
+    if (state === "deferred") return { ...sweep.report, deferred: true };
+    if (state) return sweep.report;
+    await nextTurn();
+  }
 }

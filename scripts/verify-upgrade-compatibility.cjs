@@ -2,16 +2,16 @@
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),crypto=require('node:crypto');
 const sha=value=>crypto.createHash('sha256').update(value).digest('hex');
 const workspace=path.resolve(__dirname,'..'),output=path.join(workspace,'output');
+const {createQaArtifactDirectory,qaBuildRoot}=require('./lib/qa-artifact-directory.mjs');
 const readJson=file=>JSON.parse(fs.readFileSync(file,'utf8'));
 const writeJson=(file,value)=>fs.writeFileSync(file,JSON.stringify(value,null,2));
 const assertIsolated=root=>{
  const resolved=path.resolve(root);
- assert.equal(path.dirname(resolved),output,'ISOLATED_UPGRADE_ROOT_REQUIRED');
+ assert.ok([output,qaBuildRoot].includes(path.dirname(resolved)),'ISOLATED_UPGRADE_ROOT_REQUIRED');
  assert.match(path.basename(resolved),/^upgrade-compatibility-[A-Za-z0-9_-]+$/,'ISOLATED_UPGRADE_ROOT_REQUIRED');
  for(let entry=resolved;;entry=path.dirname(entry)){
   if(fs.existsSync(entry))assert.equal(fs.lstatSync(entry).isSymbolicLink(),false,'SYMLINK_UPGRADE_ROOT_REJECTED');
-  if(entry===workspace)break;
-  assert.notEqual(entry,path.dirname(entry),'UPGRADE_ROOT_ESCAPED_WORKSPACE');
+  if(entry===path.dirname(entry))break;
  }
  for(const rel of ['data','data/production','data/production/library.sqlite']){const entry=path.join(resolved,rel);if(fs.existsSync(entry))assert.equal(fs.lstatSync(entry).isSymbolicLink(),false,'SYMLINK_UPGRADE_ROOT_REJECTED');}
 };
@@ -83,8 +83,8 @@ async function reopenOnly(){
  const args=process.argv.slice(2);assert.equal(args[0],'--reopen-only');assert.ok(args[1]);
  assert.ok(args.length===2||args.length===4&&args[2]==='--new-core','UPGRADE_ARGUMENT_INVALID');
  const dataRoot=path.resolve(args[1]),runRoot=path.dirname(dataRoot);assertIsolated(runRoot);
- assert.equal(path.dirname(runRoot),output);assert.match(path.basename(runRoot),/^upgrade-compatibility-[A-Za-z0-9_-]+$/);assert.equal(path.basename(dataRoot),'data');
- for(let entry=dataRoot;;entry=path.dirname(entry)){assert.ok(!fs.lstatSync(entry).isSymbolicLink(),'SYMLINK_UPGRADE_ROOT_REJECTED');if(entry===workspace)break;assert.notEqual(entry,path.dirname(entry),'UPGRADE_ROOT_ESCAPED_WORKSPACE');}
+ assert.equal(path.basename(dataRoot),'data');
+ assert.ok(!fs.lstatSync(dataRoot).isSymbolicLink(),'SYMLINK_UPGRADE_ROOT_REJECTED');
  const markerPath=path.join(runRoot,'upgrade-fixture-marker.json');assert.ok(!fs.lstatSync(markerPath).isSymbolicLink());const marker=readJson(markerPath);
  assert.equal(marker.marker,'rainfall-upgrade-compatibility-v1');assert.equal(marker.runRoot,runRoot);assert.equal(marker.dataRoot,dataRoot);assert.equal(marker.source,'offline-synthetic-upgrade');
  const manifestNames=['old-created.json','new-upgraded.json','new-reopened.json','result.json'];assert.deepEqual(Object.keys(marker.expected).sort(),manifestNames.sort());
@@ -104,7 +104,7 @@ else{
  const args=process.argv.slice(2),options={};for(let i=0;i<args.length;i+=2){assert.ok(['--old-core','--new-core','--electron'].includes(args[i])&&args[i+1],'UPGRADE_ARGUMENT_INVALID');options[args[i]]=args[i+1];}
  const oldCore=path.resolve(options['--old-core']??path.join(workspace,'out/dot-delivery-bridge-227738d09f8c-1792350328559/resources/app/build/core.cjs')),newCore=path.resolve(options['--new-core']??path.join(workspace,'build/core.cjs')),electron=path.resolve(options['--electron']??path.join(workspace,'node_modules/electron/dist/electron.exe'));
  for(const file of [oldCore,newCore,electron])assert.ok(fs.statSync(file).isFile());assert.equal(path.basename(oldCore),'core.cjs');assert.equal(path.basename(newCore),'core.cjs');assert.notEqual(oldCore,newCore);
- fs.mkdirSync(output,{recursive:true});const runRoot=fs.mkdtempSync(path.join(output,'upgrade-compatibility-'));assertIsolated(runRoot);
+ fs.mkdirSync(output,{recursive:true});const runRoot=createQaArtifactDirectory('upgrade-compatibility-');assertIsolated(runRoot);
  const versionFor=core=>{const file=path.resolve(path.dirname(core),'..','package.json');return fs.existsSync(file)?readJson(file).version:null;};
  const report={at:new Date().toISOString(),source:'offline-synthetic-upgrade',runRoot,oldCore,newCore,oldVersion:versionFor(oldCore),newVersion:versionFor(newCore),oldCoreSha256:sha(fs.readFileSync(oldCore)),newCoreSha256:sha(fs.readFileSync(newCore)),networkAllowed:false,guiStarted:false,realDataRead:false,stages:[],passed:false};
  const {spawnSync}=require('node:child_process');

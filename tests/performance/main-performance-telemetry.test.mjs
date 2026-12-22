@@ -169,6 +169,30 @@ test("writes bounded allowlisted samples with correlatable IDs", async () => {
   assert.equal(telemetry.stats().failures, 0);
 });
 
+test("links plan and provider timing with allowlisted names and UUIDs", async () => {
+  const dataRoot = path.join(temporaryRoot, "plan-work-data");
+  await fs.mkdir(dataRoot);
+  const at = "2026-12-22T12:00:00.000Z";
+  const telemetry = new PerformanceTelemetry(dataRoot, () => Date.parse(at));
+  const planRunId = "a1b2c3d4-e5f6-4789-8abc-0123456789ab";
+  const lyricJobId = "a1b2c3d4-e5f6-4789-8abc-0123456789ac";
+  try {
+    assert.equal(telemetry.record("core", { kind: "core-plan-work", name: "lyric.job-linked",
+      traceId: planRunId, operationId: lyricJobId, body: "do not persist lyrics" }), true);
+    assert.equal(telemetry.record("core", { kind: "core-plan-work", name: "task.plan-terminal-observed",
+      traceId: planRunId, operationId: "do not persist account", durationMs: 12.4 }), true);
+    assert.equal(telemetry.record("core", { kind: "core-plan-work", name: "lyric.private-description" }), false);
+    assert.equal(telemetry.record("renderer", { kind: "core-plan-work", name: "lyric.local-start" }), false);
+    assert.equal(telemetry.record("main", { kind: "lyric-provider-phase", name: "generate.queue", lyricJobId }), true);
+  } finally { await telemetry.close(); }
+  const lines = (await fs.readFile(path.join(dataRoot, "diagnostics", "performance-2026-12-22.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(lines, [
+    { at, source: "core", kind: "core-plan-work", name: "lyric.job-linked", traceId: planRunId, operationId: lyricJobId },
+    { at, source: "core", kind: "core-plan-work", name: "task.plan-terminal-observed", traceId: planRunId, durationMs: 12.4 },
+    { at, source: "main", kind: "lyric-provider-phase", name: "generate.queue", lyricJobId },
+  ]);
+});
+
 test("records fixed startup phases without accepting paths or user data", async () => {
   const dataRoot = path.join(temporaryRoot, "startup-data");
   await fs.mkdir(dataRoot);

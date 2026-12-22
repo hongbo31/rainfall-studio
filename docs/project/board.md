@@ -1,6 +1,20 @@
 # Rainfall Studio 项目台账
 
-2026-12-22，谱乐圣诞活动弹窗兼容与本机巡检修复发布。候选包括 Windows 空闲应用更新和妙响经典导出优化。[候选与回退](../../handoff/2026-12-22-preview48-release.md)
+2026-12-22，preview.48 到 preview.49 原生升级在作词完成后自动重启并回读原库。安装回调唤醒旧窗口，且旧版重启可能显示新版窗口。本地修复通过回调复验，正式更新源继续提供 preview.48。[实测与回退](../../handoff/2026-12-22-preview48-to49-silent-update.md)
+
+2026-12-22，xb 推进 WAV 入库、七天清理和任务接续的混合负载验收。后端将音频清理改为分批写入，QA 验证 A/B 到期、待对账保护与并发状态重验。[实测与回退](../../handoff/2026-12-22-task-wav-retention-concurrency.md)
+
+2026-12-22，性能治理二版首批由后端补齐计划开工计时并验证八计划交接，QA 追踪历史慢查询。已识别并修复番茄待办全量扫描，逐次实测和生产验收边界见交接。[任务中心开工专项](../../handoff/2026-12-22-task-center-first-work-performance.md)
+
+2026-12-22，修复已登录工作台间歇性账号验证不可用。preview.48 回放复现，preview.49 本地完整安装包和双端断线恢复已验证。[安装候选、验证与回退](../../handoff/2026-12-22-membership-verification-recovery.md)
+
+2026-12-22，preview.48 手动巡检验证本机 Codex 修复并重跑原案例。preview.49 `d76a16d171e1` 通过登录首屏和静默启动检查，已公开手动预发布。正式自动更新源继续提供 preview.48。[验收交接](../../handoff/2026-12-22-preview49-manual-inspection.md)
+
+2026-12-22，xb 汇总后端、全栈及 QA 审阅，交付全平台性能治理二版。待实施首批为修复性能 CI、记录计划实际开工和复现前后台磁盘竞争；验收覆盖浏览器、Windows、Core、官网自动化、账号服务及 Android。[范围、指标与分工](../superpowers/plans/2026-12-22-platform-performance-governance-v2.md) · [交接](../../handoff/2026-12-22-platform-performance-plan-v2.md)
+
+2026-12-22，客户端增加定期构建缓存清理。共用构建锁和验收进程保护，空闲后清理已识别缓存，保留账号数据和回退版本。[验收与回退](../../handoff/2026-12-22-build-cache-retention.md)
+
+2026-12-22，Windows preview.48 已发布到 GitHub Latest。包含谱乐圣诞活动兼容、妙响经典编辑器和空闲应用更新。本机巡检覆盖失败案例接续复验与正式发布门禁。[发布与回退](../../handoff/2026-12-22-preview48-release.md)
 
 2026-12-21，妙响经典编辑器增加进入回执、原轨波形核对和工程数量提示。已用随机已有歌曲核对官网原轨，工程数量提示完成隔离回放。[验收与回退](../../handoff/2026-12-21-qishui-editor-entry.md)
 
@@ -682,3 +696,7 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 2026-12-17 推荐分佣修复：所有中间层默认 10%，末级推荐人保留 10%；任意深度可配置分支抽成，创建关系前校验末级比例。后台 API 测试 12 项通过；未做可视化后台验收，既有超深关系保留。[交接](../../handoff/2026-12-17-referral-commission-depth-fix.md)
 
 2026-12-21，Windows 客户端增加空闲自动应用更新，保留进度流量并保护当前任务。源码回归通过，尚未发布。[交接](../../handoff/2026-12-21-client-automatic-apply.md)
+
+2026-12-22，管理员密码重置同步清除本账号登录计数，Windows 维护入口及 27 项回归通过。[交接](../../handoff/2026-12-22-admin-reset-rate-limit.md)
+
+2026-12-22，preview.50 合入 Windows 登录恢复、静默更新兼容和任务接续修复。[发布交接](../../handoff/2026-12-22-preview50-release.md)

@@ -1,5 +1,16 @@
 import { createPublicKey, randomBytes, verify } from "node:crypto";
 
+class DiscoveryUnavailable extends Error {}
+export class MembershipEndpointRateLimited extends Error {
+  readonly retryAfter: string | null;
+  constructor(retryAfter: string | null) {
+    super("账号服务入口请求过于频繁。");
+    this.retryAfter = retryAfter;
+  }
+}
+const manifestRefreshMs = 15_000;
+const manifestOutageReuseMs = 5 * 60_000;
+
 export function createMembershipDiscovery(configUrl: string, publicKey: string, fetcher = fetch) {
   if (!configUrl && !publicKey) return undefined;
   const config = new URL(configUrl);
@@ -19,12 +30,21 @@ export function createMembershipDiscovery(configUrl: string, publicKey: string, 
     verify(null, Buffer.from(JSON.stringify([purpose, config.href, origin, nonce])), key, Buffer.from(signature, "base64url"));
   let current: URL | undefined;
   let checkedAt = 0;
-  let pending: Promise<URL> | undefined;
+  let signedManifestAt = 0;
+  let resolving: Promise<URL> | undefined;
+
+  async function configRequest(url: URL, options: RequestInit) {
+    try { return await fetcher(url, options); }
+    catch { throw new DiscoveryUnavailable("账号服务配置入口暂不可用。"); }
+  }
+  function temporaryStatus(status: number) {
+    return status === 408 || status === 429 || status >= 500;
+  }
 
   async function readRaw(signal: AbortSignal) {
     const source = new URL(rawUrl);
-    source.searchParams.set("v", String(Math.floor(Date.now() / 15_000)));
-    const redirect = await fetcher(source, { redirect: "manual", cache: "no-store", signal });
+    source.searchParams.set("v", String(Math.floor(Date.now() / manifestRefreshMs)));
+    const redirect = await configRequest(source, { redirect: "manual", cache: "no-store", signal });
     let response = redirect;
     if (redirect.status === 301 || redirect.status === 302 || redirect.status === 307 || redirect.status === 308) {
       const location = redirect.headers.get("Location");
@@ -33,28 +53,35 @@ export function createMembershipDiscovery(configUrl: string, publicKey: string, 
       const target = new URL(location, source);
       if (target.origin !== "https://raw.giteeusercontent.com" || target.pathname !== rawPath ||
           target.username || target.password || target.hash) throw Error("账号服务地址重定向无效。");
-      response = await fetcher(target, { redirect: "error", cache: "no-store", signal });
+      response = await configRequest(target, { redirect: "error", cache: "no-store", signal });
     }
-    if (!response.ok) throw Error("账号服务地址暂不可用。");
-    const body = await response.text();
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (temporaryStatus(response.status) || response.status === 403) throw new DiscoveryUnavailable("账号服务配置入口暂不可用。");
+      throw Error("账号服务地址暂不可用。");
+    }
+    const body = await response.text().catch(() => { throw new DiscoveryUnavailable("账号服务配置响应中断。"); });
     if (body.length > 4096) throw Error("账号服务地址配置格式无效。");
     return JSON.parse(body);
   }
 
   async function readOrigin() {
-    const response = await fetcher(config, { redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5000) });
-    let manifest;
-    if (response.status === 403 || response.status === 429) {
-      await response.body?.cancel();
-      manifest = await readRaw(AbortSignal.timeout(8000));
-    } else {
-      if (!response.ok) throw Error("账号服务地址暂不可用。");
+    const manifest = await (async () => {
+      const response = await configRequest(config, { redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5000) });
+      if (!response.ok) {
+        await response.body?.cancel();
+        if (temporaryStatus(response.status) || response.status === 403) throw new DiscoveryUnavailable("账号服务配置入口暂不可用。");
+        throw Error("账号服务地址暂不可用。");
+      }
       const file = await response.json();
       if (file.encoding !== "base64" || typeof file.content !== "string" || file.content.length > 4096) {
         throw Error("账号服务地址配置格式无效。");
       }
-      manifest = JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
-    }
+      return JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
+    })().catch(error => {
+      if (!(error instanceof DiscoveryUnavailable)) throw error;
+      return readRaw(AbortSignal.timeout(8000));
+    });
     if (manifest.version !== 1 || typeof manifest.origin !== "string" ||
         !/^https:\/\/(?:[a-z\d-]+\.)+cpolar\.(?:top|cn|io)$/u.test(manifest.origin) ||
         !signatureValid("rainfall-login-config-v1", manifest.origin, "", manifest.signature)) {
@@ -64,10 +91,15 @@ export function createMembershipDiscovery(configUrl: string, publicKey: string, 
   }
 
   async function getOrigin() {
-    if (current && Date.now() - checkedAt < 15_000) return current;
-    pending ??= readOrigin().then(url => { current = url; checkedAt = Date.now(); return url; })
-      .finally(() => { pending = undefined; });
-    return pending;
+    if (current && Date.now() - checkedAt < manifestRefreshMs && Date.now() - signedManifestAt < manifestOutageReuseMs) return current;
+    try {
+      current = await readOrigin();
+      signedManifestAt = Date.now();
+    } catch (error) {
+      if (!(error instanceof DiscoveryUnavailable) || !current || Date.now() - signedManifestAt >= manifestOutageReuseMs) throw error;
+    }
+    checkedAt = Date.now();
+    return current;
   }
 
   async function prove(origin: URL) {
@@ -78,18 +110,24 @@ export function createMembershipDiscovery(configUrl: string, publicKey: string, 
     const valid = response.ok && signatureValid("rainfall-login-proof-v1", origin.origin, nonce,
       response.headers.get("X-Rainfall-Endpoint-Proof"));
     await response.body?.cancel();
+    if (response.status === 429) throw new MembershipEndpointRateLimited(response.headers.get("Retry-After"));
     if (!valid) throw Error("账号服务身份校验失败。");
     return origin;
   }
 
-  return async function resolveEndpoint() {
+  async function resolve() {
     const origin = await getOrigin();
     try { return await prove(origin); }
     catch (error) {
+      if (error instanceof MembershipEndpointRateLimited) throw error;
       if (current === origin) checkedAt = 0;
       const updated = await getOrigin();
       if (updated.origin === origin.origin) throw error;
       return prove(updated);
     }
+  }
+  return function resolveEndpoint() {
+    resolving ??= resolve().finally(() => { resolving = undefined; });
+    return resolving;
   };
 }

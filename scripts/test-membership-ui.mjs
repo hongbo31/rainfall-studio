@@ -6,16 +6,15 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
 import { _electron, chromium } from "playwright-core";
+import { createQaArtifactDirectory } from "./lib/qa-artifact-directory.mjs";
 
 const project = path.resolve(import.meta.dirname, "..");
 const build = path.resolve(process.argv[2] || path.join(project, "build"));
 const native = process.argv.includes("--native");
 const membershipPaused = process.argv.includes("--membership-paused");
-const temp = path.resolve(project, "..", path.basename(project) + "-build");
 const executablePath = process.env.RAINFALL_TEST_BROWSER;
 await fs.access(path.join(build, "main.cjs"));
-await fs.mkdir(temp, { recursive: true });
-const run = await fs.mkdtemp(path.join(temp, "membership-ui-"));
+const run = createQaArtifactDirectory("membership-ui-");
 const memberFixtures = new Map([
   ["fixture-primary", { id: "00000000-0000-4000-8000-000000000123", phone: "13900001001", inviteCode: "QRROOT1A" }],
   ["fixture-invited", { id: "00000000-0000-4000-8000-000000000124", phone: "13900001002", inviteCode: "FOLLOW2B" }],
@@ -34,6 +33,8 @@ const calls = [];
 const localQuery = "仅本地检索的计划";
 const localDataSent = [];
 const replacedTokens = new Set();
+let nextAccountFailures = 0;
+let accountServiceInterrupted = false;
 const devices = [];
 const slots = new Map();
 const platformPolicy = {
@@ -121,7 +122,12 @@ const service = createServer(async (req, res) => {
   }
   const { snapshot } = member;
   switch (req.url) {
-    case "/v1/account": return json(200, snapshot);
+    case "/v1/account":
+      if (accountServiceInterrupted || nextAccountFailures > 0) {
+        if (nextAccountFailures > 0) nextAccountFailures--;
+        return json(503, { code: "MEMBERSHIP_SERVICE_UNAVAILABLE", message: "隔离账号服务暂不可用" });
+      }
+      return json(200, snapshot);
     case "/v1/member/referral-summary": return json(200, {
       inviteCode: member.inviteCode, inviterCode: member.inviterCode ?? null,
       isRoot: false, direct: 2, downstream: 3, asOf: new Date().toISOString(),
@@ -318,6 +324,17 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
     const plans = page.getByRole("navigation").getByRole("button", { name: "计划中心" });
     await plans.waitFor();
     assert.equal(await plans.getAttribute("aria-disabled"), null);
+    const passwordRequests = calls.filter(url => url === "/v1/auth/password").length;
+    nextAccountFailures = 1;
+    const recovered = await page.evaluate(() => window.rainfall.call("membership.status"));
+    assert.equal(recovered.value?.access, true);
+    assert.equal(nextAccountFailures, 0);
+    accountServiceInterrupted = true;
+    await page.getByRole("heading", { name: "账号验证暂不可用", exact: true }).waitFor();
+    assert.equal((await page.evaluate(() => window.rainfall.call("snapshot.workspace"))).error?.code, "MEMBERSHIP_SERVICE_UNAVAILABLE");
+    accountServiceInterrupted = false;
+    await plans.waitFor();
+    assert.equal(calls.filter(url => url === "/v1/auth/password").length, passwordRequests);
     await page.getByRole("navigation").getByRole("button", { name: "总览", exact: true }).click();
     await page.getByRole("region", { name: "我的推荐" }).getByText(passwordMember.inviteCode, { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "我的会员", exact: true }).count(), 0);
