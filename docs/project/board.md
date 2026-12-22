@@ -1,5 +1,9 @@
 # Rainfall Studio 项目台账
 
+2026-12-22，WAV 入库与七天清理修复在本机交付。浏览器原 BAT、Windows 原 `RainfallStudio.lnk` 已核对，Windows 本地 preview.50 验收并切换，双端库保持独立。[交付与回退](../../handoff/2026-12-22-wav-retention-local-delivery.md)
+
+2026-12-22，Windows preview.49 静默升级两种后台设置均通过原生验收。任务结束后自动重启，原库回读、窗口和普通打开均通过。正式更新源已切换到 `v0.12.0-preview.49-silent`。[发布与验收](../../handoff/2026-12-22-preview49-silent-release.md)
+
 2026-12-22，preview.48 到 preview.49 原生升级在作词完成后自动重启并回读原库。安装回调唤醒旧窗口，且旧版重启可能显示新版窗口。本地修复通过回调复验，正式更新源继续提供 preview.48。[实测与回退](../../handoff/2026-12-22-preview48-to49-silent-update.md)
 
 2026-12-22，xb 推进 WAV 入库、七天清理和任务接续的混合负载验收。后端将音频清理改为分批写入，QA 验证 A/B 到期、待对账保护与并发状态重验。[实测与回退](../../handoff/2026-12-22-task-wav-retention-concurrency.md)
@@ -700,3 +704,5 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 2026-12-22，管理员密码重置同步清除本账号登录计数，Windows 维护入口及 27 项回归通过。[交接](../../handoff/2026-12-22-admin-reset-rate-limit.md)
 
 2026-12-22，preview.50 合入 Windows 登录恢复、静默更新兼容和任务接续修复。[发布交接](../../handoff/2026-12-22-preview50-release.md)
+
+2026-12-22，preview.51 纳入多平台控件滚动、命中核对和汽水发行信息修复。[发布交接](../../handoff/2026-12-22-preview51-release.md)

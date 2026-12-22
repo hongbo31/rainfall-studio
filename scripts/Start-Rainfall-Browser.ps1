@@ -210,7 +210,8 @@ if ($env:RAINFALL_WEB_DATA_ROOT) {
     $pointerPath = Join-Path $env:LOCALAPPDATA 'RainfallStudioLauncher/verified-desktop.json'
     if (Test-Path -LiteralPath $pointerPath) {
         $pointer = Get-Content -LiteralPath $pointerPath -Raw | ConvertFrom-Json
-        $dataRoot = $pointer.dataRoot
+        # A verified desktop can use a different library from the established browser workspace.
+        $dataRoot = $pointer.browserDataRoot ?? $pointer.dataRoot
         if ($pointer.format -ne 1 -or $pointer.validation -ne 'accepted' -or
             !$dataRoot -or ![IO.Path]::IsPathFullyQualified($dataRoot)) {
             throw 'The verified desktop pointer is invalid.'

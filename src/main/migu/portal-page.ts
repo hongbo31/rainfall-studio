@@ -3,6 +3,7 @@ import type { Locator, Page } from "playwright-core";
 import { miguOrigin, miguPortalUrl } from "../../shared/migu";
 import { awaitBeforeAbort } from "../../core/workflow/await-before-abort";
 import { navigatePlatformPage } from "../browser-navigation";
+import { clickBrowserControl } from "../browser-control";
 import { traceBrowserOperation } from "../browser-step-log";
 
 export const miguPageLoadingSelector = ".el-loading-mask, .video-header[aria-busy=true]";
@@ -203,11 +204,13 @@ export async function miguControl(portal: MiguPortalPage, locator: Locator, mess
 }
 
 export async function clickMigu(portal: MiguPortalPage, locator: Locator, message: string, timeout = stepTimeout) {
-  const target = await miguControl(portal, locator, message, timeout);
   portal.guard();
   try {
     await traceBrowserOperation("click", "migu-click", miguLogTarget(message), timeout,
-      () => target.click({ timeout }));
+      () => clickBrowserControl(portal.page, locator, {
+        timeout, guard: () => portal.guard(),
+        searchWithin: portal.page.locator("section.publish-audio-home:visible, section.audio-batch-manage:visible"),
+      }));
   } catch {
     portal.guard();
     throw new MiguPortalError(message);

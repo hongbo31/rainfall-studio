@@ -5,6 +5,7 @@ import { QishuiAiPublishUrlSchema, qishuiCreateUrl, qishuiInstrumentalStyleSuffi
   qishuiGenerationRetryableRejection, qishuiGenerationRetryableTimeout, qishuiReleaseDataTimeoutMs, qishuiReleaseRetryableCutoff,
   qishuiReleaseWorkInfoFailed, type QishuiStudioInput, type QishuiStudioSettings } from "../shared/qishui";
 import { navigatePlatformPage } from "./browser-navigation";
+import { clickBrowserControl } from "./browser-control";
 import { openRelatedBrowserWindow } from "./background-page";
 import { markQishuiStudioPage } from "./qishui-browser-window";
 import { qishuiGenerationFailureNotices } from "./qishui-generation-notices";
@@ -40,9 +41,18 @@ const releaseAgreementName = "《汽水音乐合作平台授权协议》";
 const releaseSettingsPanel = (page: Page) => page.locator('[data-step-panel="authInfo"]');
 const releaseSettingsNav = (page: Page) => page.locator('[data-step-nav] button[data-nav-step="authInfo"]')
   .filter({ visible: true });
-const regionControl = (page: Page) => (astraReleaseRoute(page) ? releaseSettingsPanel(page) : page).locator(".semi-form-field")
-  .filter({ has: page.locator('label[for="authRegionType"]') }).getByRole("combobox").filter({ visible: true });
-const homeLinks = (page: Page) => page.locator('[data-release-slot="homeLinks"]').filter({ visible: true });
+const releaseSettingsScope = (page: Page) => astraReleaseRoute(page) ? releaseSettingsPanel(page) : page;
+const releaseField = (page: Page) => releaseSettingsScope(page).locator(".semi-form-field, .douyin-music-form-field");
+const releaseRegionName = /^发行范围\s*[*＊]?$/u;
+const releaseHomeLinksName = /^关联其他平台音乐人主页\s*[*＊]?$/u;
+const regionControl = (page: Page) => releaseField(page)
+  .filter({ has: page.locator('label[for="authRegionType"]').or(page.getByText(releaseRegionName, { exact: true })) })
+  .getByRole("combobox").or(releaseSettingsScope(page).getByRole("combobox", { name: releaseRegionName }))
+  .filter({ visible: true });
+const homeLinks = (page: Page) => releaseSettingsScope(page).locator('[data-release-slot="homeLinks"]')
+  .or(releaseSettingsScope(page).getByRole("radiogroup", { name: releaseHomeLinksName }))
+  .or(releaseField(page).filter({ has: page.getByText(releaseHomeLinksName, { exact: true }) }))
+  .filter({ visible: true });
 const noLink = (page: Page) => homeLinks(page).getByRole("radio", { name: "不关联", exact: true });
 const regionLabel = (region: QishuiStudioSettings["region"]) => region === "china"
   ? /^中国[（(]\s*含港澳台\s*[）)]$/u : qishuiRegions[region];
@@ -87,14 +97,12 @@ async function ready(locator: Locator, guard: Guard, code = "QISHUI_STUDIO_CONTR
 }
 
 async function click(locator: Locator, guard: Guard, code?: string, waitTimeout = readyTimeout, target = code ?? "qishui-control") {
-  await traceBrowserOperation("click", target, target, waitTimeout + readyTimeout, async () => {
-  await (await ready(locator, guard, code, waitTimeout)).click({ timeout: readyTimeout }).catch(error => {
-    guard();
-    if (code && error instanceof Error && error.name === "TimeoutError") throw Error(code, { cause: error });
-    throw error;
-  });
+  const page = locator.page();
+  await traceBrowserOperation("click", target, target, waitTimeout, () => clickBrowserControl(page, locator, {
+    timeout: waitTimeout, guard, code: code ?? "QISHUI_STUDIO_CONTROL_CHANGED",
+    searchWithin: page.locator("main:visible"),
+  }));
   guard();
-  });
 }
 
 export async function deleteQishuiUntitledProjects(page: Page, check: Guard, protectedProjectIds: ReadonlySet<string> = new Set()) {
@@ -342,11 +350,14 @@ async function waitForPointer(page: Page, locator: Locator, guard: Guard, code: 
   await waitFor(guard, async () => {
     await dismissBookmarkReminder(page, guard);
     await dismissReleaseNotice(page, guard);
+    const count = await locator.count();
+    if (count > 1) throw Error(code);
+    if (count === 0) return;
     try {
-      await locator.click({ trial: true, timeout: 800 });
+      await clickBrowserControl(page, locator, { timeout: 800, guard, trial: true, code });
       return true;
     } catch (error) {
-      if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+      if (!(error instanceof Error) || error.message !== code) throw error;
     }
   }, readyTimeout, code);
 }
@@ -1275,6 +1286,21 @@ function waitForReleaseButton(page: Page, button: Locator, guard: Guard, code: s
   }, timeout, code);
 }
 
+async function scrollToReleaseInfo(page: Page, guard: Guard) {
+  const heading = releaseSettingsScope(page).getByText("发行信息", { exact: true }).filter({ visible: true });
+  const count = await heading.count();
+  if (count > 1) throw Error("QISHUI_RELEASE_PAGE_AMBIGUOUS");
+  if (count === 0) return false;
+  guard();
+  // The form below the heading can be mounted by an intersection observer
+  // inside the release panel's own scroller.
+  return heading.evaluateAll(nodes => {
+    if (nodes.length !== 1) return false;
+    nodes[0].scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    return true;
+  });
+}
+
 async function openReleaseSettings(page: Page, range: Locator, guard: Guard) {
   const unavailable = "QISHUI_RELEASE_SETTINGS_UNAVAILABLE";
   const nav = releaseSettingsNav(page);
@@ -1289,6 +1315,7 @@ async function openReleaseSettings(page: Page, range: Locator, guard: Guard) {
       const count = await range.count();
       if (count > 1) throw Error("QISHUI_RELEASE_PAGE_AMBIGUOUS");
       if (count === 1) return true;
+      if (await scrollToReleaseInfo(page, guard)) return;
       if (clicked) return;
       const controls = [nav];
       // Only toggle the section when the site exposes a collapsed state.
@@ -2067,7 +2094,12 @@ export async function prepareQishuiAuthorization(page: Page, title: string, sett
   if (await page.locator('[data-nav-step="songs"][data-status="error"]').count()) await openIncompleteInlineSongForm(page, guard);
   await assertPrefilledSongValid(page, songType, true);
   if (astraReleaseRoute(page)) await openReleaseSettings(page, range, guard);
-  await ready(range, guard, "QISHUI_RELEASE_PAGE_UNVERIFIED");
+  await waitFor(guard, async () => {
+    const count = await range.count();
+    if (count > 1) throw Error("QISHUI_RELEASE_PAGE_AMBIGUOUS");
+    if (count === 1 && await range.isEnabled()) return true;
+    await scrollToReleaseInfo(page, guard);
+  }, readyTimeout, "QISHUI_RELEASE_PAGE_UNVERIFIED");
   progress?.("filling-release");
   await dismissBookmarkReminder(page, guard);
   const label = regionLabel(settings.region);
@@ -2174,13 +2206,15 @@ export async function authorizeQishuiRelease(page: Page, title: string, terms: s
     guard();
   };
   await waitForAudio();
+  if (inline) await waitForPointer(page, accept, guard, "QISHUI_AUTHORIZATION_UNVERIFIED");
   await verifyChecked();
   await dispatched();
   await waitForAudio();
   await verifyChecked();
   if (await audio.pending()) throw Error("QISHUI_RELEASE_AUDIO_NOT_READY");
   await traceBrowserOperation("click", "authorize-submit", "authorize-submit-button", readyTimeout,
-    () => accept.click({ timeout: readyTimeout }));
+    () => clickBrowserControl(page, accept, { timeout: readyTimeout, guard: verifyChecked,
+      code: "QISHUI_AUTHORIZATION_UNVERIFIED" }));
   await waitFor(() => {
     check();
     if (!qishuiPage(page)) throw Error("QISHUI_RELEASE_RECEIPT_UNKNOWN");

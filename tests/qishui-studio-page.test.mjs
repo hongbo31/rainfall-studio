@@ -2999,6 +2999,85 @@ for (const recovers of [true, false]) {
   });
 }
 
+for (const [width, height, lazy] of [[800, 500, true], [1440, 900, false]]) {
+  test(`汽水按页面字段定位视口外的发行信息（${width}×${height}）`, { timeout: 40_000 }, async t => {
+    const { page, settings } = await setup(t, studio, astraRelease);
+    const title = "视口外的发行表单";
+    await page.setViewportSize({ width, height });
+    await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+    await page.evaluate(lazy => {
+      const panel = document.querySelector('[data-step-panel="authInfo"]');
+      const range = panel.querySelector(".semi-form-field");
+      const links = panel.querySelector('[data-release-slot="homeLinks"]');
+      const scroller = document.createElement("div");
+      scroller.style.cssText = "height:55vh;overflow:auto;overflow-anchor:none";
+      panel.before(scroller);
+      scroller.append(panel);
+      const spacer = document.createElement("div");
+      spacer.style.height = "1300px";
+      const info = document.createElement("section");
+      info.innerHTML = '<h2>发行信息</h2>';
+      const timing = document.createElement("label");
+      timing.innerHTML = '汽水上架时间 <input value="审核通过立即上架">';
+      range.before(spacer, info);
+      panel.style.paddingBottom = "400px";
+      const attachFields = () => {
+        info.append(range, timing, links);
+        document.body.dataset.fieldsMounted = "1";
+      };
+      if (lazy) {
+        range.querySelector("label").removeAttribute("for");
+        range.querySelector('[role="combobox"]').setAttribute("aria-label", "发行范围");
+        links.removeAttribute("data-release-slot");
+        links.setAttribute("role", "radiogroup");
+        links.setAttribute("aria-label", "关联其他平台音乐人主页");
+        range.remove();
+        links.remove();
+        const observer = new IntersectionObserver(entries => {
+          if (!entries.some(entry => entry.isIntersecting)) return;
+          observer.disconnect();
+          attachFields();
+        }, { root: scroller });
+        observer.observe(info.querySelector("h2"));
+      } else attachFields();
+      const footer = document.createElement("div");
+      footer.innerHTML = `
+        <button id="inline-publish" disabled>确认授权并发布</button>
+        <label><input type="checkbox" aria-label="我已阅读并同意">我已阅读并同意
+          <span>《汽水音乐合作平台授权协议》</span></label>`;
+      panel.append(footer);
+      document.querySelector('[data-action="submit"]').remove();
+      const publish = footer.querySelector("button");
+      footer.querySelector("input").onchange = event => { publish.disabled = !event.target.checked; };
+      publish.onclick = () => {
+        sessionStorage.setItem("publishClicks", String(Number(sessionStorage.getItem("publishClicks") || 0) + 1));
+        location.href = "/console/review";
+      };
+    }, lazy);
+    const heading = page.getByRole("heading", { name: "发行信息", exact: true });
+    assert.ok((await heading.boundingBox()).y > height);
+    assert.equal(await page.locator("body").getAttribute("data-fields-mounted"), lazy ? null : "1");
+    let settingsOpened = false;
+    const settingsDeadline = Date.now() + 8_000;
+    const terms = await prepareQishuiAuthorization(page, title, settings, () => {
+      t.signal.throwIfAborted();
+      if (!settingsOpened && Date.now() > settingsDeadline) throw Error("TEST_RELEASE_INFO_NOT_FOUND");
+    }, step => {
+      if (step === "waiting-release-data") settingsOpened = true;
+    });
+    assert.match(terms, /汽水音乐合作平台授权协议/u);
+    assert.equal(await page.getByRole("combobox").innerText(), "中国（含港澳台）");
+    assert.equal(await page.getByRole("radio", { name: "不关联", exact: true }).isChecked(), true);
+    assert.equal(await page.getByLabel("汽水上架时间").inputValue(), "审核通过立即上架");
+    assert.equal(await page.getByRole("checkbox", { name: "我已阅读并同意" }).isChecked(), false);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("publishClicks")), null);
+    let intents = 0;
+    await authorizeQishuiRelease(page, title, terms, settings, () => t.signal.throwIfAborted(), () => { intents++; });
+    assert.equal(intents, 1);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("publishClicks")), "1");
+  });
+}
+
 for (const lastAudio of ["完整版音频", "音频片段"]) {
   test(`汽水等待两处音频实际就绪再设置发行范围和主页关联，最后加载${lastAudio}`, async t => {
     const { page, settings, guard } = await setup(t, studio, title => astraRelease(title, "上一首歌"));

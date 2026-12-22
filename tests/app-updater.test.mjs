@@ -39,10 +39,10 @@ test("the first preview.48 update relaunch can stay hidden with either backgroun
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "rainfall-legacy-update-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const oldApp = path.join(root, "app-0.12.0-preview48", "RainfallStudio.exe");
-  const newApp = path.join(root, "app-0.12.0-preview50", "RainfallStudio.exe");
+  const newApp = path.join(root, "app-0.12.0-preview51", "RainfallStudio.exe");
   const workspace = path.join(root, "Existing music");
   for (const app of [oldApp, newApp]) fs.mkdirSync(path.dirname(app));
-  const hook = ["--squirrel-updated", "0.12.0-preview50"];
+  const hook = ["--squirrel-updated", "0.12.0-preview51"];
   const args = ["--rainfall-data-root", workspace];
   recordLegacyUpdate(newApp, hook);
   assert.equal(consumeLegacyUpdate(newApp, args, workspace), false);

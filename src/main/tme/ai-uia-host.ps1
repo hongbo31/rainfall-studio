@@ -95,10 +95,10 @@ function Unique($nodes,[string]$name,[string]$type,[switch]$Prefix){
  if($a.Count -ne 1){throw 'CONTROL_NOT_UNIQUE'};return $a[0]
 }
 function Resolve-AudioUploadControl($nodes){
- $native=@($nodes|Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and ([string]$_.Current.Name).Trim() -ceq '选择文件: 未选择任何文件' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
+ $native=@($nodes|Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and ([string]$_.Current.Name).Trim() -ceq '选择文件: 未选择任何文件' -and $_.Current.IsEnabled})
  if($native.Count -gt 1){throw 'AUDIO_UPLOAD_CONTROL_NOT_UNIQUE'}
  if($native.Count -eq 1){return $native[0]}
- $legacy=@($nodes|Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Text' -and ([string]$_.Current.Name).Trim() -ceq '点击此处上传' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
+ $legacy=@($nodes|Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Text' -and ([string]$_.Current.Name).Trim() -ceq '点击此处上传' -and $_.Current.IsEnabled})
  if($legacy.Count -ne 1){throw 'AUDIO_UPLOAD_CONTROL_NOT_UNIQUE'}
  return $legacy[0]
 }
@@ -110,9 +110,47 @@ function Foreground {
  }
  if([RainfallAiInput]::GetForegroundWindow() -ne [IntPtr][long]$script:bind.handle){throw 'BROWSER_FOREGROUND_REQUIRED'}
 }
+function Test-NativePointOwner($target,$hit,[scriptblock]$Parent){
+ $expected=$target.GetRuntimeId()-join '.'
+ if(!$expected){return $false}
+ for($depth=0;$null -ne $hit -and $depth -lt 24;$depth++){
+  if(($hit.GetRuntimeId()-join '.') -ceq $expected){return $true}
+  $hit=& $Parent $hit
+ }
+ return $false
+}
+function Native-UploadPoint($node){
+ if($node.Current.IsOffscreen -or !$node.Current.IsEnabled){return}
+ $bounds=$node.Current.BoundingRectangle
+ if($bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0){return}
+ $points=[Collections.Generic.List[Windows.Point]]::new()
+ $primary=[Windows.Point]::new()
+ if($node.TryGetClickablePoint([ref]$primary)){$points.Add($primary)}
+ foreach($x in @(0.5,0.2,0.8)){
+  foreach($y in @(0.5,0.25,0.75)){
+   $points.Add([Windows.Point]::new($bounds.X+$bounds.Width*$x,$bounds.Y+$bounds.Height*$y))
+  }
+ }
+ foreach($candidate in $points){
+  $point=[Windows.Point]::new([int]$candidate.X,[int]$candidate.Y)
+  if(!$bounds.Contains($point)){continue}
+  $hit=[Windows.Automation.AutomationElement]::FromPoint($point)
+  if(Test-NativePointOwner $node $hit {param($item)[Windows.Automation.TreeWalker]::RawViewWalker.GetParent($item)}){
+   return $point
+  }
+ }
+}
 function Click-Node($node){
- Foreground;$p=$null;if($node.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern,[ref]$p)){$p.ScrollIntoView();Start-Sleep -Milliseconds 100}
- $pt=$node.GetClickablePoint();Foreground;[RainfallAiInput]::Click([int]$pt.X,[int]$pt.Y);Start-Sleep -Milliseconds 250
+ Foreground
+ $p=$null
+ if($node.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern,[ref]$p)){$p.ScrollIntoView()}
+ $null=Wait-NativeReadback -Read {Native-UploadPoint $node} -Ready {param($pt)$null -ne $pt} -TimeoutMs 3000 -FailureCode 'UPLOAD_CONTROL_OBSCURED'
+ Foreground
+ $null=Page
+ $point=Native-UploadPoint $node
+ if($null -eq $point){throw 'UPLOAD_CONTROL_OBSCURED'}
+ [RainfallAiInput]::Click([int]$point.X,[int]$point.Y)
+ Start-Sleep -Milliseconds 250
 }
 function Read-Value($node){return $node.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value}
 function Value([string]$name,[switch]$Prefix){return Read-Value (Unique (Page).nodes $name 'Edit' -Prefix:$Prefix)}
@@ -205,7 +243,7 @@ function Get-ManualCoverState($nodes,[string]$text){
  return @{manualSelected=($manual.Count -eq 1 -and $smart.Count -eq 1 -and -not $evidence.generatorBanner -and -not $evidence.cropVisible);generatorBanner=$evidence.generatorBanner}
 }
 function Resolve-CoverUploadControl($nodes){
- $matches=@($nodes|Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and ([string]$_.Current.Name).Trim() -cin @('上传图片','更换图片') -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
+ $matches=@($nodes|Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and ([string]$_.Current.Name).Trim() -cin @('上传图片','更换图片') -and $_.Current.IsEnabled})
  if($matches.Count -ne 1){throw 'COVER_UPLOAD_CONTROL_NOT_UNIQUE'};return $matches[0]
 }
 function Form {

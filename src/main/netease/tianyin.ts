@@ -1,5 +1,6 @@
 import type { Locator, Page } from "playwright-core";
 import { platformPageUrls } from "../../shared/platform-directory";
+import { clickBrowserControl } from "../browser-control";
 
 export type TianyinWriter = { name: string; style: string; code?: string };
 
@@ -16,6 +17,16 @@ function unavailableNotice(page: Page) {
 
 async function assertTianyinAvailable(page: Page) {
   if (await unavailableNotice(page).isVisible()) throw Error("TIANYIN_SITE_UNAVAILABLE");
+}
+
+function clickTianyin(page: Page, locator: Locator, timeout: number, code?: string) {
+  return clickBrowserControl(page, locator, {
+    timeout, code, searchWithin: page.locator("main:visible"),
+    guard: async () => {
+      await assertTianyinAvailable(page);
+      if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED");
+    },
+  });
 }
 
 export type TianyinState = {
@@ -68,7 +79,7 @@ export async function enterTianyinWriterPage(page: Page) {
     const nav = page.locator(lyricNavSelector).or(page.getByText("AI作词", { exact: true })).filter({ visible: true }).first();
     await nav.or(unavailableNotice(page)).first().waitFor({ state: "visible", timeout: 15_000 });
     await assertTianyinAvailable(page);
-    await nav.click({ timeout: 15_000 });
+    await clickTianyin(page, nav, 15_000);
     await page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href),
       { waitUntil: "domcontentloaded", timeout: 20_000 });
   }
@@ -87,7 +98,7 @@ function writerPill(scope: Page | Locator): Locator {
 async function openWriterPanel(page: Page) {
   const items = page.locator(writerItemSelector);
   if (await items.count() > 0 && await items.first().isVisible().catch(() => false)) return items;
-  await writerPill(page).click({ timeout: 8000 });
+  await clickTianyin(page, writerPill(page), 8000, "TIANYIN_WRITER_MISSING");
   await page.waitForTimeout(900);
   return page.locator(writerItemSelector);
 }
@@ -248,20 +259,15 @@ export async function writeTianyinLyrics(page: Page, input: { writer: string; pr
     .locator("xpath=ancestor::*").filter({ has: writerName }).last();
   const writerOption = page.locator(writerItemSelector).filter({ has: writerName })
     .or(writerMenu.getByText(input.writer, { exact: true })).filter({ visible: true }).first();
-  try {
-    await writerPill(composer).click({ timeout: 8000 });
-    await writerOption.click({ timeout: 8000 });
-  } catch (error) {
-    if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
-    throw Error("TIANYIN_WRITER_MISSING", { cause: error });
-  }
+  await clickTianyin(page, writerPill(composer), 8000, "TIANYIN_WRITER_MISSING");
+  await clickTianyin(page, writerOption, 8000, "TIANYIN_WRITER_MISSING");
 
   const before = await readTianyinResult(page, input.prompt);
   const cardKey = (card: { title: string; at: string }) => JSON.stringify([card.title, card.at]);
   const previousCards = new Set(before.cards.map(cardKey));
   await beforeSubmit?.();
   const submittedAt = Math.floor(Date.now() / 1000) * 1000;
-  await generate.click({ timeout: 8000 });
+  await clickTianyin(page, generate, 8000, "TIANYIN_GENERATE_BUTTON_MISSING");
   try {
     await page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href), { waitUntil: "load", timeout: 45_000 });
   } catch (error) {

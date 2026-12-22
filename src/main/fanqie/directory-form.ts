@@ -14,6 +14,7 @@ import type {FanqieDirectoryTraceDetails, FanqieDirectoryTracePort} from './dire
 import {directoryPageError, directoryValidationMessages, readDirectoryFieldErrors, type DirectoryRepairField} from './directory-validation';
 import {readFanqieAccountUid} from './identity';
 import {expectedFanqieForm} from './native-upload';
+import {clickBrowserControl} from '../browser-control';
 
 /** Directory publishing follows the presence of a lyric file; local artist song-type defaults are not platform upload metadata. */
 export type FanqieDirectorySong = FanqieInput & {
@@ -1522,7 +1523,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
         if (pending.length) return pending;
         const next = await one(tab.getByRole('button', {name: '下一步', exact: true}), 'FANQIE_NEXT_CONTROL_UNVERIFIED');
         await write('first-step:next');
-        await next.click();
+        await clickBrowserControl(tab, next, {guard: assertScope, timeout: 15_000, code: 'FANQIE_NEXT_CONTROL_UNVERIFIED'});
         return afterNext();
       });
       if (repairs.length) {
@@ -1543,7 +1544,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
         }
         await trace('first-step:confirm-upload:click', async () => {
           await write('first-step:confirm-upload');
-          await confirm.click({noWaitAfter: true});
+          await clickBrowserControl(tab, confirm, {guard: assertScope, timeout: 15_000, code: 'FANQIE_UPLOAD_CONFIRMATION_UNVERIFIED'});
         }, undefined, {batchSize: order.length});
         const rejection = await trace('first-step:submission-rejection:watch-4s', () => waitForSubmissionRejection(),
           undefined, {batchSize: order.length, submissionRejectionWaitMs});

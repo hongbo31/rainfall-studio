@@ -46,13 +46,15 @@ test("saved current intake resolves its exact native file button, not decorative
     type: "ControlType.Button",
   });
 });
-test("legacy exact upload text remains supported and ambiguous/disabled/hidden controls fail closed", () => {
+test("exact enabled upload controls qualify for scrolling before native hit-testing", () => {
   const legacy = row("Text", "点击此处上传");
   assert.equal(resolve([legacy]).ok, true);
+  assert.equal(resolve([{ ...legacy, offscreen: true }]).ok, true);
+  assert.equal(resolve([row("Button", "选择文件: 未选择任何文件", { offscreen: true })]).ok, true);
   for (const rows of [
     [legacy, { ...legacy }],
     [row("Button", "选择文件: 未选择任何文件", { enabled: false })],
-    [row("Button", "选择文件: 未选择任何文件", { offscreen: true })],
+    [row("Button", "选择文件: 未选择任何文件"), row("Button", "选择文件: 未选择任何文件", { offscreen: true })],
     [row("Text", "上传AI歌曲")],
   ])
     assert.equal(resolve(rows).ok, false);

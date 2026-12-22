@@ -4,6 +4,7 @@ import type {TmeAsset,TmeDraft,TmeIdentity,TmeRemote} from '../../shared/tme';
 import type {TmeBrowserPort,UploadRole,Reconciled} from './coordinator';
 import {TME_PAGE_CONTRACT,TME_FORM_LABELS,type TmePageContract} from './page-contract';
 import {TmePageOverlayGuard} from './page-overlays';
+import {clickBrowserControl} from '../browser-control';
 export class PlaywrightTmePort implements TmeBrowserPort{
  private current?:TmeDraft;
  private overlayGuard?:TmePageOverlayGuard;
@@ -83,5 +84,12 @@ export class PlaywrightTmePort implements TmeBrowserPort{
   const marker=this.page.locator(this.contract.uploads[role]);await marker.waitFor({state:'visible',timeout:15000});
   const read=await this.reconcile(this.current);if(!read.uploads[role])throw Error('UPLOAD_NOT_VERIFIED');return read.uploads[role]!;
  }
- async saveDraft(){if(!this.current)throw Error('DRAFT_CONTEXT_REQUIRED');await this.assertWrite(this.current);await(await this.exactlyOne(this.page.getByRole('button',{name:'保存草稿',exact:true}))).click({timeout:15000});await this.page.locator(this.contract.draftId).waitFor({state:'visible',timeout:15000});}
+ async saveDraft(){
+  const draft=this.current;if(!draft)throw Error('DRAFT_CONTEXT_REQUIRED');
+  await this.assertWrite(draft);
+  await clickBrowserControl(this.page,this.page.getByRole('button',{name:'保存草稿',exact:true}),{
+   timeout:15000,guard:()=>this.assertWrite(draft),code:'PAGE_CONTRACT_CHANGED',
+  });
+  await this.page.locator(this.contract.draftId).waitFor({state:'visible',timeout:15000});
+ }
 }
