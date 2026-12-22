@@ -76,6 +76,10 @@ const active = (task?: Task) => task?.view.state === "running" || task?.view.sta
 export class QishuiStudio {
   private readonly tasks = new Map<string, Task>();
   private readonly cleaningAccounts = new Set<string>();
+
+  isBusy() {
+    return this.cleaningAccounts.size > 0 || [...this.tasks.values()].some(active);
+  }
   private readonly prepared = new Map<string, PreparedStudio>();
   private readonly planPages = new Map<string, OwnedPages>();
 

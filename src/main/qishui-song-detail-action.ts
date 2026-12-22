@@ -133,9 +133,9 @@ function inspectDetailAction(button: Locator, requirePointer: boolean, activateC
 
 export async function clickQishuiSongDetailAction(page: Page, button: Locator, guard: Guard, timeout: number,
   unavailable: string, target: string,
-  { dismissSurvey, verifyTarget, isReady, beforeReleaseClick }: {
+  { dismissSurvey, verifyTarget, isReady, beforeReleaseClick, verifiedPointer = Boolean(beforeReleaseClick) }: {
     dismissSurvey?: () => Promise<void>; verifyTarget?: () => Promise<void>; isReady?: () => Promise<boolean>;
-    beforeReleaseClick?: () => Promise<void>;
+    beforeReleaseClick?: () => Promise<void>; verifiedPointer?: boolean;
   } = {}) {
   await traceBrowserOperation("click", target, target, timeout, async () => {
     const deadline = performance.now() + timeout;
@@ -150,8 +150,8 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
           await dismissSurvey?.();
           await verifyTarget?.();
           guard();
-          const action = await inspectDetailAction(button, !!beforeReleaseClick,
-            !beforeReleaseClick && blockedSince !== undefined && performance.now() - blockedSince >= 800);
+          const action = await inspectDetailAction(button, verifiedPointer,
+            !verifiedPointer && blockedSince !== undefined && performance.now() - blockedSince >= 800);
           if (action.state === "ACTIVATED") return;
           if (action.state === "POINTER") {
             await verifyTarget?.();
@@ -161,7 +161,7 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
             }
             guard();
             reason = "QISHUI_SONG_DETAIL_ACTION_POINTER_BLOCKED";
-            if (beforeReleaseClick) {
+            if (verifiedPointer) {
               const { x, y } = action.point;
               const pointStillHits = async () => {
                 await verifyTarget?.();
@@ -176,7 +176,7 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
                 continue;
               }
               guard();
-              await beforeReleaseClick();
+              await beforeReleaseClick?.();
               // Re-check after the checkpoint without a Locator click re-scrolling or adding a border offset.
               if (!await pointStillHits()) {
                 await delay(200);
@@ -186,7 +186,7 @@ export async function clickQishuiSongDetailAction(page: Page, button: Locator, g
               try {
                 await page.mouse.click(x, y);
               } catch (error) {
-                throw Error("QISHUI_RELEASE_CLICK_UNCONFIRMED", { cause: error });
+                throw Error(beforeReleaseClick ? "QISHUI_RELEASE_CLICK_UNCONFIRMED" : "QISHUI_EDITOR_OPEN_UNCONFIRMED", { cause: error });
               }
               return;
             }

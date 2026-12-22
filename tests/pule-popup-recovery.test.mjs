@@ -174,6 +174,42 @@ test("谱乐关闭控件被重绘时重新扫描原弹窗", async t => {
   assert.equal(await page.locator('[role="dialog"]').count(), 0);
 });
 
+test("谱乐圣诞活动的两个遮挡层只使用各自的关闭控件", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("https://app.yourmusic.fun/create", route => route.fulfill({
+    contentType: "text/html; charset=utf-8",
+    body: `<body style="pointer-events:none">
+    <div id="campaign" role="dialog" aria-hidden="true" style="position:fixed;inset:20%;z-index:1000;background:#fff">
+      <h2 style="position:absolute;clip-path:inset(50%)">圣诞音乐盲盒</h2>
+      <button aria-label="关闭" style="position:absolute;right:0;top:0">×</button>
+      <button>活动规则</button><button>我的礼物</button><h1>圣诞音乐盲盒</h1><button>去创作</button>
+    </div>
+    <div id="invite" role="dialog" aria-hidden="true" style="position:fixed;inset:25%;z-index:1100;background:#fff">
+      <span>圣诞邀请函</span><h1>写首歌，拆个盲盒</h1>
+      <button aria-label="关闭" style="position:absolute;right:0;top:0">×</button>
+      <button>看看怎么玩</button><button>去创作</button>
+    </div>
+    <div id="safe" role="dialog" style="position:fixed;bottom:0;right:0">
+      <h2>音频处理失败</h2><button>重试</button><button aria-label="关闭">×</button>
+    </div>
+    ${account}<script>
+      window.clicks = [];
+      document.querySelectorAll('[role="dialog"] button').forEach(button => button.onclick = () => {
+        const dialog = button.closest('[role="dialog"]');
+        window.clicks.push([dialog.id, button.getAttribute("aria-label") || button.textContent]);
+        if (button.getAttribute("aria-label") === "关闭") dialog.remove();
+      });
+    </script>`,
+  }));
+  await page.goto("https://app.yourmusic.fun/create");
+  assert.equal(await dismissPuleStartupPopups(page, () => undefined, 5_000), true);
+  assert.deepEqual(await page.evaluate(() => window.clicks), [["invite", "关闭"], ["campaign", "关闭"]]);
+  assert.equal(await page.locator("#safe").count(), 1);
+  assert.equal(await inspectPuleSession(page), "signed_in");
+});
+
 test("谱乐 WAV 下载框在扫描过程中自动消失时继续后续控制", async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());

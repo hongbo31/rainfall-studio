@@ -17,6 +17,7 @@ import {
   Menu,
   crashReporter,
   autoUpdater,
+  powerMonitor,
 } from "electron";
 import path from "node:path";
 import fs from "node:fs";
@@ -215,6 +216,12 @@ let restoringWorkspace=false;
 let browserStudio: ReturnType<typeof startBrowserStudio> | undefined;
 let appUpdater: ReturnType<typeof createAppUpdater> | undefined;
 let liveManagerForUpdate: TmeLiveManager | undefined;
+let tmeWorkInProgress = () => false;
+let mainOperationsInProgress = 0;
+function trackMainOperation<T>(run: () => T | Promise<T>): Promise<T> {
+  mainOperationsInProgress++;
+  return Promise.resolve().then(run).finally(() => { mainOperationsInProgress--; });
+}
 const browserCaller = Symbol("authenticated browser session");
 type Invocation = Electron.IpcMainInvokeEvent | typeof browserCaller;
 type Handler = (event: Invocation, ...args: any[]) => Promise<RpcResult> | RpcResult;
@@ -263,8 +270,15 @@ function registerHandler(channel: string, handler: Handler) {
       return invoke(event, ...args);
     });
   };
-  if (isBridgeChannel(channel)) browserHandlers.set(channel, tracedHandler);
-  ipcMain.handle(channel, tracedHandler);
+  const guardedHandler: Handler = (event, ...args) => {
+    if (channel === "rainfall:performance-telemetry" ||
+        channel === "rainfall:call" && typeof args[0] === "string" && args[0].startsWith("appUpdate."))
+      return tracedHandler(event, ...args);
+    if (closing) return { ok: false, error: { code: "WORKSPACE_UNAVAILABLE", message: "工作区暂不可用。" } };
+    return trackMainOperation(() => tracedHandler(event, ...args));
+  };
+  if (isBridgeChannel(channel)) browserHandlers.set(channel, guardedHandler);
+  ipcMain.handle(channel, guardedHandler);
 }
 
 async function browserDispatch(channel: BridgeChannel, args: unknown[]): Promise<RpcResult> {
@@ -1378,28 +1392,23 @@ function checkScheduledMembership(task: (allowed: boolean) => void) {
 setInterval(checkScheduledMembership(allowed => {
   if (!allowed) return;
   if (!offlineAcceptance) {
-    void lyricWriting.pump().catch(() => undefined);
-    void productionFlow.pump();
-    void unifiedPublish.pump();
-    void providerText.pump().catch(() => undefined);
-    void materialWorkbench.pump().catch(() => undefined);
-    void planPuleRunner.pump().catch(() => undefined);
-    void planCoverImageRunner.pump().catch(() => undefined);
-    void planFanqiePublisher.pump().catch(() => undefined);
-    void planFanqieDirectoryPublisher.pump().catch(() => undefined);
-  }
-  void pumpQishuiPlans().catch(() => undefined);
+    void trackMainOperation(() => Promise.allSettled([
+      lyricWriting.pump(), productionFlow.pump(), unifiedPublish.pump(), providerText.pump(), materialWorkbench.pump(),
+      planPuleRunner.pump(), planCoverImageRunner.pump(), planFanqiePublisher.pump(), planFanqieDirectoryPublisher.pump(),
+      pumpQishuiPlans(),
+    ])).catch(() => undefined);
+  } else void pumpQishuiPlans().catch(() => undefined);
 }), 2000).unref();
 setInterval(checkScheduledMembership(allowed => {
-  if (allowed) void planMiguDirectoryPublisher.pump().catch(() => undefined);
+  if (allowed) void trackMainOperation(() => planMiguDirectoryPublisher.pump()).catch(() => undefined);
 }), 1000).unref();
 setInterval(checkScheduledMembership(allowed => {
   if (!allowed) return;
   doubaoRunner.wake();
   tianyinRunner.wake();
   if(offlineAcceptance)return;
-  void fanqieAccounts.pumpDownloadCleanup()
-    .then(()=>planFanqieDirectoryPublisher.recoverLegacyCleanup()).catch(()=>undefined);
+  void trackMainOperation(() => fanqieAccounts.pumpDownloadCleanup()
+    .then(() => planFanqieDirectoryPublisher.recoverLegacyCleanup())).catch(() => undefined);
 }),15_000).unref();
 const pending = new Map<
   string,
@@ -1629,13 +1638,64 @@ function trusted(event: Invocation) {
   )
     throw Error("IPC_SOURCE_REJECTED");
 }
+function desktopReadyForAutomaticUpdate() {
+  const nativeWindow = window;
+  return !!nativeWindow && !nativeWindow.isDestroyed() && !closing && !switching && !restoringWorkspace &&
+    !browserStudio && !publishWorkbench && !mainOperationsInProgress && !pending.size &&
+    !puleJobs.isBusy() && !sunoCnJobs.isBusy() && !miguPublication.isBusy() && !qishuiStudio.isBusy() &&
+    !accountBrowsers.hasInteractiveWork() && !fanqieAccounts.hasActivePreparedMaterials() && !tmeWorkInProgress() &&
+    powerMonitor.getSystemIdleTime() >= 60 && !nativeWindow.webContents.isCurrentlyAudible() &&
+    BrowserWindow.getAllWindows().every(candidate => candidate === nativeWindow || !candidate.isVisible());
+}
+
+async function prepareWorkspaceUpdate(automatic: boolean, shouldContinue: () => boolean) {
+  if (!automatic) {
+    await shutdownWorkspaceForUpdate();
+    return true;
+  }
+  const nativeWindow = window;
+  if (!nativeWindow || !shouldContinue() || !nativeWindow.webContents.getURL().startsWith("app://ui/")) return false;
+  // Be conservative with local drafts while the renderer has an editor or prompt open,
+  // even if the workspace window has been minimized.
+  const hasInteractiveContent = await nativeWindow.webContents.executeJavaScript(
+    "(" + (() => {
+      const visible = (element: Element) => element.getClientRects().length > 0;
+      const editors = document.querySelectorAll(
+        "dialog[open], [role=dialog], [class*=editor-drawer], textarea:not([readonly]), [contenteditable=true]"
+      );
+      const filledInputs = document.querySelectorAll<HTMLInputElement>("form input:not([readonly])");
+      return [...editors].some(visible) ||
+        [...filledInputs].some(input => visible(input) && input.value !== "" && !["checkbox", "radio"].includes(input.type)) ||
+        [...document.querySelectorAll("video")].some(video => !!video.srcObject && !video.ended);
+    }).toString() + ")()"
+  ).catch(() => true);
+  if (hasInteractiveContent || !shouldContinue()) return false;
+  let leaving = false;
+  try {
+    const reservation = await rpc("internal.update.prepare").catch(() => undefined);
+    if (!reservation?.ok || reservation.value !== true || !shouldContinue()) return false;
+    leaving = true;
+    await shutdownWorkspaceForUpdate();
+    return true;
+  } finally {
+    if (!leaving) await rpc("internal.update.resume").catch(() => undefined);
+  }
+}
+
+function recoverWorkspaceAfterUpdateFailure() {
+  closing = false;
+  shutdownComplete = false;
+  startCore();
+  ready.catch(() => undefined);
+}
+
 async function shutdownWorkspaceForUpdate() {
   if (closing) throw Error("APP_CLOSING");
   closing = true;
   browserStudio?.close();
   publishWorkbench?.close();
   tmeAiNative.interrupt();
-  await Promise.allSettled([
+  const [coreClosed] = await Promise.allSettled([
     rpc("internal.close"),
     miguPublication.close(),
     puleJobs.close(),
@@ -1646,8 +1706,12 @@ async function shutdownWorkspaceForUpdate() {
     liveManagerForUpdate?.dispose(),
   ]);
   child?.kill();
-  await performanceTelemetry.close();
+  await performanceTelemetry.close().catch(() => undefined);
   shutdownComplete = true;
+  if (coreClosed.status !== "fulfilled" || !coreClosed.value.ok) {
+    recoverWorkspaceAfterUpdateFailure();
+    throw Error("APP_UPDATE_CORE_CLOSE_FAILED");
+  }
 }
 async function safe(fn: () => any, messages?: Record<string, string>) {
   try {
@@ -1753,6 +1817,7 @@ function handlers() {
   liveManagerForUpdate = liveManager;
   const liveScope=registerTmeLiveHandlers((name,fn)=>registerHandler(name,fn),trusted,liveManager,{mode:()=>mode,generation:()=>coreGeneration,unavailable:()=>switching||closing});
   checkLiveScope=liveScope.assertScope;
+  tmeWorkInProgress = () => tmeScope.isBusy() || liveScope.isBusy();
   interruptTme=()=>{void tmeAiCloud.disconnect().catch(()=>{});tmeScope.invalidate();liveScope.invalidate();tmeAiNative.interrupt();};
   app.on('before-quit',()=>liveManager.dispose());
   registerApiCredentialHandlers(
@@ -1774,8 +1839,8 @@ function handlers() {
         if (updater.status().state !== "downloaded") {
           return { ok: false, error: { code: "APP_UPDATE_NOT_READY", message: "新版尚未下载完成。" } };
         }
-        await shutdownWorkspaceForUpdate();
-        updater.install();
+        if (!await updater.install())
+          return { ok: false, error: { code: "APP_UPDATE_INSTALLING", message: "更新已开始。" } };
         return { ok: true, value: null };
       }
       if (method === "automation.stepLogs")
@@ -2331,6 +2396,12 @@ app
     });
     const updateExe = path.resolve(path.dirname(app.getPath("exe")), "..", "Update.exe");
     const currentVersion = app.getVersion();
+    // This is Squirrel's version-selecting launcher, outside the current version directory.
+    const installedLauncher = path.join(path.dirname(updateExe), path.basename(app.getPath("exe")));
+    const hasInstalledLauncher = () => {
+      try { return fs.statSync(installedLauncher, { throwIfNoEntry: false })?.isFile() === true; }
+      catch { return false; }
+    };
     const packagesDirectory = path.join(path.dirname(updateExe), "packages");
     const fetchUpdate = createElectronDeltaFetcher(net.request);
     appUpdater = createAppUpdater({
@@ -2339,6 +2410,27 @@ app
       feedUrl: process.env.RAINFALL_UPDATE_FEED_URL ?? "",
       squirrelInstalled: !browserOnly && process.platform === "win32" && app.isPackaged && fs.existsSync(updateExe),
       squirrelFirstRun: process.argv.includes("--squirrel-firstrun"),
+      canInstallAutomatically: () => desktopReadyForAutomaticUpdate() && hasInstalledLauncher(),
+      prepareInstall: prepareWorkspaceUpdate,
+      restartForUpdate(automatic) {
+        try {
+          if (!hasInstalledLauncher()) {
+            if (automatic) throw Error("APP_UPDATE_LAUNCHER_UNAVAILABLE");
+            process.env.RAINFALL_DATA_ROOT = root;
+            autoUpdater.quitAndInstall();
+            return;
+          }
+          const args = ["--rainfall-data-root", root];
+          if (sessionRuntime.status().backgroundEnabled && (!window?.isVisible() || window.isMinimized()))
+            args.push("--rainfall-background");
+          app.relaunch({ execPath: installedLauncher, args });
+          app.quit();
+        } catch (error) {
+          // Keep an actionable workspace if Windows could not schedule the replacement process.
+          recoverWorkspaceAfterUpdateFailure();
+          throw error;
+        }
+      },
       prepareDeltaFeed: offlineAcceptance ? undefined : (feedUrl, onDownloadProgress) => prepareAppUpdateDelta({
         feedUrl,
         currentVersion,

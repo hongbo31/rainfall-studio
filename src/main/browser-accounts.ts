@@ -991,6 +991,14 @@ export class PlatformBrowserSessions {
     }
   }
 
+  hasInteractiveWork() {
+    return this.regularMusicTasks.size > 0 || this.miguTasks.size > 0 ||
+      this.doubaoTasks.size > 0 || this.tianyinTasks.size > 0 ||
+      [...this.contextHeadless.values()].some(headless => !headless) ||
+      [...this.qishuiAutomationContexts.values()].some(entries =>
+        [...entries.values()].some(entry => entry.mode === "visible"));
+  }
+
   async close() {
     await Promise.allSettled(
       [this.closeTaskWindows(), ...[...this.contexts.values()].map(async (pending) => {

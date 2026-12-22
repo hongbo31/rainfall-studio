@@ -871,7 +871,7 @@ export function createPuleBrowserJobs(port: Ports) {
     for (const task of active.values()) task.abort.abort(Error(code));
   };
   return { status: (force = false) => listJobs(statusWindow, force), history: () => listJobs(Infinity), historyPage,
-    chooseAudio, start, retryCovers, confirm, stop, invalidate, async close() {
+    chooseAudio, start, retryCovers, confirm, stop, invalidate, isBusy: () => active.size > 0, async close() {
     const tasks = [...active.values()];
     invalidate("PULE_STOPPED");
     await Promise.allSettled(tasks.map(task => task.execution));

@@ -14,12 +14,72 @@ const { outputFiles } = await build({
 const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
-  findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, splitQishuiClassicTwoTracks,
+  findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, openQishuiClassicCandidateEditor, splitQishuiClassicTwoTracks,
   deleteQishuiUntitledProjects, releaseAudioReadiness, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction,
   readBrowserStepLogs, withBrowserStepLog,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const origin = "https://music.douyin.com";
+
+for (const [scenario, reason] of [
+  ["点击未获得切换回执", "QISHUI_EDITOR_OPEN_UNCONFIRMED"],
+  ["官网提示工程数量过多", "QISHUI_EDITOR_PROJECT_LIMIT"],
+  ["编辑器出现但没有源轨", "QISHUI_EDITOR_SOURCE_LOAD_TIMEOUT"],
+  ["编辑器出现且本曲原轨波形延迟", undefined],
+]) test(`经典歌曲编辑器分别验证${scenario}`, async t => {
+  const { page, guard } = await setup(t);
+  const candidate = { id: "301_302", title: "历史作品" };
+  await page.evaluate(({ scenario, title }) => {
+    const panel = document.querySelector("#details");
+    const button = document.createElement("button");
+    button.innerHTML = '<span>编辑器</span><span aria-hidden="true"> ›</span>';
+    if (scenario === "编辑器出现且本曲原轨波形延迟")
+      document.body.insertAdjacentHTML("beforeend", '<div class="semi-toast">工程文件太多，请先清理</div>');
+    button.onclick = event => {
+      document.body.dataset.editorClicks = String(Number(document.body.dataset.editorClicks ?? 0) + 1);
+      document.body.dataset.editorTrusted = String(event.isTrusted);
+      if (scenario === "点击未获得切换回执") return;
+      if (scenario === "官网提示工程数量过多") {
+        document.body.insertAdjacentHTML("beforeend", '<div class="semi-toast"><span>工程数量已达到上限，请清理后重试</span></div>');
+        return;
+      }
+      const editor = document.createElement("section");
+      editor.innerHTML = '<button data-audio-control-bar-button-type="export">发布</button>' +
+        '<div data-tracks-container="true"><div data-track-id="fixture"><div data-clip-id="original" aria-busy="true"></div></div></div>';
+      document.body.append(editor);
+      if (scenario === "编辑器出现但没有源轨") return;
+      editor.insertAdjacentHTML("beforeend", '<div data-testid="track-header" data-track-id="fixture">' +
+        '<span title="双击重命名"></span><button data-testid="track-volume-slider">轨道音量</button></div>');
+      editor.querySelector('[title="双击重命名"]').textContent = title;
+      setTimeout(() => {
+        const clip = editor.querySelector('[data-clip-id="original"]');
+        clip.removeAttribute("aria-busy");
+        clip.innerHTML = '<canvas class="waveformCanvas-fixture" width="100" height="20"></canvas>';
+        document.body.dataset.waveformReady = "true";
+      }, 400);
+    };
+    panel.append(button);
+  }, { scenario, title: candidate.title });
+  const root = await studioLogRoot(t);
+  const requestId = randomUUID();
+  const operation = withBrowserStepLog(root, "qishui", requestId, () => openQishuiClassicCandidateEditor(
+    page, candidate, guard, { entryTimeout: 450, trackTimeout: 1_600 }));
+  if (reason) await assert.rejects(operation, { message: reason });
+  else {
+    await operation;
+    assert.equal(await page.locator("body").getAttribute("data-waveform-ready"), "true");
+  }
+  assert.equal(await page.locator("body").getAttribute("data-editor-clicks"), "1");
+  assert.equal(await page.locator("body").getAttribute("data-editor-trusted"), "true");
+  const rows = await readBrowserStepLogs(root, { requestId });
+  assert.equal(rows.some(row => row.step === "editor-opened"), !reason || reason === "QISHUI_EDITOR_SOURCE_LOAD_TIMEOUT");
+  assert.equal(rows.some(row => row.step === "editor-source-ready"), !reason);
+  if (reason) assert.ok(rows.some(row => row.code === reason));
+  if (reason === "QISHUI_EDITOR_PROJECT_LIMIT") {
+    assert.ok(rows.some(row => row.step === "editor-entry-state" && row.target === "editor-project-limit-notice"));
+    assert.ok(!rows.some(row => row.step === "editor-source-state"));
+  }
+});
 
 const studio = `
   <div data-testid="create-mode-buttons">

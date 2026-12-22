@@ -5,7 +5,7 @@ import { chromium, expect } from "@playwright/test";
 import { build } from "esbuild";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
-test("Configuration Center reports a stalled update and continues observing the original installer", async t => {
+test("Configuration Center tracks download progress and automatic installation", async t => {
   const project = path.resolve(import.meta.dirname, "..");
   const renderer = await build({
     absWorkingDir: project, entryPoints: ["src/renderer/main.tsx"], bundle: true, write: false, outdir: "build",
@@ -88,12 +88,35 @@ test("Configuration Center reports a stalled update and continues observing the 
   await expect(panel.getByRole("status")).toContainText("已启用自动检查更新");
   status = { ...initial, state: "downloading", automatic: true, pending: true };
   await page.clock.runFor(5500);
-  await expect(panel.getByRole("status")).toContainText("将在下次启动时自动应用");
+  await expect(panel.getByRole("status")).toContainText("正在后台下载新版");
   status = { ...initial, state: "downloaded", automatic: true, releaseName: "1.0.2" };
   await page.clock.runFor(1500);
   await expect(panel.getByRole("status")).toContainText("下次启动时自动应用");
   await expect(panel.getByRole("status")).toContainText("1.0.2");
   assert.deepEqual([checks, installs], [1, 0]);
+
+  status = { ...status, autoInstall: "waiting" };
+  await page.getByRole("tab", { name: "外观", exact: true }).click();
+  await page.getByRole("tab", { name: "客户端更新", exact: true }).click();
+  await expect(panel.getByRole("status")).toContainText("等当前操作结束后自动重启更新");
+  await expect(install).toBeEnabled();
+
+  status = { ...status, autoInstall: "scheduled" };
+  await page.clock.runFor(1500);
+  await expect(panel.getByRole("status")).toContainText("即将自动重启并更新");
+
+  status = { ...status, autoInstall: "installing" };
+  await page.clock.runFor(1500);
+  await expect(panel.getByRole("status")).toContainText("正在重启并更新");
+  await expect(panel.getByRole("button", { name: "正在重启…", exact: true })).toBeDisabled();
+  assert.equal(installs, 0, "the renderer must not trigger an automatic restart");
+
+  status = { ...initial, state: "downloaded", automatic: true, failure: "install-failed", releaseName: "1.0.2" };
+  await page.clock.runFor(1500);
+  await expect(panel.getByRole("status")).toContainText("自动更新未能启动");
+  await expect(install).toBeEnabled();
+  await install.click();
+  await expect.poll(() => installs).toBe(1);
 
   status = { ...initial, supported: false, state: "unsupported" };
   await page.getByRole("tab", { name: "外观", exact: true }).click();

@@ -43,14 +43,14 @@ function fixture(options = {}) {
   return { updater, squirrel, checks, installs, advances };
 }
 
-test("a check observation timeout keeps the original Squirrel operation in flight and accepts its late result", () => {
+test("a check observation timeout keeps the original Squirrel operation in flight and accepts its late result", async () => {
   const { updater, squirrel, checks, installs, advances } = fixture();
   assert.equal(updater.check().state, "checking");
   advances(checkLimit);
   assert.deepEqual(updater.status(), { supported: true, state: "error", currentVersion: "1.0.0", failure: "check-timeout", pending: true });
   assert.equal(updater.check().failure, "check-timeout");
   assert.deepEqual(checks, ["https://updates.example.test/releases/"]);
-  assert.throws(() => updater.install(), /APP_UPDATE_NOT_READY/u);
+  await assert.rejects(updater.install(), /APP_UPDATE_NOT_READY/u);
   assert.deepEqual(installs, []);
 
   squirrel.emit("update-available");
@@ -59,7 +59,7 @@ test("a check observation timeout keeps the original Squirrel operation in fligh
   squirrel.emit("update-downloaded", {}, undefined, "1.0.1");
   assert.deepEqual(updater.status(), { supported: true, state: "downloaded", currentVersion: "1.0.0", releaseName: "1.0.1" });
   assert.deepEqual(installs, []);
-  updater.install();
+  await updater.install();
   assert.deepEqual(installs, [true]);
 });
 
@@ -154,7 +154,7 @@ test("installed clients automatically check after startup and download in the ba
   assert.deepEqual(installs, []);
 });
 
-test("automatic checks share an in-flight or recent manual check and repeat after six hours", () => {
+test("automatic checks share an in-flight or recent manual check and repeat after fifteen minutes", () => {
   const { updater, squirrel, checks, advances } = fixture();
   updater.startAutomaticChecks();
   advances(5_000);
@@ -162,16 +162,16 @@ test("automatic checks share an in-flight or recent manual check and repeat afte
   advances(10_000);
   assert.equal(checks.length, 1);
   squirrel.emit("update-not-available");
-  advances(6 * 60 * 60_000 - 10_001);
+  advances(15 * 60_000 - 10_001);
   assert.equal(checks.length, 1);
   advances(1);
   assert.equal(checks.length, 2);
   squirrel.emit("error", new Error("temporary proxy failure"));
-  advances(6 * 60 * 60_000);
+  advances(15 * 60_000);
   assert.equal(checks.length, 3);
   updater.stopAutomaticChecks();
   squirrel.emit("update-not-available");
-  advances(6 * 60 * 60_000);
+  advances(15 * 60_000);
   assert.equal(checks.length, 3);
 });
 
@@ -183,6 +183,95 @@ test("automatic checks never start for developer builds or an unconfigured sourc
     assert.equal(updater.status().automatic, undefined);
     assert.deepEqual(checks, []);
   }
+});
+
+function downloaded(context) {
+  context.updater.startAutomaticChecks();
+  context.updater.check();
+  context.squirrel.emit("update-available");
+  context.squirrel.emit("update-downloaded", {}, undefined, "1.0.1");
+}
+
+test("an unattended update waits for desktop safety and rechecks before it restarts", async () => {
+  let idle = false;
+  const attempts = [], restarts = [];
+  const context = fixture({
+    canInstallAutomatically: () => idle,
+    prepareInstall: async (automatic, shouldContinue) => {
+      attempts.push(automatic);
+      return shouldContinue();
+    },
+    restartForUpdate: automatic => { restarts.push(automatic); },
+  });
+  downloaded(context);
+  assert.equal(context.updater.status().autoInstall, "waiting");
+  context.advances(15_000);
+  assert.deepEqual(attempts, []);
+  idle = true;
+  context.advances(15_000);
+  assert.equal(context.updater.status().autoInstall, "scheduled");
+  idle = false;
+  context.advances(10_000);
+  assert.equal(context.updater.status().autoInstall, "waiting");
+  assert.deepEqual(restarts, []);
+  idle = true;
+  context.advances(15_000);
+  context.advances(10_000);
+  await nextTurn();
+  assert.deepEqual(restarts, [true]);
+  assert.equal(context.updater.status().autoInstall, "installing");
+  assert.equal(await context.updater.install(), false);
+});
+
+test("a denied Core reservation keeps the verified package and retries when idle", async () => {
+  let coreIdle = false;
+  const context = fixture({
+    canInstallAutomatically: () => true,
+    prepareInstall: async () => coreIdle,
+  });
+  downloaded(context);
+  context.advances(10_000);
+  await nextTurn();
+  assert.equal(context.updater.status().autoInstall, "waiting");
+  assert.deepEqual(context.installs, []);
+  coreIdle = true;
+  context.advances(15_000);
+  context.advances(10_000);
+  await nextTurn();
+  assert.deepEqual(context.installs, [true]);
+  assert.equal(context.checks.length, 1);
+});
+
+test("automatic install failure preserves the package for a manual retry", async () => {
+  const attempts = [];
+  const context = fixture({
+    canInstallAutomatically: () => true,
+    restartForUpdate: automatic => {
+      attempts.push(automatic);
+      if (automatic) throw Error("native relaunch error");
+    },
+  });
+  downloaded(context);
+  context.advances(10_000);
+  await nextTurn();
+  assert.equal(context.updater.status().state, "downloaded");
+  assert.equal(context.updater.status().failure, "install-failed");
+  assert.equal(context.updater.status().autoInstall, undefined);
+  context.advances(60_000);
+  assert.deepEqual(attempts, [true]);
+  assert.equal(await context.updater.install(), true);
+  assert.deepEqual(attempts, [true, false]);
+});
+
+test("quitting cancels a ready automatic restart while preserving normal next-launch application", () => {
+  const context = fixture({ canInstallAutomatically: () => true });
+  downloaded(context);
+  assert.equal(context.updater.status().autoInstall, "scheduled");
+  context.updater.stopAutomaticChecks();
+  context.advances(60_000);
+  assert.equal(context.updater.status().state, "downloaded");
+  assert.equal(context.updater.status().autoInstall, undefined);
+  assert.deepEqual(context.installs, []);
 });
 
 const stagedFeedUrl = "C:\\updates\\rainfall-delta-test";
@@ -234,7 +323,7 @@ test("a verified delta is handed to Squirrel once and released after download", 
   assert.equal(updater.status().state, "downloaded");
   assert.equal(disposals, 1);
   assert.deepEqual(installs, []);
-  updater.install();
+  await updater.install();
   assert.deepEqual(installs, [true]);
 });
 

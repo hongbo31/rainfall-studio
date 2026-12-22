@@ -1252,8 +1252,13 @@ export async function openQishuiAiSongEditor(page: Page, candidate: QishuiAiSong
     "QISHUI_AI_EDITOR_LOAD_TIMEOUT", emptyEditorGraceMs);
 }
 
+export function qishuiEmptyEditorHint(page: Page) {
+  return page.getByText(/^(?:将|把)音频(?:片段)?\s*[/／或和]\s*文件\s*(?:直接)?拖拽到此处$/u).filter({ visible: true });
+}
+
 export async function confirmQishuiEditorSwitch(page: Page, guard: Guard, editorReady: () => Promise<boolean>,
-  timeout: number, unavailable: string, emptyEditorGraceMs = 12_000) {
+  timeout: number, unavailable: string, emptyEditorGraceMs = 12_000,
+  entry?: { opened: () => Promise<boolean>; projectLimitReached: () => Promise<boolean>; timeout: number }) {
   const title = "是否打开新的编辑器";
   const dialogs = page.getByRole("dialog");
   const dialog = page.getByRole("dialog", { name: title, exact: true })
@@ -1264,15 +1269,23 @@ export async function confirmQishuiEditorSwitch(page: Page, guard: Guard, editor
   const legacySave = page.getByRole("button", { name: "保存并打开", exact: true })
     .and(page.locator(':not([role="dialog"] *, [role="alertdialog"] *)')).filter({ visible: true });
   let confirmed = false;
+  let switchSeen = false;
+  let entered = false;
+  const entryDeadline = performance.now() + (entry?.timeout ?? timeout);
   let emptySince: number | undefined;
-  const emptyHint = page.getByText(/^(?:将|把)音频(?:片段)?\s*[/／或和]\s*文件\s*(?:直接)?拖拽到此处$/u).filter({ visible: true });
+  const emptyHint = qishuiEmptyEditorHint(page);
   await observeQishuiTrackRequests(page, "editor-open", () => traceBrowserOperation("wait", "editor-wait-switch", "editor-switch-dialog-or-target-editor", timeout,
     () => waitUntil(guard, async () => {
+      if (entry && await entry.projectLimitReached()) throw Error("QISHUI_EDITOR_PROJECT_LIMIT");
       const dialogCount = await dialog.count();
       if (dialogCount > 1) throw Error("QISHUI_EDITOR_SWITCH_CONFIRMATION_AMBIGUOUS");
       const confirmation = dialogCount ? save : legacySave;
       const count = await confirmation.count();
       if (count > 1) throw Error("QISHUI_EDITOR_SWITCH_CONFIRMATION_AMBIGUOUS");
+      if (entry && !switchSeen && (dialogCount || count)) {
+        switchSeen = true;
+        await recordBrowserStep("wait", "ok", "editor-switch-dialog-seen", { target: "editor-switch-confirmation" });
+      }
       if (count === 1 && !confirmed && await confirmation.isEnabled()) {
         guard();
         await traceBrowserOperation("click", "editor-save-and-open", "editor-switch-confirmation", timeout,
@@ -1288,13 +1301,24 @@ export async function confirmQishuiEditorSwitch(page: Page, guard: Guard, editor
         emptySince = undefined;
         return false;
       }
-      if (await editorReady()) return true;
-      if (!await qishuiEditorTrackVolumes(page).count() && await emptyHint.count() === 1) {
+      const ready = await editorReady();
+      const emptyEditorVisible = !ready && await emptyHint.count() === 1;
+      if (entry && !entered) {
+        entered = ready || await entry.opened();
+        if (entered) await recordBrowserStep("wait", "ok", "editor-opened", { target: "editor-workspace" });
+        else if (!switchSeen && performance.now() >= entryDeadline) throw Error("QISHUI_EDITOR_OPEN_UNCONFIRMED");
+      }
+      if (ready) return true;
+      if (emptyEditorVisible && (!entry || entered) && !await qishuiEditorTrackVolumes(page).count()) {
         emptySince ??= performance.now();
         if (performance.now() - emptySince >= emptyEditorGraceMs) throw Error("QISHUI_EDITOR_SOURCE_EMPTY");
       } else emptySince = undefined;
       return false;
-    }, timeout, unavailable)));
+    }, timeout, unavailable).catch(error => {
+      if (entry && !entered && error instanceof Error && error.message === unavailable)
+        throw Error("QISHUI_EDITOR_OPEN_UNCONFIRMED", { cause: error });
+      throw error;
+    })));
 }
 
 async function clickVerifiedQishuiEditorControl(control: ElementHandle, guard: Guard, timeout: number, unavailable: string) {

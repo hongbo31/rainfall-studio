@@ -193,6 +193,9 @@ export function planStageStatus(state: string, reason?: string, stage?: string) 
      reason === 'QISHUI_RELEASE_WAITING_ACCOUNT')) return planExecutionMessage(reason);
  if (reason === 'QISHUI_AI_SEND_DRAFT_RETAINED' || reason === 'QISHUI_AI_SEND_RECEIPT_UNKNOWN') return '创作文案发送待核对';
  if (reason === 'QISHUI_CANDIDATE_UNAVAILABLE') return '歌曲已生成 · 未打开全曲发行';
+ if (reason === 'QISHUI_EDITOR_OPEN_UNCONFIRMED') return '歌曲已生成 · 未确认进入编辑器';
+ if (reason === 'QISHUI_EDITOR_PROJECT_LIMIT') return '歌曲已生成 · 官网工程数量过多';
+ if (reason === 'QISHUI_EDITOR_SOURCE_LOAD_TIMEOUT') return '已进入编辑器 · 原音轨待核对';
  if (reason === 'QISHUI_EDITOR_SOURCE_EMPTY' || reason === 'QISHUI_EXPORT_EDITOR_TIMEOUT' ||
      reason === 'QISHUI_EXPORT_EDITOR_ENTRY_TIMEOUT' || reason === 'QISHUI_AI_EDITOR_LOAD_TIMEOUT' ||
      reason === 'QISHUI_EDITOR_SWITCH_CONFIRMATION_UNAVAILABLE')

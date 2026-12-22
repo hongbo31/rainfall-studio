@@ -9,7 +9,7 @@ export type AppUpdateState =
   | "up-to-date"
   | "error";
 
-export type AppUpdateFailure = "check-failed" | "check-timeout" | "download-failed" | "download-timeout";
+export type AppUpdateFailure = "check-failed" | "check-timeout" | "download-failed" | "download-timeout" | "install-failed";
 
 export interface AppUpdateDownloadProgress {
   kind: "delta" | "full";
@@ -24,6 +24,7 @@ export interface AppUpdateStatus {
   state: AppUpdateState;
   currentVersion: string;
   automatic?: true;
+  autoInstall?: "waiting" | "scheduled" | "installing";
   releaseName?: string;
   failure?: AppUpdateFailure;
   pending?: true;

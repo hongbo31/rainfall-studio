@@ -296,6 +296,10 @@ export class MiguPublication {
     return report;
   }
 
+  isBusy() {
+    return this.jobs.size > 0 || this.loginRuns.size > 0;
+  }
+
   async close() {
     for (const login of this.loginRuns.values()) login.controller.abort();
     const active = [...this.jobs.values()];
