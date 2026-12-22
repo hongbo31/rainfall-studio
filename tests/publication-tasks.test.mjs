@@ -648,7 +648,8 @@ function planLinkFixture(t, repo = new Repository(":memory:"), membershipPolicy)
   const artistId = randomUUID(), accountId = randomUUID();
   repo.save("artists", { id: artistId, name: "Plan artist", defaults: {}, revision: 1 });
   repo.save("accounts", { id: accountId, provider: "tme", name: "Offline account" });
-  const studio = { mode: "production", repo, now, planCenterService: () => center, membershipPolicy };
+  const studio = { mode: "production", repo, now, planCenterService: () => center, membershipPolicy,
+    snapshotRevision: scope => repo.centerChangeVersion(scope) };
   const send = (method, input = {}) => callPublicationTasks(studio, "publicationTasks." + method, input);
   const plan = (title, patch = {}) => center.save({ expectedRevision: null, plan: {
     id: randomUUID(), title, artistId, schedule: { kind: "once", date: "2026-11-21", localTime: "09:00" },
@@ -2359,9 +2360,9 @@ test("task plan progress keeps the execution snapshot and shows which plans were
     "the scoped read must keep showing the historical run snapshot after the task definition changes");
 });
 
-test("expanded task progress returns ordered indexed stage history without scanning Plan Center prefixes", t => {
+test("task pages read ten plan states without stage rows and details read only the chosen plan", t => {
   const f = planLinkFixture(t);
-  const plans = Array.from({ length: 12 }, (_, index) => f.plan(`合成关联计划 ${String(index + 1).padStart(2, "0")}`));
+  const plans = Array.from({ length: 10 }, (_, index) => f.plan(`合成关联计划 ${String(index + 1).padStart(2, "0")}`));
   const task = f.send("save", { task: f.task(plans.map(plan => plan.id)), expectedRevision: null });
   const parent = f.send("start", { id: task.id, requestId: randomUUID(), expectedRevision: task.revision });
   for (const [planIndex, plan] of plans.entries()) {
@@ -2374,7 +2375,9 @@ test("expanded task progress returns ordered indexed stage history without scann
       f.store.put("stage", { id, runId: current.id, itemId: items[0].id, stage: "lyric_write", ordinal: stageIndex + 1,
         idempotencyKey: id, requestHash: id, state: "succeeded", createdAt: items[0].createdAt, updatedAt: items[0].updatedAt });
     }
-    f.store.put("run", { ...f.store.get("run", current.id), state: "completed" });
+    const failed = planIndex === 0;
+    f.store.put("run", { ...f.store.get("run", current.id), state: failed ? "failed" : "completed",
+      ...(failed && { reason: "FIXTURE_STAGE_FAILED" }) });
     f.tick();
   }
 
@@ -2384,6 +2387,25 @@ test("expanded task progress returns ordered indexed stage history without scann
     if (["plan-center:item:", "plan-center:stage:", "plan-center:publish:"].includes(args[0])) broadReads++;
     return settingsByPrefix(...args);
   });
+  const scopedReads = [];
+  const readByRunIds = f.repo.planCenterRowsByRunIds.bind(f.repo);
+  t.mock.method(f.repo, "planCenterRowsByRunIds", (kind, ids) => {
+    scopedReads.push({ kind, ids });
+    return readByRunIds(kind, ids);
+  });
+  const page = f.send("page", { includePlanProgress: true });
+  const preview = page.tasks.find(row => row.task.id === task.id);
+  assert.equal(preview.run.state, "partial");
+  assert.deepEqual(preview.planProgress.map(plan => plan.state), ["failed", ...Array(9).fill("completed")]);
+  assert.equal(preview.planProgress[0].reason, "FIXTURE_STAGE_FAILED");
+  assert.ok(preview.planProgress.every(plan => !plan.items.length));
+  assert.deepEqual(scopedReads, [], "the task page must not fetch stage, item or publication rows");
+  const [selected] = f.send("progress", { id: task.id, planId: plans[4].id });
+  assert.equal(selected.planId, plans[4].id);
+  assert.equal(selected.items[0].stages.length, 1);
+  assert.deepEqual(scopedReads.map(({ ids }) => ids), Array(3).fill([selected.runId]));
+  assert.deepEqual(f.send("progress", { id: task.id, planId: randomUUID() }), []);
+
   const result = f.send("list", { expandedTaskId: task.id }).tasks.find(row => row.task.id === task.id);
   assert.equal(result.run.id, parent.id);
   assert.equal(result.planProgress.length, plans.length);

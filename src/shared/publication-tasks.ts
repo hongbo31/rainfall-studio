@@ -32,6 +32,7 @@ export const PublicationTaskListSchema = z.strictObject({ expandedTaskId: id.opt
 export const PublicationTaskPageRequestSchema = z.strictObject({
   query: z.string().max(120).default(""), status: z.string().max(40).default(""),
   page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(50),
+  includePlanProgress: z.literal(true).optional(),
 });
 export const PublicationTaskHistoryPageRequestSchema = PublicationTaskIdSchema.extend({
   page: z.number().int().positive().default(1), pageSize: z.number().int().min(1).max(100).default(20),
@@ -40,12 +41,12 @@ export const PublicationTaskHistoryPageRequestSchema = PublicationTaskIdSchema.e
 export const PublicationTaskTimelinePageRequestSchema = PublicationTaskHistoryPageRequestSchema.extend({
   runId: id, pageSize: z.number().int().min(1).max(100).default(100),
 });
-export const PublicationPlanPageRequestSchema = PublicationTaskPageRequestSchema.omit({ status: true }).extend({
+export const PublicationPlanPageRequestSchema = PublicationTaskPageRequestSchema.omit({ status: true, includePlanProgress: true }).extend({
   query: z.string().max(500).default(""),
   platform: PlatformTargetSchema.optional(),
 });
 export const PublicationPlansByIdsSchema = z.strictObject({ ids: z.array(id).max(publicationTaskPlanLimit) });
-export const PublicationTaskProgressSchema = PublicationTaskIdSchema;
+export const PublicationTaskProgressSchema = PublicationTaskIdSchema.extend({ planId: id.optional() });
 export const publicationTaskSchemas: Record<string, z.ZodType> = {
   "publicationTasks.list": PublicationTaskListSchema, "publicationTasks.save": PublicationTaskSaveSchema,
   "publicationTasks.page": PublicationTaskPageRequestSchema, "publicationTasks.plans": z.strictObject({}),
@@ -122,7 +123,7 @@ export type PublicationTaskList = {
   plans: PublicationPlan[];
 };
 export type PublicationTaskPage = Omit<PublicationTaskList, "plans"> & {
-  plans: PublicationPlan[]; total: number; page: number; pageSize: number;
+  plans: PublicationPlan[]; total: number; page: number; pageSize: number; revisionToken: string;
 };
 export const publicationRunKey = "publication-task:run:";
 export const publicationRunLogKey = "publication-task:execution-log:";

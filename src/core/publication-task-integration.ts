@@ -2,7 +2,7 @@ import { PublicationPlanPageRequestSchema, PublicationPlansByIdsSchema, Publicat
   PublicationTaskIdSchema, PublicationTaskListSchema, PublicationTaskPageRequestSchema, PublicationTaskProgressSchema,
   PublicationTaskTimelinePageRequestSchema, publicationRunActive, publicationRunKey,
   type PublicationPlan, type PublicationPlanPage, type PublicationPlanProgress, type PublicationPlanStage, type PublicationTaskList,
-  type PublicationTaskRun } from "../shared/publication-tasks";
+  type PublicationTaskPage, type PublicationTaskRun } from "../shared/publication-tasks";
 import {
   PlanCenterPlanSchema, PlanCenterRunRecordSchema, isPublicationPlan, planRunActive, planRunHasOutstandingWork, planStageCancelsOnStop,
   type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun, type PlanCenterStageAttempt,
@@ -24,6 +24,7 @@ import type { PublicationTaskActivity } from "../shared/publication-tasks";
 import type { PuleStep } from "../shared/pule-browser";
 import { observeDispatch } from "./publication-queue";
 import type { Studio } from "./studio";
+import type { TaskPlanRunSummary } from "./database";
 import { membershipPolicyFailure } from "../shared/membership-policy";
 
 function planIncludesPublication(plan: PlanCenterPlan) {
@@ -32,8 +33,11 @@ function planIncludesPublication(plan: PlanCenterPlan) {
 }
 
 function completedWithoutDownloads(run: PlanCenterRun) {
-  return run.state === "stopped" && !run.stopRequested && run.reason === "FANQIE_DOWNLOADS_EMPTY" &&
-    localPublicationPlatform(run.snapshot.workflow?.graph) === "fanqie";
+  return fanqieEmptyResult(run) && localPublicationPlatform(run.snapshot.workflow?.graph) === "fanqie";
+}
+
+function fanqieEmptyResult(run: Pick<PlanCenterRun, "state" | "reason"> & { stopRequested: boolean | 0 | 1 }) {
+  return run.state === "stopped" && !run.stopRequested && run.reason === "FANQIE_DOWNLOADS_EMPTY";
 }
 
 function miguRunDetail(run: PlanCenterRun) {
@@ -241,18 +245,21 @@ function planActivities(store: CenterStore, run: PlanCenterRun, items: PlanCente
   return rows;
 }
 
-function planProgress(store: CenterStore, { task, run }: PublicationTaskList["tasks"][number], options: PublicationPlan[], root: string,
-  storedOverride?: PublicationTaskRun): PublicationPlanProgress[] {
+function planProgress(store: CenterStore, { task, run }: PublicationTaskList["tasks"][number],
+  optionsById: ReadonlyMap<string, PublicationPlan>, root: string, {
+    storedRun, onlyPlanId, summaries,
+  }: { storedRun?: PublicationTaskRun; onlyPlanId?: string; summaries?: ReadonlyMap<string, TaskPlanRunSummary> } = {}): PublicationPlanProgress[] {
   const frozen = run?.plans ?? [];
-  const stored = storedOverride ?? (run ? store.repo.maybe("settings", publicationRunKey + run.id)?.value as PublicationTaskRun | undefined : undefined);
-  const planIds = stored?.snapshot?.steps[0].planIds ?? (frozen.length ? frozen.map(plan => plan.id) : task.steps[0].planIds);
+  const stored = storedRun ?? (!summaries && run ? store.repo.maybe("settings", publicationRunKey + run.id)?.value as PublicationTaskRun | undefined : undefined);
+  const orderedPlans = stored?.snapshot?.steps[0].planIds ?? (frozen.length ? frozen.map(plan => plan.id) : task.steps[0].planIds);
+  const planIds = onlyPlanId ? orderedPlans.filter(planId => planId === onlyPlanId) : orderedPlans;
+  if (!planIds.length) return [];
   const links = new Map(run?.linked.map(link => [link.planId, link]));
-  const scope = { field: "runId" as const, values: run?.linked.map(link => link.id) ?? [] };
-  const items = store.all("item", scope);
-  const attempts = store.all("stage", scope);
-  const publications = store.all("publish", scope);
-  const optionsById = new Map<string, PublicationPlan>();
-  for (const plan of options) if (!optionsById.has(plan.id)) optionsById.set(plan.id, plan);
+  const scope = { field: "runId" as const, values: planIds.flatMap(id => links.get(id)?.id ?? []) };
+  const children = new Map(summaries ? [] : store.getMany("run", scope.values).map(child => [child.id, child]));
+  const items = summaries ? [] : store.all("item", scope);
+  const attempts = summaries ? [] : store.all("stage", scope);
+  const publications = summaries ? [] : store.all("publish", scope);
   const frozenById = new Map<string, (typeof frozen)[number]>();
   for (const plan of frozen) if (!frozenById.has(plan.id)) frozenById.set(plan.id, plan);
   const failuresByPlan = new Map<string, string>();
@@ -284,31 +291,21 @@ function planProgress(store: CenterStore, { task, run }: PublicationTaskList["ta
     const current = optionsById.get(planId);
     const title = frozenById.get(planId)?.title ?? current?.title ?? store.get("plan", planId)?.title ?? "不可用计划";
     const link = links.get(planId);
-    const child = link && store.get("run", link.id);
+    const child = link && children.get(link.id);
+    const summary = link && summaries?.get(link.id);
+    const childState = child ?? summary;
     const failure = failuresByPlan.get(planId);
     const result: PublicationPlanProgress = { planId, title, state: "pending", items: [] };
-    if (child) {
-      result.runId = child.id;
-      result.source = child.source;
+    if (link && childState) {
+      result.runId = childState.id;
+      result.source = childState.source;
       result.owned = link.owned;
-      result.updatedAt = child.updatedAt;
-      result.state = completedWithoutDownloads(child) ? "completed" : child.state;
-      result.reason = localPublicationPlatform(child.snapshot.workflow?.graph) === "migu" ? miguRunDetail(child) : child.reason;
-      result.items = (itemsByRun.get(child.id) ?? []).map(item => {
-        const stages = new Map<string, PublicationPlanStage>();
-        for (const { id, stage, state, reason, updatedAt, externalTaskId, result } of attemptsByItem.get(item.id) ?? [])
-          stages.set(stage, {
-            id, stage, state, reason, updatedAt, externalIdHint: maskExternalId(externalTaskId),
-            screenshotId: typeof result?.screenshotId === "string" ? result.screenshotId : undefined,
-            screenshotReason: typeof result?.screenshotReason === "string" ? result.screenshotReason : undefined,
-          });
-        for (const { id, platform, accountId, state, reason, updatedAt, externalId } of publicationsByItem.get(item.id) ?? [])
-          stages.set(`publish:${platform}:${accountId}`, {
-            id, stage: "publication", platform, state, reason, updatedAt, externalIdHint: maskExternalId(externalId),
-          });
-        const title = typeof item.material?.title === "string" ? item.material.title : child.snapshot.creationDraft?.title;
-        return { id: item.id, ordinal: item.ordinal, title, state: item.state, reason: item.reason, stages: [...stages.values()] };
-      });
+      result.updatedAt = childState.updatedAt;
+      const fanqieEmpty = child ? completedWithoutDownloads(child) : summary?.localPublication === "publish:fanqie" && fanqieEmptyResult(summary);
+      result.state = fanqieEmpty ? "completed" : childState.state;
+      const reason = childState.reason ?? undefined;
+      result.reason = child && localPublicationPlatform(child.snapshot.workflow?.graph) === "migu" ? miguRunDetail(child) :
+        summary?.localPublication === "publish:migu" ? summary.miguDetail || (reason && (miguErrors[reason] ?? reason)) : reason;
     } else if (link) {
       result.state = "failed";
       result.reason = "PUBLICATION_PLAN_RUN_MISSING";
@@ -325,6 +322,23 @@ function planProgress(store: CenterStore, { task, run }: PublicationTaskList["ta
       result.reason = "PUBLICATION_PLAN_UNAVAILABLE";
     } else if (run) {
       result.state = publicationRunActive(run.state) ? "queued" : "skipped";
+    }
+    if (child) {
+      result.items = (itemsByRun.get(child.id) ?? []).map(item => {
+        const stages = new Map<string, PublicationPlanStage>();
+        for (const { id, stage, state, reason, updatedAt, externalTaskId, result } of attemptsByItem.get(item.id) ?? [])
+          stages.set(stage, {
+            id, stage, state, reason, updatedAt, externalIdHint: maskExternalId(externalTaskId),
+            screenshotId: typeof result?.screenshotId === "string" ? result.screenshotId : undefined,
+            screenshotReason: typeof result?.screenshotReason === "string" ? result.screenshotReason : undefined,
+          });
+        for (const { id, platform, accountId, state, reason, updatedAt, externalId } of publicationsByItem.get(item.id) ?? [])
+          stages.set(`publish:${platform}:${accountId}`, {
+            id, stage: "publication", platform, state, reason, updatedAt, externalIdHint: maskExternalId(externalId),
+          });
+        const title = typeof item.material?.title === "string" ? item.material.title : child.snapshot.creationDraft?.title;
+        return { id: item.id, ordinal: item.ordinal, title, state: item.state, reason: item.reason, stages: [...stages.values()] };
+      });
     }
     if (failure) {
       result.state = "failed";
@@ -537,13 +551,27 @@ export function callPublicationTasks(s: Studio, method: string, input: unknown) 
     const { expandedTaskId } = PublicationTaskListSchema.parse(input ?? {});
     const options = plans(), tasks = service.list();
     const expanded = expandedTaskId && tasks.find(row => row.task.id === expandedTaskId);
-    if (expanded) expanded.planProgress = planProgress(store, expanded, options, s.root);
+    if (expanded) expanded.planProgress = planProgress(store, expanded, new Map(options.map(plan => [plan.id, plan])), s.root);
     return { tasks, plans: options } satisfies PublicationTaskList;
   }
   if (method === "publicationTasks.page") {
-    const page = service.listPage(PublicationTaskPageRequestSchema.parse(input ?? {}));
+    const revisionToken = s.snapshotRevision("task");
+    const request = PublicationTaskPageRequestSchema.parse(input ?? {});
+    const selectedRuns = request.includePlanProgress ? new Map<string, PublicationTaskRun>() : undefined;
+    const page = service.listPage(request, selectedRuns);
     const planIds = [...new Set(page.tasks.flatMap(row => row.task.steps[0].planIds))];
-    return { ...page, plans: plansByIds(planIds) };
+    const plans = plansByIds(planIds);
+    if (selectedRuns) {
+      const options = new Map(plans.map(plan => [plan.id, plan]));
+      const childIds = [...new Set(page.tasks.flatMap(row => row.run?.linked.map(link => link.id) ?? []))];
+      const summaries = new Map(s.repo.taskPlanRunSummaries(childIds).map(run => [run.id, run]));
+      for (const row of page.tasks) {
+        row.planProgress = planProgress(store, row, options, s.root, {
+          storedRun: row.run && selectedRuns.get(row.run.id), summaries,
+        });
+      }
+    }
+    return { ...page, plans, revisionToken } satisfies PublicationTaskPage;
   }
   if (method === "publicationTasks.plans") return plans();
   if (method === "publicationTasks.plansPage" || method === "publicationTasks.plansByIds") {
@@ -565,12 +593,13 @@ export function callPublicationTasks(s: Studio, method: string, input: unknown) 
     return { plans: markRepeated(options), page: result.page, total: result.total, pageSize } satisfies PublicationPlanPage;
   }
   if (method === "publicationTasks.progress") {
-    const { id } = PublicationTaskProgressSchema.parse(input ?? {});
+    const { id, planId } = PublicationTaskProgressSchema.parse(input ?? {});
     const entry = service.dashboardTask(id);
     const storedRun = entry.run ? store.repo.maybe("settings", publicationRunKey + entry.run.id)?.value as PublicationTaskRun | undefined : undefined;
     const planIds = storedRun?.snapshot.steps[0].planIds ??
       (entry.run?.plans.length ? entry.run.plans.map(plan => plan.id) : entry.task.steps[0].planIds);
-    return planProgress(store, entry, plansByIds(planIds), s.root, storedRun);
+    const options = plansByIds(planId ? [planId] : planIds);
+    return planProgress(store, entry, new Map(options.map(plan => [plan.id, plan])), s.root, { storedRun, onlyPlanId: planId });
   }
   if (method === "publicationTasks.history") return service.history(PublicationTaskIdSchema.parse(input).id);
   if (method === "publicationTasks.historyPage") return service.historyPage(PublicationTaskHistoryPageRequestSchema.parse(input));

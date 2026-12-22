@@ -56,6 +56,12 @@ const statusCompleted=Array.from({length:53},(_,index)=>{
 const failedStatusTask={...historyTaskB,title:'失败筛选专用任务'};
 const statusRows=()=>[w.ui.nextStatusRun?successorStatusRow:activeStatusRow,...statusCompleted,
  {task:failedStatusTask,run:{...run,id:'failed-filter-run',taskId:taskB,state:'failed'}}];
+const summaryPlans=planOptions.slice(0,10);
+const summaryTask: PublicationTask={...publicationTask,steps:[{kind:'plans',planIds:summaryPlans.map(plan=>plan.id)}]};
+const summaryProgress: PublicationPlanProgress[]=summaryPlans.map((plan,index)=>({
+ planId:plan.id,title:plan.title,runId:`summary-run-${index}`,source:'publication_task',owned:true,
+ state:index===0?'failed':'completed',items:[],
+}));
 w.ui.activeStatusTaskRunId=activeStatusRun.id;
 w.ui.activeStatusStartedAt=activeStatusRun.startedAt;
 w.ui.activeStatusPlanRunId=activeStatusRun.linked[0].id;
@@ -67,6 +73,11 @@ const onePage=<T,>(items: T[], input: {page?: number;pageSize?:number}, limit:nu
 };
 const call=async(method:string,input:any={})=>{
  if(method==='publicationTasks.page'){
+  if(w.ui.summaryFixture){
+   w.ui.calls.push({method,input});
+   return {tasks:[{task:summaryTask,run:{...run,state:'partial'},planProgress:summaryProgress}],
+    plans:summaryPlans,total:1,page:1,pageSize:50,revisionToken:'summary-revision'};
+  }
   if(w.ui.statusFixture){
    w.ui.calls.push({kind:'task-status',method,input});
    const query=(input.query??'').trim(),matching=statusRows().filter(row=>
@@ -82,6 +93,14 @@ const call=async(method:string,input:any={})=>{
   const tasks=w.ui.historyFixture?[{task:publicationTask,run:largeHistory[0]},{task:historyTaskB,run:largeHistory.at(-1)}]:
    [{task:w.ui.updatedTask??publicationTask,run}];
   return {tasks,plans:[plan],total:tasks.length,page:1,pageSize:50};
+ }
+ if(method==='publicationTasks.progress'&&w.ui.summaryFixture){
+  w.ui.calls.push({method,input});
+  const selected=summaryProgress.find(row=>row.planId===input.planId);
+  if(!selected)throw Error('UNEXPECTED_UNSCOPED_TASK_PROGRESS');
+  return new Promise(resolve=>w.ui.resolveSummaryStages=()=>resolve([{
+   ...selected, items:[{id:'fixture-item',ordinal:1,title:'单计划阶段记录',state:'failed',stages:[]}],
+  }]));
  }
  if(method==='publicationTasks.progress'&&w.ui.statusFixture){
   const selected=w.ui.nextStatusRun?successorStatusRow.run:activeStatusRun;

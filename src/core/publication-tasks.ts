@@ -177,9 +177,11 @@ export class PublicationTaskService {
     return false;
   }
 
-  private summarizeTask(task: PublicationTask, selected?: { row?: Row; busy: boolean }): PublicationTaskList["tasks"][number] {
+  private summarizeTask(task: PublicationTask, selected?: { row?: Row; busy: boolean },
+    selectedRuns?: Map<string, PublicationTaskRun>): PublicationTaskList["tasks"][number] {
     const run = selected?.row?.value as PublicationTaskRun | undefined;
     if (!run) return { task };
+    selectedRuns?.set(run.id, run);
     const { snapshot, logs, ...summary } = run;
     if (selected?.busy && !publicationRunActive(summary.state)) {
       summary.state = "waiting";
@@ -192,22 +194,23 @@ export class PublicationTaskService {
     return { task, run: summary };
   }
 
-  private dashboard(tasks: PublicationTask[]): PublicationTaskList["tasks"] {
+  private dashboard(tasks: PublicationTask[], selectedRuns?: Map<string, PublicationTaskRun>): PublicationTaskList["tasks"] {
     const selected = this.repo.publicationTaskDashboardRuns(tasks.map(task => task.id));
     const runsByTask = new Map(selected.map(entry => [entry.row.value.taskId, entry]));
-    return tasks.map(task => this.summarizeTask(task, runsByTask.get(task.id)));
+    return tasks.map(task => this.summarizeTask(task, runsByTask.get(task.id), selectedRuns));
   }
   list(): PublicationTaskList["tasks"] {
     return this.repo.db.transaction(() => this.dashboard(this.definitions().filter(task => !task.deleted)))();
   }
-  listPage(input: { query: string; status: string; page: number; pageSize: number }): Omit<PublicationTaskPage, "plans"> {
+  listPage(input: { query: string; status: string; page: number; pageSize: number },
+    selectedRuns?: Map<string, PublicationTaskRun>): Omit<PublicationTaskPage, "plans" | "revisionToken"> {
     const query = input.query.trim();
     const pageSize = Math.max(1, Math.min(100, Math.floor(input.pageSize)));
     let page = Math.max(1, Math.floor(input.page));
     return this.repo.db.transaction(() => {
       if (input.status) {
         const result = this.repo.publicationTaskDashboardStatusPage(query, input.status, page, pageSize);
-        return { tasks: result.entries.map(entry => this.summarizeTask(entry.task.value as PublicationTask, entry)),
+        return { tasks: result.entries.map(entry => this.summarizeTask(entry.task.value as PublicationTask, entry, selectedRuns)),
           total: result.total, page: result.page, pageSize };
       }
       let result = this.repo.publicationTaskDefinitionPage(query, (page - 1) * pageSize, pageSize);
@@ -217,7 +220,7 @@ export class PublicationTaskService {
         result = this.repo.publicationTaskDefinitionPage(query, (page - 1) * pageSize, pageSize);
       }
       const tasks = result.rows.map(row => row.value as PublicationTask);
-      return { tasks: this.dashboard(tasks), total: result.total, page, pageSize };
+      return { tasks: this.dashboard(tasks, selectedRuns), total: result.total, page, pageSize };
     })();
   }
   dashboardTask(id: string): PublicationTaskList["tasks"][number] {

@@ -21,11 +21,13 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
   interval?: number;
   keepErrorUntilSuccess?: boolean;
   revisionProbe?: () => Promise<string>;
+  revisionOf?: (value: T) => string | undefined;
 }) {
   const key = options?.key ?? load;
   const interval = options?.interval ?? 4000;
   const keepErrorUntilSuccess = options?.keepErrorUntilSuccess ?? false;
   const revisionProbe = options?.revisionProbe;
+  const revisionOf = options?.revisionOf;
   const [result, setResult] = useState<{ key: typeof key; value?: T; error?: unknown }>();
   const trigger = useRef<(() => Promise<void>) | undefined>(undefined);
   useEffect(() => {
@@ -102,7 +104,8 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
       const startedAt = performance.now();
       const readValue = async () => {
         let revision: string | undefined;
-        if (revisionProbe) {
+        // A list that includes its own revision can load directly and probe only on background refresh.
+        if (revisionProbe && (!revisionOf || demand.automatic)) {
           try { revision = await revisionProbe(); }
           catch { /* A failed probe must not hide a current list. */ }
           if (demand.settled || !mounted || (demand.automatic && !visible()))
@@ -115,7 +118,7 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
         demand.readStarted = scheduled.isRunning;
         const value = await scheduled.promise;
         if (current(demand.order)) {
-          cachedRevision = revision;
+          cachedRevision = revisionOf ? revisionOf(value) : revision;
           cachedValue = value;
           hasCachedValue = true;
         }
@@ -212,7 +215,7 @@ export function useCenterQuery<T>(load: (() => Promise<T>) | null, options?: {
         pending = undefined;
       }
     };
-  }, [key, load, interval, keepErrorUntilSuccess, revisionProbe]);
+  }, [key, load, interval, keepErrorUntilSuccess, revisionProbe, revisionOf]);
   const refresh = useCallback(() => trigger.current?.() ?? Promise.resolve(), []);
   const current = load && result?.key === key ? result : undefined;
   return { value: current?.value, error: current?.error, loading: !!load && current?.value === undefined && !current?.error, refresh };

@@ -1,9 +1,11 @@
-import React from "react";
+import React, { useCallback, useState } from "react";
 import type { PublicationPlanProgress, PublicationPlanStage } from "../../shared/publication-tasks";
 import { names, useStudio } from "../context";
 import { musicAssetProgressLabel, needsOutcomeCheck, noStageReason, planExecutionMessage, planStageLabels, planStageStatus, qishuiStudioProgressLabel,
   showsStageDiagnostics, textProviderCreditsRequired } from "../plan-execution-labels";
 import { AutomationStageScreenshot, automationStageFailure, failedAutomationStage, useAutomationRunFailures } from "./AutomationScreenshotButton";
+import { useCenterQuery } from "../use-center-query";
+import LoadingIndicator from "./LoadingIndicator";
 
 const planStates: Record<PublicationPlanProgress["state"], string> = {
   pending: "未执行", queued: "排队中", running: "执行中", waiting: "等待中", blocked: "待处理",
@@ -24,21 +26,30 @@ type ProgressProps = {
   formatIssue: (code: string) => string;
   openPlan?: (runId: string) => void;
   planAction?: (plan: PublicationPlanProgress) => React.ReactNode;
+  readPlanStages?: (planId: string, runId: string) => Promise<PublicationPlanProgress>;
+  revisionToken?: string;
 };
 
-export default function PublicationTaskProgress({ plans, formatIssue, openPlan, planAction }: ProgressProps) {
+export default function PublicationTaskProgress({ plans, formatIssue, openPlan, planAction, readPlanStages, revisionToken }: ProgressProps) {
   return <ol className="publication-task-plan-list">
     {plans.map(plan => <PublicationTaskPlanCard key={plan.planId} plan={plan} formatIssue={formatIssue} openPlan={openPlan}
-      action={planAction?.(plan)} />)}
+      action={planAction?.(plan)} readPlanStages={readPlanStages} revisionToken={revisionToken} />)}
   </ol>;
 }
 
-function PublicationTaskPlanCard({ plan, formatIssue, openPlan, action }: Omit<ProgressProps, "plans" | "planAction"> & {
+function PublicationTaskPlanCard({ plan: summary, formatIssue, openPlan, action, readPlanStages, revisionToken }: Omit<ProgressProps, "plans" | "planAction"> & {
   plan: PublicationPlanProgress; action?: React.ReactNode;
 }) {
   const { go } = useStudio();
+  const { planId, runId } = summary;
+  const [stagesOpen, setStagesOpen] = useState(false);
+  const load = useCallback(async () => readPlanStages && runId ? readPlanStages(planId, runId) : undefined, [readPlanStages, planId, runId]);
+  const stageQuery = useCenterQuery(stagesOpen && readPlanStages && runId ? load : null, {
+    key: `task-stage-details:${runId ?? ""}:${revisionToken ?? ""}`, interval: 0,
+  });
+  const plan = stageQuery.value ?? summary;
   const steps = plan.items.flatMap(item => item.stages);
-  const failures = useAutomationRunFailures(steps.some(failedAutomationStage) ? plan.runId : undefined, plan.updatedAt);
+  const failures = useAutomationRunFailures(stagesOpen && steps.some(failedAutomationStage) ? plan.runId : undefined, plan.updatedAt);
   const creditsStage = steps.find(step => step.reason === textProviderCreditsRequired);
   const creditsRequired = !!creditsStage || plan.reason === textProviderCreditsRequired ||
     plan.items.some(item => item.reason === textProviderCreditsRequired);
@@ -58,7 +69,7 @@ function PublicationTaskPlanCard({ plan, formatIssue, openPlan, action }: Omit<P
     stage && stageLabel(stage),
     (checkPlan ? stageStatus : assetProgress) || (showStageStatus && stageStatus) || issue || (missingPlanReason && noStageReason),
   ].filter(Boolean).join(" · ");
-  const { runId } = plan;
+  const hasStages = plan.items.length > 0 || !!(readPlanStages && runId);
   const sourceLabel = plan.source && runSources[plan.source];
   return <li>
     <article className="publication-plan-card" aria-label={plan.title} data-state={plan.state}>
@@ -79,10 +90,15 @@ function PublicationTaskPlanCard({ plan, formatIssue, openPlan, action }: Omit<P
         onClick={() => go("accounts", "models")}>
         核对文本 API 余额与配置
       </button>}
-      {(plan.items.length > 0 || runId && openPlan || action) && <div className="publication-plan-card-actions">
-        {plan.items.length > 0 && <details className="publication-plan-stages">
+      {(hasStages || runId && openPlan || action) && <div className="publication-plan-card-actions">
+        {hasStages && <details className="publication-plan-stages" onToggle={event => setStagesOpen(event.currentTarget.open)}>
           <summary>阶段明细</summary>
-          {plan.items.map(item => <div className="publication-plan-item" key={item.id}>
+          {stagesOpen && stageQuery.loading && <LoadingIndicator label="正在读取阶段明细…" />}
+          {stagesOpen && !!stageQuery.error && <p role="alert">
+            读取阶段明细失败 <button type="button" onClick={() => void stageQuery.refresh()}>重试</button>
+          </p>}
+          {stagesOpen && stageQuery.value && !plan.items.length && <p>暂无阶段记录</p>}
+          {stagesOpen && plan.items.map(item => <div className="publication-plan-item" key={item.id}>
             <div className="publication-plan-item-head">
               <strong>{item.title || `第 ${item.ordinal} 轮`}</strong>
               <span>{(item.state === "waiting" && qishuiStudioProgressLabel(item.reason)) ||
