@@ -88,6 +88,7 @@ import {externalReceiptBarrier,persistExternalReceiptBarrier,persistExternalRece
 import {installNativeDiagnostics} from './native-diagnostics';
 import {createAppUpdater} from './app-updater';
 import {canRelaunchUpdateInBackground, showDesktopWindowOnStartup, updateRelaunchArguments} from './app-update-relaunch';
+import {consumeLegacyUpdate} from './legacy-update-relaunch';
 import {createElectronDeltaFetcher, prepareAppUpdateDelta, watchNativeAppUpdate} from './app-update-delta';
 import type {AppUpdateStatus} from '../shared/app-update';
 import {cleanupExpiredDiagnostics} from './diagnostic-retention';
@@ -320,7 +321,6 @@ if(offlineAcceptance){
   contents.session.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*','ws://*/*','wss://*/*']},(_details,callback)=>{offlineNetworkBlocks++;callback({cancel:true});});
  });
 }
-if (require("electron-squirrel-startup")) app.quit();
 protocol.registerSchemesAsPrivileged([
   {scheme:'material-cover',privileges:{standard:true,secure:true,supportFetchAPI:true}},
   {
@@ -2387,6 +2387,8 @@ app
       return;
     }
     lease = await acquireWorkspaceLease(root);
+    const legacyUpdate = process.platform === "win32" && app.isPackaged && !browserOnly && !offlineAcceptance &&
+      consumeLegacyUpdate(process.execPath, process.argv.slice(1), root);
     if (process.platform === "win32" && app.isPackaged && !browserOnly && !offlineAcceptance &&
         mode === "production" && membershipAccess.required) {
       const handler = membershipInvitationHandler(root, app.getPath("appData"));
@@ -2486,7 +2488,14 @@ app
       const [, nativeWindow] = await Promise.all([coreReady, windowReady]);
       performanceTelemetry.record('main', {kind:'main-startup',name:'desktop-ready',durationMs:performance.now()-startupStartedAt});
       if(!offlineAcceptance){scheduleFanqiePreparedRetention();scheduleLocalAudioRetention();}
-      if (!performanceHeadless && showDesktopWindowOnStartup(process.argv, sessionRuntime.status().backgroundEnabled))
+      const backgroundEnabled = sessionRuntime.status().backgroundEnabled;
+      if (legacyUpdate && !backgroundEnabled) {
+        setTrayEnabled(true);
+        nativeWindow.once("show", () => {
+          if (!sessionRuntime.status().backgroundEnabled) setTrayEnabled(false);
+        });
+      }
+      if (!performanceHeadless && !legacyUpdate && showDesktopWindowOnStartup(process.argv, backgroundEnabled))
         nativeWindow.show();
     }
   })

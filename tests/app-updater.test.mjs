@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 import { buildSync } from "esbuild";
 import { canRelaunchUpdateInBackground, showDesktopWindowOnStartup, updateRelaunchArguments } from "../src/main/app-update-relaunch.ts";
+import { consumeLegacyUpdate, recordLegacyUpdate } from "../src/main/legacy-update-relaunch.ts";
 
 const project = path.resolve(import.meta.dirname, "..");
 const source = buildSync({
@@ -13,6 +16,50 @@ const source = buildSync({
 }).outputFiles[0].text;
 const load = compileFunction(source, ["module", "exports", "Date", "setTimeout", "clearTimeout"]);
 const checkLimit = 60_000, downloadLimit = 60 * 60_000;
+
+test("Squirrel lifecycle commands exit without loading the workbench", () => {
+  const entry = buildSync({
+    absWorkingDir: project, entryPoints: ["src/main/desktop-entry.ts"], write: false, platform: "node", format: "cjs",
+  }).outputFiles[0].text;
+  const start = compileFunction(entry, ["require"]);
+  for (const squirrelHandled of [true, false]) {
+    const modules = [];
+    start(name => {
+      modules.push(name);
+      if (name === "./legacy-update-relaunch") return { recordLegacyUpdate() {} };
+      return name === "electron-squirrel-startup" ? squirrelHandled : undefined;
+    });
+    assert.deepEqual(modules, squirrelHandled
+      ? ["./legacy-update-relaunch", "electron-squirrel-startup"]
+      : ["./legacy-update-relaunch", "electron-squirrel-startup", "./bootstrap"]);
+  }
+});
+
+test("the first preview.48 update relaunch can stay hidden with either background preference", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rainfall-legacy-update-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const oldApp = path.join(root, "app-0.12.0-preview48", "RainfallStudio.exe");
+  const newApp = path.join(root, "app-0.12.0-preview49", "RainfallStudio.exe");
+  const workspace = path.join(root, "Existing music");
+  for (const app of [oldApp, newApp]) fs.mkdirSync(path.dirname(app));
+  const hook = ["--squirrel-updated", "0.12.0-preview49"];
+  const args = ["--rainfall-data-root", workspace];
+  recordLegacyUpdate(newApp, hook);
+  assert.equal(consumeLegacyUpdate(newApp, args, workspace), false);
+  fs.writeFileSync(oldApp, "");
+  recordLegacyUpdate(newApp, ["--squirrel-install"]);
+  assert.equal(consumeLegacyUpdate(newApp, args, workspace), false);
+  for (const restart of [args, [...args, "--rainfall-background"]]) {
+    recordLegacyUpdate(newApp, hook);
+    assert.equal(consumeLegacyUpdate(newApp, restart, workspace), true);
+    assert.equal(consumeLegacyUpdate(newApp, restart, workspace), false);
+  }
+  for (const open of [[], [...args, "--rainfall-browser"], ["--rainfall-data-root", path.join(root, "Different library")]]) {
+    recordLegacyUpdate(newApp, hook);
+    assert.equal(consumeLegacyUpdate(newApp, open, workspace), false);
+    assert.equal(consumeLegacyUpdate(newApp, args, workspace), false);
+  }
+});
 
 test("automatic install waits for a workbench running in the background", () => {
   const window = (visible, minimized = false) => ({ isVisible: () => visible, isMinimized: () => minimized });

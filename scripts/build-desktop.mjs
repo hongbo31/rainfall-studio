@@ -48,7 +48,7 @@ for (const [name, source] of Object.entries({
   await fs.copyFile(path.join(projectRoot, source), path.join(output, name));
 }
 for (const [name, entry] of Object.entries({
-  main: "src/main/bootstrap.ts",
+  main: "src/main/desktop-entry.ts",
   preload: "src/preload/index.ts",
   core: "src/core/index.ts",
   'dot-inbox-host': "src/core/inbox/headless-host.ts",
