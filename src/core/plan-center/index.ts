@@ -21,7 +21,7 @@ import {workflowBrowserMusic} from '../../shared/plan-workflow-fields';
 import {readSunoBrowserReceipt} from '../../shared/plan-pule';
 import {structuredLyricsFormat,sunoWavIdentityMissing} from '../../shared/pule-browser';
 import {readWorkflowPublication} from '../plan-workflow-publication';
-import {canRetryQishuiAiRelease,qishuiAiOriginalReleaseRetry,qishuiCanvasRetryReasons,qishuiGenerationRetryableRejection,qishuiGenerationRetryableTimeout} from '../../shared/qishui';
+import {canRetryQishuiAiRelease,qishuiAiOriginalReleaseRetry,qishuiAiExportReview,qishuiAiExportResume,qishuiCanvasRetryReasons,qishuiGenerationRetryableRejection,qishuiGenerationRetryableTimeout} from '../../shared/qishui';
 import {readQishuiStudioRun} from '../qishui-studio';
 import { MembershipPolicyError, membershipPolicyFailure, workflowNodePlatformKey, type MembershipPolicyFailure, type MembershipPolicySnapshot } from "../../shared/membership-policy";
 import { planPolicyPlatformKeys } from "../plan-membership-policy";
@@ -837,6 +837,20 @@ export class PlanCenterService {
     return this.repo.transaction(()=>{
       const attempt=this.store.get('stage',p.attemptId);if(!attempt)throw Error('NOT_FOUND');
       if(attempt.state==='succeeded')return attempt;
+      const resumeExport=attempt.stage==='music_submit'&&attempt.state==='unknown'&&attempt.reason===qishuiAiExportReview;
+      if(resumeExport){
+        const run=this.store.get('run',attempt.runId),accountId=run?.snapshot.workflow?.accountId;
+        if(!run||run.stopRequested||run.state!=='blocked'||!isQishuiStudioWorkflow(run.snapshot.workflow?.graph)||
+          !accountId||!attempt.externalTaskId||this.next({runId:run.id,itemId:attempt.itemId})?.attemptId!==attempt.id)
+          throw Error(qishuiAiExportReview);
+        const denied=this.policyFailure(run.snapshot,run.source);if(denied)throw new MembershipPolicyError(denied);
+        const original=readQishuiStudioRun(this.repo,accountId,attempt.externalTaskId);
+        if(!original?.exportCanResume||!original.conversationUrl)throw Error(qishuiAiExportReview);
+        const resumed=this.store.put('stage',{...attempt,state:'waiting',reason:qishuiAiExportResume,updatedAt:this.now()});
+        this.store.put('run',{...run,state:'running',reason:undefined,updatedAt:this.now()});
+        this.refresh(run.id);
+        return resumed;
+      }
       if(attempt.state!=='failed')throw Error('RECONCILE_REQUIRED');
       const run=this.store.get('run',attempt.runId)!,item=this.store.get('item',attempt.itemId)!;
       if(run.stopRequested)throw Error('STOP_REQUESTED');
@@ -1066,7 +1080,7 @@ export class PlanCenterService {
         :{state:next.state,reason:next.reason};
       // Preserve the failed song's receipt. Restart reconciliation still gets a chance to recover a saved result.
       if(qishuiStudio&&attempt&&(['failed','not_found'].includes(attempt.state)||
-        attempt.state==='unknown'&&attempt.reason!=='RESTART_RECONCILE_REQUIRED'))qishuiFailure=attempt;
+        attempt.state==='unknown'&&attempt.reason!=='RESTART_RECONCILE_REQUIRED'&&attempt.reason!==qishuiAiExportReview))qishuiFailure=attempt;
       else if(next.stage==='music_assets'&&gate.state==='failed'&&gate.reason===sunoWavIdentityMissing) missingSunoWav=true;
       else if(['blocked','failed','not_found','unknown'].includes(gate.state)) {blocked=true;blockedReason??=gate.reason;}
       else if(['ready','running','waiting'].includes(gate.state)) hasOtherWork=true;

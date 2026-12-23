@@ -168,6 +168,23 @@ test('expanding a task shows ten real states and fetches stages only for the ope
  }
  assert.deepEqual(network,[]);
 });
+test('task center shows the two export states and resumes the original export attempt in both views',async t=>{
+ for(const kind of ['center','center-browser']){
+  const {page,network}=await fixture(t);
+  await page.evaluate(value=>{window.ui.summaryFixture=true;window.ui.exportReview=true;window.ui.setKind(value);},kind);
+  await page.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const card=page.locator('.publication-plan-card[data-state=blocked]');
+  await card.getByText(/已生成，导出待核对/).waitFor();
+  await card.getByText('阶段明细',{exact:true}).click();
+  await card.getByText('A 版 已下载 · B 版 待导出',{exact:true}).waitFor();
+  await card.getByRole('button',{name:'从原任务补导',exact:true}).click();
+  await card.getByText('A 版 已下载 · B 版 导出回执待核对',{exact:true}).waitFor();
+  assert.equal(await card.getByRole('button',{name:'从原任务补导',exact:true}).count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(row=>row.method==='planCenter.retry')),
+   [{method:'planCenter.retry',input:{attemptId:'original-export-attempt'}}]);
+  assert.deepEqual(network,[]);
+ }
+});
 test('task status expansion refetches progress when the selected execution changes and ignores its old response',async t=>{
  const {page,network}=await fixture(t);
  page.setDefaultTimeout(3500);

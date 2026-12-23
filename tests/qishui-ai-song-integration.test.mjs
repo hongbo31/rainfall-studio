@@ -3,14 +3,17 @@ import test from "node:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
-const { outputFiles } = await build({ stdin: { contents: 'export { QishuiStudio } from "./src/main/qishui-studio";',
-  resolveDir: process.cwd() }, bundle: true, write: false, platform: "node", format: "esm" });
-const { QishuiStudio } = await import("data:text/javascript;base64," +
-  Buffer.from(outputFiles[0].contents).toString("base64"));
+const { outputFiles } = await build({ stdin: { contents: 'export { QishuiStudio } from "./src/main/qishui-studio"; export { readQishuiStudioRun, recordQishuiStudioCheckpoint } from "./src/core/qishui-studio";',
+  resolveDir: process.cwd() }, bundle: true, write: false, platform: "node", format: "cjs", packages: "external" });
+const fixtureModule = { exports: {} };
+new Function("require", "module", "exports", "__dirname", outputFiles[0].text)(
+  createRequire(import.meta.url), fixtureModule, fixtureModule.exports, import.meta.dirname);
+const { QishuiStudio, readQishuiStudioRun, recordQishuiStudioCheckpoint } = fixtureModule.exports;
 
 const fixtureConversationPath = "/studio/agent?enter_from=astra_home_page_new&session_id=fixture-session";
 const fixtureConversationUrl = "https://music.douyin.com" + fixtureConversationPath;
@@ -65,6 +68,9 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
     document.querySelector('[aria-label="发送"]').onclick = () => {
       document.body.dataset.sends = String(Number(document.body.dataset.sends || 0) + 1);
       history.replaceState({}, '', '/studio/agent?session_id=fixture-session');
+      showFixturePair();
+    };
+    function showFixturePair() {
       const row = document.createElement('div');
       row.className = 'assistantMessageRow-test';
       row.dataset.agentMessageId = 'generated-pair';
@@ -191,6 +197,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
               '<button>确认导出</button>';
             dialog.querySelector('button:last-child').onclick = () => {
               const title = dialog.querySelector('input').value;
+              window.fixtureExportConfirmed?.(title);
               dialog.remove();
               const result = document.createElement('div');
               result.setAttribute('role', 'dialog');
@@ -200,6 +207,8 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
               result.querySelector('.songTitle-test').textContent = title;
               result.querySelectorAll('button')[0].onclick = () => {
                 result.remove();
+                if (index === 0 && window.fixtureFailSecond)
+                  row.querySelectorAll('.assetTitle-test')[1].textContent = '不匹配的候选';
                 if (!list || index !== 0) return;
                 const floating = document.createElement('section');
                 floating.dataset.testid = 'editor-floating-window';
@@ -383,6 +392,7 @@ for (const stopFirst of [false, true]) test(`同账号 AI 写歌并行隔离${st
 
 for (const [scenario, title] of [
   ["download", "AI 写歌非汽水目标在第一首下载后向上找回本轮第二首并归档两首"],
+  ["download-resume", "番茄妙响 A 已下载 B 失败后重开原任务只补 B，两版齐后归档"],
   ["link", "AI 写歌汽水目标完成两首后返回对话地址，不进入编辑器"],
   ["plan", "AI 写歌计划将当前对话地址写入 conversation-ready 检查点"],
   ["publish", "AI 写歌以妙响润色后的歌名和歌词在所选发布账号完成模拟发行"],
@@ -398,6 +408,8 @@ for (const [scenario, title] of [
   const pageErrors = [];
   page.on("pageerror", error => { pageErrors.push(error.message); });
   const archived = [];
+  const exportConfirms = [];
+  const resumeDownload = scenario === "download-resume";
   const deleted = [];
   const checkpoints = [];
   const releasePageRequests = [];
@@ -418,7 +430,7 @@ for (const [scenario, title] of [
   await page.exposeFunction("restoredFixtureHistory", () => { historyRestored++; });
   await context.exposeFunction("deletedProject", id => {
     deleted.push(id);
-    if (scenario === "download") {
+    if (scenario === "download" || resumeDownload) {
       assert.equal(archived.length, 2);
       assert.equal(checkpoints.at(-1).phase, "exported");
     } else {
@@ -429,6 +441,7 @@ for (const [scenario, title] of [
   let sends = 0;
   let sentPrompt;
   await page.exposeFunction("sentGeneration", prompt => { sends++; sentPrompt = prompt; });
+  await context.exposeFunction("fixtureExportConfirmed", title => { exportConfirms.push(title); });
   await context.route("https://music.douyin.com/**", route => {
     const pathname = new URL(route.request().url()).pathname;
     if (pathname.startsWith("/console/")) releasePageRequests.push(pathname);
@@ -447,6 +460,12 @@ for (const [scenario, title] of [
     if (scenario === "download" && pathname === "/studio")
       body = body.replace("<script>", "<script>window.virtualizedConversation = true;")
         .replace("<button>发行全曲</button>", "<button disabled>发行全曲</button>");
+    if (resumeDownload && pathname === "/studio")
+      body = body.replace("<script>", "<script>window.fixtureFailSecond=true;");
+    if (resumeDownload && pathname === "/studio/agent") {
+      conversationReopens++;
+      body = body.replace("document.querySelector('[aria-label=发送]').click()", "showFixturePair()");
+    }
     if (scenario === "instrumental" && pathname === "/studio/agent") {
       body = body.replace("'generated-pair'", "'reopened-reply'")
         .replace('role="button" aria-label="生成甲"', 'role="button"')
@@ -476,21 +495,33 @@ for (const [scenario, title] of [
   creationMode: "inspiration", inspiration: "", style: "", lyrics: "", titleA: "发布甲", titleB: "发布乙",
   exportMode: "mixing-mastering", masteringStyle: "standard",
   publication: scenario === "download" ? { platform: "migu", accountId, templateId: "33333333-3333-4333-8333-333333333333" }
+    : resumeDownload ? { platform: "fanqie", accountId, artistId: "33333333-3333-4333-8333-333333333333" }
     : { platform: "qishui" } };
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "rainfall-qishui-export-test-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const closedPlanIds = [];
-  const studio = new QishuiStudio(root, async checkpoint => { checkpoints.push(checkpoint); },
+  const persisted = new Map();
+  const repo = {
+    transaction: action => action(),
+    maybe: (table, id) => table === "accounts" ? { id, provider: "miaoxiang" } : persisted.get(id),
+    save: (_table, row) => persisted.set(row.id, structuredClone(row)),
+  };
+  const record = async checkpoint => {
+    if (resumeDownload) recordQishuiStudioCheckpoint(repo, checkpoint);
+    checkpoints.push(structuredClone(checkpoint));
+  };
+  let studio = new QishuiStudio(root, record,
     async () => scenario === "publish" ? ["old"] : [], undefined, async (_accountId, _context, runId) => {
       closedPlanIds.push({ runId, pageClosed: page.isClosed(), phase: checkpoints.at(-1).phase });
     });
   const plan = scenario === "plan" || instrumental || liveRelease ? { runId: "fixture-plan", check: async () => {},
     ...(liveRelease ? { releaseSource: { field: "conversationUrl" } } : {}) } : undefined;
-  studio.start(input, settings, () => {}, async () => page, plan, undefined, undefined,
-    async (file, variant, title, lyrics) => {
-      assert.ok((await fs.stat(file)).size > 0);
-      archived.push({ variant, title, lyrics });
-    });
+  const archive = async (file, variant, title, lyrics) => {
+    assert.ok((await fs.stat(file)).size > 0);
+    if (resumeDownload) assert.deepEqual(exportConfirms, ["发布甲", "发布乙"]);
+    archived.push({ variant, title, lyrics });
+  };
+  studio.start(input, settings, () => {}, async () => page, plan, undefined, undefined, archive);
   let status;
   // The download path processes two editors, each with the production post-split wait, before checking cleanup.
   const deadline = Date.now() + (scenario === "download" ? 100_000 : 60_000);
@@ -499,6 +530,32 @@ for (const [scenario, title] of [
     if (status?.state === "completed" || status?.state === "failed" || status?.state === "unknown") break;
     await new Promise(resolve => setTimeout(resolve, 100));
   } while (Date.now() < deadline);
+  if (resumeDownload) {
+    assert.equal(status?.reason, "QISHUI_AI_EXPORT_REVIEW_REQUIRED", JSON.stringify(status));
+    const saved = readQishuiStudioRun(repo, accountId, requestId);
+    assert.deepEqual(saved?.exportProgress, ["downloaded", "missing"]);
+    assert.equal(saved?.exportCanResume, true);
+    assert.deepEqual(archived, []);
+    assert.deepEqual(exportConfirms, ["发布甲"]);
+    await page.close();
+    const resumedPage = await context.newPage();
+    // A fresh studio instance verifies recovery using the original durable checkpoint and files.
+    studio = new QishuiStudio(root, record);
+    studio.start(input, settings, () => {}, async () => resumedPage, undefined, undefined, undefined, archive, saved);
+    const resumeDeadline = Date.now() + 60_000;
+    while (studio.status(accountId)?.state === "running" && Date.now() < resumeDeadline)
+      await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(studio.status(accountId)?.state, "completed", JSON.stringify(studio.status(accountId)));
+    assert.deepEqual(archived.map(item => [item.variant, item.title, item.lyrics]),
+      [["A", "发布甲", "甲歌独立歌词"], ["B", "发布乙", "乙歌独立歌词"]]);
+    assert.equal(sends, 1);
+    assert.deepEqual(exportConfirms, ["发布甲", "发布乙"]);
+    assert.equal(conversationReopens, 1);
+    assert.deepEqual(releasePageRequests, []);
+    assert.equal(checkpoints.filter(checkpoint => checkpoint.phase === "generating").length, 1);
+    assert.equal(checkpoints.at(-1).phase, "exported");
+    return;
+  }
   assert.equal(status?.state, "completed", JSON.stringify({ status, pageErrors,
     body: !page.isClosed() && await page.locator("body").innerText() }));
   assert.equal(sends, 1);
@@ -540,7 +597,7 @@ for (const [scenario, title] of [
         return publisherPage;
       }, plan);
     assert.equal(release.step, "opening-release");
-    const deadline = Date.now() + 15_000;
+    const deadline = Date.now() + (liveRelease ? 35_000 : 15_000);
     let pending;
     while (Date.now() < deadline) {
       pending = studio.status(accountId);

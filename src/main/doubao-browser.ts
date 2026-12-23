@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { recoverPlatformLogin } from "./platform-login-recovery";
 import type { ElementHandle, Locator, Page } from "playwright-core";
 import type { DoubaoLyricOptions } from "../shared/doubao-lyrics";
 import { platformPageUrls } from "../shared/platform-directory";
@@ -36,10 +37,24 @@ async function challenge(page: Page) {
 }
 
 function clickDoubao(page: Page, control: Locator | ElementHandle, signal: AbortSignal, timeout: number) {
-  return clickBrowserControl(page, control, { timeout, guard: async () => {
+  const guard = async () => {
     signal.throwIfAborted();
     official(page);
     if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
+  };
+  const promotion = page.getByRole("dialog").filter({ visible: true })
+    .filter({ has: page.getByText(/^下载电脑版\s*新用户领\s*30\s*天订阅权益$/u) })
+    .filter({ has: page.getByRole("button", { name: "立即下载", exact: true }) });
+  const close = promotion.getByRole("button", { name: "关闭", exact: true }).filter({ visible: true });
+  let dismissed = false;
+  return clickBrowserControl(page, control, { timeout, guard: async () => {
+    await guard();
+    if (dismissed || await promotion.count() !== 1 || await close.count() !== 1) return;
+    dismissed = true;
+    const closeTimeout = Math.min(timeout, 2000);
+    await traceBrowserOperation("click", "doubao-dismiss-desktop-promotion", "promotion-close", closeTimeout,
+      () => clickBrowserControl(page, close, { timeout: closeTimeout, guard }));
+    await promotion.waitFor({ state: "hidden", timeout: closeTimeout });
   }, searchWithin: page.locator("main:visible") });
 }
 
@@ -201,15 +216,21 @@ async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing:
   } finally { await submit.dispose().catch(() => undefined); }
   return traceBrowserOperation("wait", "doubao-wait-reply", "assistant-message", timing.replyMs, async () => {
   let previous = "", stableSince = 0, observedGeneration = false;
+  let conversation: string | undefined;
   const deadline = Date.now() + timing.replyMs;
   while (Date.now() < deadline) {
     signal.throwIfAborted();
     official(page);
     if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
-    if (await page.locator(guest).filter({ visible: true }).count()) throw Error("DOUBAO_LOGIN_REQUIRED");
+    if (await page.locator(guest).filter({ visible: true }).count()) {
+      if (!conversation) throw Error("DOUBAO_LOGIN_REQUIRED");
+      await recoverPlatformLogin(page, { code: "DOUBAO_LOGIN_REQUIRED", guard: () => signal.throwIfAborted(),
+        returnUrl: conversation, authenticated: async candidate => await doubaoLoginState(candidate) === "valid" });
+    }
     const reply = await page.evaluate(inspectTurn, { prompt, s: selectors, before });
     if (reply.interrupted) throw Error("DOUBAO_REPLY_INTERRUPTED");
     if (reply.matched && reply.busy) observedGeneration = true;
+    if (reply.matched && /^\/chat\/[^/]+\/?$/u.test(new URL(page.url()).pathname)) conversation = page.url();
     const finished = !reply.busy && (reply.complete || observedGeneration && await page.locator(send).first().isVisible());
     if (finished && reply.text.trim()) {
       if (previous !== reply.text) { previous = reply.text; stableSince = Date.now(); }
@@ -232,7 +253,11 @@ export async function prepareDoubaoChat(page: Page, mode: Mode, signal: AbortSig
     if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
     const auth = await doubaoLoginState(page);
     if (auth === "valid") break;
-    if (auth === "expired") throw Error("DOUBAO_LOGIN_REQUIRED");
+    if (auth === "expired") {
+      await recoverPlatformLogin(page, { code: "DOUBAO_LOGIN_REQUIRED", guard: () => signal.throwIfAborted(),
+        returnUrl: platformPageUrls.doubao_web, authenticated: async candidate => await doubaoLoginState(candidate) === "valid" });
+      break;
+    }
     if (Date.now() >= deadline) throw Error("DOUBAO_SESSION_UNKNOWN");
     await delay(timing.pollMs, undefined, { signal });
   }

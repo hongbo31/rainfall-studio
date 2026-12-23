@@ -1749,7 +1749,7 @@ test("AI 写歌导出后保存临时音频，供其他平台归档", async t => 
   await fs.rm(result.file, { force: true });
 });
 
-test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对应歌词", { timeout: 30_000 }, async t => {
+test("非汽水 AI 写歌回到对话底部找回第二张卡片，经受遮挡的编辑器按钮导出", { timeout: 40_000 }, async t => {
   const page = await setup(t);
   await installExportFixture(page);
   await page.evaluate(() => {
@@ -1761,6 +1761,16 @@ test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对�
     };
     document.body.append(previous);
     const row = document.querySelector('[data-agent-message-id="export-message"]');
+    const chat = document.createElement("section");
+    chat.className = "chatPanel-test";
+    chat.innerHTML = '<div data-testid="agent-message-list"><p>长提示词</p></div><button>回到底部</button>';
+    chat.querySelector("button").onclick = () => {
+      document.body.dataset.returnedToBottom = String(Number(document.body.dataset.returnedToBottom || 0) + 1);
+      chat.querySelector("button").remove();
+      setTimeout(() => chat.querySelector('[data-testid="agent-message-list"]').append(row), 250);
+    };
+    row.remove();
+    document.body.append(chat);
     [...row.querySelectorAll('[class*="songCompletedCard-"]')].forEach((card, index) => {
       const title = document.createElement("div");
       title.className = "assetTitle-test";
@@ -1773,7 +1783,7 @@ test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对�
           <div class="songTitle-test"></div>
           <section class="detailLyricsSection-test"><div class="lyricsPreview-test"></div></section></div>
           <div data-testid="agent-song-workspace-footer">
-            <button>编辑器</button><button>发行全曲</button></div>
+            <button style="position:fixed;right:36px;top:180px;width:180px;height:44px;border:14px solid transparent">编辑器</button><button>发行全曲</button></div>
           <button aria-label="收起面板">收起</button>`;
         detail.querySelector('.songTitle-test').textContent = card.getAttribute("aria-label");
         setTimeout(() => { detail.querySelector('.lyricsPreview-test').textContent = `第${index + 1}首的歌词`; }, 1200);
@@ -1781,10 +1791,21 @@ test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对�
         detail.querySelector('[data-testid="agent-song-workspace-footer"] button').onclick = event => {
           document.body.dataset.detailEditorClicked = String(event.isTrusted);
           detail.remove();
+          document.querySelectorAll(".editor-hit-test-cover").forEach(cover => cover.remove());
           row.querySelector('button[aria-label="更多操作"]').click();
           document.querySelector('[role="menuitem"]').click();
         };
         document.body.append(detail);
+        const editor = detail.querySelector('[data-testid="agent-song-workspace-footer"] button');
+        const { x, y, width, height } = editor.getBoundingClientRect();
+        const center = x + width / 2;
+        for (const [left, right] of [[x, center - 5], [center + 5, x + width]]) {
+          const blocker = document.createElement("div");
+          blocker.className = "editor-hit-test-cover";
+          blocker.style.cssText = `position:fixed;z-index:5;left:${left}px;top:${y}px;width:${right-left}px;height:${height}px`;
+          blocker.onclick = () => { document.body.dataset.wrongEditorClick = "true"; };
+          document.body.append(blocker);
+        }
         const footerBounds = detail.querySelector('[data-testid="agent-song-workspace-footer"]').getBoundingClientRect();
         const reminder = document.createElement("div");
         reminder.className = "floating-feedback";
@@ -1805,8 +1826,9 @@ test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对�
   assert.equal(result.lyrics, "第2首的歌词");
   assert.equal(await fs.readFile(result.file, "utf8"), "fixture audio");
   assert.deepEqual(await page.evaluate(() => [document.body.dataset.openedOrdinal,
-    document.body.dataset.detailEditorClicked, document.body.dataset.previousDetailCollapsed, document.body.dataset.bookmarkDismissed]),
-  ["1", "true", "true", "true"]);
+    document.body.dataset.detailEditorClicked, document.body.dataset.previousDetailCollapsed, document.body.dataset.bookmarkDismissed,
+    document.body.dataset.returnedToBottom, document.body.dataset.wrongEditorClick, document.body.dataset.sent]),
+  ["1", "true", "true", "true", "1", undefined, undefined]);
   await fs.rm(result.file, { force: true });
 });
 

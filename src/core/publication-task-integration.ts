@@ -10,7 +10,7 @@ import {
 import { readSunoBrowserReceipt } from "../shared/plan-pule";
 import { workflowBrowserMusic } from "../shared/plan-workflow-fields";
 import { isQishuiStudioWorkflow, localPublicationPlatform, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
-import { qishuiStudioStepLabels } from "../shared/qishui";
+import { QishuiAiExportProgressSchema, qishuiAiExportReview, qishuiStudioStepLabels } from "../shared/qishui";
 import { miguErrors } from "../shared/migu";
 import { diagnosticRetentionMs, diagnosticRetentionSweepMs } from "../shared/diagnostic-retention";
 import { fanqieDownloadIssues } from "../shared/fanqie-downloads";
@@ -331,6 +331,9 @@ function planProgress(store: CenterStore, { task, run }: PublicationTaskList["ta
             id, stage, state, reason, updatedAt, externalIdHint: maskExternalId(externalTaskId),
             screenshotId: typeof result?.screenshotId === "string" ? result.screenshotId : undefined,
             screenshotReason: typeof result?.screenshotReason === "string" ? result.screenshotReason : undefined,
+            exportProgress: QishuiAiExportProgressSchema.safeParse(result?.exportProgress).data,
+            exportCanResume: typeof result?.exportCanResume === "boolean" ? result.exportCanResume : undefined,
+            exportIssue: typeof result?.exportIssue === "string" ? result.exportIssue : undefined,
           });
         for (const { id, platform, accountId, state, reason, updatedAt, externalId } of publicationsByItem.get(item.id) ?? [])
           stages.set(`publish:${platform}:${accountId}`, {
@@ -453,6 +456,8 @@ function taskService(s: Studio) {
         }
       }
       const activities = includeActivities ? planActivities(store, run, items) : undefined;
+      if (qishuiStudio && run.state === "blocked" && run.reason === qishuiAiExportReview)
+        return { state: "action_required", detail: "已生成，导出待核对", activities };
       if (local) {
         const detail = local === "migu" ? miguRunDetail(run) : run.reason && (fanqieDownloadIssues[run.reason] ?? run.reason);
         return {

@@ -362,7 +362,8 @@ async function waitForPointer(page: Page, locator: Locator, guard: Guard, code: 
   }, readyTimeout, code);
 }
 
-async function setSwitch(control: Locator, checked: boolean, guard: Guard, code: string, target = control) {
+async function setSwitch(control: Locator, checked: boolean, guard: Guard, code: string,
+  activate = () => click(control, guard, code)) {
   const readChecked = async () => {
     const count = await control.count();
     if (count > 1) throw Error(code);
@@ -370,7 +371,7 @@ async function setSwitch(control: Locator, checked: boolean, guard: Guard, code:
       return control.isChecked({ timeout: readyTimeout });
   };
   if (await waitFor(guard, readChecked, readyTimeout, code) === checked) return;
-  await click(target, guard, code);
+  await activate();
   await waitFor(guard, async () => await readChecked() === checked ? true : undefined, readyTimeout, code);
 }
 
@@ -504,15 +505,42 @@ async function configureQishuiCreation(page: Page, input: QishuiStudioInput, set
   await stableCreationRead(guard, modeReady, modeUnavailable);
   const pure = settings.songType === "instrumental";
   const pureToggle = page.getByTestId("pure-music-switch-toggle").filter({ visible: true });
-  const pureState = pureToggle.getByRole("switch", { includeHidden: true });
+  const pureKnob = pureToggle.locator('.semi-switch-knob, :scope > div[aria-hidden="true"]').filter({ visible: true });
+  const track = page.locator(".semi-switch").filter({ visible: true });
+  const pureTrack = pureToggle.and(track).or(pureToggle.locator(track));
+  const switchRole = page.getByRole("switch", { includeHidden: true });
+  const pureState = pureToggle.and(switchRole).or(pureToggle.locator(switchRole));
   const pureMusicUnavailable = "QISHUI_STUDIO_PURE_MUSIC_UNVERIFIED";
   const pureMatches = async () => await pureState.count() === 1 && await pureState.isChecked({ timeout: 2_000 }) === pure;
   const controls = [{ code: modeUnavailable, matches: modeReady }];
   const fields: CreationField[] = [];
+  const activatePureMusic = async () => {
+    const pointerUnavailable = "QISHUI_PURE_MUSIC_POINTER_UNAVAILABLE";
+    const targets = [
+      ["pure-music-knob", pureKnob],
+      ["pure-music-track", pureTrack],
+      ["pure-music-switch", pureState.filter({ visible: true })],
+    ] as const;
+    await waitFor(guard, async () => {
+      if (await pureToggle.count() !== 1 || await pureState.count() !== 1 || !await pureState.isEnabled()) return;
+      for (const [target, locator] of targets) {
+        if (await pureMatches()) return true;
+        if (await locator.count() !== 1) continue;
+        try {
+          // A decorative knob may not receive pointer events. Try only parts of the same switch.
+          await clickBrowserControl(page, locator, { timeout: 450, guard, code: pointerUnavailable });
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== pointerUnavailable) throw error;
+          continue;
+        }
+        await recordBrowserStep("click", "ok", "pure-music-switch", { target });
+        return true;
+      }
+    }, readyTimeout, pureMusicUnavailable);
+  };
   const setPureMusic = async () => {
     await ready(pureToggle, guard, pureMusicUnavailable);
-    const semiSwitch = pureToggle.and(page.locator(".semi-switch"));
-    await setSwitch(pureState, pure, guard, pureMusicUnavailable, await semiSwitch.count() === 1 ? semiSwitch : pureState);
+    await setSwitch(pureState, pure, guard, pureMusicUnavailable, activatePureMusic);
     await stableCreationRead(guard, pureMatches, pureMusicUnavailable);
   };
 

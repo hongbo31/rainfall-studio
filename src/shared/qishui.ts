@@ -13,6 +13,8 @@ export const qishuiAiVideoModels = ["modelName-aATc2D", "Seedance 2.0 Pro", "See
 export const qishuiAiStudioUrl = qishuiOrigin + "/studio";
 export const qishuiAiReleaseIdentityFailure = "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED";
 export const qishuiAiOriginalReleaseRetry = "QISHUI_AI_ORIGINAL_RELEASE_RETRY";
+export const qishuiAiExportReview = "QISHUI_AI_EXPORT_REVIEW_REQUIRED";
+export const qishuiAiExportResume = "QISHUI_AI_EXPORT_RESUME";
 export const qishuiStudioProgressPrefix = "QISHUI_STUDIO_PROGRESS:";
 export function canRetryQishuiAiRelease(reason: string | undefined, step: unknown) {
   if (step === "opening-release")
@@ -223,7 +225,33 @@ export type QishuiStudioRun = {
   alternateTitle?: string;
   aiCandidateDurations?: readonly [string, string];
   releaseCanResume?: boolean;
+  aiExport?: QishuiAiExport;
+  exportProgress?: z.infer<typeof QishuiAiExportProgressSchema>;
+  exportCanResume?: boolean;
+  exportIssue?: string;
 };
+export const QishuiAiExportStateSchema = z.enum(["missing", "requested", "downloaded", "archiving", "archived"]);
+export const QishuiAiExportProgressSchema = z.tuple([QishuiAiExportStateSchema, QishuiAiExportStateSchema]);
+const exportCandidate = z.strictObject({
+  messageId: z.string().min(1).max(300), ordinal: z.union([z.literal(0), z.literal(1)]),
+  title: z.string().min(1).max(200), duration: z.string().max(24).optional(),
+  lyricsMessageId: z.string().max(300).optional(),
+});
+const exportArtifact = z.strictObject({
+  token: z.uuid(), extension: z.enum(["mp3", "wav", "m4a", "flac", "aac", "ogg"]),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/u), lyrics: z.string().trim().min(1).max(qishuiReleaseLyricsLimit),
+});
+const exportVersion = z.strictObject({
+  candidate: exportCandidate, title: z.string().trim().min(1).max(200),
+  state: QishuiAiExportStateSchema, artifact: exportArtifact.optional(),
+}).refine(value => Boolean(value.artifact) === ["downloaded", "archiving", "archived"].includes(value.state));
+export const QishuiAiExportSchema = z.tuple([exportVersion, exportVersion]).refine(([a, b]) =>
+  a.candidate.ordinal === 0 && b.candidate.ordinal === 1 && a.candidate.messageId === b.candidate.messageId &&
+  (![a, b].some(entry => entry.state === "archiving" || entry.state === "archived") ||
+    [a, b].every(entry => entry.artifact)), "QISHUI_AI_EXPORT_CHECKPOINT_INVALID");
+export type QishuiAiExport = z.infer<typeof QishuiAiExportSchema>;
+export const qishuiAiExportCanResume = (exports?: QishuiAiExport) =>
+  !!exports && exports.every(entry => entry.state !== "requested" && entry.state !== "archiving");
 export type QishuiStudioReleaseSource = {
   requestId: string;
   accountId: string;
@@ -302,6 +330,7 @@ export const QishuiStudioCheckpointSchema = account.extend({
   conversationUrl: QishuiAiConversationUrlSchema.optional(),
   alternateTitle: z.string().trim().min(1).max(200).optional(),
   aiCandidateDurations: z.tuple([z.string().regex(/^(?:\d+:)?\d+:\d{2}$/u), z.string().regex(/^(?:\d+:)?\d+:\d{2}$/u)]).optional(),
+  aiExport: QishuiAiExportSchema.optional(),
   manualProject: z.literal(true).optional(),
   promptTemplateId: z.uuid().nullable(),
   promptEngine: z.string().optional(),
@@ -352,6 +381,9 @@ export const qishuiStudioCreationErrors = {
   QISHUI_RELEASE_SOURCE_INVALID: "请选择汽水发行节点可用的上游结果。",
   QISHUI_AI_CANDIDATE_IDENTITY_CHANGED: "定位到的歌曲与本次生成记录不一致，请核对妙响对话。",
   QISHUI_AI_ORIGINAL_RELEASE_RETRY: "正在从原妙响对话核对歌曲并继续发行。",
+  QISHUI_AI_EXPORT_REVIEW_REQUIRED: "已生成，导出待核对",
+  QISHUI_AI_EXPORT_RESUME: "正在接续原任务导出",
+  QISHUI_AI_EXPORT_STAGING_INVALID: "已保存的导出材料缺失或内容已改变，请核对原任务。",
   QISHUI_AI_ORIGINAL_RELEASE_MISSING: "找不到本次已生成歌曲的核对记录，请打开原妙响对话查看。",
   QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE: "歌曲已生成，但未能在当前对话中定位本轮回复。请打开官网窗口核对原任务。",
   QISHUI_AI_CANDIDATE_PAIR_CHANGED: "找到了本轮回复，但两首歌曲卡片未完整显示。请在原对话核对歌曲。",

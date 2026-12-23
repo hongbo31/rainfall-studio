@@ -1,6 +1,6 @@
 import type { ElementHandle, Locator, Page } from "playwright-core";
 import {
-  puleContentRejected, puleCreateUrl, puleDownloadRetryLimit, puleDownloadTimeoutMs, puleOrigin,
+  puleContentRejected, puleCreateUrl, puleDownloadRetryLimit, puleDownloadTimeoutMs, puleLoginUrl, puleOrigin,
   type PuleCharge, type PuleScope, type PuleSessionState, type PuleStart, type PuleStep, type PuleVersion,
 } from "../shared/pule-browser";
 import type { PlanPuleSunoRows, PuleBrowserReceiptLookup, PuleBrowserReceiptMatch } from "../shared/plan-pule";
@@ -11,6 +11,7 @@ import { preparePuleWave, receivePuleWave, type PuleWaveDownload, type PuleWaveP
 import { navigatePlatformPage } from "./browser-navigation";
 import { clickBrowserControl, scrollBrowserSearch } from "./browser-control";
 import { traceBrowserOperation } from "./browser-step-log";
+import { hasPlatformLoginRecovery, recoverPlatformLogin } from "./platform-login-recovery";
 
 export type PulePageInput = PuleStart & Pick<PuleScope, "gender" | "timbre" | "timbreWeight" | "styleWeight"> & { audioPath?: string };
 type PuleDownloadPhase = { kind: "download"; songIds: readonly string[]; versions: readonly PuleVersion[]; includeCovers?: true };
@@ -288,9 +289,12 @@ export async function runPuleBrowser(page: Page, input: PulePageInput, hooks: Pu
       } else if (current === "login_required" && state === current && !signingIn) {
         signingIn = true;
         interactiveLoginStarted = true;
-        deadline = Date.now() + time.login;
         await step("login");
-        await openLogin();
+        if (hasPlatformLoginRecovery(page)) {
+          await recoverPlatformLogin(page, { code: "PULE_LOGIN_REQUIRED", guard: hooks.guard, returnUrl: puleCreateUrl,
+            loginUrl: puleLoginUrl, authenticated: async candidate => await inspectPuleSession(candidate) === "signed_in" });
+        } else await openLogin();
+        deadline = Date.now() + time.login;
       }
       state = current;
       await page.waitForTimeout(time.poll);

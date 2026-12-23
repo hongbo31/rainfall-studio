@@ -154,19 +154,24 @@ function Read-RainfallQaArtifactMarker([IO.DirectoryInfo]$Directory) {
   [pscustomobject]@{ CreatedAtUtc = $created }
 }
 
-function Get-RainfallQaArtifactTree([IO.DirectoryInfo]$Directory, [switch]$HistoricalPayload) {
-  $latest = $Directory.LastWriteTimeUtc
+function Get-RainfallQaArtifactTree([IO.DirectoryInfo]$Directory, [switch]$HistoricalPayload, [string[]]$KnownFixtureJunctions = @(), [switch]$MeasureHistoricalContents) {
+  $latest = if ($MeasureHistoricalContents) { $Directory.CreationTimeUtc } else { $Directory.LastWriteTimeUtc }
   $bytes = 0L
   $stack = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
   $stack.Push($Directory)
   while ($stack.Count -gt 0) {
     $parent = $stack.Pop()
     foreach ($item in $parent.EnumerateFileSystemInfos()) {
-      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "QA artifact contains a link: $($item.FullName)" }
+      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        if ($item.FullName -in $KnownFixtureJunctions -and $item.LinkType -eq 'Junction') { continue }
+        throw "QA artifact contains a link: $($item.FullName)"
+      }
       if ($HistoricalPayload -and ($item.Name -match '^(?i:\.git|credentials|browser-sessions|user-data|User Data|Local Storage|Session Storage|IndexedDB)$' -or
           ($item -is [IO.FileInfo] -and $item.Name -match '^(?i:Cookies(?:-journal)?|Login Data.*|Web Data.*|Local State|.*\.(?:sqlite3?|db)(?:[-.].*)?)$'))) {
         throw "Historical QA payload contains workspace or account state: $($item.FullName)"
       }
+      if ($MeasureHistoricalContents -and $parent.FullName -eq $Directory.FullName -and
+          $item.Name -ceq $script:RainfallQaMarkerName -and $item -is [IO.FileInfo]) { continue }
       if ($item.LastWriteTimeUtc -gt $latest) { $latest = $item.LastWriteTimeUtc }
       if ($item -is [IO.DirectoryInfo]) { $stack.Push($item) }
       elseif ($item -is [IO.FileInfo]) { $bytes += $item.Length }
@@ -181,7 +186,9 @@ function Invoke-RainfallQaArtifactRetention {
   param(
     [Parameter(Mandatory)][string]$BuildRoot,
     [datetime]$Now = [datetime]::UtcNow,
-    $Protection = $null
+    $Protection = $null,
+    [ValidateNotNullOrEmpty()][string[]]$ReviewedHistoricalPaths,
+    $CombinedMeasurement
   )
   $root = Get-RainfallAbsolutePath $BuildRoot
   Assert-RainfallPhysicalPath $root
@@ -190,6 +197,7 @@ function Invoke-RainfallQaArtifactRetention {
   if ($null -eq $Protection.Paths -or $null -eq $Protection.Processes) { throw 'Incomplete artifact protection snapshot; no QA cleanup performed.' }
   $cutoff = $Now.ToUniversalTime() - $script:RainfallQaRetention
   $report = [ordered]@{ Scanned = 0; Eligible = 0; Removed = 0; BytesRemoved = 0L; Skipped = 0; Errors = 0 }
+  $measurement = New-RainfallRemovalMeasurement $root $CombinedMeasurement
   $folders = @(Get-ChildItem -LiteralPath $root -Directory -Force)
   $historical = @{}
   try {
@@ -206,6 +214,17 @@ function Invoke-RainfallQaArtifactRetention {
       $folders += @(Get-ChildItem -LiteralPath $performance -Directory -Force)
     } catch { $report.Errors++ }
   }
+  $useReviewedAge = $PSBoundParameters.ContainsKey('ReviewedHistoricalPaths')
+  if ($useReviewedAge) {
+    # The caller holds the build lock and has reviewed the exact historical payloads.
+    $folders = @(foreach ($relative in $ReviewedHistoricalPaths) {
+      $path = Resolve-RainfallHistoricalQaPath $root $relative
+      if (!$historical.ContainsKey($path) -or !(Get-RainfallHistoricalQaEvidence $root $historical[$path])) {
+        throw "Reviewed historical payload lacks verified registration: $relative"
+      }
+      Get-RainfallHistoricalQaChild $path
+    })
+  }
   foreach ($entry in $folders | Sort-Object FullName -Unique) {
     $historicalEntry = $historical[$entry.FullName]
     if (!$historicalEntry -and (Test-RainfallQaReservedName $entry.Name)) { continue }
@@ -214,11 +233,12 @@ function Invoke-RainfallQaArtifactRetention {
       $candidate = if ($historicalEntry) { Get-RainfallHistoricalQaChild $entry.FullName }
         else { Get-RainfallQaChild $entry.Parent.FullName $entry.FullName }
       $marker = Read-RainfallQaArtifactMarker $candidate
-      if (!$marker -or $marker.CreatedAtUtc -gt $cutoff -or (Test-RainfallArtifactProtected $candidate.FullName $Protection)) {
+      if (!$marker -or (!$useReviewedAge -and $marker.CreatedAtUtc -gt $cutoff) -or
+          (Test-RainfallArtifactProtected $candidate.FullName $Protection)) {
         $report.Skipped++; continue
       }
       if ($historicalEntry -and !(Get-RainfallHistoricalQaEvidence $root $historicalEntry)) { $report.Skipped++; continue }
-      $tree = Get-RainfallQaArtifactTree $candidate -HistoricalPayload:([bool]$historicalEntry)
+      $tree = Get-RainfallQaArtifactTree $candidate -HistoricalPayload:([bool]$historicalEntry) -MeasureHistoricalContents:$useReviewedAge
       if ($tree.LatestWriteUtc -gt $cutoff) { $report.Skipped++; continue }
       $report.Eligible++
       # Re-evaluate both the directory and its contents immediately before removing it.
@@ -228,12 +248,19 @@ function Invoke-RainfallQaArtifactRetention {
         $report.Skipped++; continue
       }
       if ($historicalEntry -and !(Get-RainfallHistoricalQaEvidence $root $historicalEntry)) { $report.Skipped++; continue }
-      $tree = Get-RainfallQaArtifactTree $candidate -HistoricalPayload:([bool]$historicalEntry)
+      $tree = Get-RainfallQaArtifactTree $candidate -HistoricalPayload:([bool]$historicalEntry) -MeasureHistoricalContents:$useReviewedAge
       if ($tree.LatestWriteUtc -gt $cutoff) { $report.Skipped++; continue }
-      Remove-Item -LiteralPath $candidate.FullName -Recurse -Force -ErrorAction Stop
+      $files = @(Get-RainfallRemovalFiles @(Get-RainfallArtifactFiles $candidate))
+      try { Remove-Item -LiteralPath $candidate.FullName -Recurse -Force -ErrorAction Stop }
+      catch {
+        Add-RainfallRemovedFiles $measurement $files -CheckExists
+        throw
+      }
+      Add-RainfallRemovedFiles $measurement $files
       $report.Removed++
-      $report.BytesRemoved += $tree.Bytes
     } catch { $report.Errors++ }
   }
+  $report.space = Get-RainfallRemovalMeasurement $measurement
+  $report.BytesRemoved = $report.space.logicalBytesRemoved
   [pscustomobject]$report
 }

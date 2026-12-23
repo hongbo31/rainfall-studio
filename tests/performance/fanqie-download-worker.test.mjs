@@ -896,16 +896,17 @@ test("materials export verifies shared frozen files once and leaves status reads
   });
   assert.ok(result.ok, result.error?.code);
   assert.equal(result.value.uploaded, false);
-  assert.deepEqual(fs.readdirSync(output), [path.basename(result.value.path)]);
+  assert.deepEqual(fs.readdirSync(output).filter(name => name !== ".rainfall-qa-artifact.json"), [path.basename(result.value.path)]);
   assert.deepEqual(takeChecksumReads(), ["checksum stream", "checksum-derived stream"].sort());
   const entries = await readMaterialsZip(result.value.path);
   const manifest = JSON.parse(entries.get("manifest.json"));
   assert.equal(manifest.batchId, request.input.batchId);
   assert.deepEqual(manifest.units.map(unit => unit.unitId), units.map(unit => unit.id));
-  for (const [index, { dataPrefix, recordingSlot }] of manifest.units.entries()) {
+  for (const [index, { dataPrefix, recordingSlot, assetFiles }] of manifest.units.entries()) {
     assert.equal(recordingSlot, "audio_B");
     assert.deepEqual(entries.get(`${dataPrefix}/audio_B.wav`), pcm);
-    assert.deepEqual(entries.get(`${dataPrefix}/cover.png`), fs.readFileSync(cover.file));
+    assert.equal(assetFiles.cover, `B/冻结标题 ${index}.png`);
+    assert.deepEqual(entries.get(`${dataPrefix}/${assetFiles.cover}`), fs.readFileSync(cover.file));
     assert.equal(JSON.parse(entries.get(`${dataPrefix}/metadata.json`)).title, `冻结标题 ${index}`);
     if (!index) {
       const payload = JSON.parse(entries.get(`${dataPrefix}/publication-payload.json`));

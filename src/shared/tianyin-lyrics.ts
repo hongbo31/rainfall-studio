@@ -60,4 +60,5 @@ export const tianyinReasonLabels: Record<string, string> = {
   TIANYIN_SITE_UNAVAILABLE: "网易天音页面暂不可用，请在官网恢复后重试",
   TIANYIN_BROWSER_ACTION_FAILED: "网易天音网页操作失败，请在该窗口核对进度后再重试",
   TIANYIN_RUN_MISSING: "找不到该次网易天音作词记录",
+  TIANYIN_RUN_STOPPED: "网易天音作词已停止",
 };

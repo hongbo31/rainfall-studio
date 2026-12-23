@@ -1,6 +1,7 @@
 import type { Locator, Page } from "playwright-core";
 import { platformPageUrls } from "../../shared/platform-directory";
 import { clickBrowserControl } from "../browser-control";
+import { recoverPlatformLogin } from "../platform-login-recovery";
 
 export type TianyinWriter = { name: string; style: string; code?: string };
 
@@ -80,8 +81,13 @@ export async function enterTianyinWriterPage(page: Page) {
     await nav.or(unavailableNotice(page)).first().waitFor({ state: "visible", timeout: 15_000 });
     await assertTianyinAvailable(page);
     await clickTianyin(page, nav, 15_000);
-    await page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href),
-      { waitUntil: "domcontentloaded", timeout: 20_000 });
+    const inlineLogin = page.getByText("请先登录", { exact: true }).filter({ visible: true });
+    await Promise.any([
+      page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href),
+        { waitUntil: "domcontentloaded", timeout: 20_000 }),
+      inlineLogin.or(unavailableNotice(page)).first().waitFor({ state: "visible", timeout: 20_000 }),
+    ]);
+    await assertTianyinAvailable(page);
   }
   if (await loginVisible(page)) return;
   await lyricComposer(page).or(unavailableNotice(page)).first().waitFor({ state: "visible", timeout: 20_000 });
@@ -234,20 +240,33 @@ function tianyinCardTime(stamp: string) {
   return Date.UTC(year, month - 1, day, hour - 8, minute, second);
 }
 
-export async function writeTianyinLyrics(page: Page, input: { writer: string; prompt: string }, beforeSubmit?: () => Promise<void>) {
+export async function writeTianyinLyrics(page: Page, input: { writer: string; prompt: string }, beforeSubmit?: () => Promise<void>,
+  guard: () => void | Promise<void> = () => undefined) {
+  const recoverLogin = (returnUrl: string) => recoverPlatformLogin(page, {
+    code: "TIANYIN_LOGIN_REQUIRED", guard, returnUrl,
+    authenticated: async candidate => !await loginVisible(candidate) &&
+      (await candidate.getByPlaceholder(/^说说你的想法或故事/u).filter({ visible: true }).first().isVisible() ||
+       await lyricComposer(candidate).isVisible()),
+  });
   await gotoHome(page);
-  if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED");
+  if (await loginVisible(page)) await recoverLogin(tianyinHome);
 
   const box = page.getByPlaceholder(/^说说你的想法或故事/u).filter({ visible: true }).first();
-  try {
+  const fillPrompt = async () => {
     await box.or(unavailableNotice(page)).first().waitFor({ state: "visible", timeout: 20_000 });
     await assertTianyinAvailable(page);
     await box.fill(input.prompt, { timeout: 20_000 });
+  };
+  try {
+    await fillPrompt();
   } catch (error) {
     if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
-    if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED", { cause: error });
-    if (await box.count() === 0) throw Error("TIANYIN_PROMPT_BOX_MISSING", { cause: error });
-    throw error;
+    if (!await loginVisible(page)) {
+      if (await box.count() === 0) throw Error("TIANYIN_PROMPT_BOX_MISSING", { cause: error });
+      throw error;
+    }
+    await recoverLogin(tianyinHome);
+    await fillPrompt();
   }
 
   const composer = box.locator('xpath=ancestor::*[.//*[self::button or @role="button"][normalize-space(.)="生成"]][1]');
@@ -266,16 +285,15 @@ export async function writeTianyinLyrics(page: Page, input: { writer: string; pr
   const cardKey = (card: { title: string; at: string }) => JSON.stringify([card.title, card.at]);
   const previousCards = new Set(before.cards.map(cardKey));
   await beforeSubmit?.();
+  await guard();
   const submittedAt = Math.floor(Date.now() / 1000) * 1000;
   await clickTianyin(page, generate, 8000, "TIANYIN_GENERATE_BUTTON_MISSING");
   try {
     await page.waitForURL(url => isWriterPage(url) || isLoginPage(url.href), { waitUntil: "load", timeout: 45_000 });
   } catch (error) {
     if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
-    if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED", { cause: error });
-    throw Error("TIANYIN_RESULT_TIMEOUT", { cause: error });
+    if (!await loginVisible(page)) throw Error("TIANYIN_RESULT_TIMEOUT", { cause: error });
   }
-  if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED");
 
   const deadline = Date.now() + 240_000;
   let currentCard = "";
@@ -284,6 +302,9 @@ export async function writeTianyinLyrics(page: Page, input: { writer: string; pr
   let previousLyrics = "";
   let oldPanel = before.panel;
   while (Date.now() < deadline) {
+    await guard();
+    // After dispatch, recover only the writer's result page and keep the original correlation.
+    if (await loginVisible(page)) await recoverLogin(tianyinWriterUrl);
     const { cards, echoCount, panel } = await readTianyinResult(page, input.prompt);
     const latest = cards.findLast(card => card.precedingPrompts === echoCount &&
       echoCount > before.echoCount && tianyinCardTime(card.at) >= submittedAt && !previousCards.has(cardKey(card)));

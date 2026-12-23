@@ -72,10 +72,18 @@ const onePage=<T,>(items: T[], input: {page?: number;pageSize?:number}, limit:nu
  return {items:items.slice((page-1)*pageSize,page*pageSize),page,total:items.length,pageSize};
 };
 const call=async(method:string,input:any={})=>{
+ if(method==='planCenter.retry'&&w.ui.exportReview){
+  w.ui.calls.push({method,input});
+  w.ui.exportResumed=true;
+  return true;
+ }
  if(method==='publicationTasks.page'){
   if(w.ui.summaryFixture){
    w.ui.calls.push({method,input});
-   return {tasks:[{task:summaryTask,run:{...run,state:'partial'},planProgress:summaryProgress}],
+   const progress=w.ui.exportReview?summaryProgress.map((row,index)=>index===0?{
+    ...row,state:'blocked',reason:'QISHUI_AI_EXPORT_REVIEW_REQUIRED',
+   }:row):summaryProgress;
+   return {tasks:[{task:summaryTask,run:{...run,state:'partial'},planProgress:progress}],
     plans:summaryPlans,total:1,page:1,pageSize:50,revisionToken:'summary-revision'};
   }
   if(w.ui.statusFixture){
@@ -98,6 +106,15 @@ const call=async(method:string,input:any={})=>{
   w.ui.calls.push({method,input});
   const selected=summaryProgress.find(row=>row.planId===input.planId);
   if(!selected)throw Error('UNEXPECTED_UNSCOPED_TASK_PROGRESS');
+  if(w.ui.exportReview){
+   const reason='QISHUI_AI_EXPORT_REVIEW_REQUIRED';
+   return [{...selected,state:'blocked',reason,items:[{
+    id:'export-item',ordinal:1,title:'妙响隔离双曲',state:'unknown',reason,stages:[{
+     id:'original-export-attempt',stage:'music_submit',platform:'qishui',state:'unknown',reason,
+     exportProgress:['downloaded',w.ui.exportResumed?'requested':'missing'],exportCanResume:!w.ui.exportResumed,
+    }],
+   }]}];
+  }
   return new Promise(resolve=>w.ui.resolveSummaryStages=()=>resolve([{
    ...selected, items:[{id:'fixture-item',ordinal:1,title:'单计划阶段记录',state:'failed',stages:[]}],
   }]));

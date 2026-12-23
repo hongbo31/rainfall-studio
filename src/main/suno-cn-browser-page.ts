@@ -10,6 +10,7 @@ import { clickBrowserControl } from "./browser-control";
 import type { SunoWavDiagnostic } from "../shared/automation-browser";
 import { sizeOpenedBrowserPage } from "./browser-window";
 import { traceBrowserOperation } from "./browser-step-log";
+import { recoverPlatformLogin } from "./platform-login-recovery";
 
 // WAV preparation can remain pending on the provider after generation has completed.
 // Keep it separate from generation time and allow callers to override it per execution.
@@ -608,7 +609,18 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       });
       await guard();
     }
-    if (await loginPrompt.count() || await login.count()) throw Error("SUNO_CN_LOGIN_REQUIRED");
+    if (await loginPrompt.count() || await login.count()) {
+      if (!restoring && !downloadState.resumeRows) throw Error("SUNO_CN_LOGIN_REQUIRED");
+      await recoverPlatformLogin(page, {
+        code: "SUNO_CN_LOGIN_REQUIRED", guard: hooks.guard, returnUrl: create.href, loginUrl: create.href,
+        waiting: () => hooks.step("login"),
+        authenticated: async candidate => !await visible(candidate.getByRole("button", { name: "登录", exact: true })).count() &&
+          !await visible(candidate.getByText("登录解锁更多玩法", { exact: true })).count() &&
+          await visible(candidate.locator(".c-suno")).first().isVisible() &&
+          await visible(candidate.locator(listSelector)).first().isVisible(),
+      });
+      if (!restoring) throw new ReopenSunoDownloadPage();
+    }
   };
   await hooks.guard();
   await hooks.step("opening");

@@ -31,6 +31,7 @@ import { miguPortalLoginMarker } from "./migu/portal-page";
 import { doubaoLoginState, doubaoOrigin, prepareDoubaoChat, type DoubaoChat } from "./doubao-browser";
 import type { DoubaoLyricOptions } from "../shared/doubao-lyrics";
 import { inspectNeteaseSession, neteaseUploadUrl, openNeteaseUploadPage } from "./netease/session";
+import { readPlatformLogin, registerPlatformLoginRecovery, restorePlatformLogin, waitForVerifiedPlatformLogin } from "./platform-login-recovery";
 
 export function scopedDirectory(root: string, ...parts: string[]) {
   let directory = root;
@@ -73,7 +74,7 @@ export async function launchAccountBrowser(profile: string, provider?: PlatformA
   return context;
 }
 
-type LaunchAccountTaskWindow = (provider: Parameters<LaunchTaskMusicWindow>[0] | "migu" | "doubao_web", state?: BrowserLoginState,
+type LaunchAccountTaskWindow = (provider: PlatformAccount["provider"], state?: BrowserLoginState,
   headless?: boolean) => ReturnType<LaunchTaskMusicWindow>;
 
 const launchTaskMusicWindow: LaunchAccountTaskWindow = async (provider, storageState, headless = false) => {
@@ -136,10 +137,13 @@ export class PlatformBrowserSessions {
   private readonly qishuiLoginReads = new Map<string, Promise<QishuiLogin>>();
   private readonly taskWindows: TaskMusicWindows;
   private readonly loginReads = new Map<string, ReturnType<typeof capturePuleTaskLogin>>();
+  private readonly recoveryWindows = new Map<string, { page: Promise<Page>; users: number; close: () => Promise<void> }>();
+  private readonly accountLoginTabs = new Map<string, Page>();
 
   constructor(private readonly root: string, private readonly launch = launchAccountBrowser,
     private readonly launchTask: LaunchAccountTaskWindow = launchTaskMusicWindow,
-    private readonly automationMode: () => AutomationBrowserMode | undefined = () => undefined) {
+    private readonly automationMode: () => AutomationBrowserMode | undefined = () => undefined,
+    private readonly canRecoverLogin: () => boolean = () => false) {
     this.taskWindows = new TaskMusicWindows(async (scope, signal) => {
       const mode = this.automationMode();
       if (scope.provider === "suno_cn") return this.openSunoTaskWindow(scope.accountId, signal, mode);
@@ -149,12 +153,92 @@ export class PlatformBrowserSessions {
         const code = error instanceof Error ? error.message : "";
         const canUseVisibleProfile = ["PULE_LOGIN_REQUIRED", "PULE_LOGIN_SNAPSHOT_PAGE_UNAVAILABLE",
           "PULE_LOGIN_SNAPSHOT_UNVERIFIED"].includes(code);
-        if (mode === "background" || !canUseVisibleProfile) throw error;
-        return this.openVisiblePuleProfileTaskWindow(scope.accountId, signal);
+        if (!canUseVisibleProfile) throw error;
+        if (mode !== "background") return this.openVisiblePuleProfileTaskWindow(scope.accountId, signal);
+        if (!this.canRecoverLogin() || code !== "PULE_LOGIN_REQUIRED") throw error;
       }
       if (!login && mode !== "background") return this.openVisiblePuleProfileTaskWindow(scope.accountId, signal);
-      return openIsolatedPuleTaskWindow(this.launchTask, signal, login,
+      const currentLogin = login ?? { storageState: { cookies: [], origins: [] }, sessionStorage: [] };
+      const opened = await openIsolatedPuleTaskWindow(this.launchTask, signal, currentLogin,
         mode === undefined ? undefined : mode === "background");
+      const refresh = (values: [string, string][]) => { currentLogin.sessionStorage = values; };
+      this.enableLoginRecovery(opened.page, scope.accountId, "yourmusic", puleCreateUrl, refresh);
+      const reopen = opened.reopenPage;
+      if (reopen) opened.reopenPage = async signal => {
+        const page = await reopen(signal);
+        this.enableLoginRecovery(page, scope.accountId, "yourmusic", puleCreateUrl, refresh);
+        return page;
+      };
+      return opened;
+    });
+  }
+
+  private enableLoginRecovery(page: Page, accountId: string, provider: PlatformAccount["provider"], entry: string,
+    refreshed?: (session: [string, string][]) => void) {
+    if (!this.canRecoverLogin()) return;
+    const origin = new URL(entry).origin;
+    registerPlatformLoginRecovery(page, async request => {
+      const guard = async () => {
+        await request.guard();
+        if (!this.canRecoverLogin() || page.isClosed()) throw Error(request.code);
+      };
+      await guard();
+      await request.waiting?.();
+      const returnUrl = request.returnUrl ?? (page.url().startsWith(origin + "/") &&
+        !isOfficialSignInRoute(page.url(), entry) ? page.url() : entry);
+      let recovery = this.recoveryWindows.get(accountId);
+      if (!recovery) {
+        let temporary: Awaited<ReturnType<LaunchAccountTaskWindow>> | undefined;
+        let manual: Page | undefined;
+        const pending = (async () => {
+          const canonical = await this.openContext(accountId, provider);
+          await guard();
+          if (this.contextHeadless.get(accountId)) temporary = await this.launchTask(provider, undefined, false);
+          const previous = this.accountLoginTabs.get(accountId);
+          manual = !temporary && previous && !previous.isClosed() && previous.context() === canonical
+            ? previous : await (temporary?.context ?? canonical).newPage();
+          if (!temporary && manual !== previous) {
+            const tab = manual;
+            this.accountLoginTabs.set(accountId, tab);
+            tab.once("close", () => {
+              if (this.accountLoginTabs.get(accountId) === tab) this.accountLoginTabs.delete(accountId);
+            });
+          }
+          const loginUrl = request.loginUrl && new URL(request.loginUrl).origin === origin ? request.loginUrl : entry;
+          await navigatePlatformPage(manual, loginUrl, 20_000, { platform: "ACCOUNT", origin, guard });
+          await guard();
+          if (!await request.authenticated(manual).catch(() => false)) await showBrowserPage(manual);
+          return manual;
+        })();
+        recovery = { page: pending, users: 0, close: async () => {
+          if (temporary) await temporary.close().catch(() => undefined);
+          // A persistent login tab retains site-owned session storage for later snapshots.
+          else if (manual && !manual.isClosed() && !await request.authenticated(manual).catch(() => false))
+            await manual.close().catch(() => undefined);
+        } };
+        this.recoveryWindows.set(accountId, recovery);
+      }
+      recovery.users++;
+      try {
+        const login = await recovery.page;
+        await waitForVerifiedPlatformLogin(login, origin, { ...request, guard });
+        const state = await readPlatformLogin(login, origin);
+        const canonical = await this.contexts.get(accountId);
+        if (!canonical) throw Error(request.code);
+        if (canonical !== login.context() && canonical !== page.context()) {
+          const target = await canonical.newPage();
+          try { await restorePlatformLogin(target, origin, state, guard); }
+          finally { await target.close().catch(() => undefined); }
+        }
+        await restorePlatformLogin(page, origin, state, guard, returnUrl);
+        await waitForVerifiedPlatformLogin(page, origin, { ...request, guard }, 10_000, 250);
+        refreshed?.(state.session);
+      } finally {
+        if (--recovery.users === 0 && this.recoveryWindows.get(accountId) === recovery) {
+          this.recoveryWindows.delete(accountId);
+          await recovery.close();
+        }
+      }
     });
   }
 
@@ -174,6 +258,7 @@ export class PlatformBrowserSessions {
       await page.bringToFront();
       signal.throwIfAborted();
       let preserveForLogin = false;
+      this.enableLoginRecovery(page, accountId, "yourmusic", puleCreateUrl);
       return {
         page,
         background: false,
@@ -209,6 +294,7 @@ export class PlatformBrowserSessions {
       // Suno's login refresh must be saved in the account's browser profile across executions.
       page = initial ?? await (background ? context.newPage() : openSunoProfileWindow(context));
       this.sunoTaskPages.add(page);
+      this.enableLoginRecovery(page, accountId, "suno_cn", sunoCnOrigin);
       if (mode === "visible") await showBrowserPage(page);
       return { page, close, background };
     } catch (error) {
@@ -317,6 +403,7 @@ export class PlatformBrowserSessions {
         accountBrowserDirectory(this.root, accountId),
       ),
       manualLoginPending,
+      loginRecoveryPending: this.recoveryWindows.has(accountId),
     };
   }
 
@@ -405,6 +492,7 @@ export class PlatformBrowserSessions {
       const page = current && !current.isClosed() ? current :
         context.pages().find(tab => !tab.isClosed() && tab.url() === "about:blank") ?? await context.newPage();
       this.tianyinPages.set(context, page);
+      this.enableLoginRecovery(page, accountId, account.provider, platformAccountLoginUrl("netease_tianyin"));
       guard();
       const result = await action(page);
       guard();
@@ -457,6 +545,7 @@ export class PlatformBrowserSessions {
       signal.throwIfAborted();
       page = (!existing && context.pages().find(tab => tab.url() === "about:blank")) || await (isolated?.context ?? context).newPage();
       this.doubaoTaskPages.add(page);
+      this.enableLoginRecovery(page, accountId, "doubao_web", platformAccountLoginUrl("doubao_web"));
       if (!headless) await showBrowserPage(page);
       signal.throwIfAborted();
       return await run(await prepareDoubaoChat(page, mode, signal));
@@ -603,6 +692,7 @@ export class PlatformBrowserSessions {
     try { page = existing ?? await session.context.newPage(); }
     finally { session.openingPages--; }
     await restoreQishuiSessionStorage(page, session.sessionStorage);
+    this.enableLoginRecovery(page, accountId, "qishui", qishuiCreateUrl, values => { session.sessionStorage = values; });
     if (studio) markQishuiStudioPage(page);
     try {
       if (!existing || page.url() !== url)
@@ -646,6 +736,12 @@ export class PlatformBrowserSessions {
   }
 
   async closeAccount(accountId:string){
+    const recovery = this.recoveryWindows.get(accountId);
+    if (recovery) {
+      this.recoveryWindows.delete(accountId);
+      await recovery.page.catch(() => undefined);
+      await recovery.close();
+    }
     await this.closeQishuiAutomationSessions(accountId);
     const pending=this.contexts.get(accountId);
     if(pending){
@@ -751,6 +847,13 @@ export class PlatformBrowserSessions {
   async open(account: PlatformAccount, url: string, guard: () => void, artistId?: string,
     qishuiMode?: AutomationBrowserMode, qishuiPlanRunId?: string) {
     guard();
+    const recovering = this.recoveryWindows.get(account.id);
+    if (recovering && !qishuiMode) {
+      const login = await recovering.page;
+      guard();
+      await showBrowserPage(login);
+      return { ...this.status(account.id), workWindow: this.workWindow(account, artistId) };
+    }
     const closing = this.closingSunoProfiles.get(account.id);
     if (closing) await closing;
     guard();
@@ -879,6 +982,7 @@ export class PlatformBrowserSessions {
       }
       page ??= (!canonical ? context.pages().find(tab => tab.url() === "about:blank") : undefined) ?? await context.newPage();
       this.miguTaskPages.add(page);
+      this.enableLoginRecovery(page, accountId, "migu", platformAccountLoginUrl("migu"));
       signal.throwIfAborted();
       if (visible) await showBrowserPage(page);
       return await run(page);
@@ -935,6 +1039,7 @@ export class PlatformBrowserSessions {
       }
       const blank = ownsWindow ? context.pages().find(tab => !tab.isClosed() && tab.url() === "about:blank") : undefined;
       page ??= blank ?? await context.newPage();
+      this.enableLoginRecovery(page, accountId, "yourmusic", puleCreateUrl);
       signal.throwIfAborted();
       if (mode !== "background") await showBrowserPage(page);
       signal.throwIfAborted();
@@ -969,6 +1074,7 @@ export class PlatformBrowserSessions {
       context = await this.openMusicContext(accountId, "suno_cn", mode).catch(() => { throw Error("SUNO_CN_BROWSER_UNAVAILABLE"); });
       signal.throwIfAborted();
       page = (ownsWindow ? context.pages().find(tab => tab.url() === "about:blank") : undefined) ?? await context.newPage();
+      this.enableLoginRecovery(page, accountId, "suno_cn", sunoCnOrigin);
       if (mode === "visible") await showBrowserPage(page);
       signal.throwIfAborted();
       const result = await run(page);

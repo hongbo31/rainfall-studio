@@ -1,5 +1,13 @@
 # Rainfall Studio 项目台账
 
+2026-12-23，平台巡检修复谱乐同名归档，隔离复验两账号并行和原任务补 B，13/13，浏览器及 Windows 隐藏窗口通过。番茄同名标签 ID 仍待授权页面证据，正式更新保持 preview.54。[逐平台验收与回退](../../handoff/2026-12-23-platform-daily-run.md)
+
+2026-12-23，妙响番茄双曲新增 A/B 导出检查点及原任务补导。隔离复验 A 已下载、B 失败时仅补 B，两版齐备后调用归档，双端任务中心渲染通过。[交接与复验](../../handoff/2026-12-23-miaoxiang-export-resume.md)
+
+2026-12-23，已通过项目清理入口回收 24 个历史升级验收包目录，E 盘实际可用空间增加 1.60 GiB。桌面交付指针哈希不变。[清单与复验](../../handoff/2026-12-22-historical-package-retention.md)
+
+2026-12-22，平台巡检修复豆包「下载电脑版」推广遮挡和网易天音原页登录提示。作词 40/40、网易专项 4/4，浏览器和 Windows 隐藏窗口通过。番茄同名标签与谱乐扩展回放待核，本轮未发布。[逐平台验收](../../handoff/2026-12-22-platform-daily-run.md)
+
 2026-12-22，WAV 入库与七天清理修复在本机交付。浏览器原 BAT、Windows 原 `RainfallStudio.lnk` 已核对，Windows 本地 preview.50 验收并切换，双端库保持独立。[交付与回退](../../handoff/2026-12-22-wav-retention-local-delivery.md)
 
 2026-12-22，Windows preview.49 静默升级两种后台设置均通过原生验收。任务结束后自动重启，原库回读、窗口和普通打开均通过。正式更新源已切换到 `v0.12.0-preview.49-silent`。[发布与验收](../../handoff/2026-12-22-preview49-silent-release.md)
@@ -703,8 +711,8 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 
 2026-12-22，管理员密码重置同步清除本账号登录计数，Windows 维护入口及 27 项回归通过。[交接](../../handoff/2026-12-22-admin-reset-rate-limit.md)
 
-2026-12-22，preview.50 合入 Windows 登录恢复、静默更新兼容和任务接续修复。[发布交接](../../handoff/2026-12-22-preview50-release.md)
+2026-12-22，preview.54 正式公开，计划及任务中心提速、preview.51 在线差分与登录页验收通过。[发布交接](../../handoff/2026-12-22-preview54-release.md)
 
-2026-12-22，preview.51 纳入多平台控件滚动、命中核对和汽水发行信息修复。[发布交接](../../handoff/2026-12-22-preview51-release.md)
+2026-12-22，preview.53 完整包升级补验。现有桌面便携版确认无内置更新。隔离安装版从 GitHub 直连验证完整包进度，通过同一官方包完成安装与登录验收。[发布交接](../../handoff/2026-12-22-preview54-release.md)
 
-2026-12-22，preview.54 纳入计划与任务中心首屏提速、任务展开状态和按计划读取阶段明细。[发布交接](../../handoff/2026-12-22-preview54-release.md)
+2026-12-23，preview.55 隔离打包并核对登录及更新。[发布交接](../../handoff/2026-12-23-preview55-release.md)

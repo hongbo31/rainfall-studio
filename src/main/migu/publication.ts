@@ -75,6 +75,8 @@ export function miguPublicationFailure(error: unknown) {
   const code = startReason(error);
   if (error instanceof z.ZodError && error.issues.some(issue => issue.path[0] === "directory"))
     return { code: "MIGU_PATH_INVALID", message: miguErrors.MIGU_PATH_INVALID };
+  if (error instanceof Error && error.message === "MIGU_LOGIN_REQUIRED")
+    return { code: "MIGU_LOGIN_REQUIRED", message: miguErrors.MIGU_LOGIN_REQUIRED };
   if (error instanceof Error && /^咪咕平台账号[\s\S]{1,100}未登录，请先在账号管理登录缓存登录状态。?$/u.test(error.message))
     return { code: "MIGU_LOGIN_REQUIRED", message: error.message };
   if (error instanceof MiguPortalError && agreementRequired(error.message))

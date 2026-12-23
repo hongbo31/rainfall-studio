@@ -1,5 +1,6 @@
 import React, { useCallback, useState } from "react";
 import type { PublicationPlanProgress, PublicationPlanStage } from "../../shared/publication-tasks";
+import { qishuiAiExportReview } from "../../shared/qishui";
 import { names, useStudio } from "../context";
 import { musicAssetProgressLabel, needsOutcomeCheck, noStageReason, planExecutionMessage, planStageLabels, planStageStatus, qishuiStudioProgressLabel,
   showsStageDiagnostics, textProviderCreditsRequired } from "../plan-execution-labels";
@@ -19,6 +20,9 @@ const stageTime = new Intl.DateTimeFormat("zh-CN", {
 });
 const runSources: Record<NonNullable<PublicationPlanProgress["source"]>, string> = {
   manual: "手动执行", debug: "调试执行", scheduled: "定时执行", directory: "目录执行", publication_task: "任务中心执行",
+};
+const exportStateLabels = {
+  missing: "待导出", requested: "导出回执待核对", downloaded: "已下载", archiving: "归档回执待核对", archived: "已归档",
 };
 
 type ProgressProps = {
@@ -40,13 +44,25 @@ export default function PublicationTaskProgress({ plans, formatIssue, openPlan, 
 function PublicationTaskPlanCard({ plan: summary, formatIssue, openPlan, action, readPlanStages, revisionToken }: Omit<ProgressProps, "plans" | "planAction"> & {
   plan: PublicationPlanProgress; action?: React.ReactNode;
 }) {
-  const { go } = useStudio();
+  const { go, call } = useStudio();
   const { planId, runId } = summary;
   const [stagesOpen, setStagesOpen] = useState(false);
+  const [resuming, setResuming] = useState<string>();
+  const [resumeError, setResumeError] = useState("");
   const load = useCallback(async () => readPlanStages && runId ? readPlanStages(planId, runId) : undefined, [readPlanStages, planId, runId]);
   const stageQuery = useCenterQuery(stagesOpen && readPlanStages && runId ? load : null, {
     key: `task-stage-details:${runId ?? ""}:${revisionToken ?? ""}`, interval: 0,
   });
+  const resumeExport = async (attemptId: string) => {
+    setResuming(attemptId);
+    setResumeError("");
+    try {
+      await call("planCenter.retry", { attemptId });
+      await stageQuery.refresh();
+    } catch (error) {
+      setResumeError(formatIssue(error instanceof Error ? error.message : qishuiAiExportReview));
+    } finally { setResuming(undefined); }
+  };
   const plan = stageQuery.value ?? summary;
   const steps = plan.items.flatMap(item => item.stages);
   const failures = useAutomationRunFailures(stagesOpen && steps.some(failedAutomationStage) ? plan.runId : undefined, plan.updatedAt);
@@ -98,10 +114,11 @@ function PublicationTaskPlanCard({ plan: summary, formatIssue, openPlan, action,
             读取阶段明细失败 <button type="button" onClick={() => void stageQuery.refresh()}>重试</button>
           </p>}
           {stagesOpen && stageQuery.value && !plan.items.length && <p>暂无阶段记录</p>}
+          {resumeError && <p role="alert">{resumeError}</p>}
           {stagesOpen && plan.items.map(item => <div className="publication-plan-item" key={item.id}>
             <div className="publication-plan-item-head">
               <strong>{item.title || `第 ${item.ordinal} 轮`}</strong>
-              <span>{(item.state === "waiting" && qishuiStudioProgressLabel(item.reason)) ||
+              <span>{item.reason === qishuiAiExportReview ? planStageStatus(item.state, item.reason) : (item.state === "waiting" && qishuiStudioProgressLabel(item.reason)) ||
                 (item.reason === textProviderCreditsRequired ? planStageStatus(item.state, item.reason) : planExecutionMessage(item.state))}</span>
             </div>
             {item.reason && item.reason !== plan.reason && !item.stages.some(step => step.reason === item.reason) &&
@@ -112,6 +129,10 @@ function PublicationTaskPlanCard({ plan: summary, formatIssue, openPlan, action,
                 const failure = automationStageFailure(failures, step);
                 return <li key={step.id} data-state={step.state}>
                   <span>{stageLabel(step)}</span><span>{progress || planStageStatus(step.state, step.reason, step.stage)}</span>
+                  {step.exportProgress && <small>A 版 {exportStateLabels[step.exportProgress[0]]} · B 版 {exportStateLabels[step.exportProgress[1]]}</small>}
+                  {step.reason === qishuiAiExportReview && step.exportIssue && <small>{formatIssue(step.exportIssue)}</small>}
+                  {step.reason === qishuiAiExportReview && step.exportCanResume && plan.state === "blocked" &&
+                    <button type="button" disabled={!!resuming} onClick={() => void resumeExport(step.id)}>从原任务补导</button>}
                   {!progress && step.reason && !(step.state === "waiting" && qishuiStudioProgressLabel(step.reason)) &&
                     (step.reason !== plan.reason || checkPlan || showStageStatus && !creditsRequired) &&
                     <small>{formatIssue(step.reason)}</small>}

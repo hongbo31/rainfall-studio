@@ -260,6 +260,7 @@ let host;
 let browser;
 let desktop;
 let exitRequest;
+let modulesLink;
 async function closeTestClient() {
   await desktop?.close();
   desktop = undefined;
@@ -311,7 +312,9 @@ if (process.argv.includes("--membership-native-qa")) {
 try { require("./build/main.cjs"); } catch (error) { fail(error); }
 `);
   await fs.cp(build, path.join(app, "build"), { recursive: true });
-  await fs.symlink(path.join(project, "node_modules"), path.join(app, "node_modules"), "junction");
+  const appModules = path.join(app, "node_modules");
+  await fs.symlink(path.join(project, "node_modules"), appModules, "junction");
+  modulesLink = appModules;
   const electron = path.join(project, "node_modules", "electron", "dist", "electron.exe");
   const localProfile = path.join(run, "local-profile");
   const roamingProfile = path.join(run, "roaming-profile");
@@ -729,7 +732,16 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
 try {
   await testClient();
 } finally {
-  await closeTestClient();
-  service.closeAllConnections();
-  await new Promise(resolve => service.close(resolve));
+  try {
+    await closeTestClient();
+    const link = modulesLink && await fs.lstat(modulesLink).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (link?.isSymbolicLink() && await fs.realpath(modulesLink) === await fs.realpath(path.join(project, "node_modules"))) {
+      await fs.unlink(modulesLink);
+    }
+  } finally {
+    service.closeAllConnections();
+    await new Promise(resolve => service.close(resolve));
+  }
 }

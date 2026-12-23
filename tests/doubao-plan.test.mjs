@@ -16,7 +16,7 @@ const { outputFiles } = await build({
     "export { tickPlanLyrics } from './src/core/plan-workflow';",
     "export { planPuleAction } from './src/core/plan-pule';",
     "export { planQishuiStudioAction } from './src/core/plan-qishui-studio';",
-    "export { saveQishuiStudioSettings } from './src/core/qishui-studio';",
+    "export { saveQishuiStudioSettings, recordQishuiStudioCheckpoint } from './src/core/qishui-studio';",
     "export { saveMiguTemplate } from './src/core/migu-templates';",
     "export { DoubaoLyricRunner } from './src/main/doubao-lyric-runner';",
     "export { DoubaoLyrics } from './src/core/doubao-lyrics';",
@@ -26,7 +26,7 @@ const compiled = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
   compiled, compiled.exports, createRequire(import.meta.url), project);
 const { Repository, PlanCenterService, executePlanCenter, CenterStore, tickPlanLyrics, planPuleAction, DoubaoLyricRunner, DoubaoLyrics, saveMiguTemplate,
-  planQishuiStudioAction, saveQishuiStudioSettings } = compiled.exports;
+  planQishuiStudioAction, saveQishuiStudioSettings, recordQishuiStudioCheckpoint } = compiled.exports;
 const engineContent = "写一首女声叙事歌曲，保留演唱符号和段落。\n参考风格只用于编曲。";
 const initialLyrics = "[Verse 1 | 弱]\r\n院里风声轻~\r\n\r\n[Interlude · 笛]";
 const finalLyrics = "[Pre-Chorus | 中阮 · 弱]\r\n> 一枚灯影‿\r\n\r\n（收声）∧…";
@@ -259,6 +259,47 @@ test("the Qishui account supplies the frozen engine and its professional node re
   const [dispatch] = planQishuiStudioAction(studio, "qishuiStudioJobs", {});
   assert.equal(dispatch.settings.promptTemplateId, engineId);
   assert.deepEqual([dispatch.input.style, dispatch.input.lyrics], [style, finalLyrics]);
+
+  // Seed the durable results of an AI export under the same stage and external request.
+  const activeRun = store.get("run", run.id);
+  const publication = { platform: "fanqie", accountId: randomUUID(), artistId: randomUUID() };
+  const draft = { ...activeRun.snapshot.workflow.qishuiStudio, writingMode: "ai", publication,
+    aiSong: { inspiration: "验收曲", modelCategory: "auto", materials: { referenceImages: [], characters: [], scenes: [] } } };
+  store.put("run", { ...activeRun, source: "publication_task",
+    snapshot: { ...activeRun.snapshot, workflow: { ...activeRun.snapshot.workflow, qishuiStudio: draft } } });
+  const originalRequest = dispatch.input.requestId;
+  const base = { accountId, requestId: originalRequest, promptTemplateId: engineId, publication, at: now().toISOString() };
+  const candidate = { messageId: "original-reply", title: "第一首", ordinal: 0 };
+  recordQishuiStudioCheckpoint(repo, { ...base, phase: "generating" });
+  const checkpoint = { ...base, phase: "exporting", candidateId: "0_123", title: "台阶上的风",
+    conversationUrl: "https://music.douyin.com/studio/agent?session_id=original" };
+  const first = { candidate, title: "台阶上的风", state: "missing" };
+  const second = { candidate: { ...candidate, ordinal: 1, title: "第二首" }, title: "风过台阶", state: "missing" };
+  recordQishuiStudioCheckpoint(repo, { ...checkpoint, aiExport: [first, second] });
+  recordQishuiStudioCheckpoint(repo, { ...checkpoint, aiExport: [{ ...first, state: "requested" }, second] });
+  const downloaded = { ...first, state: "downloaded",
+    artifact: { token: randomUUID(), extension: "mp3", sha256: "a".repeat(64), lyrics: "第一首歌词" } };
+  recordQishuiStudioCheckpoint(repo, { ...checkpoint, aiExport: [downloaded, second] });
+  planQishuiStudioAction(studio, "qishuiStudioRecord", { runId: run.id, status: {
+    requestId: originalRequest, state: "unknown", step: "ai-export-review", reason: "QISHUI_AI_EXPORT_REVIEW_REQUIRED",
+    exportCanResume: true, exportProgress: ["downloaded", "missing"], conversationUrl: checkpoint.conversationUrl,
+  } });
+  assert.equal(store.get("run", run.id).state, "blocked");
+  assert.deepEqual(store.get("stage", dispatch.attemptId).result.exportProgress, ["downloaded", "missing"]);
+  assert.deepEqual(planQishuiStudioAction(studio, "qishuiStudioJobs", {}), []);
+  const resumed = center.retry({ attemptId: dispatch.attemptId });
+  assert.equal(resumed.id, dispatch.attemptId);
+  assert.equal(resumed.externalTaskId, originalRequest);
+  const [continued] = planQishuiStudioAction(studio, "qishuiStudioJobs", {});
+  assert.equal(continued.resumeOriginalExport, true);
+  assert.equal(continued.input.requestId, originalRequest);
+  recordQishuiStudioCheckpoint(repo, { ...checkpoint, aiExport: [downloaded, { ...second, state: "requested" }] });
+  planQishuiStudioAction(studio, "qishuiStudioRecord", { runId: run.id, status: {
+    requestId: originalRequest, state: "unknown", step: "ai-export-review", reason: "QISHUI_AI_EXPORT_REVIEW_REQUIRED",
+    exportCanResume: false, exportProgress: ["downloaded", "requested"], conversationUrl: checkpoint.conversationUrl,
+  } });
+  assert.throws(() => center.retry({ attemptId: dispatch.attemptId }), /QISHUI_AI_EXPORT_REVIEW_REQUIRED/);
+  assert.deepEqual(planQishuiStudioAction(studio, "qishuiStudioJobs", {}), []);
 });
 
 for (const scenario of [

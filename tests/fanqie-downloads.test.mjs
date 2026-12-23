@@ -22,6 +22,7 @@ const { outputFiles } = await build({
     export { PlanCenterService } from './src/core/plan-center';
     export { fanqieDirectoryCleanupStatus, planFanqieDirectoryAction } from './src/core/plan-fanqie-directory';
     export { createPlanFanqieDirectoryPublisher } from './src/main/fanqie/plan-directory-publisher';
+    export { repairFanqieDirectorySidecars } from './src/main/fanqie/directory-sidecars';
     export { callPublicationTasks, tickPublicationTasks } from './src/core/publication-task-integration';
   `, resolveDir: project },
   bundle: true, write: false, platform: "node", format: "cjs", packages: "external",
@@ -32,7 +33,7 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
 );
 const { Repository, setDownloadDirectory, recordFanqieArchiveAudio, readFanqieDownloadArchive, assertFanqieDownloadTrack, FanqieUploadBroker, FanqieCatalogSession } = mod.exports;
 const { PlanCenterService, fanqieDirectoryCleanupStatus, planFanqieDirectoryAction, createPlanFanqieDirectoryPublisher,
-  callPublicationTasks, tickPublicationTasks } = mod.exports;
+  repairFanqieDirectorySidecars, callPublicationTasks, tickPublicationTasks } = mod.exports;
 
 function archiveFixture(t) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "rainfall-fanqie-download-")));
@@ -72,6 +73,23 @@ function archiveFixture(t) {
 
 const folderA = "素素_陈白_狐_国语苦情";
 const folderB = "素素_陈天狐_国语苦情";
+
+test("Fanqie repairs a legacy recording with a same-stem cover and can still read older covers", async t => {
+  const f = archiveFixture(t);
+  const folder = f.write(folderA, {
+    "夜里_A_abcdefabcdef.wav": "audio",
+    "夜里_歌词_abcdefabcdef.txt": "歌词",
+    "旧歌.wav": "another song",
+    "旧歌-封面.jpg": "old cover",
+  });
+  const track = f.scan().items.find(item => item.title === "夜里 - A");
+  assert.equal(track.coverRepair.filename, "夜里_A_abcdefabcdef.jpg");
+  assert.equal(path.basename(f.scan().items.find(item => item.title === "旧歌").source.cover.file), "旧歌-封面.jpg");
+  const repaired = await repairFanqieDirectorySidecars(track, async () => f.scan().items.find(item => item.id === track.id),
+    async () => {}, async () => Buffer.from("new cover"));
+  assert.equal(repaired.title, track.title);
+  assert.equal(repaired.source.cover.file, path.join(folder, "夜里_A_abcdefabcdef.jpg"));
+});
 
 test("Fanqie scans legacy and platform-staged tracks with scoped A/B singers and ignores other platforms and accounts", t => {
   const f = archiveFixture(t);

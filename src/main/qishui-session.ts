@@ -2,6 +2,7 @@ import type { Page } from "playwright-core";
 import { setTimeout as delay } from "node:timers/promises";
 import { qishuiOrigin, type QishuiSessionState } from "../shared/qishui";
 import { qishuiFullSongReleaseName } from "./qishui-song-detail-action";
+import { recoverPlatformLogin } from "./platform-login-recovery";
 
 export async function isQishuiLoginPage(page: Page): Promise<boolean> {
   try {
@@ -32,7 +33,14 @@ export async function waitForQishuiLoginRecovery(page: Page, check: () => void, 
     check();
     if (!await isQishuiLoginPage(page)) return;
   } while (performance.now() < deadline);
-  throw Error(code);
+  await recoverPlatformLogin(page, {
+    code, guard: check,
+    authenticated: async candidate => {
+      const state = await inspectQishuiSession(candidate);
+      return state === "studio_ready" || state === "release_page" || state === "release_form" ||
+        state === "unverified" && await candidate.locator('[data-e2e-authenticated="true"]').filter({ visible: true }).count() > 0;
+    },
+  });
 }
 
 export async function readQishuiSessionStorage(page: Page) {

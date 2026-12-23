@@ -2,6 +2,83 @@ function Get-RainfallAbsolutePath([string]$Path) {
   [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
 }
 
+function New-RainfallRemovalMeasurement([string]$VolumePath, $CombinedMeasurement) {
+  if ($IsWindows -and !('Rainfall.RetentionFileInfo' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace Rainfall {
+    public static class RetentionFileInfo {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileIdInfo {
+            public ulong VolumeSerial, Low, High;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(
+            SafeFileHandle file, int infoClass, out FileIdInfo result, uint length);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetDiskFreeSpaceEx(
+            string directory, out ulong available, out ulong total, out ulong free);
+
+        public static string Identity(string path) {
+            using var file = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            if (!GetFileInformationByHandleEx(file, 18, out var info, 24))
+                return null;
+            return $"{info.VolumeSerial:x16}:{info.High:x16}{info.Low:x16}";
+        }
+
+        public static long? FreeBytes(string path) {
+            return GetDiskFreeSpaceEx(path, out _, out _, out var free) ? (long)free : null;
+        }
+    }
+}
+'@
+  }
+  $before = if ($IsWindows) { [Rainfall.RetentionFileInfo]::FreeBytes($VolumePath + [IO.Path]::DirectorySeparatorChar) }
+  @{
+    Path = $VolumePath; Before = $before; Logical = 0L; Unique = 0L; Unknown = 0; Combined = $CombinedMeasurement
+    Ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  }
+}
+
+function Get-RainfallRemovalFiles([IO.FileInfo[]]$Files) {
+  foreach ($file in $Files) {
+    $id = if ($IsWindows) {
+      try { [Rainfall.RetentionFileInfo]::Identity($file.FullName) } catch { $null }
+    }
+    [pscustomobject]@{ Path = $file.FullName; Bytes = $file.Length; Identity = $id }
+  }
+}
+
+function Add-RainfallRemovedFiles($Measurement, $Files, [switch]$CheckExists) {
+  foreach ($file in $Files) {
+    if ($CheckExists -and (Test-Path -LiteralPath $file.Path)) { continue }
+    for ($scope = $Measurement; $null -ne $scope; $scope = $scope.Combined) {
+      $scope.Logical += $file.Bytes
+      if (!$file.Identity) { $scope.Unknown++ }
+      elseif ($scope.Ids.Add($file.Identity)) { $scope.Unique += $file.Bytes }
+    }
+  }
+}
+
+function Get-RainfallRemovalMeasurement($Measurement) {
+  $after = if ($IsWindows) { [Rainfall.RetentionFileInfo]::FreeBytes($Measurement.Path + [IO.Path]::DirectorySeparatorChar) }
+  [pscustomobject]@{
+    logicalBytesRemoved = $Measurement.Logical
+    uniqueFileBytesRemoved = if (!$Measurement.Unknown) { $Measurement.Unique }
+    filesWithoutIdentity = $Measurement.Unknown
+    diskFreeBeforeBytes = $Measurement.Before
+    diskFreeAfterBytes = $after
+    diskFreeDeltaBytes = if ($null -ne $Measurement.Before -and $null -ne $after) { $after - $Measurement.Before }
+  }
+}
+
 function Assert-RainfallPhysicalPath([string]$Path) {
   for ($part = Get-RainfallAbsolutePath $Path; $part; $part = Split-Path -Path $part -Parent) {
     $item = Get-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
@@ -117,15 +194,74 @@ function Test-RainfallArtifactProtected([string]$Path, $Protection) {
   $false
 }
 
-function Get-RainfallArtifactFiles([IO.DirectoryInfo]$Directory) {
+function Get-RainfallArtifactFiles([IO.DirectoryInfo]$Directory, [string[]]$KnownFixtureJunctions = @()) {
   $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
   $pending.Push($Directory)
   while ($pending.Count) {
     foreach ($item in $pending.Pop().EnumerateFileSystemInfos()) {
       if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        if ($item.FullName -in $KnownFixtureJunctions -and $item.LinkType -eq 'Junction') { continue }
         throw "产物内含链接，保留该目录：$($Directory.FullName)"
       }
       if ($item -is [IO.DirectoryInfo]) { $pending.Push($item) } else { $item }
+    }
+  }
+}
+
+function Remove-RainfallArtifactFile([IO.FileInfo]$File) {
+  $current = [IO.FileInfo]::new($File.FullName)
+  if (!$current.Exists -or ($current.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      $current.Length -ne $File.Length -or $current.LastWriteTimeUtc -ne $File.LastWriteTimeUtc) {
+    throw "清理前文件已变化：$($File.FullName)"
+  }
+  if ($current.IsReadOnly) { $current.IsReadOnly = $false }
+  [IO.File]::Delete($current.FullName)
+}
+
+function Remove-RainfallArtifactTree([IO.DirectoryInfo]$Directory, [IO.FileInfo[]]$Files) {
+  $root = Get-RainfallArtifactChild (Split-Path -Parent $Directory.FullName) $Directory.FullName
+  $prefix = $root.FullName + [IO.Path]::DirectorySeparatorChar
+  $folders = @(Get-ChildItem -LiteralPath $root.FullName -Directory -Recurse -Force)
+  if (($folders | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1) -or
+      ($Files | Where-Object { !$_.FullName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)) {
+    throw "清理前目录范围已变化：$($root.FullName)"
+  }
+  foreach ($group in $Files | Group-Object DirectoryName) {
+    Assert-RainfallPhysicalPath $group.Name
+    foreach ($file in $group.Group) { Remove-RainfallArtifactFile $file }
+  }
+  foreach ($folder in $folders | Sort-Object { $_.FullName.Length } -Descending) {
+    $entry = Get-RainfallArtifactChild (Split-Path -Parent $folder.FullName) $folder.FullName
+    [IO.Directory]::Delete($entry.FullName)
+  }
+  $root = Get-RainfallArtifactChild (Split-Path -Parent $root.FullName) $root.FullName
+  [IO.Directory]::Delete($root.FullName)
+}
+
+function Get-RainfallBuildRunFixtureJunctions([IO.DirectoryInfo]$Run) {
+  foreach ($sourceName in @('src', 'src-direct')) {
+    $qaRoot = Join-Path $Run.FullName "$sourceName-build"
+    if (!(Test-Path -LiteralPath $qaRoot -PathType Container)) { continue }
+    Assert-RainfallPhysicalPath $qaRoot
+    $expected = Join-Path $Run.FullName "$sourceName/node_modules"
+    Assert-RainfallPhysicalPath $expected
+    foreach ($fixture in Get-ChildItem -LiteralPath $qaRoot -Directory -Filter 'membership-ui-*' -Force) {
+      if ($fixture.Name -cnotmatch '^membership-ui-[0-9A-Za-z]{6}$') { continue }
+      $app = Join-Path $fixture.FullName 'app'
+      $modulePath = Join-Path $app 'node_modules'
+      $link = Get-Item -LiteralPath $modulePath -Force -ErrorAction SilentlyContinue
+      if (!$link -or $link.LinkType -ne 'Junction' -or ![IO.Path]::IsPathFullyQualified($link.Target) -or
+          (Get-RainfallAbsolutePath $link.Target) -ne $expected) { continue }
+      Assert-RainfallPhysicalPath $app
+      $manifestPath = Join-Path $app 'package.json'
+      if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf) -or
+          !(Test-Path -LiteralPath (Join-Path $app 'test-host.cjs') -PathType Leaf)) { continue }
+      $manifest = Get-RainfallArtifactChild $app $manifestPath
+      if ($manifest.Length -gt 4096) { continue }
+      $entry = Get-Content -LiteralPath $manifest.FullName -Raw | ConvertFrom-Json
+      if ($entry.name -ceq 'rainfall-membership-test' -and $entry.version -ceq '0.0.0' -and $entry.main -ceq 'test-host.cjs') {
+        $link.FullName
+      }
     }
   }
 }
@@ -151,7 +287,8 @@ function Remove-RainfallBuildRun([string]$RunsRoot, [string]$Path, $Protection, 
     return $false
   }
   $directory = Get-RainfallArtifactChild $RunsRoot $Path
-  Get-RainfallArtifactFiles $directory | Out-Null
+  $fixtureJunctions = @(Get-RainfallBuildRunFixtureJunctions $directory)
+  $files = @(Get-RainfallArtifactFiles $directory $fixtureJunctions)
   if (!$CurrentRun) {
     foreach ($child in $directory.EnumerateDirectories()) {
       $gitDirectory = Join-Path $child.FullName '.git'
@@ -165,7 +302,13 @@ function Remove-RainfallBuildRun([string]$RunsRoot, [string]$Path, $Protection, 
     }
   }
   $directory = Get-RainfallArtifactChild $RunsRoot $directory.FullName
-  Remove-Item -LiteralPath $directory.FullName -Recurse -Force
+  if ($fixtureJunctions.Count) {
+    $confirmed = @(Get-RainfallBuildRunFixtureJunctions $directory)
+    if ($confirmed.Count -ne $fixtureJunctions.Count -or @($fixtureJunctions | Where-Object { $_ -notin $confirmed }).Count) { return $false }
+    foreach ($junction in $confirmed) { [IO.Directory]::Delete($junction) }
+    $files = @(Get-RainfallArtifactFiles $directory)
+  }
+  Remove-RainfallArtifactTree $directory $files
   $true
 }
 
@@ -252,11 +395,10 @@ function Remove-RainfallBuildCaches([string]$CacheRoot, [string]$OutputDirectory
         $files = @(Get-RainfallArtifactFiles $item)
         if (Test-RainfallCacheHasData $item.FullName $files) { continue }
         $size = ($files | Measure-Object -Property Length -Sum).Sum
-        $item = Get-RainfallArtifactChild (Split-Path -Parent $entry) $entry
-        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+        Remove-RainfallArtifactTree $item $files
       } else {
         $size = $item.Length
-        Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
+        Remove-RainfallArtifactFile $item
       }
       $bytes += [long]$size
     } catch { Write-Warning "保留无法安全清理的构建缓存 $entry。$($_.Exception.Message)" }

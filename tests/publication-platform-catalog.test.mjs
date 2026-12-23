@@ -115,13 +115,13 @@ test("publication dropdowns and the workflow palette track the Platform Manageme
   await expect(musicOptions).toHaveText(updatedNames);
 
   for (const [view, field] of [["lyrics", "发布平台"], ["image", "发布平台"], ["history", "发布平台"],
-    ["music", "歌曲状态平台"], ["newPlan", "发布平台"], ["newPlan", "生成目录的发布平台"]]) {
+    ["music", "歌曲状态平台"], ["newPlan", "发布平台"]]) {
     await page.evaluate(view => window.show(view, true), view);
     await expect(page.getByLabel(field, { exact: true }).locator('option:not([value=""])')).toHaveText(updatedNames);
   }
   const palette = page.getByRole("group", { name: "流程模块", exact: true });
   const group = name => palette.getByRole("group", { name, exact: true });
-  await expect(group("创作工具").getByRole("button")).toHaveText(["AI作词", "创作中心"]);
+  await expect(group("创作工具").getByRole("button")).toHaveText(["AI作词", "豆包网页版", "网易天音", "创作中心"]);
   await expect(group("文本模型").getByRole("button", { name: "DeepSeek", exact: true })).toBeVisible();
   await expect(group("歌曲生成").getByRole("button", { name: "谱乐 AI", exact: true })).toBeVisible();
   await expect(group("发布平台").getByRole("button")).toHaveText(updatedNames);

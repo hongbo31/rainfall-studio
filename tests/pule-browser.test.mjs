@@ -1376,7 +1376,7 @@ test("parallel 谱乐 accounts use separate profiles and reuse only their own lo
   assert.equal(platformAccountLoginUrl("netease"), platformPageUrls.netease);
   const loginLanding = new URL("/", loginUrl).href;
   const oldPageUrl = new URL("/personal", loginUrl).href;
-  const signedInPage = '<h1>专属登录窗口</h1><aside><button aria-haspopup="dialog" aria-expanded="false" aria-label="谱乐测试账号 · 更多">个人空间</button></aside>';
+  const signedInPage = '<h1>专属登录窗口</h1><a href="/create">创作</a><div id="creation-area">制作歌曲</div><aside><button aria-haspopup="dialog" aria-expanded="false" aria-label="谱乐测试账号 · 更多">个人空间</button></aside>';
   let accountContext;
   const sessions = new PlatformBrowserSessions(root, async (profile, provider) => {
     launchCalls.push({ profile, provider });
@@ -1408,14 +1408,14 @@ test("parallel 谱乐 accounts use separate profiles and reuse only their own lo
     assert.equal(path.dirname(root), path.resolve(os.tmpdir()));
     await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
   });
-  assert.deepEqual(sessions.status(accountId), { opened: false, savedProfile: false });
+  assert.deepEqual(sessions.status(accountId), { opened: false, savedProfile: false, manualLoginPending: false, loginRecoveryPending: false });
   const taskPage = await sessions.withPulePage(accountId, abort.signal, async page => {
     await page.goto(puleCreateUrl);
     assert.equal(await page.getByRole("heading").innerText(), "专属登录窗口");
     return page;
   });
   assert.ok(taskPage.isClosed());
-  assert.deepEqual(sessions.status(accountId), { opened: false, savedProfile: true });
+  assert.deepEqual(sessions.status(accountId), { opened: false, savedProfile: true, manualLoginPending: false, loginRecoveryPending: false });
   assert.deepEqual(launchCalls, [{ profile, provider: "yourmusic" }]);
 
   await sessions.open(account, loginUrl, () => {});
@@ -1448,7 +1448,7 @@ test("parallel 谱乐 accounts use separate profiles and reuse only their own lo
     });
     assert.ok(otherPage.isClosed());
     assert.ok(!page.isClosed());
-    assert.deepEqual(sessions.status(otherId), { opened: false, savedProfile: true });
+    assert.deepEqual(sessions.status(otherId), { opened: false, savedProfile: true, manualLoginPending: false, loginRecoveryPending: false });
     assert.deepEqual(launchCalls.at(-1), { profile: accountBrowserDirectory(root, otherId), provider: "yourmusic" });
     const closed = page.waitForEvent("close", { timeout: 3_000 });
     abort.abort();
@@ -1457,7 +1457,7 @@ test("parallel 谱乐 accounts use separate profiles and reuse only their own lo
   });
   assert.ok(reusedTaskPage.isClosed());
   assert.equal(await loginPage.getByRole("heading").innerText(), "专属登录窗口");
-  assert.deepEqual(sessions.status(accountId), { opened: true, savedProfile: true });
+  assert.deepEqual(sessions.status(accountId), { opened: true, savedProfile: true, manualLoginPending: false, loginRecoveryPending: false });
   assert.equal((await sessions.puleStatus(accountId)).puleState, "signed_in");
 });
 
@@ -1466,7 +1466,7 @@ test("task windows on the same music account inherit login and isolate storage a
   const root = await fs.mkdtemp(path.join(temp, "rainfall-task-windows-"));
   const loginUrl = platformAccountLoginUrl("yourmusic");
   const origin = new URL(loginUrl).origin;
-  const fixturePage = '<h1>歌曲制作</h1><aside><button aria-haspopup="dialog" aria-expanded="false" aria-label="测试账号 · 更多">个人空间</button></aside>';
+  const fixturePage = '<h1>歌曲制作</h1><a href="/create">创作</a><div id="creation-area">制作歌曲</div><aside><button aria-haspopup="dialog" aria-expanded="false" aria-label="测试账号 · 更多">个人空间</button></aside>';
   const route = context => context.route("**/*", request => new URL(request.request().url()).origin === origin
     ? request.fulfill({ contentType: "text/html; charset=utf-8", body: fixturePage }) : request.abort());
   let loginContext;

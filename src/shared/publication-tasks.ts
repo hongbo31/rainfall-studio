@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { PlanCenterPublishAttempt, PlanCenterRun, PlanCenterStageAttempt, PlanWorkflowPublicationTarget } from "./plan-center";
 import { PlatformTargetSchema } from "./platform-config";
+import type { QishuiAiExport } from "./qishui";
 
 const id = z.uuid();
 const revision = z.number().int().positive();
@@ -112,6 +113,9 @@ export type PublicationPlanStage = (
   screenshotReason?: string;
   /** Already masked by Core for use in the task summary. */
   externalIdHint?: string;
+  exportProgress?: [QishuiAiExport[number]["state"], QishuiAiExport[number]["state"]];
+  exportCanResume?: boolean;
+  exportIssue?: string;
 };
 export type PublicationPlanProgress = {
   planId: string; title: string; runId?: string; source?: PlanCenterRun["source"]; owned?: boolean; updatedAt?: string; reason?: string;

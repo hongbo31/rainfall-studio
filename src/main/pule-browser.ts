@@ -210,30 +210,30 @@ export function stagePlanPuleWave(download: PuleWaveDownload, target: string,
   }, deadline);
 }
 
-async function matchesWave(file: string, expected: GeneratedAudioFile) {
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  return !!stat?.isFile() && stat.size === expected.bytes && await fileSha256(file) === expected.sha256;
-}
-
-function saveWave(download: PuleWaveDownload, directory: string, stem: string, songId: string, guard: () => void,
-  deadline?: number) {
+function saveWave(download: PuleWaveDownload, directory: string, stem: string, guard: () => void, deadline?: number) {
   return withDownloadedFile(download, directory, async temporary => {
-    const wave = await confirmDownloadedWave(temporary, guard);
-    const folderIdentity = identity(directory, true);
-    const names = [stem + ".wav", `${stem} ${createHash("sha256").update(songId).digest("hex").slice(0, 8)}.wav`];
-    for (const name of names) {
-      const destination = path.join(directory, name);
-      if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
-        if (await matchesWave(destination, wave)) return { wav: { name, path: destination }, folderIdentity };
-        continue;
-      }
+    await confirmDownloadedWave(temporary, guard);
+    const directoryIdentity = identity(directory, true);
+    const name = stem + ".wav";
+    for (let slot = 1; slot <= 1000; slot++) {
+      guard();
+      if (identity(directory, true) !== directoryIdentity) throw Error("PULE_OUTPUT_UNAVAILABLE");
+      const folder = slot === 1 ? directory : path.join(directory, `${stem} (${slot})`);
       try {
-        guard();
+        if (slot === 1) {
+          // A prior task can leave a companion without a WAV. Keep it with its original task.
+          if ([".txt", ".png"].some(extension => fs.lstatSync(path.join(folder, stem + extension), { throwIfNoEntry: false })))
+            continue;
+        } else {
+          // An exclusive directory gives the new recording its own WAV, TXT and cover namespace.
+          fs.mkdirSync(folder);
+        }
+        const folderIdentity = identity(folder, true);
+        const destination = path.join(folder, name);
         await fsp.copyFile(temporary, destination, fs.constants.COPYFILE_EXCL);
         return { wav: { name, path: destination }, folderIdentity };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        if (await matchesWave(destination, wave)) return { wav: { name, path: destination }, folderIdentity };
       }
     }
     throw Error("PULE_DOWNLOAD_FILE_CONFLICT");
@@ -723,7 +723,7 @@ export function createPuleBrowserJobs(port: Ports) {
                   throw Error("PULE_RESULT_UNCLEAR");
                 const folder = output(version);
                 const stem = safeWorkFilenameStem(title);
-                const { wav, folderIdentity } = await saveWave(download, folder, stem, songId, () => guardOutput(version),
+                const { wav, folderIdentity } = await saveWave(download, folder, stem, () => guardOutput(version),
                   suno ? performance.now() + puleDownloadTimeoutMs : deadline);
                 const recordingFolder = path.dirname(wav.path);
                 recordingFolders.set(wav.path, folderIdentity);

@@ -93,6 +93,19 @@ try {
   $second = New-Record 9 $now.AddDays(-2)
   $newest = New-Record 10 $now.AddDays(-1)
   $expiredRun = New-BuildRun 'rsb-11111111' ([int]::MaxValue) 1
+  $modules = Join-Path $expiredRun 'src/node_modules'
+  $null = Write-FixtureFile (Join-Path $modules 'fixture.js') 'test dependencies' $old
+  $membershipApp = Join-Path $expiredRun 'src-build/membership-ui-ABC123/app'
+  $null = Write-FixtureFile (Join-Path $membershipApp 'package.json') '{"name":"rainfall-membership-test","version":"0.0.0","main":"test-host.cjs"}' $old
+  $null = Write-FixtureFile (Join-Path $membershipApp 'test-host.cjs') 'fixture' $old
+  $null = New-Item -ItemType Junction -Path (Join-Path $membershipApp 'node_modules') -Target $modules
+  foreach ($folder in @($expiredRun,(Join-Path $expiredRun 'src'),$modules,(Join-Path $expiredRun 'src-build'),(Split-Path -Parent $membershipApp),$membershipApp)) {
+    (Get-Item -LiteralPath $folder).LastWriteTimeUtc = $old
+  }
+  $externalRun = New-BuildRun 'rsb-55555555' ([int]::MaxValue) 1
+  $externalJunction = Join-Path $externalRun 'external'
+  $null = New-Item -ItemType Junction -Path $externalJunction -Target $data
+  (Get-Item -LiteralPath $externalRun).LastWriteTimeUtc = $old
   $activeRun = New-BuildRun 'rsb-22222222' $PID (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
   $dirtyRun = New-BuildRun 'rsb-44444444' ([int]::MaxValue) 1
   $checkout = Join-Path $dirtyRun 'src'
@@ -116,8 +129,14 @@ try {
 
   $report = Invoke-RainfallBuildCacheRetention @options
   $output = $report.buildOutputs
-  Assert-That ($report.status -eq 'done' -and $report.errors -eq 0) "Sweep failed: $($report | ConvertTo-Json -Depth 5 -Compress)"
+  Assert-That ($report.status -eq 'done' -and $report.errors -eq 1) "Sweep failed: $($report | ConvertTo-Json -Depth 5 -Compress)"
   Assert-That ($output.installersRemoved -eq 3 -and $output.updateFeedsRemoved -eq 3 -and $output.runsRemoved -eq 1) "Unexpected output totals: $output"
+  Assert-That ($output.space.logicalBytesRemoved -eq $output.bytesRemoved -and
+    $output.space.uniqueFileBytesRemoved -gt 0 -and $output.space.filesWithoutIdentity -eq 0) 'Recorded build output sizes were not measured.'
+  Assert-That ($report.packageAndQaSpace.logicalBytesRemoved -eq
+    ($output.space.logicalBytesRemoved + $report.qaArtifacts.space.logicalBytesRemoved)) 'Combined logical size is inconsistent.'
+  Assert-That ($null -ne $report.packageAndQaSpace.diskFreeDeltaBytes -and $report.packageAndQaSpace.diskFreeDeltaBytes -eq
+    ($report.packageAndQaSpace.diskFreeAfterBytes - $report.packageAndQaSpace.diskFreeBeforeBytes)) 'Combined disk-space measurement is missing or inconsistent.'
   foreach ($removed in @($expired.Archive, $expired.Installer, "$($expired.Installer).sha256", $expired.Feed, $expiredRun, $temp, $electronTemp)) {
     Assert-That (!(Test-Path -LiteralPath $removed)) "Expired artifact remains: $removed"
   }
@@ -130,8 +149,13 @@ try {
   Assert-That ($again.qaArtifacts.Removed -eq 1 -and !(Test-Path -LiteralPath $qa)) 'Expired marked QA directory was not removed by the shared sweep.'
   Assert-That (Test-Path -LiteralPath $qaUnknown) 'Unmarked acceptance directory was removed.'
   Assert-That (Test-Path -LiteralPath (Join-Path $checkout 'uncommitted.txt')) 'An expired build run with local edits was deleted.'
+  Assert-That (Test-Path -LiteralPath $externalJunction) 'An unexpected external junction was removed.'
+  Assert-That (Test-Path -LiteralPath (Join-Path $data 'production/library.sqlite')) 'The junction target was modified.'
   Write-Output 'Seven-day shared retention fixture passed.'
 } finally {
+  if ($externalJunction -and (Get-Item -LiteralPath $externalJunction -Force -ErrorAction SilentlyContinue).LinkType -eq 'Junction') {
+    Remove-Item -LiteralPath $externalJunction -Force
+  }
   if (Test-Path -LiteralPath $fixture) {
     $confirmed = Get-RainfallArtifactChild (Get-RainfallAbsolutePath $WorkspaceRoot) $fixture
     Remove-Item -LiteralPath $confirmed.FullName -Recurse -Force

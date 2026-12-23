@@ -6,6 +6,7 @@ export type AccountSessionStatus = {
   opened: boolean;
   savedProfile: boolean;
   manualLoginPending?: boolean;
+  loginRecoveryPending?: boolean;
   loginState?: AccountLoginState;
   profileVerified?: boolean;
   qishuiState?: QishuiSessionState;
@@ -39,6 +40,7 @@ export const accountLoginLabels: Record<AccountLoginState, string> = {
 };
 
 export function accountLoginState(status?: AccountSessionStatus, authStatus?: string): AccountLoginState {
+  if (status?.loginRecoveryPending) return "expired";
   if (status?.loginState) return status.loginState;
   if (status?.puleState === "login_required" || status?.qishuiState === "login_required") return "expired";
   if (status?.puleState === "signed_in" ||
@@ -47,6 +49,7 @@ export function accountLoginState(status?: AccountSessionStatus, authStatus?: st
 }
 
 export function accountLoginText(status?: AccountSessionStatus) {
+  if (status?.loginRecoveryPending) return "任务等待官网登录";
   if (status?.manualLoginPending) return "普通浏览器登录待接续";
   if (status?.puleState) return puleLabels[status.puleState];
   if (status?.qishuiState) return qishuiLabels[status.qishuiState];

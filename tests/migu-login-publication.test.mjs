@@ -55,14 +55,17 @@ const complete = async job => {
   return { publishedTitles: job.songs.map(song => song.title), failedTitles: [] };
 };
 
-test("first configured creator waits for the matching confirmation and resumes the same batch", async t => {
+test("an existing browser session is rechecked before the manual batch uploads", async t => {
   let checks = 0;
   let uploads = 0;
   let passwordReads = 0;
   const f = fixture(t, async job => {
     assert.equal(typeof job.passwordLogin, "function");
     await job.onStep("checking-login");
-    await job.verifyLogin("creator:1234567", async () => { checks++; });
+    await job.verifyLogin("creator:1234567", async () => {
+      assert.equal(uploads, 0);
+      checks++;
+    });
     uploads++;
     return complete(job);
   }, () => async () => {
@@ -72,34 +75,29 @@ test("first configured creator waits for the matching confirmation and resumes t
   const { batchKey } = await f.service.preview(f.selection);
   await f.service.start({ ...f.selection, batchKey });
   const read = () => f.service.status(f.accountId);
-  const waiting = await until(read, value => !!value?.identityConfirmation);
-  assert.equal(waiting.step, "confirming-identity");
-  assert.equal(waiting.identityConfirmation.creatorId, "1234567");
-  assert.equal(uploads, 0);
-  assert.equal(fs.existsSync(path.join(f.stateDirectory, f.accountId + ".identity.json")), false);
-  assert.throws(() => f.service.confirmIdentity(f.accountId, randomUUID()), /MIGU_IDENTITY_CONFIRMATION_EXPIRED/u);
-  f.service.confirmIdentity(f.accountId, waiting.identityConfirmation.confirmationId);
   const result = await until(read, value => value?.state === "completed");
   assert.deepEqual(result.publishedTitles, ["模拟歌曲"]);
   assert.equal(passwordReads, 0);
   assert.equal(checks, 1);
   assert.equal(uploads, 1);
-  assert.equal(f.service.hasBoundIdentity(f.accountId, "creator:1234567"), true);
+  assert.equal(f.service.hasBoundIdentity(f.accountId, "creator:1234567"), false);
 });
 
-test("credential changes interrupt identity confirmation before any upload or binding", async t => {
+test("credential changes interrupt login verification before any upload or binding", async t => {
+  let rechecking = false;
   const f = fixture(t, async job => {
     await job.onStep("checking-login");
-    await job.verifyLogin("creator:1234567", async () => {});
+    await job.verifyLogin("creator:1234567", async () => {
+      rechecking = true;
+      await delay(5000, undefined, { signal: job.signal });
+    });
     assert.fail("a cancelled login must not reach upload");
   }, () => async () => ({ username: "fixture", password: "fixture", check: async () => {} }));
   const { batchKey } = await f.service.preview(f.selection);
   await f.service.start({ ...f.selection, batchKey });
   const read = () => f.service.status(f.accountId);
-  const waiting = await until(read, value => !!value?.identityConfirmation);
+  await until(() => rechecking, Boolean);
   f.service.cancelPasswordLogin(f.accountId);
-  assert.throws(() => f.service.confirmIdentity(f.accountId, waiting.identityConfirmation.confirmationId),
-    /MIGU_IDENTITY_CONFIRMATION_EXPIRED/u);
   const result = await until(read, value => value?.state === "stopped");
   assert.equal(result.reason, "MIGU_LOGIN_CONFIG_CHANGED");
   assert.equal(result.removedFiles, 0);
@@ -160,21 +158,20 @@ test("a configured plan with a valid session needs no password read", async t =>
   assert.equal(reads, 0);
 });
 
-test("an unverified creator stops a plan before password use or uploading", async t => {
+test("a plan stops before upload when the current login cannot be rechecked", async t => {
   let reads = 0;
   const f = fixture(t, async job => {
     await job.onStep("checking-login");
-    await job.onStep("logging-in");
-    await job.passwordLogin();
+    await job.verifyLogin("creator:1234567");
     assert.fail("an unverified creator must not start uploading");
   }, () => async () => {
     reads++;
-    throw Error("an unverified creator must not read the saved password");
+    throw Error("a session recheck must not read the saved password");
   });
   const plan = { ...f.selection, runId: randomUUID() };
   await f.service.startPlan(plan, async () => true);
   const result = await until(() => f.service.planStatus(plan), status => !!status && status.state !== "running");
-  assert.equal(result.reason, "MIGU_IDENTITY_CONFIRMATION_REQUIRED");
+  assert.equal(result.reason, "MIGU_LOGIN_UNVERIFIED");
   assert.equal(reads, 0);
   assert.ok(f.files.every(file => fs.existsSync(file)));
   assert.equal(f.service.hasBoundIdentity(f.accountId, "creator:1234567"), false);

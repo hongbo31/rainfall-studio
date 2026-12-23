@@ -920,11 +920,30 @@ async function scrollAiSongHistory(list: Locator, direction: "bottom" | "history
   }, direction);
 }
 
-function aiSongHistoryNavigation(list: Locator) {
+function aiSongHistoryNavigation(list: Locator, guard: Guard) {
+  const chat = list.locator('xpath=ancestor-or-self::*[contains(@class,"chatPanel-")][1]');
+  const latest = chat.getByRole("button", { name: "回到底部", exact: true }).filter({ visible: true });
   let bottomChecked = false;
+  let requestedLatest = false;
   let historyExhausted = false;
   let missingSince: number | undefined;
   return async (originalMissing: boolean) => {
+    // In a virtual conversation, the current reply may only mount after the site's own jump.
+    if (originalMissing && !requestedLatest && await latest.count() === 1 && await latest.isEnabled()) {
+      guard();
+      requestedLatest = true;
+      try {
+        await traceBrowserOperation("click", "ai-return-to-conversation-bottom", "current-chat-latest-reply", 1500,
+          () => latest.click({ timeout: 1500 }));
+        bottomChecked = true;
+        historyExhausted = false;
+        missingSince = Date.now();
+        return true;
+      } catch (error) {
+        guard();
+        if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+      }
+    }
     if (!bottomChecked) {
       bottomChecked = true;
       if (await scrollAiSongHistory(list, "bottom")) return true;
@@ -942,7 +961,7 @@ function aiSongHistoryNavigation(list: Locator) {
 
 async function locateQishuiAiSongCard(page: Page, candidate: QishuiAiSongCandidate, guard: Guard, pair?: SavedSongPair) {
   const { list, replies, scoped } = aiSongHistory(page);
-  const navigate = aiSongHistoryNavigation(list);
+  const navigate = aiSongHistoryNavigation(list, guard);
   const id = (messageId: string) => page.locator(`[data-agent-message-id=${JSON.stringify(messageId)}]`);
   const missing = "QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE";
   const timeout = 30_000;
@@ -1150,7 +1169,7 @@ export async function openQishuiAiReleaseEntry(page: Page, matches: (candidate: 
   let stable = 0;
   let otherCompletedReplySeen = false;
   const { list, replies, scoped } = aiSongHistory(page);
-  const navigate = aiSongHistoryNavigation(list);
+  const navigate = aiSongHistoryNavigation(list, guard);
   await traceBrowserOperation("wait", "ai-locate-release-candidate", "saved-conversation-song", timeout, async () => {
     try {
       await waitUntil(guard, async () => {
@@ -1216,7 +1235,7 @@ export async function openQishuiAiSongEditor(page: Page, candidate: QishuiAiSong
     const unavailable = "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE";
     await retryQishuiDetailAction(guard, "ai-open-current-song-editor", [unavailable], retry =>
       clickQishuiSongDetailAction(page, editor, guard, retry ? qishuiDetailRetryDelayMs : actionTimeout,
-        unavailable, "ai-open-current-song-editor", { verifyTarget }));
+        unavailable, "ai-open-current-song-editor", { verifyTarget, verifiedPointer: true }));
   } else {
     const card = await locateQishuiAiSongCard(page, candidate, guard);
     const more = await uniqueVisible(page, card.getByRole("button", { name: "更多操作", exact: true }),
@@ -2084,9 +2103,14 @@ export async function readQishuiEditorProjectUrl(page: Page, guard: Guard) {
 
 /** Export one identified agent song. The caller must persist `file` before deleting its temporary path. */
 export async function exportQishuiAiSong(page: Page, candidate: QishuiAiSongCandidate,
-  settings: QishuiAiSongExportSettings, guard: Guard): Promise<QishuiAiSongExport> {
+  settings: QishuiAiSongExportSettings, guard: Guard, beforeExportSubmit?: () => Promise<void>): Promise<QishuiAiSongExport> {
   if (!settings.title.trim()) throw Error("QISHUI_AI_EXPORT_TITLE_REQUIRED");
   const conversation = QishuiAiConversationUrlSchema.safeParse(page.url());
+  const originalChat = conversation.success ? new URL(conversation.data) : undefined;
+  if (originalChat?.searchParams.get("locate_type") === "music_project") {
+    originalChat.searchParams.delete("locate_type");
+    originalChat.searchParams.delete("locate_payload");
+  }
   let fromDetail = settings.destination === "download" &&
     await openQishuiAiSongDetail(page, candidate, guard);
   let lyrics = "";
@@ -2096,9 +2120,9 @@ export async function exportQishuiAiSong(page: Page, candidate: QishuiAiSongCand
   }
   const recoverable = ["QISHUI_EDITOR_SOURCE_EMPTY", "QISHUI_AI_EDITOR_LOAD_TIMEOUT", "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE",
     "QISHUI_AI_EDITOR_ENTRY_UNAVAILABLE", ...splitPreSubmitErrors];
-  await retryQishuiDetailAction(guard, "ai-restore-original-song-editor", conversation.success ? recoverable : [], async retry => {
-    if (retry && conversation.success) {
-      await navigatePlatformPage(page, conversation.data, editorControlTimeout,
+  await retryQishuiDetailAction(guard, "ai-restore-original-song-editor", originalChat ? recoverable : [], async retry => {
+    if (retry && originalChat) {
+      await navigatePlatformPage(page, originalChat.href, editorControlTimeout,
         { platform: "ACCOUNT", origin: qishuiOrigin, guard, waitUntil: "domcontentloaded" });
       fromDetail = settings.destination === "download" && await openQishuiAiSongDetail(page, candidate, guard);
     }
@@ -2112,6 +2136,8 @@ export async function exportQishuiAiSong(page: Page, candidate: QishuiAiSongCand
   const exportDialog = await findQishuiExportDialog(page, guard);
   await configureQishuiExportDialog(exportDialog, settings, "ai", guard);
   const beforeExport = await qishuiEditorReplyIds(page);
+  guard();
+  await beforeExportSubmit?.();
   guard();
   const submittedAt = Date.now();
   await exportDialog.confirmExport.click({ timeout: exportFormTimeout });

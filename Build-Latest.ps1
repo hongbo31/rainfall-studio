@@ -7,6 +7,7 @@ param(
   [switch]$CleanupInstalled,
   [string]$UpdateFeedUrl,
   [string]$UpdateBaseSha256,
+  [string]$IsolatedPackagingRoot = $env:RAINFALL_ISOLATED_PACKAGING_ROOT,
   [string]$OutputDirectory,
   [string]$BuildRoot = $env:RAINFALL_BUILD_ROOT
 )
@@ -31,6 +32,7 @@ if ($Installer) {
 $git = (Get-Command git.exe -ErrorAction SilentlyContinue).Source
 if (!$git) { throw '请先安装 Git for Windows，并重新打开 PowerShell 7。' }
 . (Join-Path $PSScriptRoot 'scripts/Build-CacheRetention.ps1')
+. (Join-Path $PSScriptRoot 'scripts/Build-IsolatedPackagingRetention.ps1')
 
 function Invoke-BuildCommand($File, [string[]]$Arguments, $Failure) {
   & $File @Arguments
@@ -481,6 +483,14 @@ try {
     try { Register-RainfallBuildCacheSource $PSScriptRoot (Split-Path -Parent $pointerFile) }
     catch { Write-Warning '无法登记本机定期构建缓存清理。' }
   }
+  try {
+    $isolated = Get-RainfallIsolatedPackagingSettings (Split-Path -Parent $pointerFile) $IsolatedPackagingRoot
+    if ($isolated -and (Test-Path -LiteralPath $isolated.Root -PathType Container)) {
+      $activePaths = @($PSScriptRoot, $buildRoot, $output) + $isolated.KeptPaths
+      $cleanup = Invoke-RainfallIsolatedPackagingRetention $isolated.Root $activePaths (Get-RainfallArtifactProtection)
+      Write-Host "隔离打包准备副本已清理 $($cleanup.directories) 个目录，回收 $($cleanup.bytes) 字节。"
+    }
+  } catch { Write-Warning "新包已验证，隔离打包准备副本清理暂缓。$($_.Exception.Message)" }
   if (!$DeferCleanup -and !$Installer) {
     try {
       $result = Remove-RainfallSupersededBuilds $recordsRoot $runsRoot $record (Get-RainfallArtifactProtection) -CacheRoot $buildCache

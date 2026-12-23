@@ -82,8 +82,9 @@ function Get-RainfallVerifiedOutputFiles($Record, [string]$Kind, [datetime]$Cuto
   $files.ToArray()
 }
 
-function Invoke-RainfallBuildOutputRetention([string]$BuildRoot, [datetime]$Cutoff, $Protection) {
+function Invoke-RainfallBuildOutputRetention([string]$BuildRoot, [datetime]$Cutoff, $Protection, $CombinedMeasurement) {
   $report = [ordered]@{ archivesRemoved = 0; installersRemoved = 0; updateFeedsRemoved = 0; runsRemoved = 0; bytesRemoved = 0L; errors = 0 }
+  $measurement = New-RainfallRemovalMeasurement $BuildRoot $CombinedMeasurement
   $recordsRoot = Join-Path $BuildRoot 'records'
   if (Test-Path -LiteralPath $recordsRoot -PathType Container) {
     Assert-RainfallPhysicalPath $recordsRoot
@@ -132,8 +133,9 @@ function Invoke-RainfallBuildOutputRetention([string]$BuildRoot, [datetime]$Cuto
             # Remove only the verified files, and a feed directory only once it is empty.
             foreach ($file in $files) {
               $confirmed = Get-RainfallArtifactChild $file.DirectoryName $file.FullName
+              $identity = Get-RainfallRemovalFiles @($confirmed)
               Remove-Item -LiteralPath $confirmed.FullName -Force -ErrorAction Stop
-              $report.bytesRemoved += $file.Length
+              Add-RainfallRemovedFiles $measurement @($identity)
             }
             if ($kind -eq 'feed' -and !(Get-ChildItem -LiteralPath $record.Feed -Force | Select-Object -First 1)) {
               $folder = Get-RainfallArtifactChild (Split-Path -Parent $record.Feed) $record.Feed
@@ -153,13 +155,23 @@ function Invoke-RainfallBuildOutputRetention([string]$BuildRoot, [datetime]$Cuto
         if ($entry.CreationTimeUtc -gt $Cutoff -or $entry.LastWriteTimeUtc -gt $Cutoff -or
             !(Read-RainfallRunOwner $runs $entry.FullName) -or (Test-RainfallArtifactProtected $entry.FullName $Protection)) { continue }
         $run = Get-RainfallArtifactChild $runs $entry.FullName
-        $tree = Get-RainfallQaArtifactTree $run
-        if ($tree.LatestWriteUtc -le $Cutoff -and (Remove-RainfallBuildRun $runs $run.FullName $Protection)) {
-          $report.runsRemoved++
-          $report.bytesRemoved += $tree.Bytes
+        $junctions = @(Get-RainfallBuildRunFixtureJunctions $run)
+        $tree = Get-RainfallQaArtifactTree $run -KnownFixtureJunctions $junctions
+        if ($tree.LatestWriteUtc -gt $Cutoff) { continue }
+        $files = @(Get-RainfallRemovalFiles @(Get-RainfallArtifactFiles $run $junctions))
+        try {
+          if (Remove-RainfallBuildRun $runs $run.FullName $Protection) {
+            $report.runsRemoved++
+            Add-RainfallRemovedFiles $measurement $files
+          }
+        } catch {
+          Add-RainfallRemovedFiles $measurement $files -CheckExists
+          throw
         }
       } catch { $report.errors++ }
     }
   }
+  $report.space = Get-RainfallRemovalMeasurement $measurement
+  $report.bytesRemoved = $report.space.logicalBytesRemoved
   [pscustomobject]$report
 }

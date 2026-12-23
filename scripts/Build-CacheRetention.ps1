@@ -112,14 +112,16 @@ function Invoke-RainfallBuildCacheRetention {
     }
     foreach ($protected in $Protection.Paths) { Assert-RainfallPhysicalPath $protected }
     $report.status = 'done'
+    $packageAndQa = New-RainfallRemovalMeasurement $root
     try {
-      $report.buildOutputs = Invoke-RainfallBuildOutputRetention $root ($Now.ToUniversalTime().AddDays(-7)) $protection
+      $report.buildOutputs = Invoke-RainfallBuildOutputRetention $root ($Now.ToUniversalTime().AddDays(-7)) $protection $packageAndQa
       $report.errors += $report.buildOutputs.errors
     } catch { $report.errors++ }
     try {
-      $report.qaArtifacts = Invoke-RainfallQaArtifactRetention -BuildRoot $root -Now $Now -Protection $protection
+      $report.qaArtifacts = Invoke-RainfallQaArtifactRetention -BuildRoot $root -Now $Now -Protection $protection -CombinedMeasurement $packageAndQa
       $report.errors += $report.qaArtifacts.errors
     } catch { $report.errors++ }
+    $report.packageAndQaSpace = Get-RainfallRemovalMeasurement $packageAndQa
     $browserLock = $null
     try {
       if ([IO.Path]::IsPathFullyQualified($BrowserWorkspace) -and

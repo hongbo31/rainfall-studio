@@ -63,9 +63,14 @@ export async function verifyMaterialsArchive(file, { batch, units, media }) {
     expected.set(`${dataPrefix}/publication-payload.json`, { json: payload });
     expected.set(`${dataPrefix}/lyrics-original.txt`, { lyrics: snapshot.lyrics });
     expected.set(`${dataPrefix}/lyrics.txt`, { lyrics: payload.lyrics.plainText });
-    for (const [role, expectedMedia] of Object.entries(media)) expected.set(`${dataPrefix}/${role}.${expectedMedia.ext}`, { media: expectedMedia });
+    const assetFiles = {};
+    for (const [role, expectedMedia] of Object.entries(media)) {
+      const relative = role === "cover" ? `A/${snapshot.title}.${expectedMedia.ext}` : `${role}.${expectedMedia.ext}`;
+      assetFiles[role] = relative;
+      expected.set(`${dataPrefix}/${relative}`, { media: expectedMedia });
+    }
     return { unitId: unit.id, workId: unit.workId, recordingSlot: unit.recordingSlot ?? "audio_A", revision: snapshot.revision,
-      accountId: unit.accountId, bindingId: unit.bindingId, destinations: unit.destinations, snapshotDigest, dataPrefix };
+      accountId: unit.accountId, bindingId: unit.bindingId, destinations: unit.destinations, snapshotDigest, dataPrefix, assetFiles };
   });
   expected.set("README.txt", { readme: true });
   expected.set("manifest.json", { manifest: true });
@@ -93,7 +98,7 @@ export async function verifyMaterialsArchive(file, { batch, units, media }) {
       if (check.manifest) {
         const { exportedAt, ...manifest } = JSON.parse(text);
         assert.ok(typeof exportedAt === "string" && Number.isFinite(Date.parse(exportedAt)), "manifest export time");
-        assert.deepEqual(manifest, { formatVersion: 1, batchId: batch.id, mode: batch.mode,
+        assert.deepEqual(manifest, { formatVersion: 2, batchId: batch.id, mode: batch.mode,
           snapshotHash: batch.snapshotHash, units: expectedUnits }, "frozen manifest");
       }
     }

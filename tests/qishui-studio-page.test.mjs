@@ -883,15 +883,30 @@ test("汽水专业模式在提交前复核并恢复重绘清空的歌词和风�
   assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
 });
 
-test("汽水灵感创作确认纯音乐切换完成后再填词稿风格，空作品列表仍可生成", async t => {
+for (const [variant, labelled, decorative] of [
+  ["旧版开关", false, false],
+  ["官网开关滑块", true, false],
+  ["官网装饰滑块，轨道可点击", true, true],
+]) test(`汽水灵感创作确认纯音乐切换完成后再填词稿风格，空作品列表仍可生成（${variant}）`, async t => {
+  const knob = `<div class="semi-switch-knob" aria-hidden="true"
+    style="position:absolute;left:9px;width:4px;height:18px;background:white;${decorative ? "pointer-events:none" : ""}"></div>`;
   const nativeSwitch = `<div class="semi-switch" data-testid="pure-music-switch-toggle"
-    style="width:30px;height:18px;background:#777" onclick="setTimeout(()=>{
+    style="position:relative;width:30px;height:18px;background:#777" onclick="
+    document.body.dataset.pureTarget=event.target.className;
+    document.body.dataset.pureTrusted=String(event.isTrusted);
+    setTimeout(()=>{
       const checkbox=this.querySelector('input'); checkbox.checked=!checkbox.checked;
       checkbox.setAttribute('aria-checked',String(checkbox.checked));
+      document.body.dataset.pureClicks=String(Number(document.body.dataset.pureClicks||0)+1);
       document.querySelector('#simple textarea').value='';
-    },250)"><input type="checkbox" role="switch" class="semi-switch-native-control"
+    },250)">${labelled ? knob : ""}<input type="checkbox" role="switch" class="semi-switch-native-control"
       style="position:absolute;opacity:0;pointer-events:none" aria-checked="false"></div>`;
-  const emptyStudio = studio.replace('<div data-testid="pure-music-switch-toggle"><input type="checkbox" role="switch"></div>', nativeSwitch)
+  const switchMarkup = labelled
+    ? `<div data-testid="pure-music-switch" style="position:relative"><label style="display:block;height:18px">纯音乐</label>${nativeSwitch}
+         ${decorative ? "" : '<span style="position:absolute;top:18px;left:0;width:9px;height:18px;background:#aaa"></span>' +
+           '<span style="position:absolute;top:18px;left:13px;width:17px;height:18px;background:#aaa"></span>'}</div>`
+    : nativeSwitch;
+  const emptyStudio = studio.replace('<div data-testid="pure-music-switch-toggle"><input type="checkbox" role="switch"></div>', switchMarkup)
     .replace('<div id="advanced" hidden>', '<div id="advanced" hidden><textarea placeholder="输入你的灵感（隐藏编辑器）"></textarea>')
     .replace('<button data-testid="create-song-button"', '<button class="createBtnEnabled-test" style="background:green" data-testid="create-song-button"')
     .replace('<button>来自PC</button>', '<p>期待你的作品</p>')
@@ -899,6 +914,9 @@ test("汽水灵感创作确认纯音乐切换完成后再填词稿风格，空�
   const { page, input, settings, guard } = await setup(t, emptyStudio);
   const creation = await prepareQishuiCreation(page, input, settings, guard);
   assert.equal(await page.getByRole("switch").isChecked(), true);
+  assert.equal(await page.locator("body").getAttribute("data-pure-clicks"), "1");
+  assert.equal(await page.locator("body").getAttribute("data-pure-trusted"), "true");
+  assert.equal(await page.locator("body").getAttribute("data-pure-target"), labelled && !decorative ? "semi-switch-knob" : "semi-switch");
   assert.equal(await page.locator("#simple textarea").inputValue(), input.inspiration);
   assert.equal(await page.getByTestId("model-select").innerText(), "自动");
   let submitted = 0;

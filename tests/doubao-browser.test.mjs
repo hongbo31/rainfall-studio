@@ -135,6 +135,34 @@ test("both requested modes are verified and each turn returns only its complete 
   }
 });
 
+test("a delayed desktop promotion can redraw before closing and does not block a new conversation", async t => {
+  const page = await withPage(t, `
+    let promotionsClosed = 0;
+    const newChat = document.querySelector('[data-testid=create_conversation_button]');
+    newChat.disabled = true;
+    let promo;
+    function renderPromotion() {
+      const replacement = document.createElement('div');
+      replacement.setAttribute('role', 'dialog');
+      replacement.setAttribute('aria-modal', 'true');
+      replacement.style.cssText = 'position:fixed;inset:0;background:white;z-index:10';
+      replacement.innerHTML = '<h2>下载电脑版 新用户领 30 天订阅权益</h2>' +
+        '<button aria-label="关闭"></button><button>立即下载</button>';
+      replacement.querySelector('[aria-label=关闭]').onclick = () => {
+        promotionsClosed++;
+        replacement.remove();
+        newChat.disabled = false;
+      };
+      if (promo) promo.replaceWith(replacement); else document.body.append(replacement);
+      promo = replacement;
+    }
+    setTimeout(() => { renderPromotion(); renderPromotion(); }, 40);
+  `);
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, { ...timing, controlMs: 3000 });
+  assert.equal(JSON.parse(await chat.send("模拟作词")).turn, "1");
+  assert.deepEqual(await page.evaluate(() => [promotionsClosed, newConversations, sent.length]), [1, 1, 1]);
+});
+
 test("an option click without actual mode change sends nothing", async t => {
   const page = await withPage(t, "scenario='wrong-mode'; document.querySelector('#messages').textContent='专家';");
   await assert.rejects(prepareDoubaoChat(page, "expert", new AbortController().signal, timing), /DOUBAO_MODE_UNAVAILABLE/);

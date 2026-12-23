@@ -117,7 +117,7 @@ import {QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptS
 import {PlanWorkflowQishuiSubmittedSchema,type PlanWorkflowQishuiJob} from '../shared/plan-workflow-publication';
 import {QishuiFlow} from './qishui-flow';
 import { QishuiStudio, type OpenQishuiStudioRelease, type QishuiPlanExecution } from "./qishui-studio";
-import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiStudioSchemas, resolveQishuiPlanStyle,
+import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiAiExportResume, qishuiAiExportReview, qishuiStudioSchemas, resolveQishuiPlanStyle,
   type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 import type { PlanCenterRun } from "../shared/plan-center";
 import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
@@ -455,7 +455,8 @@ const tmeAiNative=new TmeAiNativePort(path.join(__dirname,'tme-ai-uia-host.ps1')
 const tmeAiCloud=new TmeAiCloudSessionManager({enableExistingAlbum:true,available:()=>mode==='production'&&!switching&&!closing});
 const accountIdentity=createAccountIdentityBroker({session:tmeAiCloud,rpc:(method,input)=>rpc(method,input),available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
 const automationBrowsers = createAutomationBrowserSettings(root);
-const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get);
+const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get,
+  () => mode === "production" && !offlineAcceptance && !switching && !closing);
 async function checkBrowserLyricDispatch(kind: "doubaoLyrics" | "tianyinLyrics", requestId: string) {
   if (!membershipAccess.required) return;
   if (!membershipAccess.entitlementsEnabled) {
@@ -477,10 +478,21 @@ const tianyinRunner = new TianyinLyricRunner({
   rpc,
   generate: async ({ requestId, accountId, writer, prompt }) => {
     const { account, guard } = await tianyinAccountScope(accountId, true);
+    let checkedAt = 0;
+    const checkRun = async () => {
+      guard();
+      if (performance.now() < checkedAt + 500 && checkedAt) return;
+      const status = await rpc("tianyinLyrics.status", { requestId });
+      guard();
+      if (!status.ok || status.value?.state !== "running") throw Error("TIANYIN_RUN_STOPPED");
+      checkedAt = performance.now();
+    };
     return accountBrowsers.withTianyinPage(account, guard, page => writeTianyinLyrics(page, { writer, prompt }, async () => {
+      checkedAt = 0;
+      await checkRun();
       await checkBrowserLyricDispatch("tianyinLyrics", requestId);
       guard();
-    }),
+    }, checkRun),
       { closeAfterSuccess: true });
   },
 });
@@ -656,7 +668,8 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
     if (!resumed) throw Error("QISHUI_AI_ORIGINAL_RELEASE_MISSING");
     return resumed;
   }
-  if (current?.requestId === requestId) {
+  const resumeOriginalExport = plan?.resumeOriginalExport && (!current || current.state === "unknown");
+  if (current?.requestId === requestId && !resumeOriginalExport) {
     if (plan && current.state === "candidate_ready" && current.title && current.candidateId)
       return qishuiStudio.releaseCandidate(accountId, requestId, { id: current.candidateId, title: current.title },
         settings, guard, openStudio, browserMode, undefined, plan);
@@ -665,7 +678,10 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
   const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
   guard();
   if (!previous.ok) throw Error(previous.error.code);
-  if (previous.value) {
+  const resumedExport = resumeOriginalExport ? previous.value as QishuiStudioRun | null : undefined;
+  if (resumeOriginalExport && (!resumedExport?.exportCanResume || resumedExport.reason !== qishuiAiExportReview))
+    return resumedExport ?? { requestId, state: "unknown", step: "ai-export-review", reason: qishuiAiExportReview };
+  if (previous.value && !resumedExport) {
     if (plan && previous.value.state === "candidate_ready" && previous.value.title && previous.value.candidateId)
       return qishuiStudio.releaseCandidate(accountId, requestId,
         { id: previous.value.candidateId, title: previous.value.title }, settings, guard,
@@ -682,9 +698,10 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
       const archived = requireCompleteArchive ? undefined : await rpc("internal.qishui.studio.archiveExport", archiveInput);
       guard();
       if (archived && !archived.ok) throw Error(archived.error.code);
+      const audioPath = archived?.value?.audioPath;
       const staticCover = await rpc("internal.qishui.studio.saveStaticCover", {
         accountId, requestId: input.requestId, target: input.publication, variant, title,
-        ...(requireCompleteArchive ? { prepareOnly: true } : {}),
+        ...(requireCompleteArchive ? { prepareOnly: true } : { audioPath }),
       });
       guard();
       if (!staticCover.ok) throw Error(staticCover.error.code);
@@ -720,7 +737,7 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
           const base64 = cover.toString("base64");
           if (requireCompleteArchive) coverBase64 = base64;
           else {
-            const saved = await rpc("internal.qishui.studio.saveCover", { ...coverInput, base64 });
+            const saved = await rpc("internal.qishui.studio.saveCover", { ...coverInput, base64, audioPath });
             guard();
             if (!saved.ok) throw Error(saved.error?.code ?? "DOWNLOAD_WRITE_FAILED");
           }
@@ -741,7 +758,7 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
       guard();
       if (!completed.ok) throw Error(completed.error.code);
       return completed.value;
-    });
+    }, resumedExport ?? undefined);
 }
 
 async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResult> {
@@ -927,12 +944,12 @@ async function pumpQishuiPlans() {
       attemptId: string; input: QishuiStudioInput; settings: QishuiStudioSettings; resume?: QishuiStudioRun;
     }> = jobs.value;
     const advance = async (job: typeof plans[number]) => {
-      const { runId, attemptId, input, settings, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease } = job;
+      const { runId, attemptId, input, settings, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease, resumeOriginalExport } = job;
       const recordWaiting = async () => {
         guard();
         await rpc("internal.planWorkflow.qishuiStudioRecord", { runId, status: {
           ...job.resume, requestId: input.requestId, state: "running", step: "waiting-account",
-          reason: retryOriginalRelease ? qishuiAiOriginalReleaseRetry : job.resume ? "QISHUI_RELEASE_WAITING_ACCOUNT" : "QISHUI_STUDIO_WAITING_ACCOUNT",
+          reason: resumeOriginalExport ? qishuiAiExportResume : retryOriginalRelease ? qishuiAiOriginalReleaseRetry : job.resume ? "QISHUI_RELEASE_WAITING_ACCOUNT" : "QISHUI_STUDIO_WAITING_ACCOUNT",
         } });
       };
       const check = async () => {
@@ -946,7 +963,7 @@ async function pumpQishuiPlans() {
       await check();
       let status: QishuiStudioRun;
       try {
-        status = await startQishuiStudio(input, settings, guard, { runId, check, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease });
+        status = await startQishuiStudio(input, settings, guard, { runId, check, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease, resumeOriginalExport });
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
         if (reason === "QISHUI_STUDIO_BUSY") return recordWaiting();
@@ -1232,6 +1249,8 @@ async function platformSession(method:string,input:unknown){
     const opening = method === "accountSession.open";
     if (opening) {
       if (offlineAcceptance) throw Error("TIANYIN_OFFLINE");
+      if (accountBrowsers.status(accountId).loginRecoveryPending)
+        return accountBrowsers.open(account, platformAccountLoginUrl(account.provider), guard, artistId);
       await accountBrowsers.withTianyinPage(account, guard, openTianyin);
     }
     const status = await accountBrowsers.neteaseStatus(accountId);
@@ -1250,7 +1269,7 @@ async function platformSession(method:string,input:unknown){
   }
   return method.endsWith('.open')
     ?accountBrowsers.open(account,platformAccountLoginUrl(account.provider),guard,artistId)
-    :{...(account.provider==='qishui'?await accountBrowsers.qishuiStatus(accountId):await accountBrowsers.webStatus(accountId,official[account.provider])),workWindow:accountBrowsers.workWindow(account)};
+    :{...(account.provider==='qishui'||account.provider==='miaoxiang'?await accountBrowsers.qishuiStatus(accountId):await accountBrowsers.webStatus(accountId,official[account.provider])),workWindow:accountBrowsers.workWindow(account)};
 }
 async function prepareQishuiRelease(input:unknown){
   const selection=QishuiReleaseSchema.parse(input);
@@ -2305,7 +2324,7 @@ function handlers() {
           const denied = await requirePlatform(["netease_tianyin"], "platform-management", "generate");
           if (denied && !denied.ok) throw Error(denied.error.code);
           guard();
-        }));
+        }, guard));
         return { ok: true, value };
       }
       throw Error("TIANYIN_ACTION");

@@ -1,8 +1,10 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param([switch]$Install, [switch]$UserStartup, [switch]$Watch, [string]$PowerShellPath)
+param([switch]$Install, [switch]$UserStartup, [switch]$Watch, [string]$PowerShellPath,
+  [switch]$DeferUntilNextDay)
 
 $ErrorActionPreference = 'Stop'
+if ($DeferUntilNextDay -and (!$Watch -or $Install)) { throw 'Deferred startup requires watch mode.' }
 . (Join-Path $PSScriptRoot 'Build-CacheRetention.ps1')
 $source = Get-RainfallAbsolutePath (Join-Path $PSScriptRoot '..')
 $launcher = Join-Path $env:LOCALAPPDATA 'RainfallStudioLauncher'
@@ -128,6 +130,15 @@ catch [IO.IOException] {
 try {
   $startupFile = Join-Path ([Environment]::GetFolderPath('Startup')) 'Rainfall Studio Artifact Retention.vbs'
   $lastDay = $null
+  if ($DeferUntilNextDay -and (Test-Path -LiteralPath $startupFile -PathType Leaf)) {
+    $lastDay = Get-RainfallBeijingRetentionDay ([DateTimeOffset]::UtcNow)
+    $loadedScripts = [ordered]@{}
+    foreach ($name in 'Build-CacheRetention.ps1', 'Build-ArtifactRetention.ps1', 'Build-OutputRetention.ps1', 'Build-QaArtifactRetention.ps1') {
+      $loadedScripts[$name] = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $name)).Hash
+    }
+    [pscustomobject]@{ status = 'waiting-for-next-beijing-day'; pid = $PID; deferredDay = $lastDay;
+      loadedScripts = $loadedScripts } | ConvertTo-Json -Compress -Depth 3
+  }
   $retryAt = [DateTimeOffset]::MinValue
   while (Test-Path -LiteralPath $startupFile -PathType Leaf) {
     $now = [DateTimeOffset]::UtcNow

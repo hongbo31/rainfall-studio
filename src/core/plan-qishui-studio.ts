@@ -14,7 +14,7 @@ import { defaultWorkflowQishuiAiInputs, defaultWorkflowQishuiInputs, qishuiDefau
   workflowOutputText, workflowQishuiInputsComplete, type WorkflowQishuiInputs } from "../shared/plan-workflow-fields";
 import { isQishuiStudioWorkflow, qishuiStudioNode, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
 import { qishuiReleaseSources } from "../shared/platform-directory";
-import { QishuiAiConversationUrlSchema, QishuiProjectUrlSchema, qishuiAiOriginalReleaseRetry, qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioProgressPrefix, qishuiStudioSchemas, qishuiStudioStepLabels, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
+import { QishuiAiConversationUrlSchema, QishuiProjectUrlSchema, QishuiAiExportProgressSchema, qishuiAiOriginalReleaseRetry, qishuiAiExportResume, qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioProgressPrefix, qishuiStudioSchemas, qishuiStudioStepLabels, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 
 function selectedQishuiInputs(inputs?: WorkflowQishuiInputs): WorkflowQishuiInputs {
   return inputs ? { title: "title", alternateTitle: "alternateTitle", ...inputs } : defaultWorkflowQishuiInputs;
@@ -174,6 +174,8 @@ const report = z.strictObject({ runId: z.uuid(), status: z.object({
   releaseUrl: z.url().optional(), alternateTitle: z.string().trim().max(200).optional(),
   conversationUrl: QishuiAiConversationUrlSchema.optional(),
   projectUrl: QishuiProjectUrlSchema.optional(),
+  exportProgress: QishuiAiExportProgressSchema.optional(), exportCanResume: z.boolean().optional(),
+  exportIssue: z.string().max(120).optional(),
   warnings: z.array(z.string().max(120)).max(10).optional(),
 }) });
 const live = new Set(["running", "waiting"]);
@@ -242,6 +244,7 @@ function listJobs(studio: Studio, store: CenterStore) {
       }
       return [{ runId: run.id, attemptId: attempt.id, input, settings, releaseSource, releaseLyrics, resume,
         ...(attempt.reason === qishuiAiOriginalReleaseRetry ? { retryOriginalRelease: true as const } : {}),
+        ...(attempt.reason === qishuiAiExportResume ? { resumeOriginalExport: true as const } : {}),
         ...(prompt?.name ? { promptEngine: prompt.name } : {}) }];
     });
   });
@@ -280,6 +283,7 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
     : status.state === "failed" || status.state === "stopped" ? "failed" : "waiting";
   const warning = status.warnings?.length ? qishuiStudioWarningMessage(status.warnings) : undefined;
   const conversationUrl = status.conversationUrl ?? QishuiAiConversationUrlSchema.safeParse(attempt.result?.conversationUrl).data;
+  const exportProgress = status.exportProgress ?? QishuiAiExportProgressSchema.safeParse(attempt.result?.exportProgress).data;
   const reason = status.state === "authorization" ? "QISHUI_STUDIO_AUTHORIZATION_REQUIRED"
     : status.state === "stopped" ? "QISHUI_STUDIO_STOPPED"
     : status.state === "running" && status.step === "waiting-existing-generation" ? "QISHUI_GENERATION_WAITING_EXISTING"
@@ -293,7 +297,9 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
       attempt.result?.screenshotReason === status.screenshotReason &&
       attempt.result?.releaseUrl === status.releaseUrl && attempt.result?.conversationUrl === conversationUrl &&
       attempt.result?.projectUrl === status.projectUrl &&
-      attempt.result?.alternateTitle === status.alternateTitle) return null;
+      attempt.result?.alternateTitle === status.alternateTitle &&
+      JSON.stringify(attempt.result?.exportProgress) === JSON.stringify(exportProgress) &&
+      attempt.result?.exportCanResume === status.exportCanResume && attempt.result?.exportIssue === status.exportIssue) return null;
   if (state === "succeeded" && status.title) {
     const item = store.get("item", attempt.itemId);
     if (item) store.put("item", { ...item, material: { ...item.material, title: status.title, source: "workflow" } });
@@ -308,6 +314,9 @@ function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, at
       ...(status.projectUrl ? { projectUrl: status.projectUrl } : {}),
       ...(conversationUrl ? { conversationUrl } : {}),
       ...(status.alternateTitle ? { alternateTitle: status.alternateTitle } : {}),
+      ...(exportProgress ? { exportProgress } : {}),
+      ...(status.exportCanResume !== undefined ? { exportCanResume: status.exportCanResume } : {}),
+      ...(status.exportIssue ? { exportIssue: status.exportIssue } : {}),
       ...(status.screenshotId ? { screenshotId: status.screenshotId } : {}),
       ...(status.screenshotReason ? { screenshotReason: status.screenshotReason } : {}) },
   });

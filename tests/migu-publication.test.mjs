@@ -16,6 +16,7 @@ const { outputFiles } = await build({
     export { freezePlanWorkflow, refreshPlanArtist } from './src/core/plan-workflow';
     export { setDownloadDirectory } from './src/core/download-archive';
     export { MiguPublication } from './src/main/migu/publication';
+    export { scanMiguMaterials } from './src/main/migu/materials';
     export { recordMiguUploadHistory } from './src/core/migu-publication-history';
   ` },
   bundle: true, write: false, platform: "node", packages: "external", format: "cjs",
@@ -24,7 +25,17 @@ const mod = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(mod, mod.exports,
   createRequire(import.meta.url), path.join(import.meta.dirname, "../build"));
 const { Repository, listMiguTemplates, saveMiguTemplate, deleteMiguTemplate, resolveMiguPublishScope,
-  freezePlanWorkflow, refreshPlanArtist, setDownloadDirectory, MiguPublication, recordMiguUploadHistory } = mod.exports;
+  freezePlanWorkflow, refreshPlanArtist, setDownloadDirectory, MiguPublication, scanMiguMaterials, recordMiguUploadHistory } = mod.exports;
+
+test("Migu prioritizes same-stem covers and can still match unambiguous older covers", async t => {
+  const { downloads } = fixture(t);
+  for (const name of ["第一首.wav", "第一首.txt", "第一首.jpg", "第一首-封面.jpg",
+    "旧歌.wav", "旧歌.txt", "旧歌-封面.jpg", "另一首.wav", "另一首.txt", "另一首-封面.wav", "另一首-封面.jpg"])
+    fs.writeFileSync(path.join(downloads, name), name);
+  const result = await scanMiguMaterials([downloads], new Map(), 10);
+  assert.deepEqual(Object.fromEntries(result.songs.map(song => [song.title, path.basename(song.cover.file)])),
+    { 第一首: "第一首.jpg", 旧歌: "旧歌-封面.jpg" });
+});
 
 function fixture(t) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "rainfall-migu-")));
