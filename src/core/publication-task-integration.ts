@@ -10,7 +10,7 @@ import {
 import { readSunoBrowserReceipt } from "../shared/plan-pule";
 import { workflowBrowserMusic } from "../shared/plan-workflow-fields";
 import { isQishuiStudioWorkflow, localPublicationPlatform, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
-import { QishuiAiExportProgressSchema, qishuiAiExportReview, qishuiStudioStepLabels } from "../shared/qishui";
+import { QishuiAiConversationUrlSchema, QishuiAiExportProgressSchema, qishuiAiExportReview, qishuiStudioStepLabels } from "../shared/qishui";
 import { miguErrors } from "../shared/migu";
 import { diagnosticRetentionMs, diagnosticRetentionSweepMs } from "../shared/diagnostic-retention";
 import { fanqieDownloadIssues } from "../shared/fanqie-downloads";
@@ -334,6 +334,9 @@ function planProgress(store: CenterStore, { task, run }: PublicationTaskList["ta
             exportProgress: QishuiAiExportProgressSchema.safeParse(result?.exportProgress).data,
             exportCanResume: typeof result?.exportCanResume === "boolean" ? result.exportCanResume : undefined,
             exportIssue: typeof result?.exportIssue === "string" ? result.exportIssue : undefined,
+            conversationUrl: stage === "music_submit" && state === "unknown" &&
+              (reason === "QISHUI_AI_REPLY_ACTION_UNAVAILABLE" || reason === "QISHUI_AI_REPLY_ACTION_UNCONFIRMED")
+              ? QishuiAiConversationUrlSchema.safeParse(result?.conversationUrl).data : undefined,
           });
         for (const { id, platform, accountId, state, reason, updatedAt, externalId } of publicationsByItem.get(item.id) ?? [])
           stages.set(`publish:${platform}:${accountId}`, {

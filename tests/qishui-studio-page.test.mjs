@@ -334,14 +334,28 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
     const { page, input } = await setup(t);
     const candidate = platform === "fanqie" ? { id: "301_303", title: "本轮第二首" }
       : { id: "301_302", title: "本轮经典候选" };
+    const finishedUrl = origin + "/test-download-finished";
+    let downloadState;
     if (platform === "fanqie") await page.evaluate(() => sessionStorage.setItem("fixtureFirstSong", "downloaded"));
     if (platform === "fanqie") page.once("download", transfer => {
       transfer.failure = async () => "canceled";
+      page.once("download", accepted => {
+        const failure = accepted.failure.bind(accepted);
+        accepted.failure = async () => {
+          downloadState = await page.locator("body").evaluate(body => ({ ...body.dataset }));
+          await page.goto(finishedUrl);
+          return failure();
+        };
+      });
     });
     let phase = "打开候选编辑器";
     const phases = [];
     const deadline = Date.now() + (unrelated ? 6_000 : platform === "fanqie" ? 70_000 : 40_000);
-    const guard = () => { assert.ok(Date.now() < deadline, `经典新版导出等待超时：${phase}`); };
+    const transferGuard = () => { assert.ok(Date.now() < deadline, `经典新版导出等待超时：${phase}`); };
+    const guard = () => {
+      transferGuard();
+      if (page.url() === finishedUrl) throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+    };
     const title = "测试导出歌名";
     const projectUrl = `${origin}/studio/agent?locate_type=music_project&session_id=test-session&locate_payload=` +
       encodeURIComponent(JSON.stringify({ v: 1, project_id: "7718520900253223720", request_id: "music-editor-fixture" }));
@@ -582,7 +596,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
     await page.evaluate(installEditorFixture, fixture);
     const operation = exportQishuiCandidate(page, candidate, title,
       { ...input, publication: { platform }, exportMode: "mixing-mastering", masteringStyle: "standard" }, guard,
-      step => { phase = step; phases.push(step); });
+      step => { phase = step; phases.push(step); }, transferGuard);
     if (unrelated) {
       await assert.rejects(operation, /经典新版导出等待超时：打开候选编辑器/u);
       assert.equal(await page.getByTestId("track-header").getByText("另一首已分轨作品", { exact: true }).count(), 1);
@@ -591,7 +605,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
       return;
     }
     const result = await operation;
-    const state = await page.locator("body").evaluate(body => ({ ...body.dataset }));
+    const state = downloadState ?? await page.locator("body").evaluate(body => ({ ...body.dataset }));
     assert.equal(state.editorSaved, platform === "fanqie" ? "true" : undefined);
     assert.equal(phases.includes("editor-reopening-1"), platform === "fanqie");
     assert.equal(state.exportedTitle, title);
@@ -628,6 +642,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
       assert.equal(result.lyrics, input.lyrics);
       assert.equal(state.downloaded, "true");
       assert.equal(state.downloadClicks, "2");
+      assert.equal(page.url(), finishedUrl);
       assert.ok(phases.includes("export-download-retrying-1"));
       assert.equal(state.currentMore, undefined);
       assert.equal(state.issue, undefined);

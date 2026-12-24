@@ -3,12 +3,12 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomInt, randomUUID } from "node:crypto";
-import type { Download, ElementHandle, Locator, Page, Request, Response } from "playwright-core";
+import type { Download, ElementHandle, Frame, Locator, Page, Request, Response } from "playwright-core";
 import type { QishuiAiSongInput, QishuiStudioInput } from "../shared/qishui";
 import { QishuiAiConversationUrlSchema, QishuiAiPublishUrlSchema, QishuiProjectUrlSchema, qishuiExportResultTimeoutMs, qishuiProjectIdFromUrl,
   qishuiAiVideoModels, qishuiModels, qishuiOrigin } from "../shared/qishui";
 import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
-import { clickQishuiSongDetailAction, qishuiFullSongReleaseName, qishuiSongDetailEditor,
+import { clickQishuiSongDetailAction, qishuiActionPointHits, qishuiFullSongReleaseName, qishuiSongDetailEditor, verifiedQishuiActionPoint,
   qishuiDetailRetryDelayMs, retryQishuiDetailAction, waitForQishuiReleaseAction } from "./qishui-song-detail-action";
 import { waitForQishuiLoginRecovery } from "./qishui-session";
 import { navigatePlatformPage } from "./browser-navigation";
@@ -513,6 +513,7 @@ export async function sendQishuiAiSongPrompt(page: Page, input: AiInput, guard: 
 const lyricAction = /^(?:生成歌词|开始写词|开始写歌词|写歌词|先写歌词)$/u;
 const buildSongAction = /^去创作歌曲$/u;
 const generateSongAction = /^(?:生成歌曲|开始生成歌曲|确认生成歌曲)$/u;
+const replyActionBlockedTimeout = 25_000;
 const actionControl = 'button, a[href], [role="button"], [role="link"], [role="menuitem"]';
 const aiAction = (scope: Locator, name: RegExp) => scope.getByRole("button", { name })
   .or(scope.locator(actionControl).filter({ hasText: name })).filter({ visible: true });
@@ -542,6 +543,18 @@ async function canClickAiReplyAction(control: Locator, guard: Guard) {
     if (error instanceof Error && error.name === "TimeoutError") return false;
     throw error;
   }
+}
+
+async function parametersMatchReply(workspace: Locator, row: Locator, replyIds: readonly string[]) {
+  if (await workspace.count() !== 1 || await row.count() !== 1) return false;
+  const sourceId = await workspace.getAttribute("data-agent-message-id", { timeout: 800 });
+  if (sourceId) return replyIds.includes(sourceId);
+  const normalize = (value: string) => value.replace(/\s+/gu, "").normalize("NFC");
+  const values = await workspace.evaluateAll(nodes => [...(nodes[0]?.querySelectorAll('textarea, [contenteditable="true"]') ?? [])]
+    .map(node => node instanceof HTMLTextAreaElement ? node.value : node.textContent ?? ""));
+  const card = normalize((await row.allTextContents())[0] ?? "");
+  const longValues = values.map(normalize).filter(value => value.length >= 30);
+  return longValues.length > 0 && longValues.every(value => card.includes(value));
 }
 
 async function openAiLyricsForSong(page: Page, row: Locator, guard: Guard,
@@ -643,6 +656,7 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
   let textReplies = 0;
   let observedReply: { id: string; snapshot: string; since: number } | undefined;
   let waitingForAction = false;
+  let actionBlockedSince: number | undefined;
   const busy = aiReplyStopButton(page);
   const failureNotices = qishuiGenerationFailureNotices(page);
   let oldNotices = existingNotices?.length ? existingNotices : undefined;
@@ -662,6 +676,7 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
     } else if (observedReply?.id !== latest.id || observedReply.snapshot !== snapshot) {
       observedReply = { id: latest.id, snapshot, since: Date.now() };
       waitingForAction = false;
+      actionBlockedSince = undefined;
     }
     const settled = observedReply && Date.now() - observedReply.since >= aiReplyStableMs;
     const newNotices = await readNotices().catch(error => {
@@ -797,8 +812,14 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
         const sideGenerate = aiAction(parameters, generateSongAction);
         const confirmingParameters = latest.parameters || /歌曲参数|确认卡|确认(?:歌曲|生歌|参数)/u.test(latest.text);
         const mayGenerate = !generationButtonReplies && (instrumental ? !latest.lyrics && !latest.hasDraftLyrics : lyricsReady);
-        const generate = mayGenerate ? await activeAiAction(inlineGenerate) ??
-          (confirmingParameters ? await activeAiAction(sideGenerate) : undefined) : undefined;
+        const inline = mayGenerate ? await activeAiAction(inlineGenerate) : undefined;
+        let side = mayGenerate && confirmingParameters ? await activeAiAction(sideGenerate) : undefined;
+        if (side && !inline) {
+          const sourceId = await parameters.getAttribute("data-agent-message-id", { timeout: 800 });
+          if ((sourceId && !replyIds.includes(sourceId)) ||
+            (await inlineGenerate.count() && !await parametersMatchReply(parameters, row, replyIds))) side = undefined;
+        }
+        const generate = inline ?? side;
         const lyricButton = !generationButtonReplies && !instrumental && !lyricsReady && !saw("lyrics") ?
           await activeAiAction(aiAction(row, lyricAction)) : undefined;
         const canBuild = !generationButtonReplies && !instrumental && latest.lyrics && !saw("build");
@@ -808,23 +829,40 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
           build = await openAiLyricsForSong(page, row, guard, stillCurrent, () => replyIds.forEach(id => checkedMenus.add(id)));
           if (build) openedBuild = { replyId: latest.id, control: build };
         }
-        const control = lyricButton ?? generate ?? build;
+        let control = lyricButton ?? generate ?? build;
         if (control && await stillCurrent()) {
-          if (!await canClickAiReplyAction(control, guard) || !await stillCurrent()) {
+          const action = lyricButton ? "lyrics" : generate ? "generate" : "build";
+          let target = "current-" + action + "-button";
+          let clickable = await canClickAiReplyAction(control, guard);
+          let point = !clickable && action === "generate" ? await verifiedQishuiActionPoint(page, control, stillCurrent) : undefined;
+          if (!clickable && !point && control === inline && side && await parametersMatchReply(parameters, row, replyIds)) {
+            control = side;
+            target = "current-parameters-panel-generate-button";
+            clickable = await canClickAiReplyAction(control, guard);
+            if (!clickable) point = await verifiedQishuiActionPoint(page, control, stillCurrent);
+          }
+          if ((!clickable && !point) || !await stillCurrent() || (point && !await qishuiActionPointHits(control, point)) ||
+            (control === side && await inlineGenerate.count() > 0 && !await parametersMatchReply(parameters, row, replyIds))) {
             waitingForAction = true;
+            actionBlockedSince ??= Date.now();
+            if (Date.now() - actionBlockedSince >= replyActionBlockedTimeout) {
+              await recordBrowserStep("wait", "error", "ai-reply-action-blocked", { target, code: "QISHUI_AI_REPLY_ACTION_UNAVAILABLE" });
+              throw Error("QISHUI_AI_REPLY_ACTION_UNAVAILABLE");
+            }
             await delay(Math.min(400, Math.max(0, deadline - Date.now())));
             continue;
           }
           waitingForAction = false;
-          const action = lyricButton ? "lyrics" : generate ? "generate" : "build";
+          actionBlockedSince = undefined;
           mark(action);
           openedBuild = undefined;
           if (action === "generate") generationButtonReplies = new Set(current.flatMap(reply => [reply.id, ...reply.aliases]));
           guard();
-          await traceBrowserOperation("click", `ai-conversation-${action}`, `current-${action}-button`, 5_000,
-            () => control.click({ timeout: 5_000 }).catch(error => {
+          const activeControl = control;
+          await traceBrowserOperation("click", `ai-conversation-${action}`, point ? `${target}-verified-pointer` : target, 5_000,
+            () => (point ? page.mouse.click(point.x, point.y) : activeControl.click({ timeout: 5_000 })).catch(error => {
               guard();
-              if (error instanceof Error && error.name === "TimeoutError")
+              if (point || error instanceof Error && error.name === "TimeoutError")
                 throw Error("QISHUI_AI_REPLY_ACTION_UNCONFIRMED", { cause: error });
               throw error;
             }));
@@ -839,6 +877,11 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
             await traceBrowserOperation("click", "ai-respond-in-conversation", "current-ai-composer", 10_000,
               () => sendAiComposerText(page, reply, guard));
           }
+        }
+        if (!control && confirmingParameters && mayGenerate && (await inlineGenerate.count() || await sideGenerate.count())) {
+          waitingForAction = true;
+          actionBlockedSince ??= Date.now();
+          if (Date.now() - actionBlockedSince >= replyActionBlockedTimeout) throw Error("QISHUI_AI_REPLY_ACTION_UNAVAILABLE");
         }
       }
     }
@@ -1874,9 +1917,11 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
 const exportDownloadWaitMs = 15 * 60_000;
 const downloadInterrupted = "QISHUI_EXPORT_DOWNLOAD_INTERRUPTED";
 const downloadEmpty = "QISHUI_EXPORT_DOWNLOAD_EMPTY";
+const downloadSourceUnverified = "QISHUI_EXPORT_DOWNLOAD_SOURCE_UNVERIFIED";
 
 export async function saveQishuiEditorExportDownload(page: Page, title: string, guard: Guard,
-  options: { click?: (button: Locator, timeout: number) => Promise<void>; onRetry?: (count: number) => void } = {}) {
+  options: { click?: (button: Locator, timeout: number, arm: Guard) => Promise<void>; onRetry?: (count: number) => void;
+    transferGuard?: Guard } = {}) {
   const deadline = Date.now() + exportDownloadWaitMs;
   const result = qishuiEditorExportResult(page);
   const song = page.getByTestId("agent-export-result-card").getByText(title.trim(), { exact: true }).filter({ visible: true });
@@ -1889,60 +1934,97 @@ export async function saveQishuiEditorExportDownload(page: Page, title: string, 
     await waitUntil(guard, async () => await result.count() === 1 && await scoped.count() === 1 &&
       await button.count() === 1 && await button.isEnabled(), clickTimeout, "QISHUI_EXPORT_DOWNLOAD_UNAVAILABLE");
     try {
-      return await receiveQishuiExportDownload(page, deadline, guard, () => {
+      return await receiveQishuiExportDownload(page, deadline, guard, options.transferGuard ?? guard, arm => {
         const remaining = Math.min(clickTimeout, deadline - Date.now());
         if (remaining <= 0) throw Error("QISHUI_EXPORT_DOWNLOAD_TIMEOUT");
-        return traceBrowserOperation("click", "editor-download-export", "download-exported-work", remaining,
-          () => options.click ? options.click(button, remaining) : button.click({ timeout: remaining }));
+        return traceBrowserOperation("click", "editor-download-export", "download-exported-work", remaining, () => {
+          if (options.click) return options.click(button, remaining, arm);
+          arm();
+          return button.click({ timeout: remaining });
+        });
       });
     } catch (error) {
-      guard();
       if (!(error instanceof Error) || ![downloadInterrupted, downloadEmpty].includes(error.message)) throw error;
+      guard();
       if (attempt >= 3) throw Error("QISHUI_EXPORT_DOWNLOAD_RETRY_EXHAUSTED", { cause: error });
       options.onRetry?.(attempt);
     }
   }
 }
 
-async function receiveQishuiExportDownload(page: Page, deadline: number, guard: Guard, click: () => Promise<void>) {
+async function receiveQishuiExportDownload(page: Page, deadline: number, guard: Guard, transferGuard: Guard,
+  click: (arm: Guard) => Promise<void>) {
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw Error("QISHUI_EXPORT_DOWNLOAD_TIMEOUT");
   let active: Download | undefined;
   let temporary: string | undefined;
   let saved = false;
+  let clickAt = 0;
+  let navigationTimer: ReturnType<typeof setTimeout> | undefined;
+  const editorUrl = page.url();
+  const navigations = new Set<Request>();
+  const navigationUrls = new Set<string>();
   const popups = new Set<Page>();
   let resolveDownload!: (download: Download) => void;
   let rejectDownload!: (error: unknown) => void;
   const started = new Promise<Download>((resolve, reject) => { resolveDownload = resolve; rejectDownload = reject; });
-  const onDownload = (download: Download) => resolveDownload(download);
+  const onRequest = (request: Request) => {
+    if (!clickAt || active || !request.isNavigationRequest()) return;
+    const previous = request.redirectedFrom();
+    if (previous) {
+      if (!navigations.has(previous)) return;
+    } else {
+      if (navigations.size || page.url() !== editorUrl || Date.now() - clickAt > 30_000) return;
+      try { if (request.frame() !== page.mainFrame()) return; }
+      catch { return; } // A frame-less request cannot establish download ownership.
+    }
+    navigations.add(request);
+    navigationUrls.add(request.url());
+  };
+  const onDownload = (download: Download) => {
+    if (!clickAt || active) return;
+    const owner = download.page();
+    if (owner === page ? (!navigationTimer && page.url() === editorUrl) || navigationUrls.has(download.url()) : popups.has(owner)) {
+      active = download;
+      clearTimeout(navigationTimer);
+      resolveDownload(download);
+    }
+  };
   const onPopup = (popup: Page) => {
+    if (!clickAt || active || navigationTimer || page.url() !== editorUrl || Date.now() - clickAt > 30_000) return;
     popups.add(popup);
     popup.on("download", onDownload);
   };
+  const onNavigation = (frame: Frame) => {
+    if (!clickAt || active || navigationTimer || frame !== page.mainFrame() || frame.url() === editorUrl) return;
+    navigationTimer = setTimeout(() => rejectDownload(Error(downloadSourceUnverified)), 8_000);
+  };
   const onClose = () => rejectDownload(Error("QISHUI_EXPORT_DOWNLOAD_PAGE_CLOSED"));
   page.on("download", onDownload);
+  page.on("request", onRequest);
+  page.on("framenavigated", onNavigation);
   page.on("popup", onPopup);
   page.on("close", onClose);
   const receive = traceBrowserOperation("wait", "editor-save-export-download", "export-audio-file", remaining, async () => {
-    active = await started;
-    guard();
-    const failure = await active.failure().catch(error => {
-      guard();
+    const download = await started;
+    transferGuard();
+    const failure = await download.failure().catch(error => {
+      transferGuard();
       throw Error(page.isClosed() ? "QISHUI_EXPORT_DOWNLOAD_PAGE_CLOSED" : downloadInterrupted, { cause: error });
     });
     if (failure) throw Error(downloadInterrupted);
-    guard();
-    const extension = path.extname(active.suggestedFilename()).toLowerCase();
+    transferGuard();
+    const extension = path.extname(download.suggestedFilename()).toLowerCase();
     temporary = path.join(os.tmpdir(), `rainfall-qishui-${randomUUID()}${extension || ".mp3"}`);
     let size: number;
     try {
-      await active.saveAs(temporary);
+      await download.saveAs(temporary);
       size = (await fs.stat(temporary)).size;
     } catch (error) {
       throw Error("QISHUI_EXPORT_DOWNLOAD_SAVE_FAILED", { cause: error });
     }
     if (size <= 0) throw Error(downloadEmpty);
-    guard();
+    transferGuard();
     return temporary;
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1953,7 +2035,8 @@ async function receiveQishuiExportDownload(page: Page, deadline: number, guard: 
       reject(error);
     }, remaining);
   });
-  void Promise.resolve().then(() => { guard(); return click(); }).catch(error => {
+  void Promise.resolve().then(() => click(() => { guard(); clickAt = Date.now(); })).catch(error => {
+    if (active || navigationTimer) return;
     try {
       guard();
       rejectDownload(error instanceof Error && error.message.startsWith("QISHUI_EXPORT_DOWNLOAD_")
@@ -1966,7 +2049,10 @@ async function receiveQishuiExportDownload(page: Page, deadline: number, guard: 
     return file;
   } finally {
     clearTimeout(timer);
+    clearTimeout(navigationTimer);
     page.off("download", onDownload);
+    page.off("request", onRequest);
+    page.off("framenavigated", onNavigation);
     page.off("popup", onPopup);
     page.off("close", onClose);
     for (const popup of popups) popup.off("download", onDownload);

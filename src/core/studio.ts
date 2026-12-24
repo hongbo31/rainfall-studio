@@ -82,6 +82,7 @@ import {initializePlatformConfigurations,listPlatformConfigurations,savePlatform
 import {publishSelection,savePublishSelection,previewPublication,publishSimple,listSimplePublicationRequests,listPublicationPendingTerms} from './simple-publication';
 import { artistNameFromSinger, baseArtistDefaults as baseDefaults } from "../shared/local-artist";
 import { assertPublicationCoverAsset, uploadPublicationCoverChunk } from "./publication-cover";
+import { lyricStylesAction } from "./lyric-styles";
 export { baseDefaults };
 
 const legacyManualCheckpoints = ["candidate", "cover", "finished"] as const;
@@ -617,6 +618,7 @@ export class Studio {
     if(isLyricFileMethod(method))return this.lyricService().fileAction(method,input);
     if(method.startsWith('planCenter.'))return executePlanCenter(this,method,input);
     const v: any = validate(method, input);
+    if (method.startsWith("lyricStyles.")) return lyricStylesAction(this, method, v);
     if(method.startsWith('publicationTasks.'))return callPublicationTasks(this,method,v);
     if (method.startsWith("lyricWriting.") && this.mode !== "production") throw Error("PRODUCTION_REQUIRED");
     if(method.startsWith('accountIdentity.'))return this.accountIdentityService().execute(method.slice('accountIdentity.'.length),v);

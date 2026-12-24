@@ -7,10 +7,23 @@ import {
 } from "../../shared/prompt-library";
 import { date, useStudio } from "../context";
 import LyricBlueprintLibrary from "./LyricBlueprintLibrary";
+import LyricStyleLibrary from "./LyricStyleLibrary";
+
+export default function PromptLibrary() {
+  const [view, setView] = useState<"custom" | "style">("custom");
+  return <section aria-label="提示词管理">
+    <div className="button-row" role="group" aria-label="提示词模块">
+      <button type="button" aria-pressed={view === "custom"} onClick={() => setView("custom")}>自定义提示词</button>
+      <button type="button" aria-pressed={view === "style"} onClick={() => setView("style")}>风格模块</button>
+    </div>
+    {view === "style" ? <section className="panel" aria-label="风格模块"><h2>风格模块</h2><LyricStyleLibrary /></section>
+      : <CustomPromptLibrary />}
+  </section>;
+}
 
 type Draft = Pick<SavedPrompt, "id" | "name" | "content"> & { revision: number | null };
 
-export default function PromptLibrary() {
+function CustomPromptLibrary() {
   const { call, data, notify } = useStudio();
   const countId = useId();
   const inFlight = useRef(false);
@@ -101,9 +114,9 @@ export default function PromptLibrary() {
   const linkedArtists = deleteId ? [...data.artists.filter((artist: { accountLocalArtist?: boolean }) => !artist.accountLocalArtist), ...(data.accountLocalArtists ?? [])]
     .filter((artist: { promptTemplateId?: string | null }) => artist.promptTemplateId === deleteId).length : 0;
   return (
-    <section className="panel prompt-library" aria-label="提示词管理">
+    <section className="panel prompt-library" aria-label="自定义提示词">
       <div className="section-title">
-        <h2>提示词管理</h2>
+        <h2>自定义提示词</h2>
         <button type="button" className="primary" disabled={busy || loading || !!draft} onClick={() => {
           setError("");
           setDeleteId(null);

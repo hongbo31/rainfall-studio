@@ -1,6 +1,6 @@
 import React, { useCallback, useState } from "react";
 import type { PublicationPlanProgress, PublicationPlanStage } from "../../shared/publication-tasks";
-import { qishuiAiExportReview } from "../../shared/qishui";
+import { qishuiAiArchiveSourceFailed, qishuiAiExportReview } from "../../shared/qishui";
 import { names, useStudio } from "../context";
 import { musicAssetProgressLabel, needsOutcomeCheck, noStageReason, planExecutionMessage, planStageLabels, planStageStatus, qishuiStudioProgressLabel,
   showsStageDiagnostics, textProviderCreditsRequired } from "../plan-execution-labels";
@@ -127,12 +127,21 @@ function PublicationTaskPlanCard({ plan: summary, formatIssue, openPlan, action,
               {item.stages.map(step => {
                 const progress = step.stage === "music_assets" && step.state === "waiting" && musicAssetProgressLabel(step.reason);
                 const failure = automationStageFailure(failures, step);
+                const retryArchive = step.reason === qishuiAiExportReview && qishuiAiArchiveSourceFailed(step.exportIssue, step.exportProgress);
+                const exportLabel = (state: keyof typeof exportStateLabels) => retryArchive && state === "archiving"
+                  ? "归档失败，可继续" : exportStateLabels[state];
                 return <li key={step.id} data-state={step.state}>
                   <span>{stageLabel(step)}</span><span>{progress || planStageStatus(step.state, step.reason, step.stage)}</span>
-                  {step.exportProgress && <small>A 版 {exportStateLabels[step.exportProgress[0]]} · B 版 {exportStateLabels[step.exportProgress[1]]}</small>}
-                  {step.reason === qishuiAiExportReview && step.exportIssue && <small>{formatIssue(step.exportIssue)}</small>}
-                  {step.reason === qishuiAiExportReview && step.exportCanResume && plan.state === "blocked" &&
-                    <button type="button" disabled={!!resuming} onClick={() => void resumeExport(step.id)}>从原任务补导</button>}
+                  {step.exportProgress && <small>A 版 {exportLabel(step.exportProgress[0])} · B 版 {exportLabel(step.exportProgress[1])}</small>}
+                  {step.reason === qishuiAiExportReview && step.exportIssue && <small>
+                    {retryArchive ? "本次归档未写入，已下载的音频可继续使用。" : formatIssue(step.exportIssue)}
+                  </small>}
+                  {step.reason === qishuiAiExportReview && (step.exportCanResume || retryArchive) && plan.state === "blocked" &&
+                    <button type="button" disabled={!!resuming} onClick={() => void resumeExport(step.id)}>
+                      {retryArchive ? "继续归档" : "从原任务补导"}</button>}
+                  {step.conversationUrl && <label>妙响原对话地址
+                    <input readOnly value={step.conversationUrl} onFocus={event => event.currentTarget.select()} />
+                  </label>}
                   {!progress && step.reason && !(step.state === "waiting" && qishuiStudioProgressLabel(step.reason)) &&
                     (step.reason !== plan.reason || checkPlan || showStageStatus && !creditsRequired) &&
                     <small>{formatIssue(step.reason)}</small>}

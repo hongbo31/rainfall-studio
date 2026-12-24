@@ -80,13 +80,13 @@ async function waitFor<T>(guard: Guard, read: () => Promise<T | undefined>, time
   });
 }
 
-async function clickExportDownload(locator: Locator, guard: Guard, timeout: number) {
+async function clickExportDownload(locator: Locator, guard: Guard, timeout: number, arm: Guard) {
   const blocked = "QISHUI_EXPORT_DOWNLOAD_BUTTON_BLOCKED";
   const pointAt = () => waitFor(guard, async () => await releaseButtonPoint(locator), timeout, blocked);
   const point = await pointAt();
   await hoverAt(locator, point, guard, blocked);
   // Hover can move the action row, so recompute the hit point.
-  await clickAt(locator, await pointAt(), guard, blocked, "download-exported-work");
+  await clickAt(locator, await pointAt(), guard, blocked, "download-exported-work", arm);
 }
 
 async function ready(locator: Locator, guard: Guard, code = "QISHUI_STUDIO_CONTROL_CHANGED", timeout = readyTimeout) {
@@ -234,12 +234,15 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
   if (skipped) throw Error(error);
 }
 
-async function clickAt(locator: Locator, point: PointerPoint, guard: Guard, code: string, target = code) {
+async function clickAt(locator: Locator, point: PointerPoint, guard: Guard, code: string, target = code, beforeClick?: Guard) {
   const bounds = await locator.boundingBox();
   if (!bounds || point.x < bounds.x || point.y < bounds.y || point.x >= bounds.x + bounds.width ||
     point.y >= bounds.y + bounds.height) throw Error(code);
-  await traceBrowserOperation("click", code, target, readyTimeout, () => locator.click({
-    force: true, position: { x: point.x - bounds.x, y: point.y - bounds.y }, timeout: readyTimeout }))
+  await traceBrowserOperation("click", code, target, readyTimeout, () => {
+    beforeClick?.();
+    return locator.click({
+      force: true, position: { x: point.x - bounds.x, y: point.y - bounds.y }, timeout: readyTimeout });
+  })
     .catch(error => {
       guard();
       if (error instanceof Error && error.name === "TimeoutError") throw Error(code, { cause: error });
@@ -1110,7 +1113,7 @@ async function confirmClassicCandidateEditor(page: Page, candidateTitle: string,
   }
 }
 export async function exportQishuiCandidate(page: Page, candidate: { id: string; title: string }, title: string,
-  input: QishuiStudioInput, guard: Guard, reportStep?: (step: string) => void):
+  input: QishuiStudioInput, guard: Guard, reportStep?: (step: string) => void, transferGuard?: Guard):
   Promise<{ file: string; lyrics: string; projectUrl?: never } | { projectUrl: string; file?: never }> {
   await selectQishuiClassicEditorCandidate(page, candidate, guard);
   let lyrics = input.lyrics.trim();
@@ -1205,8 +1208,9 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
   }
   reportStep?.("export-downloading");
   const file = await saveQishuiEditorExportDownload(page, title, guard, {
-    click: (button, timeout) => clickExportDownload(button, guard, timeout),
+    click: (button, timeout, arm) => clickExportDownload(button, guard, timeout, arm),
     onRetry: count => reportStep?.(`export-download-retrying-${count}`),
+    transferGuard,
   });
   return { file, lyrics };
 }

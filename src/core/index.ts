@@ -654,7 +654,7 @@ if (!startFanqieDownloadWorker() && port) {
     }
     if (method === "internal.qishui.studio.archiveExport") {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
-      return archiveQishuiStudioExport(studio.repo, input);
+      return archiveQishuiStudioExport(studio.repo, input, studio.root);
     }
     if (method === 'internal.qishui.work') return resolveQishuiWork(studio,input);
     if (method === "internal.qishui.studio.releaseFailures" || method === "internal.qishui.studio.releaseFailure") {

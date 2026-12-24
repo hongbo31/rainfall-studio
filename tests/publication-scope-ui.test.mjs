@@ -168,6 +168,22 @@ test('expanding a task shows ten real states and fetches stages only for the ope
  }
  assert.deepEqual(network,[]);
 });
+test('task center exposes the original Qishui conversation without retrying generation',async t=>{
+ for(const kind of ['center','center-browser']){
+  const {page,network}=await fixture(t);
+  await page.evaluate(value=>{window.ui.summaryFixture=true;window.ui.replyActionFailure=true;window.ui.setKind(value);},kind);
+  await page.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const card=page.locator('.publication-plan-card[data-state=failed]');
+  await card.getByText(/文案已送达 · 生成确认待处理/).waitFor();
+  await card.getByText('阶段明细',{exact:true}).click();
+  const address=card.getByRole('textbox',{name:'妙响原对话地址'});
+  await address.waitFor();
+  assert.equal(await address.inputValue(),'https://music.douyin.com/studio/agent?session_id=fixture-session');
+  assert.equal(await address.getAttribute('readonly'),'');
+  assert.equal((await page.evaluate(()=>window.ui.calls)).some(row=>row.method==='planCenter.retry'),false);
+  assert.deepEqual(network,[]);
+ }
+});
 test('task center shows the two export states and resumes the original export attempt in both views',async t=>{
  for(const kind of ['center','center-browser']){
   const {page,network}=await fixture(t);
@@ -180,6 +196,21 @@ test('task center shows the two export states and resumes the original export at
   await card.getByRole('button',{name:'从原任务补导',exact:true}).click();
   await card.getByText('A 版 已下载 · B 版 导出回执待核对',{exact:true}).waitFor();
   assert.equal(await card.getByRole('button',{name:'从原任务补导',exact:true}).count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(row=>row.method==='planCenter.retry')),
+   [{method:'planCenter.retry',input:{attemptId:'original-export-attempt'}}]);
+  assert.deepEqual(network,[]);
+ }
+});
+test('task center offers archive-only recovery when the source was rejected before any write',async t=>{
+ for(const kind of ['center','center-browser']){
+  const {page,network}=await fixture(t);
+  await page.evaluate(value=>{window.ui.summaryFixture=true;window.ui.exportReview=true;window.ui.archiveSourceFailure=true;window.ui.setKind(value);},kind);
+  await page.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const card=page.locator('.publication-plan-card[data-state=blocked]');
+  await card.getByText('阶段明细',{exact:true}).click();
+  await card.getByText('A 版 归档失败，可继续 · B 版 已下载',{exact:true}).waitFor();
+  await card.getByRole('button',{name:'继续归档',exact:true}).click();
+  await card.getByText('A 版 已下载 · B 版 导出回执待核对',{exact:true}).waitFor();
   assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(row=>row.method==='planCenter.retry')),
    [{method:'planCenter.retry',input:{attemptId:'original-export-attempt'}}]);
   assert.deepEqual(network,[]);

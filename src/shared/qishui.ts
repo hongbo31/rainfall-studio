@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { lyricStyleIdSchema } from "./lyric-styles";
 import { maxPublicationWorks } from "./platform-config";
 import { imageSelectionSchema } from "./platform-image";
 import { credentialFailureMessages } from "./credential-errors";
@@ -73,6 +74,7 @@ export const qishuiCanvasRetryReasons: ReadonlySet<string> = new Set([
 const account = z.strictObject({ accountId: z.uuid() });
 export const QishuiStudioSettingsSchema = account.extend({
   promptTemplateId: z.uuid().nullable(),
+  lyricStyleId: lyricStyleIdSchema.nullish(),
   songType: z.enum(["vocal", "instrumental"]),
   region: z.enum(["global", "china", "mainland"]),
   artistLink: z.literal("none"),
@@ -252,6 +254,11 @@ export const QishuiAiExportSchema = z.tuple([exportVersion, exportVersion]).refi
 export type QishuiAiExport = z.infer<typeof QishuiAiExportSchema>;
 export const qishuiAiExportCanResume = (exports?: QishuiAiExport) =>
   !!exports && exports.every(entry => entry.state !== "requested" && entry.state !== "archiving");
+export function qishuiAiArchiveSourceFailed(issue: unknown, progress: unknown) {
+  if (issue !== "DOWNLOAD_SOURCE_INVALID") return false;
+  const states = QishuiAiExportProgressSchema.safeParse(progress).data;
+  return states?.[0] === "archiving" && states[1] === "downloaded" || states?.[0] === "archived" && states[1] === "archiving";
+}
 export type QishuiStudioReleaseSource = {
   requestId: string;
   accountId: string;
@@ -473,6 +480,7 @@ export const qishuiStudioCreationErrors = {
   QISHUI_EXPORT_CONVERSATION_UNAVAILABLE: "汽水创作页没有唯一的活动对话区域，无法安全确认本次导出消息；请检查页面布局是否变化。",
   QISHUI_EXPORT_DOWNLOAD_BUTTON_BLOCKED: "已找到工程文件导出卡片的下载按钮，但按钮被遮挡或页面布局变化，无法确认安全点击位置；请查看失败截图。",
   QISHUI_EXPORT_DOWNLOAD_CLICK_FAILED: "已找到工程文件导出卡片的下载按钮，但浏览器未能完成点击；页面可能正在变化或按钮被拦截，请查看失败截图。",
+  QISHUI_EXPORT_DOWNLOAD_SOURCE_UNVERIFIED: "歌曲已导出，页面跳转后未能确认本次下载。请在汽水原作品的导出结果中补下载缺失版本。",
   QISHUI_EXPORT_DOWNLOAD_TIMEOUT: "已点击汽水的下载作品，但 15 分钟内浏览器没有交付音频文件。",
   QISHUI_EXPORT_DOWNLOAD_INTERRUPTED: "官网已导出，本次浏览器下载被中断。",
   QISHUI_EXPORT_DOWNLOAD_EMPTY: "官网已导出，但浏览器收到的文件为空。",
@@ -512,7 +520,7 @@ export const qishuiStudioCreationErrors = {
   QISHUI_AI_SEND_RECEIPT_UNKNOWN: "未收到本轮发送回执。请先核对官网对话记录。",
   QISHUI_AI_SONG_PAIR_TIMEOUT: "已等待 AI 写歌 10 分钟，仍未确认两首歌曲生成完成。请在汽水官网核对本次对话。",
   QISHUI_AI_CONVERSATION_CONFIRMATION_EXHAUSTED: "已在本次对话自动回复 4 次，官网仍要求确认。请打开原对话查看。",
-  QISHUI_AI_REPLY_ACTION_UNAVAILABLE: "AI 回复后的操作按钮一直未就绪。请打开本次对话核对。",
+  QISHUI_AI_REPLY_ACTION_UNAVAILABLE: "创作文案已送达，妙响确认卡无法安全操作。请在原对话先核对是否已有生成结果。",
   QISHUI_AI_REPLY_ACTION_UNCONFIRMED: "已尝试点击 AI 回复中的按钮，官网未确认操作结果。请在原对话核对。",
   QISHUI_AI_CONVERSATION_CHANGED: "汽水官网已切换对话，流程已暂停。请打开原对话核对歌曲。",
   QISHUI_AI_CONVERSATION_PAGE_CLOSED: "汽水创作窗口已关闭。请查看本次保存的对话地址，核对生成结果。",

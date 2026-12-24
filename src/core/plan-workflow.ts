@@ -91,7 +91,7 @@ function downloadTargetIssue(repo: Repository, plan: PlanCenterPlan) {
   if (target.platform === "migu") {
     const template = findMiguTemplate(repo, target.accountId, target.templateId);
     if (!template) return "MIGU_TEMPLATE_REQUIRED";
-    if (!repo.maybe("promptTemplates", template.promptTemplateId)) return "MIGU_PROMPT_REQUIRED";
+    if (!template.promptTemplateId || !repo.maybe("promptTemplates", template.promptTemplateId)) return "MIGU_PROMPT_REQUIRED";
   } else {
     const creative = repo.maybe("accountLocalArtists", plan.artistId);
     if (!creative) return "WORKFLOW_ARTIST_CHANGED";
@@ -182,7 +182,7 @@ export function refreshPlanArtist(repo: Repository, plan: PlanCenterPlan): PlanC
   const migu = plan.workflowSnapshot?.miguCreation;
   if (migu) {
     const template = findMiguTemplate(repo, migu.accountId, migu.templateId);
-    const prompt = template && repo.maybe("promptTemplates", template.promptTemplateId);
+    const prompt = template?.promptTemplateId ? repo.maybe("promptTemplates", template.promptTemplateId) : undefined;
     const account = repo.maybe("accounts", migu.accountId);
     if (!template || !account?.name?.trim() || typeof prompt?.content !== "string" || !prompt.content.trim()) return plan;
     if (account.name === plan.workflowSnapshot?.accountName && migu.templateRevision === template.revision &&
@@ -291,7 +291,7 @@ export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source
     if (source === "definition") {
       const template = findMiguTemplate(repo, migu.accountId, migu.templateId);
       if (!template || template.revision !== migu.templateRevision) return "MIGU_TEMPLATE_CHANGED";
-      const prompt = repo.maybe("promptTemplates", template.promptTemplateId);
+      const prompt = template.promptTemplateId ? repo.maybe("promptTemplates", template.promptTemplateId) : undefined;
       if (typeof prompt?.content !== "string" || !prompt.content.trim()) return "MIGU_PROMPT_REQUIRED";
       if (prompt.id !== migu.prompt.id || prompt.revision !== migu.prompt.revision) return "MIGU_PROMPT_CHANGED";
     }

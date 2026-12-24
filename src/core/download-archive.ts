@@ -279,14 +279,16 @@ export async function saveQishuiStudioStaticCover(studio: Studio, raw: unknown) 
   return paths;
 }
 
-function qishuiExportSource(sourceFile: string) {
+function qishuiExportSource(sourceFile: string, stagedPath?: string) {
   try {
     if (!path.isAbsolute(sourceFile)) throw Error("DOWNLOAD_SOURCE_INVALID");
     const info = fs.lstatSync(sourceFile);
     const source = fs.realpathSync.native(sourceFile);
-    const relative = path.relative(fs.realpathSync.native(os.tmpdir()), source);
+    const relative = stagedPath ? "" : path.relative(fs.realpathSync.native(os.tmpdir()), source);
+    const inScope = stagedPath ? comparePath(path.resolve(sourceFile)) === comparePath(stagedPath) &&
+      comparePath(source) === comparePath(stagedPath) : !!relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
     const extension = path.extname(source).slice(1).toLowerCase();
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative) || !info.isFile() || info.isSymbolicLink() ||
+    if (!inScope || !info.isFile() || info.isSymbolicLink() ||
       info.size <= 0 || info.size > 250 * 1024 * 1024 || !Object.hasOwn(qishuiExportAudioFormats, extension))
       throw Error("DOWNLOAD_SOURCE_INVALID");
     return { source, extension: extension as keyof typeof qishuiExportAudioFormats, info };
@@ -312,8 +314,9 @@ async function validateQishuiStudioExportAudio(source: string, extension: keyof 
 }
 
 async function saveQishuiExportPackage(repo: Repository, source: string, extension: string, title: string,
-  lyrics: string, cover: Buffer, folders: string[]) {
+  lyrics: string, cover: Buffer, folders: string[], expectedAudioHash?: string) {
   const audioHash = await fileDigestAsync(source);
+  if (expectedAudioHash && audioHash !== expectedAudioHash) throw Error("QISHUI_AI_EXPORT_STAGING_INVALID");
   const outputRoot = resolveDownloadArchiveRoot(repo);
   if (!outputRoot) throw Error("DOWNLOAD_ROOT_REQUIRED");
   const output = folders.reduce(ensureDownloadSubfolder, outputRoot);
@@ -361,9 +364,8 @@ async function saveQishuiExportPackage(repo: Repository, source: string, extensi
   throw Error("DOWNLOAD_FILENAME_COLLISION_LIMIT");
 }
 
-export async function archiveQishuiStudioExport(repo: Repository, raw: unknown) {
+export async function archiveQishuiStudioExport(repo: Repository, raw: unknown, dataRoot?: string) {
   const input = QishuiStudioExportArchiveSchema.parse(raw);
-  const { source, extension, info } = qishuiExportSource(input.sourceFile);
   const targetAccount = publicationAccount(repo, input.target.accountId, input.target.platform);
   let folders: string[];
   let coverResolution: unknown;
@@ -394,6 +396,15 @@ export async function archiveQishuiStudioExport(repo: Repository, raw: unknown) 
       target.platform === "fanqie" && input.target.platform === "fanqie" && target.artistId !== input.target.artistId)
       throw Error("QISHUI_STUDIO_RUN_CHANGED");
     if (!input.lyrics?.trim()) throw Error("QISHUI_ARCHIVE_LYRICS_REQUIRED");
+    const entry = checkpoint.data.aiExport?.[input.variant === "A" ? 0 : 1];
+    let stagedPath: string | undefined;
+    if (entry) {
+      if (!dataRoot || entry.state !== "archiving" || !entry.artifact || entry.title !== input.title ||
+        entry.artifact.lyrics !== input.lyrics.trim()) throw Error("QISHUI_STUDIO_RUN_CHANGED");
+      stagedPath = path.resolve(dataRoot, "staging", "qishui-exports", input.accountId, input.strictRequestId,
+        `${entry.artifact.token}.${entry.artifact.extension}`);
+    }
+    const { source, extension } = qishuiExportSource(input.sourceFile, stagedPath);
     if (!input.coverBase64) throw Error("QISHUI_ARCHIVE_COVER_REQUIRED");
     const cover = Buffer.from(input.coverBase64, "base64");
     if (!cover.length || cover.length > COVER_API_IMAGE_MAX_BYTES || cover.toString("base64") !== input.coverBase64)
@@ -401,8 +412,9 @@ export async function archiveQishuiStudioExport(repo: Repository, raw: unknown) 
     const metadata = await verifyPublicationCover(cover, coverResolutionSchema.parse(coverResolution));
     if (metadata.format !== "jpeg") throw Error("PUBLICATION_COVER_FORMAT");
     await validateQishuiStudioExportAudio(source, extension);
-    return saveQishuiExportPackage(repo, source, extension, input.title, input.lyrics, cover, folders);
+    return saveQishuiExportPackage(repo, source, extension, input.title, input.lyrics, cover, folders, entry?.artifact?.sha256);
   }
+  const { source, extension, info } = qishuiExportSource(input.sourceFile);
   const filename = safeWorkFilenameStem(input.title) + "." + extension;
   const audio = await saveConfiguredDownload(repo, filename, destination => {
     fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);

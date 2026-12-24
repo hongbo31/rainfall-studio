@@ -79,7 +79,7 @@ export class DoubaoLyrics {
     return this.repo.transaction(() => {
       const existing = this.repo.maybe("settings", jobKey(input.requestId))?.job as Job | undefined;
       if (existing) {
-        if (existing.accountId !== input.accountId || existing.promptTemplateId !== input.promptTemplateId ||
+        if (existing.accountId !== input.accountId || existing.promptTemplateId !== input.promptTemplateId || existing.styleGuidance !== input.styleGuidance ||
             existing.mode !== input.mode || existing.maxRounds !== input.maxRounds || existing.targetScore !== input.targetScore ||
             !!existing.reviewSettings !== !!input.reviewSettings ||
             existing.owner?.attemptId !== owner?.attemptId || existing.owner?.runId !== owner?.runId || existing.owner?.itemId !== owner?.itemId)
@@ -91,7 +91,7 @@ export class DoubaoLyrics {
       const template = owner?.templateContent ?? this.repo.maybe("promptTemplates", input.promptTemplateId)?.content;
       if (typeof template !== "string" || !template.trim()) throw Error("DOUBAO_ENGINE_REQUIRED");
       const job: Job = { ...input, workflow: "compose-review-name", template, kind: owner?.kind, theme: owner?.theme,
-        guidance: owner?.guidance,
+        guidance: owner ? owner.guidance : input.styleGuidance,
         requiredCount: requestedLyricReferenceCount(this.repo, input.promptTemplateId, template), reviews: [],
         ...(owner && { owner: { runId: owner.runId, itemId: owner.itemId, attemptId: owner.attemptId } }),
         state: "queued", phase: "generate", round: 0, corrections: 0 };

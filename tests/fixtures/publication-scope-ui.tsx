@@ -80,7 +80,9 @@ const call=async(method:string,input:any={})=>{
  if(method==='publicationTasks.page'){
   if(w.ui.summaryFixture){
    w.ui.calls.push({method,input});
-   const progress=w.ui.exportReview?summaryProgress.map((row,index)=>index===0?{
+   const progress=w.ui.replyActionFailure?summaryProgress.map((row,index)=>index===0?{
+    ...row,state:'failed',reason:'QISHUI_AI_REPLY_ACTION_UNAVAILABLE',
+   }:row):w.ui.exportReview?summaryProgress.map((row,index)=>index===0?{
     ...row,state:'blocked',reason:'QISHUI_AI_EXPORT_REVIEW_REQUIRED',
    }:row):summaryProgress;
    return {tasks:[{task:summaryTask,run:{...run,state:'partial'},planProgress:progress}],
@@ -106,12 +108,23 @@ const call=async(method:string,input:any={})=>{
   w.ui.calls.push({method,input});
   const selected=summaryProgress.find(row=>row.planId===input.planId);
   if(!selected)throw Error('UNEXPECTED_UNSCOPED_TASK_PROGRESS');
+  if(w.ui.replyActionFailure){
+   const reason='QISHUI_AI_REPLY_ACTION_UNAVAILABLE';
+   return [{...selected,state:'failed',reason,items:[{
+    id:'reply-item',ordinal:1,title:'原任务确认',state:'unknown',reason,stages:[{
+     id:'original-reply-attempt',stage:'music_submit',platform:'qishui',state:'unknown',reason,
+     conversationUrl:'https://music.douyin.com/studio/agent?session_id=fixture-session',
+    }],
+   }]}];
+  }
   if(w.ui.exportReview){
    const reason='QISHUI_AI_EXPORT_REVIEW_REQUIRED';
    return [{...selected,state:'blocked',reason,items:[{
     id:'export-item',ordinal:1,title:'妙响隔离双曲',state:'unknown',reason,stages:[{
      id:'original-export-attempt',stage:'music_submit',platform:'qishui',state:'unknown',reason,
-     exportProgress:['downloaded',w.ui.exportResumed?'requested':'missing'],exportCanResume:!w.ui.exportResumed,
+     ...(w.ui.archiveSourceFailure && !w.ui.exportResumed ? {
+      exportProgress:['archiving','downloaded'],exportCanResume:false,exportIssue:'DOWNLOAD_SOURCE_INVALID',
+     } : {exportProgress:['downloaded',w.ui.exportResumed?'requested':'missing'],exportCanResume:!w.ui.exportResumed}),
     }],
    }]}];
   }

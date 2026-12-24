@@ -2,8 +2,9 @@ import React, { useCallback, useEffect, useState } from "react";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PlatformCardHeader from "./PlatformCardHeader";
 import type { PlatformAccount } from "../../shared/platform-accounts";
-import { tianyinReasonLabels } from "../../shared/tianyin-lyrics";
+import { tianyinPromptLimit, tianyinReasonLabels } from "../../shared/tianyin-lyrics";
 import { useStudio } from "../context";
+import { LyricStylePicker } from "./LyricStyleLibrary";
 
 type Writer = { name: string; style: string };
 
@@ -136,10 +137,16 @@ function TianyinPanel({ accountId }: { accountId: string }) {
     </select></label>
     {chosen?.style && <p className="muted">作词风格：{chosen.style}</p>}
     <label>作词文案
-      <textarea aria-label="作词文案" rows={6} value={prompt} placeholder="粘贴第三步准备好的文案"
-        onChange={event => setPrompt(event.target.value)} />
+      <textarea aria-label="作词文案" rows={6} value={prompt} maxLength={tianyinPromptLimit} placeholder="粘贴第三步准备好的文案"
+        onChange={event => { setPrompt(event.target.value); setError(""); }} />
     </label>
-    <button type="button" className="primary" disabled={!!busy || !writer || !prompt.trim()}
+    <LyricStylePicker disabled={!!busy} onApply={text => {
+      const combined = [prompt.trimEnd(), `作词风格参考\n${text}`].filter(Boolean).join("\n\n");
+      if (combined.length > tianyinPromptLimit) { setError(`合并后的作词文案超过 ${tianyinPromptLimit} 字，请先精简原文案。`); return; }
+      setPrompt(combined);
+      setError("");
+    }} />
+    <button type="button" className="primary" disabled={!!busy || !writer || !prompt.trim() || prompt.length > tianyinPromptLimit}
       onClick={() => void run("generate")}>{busy === "generate" ? "生成中…" : "开始生成"}</button>
     {notice && <p className="muted" role="status">{notice}</p>}
     {error && <p className="notice" role="alert">{error}</p>}

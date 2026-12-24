@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DoubaoReviewSettingsSchema } from "./doubao-review-settings";
+import { lyricStyleGuidanceLimit } from "./lyric-styles";
 
 export const DoubaoLyricOptionsSchema = z.strictObject({
   accountId: z.uuid(),
@@ -10,7 +11,8 @@ export const DoubaoLyricOptionsSchema = z.strictObject({
   reviewPolicy: z.literal("configured").optional(),
   reviewSettings: DoubaoReviewSettingsSchema.optional(),
 });
-const start = DoubaoLyricOptionsSchema.extend({ requestId: z.uuid(), promptTemplateId: z.uuid() });
+const start = DoubaoLyricOptionsSchema.extend({ requestId: z.uuid(), promptTemplateId: z.uuid(),
+  styleGuidance: z.string().trim().min(1).max(lyricStyleGuidanceLimit).optional() });
 export const doubaoLyricSchemas = {
   "doubaoLyrics.start": start,
   "doubaoLyrics.startReviewed": start.extend({ reviewSettings: DoubaoReviewSettingsSchema }),

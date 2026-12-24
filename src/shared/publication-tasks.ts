@@ -116,6 +116,7 @@ export type PublicationPlanStage = (
   exportProgress?: [QishuiAiExport[number]["state"], QishuiAiExport[number]["state"]];
   exportCanResume?: boolean;
   exportIssue?: string;
+  conversationUrl?: string;
 };
 export type PublicationPlanProgress = {
   planId: string; title: string; runId?: string; source?: PlanCenterRun["source"]; owned?: boolean; updatedAt?: string; reason?: string;

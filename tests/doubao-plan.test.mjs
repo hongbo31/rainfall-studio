@@ -300,6 +300,18 @@ test("the Qishui account supplies the frozen engine and its professional node re
   } });
   assert.throws(() => center.retry({ attemptId: dispatch.attemptId }), /QISHUI_AI_EXPORT_REVIEW_REQUIRED/);
   assert.deepEqual(planQishuiStudioAction(studio, "qishuiStudioJobs", {}), []);
+  const secondDownload = { ...second, state: "downloaded",
+    artifact: { ...downloaded.artifact, token: randomUUID(), lyrics: "第二首歌词" } };
+  recordQishuiStudioCheckpoint(repo, { ...checkpoint, aiExport: [downloaded, secondDownload] });
+  recordQishuiStudioCheckpoint(repo, { ...checkpoint, aiExport: [{ ...downloaded, state: "archiving" }, secondDownload] });
+  const stage = store.get("stage", dispatch.attemptId);
+  store.put("stage", { ...stage, result: { ...stage.result, exportProgress: ["archiving", "downloaded"], exportIssue: "DOWNLOAD_SOURCE_INVALID" } });
+  const archiveRetry = center.retry({ attemptId: dispatch.attemptId });
+  assert.equal(archiveRetry.id, dispatch.attemptId);
+  assert.equal(archiveRetry.externalTaskId, originalRequest);
+  const saved = repo.get("settings", `qishui-studio-run:${accountId}:${originalRequest}`).value;
+  assert.deepEqual(saved.aiExport.map(entry => entry.state), ["downloaded", "downloaded"]);
+  assert.equal(planQishuiStudioAction(studio, "qishuiStudioJobs", {})[0].resumeOriginalExport, true);
 });
 
 for (const scenario of [

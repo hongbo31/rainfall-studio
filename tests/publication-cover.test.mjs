@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,7 +19,8 @@ const { outputFiles } = await build({
     export { ffprobe } from './src/core/assets';
     export { uploadPublicationCoverChunk, publicationCoverFile, verifyPublicationCover } from './src/core/publication-cover';
     export { saveMiguTemplate, listMiguTemplates } from './src/core/migu-templates';
-    export { saveQishuiStyle, listQishuiStyles, qishuiStudioSettings } from './src/core/qishui-studio';
+    export { saveQishuiStyle, listQishuiStyles, qishuiStudioSettings, readQishuiStudioRun, recordQishuiStudioCheckpoint, requeueQishuiArchiveSourceFailure } from './src/core/qishui-studio';
+    export { QishuiStudio } from './src/main/qishui-studio';
     export { archiveQishuiStudioExport, saveQishuiStudioCover, saveQishuiStudioStaticCover, setDownloadDirectory } from './src/core/download-archive';
     export { prepareImageCredentialProfile } from './src/core/platform-image';
     export { materialEntries } from './src/core/materials';
@@ -33,7 +34,7 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
 const { Repository, ffprobe, archiveQishuiStudioExport, uploadPublicationCoverChunk, publicationCoverFile, verifyPublicationCover,
   saveMiguTemplate, listMiguTemplates, saveQishuiStyle, listQishuiStyles, qishuiStudioSettings,
   saveQishuiStudioCover, saveQishuiStudioStaticCover, prepareImageCredentialProfile, materialEntries, platformTargets,
-  setDownloadDirectory } = mod.exports;
+  setDownloadDirectory, QishuiStudio, readQishuiStudioRun, recordQishuiStudioCheckpoint, requeueQishuiArchiveSourceFailure } = mod.exports;
 
 function fixture(t) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "rainfall-static-cover-")));
@@ -108,6 +109,71 @@ test("static cover upload stores a verified image asset across multiple browser-
     coverAssetId: null, generateCover: true });
   assert.equal(listMiguTemplates(repo, { accountId })[0].coverAssetId, null);
   assert.deepEqual(await publicationCoverFile(studio, result.assetId, 512), bytes);
+});
+
+test("both staged Fanqie downloads finish archiving after the old source rejection without opening the browser", {
+  skip: fs.existsSync(ffprobe) ? false : "ffprobe is required for the media acceptance test",
+}, async t => {
+  const { repo, root } = fixture(t);
+  const dataRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(project, "fixture-qishui-staged-")));
+  t.after(() => fs.rmSync(dataRoot, { recursive: true, force: true }));
+  const accountId = randomUUID(), requestId = randomUUID();
+  const target = { platform: "fanqie", accountId: randomUUID(), artistId: randomUUID() };
+  repo.save("accounts", { id: accountId, provider: "miaoxiang", name: "隔离妙响" });
+  repo.save("accounts", { id: target.accountId, provider: "fanqie", name: "隔离番茄" });
+  repo.save("accountLocalArtists", { id: target.artistId, accountId: target.accountId, name: "隔离歌手", defaults: { coverResolution: 512 } });
+  const output = path.join(root, "downloads");
+  fs.mkdirSync(output);
+  setDownloadDirectory(repo, { root: output, expectedRevision: 0 });
+  const stage = path.join(dataRoot, "staging", "qishui-exports", accountId, requestId);
+  fs.mkdirSync(stage, { recursive: true });
+  const wav = Buffer.alloc(44 + 16_000);
+  wav.write("RIFF", 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(16_000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(16_000, 40);
+  const entries = ["验收甲", "验收乙"].map((title, ordinal) => {
+    const token = randomUUID();
+    fs.writeFileSync(path.join(stage, `${token}.wav`), wav);
+    return { candidate: { messageId: "original-reply", ordinal, title }, title, state: ordinal === 0 ? "archiving" : "downloaded",
+      artifact: { token, extension: "wav", sha256: createHash("sha256").update(wav).digest("hex"), lyrics: `第 ${ordinal + 1} 首的歌词` } };
+  });
+  const digest = createHash("sha256").update("original-reply:0").digest("hex");
+  repo.save("settings", { id: `qishui-studio-run:${accountId}:${requestId}`, value: {
+    accountId, requestId, phase: "exporting", title: entries[0].title, candidateId: `0_${BigInt("0x" + digest.slice(0, 20))}`,
+    publication: target, promptTemplateId: null, at: new Date().toISOString(), aiExport: entries,
+    conversationUrl: "https://music.douyin.com/studio/agent?session_id=original",
+  } });
+  const cover = await sharp({ create: { width: 512, height: 512, channels: 3, background: "teal" } }).jpeg().toBuffer();
+  const archive = (file, variant, title, lyrics) => archiveQishuiStudioExport(repo, { accountId, strictRequestId: requestId, target,
+    variant, title, lyrics, sourceFile: file, coverBase64: cover.toString("base64") }, dataRoot);
+  const first = entries[0];
+  await assert.rejects(archive(path.join(stage, `${entries[1].artifact.token}.wav`), "A", first.title, first.artifact.lyrics), /DOWNLOAD_SOURCE_INVALID/u);
+  const firstPath = path.join(stage, `${first.artifact.token}.wav`);
+  const modified = Buffer.from(wav);
+  modified[44] = 1;
+  fs.writeFileSync(firstPath, modified);
+  await assert.rejects(archive(firstPath, "A", first.title, first.artifact.lyrics), /QISHUI_AI_EXPORT_STAGING_INVALID/u);
+  fs.writeFileSync(firstPath, wav);
+  assert.deepEqual(fs.readdirSync(output), []);
+  requeueQishuiArchiveSourceFailure(repo, accountId, requestId, "HTTP_ERROR", ["archiving", "downloaded"]);
+  assert.equal(readQishuiStudioRun(repo, accountId, requestId).exportCanResume, false);
+  requeueQishuiArchiveSourceFailure(repo, accountId, requestId, "DOWNLOAD_SOURCE_INVALID", ["archiving", "downloaded"]);
+  const saved = readQishuiStudioRun(repo, accountId, requestId);
+  assert.deepEqual(saved.exportProgress, ["downloaded", "downloaded"]);
+  const service = new QishuiStudio(dataRoot, checkpoint => recordQishuiStudioCheckpoint(repo, checkpoint));
+  const settings = { accountId, promptTemplateId: null, songType: "vocal", region: "global", artistLink: "none", voice: "female" };
+  let browserOpens = 0;
+  const archived = [];
+  service.start({ accountId, requestId, publication: target, titleA: first.title, titleB: entries[1].title, writingMode: "ai", aiSong: {} },
+    settings, () => {}, async () => { browserOpens++; throw Error("unexpected browser open"); }, undefined, undefined, undefined,
+    async (...args) => { archived.push(await archive(...args)); }, saved);
+  const deadline = Date.now() + 15_000;
+  while (service.status(accountId)?.state === "running" && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(service.status(accountId)?.state, "completed", JSON.stringify(service.status(accountId)));
+  assert.equal(browserOpens, 0);
+  assert.deepEqual(archived.map(receipt => path.basename(receipt.audioPath)), ["验收甲.wav", "验收乙.wav"]);
+  assert.equal(fs.readdirSync(path.dirname(archived[0].audioPath)).length, 6);
+  assert.equal(readQishuiStudioRun(repo, accountId, requestId)?.state, "completed");
 });
 
 test("legacy templates keep image generation and malformed static covers are rejected", async t => {

@@ -131,6 +131,17 @@ function inspectDetailAction(button: Locator, requirePointer: boolean, activateC
   }, { activateCovered, requirePointer, fixedPoint, control: detailActionControl });
 }
 
+export async function verifiedQishuiActionPoint(page: Page, button: Locator, stillCurrent: () => Promise<boolean | undefined>) {
+  const action = await inspectDetailAction(button, true);
+  if (action.state !== "POINTER") return;
+  const { point } = action;
+  await page.mouse.move(point.x, point.y);
+  if (await stillCurrent() && await qishuiActionPointHits(button, point)) return point;
+}
+
+export const qishuiActionPointHits = async (button: Locator, point: PointerPoint) =>
+  (await inspectDetailAction(button, true, false, point)).state === "POINTER";
+
 export async function clickQishuiSongDetailAction(page: Page, button: Locator, guard: Guard, timeout: number,
   unavailable: string, target: string,
   { dismissSurvey, verifyTarget, isReady, beforeReleaseClick, verifiedPointer = Boolean(beforeReleaseClick) }: {

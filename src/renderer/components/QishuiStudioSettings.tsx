@@ -2,6 +2,7 @@ import React, { useCallback, useRef, useState } from "react";
 import { qishuiRegions, QishuiStyleInputSchema, type QishuiStudioSettings, type QishuiStyleTemplate } from "../../shared/qishui";
 import { coverResolutionInputSchema } from "../../shared/cover-handoff";
 import type { PromptSummary } from "../../shared/prompt-library";
+import LyricStyleSourceSelect from "./LyricStyleSourceSelect";
 import { useStudio, useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 import { useQishuiStyles } from "../use-qishui-styles";
@@ -19,7 +20,7 @@ function StyleEditor({ accountId, template, onClose, onSaved }: {
   const request = useStudioRequest();
   const { data } = useStudio();
   const readPrompts = useCallback((): Promise<PromptSummary[]> => request("promptLibrary.list"), [request]);
-  const prompts = useCenterQuery(readPrompts, { key: `qishui-prompts:${data.mode}`, interval: 0 });
+  const prompts = useCenterQuery(readPrompts, { key: `lyric-style-source-prompts:${data.mode}`, interval: 0 });
   const [name, setName] = useState(template?.name ?? "");
   const [values, setValues] = useState<QishuiStudioSettings>(template?.settings ?? {
     accountId, promptTemplateId: null, songType: "vocal", region: "global", artistLink: "none", voice: "female",
@@ -47,7 +48,8 @@ function StyleEditor({ accountId, template, onClose, onSaved }: {
     try {
       const cover = coverFile && resolution !== undefined
         ? { assetId: await uploadPublicationCover(request, coverFile, resolution), resolution } : removeCover ? null : undefined;
-      await request("qishui.studio.styles.save", { ...input.data, ...(cover !== undefined && { cover }) });
+      const { lyricStyleId, ...fields } = input.data;
+      await request("qishui.studio.styles.save", { ...fields, ...(lyricStyleId ? { lyricStyleId } : {}), ...(cover !== undefined && { cover }) });
       onSaved();
     } catch (cause) {
       const code = (cause as { code?: string } | null)?.code;
@@ -71,12 +73,7 @@ function StyleEditor({ accountId, template, onClose, onSaved }: {
         }} />
       <fieldset disabled={busy} className="qishui-style-fields">
         <label>模版名称<input required autoFocus value={name} maxLength={60} onChange={event => setName(event.target.value)} /></label>
-        <label>提示词<select value={values.promptTemplateId ?? ""} disabled={prompts.loading || !!prompts.error}
-          onChange={event => patch({ promptTemplateId: event.target.value || null })}>
-          <option value="">不指定</option>
-          {missingPrompt && <option value={values.promptTemplateId ?? ""} disabled>原提示词不可用</option>}
-          {prompts.value?.map(prompt => <option key={prompt.id} value={prompt.id}>{prompt.name}</option>)}
-        </select></label>
+        <LyricStyleSourceSelect value={values} onChange={patch} />
         {!!prompts.error && <button type="button" onClick={() => void prompts.refresh()}>重试读取提示词</button>}
         <label>创作类型<select value={values.songType}
           onChange={event => patch({ songType: event.target.value === "instrumental" ? "instrumental" : "vocal" })}>

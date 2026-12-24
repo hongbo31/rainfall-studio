@@ -194,6 +194,8 @@ export function planStageStatus(state: string, reason?: string, stage?: string) 
      reason === 'QISHUI_STUDIO_WAITING_ACCOUNT' || reason === 'QISHUI_GENERATION_WAITING_IDENTITY' ||
      reason === 'QISHUI_RELEASE_WAITING_ACCOUNT')) return planExecutionMessage(reason);
  if (reason === 'QISHUI_AI_SEND_DRAFT_RETAINED' || reason === 'QISHUI_AI_SEND_RECEIPT_UNKNOWN') return '创作文案发送待核对';
+ if (reason === 'QISHUI_AI_REPLY_ACTION_UNAVAILABLE') return '文案已送达 · 生成确认待处理';
+ if (reason === 'QISHUI_AI_REPLY_ACTION_UNCONFIRMED') return '文案已送达 · 生成确认待核对';
  if (reason === 'QISHUI_CANDIDATE_UNAVAILABLE') return '歌曲已生成 · 未打开全曲发行';
  if (reason === 'QISHUI_EDITOR_OPEN_UNCONFIRMED') return '歌曲已生成 · 未确认进入编辑器';
  if (reason === 'QISHUI_EDITOR_PROJECT_LIMIT') return '歌曲已生成 · 官网工程数量过多';
@@ -206,6 +208,7 @@ export function planStageStatus(state: string, reason?: string, stage?: string) 
    return '歌曲已生成 · 分轨待核对';
  if (reason === 'QISHUI_EDITOR_ISSUE_MENU_UNAVAILABLE') return '歌曲已导出 · 发行菜单待核对';
  if (reason === 'QISHUI_EXPORT_RETRY_UNCONFIRMED') return '导出重试待核对';
+ if (reason?.startsWith('QISHUI_EXPORT_DOWNLOAD_')) return '歌曲已生成 · 导出下载待核对';
  if (reason === 'QISHUI_AI_EXPORT_DIALOG_UNAVAILABLE' || reason === 'QISHUI_AI_EXPORT_FORM_UNAVAILABLE' ||
      reason === 'QISHUI_EXPORT_DIALOG_OPEN_TIMEOUT' || reason === 'QISHUI_EXPORT_DIALOG_AMBIGUOUS' ||
      reason === 'QISHUI_EXPORT_DIALOG_CONTENT_UNAVAILABLE')

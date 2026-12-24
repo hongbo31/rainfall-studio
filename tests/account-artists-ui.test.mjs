@@ -29,6 +29,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   studio.repo = new Repository(":memory:");
   studio.mode = "simulation";
   studio.now = () => new Date();
+  studio.options = {};
   t.after(() => studio.repo.close());
   const call = studio.call.bind(studio);
   const addAccount = (name, provider = "fanqie") => call("account.save", { name, provider, dailyLimit: 3 });
@@ -141,7 +142,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   await expect(roster.getByText(firstPrompt.name, { exact: true })).toBeVisible({ timeout: 2000 });
   await expect(roster.getByText(secondPrompt.name, { exact: true })).toHaveCount(0);
   await expect(roster.getByText("素素的歌手", { exact: true })).toHaveCount(0);
-  await expect(roster.getByText("未关联提示词引擎", { exact: true })).toHaveCount(0);
+  await expect(roster.getByText("未关联提示词", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "平台配置", exact: true })).toHaveCount(0);
   await expect(page.getByText("番茄上传授权", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "同步官网资料", exact: true })).toBeVisible();
@@ -199,7 +200,7 @@ test("account management scopes the artist roster and edits it in a right panel"
   expect(await styleWeight.evaluate(input => input.validity.rangeOverflow)).toBe(true);
   await timbreWeight.fill("0");
   await styleWeight.fill("72.5");
-  await editor.getByRole("combobox", { name: /提示词引擎/ }).selectOption(secondPrompt.id);
+  await editor.getByRole("combobox", { name: "自定义提示词", exact: true }).selectOption(secondPrompt.id);
   await editor.getByRole("button", { name: "保存风格模板", exact: true }).click();
   await expect(drawer).toHaveCount(0);
   await expect(roster.getByText(secondPrompt.name, { exact: true })).toBeVisible();
@@ -258,9 +259,9 @@ test("account management scopes the artist roster and edits it in a right panel"
   await expect(page.getByText("番茄上传授权", { exact: true })).toHaveCount(0);
 
   await roster.getByRole("button", { name: "关联已有风格模板", exact: true }).click();
-  await expect(drawer.getByText("未关联提示词引擎", { exact: true })).toBeVisible();
+  await expect(drawer.getByText("未关联提示词", { exact: true })).toBeVisible();
   await drawer.getByRole("button", { name: "关联 未关联的旧艺人", exact: true }).click();
-  await expect(roster.getByText("未关联提示词引擎", { exact: true })).toBeVisible();
+  await expect(roster.getByText("未关联提示词", { exact: true })).toBeVisible();
   expect(studio.get("accountLocalArtists", legacy.id).accountId).toBe(second.id);
 
   await roster.getByRole("button", { name: /新增风格模板/ }).click();

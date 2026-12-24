@@ -37,7 +37,7 @@ export function freezeQishuiStudioPlan(repo: Repository, plan: PlanCenterPlan): 
     const account = repo.maybe("accounts", target.accountId);
     if (!account || account.deleted || !accountSupportsTarget(account.provider, "migu")) throw Error("QISHUI_PUBLICATION_ACCOUNT_REQUIRED");
     const template = requireMiguTemplate(repo, target.accountId, target.templateId);
-    const prompt = repo.maybe("promptTemplates", template.promptTemplateId);
+    const prompt = template.promptTemplateId && repo.maybe("promptTemplates", template.promptTemplateId);
     settings = { accountId: generator.id, promptTemplateId: template.promptTemplateId,
       songType: template.instrumental ? "instrumental" : "vocal", region: "global", artistLink: "none", voice: template.gender };
     styleName = template.name;

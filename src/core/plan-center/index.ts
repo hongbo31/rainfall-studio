@@ -22,7 +22,7 @@ import {readSunoBrowserReceipt} from '../../shared/plan-pule';
 import {structuredLyricsFormat,sunoWavIdentityMissing} from '../../shared/pule-browser';
 import {readWorkflowPublication} from '../plan-workflow-publication';
 import {canRetryQishuiAiRelease,qishuiAiOriginalReleaseRetry,qishuiAiExportReview,qishuiAiExportResume,qishuiCanvasRetryReasons,qishuiGenerationRetryableRejection,qishuiGenerationRetryableTimeout} from '../../shared/qishui';
-import {readQishuiStudioRun} from '../qishui-studio';
+import {readQishuiStudioRun,requeueQishuiArchiveSourceFailure} from '../qishui-studio';
 import { MembershipPolicyError, membershipPolicyFailure, workflowNodePlatformKey, type MembershipPolicyFailure, type MembershipPolicySnapshot } from "../../shared/membership-policy";
 import { planPolicyPlatformKeys } from "../plan-membership-policy";
 export { isLegacyOwned } from './storage';
@@ -844,6 +844,7 @@ export class PlanCenterService {
           !accountId||!attempt.externalTaskId||this.next({runId:run.id,itemId:attempt.itemId})?.attemptId!==attempt.id)
           throw Error(qishuiAiExportReview);
         const denied=this.policyFailure(run.snapshot,run.source);if(denied)throw new MembershipPolicyError(denied);
+        requeueQishuiArchiveSourceFailure(this.repo,accountId,attempt.externalTaskId,attempt.result?.exportIssue,attempt.result?.exportProgress);
         const original=readQishuiStudioRun(this.repo,accountId,attempt.externalTaskId);
         if(!original?.exportCanResume||!original.conversationUrl)throw Error(qishuiAiExportReview);
         const resumed=this.store.put('stage',{...attempt,state:'waiting',reason:qishuiAiExportResume,updatedAt:this.now()});

@@ -531,6 +531,48 @@ test("AI 写歌等待回复完成且生成按钮可点击才提交一次", { tim
   assert.equal(await page.locator("body").getAttribute("data-early"), null);
 });
 
+for (const scenario of ["matched-panel", "stale-panel", "edge-hit"]) test(`AI 确认卡遮挡时只操作已核对的按钮（${scenario}）`, { timeout: 12_000 }, async t => {
+  const edge = scenario === "edge-hit";
+  const style = "隔离参数，用短句和低密度打击乐反复对白并逐步抬高副歌层次，收束时保留余韵。";
+  const page = await setup(t, `<div data-agent-message-id="params" class="assistantMessageRow-test">
+    <div class="textContent-test"><div class="markdownContent-test">确认卡已准备好，请确认生成。</div></div>
+    <h3>歌曲参数</h3><p>${style}</p><div style="position:relative;width:160px;height:40px">
+    <button id="inline" style="width:100%;height:100%">生成歌曲</button>
+    <div style="position:absolute;top:0;bottom:0;${edge ? "left:49%;right:49%" : "left:0;right:0"}"></div></div></div>
+    <div data-testid="agent-right-workspace" ${scenario === "stale-panel" ? 'data-agent-message-id="old"' : ""}>
+    <h3>歌曲参数</h3><textarea>${style}</textarea><button id="side">生成歌曲</button></div>
+    <script>
+      const record = (id,event) => {
+        document.body.dataset[id] = String(Number(document.body.dataset[id] || 0) + 1);
+        if (!event.isTrusted) document.body.dataset.untrusted = '1';
+        document.body.insertAdjacentHTML('beforeend','<div class="assistantMessageRow-test" data-agent-message-id="results">' +
+          '<div class="songCard-test songCompletedCard-test" aria-label="验收甲"></div>' +
+          '<div class="songCard-test songCompletedCard-test" aria-label="验收乙"></div></div>');
+      };
+      inline.onclick = event => record('inline',event);
+      side.onclick = event => record('side',event);
+    </script>`);
+  const realNow = Date.now.bind(Date);
+  let offset = 0;
+  t.mock.method(Date, "now", () => realNow() + offset);
+  const pair = waitForQishuiAiSongPair(page, new Set(["old"]), () => {}, { suppliedLyrics: true });
+  // Advance only the application clock, after it has observed the action and tried a click.
+  const clock = setTimeout(() => { offset = scenario === "stale-panel" ? 26_000 : 610_000; }, 4800);
+  try {
+    if (scenario === "stale-panel") {
+      await assert.rejects(pair, { message: "QISHUI_AI_REPLY_ACTION_UNAVAILABLE" });
+      assert.equal(await page.locator("body").getAttribute("data-side"), null);
+      assert.equal(await page.locator("body").getAttribute("data-inline"), null);
+    } else {
+      assert.deepEqual((await pair).map(card => card.title), ["验收甲", "验收乙"]);
+      assert.equal(await page.locator("body").getAttribute(edge ? "data-inline" : "data-side"), "1");
+      assert.equal(await page.locator("body").getAttribute(edge ? "data-side" : "data-inline"), null);
+      assert.equal(await page.locator("body").getAttribute("data-untrusted"), null);
+    }
+    assert.equal(await page.locator("body").getAttribute("data-sent"), null);
+  } finally { clearTimeout(clock); }
+});
+
 test("AI 写歌不在回复流式输出时跟进提问或接收成品", { timeout: 12_000 }, async t => {
   const page = await setup(t, `<div data-agent-message-id="question" class="assistantMessageRow-test">
     <span class="reasoningToggleText-test">正在思考</span>
@@ -1902,6 +1944,73 @@ async function setupExportRetry(t, successOn, retryLabel = "重试导出", fastF
   }, { successOn, fastFailure });
   return page;
 }
+
+for (const outcome of ["saved", "stopped", "old-guard"]) test(`经典导出离开编辑页后处理已接收的下载（${outcome}）`, async t => {
+  const page = await setup(t, `
+    <div role="dialog"><div data-export-stage="success">
+      <div data-testid="agent-export-result-card">等雪落</div>
+      <button onclick="downloadWork()">下载作品</button>
+    </div></div>
+    <script>
+      function downloadWork() {
+        sessionStorage.setItem('downloadClicks', String(Number(sessionStorage.getItem('downloadClicks') || '0') + 1));
+        const link = document.createElement('a');
+        link.download = 'fixture.wav';
+        link.href = URL.createObjectURL(new Blob(['isolated download fixture']));
+        link.click();
+      }
+    </script>`);
+  const editorUrl = page.url();
+  let transferred = 0;
+  const guard = () => {
+    if (page.url() !== editorUrl) throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+  };
+  const transferGuard = () => {
+    if (outcome === "stopped" && page.url() !== editorUrl) throw Error("QISHUI_STUDIO_STOPPED");
+  };
+  page.on("download", download => {
+    transferred++;
+    const failure = download.failure.bind(download);
+    download.failure = async () => {
+      await page.goto("https://music.douyin.com/download-finished");
+      return failure();
+    };
+  });
+  const result = saveQishuiEditorExportDownload(page, "等雪落", guard, outcome === "old-guard" ? {} : { transferGuard });
+  if (outcome === "saved") {
+    const file = await result;
+    t.after(() => fs.rm(file, { force: true }));
+    assert.equal(await fs.readFile(file, "utf8"), "isolated download fixture");
+  } else {
+    await assert.rejects(result, { message: outcome === "stopped" ? "QISHUI_STUDIO_STOPPED" : "QISHUI_STUDIO_PAGE_CHANGED" });
+  }
+  assert.equal(transferred, 1);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("downloadClicks")), "1");
+});
+
+test("经典导出离开编辑页后拒收无关联的下载", async t => {
+  const page = await setup(t, `
+    <div role="dialog"><div data-export-stage="success">
+      <div data-testid="agent-export-result-card">等雪落</div>
+      <button onclick="location.href='/other-page'">下载作品</button>
+    </div></div>`);
+  await page.route("**/other-page", route => route.fulfill({ contentType: "text/html", body: `
+    <script>
+      setTimeout(() => {
+        const link = document.createElement('a');
+        link.download = 'unrelated.wav';
+        link.href = URL.createObjectURL(new Blob(['unrelated']));
+        link.click();
+      }, 100);
+    </script>` }));
+  const editorUrl = page.url();
+  let received = 0;
+  page.on("download", () => { received++; });
+  await assert.rejects(saveQishuiEditorExportDownload(page, "等雪落", () => {
+    if (page.url() !== editorUrl) throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+  }, { transferGuard: () => {} }), /QISHUI_EXPORT_DOWNLOAD_SOURCE_UNVERIFIED/);
+  assert.equal(received, 1);
+});
 
 test("导出成功后的下载连续中断时最多下载三次同一作品", async t => {
   const page = await setup(t, `

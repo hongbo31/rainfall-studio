@@ -141,7 +141,7 @@ test("Migu accounts open their own login and manage scoped, revisioned publishin
   await page.setViewportSize({ width: 360, height: 640 });
   assert.equal(await editor.evaluate(dialog => dialog.scrollWidth), await editor.evaluate(dialog => dialog.clientWidth));
   await editor.getByLabel("模板名称").fill(draft.name);
-  await editor.getByLabel("提示词引擎").selectOption(draft.promptTemplateId);
+  await editor.getByRole("combobox", { name: "自定义提示词", exact: true }).selectOption(draft.promptTemplateId);
   const language = editor.getByLabel("语种");
   assert.deepEqual(await language.locator("option").allTextContents(), ["选择语种", "中文", "英语", "日语", "韩语"]);
   await language.selectOption(draft.language);

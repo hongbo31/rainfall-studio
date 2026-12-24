@@ -266,6 +266,10 @@ export class QishuiStudio {
     open: OpenStudio) {
     await withBrowserStepLog(this.root, "qishui", task.view.requestId, async () => {
     try {
+      if (task.aiExport?.every(entry => entry.state === "downloaded" || entry.state === "archived")) {
+        await this.finishFanqieAiExports(task, input);
+        return;
+      }
       const planRunId = task.planRunId;
       const entry = planRunId ? this.prepared.get(planRunId) : undefined;
       let page: Page | undefined;
@@ -392,7 +396,7 @@ export class QishuiStudio {
             }
             this.progress(task, index === 0 ? "exporting-first" : "exporting-second", title);
             const exported = await exportQishuiCandidate(page, candidate, title!, input, studioGuard,
-              step => this.progress(task, step, title));
+              step => this.progress(task, step, title), task.guard);
             if (!exported.file) throw Error("QISHUI_EXPORT_ARCHIVE_UNAVAILABLE");
             downloaded.push({ file: exported.file, lyrics: exported.lyrics, variant: index === 0 ? "A" : "B", title: title! });
           }
@@ -569,7 +573,7 @@ export class QishuiStudio {
     return hash.digest("hex");
   }
 
-  private async finishFanqieAiExports(task: Task, input: QishuiStudioInput, page: Page) {
+  private async finishFanqieAiExports(task: Task, input: QishuiStudioInput, page?: Page) {
     const batch = task.aiExport;
     if (!batch || !task.archiveExport) throw Error("QISHUI_EXPORT_ARCHIVE_UNAVAILABLE");
     const snapshot = () => { task.view = { ...task.view, exportProgress: [batch[0].state, batch[1].state] }; };
@@ -586,6 +590,7 @@ export class QishuiStudio {
     for (const [index, entry] of batch.entries()) {
       task.guard();
       if (entry.state !== "missing") continue;
+      if (!page) throw Error("QISHUI_EXPORT_ARCHIVE_UNAVAILABLE");
       this.progress(task, index === 0 ? "ai-exporting-first" : "ai-exporting-second", entry.title);
       const result = await exportQishuiAiSong(page, entry.candidate, {
         title: entry.title, exportMode: input.exportMode, masteringStyle: input.masteringStyle, destination: "download",
@@ -626,7 +631,7 @@ export class QishuiStudio {
       await rm(file, { force: true }).catch(() => undefined);
     }
     await this.record(task, "exported", checkpoint);
-    await this.finishEditorSession(task, page);
+    if (page) await this.finishEditorSession(task, page);
     task.view = { ...task.view, title: checkpoint.title, state: "completed", step: "export-complete" };
   }
 
@@ -1022,7 +1027,9 @@ export class QishuiStudio {
       this.stopped(task);
       return;
     }
-    const message = error instanceof Error ? error.message : "";
+    const errorMessage = error instanceof Error ? error.message : "";
+    const message = /^export-download(?:ing|-retrying-\d+)$/u.test(task.view.step) && errorMessage === "QISHUI_STUDIO_PAGE_CHANGED"
+      ? "QISHUI_EXPORT_DOWNLOAD_SOURCE_UNVERIFIED" : errorMessage;
     const reason = /^(?:QISHUI_[A-Z0-9_]{1,70}|WORKSPACE_CHANGED|FFPROBE_MISSING|DOWNLOAD_[A-Z0-9_]{1,70}|IMAGE_[A-Z0-9_]{1,70}|HTTP_[A-Z0-9_]{1,70}|PUBLICATION_[A-Z0-9_]{1,70})$/u.test(message)
       ? message
       : task.view.step === "archiving-first" ? "QISHUI_EXPORT_ARCHIVE_FIRST_FAILED"
