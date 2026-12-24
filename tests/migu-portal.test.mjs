@@ -278,6 +278,18 @@ test("retries every failed audio row and follows the original batch when the pop
   assert.deepEqual(result.publishedTitles, ["模拟歌曲一", "模拟歌曲二"]);
 });
 
+test("waits for a blocked audio retry control before consuming the batch rounds", { timeout: 120_000 }, async t => {
+  const { runMiguPortal, page, input, report } = await fixture(t, {
+    audioRetryFailures: [3, 1], audioRetryControlDelay: 4_000,
+  });
+  const result = await runMiguPortal(page, input);
+  assert.deepEqual(await page.evaluate(() => window.miguAudioRetries), [
+    "模拟歌曲一.wav", "模拟歌曲二.wav", "模拟歌曲一.wav", "模拟歌曲一.wav",
+  ]);
+  assert.deepEqual((await report()).uploads.map(([kind]) => kind), ["audio", "lyrics", "cover"]);
+  assert.deepEqual(result.publishedTitles, ["模拟歌曲一", "模拟歌曲二"]);
+});
+
 test("stops after three batch retry rounds and captures the failure before release", { timeout: 20_000 }, async t => {
   const { runMiguPortal, page, input, report } = await fixture(t, { audioRetryFailures: [4, 5] });
   const captures = [];

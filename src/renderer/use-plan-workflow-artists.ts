@@ -13,6 +13,7 @@ type WorkflowArtist = {
   profile?: ArtistProfile;
   secondSinger?: SecondSinger;
   promptTemplateId?: string | null;
+  lyricStyleId?: string | null;
 };
 
 export function usePlanWorkflowArtists(enabled: boolean, accountId: string | undefined, artistId: string) {

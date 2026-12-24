@@ -27,6 +27,10 @@ export function workflowAncestors(graph: { edges: readonly Edge[] } | undefined,
   return ancestors;
 }
 
+export function tianyinBeforeNaming(graph?: { edges: readonly Edge[] }) {
+  return !!graph?.edges.some(edge => edge.from === tianyinLyricsNode && edge.to === "lyrics");
+}
+
 export function tianyinLyricUpstream(graph?: { edges: readonly Edge[] }) {
   const source = graph?.edges.find(link => link.to === tianyinLyricsNode)?.from;
   return source === "lyrics" || source?.startsWith("text:") ? source : undefined;
@@ -45,7 +49,8 @@ function isWorkflowEdgeCompatible(edges: readonly Edge[], from: string, to: stri
   if (start === "text") return outgoing.length === 0 && (end === "lyrics" || end === "creation" || end === "music");
   // 作词节点把歌词交给创作中心或声音生成节点。
   if (start === "lyrics") return outgoing.length === 0 && (end === "creation" || end === "music" ||
-    (from === "lyrics" && to === tianyinLyricsNode));
+    (from === "lyrics" && to === tianyinLyricsNode && !tianyinBeforeNaming({ edges })) ||
+    (from === tianyinLyricsNode && to === "lyrics" && !tianyinLyricUpstream({ edges })));
   if (start === "creation") return end === "music" ? outgoing.length === 0 : end === "publish" &&
     outgoing.every(link => nodeKind(link.to) === "publish");
   return start === "music" && end === "publish";
@@ -91,9 +96,12 @@ export const PlanWorkflowGraphSchema = z.strictObject({
     const publicationNodes = graph.nodes.filter(id => nodeKind(id) === "publish");
     const tianyinSource = nodes.has(tianyinLyricsNode) ? tianyinLyricUpstream(graph) : undefined;
     if (tianyinSource && !nodes.has(tianyinSource)) return false;
-    const musicSources = upstreamNodes.filter(id => id !== tianyinSource);
+    const naming = tianyinBeforeNaming(graph);
+    if (naming && (tianyinSource || !nodes.has("lyrics") || !nodes.has(tianyinLyricsNode))) return false;
+    const musicSources = upstreamNodes.filter(id => id !== (naming ? tianyinLyricsNode : tianyinSource));
     if (musicSources.length > 1 || publicationNodes.length > 1) return false;
     const expected: Edge[] = [];
+    if (naming) expected.push({ from: tianyinLyricsNode, to: "lyrics" });
     if (tianyinSource) expected.push({ from: tianyinSource, to: tianyinLyricsNode });
     if (musicSources[0]) expected.push({ from: musicSources[0], to: qishuiStudioNode });
     if (publicationNodes[0]) expected.push({ from: qishuiStudioNode, to: publicationNodes[0] });
@@ -103,7 +111,7 @@ export const PlanWorkflowGraphSchema = z.strictObject({
   const kinds = graph.nodes.map(nodeKind);
   const count = (kind: string) => kinds.filter(item => item === kind).length;
   if (nodes.size !== graph.nodes.length || graph.edges.length !== nodes.size - 1 ||
-    count("text") > 1 || count("lyrics") > (tianyinLyricUpstream(graph) === "lyrics" ? 2 : 1) || count("music") > 1 ||
+    count("text") > 1 || count("lyrics") > (tianyinLyricUpstream(graph) === "lyrics" || tianyinBeforeNaming(graph) ? 2 : 1) || count("music") > 1 ||
     (!kinds.includes("creation") && !kinds.includes("music"))) return false;
   if (nodes.has(tianyinLyricsNode) && count("text") + count("lyrics") > 2) return false;
   // Keep previously saved unavailable-node drafts readable. Save and execution validate their platform support.

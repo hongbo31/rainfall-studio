@@ -15,6 +15,7 @@ import { useCenterQuery } from "../use-center-query";
 import { useImageCredential } from "../image-credential";
 import ArtistProfileFields, { formatCoverResolution, profileDraft, readProfile } from "./ArtistProfileFields";
 import LyricStyleSourceSelect from "./LyricStyleSourceSelect";
+import { fanqieStyleName } from "../fanqie-style-name";
 import { PublicationCoverName, PublicationCoverPicker, uploadPublicationCover } from "./PublicationCoverPicker";
 
 export type LocalArtist = {
@@ -101,13 +102,8 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
   const loadPrompts = useCallback((): Promise<PromptSummary[]> => call("promptLibrary.list"), [call]);
   const hasLinkedPrompts = artists.some(artist => artist.promptTemplateId) || unassigned.some(artist => artist.promptTemplateId);
   const prompts = useCenterQuery(fanqie && hasLinkedPrompts ? loadPrompts : null, { key: "fanqie-style-prompts:" + data.mode, interval: 0 });
-  const displayName = (artist: LocalArtist) => {
-    if (!fanqie) return artist.name;
-    if (artist.lyricStyleId) return artist.lyricStyleId;
-    if (!artist.promptTemplateId) return "未关联提示词";
-    return prompts.value?.find(prompt => prompt.id === artist.promptTemplateId)?.name
-      ?? (prompts.error ? "提示词引擎读取失败" : prompts.value ? "提示词引擎不可用" : "正在读取提示词引擎…");
-  };
+  const displayName = (artist: LocalArtist) => fanqie
+    ? fanqieStyleName(artist, prompts.value, prompts.error) : artist.name;
   const drawerId = useId();
   const drawer = useRef<HTMLElement>(null);
   const opener = useRef<HTMLButtonElement>(null);

@@ -238,6 +238,10 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
   gap: 8px 16px;
 }
 .plan-workflow-basics.has-platform { grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)) 8rem; }
+.plan-workflow-basics.has-studio-template {
+  grid-template-columns: minmax(0, 1.25fr) repeat(2, minmax(0, 1fr)) minmax(0, 1.7fr) 7rem;
+}
+.plan-workflow-basics.has-studio-template select { width: 100%; min-width: 0; text-overflow: ellipsis; }
 .plan-workflow-basics.has-migu-template { grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)); }
 .plan-workflow-basics > label { min-width: 0; }
 .plan-workflow-creative-fields { margin-block: 12px; }
@@ -441,13 +445,13 @@ body{background:var(--bg);color:var(--text)}aside{background:var(--surface-raise
 .plan-qishui-inspiration-options { display: flex; flex-wrap: wrap; gap: 8px 12px; padding: 8px 0 0; }
 .plan-workflow-outputs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 @media (max-width: 860px) {
-  .plan-workflow-basics, .plan-workflow-basics.has-platform, .plan-workflow-basics.has-migu-template {
+  .plan-workflow-basics, .plan-workflow-basics.has-platform, .plan-workflow-basics.has-studio-template, .plan-workflow-basics.has-migu-template {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
   .plan-workflow-basics > label:first-child { grid-column: 1 / -1; }
 }
 @media (max-width: 480px) {
-  .plan-workflow-editor .form-grid, .plan-workflow-basics, .plan-workflow-basics.has-platform, .plan-workflow-basics.has-migu-template {
+  .plan-workflow-editor .form-grid, .plan-workflow-basics, .plan-workflow-basics.has-platform, .plan-workflow-basics.has-studio-template, .plan-workflow-basics.has-migu-template {
     grid-template-columns: minmax(0, 1fr);
   }
 }

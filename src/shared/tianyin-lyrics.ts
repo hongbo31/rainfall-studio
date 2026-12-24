@@ -25,6 +25,7 @@ export const TianyinUpstreamFieldSchema = z.enum(["lyrics", "style", "title", "a
 const TianyinPromptSourceSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("custom") }),
   z.strictObject({ kind: z.literal("engine") }),
+  z.strictObject({ kind: z.literal("style"), description: z.boolean().default(true), analysis: z.boolean().default(true) }),
   z.strictObject({ kind: z.literal("upstream"), field: TianyinUpstreamFieldSchema }),
 ]);
 export const TianyinLyricOptionsSchema = z.strictObject({
@@ -32,7 +33,8 @@ export const TianyinLyricOptionsSchema = z.strictObject({
   writer: z.string().trim().min(1).max(20),
   prompt: z.string().trim().max(tianyinPromptLimit),
   promptSource: TianyinPromptSourceSchema.optional(),
-}).refine(value => (value.promptSource?.kind ?? "custom") !== "custom" || !!value.prompt, "TIANYIN_PROMPT_REQUIRED");
+}).refine(value => value.promptSource?.kind !== "style" || value.promptSource.description || value.promptSource.analysis || !!value.prompt,
+  "TIANYIN_PROMPT_REQUIRED").refine(value => (value.promptSource?.kind ?? "custom") !== "custom" || !!value.prompt, "TIANYIN_PROMPT_REQUIRED");
 export type TianyinLyricOptions = z.infer<typeof TianyinLyricOptionsSchema>;
 
 export type TianyinPromptSource = z.infer<typeof TianyinPromptSourceSchema>;
@@ -40,10 +42,12 @@ export const defaultTianyinLyricOptions: TianyinLyricOptions = { writer: "叶峰
 
 export const tianyinReasonLabels: Record<string, string> = {
   TIANYIN_NODE_CONFIG_REQUIRED: "请为网易天音节点选择作词人和有效的作词文案来源",
+  TIANYIN_STYLE_REQUIRED: "请为发布账号关联风格模块",
   TIANYIN_ENGINE_REQUIRED: "请为关联的发布平台风格模板配置提示词引擎",
   TIANYIN_UPSTREAM_REQUIRED: "请连接上游 AI 作词节点",
   TIANYIN_UPSTREAM_OUTPUT_REQUIRED: "上游 AI 作词没有返回所选字段，请检查作词结果或更换文案来源",
   TIANYIN_UPSTREAM_FAILED: "上游 AI 作词未完成，请查看作词记录",
+  TIANYIN_WAITING_NAMING: "网易天音已完成，正在生成两个歌名",
   TIANYIN_WAITING_UPSTREAM: "正在等待上游 AI 作词返回",
   TIANYIN_ACCOUNT_REQUIRED: "请在账号管理维护网易天音账号，再为节点选择账号",
   TIANYIN_OFFLINE: "离线验收期间无法打开网易天音",
@@ -56,6 +60,7 @@ export const tianyinReasonLabels: Record<string, string> = {
   TIANYIN_WRITER_MISSING: "没找到所选作词人，请在网易天音窗口确认下拉内容",
   TIANYIN_RESULT_TITLE_MISSING: "网易天音未返回可识别的歌名，请在官网窗口核对本轮结果",
   TIANYIN_RESULT_TIMEOUT: "等待网易天音返回歌词超时，请在该窗口核对结果",
+  TIANYIN_RETRY_EXHAUSTED: "网易天音生成歌词已重试 3 次，仍然失败，请在官网窗口核对结果",
   TIANYIN_BROWSER_UNAVAILABLE: "无法打开网易天音页面，请检查网络",
   TIANYIN_SITE_UNAVAILABLE: "网易天音页面暂不可用，请在官网恢复后重试",
   TIANYIN_BROWSER_ACTION_FAILED: "网易天音网页操作失败，请在该窗口核对进度后再重试",

@@ -99,14 +99,20 @@ export const workflowNodesCatalog: readonly WorkflowNodeDefinition[] = [
       { key: "projectUrl", label: "汽水工程跳转链接" }] },
 ];
 
-export function musicUpstreamOutputs(graph: PlanWorkflowGraph | undefined, nodeId: string, catalog = workflowNodesCatalog) {
+export function musicUpstreamOutputs(graph: PlanWorkflowGraph | undefined, nodeId: string, catalog = workflowNodesCatalog, titleOnly = false) {
   const nodes = workflowAncestors(graph, nodeId).flatMap(id => {
     const node = catalog.find(entry => entry.id === id);
     return node?.outputs?.length && (node.kind === "text" || node.kind === "lyrics") ? [node] : [];
   });
   return nodes.flatMap((node, index) => {
+    if (titleOnly && index > 0 && node.id === "lyrics")
+      return node.outputs!.filter(output => output.key === "title" || output.key === "alternateTitle")
+        .map(output => ({ key: "lyrics." + output.key, label: node.label + "-" + output.label }));
     const outputs = index === 0 ? node.outputs! : node.outputs!.filter(output =>
       workflowLyricNodeOutputs.some(field => field.key === output.key));
+    if (titleOnly && !index && node.id === tianyinLyricsNode)
+      return workflowLyricNodeOutputs.map(output => ({ ...output, label: output.key === "title" || output.key === "alternateTitle"
+        ? "AI作词-" + output.label : "网易天音-" + output.label }));
     const options = outputs.map(output => index === 0 ? output
       : { key: `${node.id}.${output.key}`, label: `${node.label}-${output.label}` });
     if (index === 0 && node.id === tianyinLyricsNode) options.push(

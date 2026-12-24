@@ -1,5 +1,9 @@
 # Rainfall Studio 项目交接
 
+## Windows preview.57（2026-12-25）
+
+风格资料内置、计划模板联动、网易天音重试及平台交互改进随 Windows 安装版交付。[发布交接](2026-12-25-preview57-release.md)
+
 ## Windows preview.56（2026-12-24）
 
 风格来源及妙响确认、下载与续归档进入 Windows 安装版。[发布交接](2026-12-24-preview56-release.md)

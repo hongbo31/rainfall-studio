@@ -531,7 +531,7 @@ async function configureQishuiCreation(page: Page, input: QishuiStudioInput, set
         if (await locator.count() !== 1) continue;
         try {
           // A decorative knob may not receive pointer events. Try only parts of the same switch.
-          await clickBrowserControl(page, locator, { timeout: 450, guard, code: pointerUnavailable });
+          await clickBrowserControl(page, locator, { timeout: 1_500, guard, code: pointerUnavailable });
         } catch (error) {
           if (!(error instanceof Error) || error.message !== pointerUnavailable) throw error;
           continue;

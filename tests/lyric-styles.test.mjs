@@ -13,7 +13,7 @@ import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 const project = path.resolve(import.meta.dirname, "..");
 const core = await build({ stdin: { resolveDir: project, contents: `
   export { Repository } from './src/core/database';
-  export { lyricStylesAction } from './src/core/lyric-styles';
+  export { styleEngine, drawStylePrompt, lyricStylesAction } from './src/core/lyric-styles';
   export { lyricStyleChunkSize } from './src/shared/lyric-styles';
   export { saveAccountLocalArtist, listAccountLocalArtists } from './src/core/account-local-artists';
   export { saveMiguTemplate, listMiguTemplates, resolveMiguCreation } from './src/core/migu-templates';
@@ -24,7 +24,7 @@ const core = await build({ stdin: { resolveDir: project, contents: `
 ` }, bundle: true, write: false, platform: "node", format: "cjs", packages: "external" });
 const mod = { exports: {} };
 compileFunction(core.outputFiles[0].text, ["module", "exports", "require", "__dirname"])(mod, mod.exports, createRequire(import.meta.url), project);
-const { Repository, lyricStylesAction, lyricStyleChunkSize, saveAccountLocalArtist, listAccountLocalArtists,
+const { Repository, styleEngine, drawStylePrompt, lyricStylesAction, lyricStyleChunkSize, saveAccountLocalArtist, listAccountLocalArtists,
   saveMiguTemplate, listMiguTemplates, resolveMiguCreation, saveQishuiStyle, listQishuiStyles, baseArtistDefaults, DoubaoLyrics, validate } = mod.exports;
 const category = "流行抒情·通用";
 const all = { emotion: "", query: "", page: 1, includeInstrumental: false };
@@ -63,6 +63,31 @@ async function importZip(call, zip) {
   return result;
 }
 
+test("the built-in category samples only complete file pairs from its own subfolders", t => {
+  const { repo, call } = fixture(t);
+  const category = "粤语流行·46-60岁";
+  assert.equal(call("lyricStyles.options", {}).length, 53);
+  const list = call("lyricStyles.list", { ...all, genre: "粤语流行", age: "46-60岁" });
+  assert.deepEqual([list.builtInCount, list.count, list.total], [1349, 1349, 5]);
+  const entries = new Map(list.rows.map(row => {
+    assert.equal(row.category, category);
+    assert.equal(row.analysis, undefined);
+    const [pair] = call("lyricStyles.read", { ids: [row.id] });
+    assert.ok(pair.analysis.trim() && pair.description.trim());
+    return [row.id, pair];
+  }));
+  for (let i = 0; i < 20; i++) {
+    const sampled = drawStylePrompt(repo, category);
+    const pair = entries.get(sampled.referenceId);
+    assert.ok(pair);
+    assert.ok(sampled.content.endsWith(["【风格描述词】", pair.description, "【歌词分析】", pair.analysis].join("\n")));
+  }
+  assert.throws(() => drawStylePrompt(repo, category, false, 80), /LYRIC_STYLE_PROMPT_TOO_LONG/u);
+  const web = drawStylePrompt(repo, category, false, 3000);
+  assert.ok(web.content.length <= 3000 && web.content.includes(entries.get(web.referenceId).analysis));
+  assert.throws(() => drawStylePrompt(repo, category + "缺失"), /LYRIC_STYLE_NOT_FOUND/u);
+});
+
 test("the supplied ZIP imports paired Chinese paths and searchable emotions without exposing raw lyrics", {
   skip: !process.env.RAINFALL_LYRIC_STYLE_ZIP,
 }, async t => {
@@ -80,6 +105,21 @@ test("the supplied ZIP imports paired Chinese paths and searchable emotions with
   await importZip(call, source);
   await assert.rejects(importZip(call, Buffer.from("not a ZIP")), /LYRIC_STYLE_INVALID/u);
   assert.equal(call("lyricStyles.list", all).count, 1349);
+});
+
+test("Doubao plan-owned jobs keep the paired prompt across reads and never use the custom prompt", t => {
+  const { repo } = fixture(t);
+  const accountId = randomUUID(), requestId = randomUUID();
+  repo.save("accounts", { id: accountId, provider: "doubao_web", name: "隔离账号" });
+  const category = "粤语流行·46-60岁", engine = styleEngine(repo, category), pair = drawStylePrompt(repo, category);
+  const service = new DoubaoLyrics(repo);
+  service.start({ accountId, requestId, promptTemplateId: engine.id, mode: "fast", maxRounds: 1, targetScore: 90 },
+    { runId: randomUUID(), attemptId: randomUUID(), itemId: randomUUID(), templateContent: pair.content,
+      styleReferenceId: pair.referenceId, kind: "vocal" });
+  const first = service.next(requestId);
+  assert.ok(first.prompt.includes(pair.content));
+  assert.doesNotMatch(first.prompt, /旧提示词全文/u);
+  assert.equal(service.status({ accountId, requestId }).styleReferenceId, undefined);
 });
 
 test("manual Doubao combines the existing engine with only the selected style rules", async t => {
@@ -140,7 +180,10 @@ test("legacy platform templates keep the same custom prompt and enforce one sour
   const [oldMiguValue] = repo.get("settings", `migu-templates:${migu.id}`).value;
   assert.equal(oldMiguValue.promptTemplateId, promptSummary.id);
   assert.equal(oldMiguValue.lyricStyleId, undefined);
-  assert.throws(() => resolveMiguCreation(repo, { accountId: migu.id, templateId: miguId }), /MIGU_PROMPT_REQUIRED/u);
+  const style = resolveMiguCreation(repo, { accountId: migu.id, templateId: miguId });
+  assert.equal(style.prompt.lyricStyleId, category);
+  assert.equal(style.prompt.name, category);
+  assert.notEqual(style.prompt.id, promptSummary.id);
 });
 
 test("the prompt-management modules, single source selector and two manual forms use local data without dispatching", async t => {
@@ -177,13 +220,32 @@ test("the prompt-management modules, single source selector and two manual forms
   const config = page.getByRole("region", { name: "提示词管理", exact: true });
   await expect(config.getByText("旧引擎", { exact: true })).toBeVisible();
   await config.getByRole("button", { name: "风格模块", exact: true }).click();
-  await config.getByLabel("导入作词风格 ZIP").setInputFiles({ name: "output.zip", mimeType: "application/zip", buffer: await zipFixture() });
-  await expect(config.getByText("已导入 2 条参考")).toBeVisible();
+  await expect(config.locator('input[type="file"]')).toHaveCount(0);
+  await expect(config.getByText(/导入作词风格 ZIP|内置 \d+ 组参考|共 \d+ 个风格目录/u)).toHaveCount(0);
+  const directories = config.getByRole("group", { name: "风格目录", exact: true });
+  await expect(directories.getByRole("button")).toHaveCount(53);
+  await expect(directories.getByRole("button", { name: /纯音乐BGM·通用/u })).toBeVisible();
+  await expect(config.getByRole("group", { name: "选择参考（最多 2 首）" })).toHaveCount(0);
+  await config.getByLabel("搜索风格目录或参考").fill("粤语流行·46-60岁");
+  await expect(directories.getByRole("button")).toHaveCount(1);
+  await directories.getByRole("button", { name: /粤语流行·46-60岁.*5 组/u }).click();
+  const children = config.getByRole("group", { name: "参考子目录" });
+  await expect(children.getByRole("button")).toHaveCount(5);
+  await children.getByRole("button", { name: "千千阕歌", exact: true }).click();
+  await expect(config.getByText("歌词分析", { exact: true })).toBeVisible();
+  await expect(config.getByText("风格描述词", { exact: true })).toBeVisible();
+  await config.getByRole("button", { name: "全部风格目录" }).click();
+  await expect(directories.getByRole("button")).toHaveCount(53);
+  await expect(config.getByText("歌词分析", { exact: true })).toHaveCount(0);
+  await importZip(call, await zipFixture());
   const selector = page.getByRole("region", { name: "模板", exact: true });
   await expect(selector.getByRole("radio", { name: "自定义提示词" })).toBeChecked();
   await expect(selector.getByRole("combobox", { name: "自定义提示词" })).toHaveValue(promptSummary.id);
   await selector.getByRole("radio", { name: "风格模块" }).check();
-  await selector.getByRole("combobox", { name: "风格", exact: true }).selectOption(category);
+  const options = selector.getByRole("combobox", { name: "风格", exact: true });
+  await options.selectOption("粤语流行·46-60岁");
+  await expect(options).toHaveValue("粤语流行·46-60岁");
+  await options.selectOption(category);
   await expect(selector.getByRole("radio", { name: "自定义提示词" })).not.toBeChecked();
   await expect(selector.getByRole("combobox", { name: "自定义提示词" })).toHaveCount(0);
   for (const provider of ["豆包网页版", "网易天音"]) {
@@ -192,6 +254,7 @@ test("the prompt-management modules, single source selector and two manual forms
     const tianyin = provider === "网易天音";
     if (tianyin) await dialog.getByLabel("作词文案").fill("写一首关于归家的歌");
     await dialog.getByText("从风格模块选择", { exact: true }).click();
+    await dialog.getByRole("searchbox").fill("示例");
     await dialog.getByRole("checkbox", { name: /示例 · 流行抒情/ }).check();
     await dialog.getByRole("button", { name: "填入作词规则" }).click();
     const value = await dialog.getByLabel(tianyin ? "作词文案" : "作词风格补充").inputValue();

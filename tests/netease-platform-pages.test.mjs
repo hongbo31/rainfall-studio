@@ -77,9 +77,8 @@ test("网易天音在当前页面延迟显示登录提示时停在提交之前",
   assert.deepEqual(state.writers, []);
 });
 
-test("网易天音计划只提交一次并回传本轮歌名和歌词", { timeout: 20_000 }, async t => {
+async function tianyinFixture(t, failures = 0) {
   const { listTianyinWriters, writeTianyinLyrics } = await adapter("netease/tianyin");
-  const { TianyinLyricRunner } = await adapter("tianyin-lyric-runner");
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -95,7 +94,8 @@ test("网易天音计划只提交一次并回传本轮歌名和歌词", { timeou
         <span>小雨</span><span>抒情</span></button></div>
       <button id="generate">生成</button>
     </section>
-    <main><article><strong>旧结果</strong><time>2020-01-01 10:00:00</time></article></main>
+    <main><span onclick="document.body.dataset.historyClicked='1'">重试</span>
+      <article><strong>旧结果</strong><time>2020-01-01 10:00:00</time></article></main>
     <aside><button>复制</button><h2>旧结果</h2><pre>历史歌词不得回流</pre><button>去作歌</button></aside>
     <script>
       document.querySelector('#generate').onclick = () => {
@@ -112,13 +112,34 @@ test("网易天音计划只提交一次并回传本轮歌名和歌词", { timeou
           document.querySelector('aside h2').textContent = '檐下的灯';
           document.querySelector('aside pre').textContent = ${JSON.stringify(lyrics)};
         };
-        document.querySelector('main').append(echo, card);
+        const chat = document.querySelector('main');
+        chat.append(echo);
+        let remaining = ${failures};
+        function answer() {
+          if (!remaining) return chat.append(card);
+          const failed = document.createElement('div');
+          failed.innerHTML = '生成失败 <span>重试</span>';
+          failed.querySelector('span').onclick = () => {
+            document.body.dataset.retries = String(Number(document.body.dataset.retries || 0) + 1);
+            remaining--;
+            // A slow redraw leaves the clicked action visible for another poll.
+            setTimeout(() => { failed.remove(); answer(); }, 1600);
+          };
+          chat.append(failed);
+        }
+        answer();
       };
     </script>`;
   await page.route("**/*", route => route.fulfill({ contentType: "text/html; charset=utf-8",
     body: makePage(route.request().url().endsWith("/ai-lyric")) }));
   const writers = await listTianyinWriters(page);
   assert.deepEqual(writers.writers, [{ name: "小雨", style: "抒情", code: "fixture" }]);
+  return { page, prompt, lyrics, writeTianyinLyrics };
+}
+
+test("网易天音计划只提交一次并回传本轮歌名和歌词", { timeout: 20_000 }, async t => {
+  const { page, prompt, lyrics, writeTianyinLyrics } = await tianyinFixture(t);
+  const { TianyinLyricRunner } = await adapter("tianyin-lyric-runner");
   const turn = { requestId: "plan-song", turnId: "turn-1", accountId: "test-account", writer: "小雨", prompt };
   const replies = [];
   let guardChecked = false;
@@ -140,4 +161,22 @@ test("网易天音计划只提交一次并回传本轮歌名和歌词", { timeou
   assert.equal(await page.locator("body").getAttribute("data-submits"), "1");
   assert.deepEqual(replies, [{ method: "internal.tianyinLyrics.answer",
     input: { requestId: turn.requestId, turnId: turn.turnId, title: "檐下的灯", lyrics, writer: "小雨" } }]);
+});
+
+for (const failures of [3, 4]) test(`网易天音本轮出现 ${failures} 次失败时只点击三次重试，忽略历史按钮`, { timeout: 25_000 }, async t => {
+  const { page, prompt, lyrics, writeTianyinLyrics } = await tianyinFixture(t, failures);
+  const run = writeTianyinLyrics(page, { prompt, writer: "小雨" });
+  if (failures === 3) assert.deepEqual(await run, { title: "檐下的灯", lyrics, writer: "小雨" });
+  else await assert.rejects(run, { message: "TIANYIN_RETRY_EXHAUSTED" });
+  assert.equal(await page.locator("body").getAttribute("data-retries"), "3");
+  assert.equal(await page.locator("body").getAttribute("data-submits"), "1");
+  assert.equal(await page.locator("body").getAttribute("data-history-clicked"), null);
+});
+
+test("网易天音停止作词后不点击已出现的本轮重试", { timeout: 15_000 }, async t => {
+  const { page, prompt, writeTianyinLyrics } = await tianyinFixture(t, 1);
+  await assert.rejects(writeTianyinLyrics(page, { prompt, writer: "小雨" }, undefined, async () => {
+    if (await page.locator("main span").count() === 2) throw Error("TIANYIN_RUN_STOPPED");
+  }), { message: "TIANYIN_RUN_STOPPED" });
+  assert.equal(await page.locator("body").getAttribute("data-retries"), null);
 });

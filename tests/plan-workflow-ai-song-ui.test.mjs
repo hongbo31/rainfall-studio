@@ -9,9 +9,13 @@ const project = path.resolve(import.meta.dirname, "..");
 const miaoxiangId = "00000000-0000-4000-8000-000000000011";
 const qishuiId = "00000000-0000-4000-8000-000000000012";
 const styleId = "00000000-0000-4000-8000-000000000013";
+const secondPublicationId = "00000000-0000-4000-8000-000000000054";
+const secondDefaultId = "00000000-0000-4000-8000-000000000055";
+const secondStyleId = "00000000-0000-4000-8000-000000000056";
 const promptId = "00000000-0000-4000-8000-000000000017";
 const miguId = "00000000-0000-4000-8000-000000000014";
 const miguTemplateId = "00000000-0000-4000-8000-000000000015";
+const writerId = "00000000-0000-4000-8000-000000000033";
 const coverAssetId = "00000000-0000-4000-8000-000000000016";
 const fixture = build({
   stdin: { resolveDir: project, loader: "tsx", contents: `
@@ -23,8 +27,10 @@ const fixture = build({
     import { resolveQishuiAiSongInputs } from './src/shared/plan-workflow-fields';
     import { workflowNodesCatalog } from './src/shared/platform-directory';
     const data = { mode: 'production', accounts: [
+      { id: '${writerId}', name: '测试天音', provider: 'netease_tianyin' },
       { id: '${miaoxiangId}', name: '妙响账号', provider: 'miaoxiang' },
       { id: '${qishuiId}', name: '汽水账号', provider: 'qishui' },
+      { id: '${secondPublicationId}', name: '备用发布账号', provider: 'qishui' },
       { id: '${miguId}', name: '咪咕账号', provider: 'migu' },
     ], platformWorkflow: { nodes: workflowNodesCatalog, profiles: [
       { id: '00000000-0000-4000-8000-000000000018', kind: 'text', providerId: 'deepseek',
@@ -55,7 +61,7 @@ const linkedPlan = { ...legacyPlan, workflow: { ...legacyPlan.workflow,
   graph: { nodes: ["lyrics", "music:qishui_studio"], edges: [{ from: "lyrics", to: "music:qishui_studio" }] } },
   outputs: { lyrics: true, cover: false, music: true } };
 
-async function setup(t, initial = legacyPlan, songType = "vocal") {
+async function setup(t, initial = legacyPlan, songType = "vocal", lyricStyleId) {
   const { outputFiles } = await fixture;
   const browser = await launchHeadlessChromium(chromium);
   const pageErrors = [];
@@ -64,9 +70,22 @@ async function setup(t, initial = legacyPlan, songType = "vocal") {
   page.setDefaultTimeout(5000);
   page.on("pageerror", error => pageErrors.push(error.message));
   await page.exposeFunction("fixtureCall", async (method, input) => {
-    if (method === "qishui.studio.styles.list") return [{ id: styleId, isDefault: false, name: "国风",
-      settings: { accountId: qishuiId, songType, voice: "female", region: "global",
-        artistLink: "none", promptTemplateId: promptId } }];
+    if (method === "qishui.studio.styles.list") {
+      const settings = { accountId: qishuiId, songType, voice: "female", region: "global",
+        artistLink: "none", promptTemplateId: lyricStyleId ? null : promptId, lyricStyleId };
+      if (input.accountId === secondPublicationId) {
+        const accountSettings = { ...settings, accountId: secondPublicationId };
+        return [
+          { id: secondDefaultId, isDefault: true, name: "备用账号默认", settings: {
+            ...accountSettings, lyricStyleId: null, promptTemplateId: promptId, songType: "instrumental" } },
+          { id: secondStyleId, isDefault: false, name: "备用账号风格", settings: {
+            ...accountSettings, lyricStyleId: "国风古风·通用", promptTemplateId: null } },
+        ];
+      }
+      return [{ id: styleId, isDefault: false, name: "国风", settings },
+        ...(lyricStyleId ? [{ id: "00000000-0000-4000-8000-000000000091", isDefault: false, name: "备用模板",
+          settings: { ...settings, lyricStyleId: "国风古风·通用" } }] : [])];
+    }
     if (method === "migu.templates.list") return [{ id: miguTemplateId, accountId: miguId, name: "静态封面模板",
       instrumental: true, gender: "female", language: "中文", genres: ["国风"], aName: "甲", bName: "乙",
       generateCover: false, coverAssetId, promptTemplateId: null }];
@@ -85,12 +104,224 @@ async function setup(t, initial = legacyPlan, songType = "vocal") {
   return page;
 }
 
+test("切换发布账号和风格模板后，AI作词、网易天音、妙响保存再打开仍用同一模板", async t => {
+  const nodes = ["lyrics", "tianyin_lyrics", "music:qishui_studio"];
+  const first = "粤语流行·46-60岁", second = "国风古风·通用";
+  const plan = { ...linkedPlan, workflow: { ...linkedPlan.workflow,
+    graph: { nodes, edges: nodes.slice(1).map((to, i) => ({ from: nodes[i], to })) },
+    tianyinLyrics: { accountId: writerId, writer: "云疏月", prompt: "任务文案",
+      promptSource: { kind: "style", description: false, analysis: true } },
+    lyricStyleFields: ["description"],
+    qishuiStudio: { ...linkedPlan.workflow.qishuiStudio, writingMode: "ai", styleFields: ["description", "analysis"],
+      aiSong: { modelCategory: "auto", inspiration: "手填灵感", materials: { referenceImages: [], characters: [], scenes: [] } },
+      aiInputs: { titleA: "title", titleB: "alternateTitle", inspiration: ["style"] } } } };
+  const page = await setup(t, plan, "vocal", first);
+  const header = page.locator(".plan-workflow-basics");
+  const account = header.getByLabel("妙响发布账号");
+  const template = header.getByRole("combobox", { name: /风格模板/ });
+  const node = page.locator(".plan-workflow-node-settings");
+  const save = page.getByRole("button", { name: "保存计划", exact: true });
+  const configure = label => page.getByRole("button", { name: "配置" + label, exact: true }).click();
+  const selected = async (context, expected) => {
+    const checks = context.getByRole("checkbox");
+    await expect(checks).toHaveCount(2);
+    await expect.poll(() => checks.evaluateAll(rows => rows.map(row => row.checked))).toEqual(expected);
+  };
+  async function verify(category) {
+    await configure("AI作词");
+    const group = node.getByRole("group", { name: "风格模板参考" });
+    if (category) {
+      await expect(group).toContainText(category);
+      await selected(group, [true, false]);
+    } else {
+      await expect(group).toHaveCount(0);
+      await expect(node).toContainText("作词提示词");
+    }
+    await configure("网易天音");
+    const source = node.getByLabel("作词文案来源");
+    await expect(source).toHaveValue(category ? "style" : "engine");
+    if (category) {
+      await expect(node.getByLabel("风格模板", { exact: true })).toHaveValue(category);
+      await selected(node.getByRole("group", { name: "作词参考" }), [false, true]);
+      await expect(node.getByLabel("作词文案", { exact: true })).toHaveValue("任务文案");
+    } else {
+      await expect(node.getByRole("group", { name: "作词参考" })).toHaveCount(0);
+      await expect(node).toContainText("作词提示词");
+    }
+    await configure("妙响 · 生成歌曲");
+    await expect(node.getByLabel("妙响 AI 灵感创作")).toHaveValue("手填灵感");
+    if (category) {
+      await expect(group).toContainText(category);
+      await selected(group, [true, true]);
+    } else await expect(group).toHaveCount(0);
+    await expect(node.getByLabel("妙响生成账号")).toHaveValue(miaoxiangId);
+    await expect(save).toBeEnabled();
+  }
+  await verify(first);
+  await account.selectOption(secondPublicationId);
+  await expect(template).toHaveValue(secondDefaultId);
+  await expect(template.locator("option")).toHaveText(["选择风格模板", "备用账号默认", "备用账号风格"]);
+  await expect(header.getByText(first)).toHaveCount(0);
+  await expect(page.getByText("纯音乐", { exact: true }).first()).toBeVisible();
+  await verify(null);
+  await template.selectOption(secondStyleId);
+  await verify(second);
+  await save.click();
+  const saved = await page.evaluate(() => window.savedPlan);
+  assert.equal(saved.workflow.accountId, miaoxiangId);
+  assert.equal(saved.workflow.tianyinLyrics.accountId, writerId);
+  assert.deepEqual(saved.workflow.qishuiStudio.publication,
+    { platform: "qishui", accountId: secondPublicationId, styleTemplateId: secondStyleId });
+  assert.equal(saved.workflow.qishuiStudio.styleTemplateId, secondStyleId);
+  assert.equal(saved.workflow.qishuiStudio.promptTemplateId, undefined);
+  assert.deepEqual(saved.workflow.lyricStyleFields, ["description"]);
+  assert.deepEqual(saved.workflow.tianyinLyrics.promptSource, plan.workflow.tianyinLyrics.promptSource);
+  assert.deepEqual(saved.workflow.qishuiStudio.styleFields, ["description", "analysis"]);
+  await page.evaluate(plan => { window.savedPlan = null; window.renderPlan({ ...plan, id: "reopened" }); }, saved);
+  await expect(account).toHaveValue(secondPublicationId);
+  await expect(template).toHaveValue(secondStyleId);
+  await verify(second);
+  await save.click();
+  assert.deepEqual(await page.evaluate(() => window.savedPlan.workflow), saved.workflow);
+});
+
+test("自定义引擎直接使用提示词正文，无需手填风格描述或歌词分析", async t => {
+  const nodes = ["lyrics", "tianyin_lyrics", "music:qishui_studio"];
+  const page = await setup(t, { ...linkedPlan, workflow: { ...linkedPlan.workflow,
+    graph: { nodes, edges: nodes.slice(1).map((to, i) => ({ from: nodes[i], to })) },
+    tianyinLyrics: { accountId: writerId, writer: "云疏月", prompt: "测试", promptSource: { kind: "custom" } } } });
+  await page.getByLabel("妙响写歌模式").selectOption("ai");
+  await page.getByRole("button", { name: "配置网易天音", exact: true }).click();
+  await expect(page.getByLabel("作词文案来源").locator("option[value=style]")).toHaveCount(0);
+  await page.getByRole("button", { name: "配置AI作词", exact: true }).click();
+  await page.getByRole("combobox", { name: "模式", exact: true }).selectOption("title");
+  const save = page.getByRole("button", { name: "保存计划" });
+  await expect(page.getByText("使用提示词引擎正文")).toBeVisible();
+  await expect(page.getByLabel("风格描述", { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("歌词分析", { exact: true })).toHaveCount(0);
+  await save.click();
+  const saved = await page.evaluate(() => window.savedPlan.workflow);
+  assert.deepEqual(saved.titleOnly, { source: "style" });
+  assert.equal(saved.lyricStyleFields, undefined);
+});
+
+test("网易天音旧引擎配置识别风格模板，默认勾选两份参考文件，可只保存歌词分析", async t => {
+  const category = "粤语流行·46-60岁";
+  const nodes = ["tianyin_lyrics", "music:qishui_studio"];
+  const plan = { ...linkedPlan, workflow: { ...linkedPlan.workflow,
+    graph: { nodes, edges: [{ from: nodes[0], to: nodes[1] }] },
+    tianyinLyrics: { accountId: writerId, writer: "云疏月", prompt: "", promptSource: { kind: "engine" } } } };
+  const page = await setup(t, plan, "vocal", category);
+  await page.getByLabel("妙响写歌模式").selectOption("ai");
+  await page.getByRole("button", { name: "配置网易天音", exact: true }).click();
+  await expect(page.getByLabel("作词文案来源")).toHaveValue("style");
+  await expect(page.getByLabel("风格模板", { exact: true })).toHaveValue(category);
+  const pair = page.getByRole("group", { name: "作词参考" });
+  await expect(pair.getByLabel("风格描述")).toBeChecked();
+  await expect(pair.getByLabel("歌词分析")).toBeChecked();
+  await pair.getByLabel("风格描述").uncheck();
+  await page.getByRole("button", { name: "保存计划" }).click();
+  const saved = await page.evaluate(() => window.savedPlan.workflow.tianyinLyrics);
+  assert.deepEqual(saved.promptSource, { kind: "style", description: false, analysis: true });
+});
+
+test("网易天音风格模板和 AI 作词只生成歌名支持保存与切换上游", async t => {
+  const category = "粤语流行·46-60岁";
+  const nodes = ["lyrics", "tianyin_lyrics", "music:qishui_studio"];
+  const plan = { ...linkedPlan, workflow: { ...linkedPlan.workflow,
+    graph: { nodes, edges: nodes.slice(1).map((to, i) => ({ from: nodes[i], to })) },
+    tianyinLyrics: { accountId: writerId, writer: "云疏月", prompt: "",
+      promptSource: { kind: "upstream", field: "lyrics" } } } };
+  const page = await setup(t, plan, "vocal", category);
+  await page.getByLabel("妙响写歌模式").selectOption("ai");
+  await page.getByRole("button", { name: "配置网易天音", exact: true }).click();
+  const templateSelect = page.locator(".plan-workflow-basics").getByRole("combobox", { name: /风格模板/ });
+  await expect(templateSelect).toHaveValue(styleId);
+  const source = page.getByLabel("作词文案来源");
+  await source.selectOption("style");
+  await templateSelect.selectOption({ label: "备用模板" });
+  await expect(page.getByLabel("风格模板", { exact: true })).toHaveValue("国风古风·通用");
+  await templateSelect.selectOption(styleId);
+  await expect(page.getByLabel("风格模板", { exact: true })).toHaveValue(category);
+  await expect(page.getByRole("checkbox", { name: "风格描述" })).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: "歌词分析" })).toBeChecked();
+  await page.getByRole("checkbox", { name: "歌词分析" }).uncheck();
+  await page.getByLabel("作词文案", { exact: true }).fill("文案测试标记");
+  await page.getByRole("button", { name: "配置AI作词", exact: true }).click();
+  const mode = page.getByRole("combobox", { name: "模式", exact: true });
+  await mode.selectOption("inspiration");
+  await page.getByLabel("创作灵感").fill("模式测试");
+  await mode.selectOption("musician");
+  await mode.selectOption("title");
+  const naming = page.getByLabel("歌名来源");
+  await naming.selectOption("upstream");
+  await expect(naming).toHaveValue("upstream");
+  await page.getByRole("button", { name: "保存计划" }).click();
+  const upstream = await page.evaluate(() => window.savedPlan.workflow);
+  assert.deepEqual(upstream.titleOnly, { source: "upstream" });
+  assert.deepEqual(upstream.graph.edges, [{ from: "tianyin_lyrics", to: "lyrics" }, { from: "lyrics", to: nodes[2] }]);
+  await expect(page.getByRole("group", { name: "风格模板参考" })).toHaveCount(0);
+  await naming.selectOption("style");
+  await expect(naming).toHaveValue("style");
+  const group = page.getByRole("group", { name: "风格模板参考" });
+  await expect(group).toContainText(category);
+  await templateSelect.selectOption({ label: "备用模板" });
+  await expect(group).toContainText("国风古风·通用");
+  await templateSelect.selectOption(styleId);
+  await expect(group.getByLabel("风格描述")).toBeChecked();
+  await expect(group.getByLabel("歌词分析")).toBeChecked();
+  await group.getByLabel("风格描述").uncheck();
+  await group.getByLabel("歌词分析").uncheck();
+  await expect(page.getByRole("button", { name: "保存计划" })).toBeDisabled();
+  await group.getByLabel("歌词分析").check();
+  await page.getByRole("button", { name: "保存计划" }).click();
+  const saved = await page.evaluate(() => window.savedPlan);
+  assert.deepEqual(saved.workflow.titleOnly, { source: "style" });
+  assert.deepEqual(saved.workflow.lyricStyleFields, ["analysis"]);
+  assert.equal(saved.workflow.qishuiStudio.publication.styleTemplateId, styleId);
+  assert.deepEqual(saved.workflow.tianyinLyrics.promptSource, { kind: "style", description: true, analysis: false });
+  assert.equal(saved.workflow.tianyinLyrics.prompt, "文案测试标记");
+  assert.deepEqual(saved.workflow.graph.edges, plan.workflow.graph.edges);
+  await page.evaluate(plan => window.renderPlan({ ...plan, id: "restored" }), saved);
+  await page.getByRole("button", { name: "配置AI作词", exact: true }).click();
+  await expect(mode).toHaveValue("title");
+  await expect(group.getByLabel("风格描述")).not.toBeChecked();
+  await expect(group.getByLabel("歌词分析")).toBeChecked();
+  await page.getByRole("button", { name: "配置网易天音", exact: true }).click();
+  await expect(source).toHaveValue("style");
+  await expect(page.getByRole("checkbox", { name: "歌词分析" })).not.toBeChecked();
+});
+
+test("妙响 AI 灵感创作仅在风格模板下显示参考字段，可单独保存并回显", async t => {
+  const page = await setup(t, legacyPlan, "vocal", "粤语流行·46-60岁");
+  const group = page.getByRole("group", { name: "风格模板参考" });
+  await expect(group).toHaveCount(0);
+  await page.getByLabel("妙响写歌模式").selectOption("ai");
+  await expect(group).toContainText("粤语流行·46-60岁");
+  const save = page.getByRole("button", { name: "保存计划" });
+  await expect(save).toBeDisabled();
+  await group.getByLabel("风格描述").check();
+  await group.getByLabel("歌词分析").check();
+  await save.click();
+  const plan = await page.evaluate(() => window.savedPlan);
+  assert.deepEqual(plan.workflow.qishuiStudio.styleFields, ["description", "analysis"]);
+  assert.equal(plan.workflow.qishuiStudio.aiSong.inspiration, "");
+  assert.equal(await page.evaluate(draft => window.planFieldIssues(draft), plan.workflow.qishuiStudio), undefined);
+  await page.evaluate(plan => window.renderPlan({ ...plan, id: "restored" }), plan);
+  await expect(group.getByLabel("风格描述")).toBeChecked();
+  await expect(group.getByLabel("歌词分析")).toBeChecked();
+  await group.getByLabel("风格描述").uncheck();
+  await save.click();
+  assert.deepEqual(await page.evaluate(() => window.savedPlan.workflow.qishuiStudio.styleFields), ["analysis"]);
+});
+
 test("旧妙响计划默认经典创作，切换 AI 写歌后保存可解析配置", async t => {
   const page = await setup(t);
   const mode = page.getByLabel("妙响写歌模式");
   await expect(mode).toHaveValue("classic");
   await expect(page.getByRole("combobox", { name: "创作模式", exact: true })).toBeVisible();
   await mode.selectOption("ai");
+  await expect(page.getByRole("group", { name: "风格模板参考" })).toHaveCount(0);
   await expect(page.getByRole("combobox", { name: "创作模式", exact: true })).toHaveCount(0);
   await page.getByLabel("妙响 AI 模型类别").selectOption("music");
   await page.getByLabel("妙响 AI 具体模型").selectOption("Sway v5.5");
@@ -192,6 +423,7 @@ test("妙响计划选择静态封面模板时不要求图像 API 凭据", async 
     qishuiStudio: { ...legacyPlan.workflow.qishuiStudio,
       publication: { platform: "migu", accountId: miguId, templateId: miguTemplateId } } } };
   const page = await setup(t, initial);
+  await expect(page.locator(".plan-workflow-basics").getByRole("combobox", { name: /风格模板/ })).toHaveValue(miguTemplateId);
   await expect(page.getByLabel("妙响封面图像服务")).toHaveCount(0);
   await expect(page.getByText("使用风格模板中的封面")).toBeVisible();
   await expect(page.getByRole("button", { name: "保存计划" })).toBeEnabled();

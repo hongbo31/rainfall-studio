@@ -41,7 +41,8 @@ export default function LyricStyleSourceSelect({ value, onChange, required }: {
       {promptId && !prompts.value?.some(prompt => prompt.id === promptId) && <option value={promptId}>原提示词待核对</option>}
       {prompts.value?.map(prompt => <option key={prompt.id} value={prompt.id}>{prompt.name}</option>)}
     </select></label>}
+    {kind === "style" && styleId && <small>每次作词随机选取一组风格描述词和歌词分析，生成歌词与两个歌名。</small>}
     {!!query.error && <button type="button" onClick={() => void query.refresh()}>重试读取提示词来源</button>}
-    {kind === "style" && styles.value?.length === 0 && <small>请先在提示词管理的「风格模块」导入 ZIP。</small>}
+    {kind === "style" && styles.value?.length === 0 && <small>暂无可用风格。</small>}
   </fieldset>;
 }

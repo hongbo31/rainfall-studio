@@ -11,10 +11,11 @@ import { LyricReferenceHistory } from "./lyric-reference-history";
 import { retainUniqueLyricTitles } from "./lyric-title-repair";
 import type { Repository } from "./database";
 
-type Owner = NonNullable<DoubaoLyricRun["owner"]> & { templateContent?: string; kind?: LyricCompositionMode; theme?: string; guidance?: string };
+type Owner = NonNullable<DoubaoLyricRun["owner"]> & { templateContent?: string; styleReferenceId?: string; kind?: LyricCompositionMode; theme?: string; guidance?: string };
 type Job = DoubaoLyricRun & {
   workflow?: "compose-review-name";
   template: string;
+  styleReferenceId?: string;
   kind?: LyricCompositionMode;
   theme?: string;
   guidance?: string;
@@ -39,7 +40,7 @@ function reviewOutcome(settings: DoubaoLyricRun["reviewSettings"], round: number
 }
 
 function publicRun(job: Job): DoubaoLyricRun {
-  const { workflow, template, draft, referenceTitles, turnId, corrections, correction, kind, theme, guidance, requiredCount, retained, ...run } = job;
+  const { workflow, template, styleReferenceId, draft, referenceTitles, turnId, corrections, correction, kind, theme, guidance, requiredCount, retained, ...run } = job;
   return run;
 }
 
@@ -92,7 +93,8 @@ export class DoubaoLyrics {
       if (typeof template !== "string" || !template.trim()) throw Error("DOUBAO_ENGINE_REQUIRED");
       const job: Job = { ...input, workflow: "compose-review-name", template, kind: owner?.kind, theme: owner?.theme,
         guidance: owner ? owner.guidance : input.styleGuidance,
-        requiredCount: requestedLyricReferenceCount(this.repo, input.promptTemplateId, template), reviews: [],
+        ...(owner?.styleReferenceId && { styleReferenceId: owner.styleReferenceId }),
+        requiredCount: owner?.styleReferenceId ? 0 : requestedLyricReferenceCount(this.repo, input.promptTemplateId, template), reviews: [],
         ...(owner && { owner: { runId: owner.runId, itemId: owner.itemId, attemptId: owner.attemptId } }),
         state: "queued", phase: "generate", round: 0, corrections: 0 };
       this.repo.save("settings", { id: activePrefix + job.requestId, accountId: job.accountId, requestId: job.requestId, mode: job.mode });
@@ -134,7 +136,7 @@ export class DoubaoLyrics {
     if (job.turnId || typeof job.template !== "string" || !job.template.trim()) return;
     const next: Job = { ...job, workflow: "compose-review-name", corrections: 0, correction: undefined };
     if (job.phase === "generate") {
-      return { ...next, requiredCount: requestedLyricReferenceCount(this.repo, job.promptTemplateId, job.template) };
+      return { ...next, requiredCount: job.styleReferenceId ? 0 : requestedLyricReferenceCount(this.repo, job.promptTemplateId, job.template) };
     }
 
     const previousDraft = job.draft;
@@ -169,7 +171,7 @@ export class DoubaoLyrics {
     });
     const excludedTitles = this.recentTitles(job);
     const { retained } = retainUniqueLyricTitles(job.retained ?? {}, excludedTitles);
-    return lyricNamingMessages(job.draft!, { excludedTitles, retained, language: job.draft?.language, feedback });
+    return lyricNamingMessages(job.draft!, { excludedTitles, ...(job.styleReferenceId && { template: job.template }), retained, language: job.draft?.language, feedback });
   }
 
   next(id: string) {

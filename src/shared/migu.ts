@@ -83,7 +83,7 @@ export const MiguCreationSnapshotSchema = MiguCreationRevisionSchema.omit({ prom
   templateName: miguTemplateFields.shape.name,
   coverResolution: coverResolutionSchema.optional(),
   generateCover: z.boolean().optional(), coverAssetId: coverAssetId.optional(),
-  prompt: z.strictObject({ id: z.uuid(), revision, name: z.string().min(1), content: z.string().min(1) }),
+  prompt: z.strictObject({ id: z.uuid(), revision, lyricStyleId: lyricStyleIdSchema.optional(), name: z.string().min(1), content: z.string().min(1) }),
 });
 export type MiguCreationSnapshot = z.infer<typeof MiguCreationSnapshotSchema>;
 export const MiguTemplateInputSchema = miguTemplateFields.extend({

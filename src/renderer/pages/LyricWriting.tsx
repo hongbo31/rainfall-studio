@@ -1,3 +1,4 @@
+import { styleSummary } from "../../shared/lyric-styles";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { apiProviders, type ApiProfile, type CredentialStatus } from "../../shared/api-profiles";
 import type { LyricJobHistoryCursor, LyricJobSummaryPage } from "../../shared/lyric-writing";
@@ -181,8 +182,9 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
   const production = data.mode === "production";
   const loadPrompts = useCallback((): Promise<PromptSummary[]> => request("promptLibrary.list"), [request]);
   const promptLibrary = useCenterQuery(production ? loadPrompts : null, { key: `lyricWriting.prompts:${data.mode}`, interval: 0 });
-  const linkedTemplate = !promptLibrary.error
-    ? promptLibrary.value?.find(item => item.id === (qishui?.promptTemplateId ?? miguTemplate?.promptTemplateId ?? artist?.promptTemplateId)) : undefined;
+  const source = qishui ?? miguTemplate ?? artist;
+  const linkedTemplate = styleSummary(source?.lyricStyleId) ?? (!promptLibrary.error
+    ? promptLibrary.value?.find(item => item.id === source?.promptTemplateId) : undefined);
   const creationSourceReady = accountCreation ? !!account && !!(miguTemplate || qishui) && !!linkedTemplate : !!artist && (!inspirationMode || !!account);
   const runningId = job && active(job) ? job.id : null;
   const canStart = creationSourceReady && !!profile && apiReady && consent && !busy && !runningId;
@@ -224,7 +226,7 @@ export default function LyricWriting({ onTransfer }: { onTransfer: (draft: Pick<
   useEffect(() => {
     setConsent(false);
   }, [profileId, profileRevision, artist?.id, artist?.revision, miguTemplate?.id, miguTemplate?.revision, linkedTemplate?.revision,
-    qishui?.accountId, qishui?.songType, qishui?.voice, qishui?.promptTemplateId, qishui?.region]);
+    qishui?.accountId, qishui?.songType, qishui?.voice, qishui?.promptTemplateId, qishui?.lyricStyleId, qishui?.region]);
 
   useEffect(() => {
     if (!production || !credentialProfileId || !profileRevision) return;

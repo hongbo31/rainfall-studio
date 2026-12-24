@@ -135,7 +135,8 @@ async function waitFileResults(
           .locator("td:nth-child(3) span:visible").filter({ hasText: exactText("重新上传") });
         if (await retry.count() !== 1) continue;
         try {
-          await clickMigu(portal, retry, "咪咕音频上传窗口无法点击「重新上传」", audioRetrySettleDelay);
+          // The delay below observes the retry outcome; the control needs the normal click budget.
+          await clickMigu(portal, retry, "咪咕音频上传窗口无法点击「重新上传」");
         } catch (error) {
           portal.guard();
           if (!(error instanceof MiguPortalError)) throw error;

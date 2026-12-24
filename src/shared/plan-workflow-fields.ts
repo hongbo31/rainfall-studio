@@ -29,7 +29,7 @@ export const workflowLyricFields: Record<z.infer<typeof lyricField>, string> = {
 };
 
 const workflowOutputKey = z.string().trim().min(1).max(200);
-const musicOutputKey = z.union([lyricField, z.string().max(200).regex(/^(?:lyrics|text:[a-z][a-z0-9_-]{0,79})\.(?:title|alternateTitle|style|lyrics)$/u)]);
+const musicOutputKey = z.union([lyricField, z.string().max(200).regex(/^(?:lyrics|tianyin_lyrics|text:[a-z][a-z0-9_-]{0,79})\.(?:title|alternateTitle|style|lyrics)$/u)]);
 
 export const WorkflowPuleSchema = z.strictObject({
   accountId: z.uuid().optional(),
@@ -98,8 +98,9 @@ export function workflowSourceIsLyrics(source?: string) {
   return source?.split(".").at(-1) === "lyrics";
 }
 
-export function tianyinNeedsUpstream(workflow?: Pick<NonNullable<PlanCenterPlan["workflow"]>, "tianyinLyrics" | "graph" | "qishuiStudio" | "browserMusic" | "pule">) {
+export function tianyinNeedsUpstream(workflow?: Pick<NonNullable<PlanCenterPlan["workflow"]>, "titleOnly" | "tianyinLyrics" | "graph" | "qishuiStudio" | "browserMusic" | "pule">) {
   if (!workflow?.tianyinLyrics) return false;
+  if (workflow.titleOnly) return true;
   const node = tianyinLyricUpstream(workflow.graph);
   if (!node) return false;
   if (workflow.tianyinLyrics.promptSource?.kind === "upstream") return true;
@@ -114,7 +115,7 @@ export function workflowOutputText(outputs: Readonly<Record<string, unknown>> | 
   if (!outputs || !key) return "";
   const path = key.split(".");
   const first = path[0];
-  const isNodeOutput = path.length > 1 && (first === "lyrics" || first.startsWith("text:"));
+  const isNodeOutput = path.length > 1 && (first === "lyrics" || first === "tianyin_lyrics" || first.startsWith("text:"));
   let value: unknown = isNodeOutput ? outputs.nodeOutputs : outputs;
   for (const part of path) {
     if (!part || part === "__proto__" || part === "prototype" || part === "constructor" ||
@@ -132,6 +133,7 @@ export function resolveQishuiAiSongInputs(input: {
   outputs?: Readonly<Record<string, unknown>>;
   customInspiration: string;
   sources?: WorkflowQishuiAiInputs;
+  styleReference?: string;
   manualTitleA?: string;
   manualTitleB?: string;
 }) {
@@ -144,7 +146,9 @@ export function resolveQishuiAiSongInputs(input: {
     const label = qishuiInspirationLabels.get(source.split(".").at(-1) ?? "") ?? source;
     return value ? [`【${label}】\n${value}`] : [];
   });
-  const inspiration = [input.customInspiration.trim(), ...references].filter(Boolean).join("\n\n").slice(0, 50_000);
+  const combined = [input.customInspiration.trim(), ...references, input.styleReference].filter(Boolean).join("\n\n");
+  if (input.styleReference && combined.length > 50_000) throw Error("QISHUI_STYLE_REFERENCE_TOO_LONG");
+  const inspiration = combined.slice(0, 50_000);
   return { titleA: Array.from(titleA).slice(0, 80).join(""), titleB: Array.from(titleB).slice(0, 80).join(""), inspiration };
 }
 

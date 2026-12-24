@@ -1,8 +1,9 @@
+import { drawStyleContext, drawStylePrompt } from "./lyric-styles";
 import { randomUUID } from "node:crypto";
 import { recordPlanLyricPerformance } from "./plan-lyric-performance";
 import type { PlanCenterItem, PlanCenterPlan, PlanCenterRun } from "../shared/plan-center";
 import { TianyinLyricOptionsSchema, tianyinPromptLimit, tianyinWriter } from "../shared/tianyin-lyrics";
-import { tianyinLyricUpstream } from "../shared/plan-workflow-graph";
+import { tianyinBeforeNaming, tianyinLyricUpstream } from "../shared/plan-workflow-graph";
 import { lyricFormatDetail, lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
 import { planLyricPromptEngine, tianyinNeedsUpstream, workflowLyricComposition, workflowOutputText } from "../shared/plan-workflow-fields";
 import { TianyinLyrics, type TianyinLyricJob } from "./tianyin-lyrics";
@@ -23,7 +24,8 @@ export function tianyinPlanIssue(repo: Repository, plan: PlanCenterPlan) {
     return "TIANYIN_ACCOUNT_REQUIRED";
   const upstream = tianyinLyricUpstream(plan.workflow?.graph);
   if (options.promptSource?.kind === "upstream" && !upstream) return "TIANYIN_UPSTREAM_REQUIRED";
-  if (options.promptSource?.kind === "engine" && (upstream || !enginePrompt(repo, plan))) return "TIANYIN_ENGINE_REQUIRED";
+  if (options.promptSource?.kind === "style" && !planLyricPromptEngine(plan)?.lyricStyleId) return "TIANYIN_STYLE_REQUIRED";
+  if (options.promptSource?.kind === "engine" && !enginePrompt(repo, plan)) return "TIANYIN_ENGINE_REQUIRED";
 }
 
 function enginePrompt(repo: Repository, plan: PlanCenterPlan) {
@@ -40,7 +42,8 @@ export function tianyinPlanMaterial(repo: Repository, attemptId: string, jobId: 
   if (!job || job.state !== "completed" || job.owner?.attemptId !== attemptId || !job.result?.lyrics.trim() ||
       (plan.workflow?.tianyinLyrics?.accountId && job.accountId !== plan.workflow.tianyinLyrics.accountId))
     throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
-  const node = tianyinLyricUpstream(plan.workflow?.graph);
+  const afterWriter = tianyinBeforeNaming(plan.workflow?.graph);
+  const node = afterWriter ? "lyrics" : tianyinLyricUpstream(plan.workflow?.graph);
   const attempt = new CenterStore(repo).get("stage", attemptId);
   const upstreamId = attempt?.result?.tianyinUpstreamJobId;
   const upstream = node && typeof upstreamId === "string"
@@ -48,13 +51,21 @@ export function tianyinPlanMaterial(repo: Repository, attemptId: string, jobId: 
   const upstreamVersion = upstream?.state === "complete" && upstream.planAttemptId === attemptId
     ? lyricResultVersion(upstream) : undefined;
   if (tianyinNeedsUpstream(plan.workflow) && !upstreamVersion) throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
-  const title = job.result.title ?? job.title;
+  const styleReferenceId = attempt?.result?.styleReferenceId;
+  const names = plan.workflow?.titleOnly ? upstreamVersion : undefined;
+  if (names && (!names.title.trim() || !names.alternateTitle.trim() || names.title === names.alternateTitle))
+    throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
+  const title = names?.title ?? job.result.title ?? job.title;
   const lyrics = job.result.lyrics.trim();
   return {
-    ...(node && upstreamVersion ? { nodeOutputs: { [node]: { title: upstreamVersion.title, alternateTitle: upstreamVersion.alternateTitle,
-      style: upstreamVersion.style, lyrics: upstreamVersion.lyrics } } } : {}),
+    ...(node && upstreamVersion && { nodeOutputs: {
+      [node]: { title: upstreamVersion.title, alternateTitle: upstreamVersion.alternateTitle,
+        ...(!names && { style: upstreamVersion.style, lyrics: upstreamVersion.lyrics }) },
+      ...(afterWriter && { tianyin_lyrics: { title: job.result.title ?? job.title, lyrics, style: job.style } }),
+    } }),
     source: "workflow" as const, title,
-    alternateTitle: job.result.title ? Array.from(title).slice(0, 58).join("") + " B" : job.alternateTitle,
+    ...(typeof styleReferenceId === "string" && { styleReferenceId }),
+    alternateTitle: names?.alternateTitle ?? (job.result.title ? Array.from(title).slice(0, 58).join("") + " B" : job.alternateTitle),
     style: job.style, musicPrompt: job.style, tianyinLyricRunId: jobId,
     tianyinTitle: job.result.title, tianyinLyrics: lyrics,
     ...(workflowLyricComposition(plan.songType, plan.workflow) !== "instrumental" ? { lyrics } : {}),
@@ -70,13 +81,23 @@ const progress: Record<TianyinLyricJob["state"], string> = {
 };
 
 export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterItem,
-  next: { state: string; attemptId?: string }, startUpstream: (attemptId: string) => LyricJob) {
+  next: { state: string; attemptId?: string }, startUpstream: (attemptId: string, upstream?: { style: string; lyrics: string }) => LyricJob) {
   const store = new CenterStore(s.repo), center = s.planCenterService(), jobs = s.tianyinLyricsService();
   const options = run.snapshot.workflow!.tianyinLyrics!;
+  const nameAfterWriter = tianyinBeforeNaming(run.snapshot.workflow?.graph);
   const existing = next.attemptId ? store.get("stage", next.attemptId) : undefined;
   if (existing && (existing.runId !== run.id || existing.itemId !== item.id || existing.stage !== "lyric_write")) return;
 
   const upstreamId = typeof existing?.result?.tianyinUpstreamJobId === "string" ? existing.result.tianyinUpstreamJobId : undefined;
+  const aiJob = upstreamId ? s.repo.maybe("lyricJobs", upstreamId) : undefined;
+  if (upstreamId && (!aiJob || aiJob.planAttemptId !== existing?.id)) {
+    if (existing) {
+      const failure = { attemptId: existing.id, status: "failed" as const, reason: "WORKFLOW_LYRICS_EVIDENCE_REQUIRED" };
+      if (existing.state === "unknown") center.reconcile({ ...failure, evidenceId: existing.id, source: "system", actor: "netease-tianyin" });
+      else if (existing.state === "dispatching" || existing.state === "waiting") center.record(failure);
+    }
+    return;
+  }
   if (run.stopRequested && existing && !existing.externalTaskId) {
     if (upstreamId) s.lyricWritingService().stop(upstreamId);
     if (existing.state === "unknown") center.reconcile({ attemptId: existing.id, status: "not_found",
@@ -97,10 +118,47 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
       return;
     }
     if (run.stopRequested && (job.state === "queued" || job.state === "running")) jobs.stop(job.requestId);
+    if (nameAfterWriter && run.stopRequested && upstreamId) s.lyricWritingService().stop(upstreamId);
+    if (nameAfterWriter && !run.stopRequested && job.state === "completed") {
+      try {
+        if (!job.result?.lyrics.trim()) throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
+        if (!upstreamId) {
+          const context = { style: job.style, lyrics: job.result.lyrics };
+          s.repo.transaction(() => {
+            const naming = startUpstream(existing.id, context);
+            center.record({ attemptId: existing.id, status: "waiting", reason: "TIANYIN_WAITING_NAMING",
+              result: { ...existing.result, tianyinUpstreamJobId: naming.id } });
+          });
+          return;
+        }
+        const naming = s.lyricWritingService().read(upstreamId);
+        if (naming.state === "ready" || naming.state === "dispatching") {
+          const issue = lyricFormatDetail(naming.textIssue);
+          if (existing.state === "waiting" && JSON.stringify(existing.result?.lyricFormatIssue ?? null) !== JSON.stringify(issue))
+            center.record({ attemptId: existing.id, status: "waiting", reason: issue ? "LYRIC_FORMAT_RETRYING" : "TIANYIN_WAITING_NAMING",
+              result: { ...existing.result, lyricFormatIssue: issue } });
+          return;
+        }
+        if (naming.state === "unknown") {
+          if (existing.state !== "unknown") center.record({ attemptId: existing.id, status: "unknown",
+            reason: naming.reason ?? "TEXT_OUTCOME_UNKNOWN" });
+          return;
+        }
+        if (naming.state !== "complete") throw Error(naming.reason ?? "TIANYIN_UPSTREAM_FAILED");
+      } catch (error) {
+        const reason = error instanceof Error && /^(TIANYIN|LYRIC|TEXT|WORKFLOW)_[A-Z_]+$/.test(error.message)
+          ? error.message : "TIANYIN_UPSTREAM_FAILED";
+        const failure = { attemptId: existing.id, status: "failed" as const, reason, evidenceId: job.requestId };
+        if (existing.state === "unknown") center.reconcile({ ...failure, source: "system", actor: "netease-tianyin" });
+        else center.record(failure);
+        return;
+      }
+    }
     if (run.stopRequested || job.state === "stopped" || job.state === "failed" || job.state === "completed") {
       const status = !run.stopRequested && job.state === "completed" ? "succeeded" as const : "failed" as const;
       const reason = run.stopRequested || job.state === "stopped" ? "WORKFLOW_LYRICS_STOPPED" : job.reason;
-      const record = { attemptId: existing.id, evidenceId: job.requestId, status, reason };
+      const record = { attemptId: existing.id, evidenceId: job.requestId, status, reason,
+        ...(nameAfterWriter && { result: { ...existing.result, lyricFormatIssue: undefined } }) };
       const finish = (outcome: typeof record) => existing.state === "unknown"
         ? center.reconcile({ ...outcome, source: "provider", actor: "netease-tianyin" }) : center.record(outcome);
       try { finish(record); }
@@ -129,7 +187,7 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
       const attemptId = attempt.id;
       const source = options.promptSource;
       let prompt = source?.kind === "engine" ? enginePrompt(s.repo, run.snapshot) : options.prompt;
-      if (tianyinNeedsUpstream(run.snapshot.workflow)) {
+      if (!nameAfterWriter && tianyinNeedsUpstream(run.snapshot.workflow)) {
         if (!upstreamId) {
           return s.repo.transaction(() => {
             const upstream = startUpstream(attemptId);
@@ -138,8 +196,6 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
             return upstream.id;
           });
         }
-        if (s.repo.maybe("lyricJobs", upstreamId)?.planAttemptId !== attemptId)
-          throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
         const upstream = s.lyricWritingService().read(upstreamId);
         const formatIssue = lyricFormatDetail(upstream.textIssue);
         stageResult = { ...stageResult, lyricFormatIssue: formatIssue };
@@ -162,6 +218,21 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
           prompt = workflowOutputText(lyricResultVersion(upstream), source.field);
           if (!prompt.trim()) throw Error("TIANYIN_UPSTREAM_OUTPUT_REQUIRED");
         }
+      }
+      const category = planLyricPromptEngine(run.snapshot)?.lyricStyleId;
+      if (source?.kind === "engine" && category) {
+        const selected = drawStylePrompt(s.repo, category, run.snapshot.songType === "instrumental", tianyinPromptLimit);
+        prompt = selected.content;
+        stageResult = { ...stageResult, styleReferenceId: selected.referenceId };
+      }
+      if (source?.kind === "style" && (source.description || source.analysis)) {
+        if (!category) throw Error("TIANYIN_STYLE_REQUIRED");
+        const referenceId = aiJob?.styleReferenceId;
+        const selected = drawStyleContext(s.repo, category, {
+          ...source, prompt: options.prompt, limit: tianyinPromptLimit, referenceId,
+        });
+        prompt = selected.content;
+        stageResult = { ...stageResult, styleReferenceId: selected.referenceId };
       }
       const writer = tianyinWriter(options.writer);
       recordPlanLyricPerformance(s, run, "lyric.tianyin-local-start");
