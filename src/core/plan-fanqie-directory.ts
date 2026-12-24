@@ -226,7 +226,7 @@ export function planFanqieDirectoryAction(studio: Studio, action: string, input:
   const store = new CenterStore(studio.repo);
   if (action === "list") {
     z.strictObject({}).parse(input);
-    return store.all("run").filter(run => ["running", "waiting"].includes(run.state) && !run.stopRequested &&
+    return store.activeRunsInInsertionOrder().filter(run => ["running", "waiting"].includes(run.state) && !run.stopRequested &&
       !studio.planCenterService().policyFailure(run.snapshot, run.source) &&
       run.snapshot.authorization.publish && localPublicationPlatform(run.snapshot.workflow?.graph) === "fanqie").map(run => ({
         id: run.id, state: run.state, reconcile: shouldReconcileDirectoryRetry(studio.root, run),

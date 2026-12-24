@@ -3,19 +3,68 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { DatabaseSync } from "node:sqlite";
 import { createServer } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
 import { _electron, chromium } from "playwright-core";
+import { createQaArtifactDirectory } from "./lib/qa-artifact-directory.mjs";
 
 const project = path.resolve(import.meta.dirname, "..");
 const build = path.resolve(process.argv[2] || path.join(project, "build"));
 const native = process.argv.includes("--native");
 const membershipPaused = process.argv.includes("--membership-paused");
-const temp = path.resolve(project, "..", path.basename(project) + "-build");
+const slowCenters = process.argv.includes("--slow-centers");
+const slowTaskExpansion = process.argv.includes("--slow-task-expansion");
+const measureBaseline = process.argv.includes("--center-baseline");
+if ((slowCenters || slowTaskExpansion) && !membershipPaused) throw Error("Center timing requires --membership-paused");
 const executablePath = process.env.RAINFALL_TEST_BROWSER;
 await fs.access(path.join(build, "main.cjs"));
-await fs.mkdir(temp, { recursive: true });
-const run = await fs.mkdtemp(path.join(temp, "membership-ui-"));
+const run = createQaArtifactDirectory("membership-ui-");
+function seedTaskExpansion() {
+  const db = new DatabaseSync(path.join(run, "data", "production", "library.sqlite"));
+  const at = new Date().toISOString();
+  const taskId = randomUUID();
+  const title = "十计划执行验收";
+  try {
+    db.exec("PRAGMA busy_timeout=2000; BEGIN IMMEDIATE");
+    const save = db.prepare("INSERT INTO settings(id,data) VALUES(?,?)");
+    const put = (id, value) => save.run(id, JSON.stringify({ id, value }));
+    const plans = [], linked = [];
+    for (let index = 0; index < 10; index++) {
+      const planId = randomUUID(), runId = randomUUID();
+      const reason = index === 0 ? "FIXTURE_STAGE_FAILED" : undefined;
+      const plan = { id: planId, revision: 1, title: `验收计划 ${index + 1}`, artistId: randomUUID(),
+        schedule: { kind: "daily", localTime: "06:00" }, count: 24,
+        material: { source: "manual" }, text: {}, music: { route: "manual" },
+        outputs: { music: true, lyrics: true, cover: false }, createdAt: at, updatedAt: at };
+      put(`plan-center:plan:${planId}`, plan);
+      put(`plan-center:run:${runId}`, { id: runId, planId, planRevision: 1, snapshot: plan, summaryHash: randomUUID(),
+        requestId: randomUUID(), source: "publication_task", state: reason ? "failed" : "completed",
+        stopRequested: false, reason, createdAt: at, updatedAt: at });
+      plans.push({ id: planId, revision: 1, title: plan.title });
+      linked.push({ id: runId, planId, owned: true });
+      for (let ordinal = 1; ordinal <= plan.count; ordinal++) {
+        const itemId = randomUUID();
+        put(`plan-center:item:${itemId}`, { id: itemId, runId, planId, ordinal, state: "completed",
+          expectedExternalItemId: randomUUID(), versions: [], createdAt: at, updatedAt: at });
+        for (let attempt = 1; attempt <= 6; attempt++) {
+          const id = randomUUID();
+          put(`plan-center:stage:${id}`, { id, itemId, runId, ordinal: attempt, stage: "lyric_write", state: "succeeded",
+            idempotencyKey: id, requestHash: id, result: { fixture: "合成阶段记录".repeat(300) }, createdAt: at, updatedAt: at });
+        }
+      }
+    }
+    const task = { id: taskId, title, revision: 1, enabled: true, cursor: "", consent: true,
+      execution: { kind: "manual" }, steps: [{ kind: "plans", planIds: plans.map(plan => plan.id) }] };
+    put(`publication-task:definition:${taskId}`, task);
+    const id = randomUUID();
+    put(`publication-task:run:${id}`, { id, taskId, snapshot: task, requestId: randomUUID(), source: "manual",
+      state: "partial", detail: "成功 9 个 · 失败 1 个", plans, linked, logs: [], startedAt: at, updatedAt: at });
+    db.exec("COMMIT");
+  } finally { db.close(); }
+  return { taskId, title };
+}
 const memberFixtures = new Map([
   ["fixture-primary", { id: "00000000-0000-4000-8000-000000000123", phone: "13900001001", inviteCode: "QRROOT1A" }],
   ["fixture-invited", { id: "00000000-0000-4000-8000-000000000124", phone: "13900001002", inviteCode: "FOLLOW2B" }],
@@ -23,7 +72,7 @@ const memberFixtures = new Map([
 const oauthAttempts = new Map();
 const memberSessions = new Map();
 const passwordMember = {
-  inviteCode: "PASSWORD1",
+  inviteCode: "PASS0001",
   snapshot: {
     id: randomUUID(), username: "fixture_member", phone: null, state: membershipPaused ? "expired" : "trial",
     serverTime: new Date().toISOString(), expiresAt: new Date(Date.now() + (membershipPaused ? -86_400_000 : 86_400_000)).toISOString(),
@@ -34,6 +83,9 @@ const calls = [];
 const localQuery = "仅本地检索的计划";
 const localDataSent = [];
 const replacedTokens = new Set();
+let nextAccountFailures = 0;
+let accountServiceInterrupted = false;
+let accountDelayMs = 0;
 const devices = [];
 const slots = new Map();
 const platformPolicy = {
@@ -121,7 +173,17 @@ const service = createServer(async (req, res) => {
   }
   const { snapshot } = member;
   switch (req.url) {
-    case "/v1/account": return json(200, snapshot);
+    case "/v1/account":
+      if (accountDelayMs) await delay(accountDelayMs);
+      if (accountServiceInterrupted || nextAccountFailures > 0) {
+        if (nextAccountFailures > 0) nextAccountFailures--;
+        return json(503, { code: "MEMBERSHIP_SERVICE_UNAVAILABLE", message: "隔离账号服务暂不可用" });
+      }
+      return json(200, snapshot);
+    case "/v1/member/referral-summary": return json(200, {
+      inviteCode: member.inviteCode, inviterCode: member.inviterCode ?? null,
+      isRoot: false, direct: 2, downstream: 3, asOf: new Date().toISOString(),
+    });
     case "/v1/member/referral-profile": return json(200, {
       inviteCode: member.inviteCode, inviterCode: member.inviterCode,
       inviteUrl: "https://membership.example.com/invite/" + member.inviteCode,
@@ -198,6 +260,7 @@ let host;
 let browser;
 let desktop;
 let exitRequest;
+let modulesLink;
 async function closeTestClient() {
   await desktop?.close();
   desktop = undefined;
@@ -249,7 +312,9 @@ if (process.argv.includes("--membership-native-qa")) {
 try { require("./build/main.cjs"); } catch (error) { fail(error); }
 `);
   await fs.cp(build, path.join(app, "build"), { recursive: true });
-  await fs.symlink(path.join(project, "node_modules"), path.join(app, "node_modules"), "junction");
+  const appModules = path.join(app, "node_modules");
+  await fs.symlink(path.join(project, "node_modules"), appModules, "junction");
+  modulesLink = appModules;
   const electron = path.join(project, "node_modules", "electron", "dist", "electron.exe");
   const localProfile = path.join(run, "local-profile");
   const roamingProfile = path.join(run, "roaming-profile");
@@ -314,6 +379,132 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
     const plans = page.getByRole("navigation").getByRole("button", { name: "计划中心" });
     await plans.waitFor();
     assert.equal(await plans.getAttribute("aria-disabled"), null);
+    if (slowTaskExpansion) {
+      const { taskId, title } = seedTaskExpansion();
+      await page.getByRole("navigation").getByRole("button", { name: "任务中心", exact: true }).click();
+      const task = page.getByRole("button", { name: title, exact: true });
+      await task.waitFor();
+      accountDelayMs = 1_000;
+      const samples = [];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const elapsedMs = await task.evaluate((button, taskId) => new Promise((resolve, reject) => {
+          const started = performance.now();
+          const observer = new MutationObserver(() => {
+            const panel = document.getElementById(`task-plans-${taskId}`);
+            if (panel?.querySelectorAll('article[data-state="completed"]').length !== 9 ||
+                panel.querySelectorAll('article[data-state="failed"]').length !== 1) return;
+            clearTimeout(timeout);
+            observer.disconnect();
+            resolve(performance.now() - started);
+          });
+          const timeout = setTimeout(() => { observer.disconnect(); reject(Error("Ten plan states did not render")); }, 8_000);
+          observer.observe(document.body, { childList: true, attributes: true, subtree: true });
+          button.click();
+        }), taskId);
+        samples.push(Math.round(elapsedMs));
+        await task.evaluate(button => button.click());
+        await page.locator(`#task-plans-${taskId}`).waitFor({ state: "detached" });
+      }
+      const result = { client: native ? "windows" : "browser", baseline: measureBaseline,
+        membershipLatencyMs: accountDelayMs, plans: 10, stageAttempts: 1440, samples };
+      await fs.writeFile(path.join(run, "slow-task-expansion.json"), JSON.stringify(result, null, 2));
+      console.log(JSON.stringify(result));
+      if (!measureBaseline) {
+        assert.ok(samples.every(ms => ms < 250), JSON.stringify(result));
+        await task.evaluate(button => button.click());
+        const card = page.locator(`#task-plans-${taskId} article[data-state="failed"]`);
+        assert.equal(await card.locator(".publication-plan-item").count(), 0);
+        await card.getByText("阶段明细", { exact: true }).click();
+        await card.locator(".publication-plan-item").first().waitFor();
+        assert.equal(await card.locator(".publication-plan-item").count(), 24);
+      }
+      assert.deepEqual(pageErrors, []);
+      return;
+    }
+    if (slowCenters) {
+      const [taskResult, planResult] = [
+        { name: "任务中心", container: '[aria-label="任务列表"]', ready: "暂无任务" },
+        { name: "计划中心", container: '[aria-label="计划列表"]', ready: "暂无计划" },
+      ];
+      const navigation = name => page.getByRole("navigation").getByRole("button", { name, exact: true });
+      const measureFirstPage = center => navigation(center.name).evaluate((button, { container, ready }) =>
+        new Promise((resolve, reject) => {
+          const started = performance.now();
+          let sawLoading = false;
+          const observer = new MutationObserver(() => {
+            const list = document.querySelector(container);
+            if (!list) return;
+            if (list.getAttribute("aria-busy") === "true") sawLoading = true;
+            if (list.getAttribute("aria-busy") !== "false" || !list.textContent.includes(ready)) return;
+            observer.disconnect();
+            clearTimeout(timeout);
+            resolve({ elapsedMs: Math.round(performance.now() - started), sawLoading });
+          });
+          const timeout = setTimeout(() => {
+            observer.disconnect();
+            reject(Error("Center first page did not render"));
+          }, 10_000);
+          observer.observe(document.body, { subtree: true, childList: true, attributes: true });
+          button.click();
+        }), center);
+      const saved = await page.evaluate(() => window.rainfall.call("planCenter.saveListPreferences", { pageSize: 10 }));
+      assert.equal(saved.value?.pageSize, 10);
+      const measurements = [];
+      for (const latencyMs of [500, 1_000]) {
+        for (const center of [taskResult, planResult]) {
+          for (let iteration = 0; iteration < 3; iteration++) {
+            await navigation("配置中心").evaluate(button => button.click());
+            await page.getByRole("heading", { name: "配置中心", exact: true }).waitFor();
+            await delay(150);
+            accountDelayMs = latencyMs;
+            const initialChecks = calls.filter(url => url === "/v1/account").length;
+            const { elapsedMs, sawLoading } = await measureFirstPage(center);
+            const checks = calls.filter(url => url === "/v1/account").length - initialChecks;
+            measurements.push({ center: center.name, latencyMs, elapsedMs, checks });
+            if (center === planResult) assert.equal(await page.getByLabel("每页条数").inputValue(), "10");
+            assert.ok(checks >= 1, "the first page must still check login");
+            assert.equal(sawLoading, true);
+            accountDelayMs = 0;
+          }
+        }
+      }
+      await page.getByLabel("账号菜单", { exact: true }).click();
+      await page.getByRole("button", { name: "个人信息", exact: true }).click();
+      await page.getByRole("dialog", { name: "个人信息" }).getByRole("button", { name: "退出登录" }).click();
+      await page.getByRole("heading", { name: "登录工作台" }).waitFor();
+      const denied = await page.evaluate(() => Promise.all([
+        window.rainfall.call("planCenter.dashboard", { page: 1, query: "", useSavedPreferences: true }),
+        window.rainfall.call("publicationTasks.page", { page: 1, query: "", status: "", pageSize: 50 }),
+      ]));
+      assert.ok(denied.every(result => result.error?.code === "SIGN_IN_REQUIRED"));
+      assert.deepEqual(pageErrors, []);
+      const report = { client: native ? "windows" : "browser", baseline: measureBaseline, measurements, loginRequired: true };
+      await fs.writeFile(path.join(run, "slow-centers.json"), JSON.stringify(report, null, 2));
+      console.log(JSON.stringify(report));
+      if (!measureBaseline) {
+        for (const latencyMs of [500, 1_000]) {
+          for (const { name } of [taskResult, planResult]) {
+            const sorted = measurements.filter(row => row.center === name && row.latencyMs === latencyMs)
+              .map(row => row.elapsedMs).sort((left, right) => left - right);
+            assert.ok(sorted[1] < latencyMs * 1.7 + 120, `${name} at ${latencyMs}ms: ${sorted}`);
+          }
+        }
+      }
+      return;
+    }
+    const passwordRequests = calls.filter(url => url === "/v1/auth/password").length;
+    nextAccountFailures = 1;
+    const recovered = await page.evaluate(() => window.rainfall.call("membership.status"));
+    assert.equal(recovered.value?.access, true);
+    assert.equal(nextAccountFailures, 0);
+    accountServiceInterrupted = true;
+    await page.getByRole("heading", { name: "账号验证暂不可用", exact: true }).waitFor();
+    assert.equal((await page.evaluate(() => window.rainfall.call("snapshot.workspace"))).error?.code, "MEMBERSHIP_SERVICE_UNAVAILABLE");
+    accountServiceInterrupted = false;
+    await plans.waitFor();
+    assert.equal(calls.filter(url => url === "/v1/auth/password").length, passwordRequests);
+    await page.getByRole("navigation").getByRole("button", { name: "总览", exact: true }).click();
+    await page.getByRole("region", { name: "我的推荐" }).getByText(passwordMember.inviteCode, { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "我的会员", exact: true }).count(), 0);
     await page.getByLabel("账号菜单", { exact: true }).click();
     await page.getByRole("button", { name: "个人信息", exact: true }).click();
@@ -336,7 +527,7 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
     await page.getByRole("heading", { name: "登录工作台" }).waitFor();
     assert.equal((await page.evaluate(() => window.rainfall.call("snapshot.workspace"))).error?.code, "SIGN_IN_REQUIRED");
     assert.ok(calls.includes("/v1/auth/password") && calls.includes("/v1/auth/logout"));
-    assert.deepEqual(calls.filter(url => url.startsWith("/v1/member/")), []);
+    assert.deepEqual([...new Set(calls.filter(url => url.startsWith("/v1/member/")))], ["/v1/member/referral-summary"]);
     assert.deepEqual(pageErrors, []);
     console.log(native ? "Hidden Windows login with paused membership passed" : "Browser login with paused membership passed");
     return;
@@ -541,7 +732,16 @@ try { require("./build/main.cjs"); } catch (error) { fail(error); }
 try {
   await testClient();
 } finally {
-  await closeTestClient();
-  service.closeAllConnections();
-  await new Promise(resolve => service.close(resolve));
+  try {
+    await closeTestClient();
+    const link = modulesLink && await fs.lstat(modulesLink).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (link?.isSymbolicLink() && await fs.realpath(modulesLink) === await fs.realpath(path.join(project, "node_modules"))) {
+      await fs.unlink(modulesLink);
+    }
+  } finally {
+    service.closeAllConnections();
+    await new Promise(resolve => service.close(resolve));
+  }
 }

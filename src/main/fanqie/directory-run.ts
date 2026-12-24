@@ -671,6 +671,7 @@ export class FanqieDirectoryRun {
   private async connect(generation:number,trace:FanqieDirectoryTracePort,keepExisting=false) {
     await this.options.session.ensureOpen(trace,this.options.plan?page=>{this.startupPage=page;}:undefined,keepExisting);
     this.options.guard(generation);
+    if (this.options.plan) await this.options.session.recoverTaskLogin?.(() => this.checkPlan(generation));
   }
   private async runPage(journal:Journal,context:BrowserContext,guard:()=>void,trace:FanqieDirectoryTracePort) {
     if(this.directoryPage&&!this.directoryPage.isClosed()&&context.pages().includes(this.directoryPage))return this.directoryPage;

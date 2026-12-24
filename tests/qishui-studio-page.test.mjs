@@ -14,12 +14,72 @@ const { outputFiles } = await build({
 const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
-  findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, splitQishuiClassicTwoTracks,
+  findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, openQishuiClassicCandidateEditor, splitQishuiClassicTwoTracks,
   deleteQishuiUntitledProjects, releaseAudioReadiness, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction,
   readBrowserStepLogs, withBrowserStepLog,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
 const origin = "https://music.douyin.com";
+
+for (const [scenario, reason] of [
+  ["点击未获得切换回执", "QISHUI_EDITOR_OPEN_UNCONFIRMED"],
+  ["官网提示工程数量过多", "QISHUI_EDITOR_PROJECT_LIMIT"],
+  ["编辑器出现但没有源轨", "QISHUI_EDITOR_SOURCE_LOAD_TIMEOUT"],
+  ["编辑器出现且本曲原轨波形延迟", undefined],
+]) test(`经典歌曲编辑器分别验证${scenario}`, async t => {
+  const { page, guard } = await setup(t);
+  const candidate = { id: "301_302", title: "历史作品" };
+  await page.evaluate(({ scenario, title }) => {
+    const panel = document.querySelector("#details");
+    const button = document.createElement("button");
+    button.innerHTML = '<span>编辑器</span><span aria-hidden="true"> ›</span>';
+    if (scenario === "编辑器出现且本曲原轨波形延迟")
+      document.body.insertAdjacentHTML("beforeend", '<div class="semi-toast">工程文件太多，请先清理</div>');
+    button.onclick = event => {
+      document.body.dataset.editorClicks = String(Number(document.body.dataset.editorClicks ?? 0) + 1);
+      document.body.dataset.editorTrusted = String(event.isTrusted);
+      if (scenario === "点击未获得切换回执") return;
+      if (scenario === "官网提示工程数量过多") {
+        document.body.insertAdjacentHTML("beforeend", '<div class="semi-toast"><span>工程数量已达到上限，请清理后重试</span></div>');
+        return;
+      }
+      const editor = document.createElement("section");
+      editor.innerHTML = '<button data-audio-control-bar-button-type="export">发布</button>' +
+        '<div data-tracks-container="true"><div data-track-id="fixture"><div data-clip-id="original" aria-busy="true"></div></div></div>';
+      document.body.append(editor);
+      if (scenario === "编辑器出现但没有源轨") return;
+      editor.insertAdjacentHTML("beforeend", '<div data-testid="track-header" data-track-id="fixture">' +
+        '<span title="双击重命名"></span><button data-testid="track-volume-slider">轨道音量</button></div>');
+      editor.querySelector('[title="双击重命名"]').textContent = title;
+      setTimeout(() => {
+        const clip = editor.querySelector('[data-clip-id="original"]');
+        clip.removeAttribute("aria-busy");
+        clip.innerHTML = '<canvas class="waveformCanvas-fixture" width="100" height="20"></canvas>';
+        document.body.dataset.waveformReady = "true";
+      }, 400);
+    };
+    panel.append(button);
+  }, { scenario, title: candidate.title });
+  const root = await studioLogRoot(t);
+  const requestId = randomUUID();
+  const operation = withBrowserStepLog(root, "qishui", requestId, () => openQishuiClassicCandidateEditor(
+    page, candidate, guard, { entryTimeout: 450, trackTimeout: 1_600 }));
+  if (reason) await assert.rejects(operation, { message: reason });
+  else {
+    await operation;
+    assert.equal(await page.locator("body").getAttribute("data-waveform-ready"), "true");
+  }
+  assert.equal(await page.locator("body").getAttribute("data-editor-clicks"), "1");
+  assert.equal(await page.locator("body").getAttribute("data-editor-trusted"), "true");
+  const rows = await readBrowserStepLogs(root, { requestId });
+  assert.equal(rows.some(row => row.step === "editor-opened"), !reason || reason === "QISHUI_EDITOR_SOURCE_LOAD_TIMEOUT");
+  assert.equal(rows.some(row => row.step === "editor-source-ready"), !reason);
+  if (reason) assert.ok(rows.some(row => row.code === reason));
+  if (reason === "QISHUI_EDITOR_PROJECT_LIMIT") {
+    assert.ok(rows.some(row => row.step === "editor-entry-state" && row.target === "editor-project-limit-notice"));
+    assert.ok(!rows.some(row => row.step === "editor-source-state"));
+  }
+});
 
 const studio = `
   <div data-testid="create-mode-buttons">
@@ -274,14 +334,28 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
     const { page, input } = await setup(t);
     const candidate = platform === "fanqie" ? { id: "301_303", title: "本轮第二首" }
       : { id: "301_302", title: "本轮经典候选" };
+    const finishedUrl = origin + "/test-download-finished";
+    let downloadState;
     if (platform === "fanqie") await page.evaluate(() => sessionStorage.setItem("fixtureFirstSong", "downloaded"));
     if (platform === "fanqie") page.once("download", transfer => {
       transfer.failure = async () => "canceled";
+      page.once("download", accepted => {
+        const failure = accepted.failure.bind(accepted);
+        accepted.failure = async () => {
+          downloadState = await page.locator("body").evaluate(body => ({ ...body.dataset }));
+          await page.goto(finishedUrl);
+          return failure();
+        };
+      });
     });
     let phase = "打开候选编辑器";
     const phases = [];
     const deadline = Date.now() + (unrelated ? 6_000 : platform === "fanqie" ? 70_000 : 40_000);
-    const guard = () => { assert.ok(Date.now() < deadline, `经典新版导出等待超时：${phase}`); };
+    const transferGuard = () => { assert.ok(Date.now() < deadline, `经典新版导出等待超时：${phase}`); };
+    const guard = () => {
+      transferGuard();
+      if (page.url() === finishedUrl) throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+    };
     const title = "测试导出歌名";
     const projectUrl = `${origin}/studio/agent?locate_type=music_project&session_id=test-session&locate_payload=` +
       encodeURIComponent(JSON.stringify({ v: 1, project_id: "7718520900253223720", request_id: "music-editor-fixture" }));
@@ -522,7 +596,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
     await page.evaluate(installEditorFixture, fixture);
     const operation = exportQishuiCandidate(page, candidate, title,
       { ...input, publication: { platform }, exportMode: "mixing-mastering", masteringStyle: "standard" }, guard,
-      step => { phase = step; phases.push(step); });
+      step => { phase = step; phases.push(step); }, transferGuard);
     if (unrelated) {
       await assert.rejects(operation, /经典新版导出等待超时：打开候选编辑器/u);
       assert.equal(await page.getByTestId("track-header").getByText("另一首已分轨作品", { exact: true }).count(), 1);
@@ -531,7 +605,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
       return;
     }
     const result = await operation;
-    const state = await page.locator("body").evaluate(body => ({ ...body.dataset }));
+    const state = downloadState ?? await page.locator("body").evaluate(body => ({ ...body.dataset }));
     assert.equal(state.editorSaved, platform === "fanqie" ? "true" : undefined);
     assert.equal(phases.includes("editor-reopening-1"), platform === "fanqie");
     assert.equal(state.exportedTitle, title);
@@ -568,6 +642,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
       assert.equal(result.lyrics, input.lyrics);
       assert.equal(state.downloaded, "true");
       assert.equal(state.downloadClicks, "2");
+      assert.equal(page.url(), finishedUrl);
       assert.ok(phases.includes("export-download-retrying-1"));
       assert.equal(state.currentMore, undefined);
       assert.equal(state.issue, undefined);
@@ -823,15 +898,30 @@ test("汽水专业模式在提交前复核并恢复重绘清空的歌词和风�
   assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
 });
 
-test("汽水灵感创作确认纯音乐切换完成后再填词稿风格，空作品列表仍可生成", async t => {
+for (const [variant, labelled, decorative] of [
+  ["旧版开关", false, false],
+  ["官网开关滑块", true, false],
+  ["官网装饰滑块，轨道可点击", true, true],
+]) test(`汽水灵感创作确认纯音乐切换完成后再填词稿风格，空作品列表仍可生成（${variant}）`, async t => {
+  const knob = `<div class="semi-switch-knob" aria-hidden="true"
+    style="position:absolute;left:9px;width:4px;height:18px;background:white;${decorative ? "pointer-events:none" : ""}"></div>`;
   const nativeSwitch = `<div class="semi-switch" data-testid="pure-music-switch-toggle"
-    style="width:30px;height:18px;background:#777" onclick="setTimeout(()=>{
+    style="position:relative;width:30px;height:18px;background:#777" onclick="
+    document.body.dataset.pureTarget=event.target.className;
+    document.body.dataset.pureTrusted=String(event.isTrusted);
+    setTimeout(()=>{
       const checkbox=this.querySelector('input'); checkbox.checked=!checkbox.checked;
       checkbox.setAttribute('aria-checked',String(checkbox.checked));
+      document.body.dataset.pureClicks=String(Number(document.body.dataset.pureClicks||0)+1);
       document.querySelector('#simple textarea').value='';
-    },250)"><input type="checkbox" role="switch" class="semi-switch-native-control"
+    },250)">${labelled ? knob : ""}<input type="checkbox" role="switch" class="semi-switch-native-control"
       style="position:absolute;opacity:0;pointer-events:none" aria-checked="false"></div>`;
-  const emptyStudio = studio.replace('<div data-testid="pure-music-switch-toggle"><input type="checkbox" role="switch"></div>', nativeSwitch)
+  const switchMarkup = labelled
+    ? `<div data-testid="pure-music-switch" style="position:relative"><label style="display:block;height:18px">纯音乐</label>${nativeSwitch}
+         ${decorative ? "" : '<span style="position:absolute;top:18px;left:0;width:9px;height:18px;background:#aaa"></span>' +
+           '<span style="position:absolute;top:18px;left:13px;width:17px;height:18px;background:#aaa"></span>'}</div>`
+    : nativeSwitch;
+  const emptyStudio = studio.replace('<div data-testid="pure-music-switch-toggle"><input type="checkbox" role="switch"></div>', switchMarkup)
     .replace('<div id="advanced" hidden>', '<div id="advanced" hidden><textarea placeholder="输入你的灵感（隐藏编辑器）"></textarea>')
     .replace('<button data-testid="create-song-button"', '<button class="createBtnEnabled-test" style="background:green" data-testid="create-song-button"')
     .replace('<button>来自PC</button>', '<p>期待你的作品</p>')
@@ -839,6 +929,9 @@ test("汽水灵感创作确认纯音乐切换完成后再填词稿风格，空�
   const { page, input, settings, guard } = await setup(t, emptyStudio);
   const creation = await prepareQishuiCreation(page, input, settings, guard);
   assert.equal(await page.getByRole("switch").isChecked(), true);
+  assert.equal(await page.locator("body").getAttribute("data-pure-clicks"), "1");
+  assert.equal(await page.locator("body").getAttribute("data-pure-trusted"), "true");
+  assert.equal(await page.locator("body").getAttribute("data-pure-target"), labelled && !decorative ? "semi-switch-knob" : "semi-switch");
   assert.equal(await page.locator("#simple textarea").inputValue(), input.inspiration);
   assert.equal(await page.getByTestId("model-select").innerText(), "自动");
   let submitted = 0;
@@ -2936,6 +3029,85 @@ for (const recovers of [true, false]) {
     assert.equal(await page.locator('body').getAttribute('data-clip-retries'), '3');
     assert.equal(await page.locator('body').getAttribute('data-wrong-retry'), null);
     assert.equal(await page.locator('body').getAttribute('data-published'), recovers ? '1' : null);
+  });
+}
+
+for (const [width, height, lazy] of [[800, 500, true], [1440, 900, false]]) {
+  test(`汽水按页面字段定位视口外的发行信息（${width}×${height}）`, { timeout: 40_000 }, async t => {
+    const { page, settings } = await setup(t, studio, astraRelease);
+    const title = "视口外的发行表单";
+    await page.setViewportSize({ width, height });
+    await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+    await page.evaluate(lazy => {
+      const panel = document.querySelector('[data-step-panel="authInfo"]');
+      const range = panel.querySelector(".semi-form-field");
+      const links = panel.querySelector('[data-release-slot="homeLinks"]');
+      const scroller = document.createElement("div");
+      scroller.style.cssText = "height:55vh;overflow:auto;overflow-anchor:none";
+      panel.before(scroller);
+      scroller.append(panel);
+      const spacer = document.createElement("div");
+      spacer.style.height = "1300px";
+      const info = document.createElement("section");
+      info.innerHTML = '<h2>发行信息</h2>';
+      const timing = document.createElement("label");
+      timing.innerHTML = '汽水上架时间 <input value="审核通过立即上架">';
+      range.before(spacer, info);
+      panel.style.paddingBottom = "400px";
+      const attachFields = () => {
+        info.append(range, timing, links);
+        document.body.dataset.fieldsMounted = "1";
+      };
+      if (lazy) {
+        range.querySelector("label").removeAttribute("for");
+        range.querySelector('[role="combobox"]').setAttribute("aria-label", "发行范围");
+        links.removeAttribute("data-release-slot");
+        links.setAttribute("role", "radiogroup");
+        links.setAttribute("aria-label", "关联其他平台音乐人主页");
+        range.remove();
+        links.remove();
+        const observer = new IntersectionObserver(entries => {
+          if (!entries.some(entry => entry.isIntersecting)) return;
+          observer.disconnect();
+          attachFields();
+        }, { root: scroller });
+        observer.observe(info.querySelector("h2"));
+      } else attachFields();
+      const footer = document.createElement("div");
+      footer.innerHTML = `
+        <button id="inline-publish" disabled>确认授权并发布</button>
+        <label><input type="checkbox" aria-label="我已阅读并同意">我已阅读并同意
+          <span>《汽水音乐合作平台授权协议》</span></label>`;
+      panel.append(footer);
+      document.querySelector('[data-action="submit"]').remove();
+      const publish = footer.querySelector("button");
+      footer.querySelector("input").onchange = event => { publish.disabled = !event.target.checked; };
+      publish.onclick = () => {
+        sessionStorage.setItem("publishClicks", String(Number(sessionStorage.getItem("publishClicks") || 0) + 1));
+        location.href = "/console/review";
+      };
+    }, lazy);
+    const heading = page.getByRole("heading", { name: "发行信息", exact: true });
+    assert.ok((await heading.boundingBox()).y > height);
+    assert.equal(await page.locator("body").getAttribute("data-fields-mounted"), lazy ? null : "1");
+    let settingsOpened = false;
+    const settingsDeadline = Date.now() + 8_000;
+    const terms = await prepareQishuiAuthorization(page, title, settings, () => {
+      t.signal.throwIfAborted();
+      if (!settingsOpened && Date.now() > settingsDeadline) throw Error("TEST_RELEASE_INFO_NOT_FOUND");
+    }, step => {
+      if (step === "waiting-release-data") settingsOpened = true;
+    });
+    assert.match(terms, /汽水音乐合作平台授权协议/u);
+    assert.equal(await page.getByRole("combobox").innerText(), "中国（含港澳台）");
+    assert.equal(await page.getByRole("radio", { name: "不关联", exact: true }).isChecked(), true);
+    assert.equal(await page.getByLabel("汽水上架时间").inputValue(), "审核通过立即上架");
+    assert.equal(await page.getByRole("checkbox", { name: "我已阅读并同意" }).isChecked(), false);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("publishClicks")), null);
+    let intents = 0;
+    await authorizeQishuiRelease(page, title, terms, settings, () => t.signal.throwIfAborted(), () => { intents++; });
+    assert.equal(intents, 1);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("publishClicks")), "1");
   });
 }
 

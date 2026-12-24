@@ -481,9 +481,11 @@ test("Qishui AI conversation URL reaches the connected publication node for each
 
 for (const [step, failure] of [
   ["opening-release", "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED"],
+  ["opening-release", "QISHUI_RELEASE_ENTRY_UNAVAILABLE"],
+  ["opening-release", "QISHUI_RELEASE_ENTRY_LOADING_TIMEOUT"],
   ["ai-locating-release-song", "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED"],
   ["ai-waiting-release-detail", "QISHUI_AI_DETAIL_RELEASE_UNAVAILABLE"],
-]) test(`Qishui AI keeps the conversation visible and resumes the original song after ${step}`, t => {
+]) test(`Qishui AI keeps the conversation visible and resumes the original song after ${step}: ${failure}`, t => {
   const x = fixture(t, { configure: false, archive: false });
   const { run, action } = qishuiFixture(x, false, "instrumental", undefined, {
     writingMode: "ai", titleA: "第一首", titleB: "第二首", aiSong: { modelCategory: "auto", inspiration: "原创旋律",

@@ -20,11 +20,12 @@ import MiguTemplates from "../components/MiguTemplates";
 import QishuiStudioSettings from "../components/QishuiStudioSettings";
 import { accountLoginLabels, accountLoginState, accountLoginText, type AccountSessionStatus } from "../account-session";
 
-function AccountDetails({ account, artists, status, onStatus }: {
+function AccountDetails({ account, artists, status, onStatus, onEdited }: {
   account: PlatformAccount;
   artists: LocalArtist[];
   status?: AccountSessionStatus;
   onStatus: (status?: AccountSessionStatus) => void;
+  onEdited: () => void;
 }) {
   const { data, runtime, call, membershipPolicy } = useStudio();
   const [busy, setBusy] = useState(false);
@@ -32,6 +33,7 @@ function AccountDetails({ account, artists, status, onStatus }: {
   const [message, setMessage] = useState("");
   const [identityArtist, setIdentityArtist] = useState("");
   const [accountName, setAccountName] = useState<string>();
+  const [dailyLimit, setDailyLimit] = useState("");
   const [loginCredentialsOpen, setLoginCredentialsOpen] = useState(false);
   const [miguIdentity, setMiguIdentity] = useState<MiguCreatorIdentity | null>();
   const credentialsButton = useRef<HTMLButtonElement>(null);
@@ -68,9 +70,10 @@ function AccountDetails({ account, artists, status, onStatus }: {
     });
   const rename = () => act(async () => {
     await call("account.save", { id: account.id, provider: account.provider,
-      dailyLimit: account.dailyLimit, name: accountName?.trim() }, { refreshSnapshot: true });
+      dailyLimit: Number(dailyLimit), name: accountName?.trim() }, { refreshSnapshot: true });
+    onEdited();
     setAccountName(undefined);
-  }, "账号备注已更新");
+  }, "账号已更新");
   const checkPublishingSession = () => act(async () => {
     setMiguIdentity(undefined);
     try {
@@ -125,10 +128,12 @@ function AccountDetails({ account, artists, status, onStatus }: {
             disabled={!production || busy || (tianyin && runtime.offlineAcceptance)}
             onClick={() => void open()}
           >
-            {tianyin ? "打开网易天音" : "打开专属登录窗口"}
+            {status?.loginRecoveryPending ? "打开任务登录窗口" : tianyin ? "打开网易天音" : "打开专属登录窗口"}
           </button>
-          {(netease || tianyin) &&
-            <button type="button" disabled={busy} onClick={() => setAccountName(account.name)}>编辑账号备注</button>}
+          <button type="button" disabled={busy} aria-expanded={accountName !== undefined} onClick={() => {
+            setAccountName(account.name);
+            setDailyLimit(String(account.dailyLimit ?? 3));
+          }}>编辑账号</button>
           {miguProduction && <button type="button" ref={credentialsButton} aria-haspopup="dialog" disabled={busy}
             onClick={() => setLoginCredentialsOpen(true)}>账号密码</button>}
           {fanqie && (
@@ -143,13 +148,15 @@ function AccountDetails({ account, artists, status, onStatus }: {
           {(qishui || migu || netease || tianyin) && <button type="button" disabled={!production || busy}
             onClick={() => void checkPublishingSession()}>{netease || tianyin ? "刷新登录状态" : "核对发布后台"}</button>}
         </div>
-        {(netease || tianyin) && accountName !== undefined && <form className="account-rename" onSubmit={event => {
+        {accountName !== undefined && <form className="account-rename" onSubmit={event => {
           event.preventDefault();
           if (accountName.trim()) void rename();
         }}>
           <label>账号备注<input value={accountName} required maxLength={100}
             onChange={event => setAccountName(event.target.value)} /></label>
-          <button type="submit" disabled={busy || !accountName.trim()}>保存备注</button>
+          <label>每日限额<input type="number" required min={0} max={10000} step={1}
+            value={dailyLimit} onChange={event => setDailyLimit(event.target.value)} /></label>
+          <button type="submit" disabled={busy || !accountName.trim()}>保存修改</button>
           <button type="button" disabled={busy} onClick={() => setAccountName(undefined)}>取消</button>
         </form>}
         {miguProduction && loginCredentialsOpen && <MiguLoginCredentials accountId={account.id} accountName={account.name}
@@ -416,7 +423,10 @@ export default function PlatformAccounts({
             <h2>{selected.name}</h2><p className="muted">{accountIssue}</p>
           </section> : <React.Fragment key={data.mode + ":" + selected.id}>
             <AccountDetails key={selected.id} account={selected} artists={accountArtists} status={production ? sessions[selected.id] : undefined}
-              onStatus={status => setSession(selected.id, status)} />
+              onStatus={status => setSession(selected.id, status)} onEdited={() => {
+                setSelectedId(selected.id);
+                setSearch("");
+              }} />
             {selected.provider === "migu" ? <MiguTemplates accountId={selected.id} /> :
               selected.provider === "qishui"
                 ? <QishuiStudioSettings accountId={selected.id} /> : !["miaoxiang", "suno_cn", "yourmusic", "doubao_web", "netease_tianyin"].includes(selected.provider) && (

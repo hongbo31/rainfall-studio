@@ -5,6 +5,7 @@ import type { MiguPasswordLogin } from "../../shared/migu-login";
 import { readMiguMaskedAccount, resolveMiguPasswordLogin, verifyMiguAuthenticated } from "./password-login";
 import { browserConnectionFailure, navigatePlatformPage } from "../browser-navigation";
 import { traceBrowserOperation } from "../browser-step-log";
+import { hasPlatformLoginRecovery, recoverPlatformLogin } from "../platform-login-recovery";
 import {
   clickMigu, exactText, miguControl, miguDialogTimeout, miguDraftArea, miguDraftRow, MiguPortalError, miguName, miguPage, miguPortalLoginMarker, miguText,
   miguPageLoading, miguPortalCreatorId, waitMiguDialogClosed, waitMiguDialogReady,
@@ -284,17 +285,34 @@ async function runMiguPortalSteps(page: Page, input: MiguPortalInput, reportFail
   }
   let login: string;
   let checkAuthorization: (() => Promise<void>) | undefined;
+  const recoverLogin = async () => {
+    await recoverPlatformLogin(page, {
+      code: "MIGU_LOGIN_REQUIRED", guard: () => signal?.throwIfAborted(), returnUrl: miguPortalUrl,
+      waiting: () => stage("waiting-login"), authenticated: inspectMiguPortalLogin,
+    });
+    const state = await waitMiguPortalReady(page, signal);
+    if (state.state !== "authenticated") throw Error("MIGU_LOGIN_REQUIRED");
+    return state.marker;
+  };
   if (input.passwordLogin) {
-    const result = await resolveMiguPasswordLogin(page, input.passwordLogin, signal, stage);
-    login = result.marker;
-    checkAuthorization = result.check;
+    try {
+      const result = await resolveMiguPasswordLogin(page, input.passwordLogin, signal, stage);
+      login = result.marker;
+      checkAuthorization = result.check;
+    } catch (error) {
+      if (!hasPlatformLoginRecovery(page) || !(error instanceof Error) ||
+          !["MIGU_LOGIN_CHALLENGE_REQUIRED", "MIGU_LOGIN_REJECTED", "MIGU_LOGIN_CREDENTIALS_UNAVAILABLE",
+            "MIGU_LOGIN_CREDENTIALS_REQUIRED"].includes(error.message)) throw error;
+      login = await recoverLogin();
+    }
   } else {
     const state = await waitMiguPortalReady(page, signal);
     await stage("checking-login", state.state === "authenticated" ? "already-authenticated" : "login-required");
-    if (state.state !== "authenticated") {
+    if (state.state === "login" && hasPlatformLoginRecovery(page)) {
+      login = await recoverLogin();
+    } else if (state.state !== "authenticated") {
       throw new MiguPortalError("咪咕平台账号" + input.accountName + "未登录，请先在账号管理登录缓存登录状态");
-    }
-    login = state.marker;
+    } else login = state.marker;
   }
   const initialCreatorId = await miguPortalCreatorId(page);
   const verifyPasswordSession = input.passwordLogin ? async () => {

@@ -19,7 +19,7 @@ import ExecutionStepLogs from '../components/ExecutionStepLogs';
 import {BrowserExecutionStepLogs} from '../components/AutomationStepLogHistory';
 import {MiguFailureScreenshotDetails} from '../components/MiguAutomation';
 import {AutomationFailureScreenshot,AutomationStageScreenshot,automationStageFailure,failedAutomationStage,useAutomationRunFailures} from '../components/AutomationScreenshotButton';
-import {usePlanCenterData,usePlanCenterListPreferences} from '../use-plan-center-data';
+import {usePlanCenterData} from '../use-plan-center-data';
 import {usePublicationPlatforms} from '../use-publication-platforms';
 import {membershipPolicyIssue} from '../membership-policy-view';
 import {useWorkCatalog} from '../use-works';
@@ -211,9 +211,6 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const [workflowEditor,setWorkflowEditor]=useState<{plan?:PlanCenterPlan}|null>(null);
  const [search,setSearch]=useState('');
  const [listPage,setListPage]=useState(1);
- const {preferences,preferencesLoading,savePreferences}=usePlanCenterListPreferences();
- const platform=publicationPlatforms.find(option=>option.id===preferences.platform)?.id;
- const listQuery=preferencesLoading?null:{page:listPage,query:search.trim(),platform,pageSize:preferences.pageSize};
  const [detail,setDetail]=useState<PlanCenterPlan|null>(null);
  const [historyPosition,setHistoryPosition]=useState<{id:string;page:number}>();
  const [legacyOpenId,setLegacyOpenId]=useState<string>();
@@ -227,8 +224,9 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const detailId=detail?.id;
  const requestedHistoryPage=historyPosition&&historyPosition.id===detailId?historyPosition.page:1;
  const legacyOpen=!!detailId&&legacyOpenId===detailId;
- const {dashboard,history,legacy,run:runQuery,refresh}=usePlanCenterData(detailId,selected,listQuery,
+ const {dashboard,preferences,preferencesLoading,savePreferences,history,legacy,run:runQuery,refresh}=usePlanCenterData(detailId,selected,listPage,search.trim(),
   requestedHistoryPage,legacyOpen);
+ const platform=publicationPlatforms.find(option=>option.id===preferences.platform)?.id;
  const runDetail=runQuery.value;
  const problem=actionError||errorCode(dashboard.error);
  const error=message(problem);
@@ -409,7 +407,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
    patch({publishTargets:[...editing.publishTargets,{platform,accountId:'',enabled:true,album:{mode:'new',title:''}}]});
  };
  const pageSize=dashboard.value?.pageSize??preferences.pageSize;
- const listLoading=preferencesLoading||dashboard.loading;
+ const listLoading=dashboard.loading;
  const totalPlans=dashboard.value?.total??0;
  const pageCount=Math.max(1,Math.ceil(totalPlans/pageSize));
  const currentPage=dashboard.value?.page??Math.min(listPage,pageCount);

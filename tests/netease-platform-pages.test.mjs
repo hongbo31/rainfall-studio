@@ -59,6 +59,24 @@ test("网易天音延迟显示网络异常时停止读取或发起作词", async
   assert.deepEqual(requests, ["GET", "GET"]);
 });
 
+test("网易天音在当前页面延迟显示登录提示时停在提交之前", { timeout: 8_000 }, async t => {
+  const { enterTianyinWriterPage, tianyinStatus } = await adapter("netease/tianyin");
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("**/*", route => route.fulfill({ contentType: "text/html; charset=utf-8",
+    body: `
+      <div data-log="btn_web_aisong_nav_lyric" onclick="setTimeout(showLogin, 150)">AI作词</div>
+      <textarea></textarea>
+      <div id="login" hidden><h2>请先登录</h2><p>登录后即可使用该功能</p><button>去登录</button></div>
+      <script>function showLogin() { document.querySelector('#login').hidden = false; }</script>` }));
+  await enterTianyinWriterPage(page);
+  const state = await tianyinStatus(page);
+  assert.equal(new URL(page.url()).pathname, "/st/tianyin");
+  assert.equal(state.needsLogin, true);
+  assert.deepEqual(state.writers, []);
+});
+
 test("网易天音计划只提交一次并回传本轮歌名和歌词", { timeout: 20_000 }, async t => {
   const { listTianyinWriters, writeTianyinLyrics } = await adapter("netease/tianyin");
   const { TianyinLyricRunner } = await adapter("tianyin-lyric-runner");

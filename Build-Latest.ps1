@@ -7,6 +7,7 @@ param(
   [switch]$CleanupInstalled,
   [string]$UpdateFeedUrl,
   [string]$UpdateBaseSha256,
+  [string]$IsolatedPackagingRoot = $env:RAINFALL_ISOLATED_PACKAGING_ROOT,
   [string]$OutputDirectory,
   [string]$BuildRoot = $env:RAINFALL_BUILD_ROOT
 )
@@ -30,7 +31,8 @@ if ($Installer) {
 }
 $git = (Get-Command git.exe -ErrorAction SilentlyContinue).Source
 if (!$git) { throw '请先安装 Git for Windows，并重新打开 PowerShell 7。' }
-. (Join-Path $PSScriptRoot 'scripts/Build-ArtifactRetention.ps1')
+. (Join-Path $PSScriptRoot 'scripts/Build-CacheRetention.ps1')
+. (Join-Path $PSScriptRoot 'scripts/Build-IsolatedPackagingRetention.ps1')
 
 function Invoke-BuildCommand($File, [string[]]$Arguments, $Failure) {
   & $File @Arguments
@@ -92,7 +94,7 @@ $desktop = if (Test-Path -LiteralPath $pointerFile -PathType Leaf) {
   Get-Content -LiteralPath $pointerFile -Raw | ConvertFrom-Json
 }
 if (!$BuildRoot) {
-  $BuildRoot = Join-Path (Split-Path $PSScriptRoot -Parent) ((Split-Path $PSScriptRoot -Leaf) + '-build')
+  $BuildRoot = Get-RainfallSourceBuildRoot $PSScriptRoot
 }
 $buildRoot = Get-RainfallAbsolutePath ([IO.Path]::GetFullPath($BuildRoot, $PSScriptRoot))
 $output = if ($OutputDirectory) {
@@ -111,13 +113,20 @@ $downloadCache = Join-Path $buildCache 'downloads'
 $npmCache = Join-Path $buildCache 'npm'
 $runsRoot = Join-Path $buildRoot 'runs'
 $recordsRoot = Join-Path $buildRoot 'records'
-foreach ($directory in @($output, $runsRoot, $recordsRoot, $downloadCache, $npmCache)) {
+foreach ($directory in @($buildRoot, $output, $runsRoot, $recordsRoot)) {
   Assert-RainfallPhysicalPath $directory
   [void][IO.Directory]::CreateDirectory($directory)
 }
-$lockPath = Join-Path $buildRoot 'build.lock'
-Assert-RainfallPhysicalPath $lockPath
-$buildLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+$buildLock = Open-RainfallBuildLock $buildRoot -WaitSeconds 120
+try {
+  foreach ($directory in @($downloadCache, $npmCache)) {
+    Assert-RainfallPhysicalPath $directory
+    [void][IO.Directory]::CreateDirectory($directory)
+  }
+} catch {
+  $buildLock.Dispose()
+  throw
+}
 if ($CleanupInstalled) {
   try {
     if ($Local -or $DeferCleanup -or $Installer) { throw '清理已安装版本时只需要 -CleanupInstalled。' }
@@ -163,7 +172,7 @@ $verified = $false
 $ownsRun = $false
 $originalPath = $env:Path
 $originalEnvironment = @{}
-foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_UPDATE_FEED_URL', 'RAINFALL_MEMBERSHIP_ENABLED')) {
+foreach ($name in @('TEMP', 'TMP', 'ELECTRON_CACHE', 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'RAINFALL_UPDATE_FEED_URL', 'RAINFALL_MEMBERSHIP_ENABLED', 'RAINFALL_TEST_CHROME')) {
   $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
@@ -265,6 +274,8 @@ try {
       }
       $chromeArchive = Get-BuildArchive "https://storage.googleapis.com/chrome-for-testing-public/$browserVersion/win64/chrome-win64.zip" '220021ecfdad08c116fc71a153e65e3861ba841c531afc4f7acc7bd5d44b41db'
       [IO.Compression.ZipFile]::ExtractToDirectory($chromeArchive, $scratch)
+      $env:RAINFALL_TEST_CHROME = Join-Path $scratch 'chrome-win64\chrome.exe'
+      Invoke-BuildCommand $node @('--test', 'tests/app-updater.test.mjs', 'tests/app-updater-ui.test.mjs', 'tests/app-update-core.test.mjs', 'tests/membership-discovery.test.mjs', 'tests/membership-sign-in-main.test.mjs', 'tests/membership-remembered-login.test.mjs') '客户端更新和登录回归失败' | Out-Host
       $pwshVersion = '7.6.6'
       $pwshArchive = Get-BuildArchive "https://github.com/PowerShell/PowerShell/releases/download/v$pwshVersion/PowerShell-$pwshVersion-win-x64.zip" '02fe458be20493fbdf43f61ea20610b811ee6c738ab1676c61b9cfcd1a33c860'
       $pwshFolder = Join-Path $scratch 'pwsh'
@@ -282,6 +293,9 @@ try {
     if ($manifest.sourceCommit -ne $commit -or !$manifest.sourceCommitIsExact -or
         $manifest.kind -ne 'windows-x64-portable' -or !(Test-Path -LiteralPath $built.executable -PathType Leaf)) {
       throw '打包清单与本次检出的源码不一致。'
+    }
+    if ($Installer) {
+      Invoke-BuildCommand $node @('scripts/test-membership-ui.mjs', (Join-Path $package.FullName 'resources/app/build'), '--native', '--membership-paused') '安装包登录界面验收失败' | Out-Host
     }
   } finally {
     Pop-Location
@@ -465,6 +479,18 @@ try {
   $record | ConvertTo-Json | Set-Content -LiteralPath $recordTemp -Encoding utf8
   [IO.File]::Move($recordTemp, (Join-Path $recordsRoot "$runId.json"))
   $verified = $true
+  if ($buildRoot -eq (Get-RainfallSourceBuildRoot $PSScriptRoot)) {
+    try { Register-RainfallBuildCacheSource $PSScriptRoot (Split-Path -Parent $pointerFile) }
+    catch { Write-Warning '无法登记本机定期构建缓存清理。' }
+  }
+  try {
+    $isolated = Get-RainfallIsolatedPackagingSettings (Split-Path -Parent $pointerFile) $IsolatedPackagingRoot
+    if ($isolated -and (Test-Path -LiteralPath $isolated.Root -PathType Container)) {
+      $activePaths = @($PSScriptRoot, $buildRoot, $output) + $isolated.KeptPaths
+      $cleanup = Invoke-RainfallIsolatedPackagingRetention $isolated.Root $activePaths (Get-RainfallArtifactProtection)
+      Write-Host "隔离打包准备副本已清理 $($cleanup.directories) 个目录，回收 $($cleanup.bytes) 字节。"
+    }
+  } catch { Write-Warning "新包已验证，隔离打包准备副本清理暂缓。$($_.Exception.Message)" }
   if (!$DeferCleanup -and !$Installer) {
     try {
       $result = Remove-RainfallSupersededBuilds $recordsRoot $runsRoot $record (Get-RainfallArtifactProtection) -CacheRoot $buildCache

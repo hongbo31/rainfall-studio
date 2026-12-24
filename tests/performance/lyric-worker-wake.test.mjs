@@ -13,6 +13,8 @@ import { createPerformanceFixture, removePerformanceFixture } from "../../script
 const require = createRequire(import.meta.url);
 const Database = require("better-sqlite3");
 const project = path.resolve(import.meta.dirname, "../..");
+const nowMs = () => performance.timeOrigin + performance.now();
+const audioPressure = process.env.RAINFALL_TASK_AUDIO_PRESSURE ?? "baseline";
 
 function newTextFixture() {
   const profileId = randomUUID(), modelId = "fixture-text";
@@ -25,16 +27,50 @@ function newTextFixture() {
   return { profile, profileId, input };
 }
 
-test("Core notifies the lyric worker after committing a ready job", { timeout: 15_000 }, async t => {
+test("Core wakes the Main lyric broker and starts both eight-plan tasks in sequence", { timeout: 300_000 }, async t => {
   const prefix = "rainfall-core-perf-fixture-";
   const root = createPerformanceFixture(prefix);
-  const core = path.join(root, "core.cjs");
-  let worker;
+  const core = path.join(root, "core", "core.cjs");
+  let worker, broker, poll, pressurePoll, pressureRead;
+  const responses = new Map();
   t.after(async () => {
+    clearInterval(poll);
+    clearInterval(pressurePoll);
+    broker?.stop();
+    for (const pending of responses.values()) pending.resolve();
     await worker?.terminate();
     removePerformanceFixture(root, prefix);
   });
-  buildSync({ absWorkingDir: project, entryPoints: ["src/core/index.ts"], outfile: core,
+  assert.ok(["baseline", "wav", "cleanup", "both"].includes(audioPressure));
+  const importing = ["wav", "both"].includes(audioPressure);
+  const cleaning = ["cleanup", "both"].includes(audioPressure);
+  let ffprobe;
+  if (importing) {
+    const executable = process.platform === "win32" ? "ffprobe.exe" : "ffprobe";
+    const source = path.resolve(process.env.RAINFALL_MEDIA_TOOLS ?? path.join(project, "tools", "media"), executable);
+    assert.ok(fs.existsSync(source), "set RAINFALL_MEDIA_TOOLS to the verified media tools directory");
+    const mediaDir = path.join(root, "tools", "media");
+    fs.mkdirSync(mediaDir, { recursive: true });
+    ffprobe = path.join(mediaDir, executable);
+    fs.copyFileSync(source, ffprobe);
+  }
+  buildSync({ stdin: { resolveDir: project, contents: `
+    const { Repository } = require("./src/core/database");
+    const { Studio } = require("./src/core/studio");
+    const { createTaskIoPressure } = require("./tests/fixtures/task-io-pressure.mjs");
+    const center = Studio.prototype.planCenterService;
+    Studio.prototype.planCenterService = function (...args) {
+      globalThis.fixtureStudio = this;
+      return center.apply(this, args);
+    };
+    globalThis.createFixtureAudio = options => createTaskIoPressure(globalThis.fixtureStudio, options);
+    const watch = Repository.prototype.watchPublicationTaskPlanOutcomes;
+    Repository.prototype.watchPublicationTaskPlanOutcomes = function (notify) {
+      globalThis.fixtureRepository = this;
+      return watch.call(this, notify);
+    };
+    require("./src/core/index");
+  ` }, outfile: core,
     bundle: true, platform: "node", format: "cjs", packages: "external" });
 
   worker = new Worker(`
@@ -42,14 +78,62 @@ test("Core notifies the lyric worker after committing a ready job", { timeout: 1
     process.argv[2] = workerData.root;
     process.argv[3] = "production";
     process.parentPort = {
-      on: (event, listener) => parentPort.on(event, data => listener({ data })),
-      postMessage: data => parentPort.postMessage(data),
+      on: (event, listener) => parentPort.on(event, async data => {
+        const { settle, owner, fixtureAudio } = data;
+        if (!settle && !owner && !fixtureAudio) return listener({ data });
+        const repo = globalThis.fixtureRepository;
+        try {
+          let value;
+          if (fixtureAudio) {
+            if (fixtureAudio.action === "create") {
+              globalThis.fixtureAudio = globalThis.createFixtureAudio(fixtureAudio.options);
+              value = await globalThis.fixtureAudio.seed();
+            } else if (fixtureAudio.action === "seedExpired") {
+              value = await globalThis.fixtureAudio.seedExpired();
+            } else if (fixtureAudio.action === "importInput") {
+              value = globalThis.fixtureAudio.importInput(fixtureAudio.index);
+            } else {
+              value = await globalThis.fixtureAudio.verify(fixtureAudio.cleanup, fixtureAudio.imported);
+            }
+          } else if (settle) {
+            repo.transaction(() => {
+              for (const run of Array.isArray(settle) ? settle : [settle]) {
+                const row = repo.get("settings", "plan-center:run:" + run.runId);
+                repo.save("settings", {
+                  ...row, value: { ...row.value, state: run.state, reason: "SYNTHETIC_TERMINAL_OUTCOME" },
+                });
+              }
+            });
+            value = performance.timeOrigin + performance.now();
+          } else {
+            const job = repo.get("lyricJobs", owner);
+            const attempt = repo.get("settings", "plan-center:stage:" + job.planAttemptId).value;
+            const run = repo.get("settings", "plan-center:run:" + attempt.runId).value;
+            value = { runId: run.id, planId: run.planId };
+          }
+          parentPort.postMessage({ id: data.id, result: { ok: true, value } });
+          // The predecessor transaction is durable. Submit pressure RPCs in this
+          // same event-loop turn so a ready scheduler cannot run before the test
+          // loads the writer lane.
+          for (const request of data.pressure ?? []) listener({ data: request });
+        } catch (error) {
+          parentPort.postMessage({ id: data.id, result: { ok: false, error: { code: error.message } } });
+        }
+      }),
+      postMessage: data => parentPort.postMessage(data.event?.kind === "core-plan-work" ||
+        data.event?.kind === "core-request" && data.event.traceId
+        ? { ...data, observedAt: performance.timeOrigin + performance.now() }
+        : data),
     };
     require(workerData.core);
-  `, { eval: true, execArgv: ["--require", path.join(project, "tests/fixtures/offline-only.cjs")],
-    workerData: { root, core }, env: { ...process.env, NODE_PATH: path.join(project, "node_modules") } });
+  `, { eval: true, execArgv: ["--require", path.join(project, "tests/fixtures",
+      ffprobe ? "offline-with-media-probe.cjs" : "offline-only.cjs")],
+    workerData: { root, core }, env: { ...process.env, RAINFALL_TEST_ALLOWED_FFPROBE: ffprobe ?? "",
+      RAINFALL_TEST_MEDIA_PROBE_ROOT: root, NODE_PATH: path.join(project, "node_modules") } });
 
   const ready = Promise.withResolvers(), pending = new Map();
+  const corePhases = new Map();
+  const ioPhases = new Map();
   let wake = Promise.withResolvers();
   worker.on("error", error => {
     ready.reject(error);
@@ -58,22 +142,37 @@ test("Core notifies the lyric worker after committing a ready job", { timeout: 1
   let notifications = 0;
   worker.on("message", message => {
     if (message.ready) ready.resolve();
+    if (message.event?.kind === "core-plan-work")
+      corePhases.set(message.event.traceId + "/" + message.event.name, message.observedAt);
+    if (message.event?.kind === "core-request" && message.event.traceId)
+      ioPhases.get(message.event.traceId)?.resolve({ ...message.event, observedAt: message.observedAt });
     if (message.kind === "lyric-work-ready") {
       notifications++;
       wake.resolve({ message, at: performance.now() });
+      broker?.wake();
     }
     pending.get(message.id)?.resolve(message.result);
     pending.delete(message.id);
   });
-  const call = async (method, input = {}) => {
+  const prepareExchange = data => {
     const id = randomUUID();
     const reply = Promise.withResolvers();
     pending.set(id, reply);
-    worker.postMessage({ id, method, input });
-    const result = await reply.promise;
+    return { request: { id, ...data }, reply: reply.promise };
+  };
+  const exchange = data => {
+    const { request, reply } = prepareExchange(data);
+    worker.postMessage(request);
+    return reply;
+  };
+  const checkedReply = async reply => {
+    const result = await reply;
     assert.equal(result.ok, true, result.error?.code);
     return result.value;
   };
+  const valueOf = data => checkedReply(exchange(data));
+  const call = (method, input = {}) => valueOf({ method, input });
+  const audioFixture = (action, args) => valueOf({ fixtureAudio: { action, ...args } });
 
   await ready.promise;
   const fixture = newTextFixture();
@@ -157,6 +256,189 @@ test("Core notifies the lyric worker after committing a ready job", { timeout: 1
   const [current] = await call("publicationTasks.history", { id: task.id });
   assert.deepEqual(current.linked.map(link => link.planId), [plan.id, queued.id]);
   t.diagnostic(`First task plan to lyric Core claim ${planClaimMs.toFixed(1)}ms, completion to next claim ${nextClaimMs.toFixed(1)}ms without provider transport`);
+  await valueOf({ settle: { runId: current.linked[1].id, state: "completed" } });
+
+  const historyCount = 10_000;
+  const historyDb = new Database(path.join(root, "production", "library.sqlite"));
+  try {
+    const sample = JSON.parse(historyDb.prepare("SELECT data FROM settings WHERE id=?")
+      .get("plan-center:run:" + current.linked[1].id).data).value;
+    const insert = historyDb.prepare("INSERT INTO settings(id, data) VALUES (?, ?)");
+    historyDb.transaction(() => {
+      for (let index = 0; index < historyCount; index++) {
+        const id = randomUUID();
+        const key = "plan-center:run:" + id;
+        insert.run(key, JSON.stringify({ id: key, value: { ...sample, id, requestId: id, state: "completed" } }));
+      }
+    })();
+  } finally {
+    historyDb.close();
+  }
+
+  const outcomes = ["completed", "failed", "stopped", "blocked", "completed", "failed", "stopped", "completed"];
+  const fixtures = [];
+  for (const name of ["Task A", "Task B"]) {
+    const plans = [];
+    for (let index = 0; index < outcomes.length; index++) plans.push(await savePlan(`${name} plan ${index + 1}`));
+    const task = await call("publicationTasks.save", { expectedRevision: null, task: {
+      id: randomUUID(), title: name, execution: { kind: "manual" }, consent: true,
+      steps: [{ kind: "plans", planIds: plans.map(plan => plan.id) }],
+    } });
+    fixtures.push({ name, plans, task });
+  }
+  const workStarts = new Map(fixtures.flatMap(({ plans }) => plans.map(plan => [plan.id, Promise.withResolvers()])));
+  const builtBroker = { exports: {} };
+  const { outputFiles } = buildSync({ stdin: { resolveDir: project, contents: `
+    export { createProviderTextBroker } from "./src/main/provider-text";
+    export { ProviderTextAdapter } from "./src/core/workflow/provider-text";
+  ` }, bundle: true, write: false, platform: "node", format: "cjs", packages: "external" });
+  compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
+    builtBroker, builtBroker.exports, require, project);
+  const { createProviderTextBroker, ProviderTextAdapter } = builtBroker.exports;
+  const claims = new Map();
+  const errors = [];
+  broker = createProviderTextBroker({
+    queue: "lyricWriting", available: () => true, generation: () => 1, recordTiming() {},
+    rpc: async (method, args) => {
+      const result = await exchange({ method, input: args });
+      if (method === "internal.lyricWriting.claim" && result.ok) claims.set(args.id, nowMs());
+      return result;
+    },
+    credentials: {
+      apiCredentialStatus: async () => ({ configured: true }),
+      withProviderTextAdapter: async (_, execute) => execute({
+        invoke(request, ...callbacks) {
+          const enteredAt = nowMs();
+          const adapter = new ProviderTextAdapter({ credential: async () => "offline-fixture", request: async transport => {
+            await transport.assertDispatch();
+            transport.onDispatch();
+            const sentAt = nowMs();
+            const response = Promise.withResolvers();
+            responses.set(request.jobId, response);
+            try {
+              const owner = await valueOf({ owner: request.jobId });
+              workStarts.get(owner.planId).resolve({ ...owner, jobId: request.jobId, claimedAt: claims.get(request.jobId), enteredAt, sentAt });
+              await response.promise;
+            } catch (error) {
+              errors.push(error);
+              throw error;
+            } finally {
+              responses.delete(request.jobId);
+            }
+            return { status: 402, body: { error: { code: "insufficient_quota" } } };
+          } });
+          return adapter.invoke(request, ...callbacks);
+        },
+      }),
+    },
+  });
+  poll = setInterval(() => { void broker.pump().catch(error => errors.push(error)); }, 2_000);
+  const pressureMs = [];
+  const readPressure = async () => {
+    const startedAt = nowMs();
+    try {
+      await Promise.all([
+        call("internal.planFanqieDirectory.list"),
+        ...fixtures.map(({ task }) => call("publicationTasks.progress", { id: task.id })),
+      ]);
+      pressureMs.push(nowMs() - startedAt);
+    } catch (error) {
+      errors.push(error);
+    } finally {
+      pressureRead = undefined;
+    }
+  };
+  const expiredCount = Number(process.env.RAINFALL_TASK_EXPIRED_COUNT ?? 250);
+  const wavMiB = Number(process.env.RAINFALL_TASK_WAV_MIB ?? 32);
+  if (importing || cleaning) await audioFixture("create", {
+    options: { count: cleaning ? expiredCount : 0, importCount: importing ? outcomes.length - 1 : 0, mib: wavMiB },
+  });
+  pressurePoll = setInterval(() => { pressureRead ??= readPressure(); }, 100);
+  const waitForWork = async (plan, label) => {
+    const sample = await Promise.race([workStarts.get(plan.id).promise, delay(60_000, null, { ref: false })]);
+    assert.ok(sample, `${label} did not reach the synthetic transport: ${errors.map(error => error.message).join(", ")}`);
+    return sample;
+  };
+  const firstSamples = await Promise.all(fixtures.map(async ({ name, task, plans }) => {
+    const receivedAt = nowMs();
+    const run = await call("publicationTasks.start", { id: task.id, expectedRevision: task.revision, requestId: randomUUID() });
+    assert.equal(run.linked[0]?.planId, plans[0].id, run.detail);
+    const sample = await waitForWork(plans[0], name + " first plan");
+    const localStartMs = corePhases.get(sample.runId + "/lyric.local-start") - receivedAt;
+    assert.ok(localStartMs >= 0 && localStartMs <= sample.claimedAt - receivedAt);
+    t.diagnostic(`${name} first plan: local work ${localStartMs.toFixed(1)}ms; Core claim ${(sample.claimedAt - receivedAt).toFixed(1)}ms; broker entry ${(sample.enteredAt - receivedAt).toFixed(1)}ms; synthetic send ${(sample.sentAt - receivedAt).toFixed(1)}ms`);
+    return sample;
+  }));
+  assert.equal(responses.size, 2, "both tasks must send before either task settles a plan");
+  const measurements = [];
+  let previous = firstSamples;
+  for (const [index, state] of outcomes.entries()) {
+    const final = index === outcomes.length - 1;
+    const importInput = importing && !final ? await audioFixture("importInput", { index }) : undefined;
+    if (cleaning && !final) await audioFixture("seedExpired");
+    // Inject the predecessor terminal results, then submit both real background RPCs
+    // without awaiting either between commit and the scheduler's next scan.
+    const launch = (method, input = {}) => {
+      const traceId = randomUUID();
+      const phase = Promise.withResolvers();
+      ioPhases.set(traceId, phase);
+      const timing = { phase: phase.promise, finishedAt: undefined };
+      const { request, reply } = prepareExchange({ method, input, traceId });
+      const result = checkedReply(reply).finally(() => { timing.finishedAt = nowMs(); });
+      return { request, timing, result };
+    };
+    const cleaned = cleaning && !final ? launch("internal.localAudio.retention") : undefined;
+    const imported = importInput ? launch("internal.productionFlow.importAudio", importInput) : undefined;
+    const workers = Promise.allSettled([imported?.result, cleaned?.result]);
+    const committedAt = await valueOf({ settle: previous.map(({ runId }) => ({ runId, state })),
+      pressure: [cleaned?.request, imported?.request].filter(Boolean) });
+    previous.forEach(({ jobId }) => responses.get(jobId).resolve());
+    if (final) break;
+    const firstWaveMeasurement = measurements.length;
+    previous = await Promise.all(fixtures.map(async ({ name, plans }) => {
+      const next = await waitForWork(plans[index + 1], `${name} plan ${index + 2}`);
+      const claimMs = next.claimedAt - committedAt;
+      const entryMs = next.enteredAt - committedAt;
+      const sendMs = next.sentAt - committedAt;
+      const linkMs = corePhases.get(next.runId + "/task.plan-linked") - committedAt;
+      const localStartMs = corePhases.get(next.runId + "/lyric.local-start") - committedAt;
+      t.diagnostic(`${name} ${index + 1}→${index + 2} (${state}): linked ${linkMs.toFixed(1)}ms; local work ${localStartMs.toFixed(1)}ms; claim ${claimMs.toFixed(1)}ms; broker entry ${entryMs.toFixed(1)}ms; synthetic send ${sendMs.toFixed(1)}ms`);
+      assert.ok(linkMs >= 0 && linkMs <= localStartMs && localStartMs <= claimMs && claimMs <= entryMs &&
+        entryMs <= sendMs, `${name} has misordered timing samples`);
+      measurements.push({ name, index, localStartMs, sendMs });
+      return next;
+    }));
+    const [importResult, cleanupResult] = await workers;
+    for (const result of [importResult, cleanupResult]) if (result.status === "rejected") throw result.reason;
+    for (const job of [imported, cleaned].filter(Boolean)) {
+      const phase = await Promise.race([job.timing.phase, delay(2_000, null, { ref: false })]);
+      assert.ok(phase, "expected production Core RPC timing");
+      const actualStartMs = phase.observedAt - phase.durationMs - committedAt;
+      t.diagnostic(`Wave ${index + 1} ${phase.name}: Core start +${actualStartMs.toFixed(1)}ms, queue ${phase.queueWaitMs}ms, execution ${phase.durationMs}ms`);
+    }
+    if (cleaned && imported) {
+      const overlap = cleaned.timing.finishedAt - imported.timing.finishedAt;
+      t.diagnostic(`Wave ${index + 1} WAV committed ${overlap.toFixed(1)}ms before cleanup returned (negative means serialized)`);
+      measurements[firstWaveMeasurement].mixedOverlap = overlap > 0;
+    }
+    if (importing || cleaning)
+      await audioFixture("verify", { cleanup: cleanupResult.value, imported: importResult.value ? [importResult.value] : [] });
+  }
+  for (const { task, plans } of fixtures) {
+    const [current] = await call("publicationTasks.history", { id: task.id });
+    assert.deepEqual(current.linked.map(link => link.planId), plans.map(plan => plan.id));
+  }
+  clearInterval(pressurePoll);
+  await pressureRead;
+  assert.deepEqual(errors, []);
+  assert.ok(pressureMs.length >= 10, "Fanqie and task read pressure must overlap the handoffs");
+  t.diagnostic(`${historyCount} completed historical runs, ${pressureMs.length} concurrent Fanqie list and task-progress reads, slowest round ${Math.max(...pressureMs).toFixed(1)}ms`);
+  t.diagnostic(`Mode ${audioPressure}; ${expiredCount} expired works per cleanup; ${wavMiB} MiB per import; worst of ${measurements.length} actual handoffs to local work ${Math.max(...measurements.map(entry => entry.localStartMs)).toFixed(1)}ms, synthetic send ${Math.max(...measurements.map(entry => entry.sendMs)).toFixed(1)}ms`);
+  const slow = measurements.filter(entry => entry.localStartMs > 3_000 || entry.sendMs > 3_000);
+  assert.deepEqual(slow, [], "successor must reach Core lyric initialization and Main transport within 3 seconds of predecessor commit");
+  if (audioPressure === "both")
+    assert.equal(measurements.filter(entry => entry.mixedOverlap).length, outcomes.length - 1,
+      "each pressure wave must commit its WAV during the actual cleanup sweep");
 });
 
 test("lyric readiness coalesces committed jobs and ignores rollback or stop before notification", async t => {

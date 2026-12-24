@@ -1,5 +1,39 @@
 # Rainfall Studio 项目台账
 
+2026-12-23，平台巡检修复谱乐同名归档，隔离复验两账号并行和原任务补 B，13/13，浏览器及 Windows 隐藏窗口通过。番茄同名标签 ID 仍待授权页面证据，正式更新保持 preview.54。[逐平台验收与回退](../../handoff/2026-12-23-platform-daily-run.md)
+
+2026-12-23，妙响番茄双曲新增 A/B 导出检查点及原任务补导。隔离复验 A 已下载、B 失败时仅补 B，两版齐备后调用归档，双端任务中心渲染通过。[交接与复验](../../handoff/2026-12-23-miaoxiang-export-resume.md)
+
+2026-12-23，已通过项目清理入口回收 24 个历史升级验收包目录，E 盘实际可用空间增加 1.60 GiB。桌面交付指针哈希不变。[清单与复验](../../handoff/2026-12-22-historical-package-retention.md)
+
+2026-12-22，平台巡检修复豆包「下载电脑版」推广遮挡和网易天音原页登录提示。作词 40/40、网易专项 4/4，浏览器和 Windows 隐藏窗口通过。番茄同名标签与谱乐扩展回放待核，本轮未发布。[逐平台验收](../../handoff/2026-12-22-platform-daily-run.md)
+
+2026-12-22，WAV 入库与七天清理修复在本机交付。浏览器原 BAT、Windows 原 `RainfallStudio.lnk` 已核对，Windows 本地 preview.50 验收并切换，双端库保持独立。[交付与回退](../../handoff/2026-12-22-wav-retention-local-delivery.md)
+
+2026-12-22，Windows preview.49 静默升级两种后台设置均通过原生验收。任务结束后自动重启，原库回读、窗口和普通打开均通过。正式更新源已切换到 `v0.12.0-preview.49-silent`。[发布与验收](../../handoff/2026-12-22-preview49-silent-release.md)
+
+2026-12-22，preview.48 到 preview.49 原生升级在作词完成后自动重启并回读原库。安装回调唤醒旧窗口，且旧版重启可能显示新版窗口。本地修复通过回调复验，正式更新源继续提供 preview.48。[实测与回退](../../handoff/2026-12-22-preview48-to49-silent-update.md)
+
+2026-12-22，xb 推进 WAV 入库、七天清理和任务接续的混合负载验收。后端将音频清理改为分批写入，QA 验证 A/B 到期、待对账保护与并发状态重验。[实测与回退](../../handoff/2026-12-22-task-wav-retention-concurrency.md)
+
+2026-12-22，性能治理二版首批由后端补齐计划开工计时并验证八计划交接，QA 追踪历史慢查询。已识别并修复番茄待办全量扫描，逐次实测和生产验收边界见交接。[任务中心开工专项](../../handoff/2026-12-22-task-center-first-work-performance.md)
+
+2026-12-22，修复已登录工作台间歇性账号验证不可用。preview.48 回放复现，preview.49 本地完整安装包和双端断线恢复已验证。[安装候选、验证与回退](../../handoff/2026-12-22-membership-verification-recovery.md)
+
+2026-12-22，preview.48 手动巡检验证本机 Codex 修复并重跑原案例。preview.49 `d76a16d171e1` 通过登录首屏和静默启动检查，已公开手动预发布。正式自动更新源继续提供 preview.48。[验收交接](../../handoff/2026-12-22-preview49-manual-inspection.md)
+
+2026-12-22，xb 汇总后端、全栈及 QA 审阅，交付全平台性能治理二版。待实施首批为修复性能 CI、记录计划实际开工和复现前后台磁盘竞争；验收覆盖浏览器、Windows、Core、官网自动化、账号服务及 Android。[范围、指标与分工](../superpowers/plans/2026-12-22-platform-performance-governance-v2.md) · [交接](../../handoff/2026-12-22-platform-performance-plan-v2.md)
+
+2026-12-22，客户端增加定期构建缓存清理。共用构建锁和验收进程保护，空闲后清理已识别缓存，保留账号数据和回退版本。[验收与回退](../../handoff/2026-12-22-build-cache-retention.md)
+
+2026-12-22，Windows preview.48 已发布到 GitHub Latest。包含谱乐圣诞活动兼容、妙响经典编辑器和空闲应用更新。本机巡检覆盖失败案例接续复验与正式发布门禁。[发布与回退](../../handoff/2026-12-22-preview48-release.md)
+
+2026-12-21，妙响经典编辑器增加进入回执、原轨波形核对和工程数量提示。已用随机已有歌曲核对官网原轨，工程数量提示完成隔离回放。[验收与回退](../../handoff/2026-12-21-qishui-editor-entry.md)
+
+2026-12-21，兼容汽水详情页「发行全曲」的点击坐标，保留弹窗和歌曲身份检查，支持从原对话继续发行。[验收与回退](../../handoff/2026-12-21-qishui-release-pointer.md)
+
+2026-12-21，平台巡检修复番茄换号停传和音频拒绝恢复，以及谱乐 WAV 重试框误关。隔离定向、汽水与妙响 219 项、咪咕 53 项、腾讯 25 项、苏诺 87 项通过。官网完整回执待专用测试会话。[巡检交接](../../handoff/2026-12-21-platform-daily-run.md)
+
 2026-12-20，总览「我的推荐」已接入后台本人只读摘要。浏览器与 Windows 隐藏窗口完成隔离联调，生产部署待安排。[交接](../../handoff/2026-12-20-overview-referral-summary.md)
 
 2026-12-20，工作坊左侧栏底部改为账号入口，试听摘要随播放器显示。浏览器和 Windows 隐藏窗口通过隔离验收。[交接](../../handoff/2026-12-20-sidebar-account-footer.md)
@@ -672,3 +706,15 @@ xb 按任务 ID 统计待安排、待确认、进行中、阻塞、验收中、�
 2026-12-17 侧栏移除“本地素材 · 独立存储”和版本/开发运行信息，保留账号与试听状态栏。未能运行类型检查，环境缺少 npm；未做可视验收。[交接](../../handoff/2026-12-17-remove-sidebar-storage-version.md)
 
 2026-12-17 推荐分佣修复：所有中间层默认 10%，末级推荐人保留 10%；任意深度可配置分支抽成，创建关系前校验末级比例。后台 API 测试 12 项通过；未做可视化后台验收，既有超深关系保留。[交接](../../handoff/2026-12-17-referral-commission-depth-fix.md)
+
+2026-12-21，Windows 客户端增加空闲自动应用更新，保留进度流量并保护当前任务。源码回归通过，尚未发布。[交接](../../handoff/2026-12-21-client-automatic-apply.md)
+
+2026-12-22，管理员密码重置同步清除本账号登录计数，Windows 维护入口及 27 项回归通过。[交接](../../handoff/2026-12-22-admin-reset-rate-limit.md)
+
+2026-12-22，preview.54 正式公开，计划及任务中心提速、preview.51 在线差分与登录页验收通过。[发布交接](../../handoff/2026-12-22-preview54-release.md)
+
+2026-12-22，preview.53 完整包升级补验。现有桌面便携版确认无内置更新。隔离安装版从 GitHub 直连验证完整包进度，通过同一官方包完成安装与登录验收。[发布交接](../../handoff/2026-12-22-preview54-release.md)
+
+2026-12-23，preview.55 正式公开，Windows 安装包、后台升级、公开差分流量与新版登录页验收通过。[发布交接](../../handoff/2026-12-23-preview55-release.md)
+
+2026-12-24，preview.56 打包风格来源及妙响确认、下载和续归档修复。[发布交接](../../handoff/2026-12-24-preview56-release.md)

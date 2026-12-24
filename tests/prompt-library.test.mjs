@@ -24,6 +24,7 @@ const { outputFiles } = await build({
   bundle: true,
   platform: "node",
   packages: "external",
+  loader: { ".css": "empty" },
   format: "cjs",
   write: false,
 });
@@ -34,7 +35,7 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
 const { Repository, Studio, baseDefaults } = compiled.exports;
 
 test("artist copies are independent and stay with the selected account", async t => {
-  const studio = Object.create(Studio.prototype);
+  const studio = Object.assign(Object.create(Studio.prototype), { options: {} });
   studio.repo = new Repository(":memory:");
   t.after(() => studio.repo.close());
   const call = studio.call.bind(studio);
@@ -88,7 +89,7 @@ test("artist copies are independent and stay with the selected account", async t
 
 test("A and B use their own singer in local release preparation", async t => {
   const { freezeArtist, publicationMetadataDefaults } = compiled.exports;
-  const studio = Object.create(Studio.prototype);
+  const studio = Object.assign(Object.create(Studio.prototype), { options: {} });
   studio.repo = new Repository(":memory:");
   t.after(() => studio.repo.close());
   const fields = {
@@ -131,7 +132,7 @@ test("only new musicians on Fanqie receive the editable 1440 × 1440 preset", ()
 });
 
 test("a local musician's cover resolution is saved, frozen into works, and used by the cover request", async t => {
-  const studio = Object.create(Studio.prototype);
+  const studio = Object.assign(Object.create(Studio.prototype), { options: {} });
   studio.repo = new Repository(":memory:");
   studio.now = () => new Date("2026-11-19T08:00:00Z");
   t.after(() => studio.repo.close());
@@ -193,7 +194,7 @@ test("configured cover resolution is applied to generated images before receipt"
 });
 
 test("account local musicians can be edited and deleted independently of legacy artists and their publication data", async t => {
-  const studio = Object.create(Studio.prototype);
+  const studio = Object.assign(Object.create(Studio.prototype), { options: {} });
   studio.repo = new Repository(":memory:");
   studio.now = () => new Date("2026-11-19T08:00:00Z");
   t.after(() => studio.repo.close());
@@ -242,7 +243,7 @@ test("account local musicians can be edited and deleted independently of legacy 
 });
 
 test("a saved local musician resolves a publication account directly while account authorization still applies", async t => {
-  const studio = Object.create(Studio.prototype);
+  const studio = Object.assign(Object.create(Studio.prototype), { options: {} });
   studio.repo = new Repository(":memory:");
   studio.mode = "production";
   studio.now = () => new Date("2026-11-19T08:00:00Z");
@@ -276,14 +277,14 @@ test("a saved local musician resolves a publication account directly while accou
   await assert.rejects(call("publish.quick", input), /缺少已核实授权的账号/);
 });
 
-test("prompt management persists and searches prompts, enforces 50,000 characters and protects edits and deletes", async (t) => {
-  const studio = Object.create(Studio.prototype);
+test("prompt management persists and searches prompts, enforces 100,000 characters and protects edits and deletes", async (t) => {
+  const studio = Object.assign(Object.create(Studio.prototype), { options: {} });
   studio.repo = new Repository(":memory:");
   studio.now = () => new Date("2026-11-19T08:00:00Z");
   t.after(() => studio.repo.close());
   const call = studio.call.bind(studio);
-  const fields = { id: randomUUID(), name: " 雨夜封面 ", content: "  Moonlight\n" + "雨".repeat(49_987) + "🌧" };
-  assert.equal([...fields.content].length, 50_000);
+  const fields = { id: randomUUID(), name: " 雨夜封面 ", content: "  Moonlight\n" + "雨".repeat(99_987) + "🌧" };
+  assert.equal([...fields.content].length, 100_000);
   assert.deepEqual(await call("promptLibrary.list"), []);
   const created = await call("promptLibrary.save", { ...fields, expectedRevision: null });
   assert.equal(created.name, "雨夜封面");
@@ -296,13 +297,19 @@ test("prompt management persists and searches prompts, enforces 50,000 character
     assert.equal(match.content, undefined);
   }
   assert.deepEqual(await call("promptLibrary.list", { query: "找不到" }), []);
-  await assert.rejects(call("promptLibrary.save", { ...fields, content: fields.content + "雨", expectedRevision: 1 }));
+  for (const expectedRevision of [null, 1]) {
+    await assert.rejects(call("promptLibrary.save", {
+      ...fields, id: expectedRevision === null ? randomUUID() : fields.id,
+      content: fields.content + "雨", expectedRevision,
+    }), /提示词内容最多 100,000 字/);
+  }
   await assert.rejects(call("promptLibrary.save", { ...fields, content: " \n ", expectedRevision: 1 }));
   await assert.rejects(call("promptLibrary.save", { ...fields, name: " ", expectedRevision: 1 }));
-  const update = { id: created.id, name: "新封面", content: "  夜雨\n", expectedRevision: 1 };
+  const update = { id: created.id, name: "新封面", content: fields.content.replace("Moonlight", "Rainlight"), expectedRevision: 1 };
   const edited = await call("promptLibrary.save", update);
   assert.equal(edited.revision, 2);
   assert.equal(edited.content, update.content);
+  assert.deepEqual(await call("promptLibrary.get", { id: edited.id }), edited);
   await assert.rejects(call("promptLibrary.save", update), /REVISION_CONFLICT/);
   await assert.rejects(call("promptLibrary.delete", { id: edited.id, expectedRevision: 1 }), /REVISION_CONFLICT/);
   await call("promptLibrary.delete", { id: edited.id, expectedRevision: 2 });
@@ -312,7 +319,7 @@ test("prompt management persists and searches prompts, enforces 50,000 character
 });
 
 test("local artist creation uses the default singer and keeps a live prompt association", async (t) => {
-  const studio = Object.create(Studio.prototype);
+  const studio = Object.assign(Object.create(Studio.prototype), { options: {} });
   studio.repo = new Repository(":memory:");
   studio.now = () => new Date("2026-11-19T08:00:00Z");
   t.after(() => studio.repo.close());
@@ -351,7 +358,7 @@ test("local artist creation uses the default singer and keeps a live prompt asso
 });
 
 test("deleting a local artist clears unused account links and defaults but protects dependent records", async (t) => {
-  const studio = Object.create(Studio.prototype);
+  const studio = Object.assign(Object.create(Studio.prototype), { options: {} });
   studio.repo = new Repository(":memory:");
   t.after(() => studio.repo.close());
   const call = studio.call.bind(studio);

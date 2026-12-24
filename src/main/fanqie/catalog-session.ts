@@ -11,6 +11,7 @@ import {openBackgroundOfficialPage} from '../background-page';
 import {showBrowserPage} from '../browser-window';
 import {navigatePlatformPage} from '../browser-navigation';
 import {traceBrowserOperation} from '../browser-step-log';
+import {setTimeout as delay} from 'node:timers/promises';
 import {fanqieAccountTab, fanqieArtistUrl, fanqieHomeUrl, fanqieProfileUrl as accountPage, fanqieUploadFormUrl, withFanqieReadFrame} from './directory-page';
 import {fanqieOrigin} from '../../shared/fanqie';
 import {fanqieBrowserFailureCode} from './browser-errors';
@@ -165,6 +166,24 @@ export class FanqieCatalogSession {
     this.opening = opening;
     try { return await opening; }
     finally { if (this.opening === opening) this.opening = undefined; }
+  }
+  async recoverTaskLogin(guard: () => void | Promise<void>) {
+    if (await this.loginState() !== 'expired') return;
+    await guard();
+    await this.openWorkIdLogin();
+    this.mark('等待番茄官网登录');
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline) {
+      await guard();
+      if (!this.context) break;
+      if (await this.loginState() === 'valid') {
+        await guard();
+        return;
+      }
+      await delay(500);
+    }
+    await guard();
+    throw Error('FANQIE_LOGIN_REQUIRED');
   }
   async run<T>(action: (context: BrowserContext, guard: () => void) => Promise<T>, options:SessionRunOptions = {}): Promise<T> {
     const generation = this.options.generation(); this.assertCurrent(generation);

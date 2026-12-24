@@ -5,9 +5,9 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { beginDesktopRun, closeDesktopRun } from "./lib/windows-desktop-qa.mjs";
-const out = path.resolve("output/dot-delivery-native-" + Date.now()),
+import { createQaArtifactDirectory } from "./lib/qa-artifact-directory.mjs";
+const out = createQaArtifactDirectory("dot-delivery-native-"),
   root = path.join(out, "candidate-data");
-fs.mkdirSync(out, { recursive: true });
 const report = {
   developmentElectron: true,
   packaged: false,
@@ -163,6 +163,7 @@ try {
     path.join(out, "report.json"),
     JSON.stringify(report, null, 2),
   );
+  fs.mkdirSync("output", { recursive: true });
   fs.writeFileSync(
     "output/latest-dot-delivery-native.json",
     JSON.stringify(

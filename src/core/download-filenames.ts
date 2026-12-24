@@ -42,6 +42,7 @@ function isPhysicalDirectory(directory: string) {
 export function ensureDownloadSubfolder(parent: string, name: string) {
   if (!isDownloadFolderPart(name)) throw Error("DOWNLOAD_FOLDER_INVALID");
   const directory = path.join(parent, name);
+  if (isPhysicalDirectory(directory)) return directory;
   try { fs.mkdirSync(directory); }
   catch (error) { if (!existed(error)) throw error; }
   if (!isPhysicalDirectory(directory)) throw Error("DOWNLOAD_FOLDER_INVALID");

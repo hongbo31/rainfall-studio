@@ -5,6 +5,7 @@ import {
   MiguTemplateInputSchema, type MiguTemplate,
 } from "../../shared/migu";
 import type { PromptSummary } from "../../shared/prompt-library";
+import LyricStyleSourceSelect from "./LyricStyleSourceSelect";
 import { useStudio, useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 import { formatCoverResolution } from "./ArtistProfileFields";
@@ -23,7 +24,7 @@ type TemplateDraft = Omit<TemplateFields, "language" | "copyrightScope" | "creat
 };
 
 const emptyTemplate: TemplateDraft = {
-  name: "", promptTemplateId: "", language: "", instrumental: false, gender: "female", genres: [],
+  name: "", promptTemplateId: null, language: "", instrumental: false, gender: "female", genres: [],
   copyrightScope: "", creatorDeclaration: "", aName: "", bName: "", batchLimit: miguBatchLimit,
   coverResolution: formatCoverResolution(miguCoverResolution),
   generateCover: true, coverAssetId: null,
@@ -58,7 +59,7 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
   const { data } = useStudio();
   const request = useStudioRequest();
   const loadPrompts = useCallback((): Promise<PromptSummary[]> => request("promptLibrary.list"), [request]);
-  const prompts = useCenterQuery(loadPrompts, { key: `migu.prompts:${data.mode}`, interval: 0 });
+  const prompts = useCenterQuery(loadPrompts, { key: `lyric-style-source-prompts:${data.mode}`, interval: 0 });
   const [draft, setDraft] = useState<TemplateDraft>(() => {
     if (!template) return emptyTemplate;
     const { id, accountId, revision, copyrightProofMode, copyrightProofPath, ...draft } = template;
@@ -73,7 +74,7 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
   useEffect(() => { nameInput.current?.focus(); }, []);
 
   const promptChoices = prompts.value ?? [];
-  const knownPrompt = promptChoices.some(prompt => prompt.id === draft.promptTemplateId);
+  const knownPrompt = !!draft.lyricStyleId || promptChoices.some(prompt => prompt.id === draft.promptTemplateId);
   const fields = MiguTemplateInputSchema.shape;
   const badName = (["name", "aName", "bName"] as const).some(field =>
     draft[field].trim() && !fields[field].safeParse(draft[field]).success);
@@ -98,8 +99,9 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
     setIssue(undefined);
     try {
       const coverAssetId = coverFile ? await uploadPublicationCover(request, coverFile, coverResolution!) : draft.coverAssetId;
+      const { lyricStyleId, ...fields } = draft;
       await request("migu.templates.save", {
-        ...draft, accountId, coverResolution, coverAssetId, copyrightProofMode: miguCopyrightProofMode,
+        ...fields, ...(lyricStyleId ? { lyricStyleId } : {}), accountId, coverResolution, coverAssetId, copyrightProofMode: miguCopyrightProofMode,
         name: draft.name.trim(), aName: draft.aName.trim(), bName: draft.bName.trim(),
         ...(template && { templateId: template.id, expectedRevision: template.revision }),
       });
@@ -129,12 +131,7 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
             onChange={event => patch("name", event.target.value)} /></label>
           <HelpNote label="官网模板说明">官网已有同名模板时沿用官网设置。创建新模板时使用这里填写的发布配置。</HelpNote>
         </div>
-        <label>提示词引擎<select value={draft.promptTemplateId} required disabled={prompts.loading}
-          onChange={event => patch("promptTemplateId", event.target.value)}>
-          <option value="">选择提示词引擎</option>
-          {draft.promptTemplateId && !knownPrompt && <option value={draft.promptTemplateId} disabled>原提示词引擎不可用</option>}
-          {promptChoices.map(prompt => <option key={prompt.id} value={prompt.id}>{prompt.name}</option>)}
-        </select></label>
+        <LyricStyleSourceSelect required value={draft} onChange={source => setDraft(previous => ({ ...previous, ...source }))} />
         <label>语种<select value={draft.language} required onChange={event =>
           patch("language", miguLanguages.find(language => language === event.target.value) ?? "")}>
           <option value="">选择语种</option>
@@ -185,7 +182,6 @@ function TemplateEditor({ accountId, template, onClose, onChanged }: {
         <p className="notice" role="alert">读取提示词引擎失败，请重试。</p>
         <button type="button" onClick={() => void prompts.refresh()}>重试读取引擎</button>
       </div>}
-      {prompts.value?.length === 0 && !prompts.error && <p className="muted" role="status">请先在配置中心创建提示词引擎。</p>}
       {issue && <div className="migu-feedback">
         <p className="notice" role="alert">{issue.message}</p>
         {issue.code === "REVISION_CONFLICT" && <button type="button" onClick={() => onChanged()}>返回模板列表</button>}

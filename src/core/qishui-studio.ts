@@ -3,13 +3,28 @@ import { z } from "zod";
 import { PlanCenterItemSchema, PlanCenterRunRecordSchema, PlanCenterStageAttemptSchema } from "../shared/plan-center";
 import { workflowOutputText } from "../shared/plan-workflow-fields";
 import { QishuiReleaseFailureSchema, QishuiStudioCheckpointSchema, QishuiStudioSettingsSchema, QishuiStyleInputSchema, qishuiProjectIdFromUrl,
+  qishuiAiArchiveSourceFailed, qishuiAiExportCanResume, qishuiAiExportReview,
   type QishuiReleaseFailure, type QishuiStudioRun, type QishuiStudioReleaseSource, type QishuiStyleTemplate } from "../shared/qishui";
 import type { Repository } from "./database";
 import { assertPublicationCoverAsset } from "./publication-cover";
+import { assertLyricStyleSource } from "./lyric-styles";
 
 const settingsKey = (accountId: string) => "qishui-studio:" + accountId;
 const stylesKey = (accountId: string) => "qishui-studio-styles:" + accountId;
+const lyricStylesKey = (accountId: string) => "qishui-template-lyric-styles:" + accountId;
 type StoredStyles = { defaultName?: string; defaultCover?: QishuiStyleTemplate["cover"]; templates: QishuiStyleTemplate[] };
+
+function lyricStyleLinks(repo: Repository, accountId: string): Record<string, string> {
+  return repo.maybe("settings", lyricStylesKey(accountId))?.value ?? {};
+}
+
+function saveLyricStyleLink(repo: Repository, accountId: string, id: string, lyricStyleId?: string | null) {
+  const links = lyricStyleLinks(repo, accountId);
+  if (lyricStyleId) links[id] = lyricStyleId;
+  else if (Object.hasOwn(links, id)) delete links[id];
+  else return;
+  repo.save("settings", { id: lyricStylesKey(accountId), value: links });
+}
 
 function requireAccount(repo: Repository, accountId: string) {
   const account = repo.maybe("accounts", accountId);
@@ -19,16 +34,23 @@ function requireAccount(repo: Repository, accountId: string) {
 export function qishuiStudioSettings(repo: Repository, accountId: string) {
   requireAccount(repo, accountId);
   const values = repo.maybe("settings", settingsKey(accountId))?.value;
-  return values ? QishuiStudioSettingsSchema.parse({ ...values, accountId }) : null;
+  const lyricStyleId = lyricStyleLinks(repo, accountId)[accountId];
+  return values ? QishuiStudioSettingsSchema.parse({ ...values, accountId,
+    ...(lyricStyleId ? { promptTemplateId: null, lyricStyleId } : {}) }) : null;
 }
 
 export function saveQishuiStudioSettings(repo: Repository, raw: unknown) {
   const { accountId, ...values } = QishuiStudioSettingsSchema.parse(raw);
   return repo.transaction(() => {
     requireAccount(repo, accountId);
+    assertLyricStyleSource(repo, values);
     if (values.promptTemplateId && !repo.maybe("promptTemplates", values.promptTemplateId))
       throw Error("QISHUI_PROMPT_REQUIRED");
-    repo.save("settings", { id: settingsKey(accountId), value: values });
+    const { lyricStyleId, ...legacy } = values;
+    const previous = repo.maybe("settings", settingsKey(accountId))?.value;
+    if (lyricStyleId) legacy.promptTemplateId = previous?.promptTemplateId ?? null;
+    repo.save("settings", { id: settingsKey(accountId), value: legacy });
+    saveLyricStyleLink(repo, accountId, accountId, lyricStyleId);
     return { accountId, ...values };
   });
 }
@@ -39,7 +61,10 @@ function readStyles(repo: Repository, accountId: string): StoredStyles {
 
 export function listQishuiStyles(repo: Repository, accountId: string): QishuiStyleTemplate[] {
   const settings = qishuiStudioSettings(repo, accountId);
-  const { defaultName, defaultCover, templates } = readStyles(repo, accountId);
+  const { defaultName, defaultCover, templates: stored } = readStyles(repo, accountId);
+  const links = lyricStyleLinks(repo, accountId);
+  const templates = stored.map(template => links[template.id] ? { ...template,
+    settings: { ...template.settings, promptTemplateId: null, lyricStyleId: links[template.id] } } : template);
   if (!settings) return templates;
   const name = defaultName ?? (settings.promptTemplateId && repo.maybe("promptTemplates", settings.promptTemplateId)?.name);
   return [{ id: accountId, name: name || "默认风格模版", isDefault: true, settings,
@@ -56,6 +81,7 @@ export function saveQishuiStyle(repo: Repository, raw: unknown): QishuiStyleTemp
     if (styles.some(style => style.id !== templateId && style.name.toLowerCase() === name.toLowerCase()))
       throw Error("QISHUI_STYLE_NAME_DUPLICATE");
     if (promptTemplateId && !repo.maybe("promptTemplates", promptTemplateId)) throw Error("QISHUI_PROMPT_REQUIRED");
+    assertLyricStyleSource(repo, settings);
     const isDefault = previous?.isDefault ?? styles.length === 0;
     if (cover) assertPublicationCoverAsset(repo, cover.assetId, cover.resolution);
     const savedCover = cover === null ? undefined : cover ?? previous?.cover;
@@ -67,7 +93,11 @@ export function saveQishuiStyle(repo: Repository, raw: unknown): QishuiStyleTemp
       stored.defaultName = name;
       stored.defaultCover = savedCover;
     } else {
-      stored.templates = previous ? stored.templates.map(style => style.id === saved.id ? saved : style) : [...stored.templates, saved];
+      const { lyricStyleId, ...legacy } = settings;
+      if (lyricStyleId) legacy.promptTemplateId = stored.templates.find(style => style.id === saved.id)?.settings.promptTemplateId ?? null;
+      const persisted = { ...saved, settings: legacy };
+      stored.templates = previous ? stored.templates.map(style => style.id === saved.id ? persisted : style) : [...stored.templates, persisted];
+      saveLyricStyleLink(repo, accountId, saved.id, lyricStyleId);
     }
     repo.save("settings", { id: stylesKey(accountId), value: stored });
     return saved;
@@ -131,22 +161,41 @@ export function listQishuiReleaseFailures(repo: Repository, raw: unknown) {
   return failures.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 30);
 }
 
+// The archive source error is raised before a destination file can be written.
+export function requeueQishuiArchiveSourceFailure(repo: Repository, accountId: string, requestId: string, issue: unknown, progress: unknown) {
+  if (!qishuiAiArchiveSourceFailed(issue, progress)) return;
+  const id = runKey(accountId, requestId);
+  const checkpoint = QishuiStudioCheckpointSchema.safeParse(repo.maybe("settings", id)?.value).data;
+  if (!checkpoint || checkpoint.accountId !== accountId || checkpoint.requestId !== requestId || checkpoint.phase !== "exporting" ||
+    checkpoint.publication.platform !== "fanqie" || !checkpoint.aiExport) return;
+  const states = checkpoint.aiExport.map(entry => entry.state);
+  if (JSON.stringify(states) !== JSON.stringify(progress)) return;
+  const entry = checkpoint.aiExport.find(entry => entry.state === "archiving");
+  if (!entry) return;
+  entry.state = "downloaded";
+  repo.save("settings", { id, value: { ...checkpoint, at: new Date().toISOString() } });
+}
+
 export function readQishuiStudioRun(repo: Repository, accountId: string, requestId?: string): QishuiStudioRun | null {
   requireAccount(repo, accountId);
   const id = requestId ?? repo.maybe("settings", currentRunKey(accountId))?.value;
   if (typeof id !== "string") return null;
   const row = repo.maybe("settings", runKey(accountId, id))?.value;
   if (!row) return null;
-  const { phase, title, releaseUrl, projectUrl, alternateTitle, conversationUrl, candidateId, aiCandidateDurations,
+  const { phase, title, releaseUrl, projectUrl, alternateTitle, conversationUrl, candidateId, aiCandidateDurations, aiExport,
     promptTemplateId } = QishuiStudioCheckpointSchema.parse(row);
   if (phase === "conversation-ready" && conversationUrl) return { requestId: id, title, state: "completed",
     step: "ai-conversation-ready", conversationUrl, candidateId, sourcePromptTemplateId: promptTemplateId,
     ...(alternateTitle ? { alternateTitle } : {}), ...(aiCandidateDurations ? { aiCandidateDurations } : {}) };
   if (phase === "reviewing" || phase === "exported") return { requestId: id, title, state: "completed",
     step: phase === "reviewing" ? "in-review" : projectUrl ? "project-link-ready" : releaseUrl ? "ai-release-link-ready" : "export-complete",
-    ...(projectUrl ? { projectUrl, candidateId, sourcePromptTemplateId: promptTemplateId } : {}), ...(releaseUrl ? { releaseUrl } : {}), ...(alternateTitle ? { alternateTitle } : {}) };
+    ...(projectUrl ? { projectUrl, candidateId, sourcePromptTemplateId: promptTemplateId } : {}), ...(releaseUrl ? { releaseUrl } : {}),
+    ...(alternateTitle ? { alternateTitle } : {}), ...(aiExport ? { exportProgress: [aiExport[0].state, aiExport[1].state] } : {}) };
   if (phase === "exporting") return { requestId: id, title, candidateId: row.candidateId, state: "unknown",
-    step: "exporting-first", reason: "QISHUI_EXPORT_RECEIPT_UNKNOWN" };
+    step: aiExport ? "ai-export-review" : "exporting-first", reason: aiExport ? qishuiAiExportReview : "QISHUI_EXPORT_RECEIPT_UNKNOWN",
+    conversationUrl, alternateTitle, aiExport,
+    ...(aiExport ? { exportProgress: [aiExport[0].state, aiExport[1].state],
+      exportCanResume: qishuiAiExportCanResume(aiExport) } : {}) };
   if (phase === "generated") return { requestId: id, title, candidateId: row.candidateId,
     state: "candidate_ready", step: "candidate-ready" };
   if (phase === "classic-instrumental-ready") return { requestId: id, title, candidateId, alternateTitle,
@@ -204,7 +253,8 @@ export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
       previous.title === next.title && previous.promptTemplateId === next.promptTemplateId) return true;
     const allowed = previous
       ? previous.phase === "generating" && ["generated", "classic-instrumental-ready", "exporting", "conversation-ready"].includes(next.phase) ||
-        previous.phase === "exporting" && next.phase === "exported" ||
+        previous.phase === "exporting" && (next.phase === "exported" ||
+          next.phase === "exporting" && !!previous.aiExport && !!next.aiExport) ||
         (["generated", "classic-instrumental-ready", "conversation-ready"].includes(previous.phase) ||
           previous.phase === "exported" && !!previous.projectUrl && previous.projectUrl === next.projectUrl) && next.phase === "releasing" ||
         previous.phase === "releasing" && next.phase === "releasing" && !!previous.projectUrl &&
@@ -214,7 +264,22 @@ export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
       : next.manualProject ? next.phase === "exported" : next.phase === "generating";
     const sameCandidate = !previous || previous.phase === "generating" ||
       previous.title === next.title && previous.candidateId === next.candidateId && previous.publication.platform === next.publication.platform;
-    if (!allowed || !sameCandidate || previous && (previous.promptTemplateId !== next.promptTemplateId ||
+    const transitions: Record<string, string[]> = {
+      missing: ["missing", "requested"], requested: ["requested", "downloaded"],
+      downloaded: ["downloaded", "archiving"], archiving: ["archiving", "archived"], archived: ["archived"],
+    };
+    const invalidExport = previous?.aiExport && (!next.aiExport || next.conversationUrl !== previous.conversationUrl ||
+      JSON.stringify(previous.publication) !== JSON.stringify(next.publication) ||
+      previous.aiExport.some((entry, i) => {
+        const updated = next.aiExport![i];
+        return updated.title !== entry.title || JSON.stringify(updated.candidate) !== JSON.stringify(entry.candidate) ||
+          !transitions[entry.state].includes(updated.state) ||
+          entry.artifact && JSON.stringify(updated.artifact) !== JSON.stringify(entry.artifact);
+      }) || next.phase === "exported" && next.aiExport.some(entry => entry.state !== "archived"));
+    if (!allowed || !sameCandidate || invalidExport || next.aiExport &&
+        (!next.conversationUrl || next.publication.platform !== "fanqie" || !["exporting", "exported"].includes(next.phase) ||
+          !previous?.aiExport && (next.phase !== "exporting" || next.aiExport.some(entry => entry.state !== "missing"))) ||
+        previous && (previous.promptTemplateId !== next.promptTemplateId ||
       previous.publication.platform !== next.publication.platform || previous.manualProject !== next.manualProject ||
       previous.manualProject && previous.projectUrl !== next.projectUrl))
       throw Error("QISHUI_STUDIO_CHECKPOINT_CHANGED");

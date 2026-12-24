@@ -226,9 +226,14 @@ function scanRecordings(directory: string, entries: fs.Dirent[], scope: SingerFo
     }
     const configured = attributionEvidence?.artistId && scope.candidates?.find(singer => singer.artistId === attributionEvidence.artistId);
     const singer = configured ? { name: configured.name, saved: configured } : scope.singer;
-    const exactCover = byStem.get(key(stem))?.some(file => coverExtensions.includes(file.ext));
-    const archived = expectedStem === undefined && !exactCover
+    const legacyRecording = expectedStem === undefined && !attributionEvidence
       ? /^(.*)_([AB])_([a-f0-9]{12})$/iu.exec(stem) : null;
+    const hasCover = (group?: ArchiveFilename[]) => group?.some(file => coverExtensions.includes(file.ext));
+    const exactCover = hasCover(byStem.get(key(stem)));
+    // An independent same-stem cover takes precedence over an older shared cover.
+    const sharedCover = legacyRecording && (hasCover(byArchivePrefix.get(key(legacyRecording[1] + "_封面_"))) ||
+      hasCover(byArchivePrefix.get(key(legacyRecording[1] + "_封面 B_"))));
+    const archived = exactCover && sharedCover ? null : legacyRecording;
     const titleStem = archived ? archived[1] + " - " + archived[2].toUpperCase() : stem;
     const formTitle = (/《([^》]+)》/u.exec(titleStem)?.[1] ?? titleStem).trim();
     const baseTitle = (archived?.[1] ?? /^(.*) - [AB](?: \(\d+\))?$/u.exec(formTitle)?.[1])?.trim();
@@ -250,7 +255,10 @@ function scanRecordings(directory: string, entries: fs.Dirent[], scope: SingerFo
     const prompt = attributionEvidence?.promptEngine ?? scope.promptEngine;
     if (prompt) attribution.prompts.set(track.id, prompt);
     try {
-      const coverName = match(stem, coverExtensions) ?? (archived &&
+      const legacyCoverStem = stem + "-封面";
+      const legacyCoverIsSong = byStem.get(key(legacyCoverStem))?.some(file =>
+        audioExtensions.has(file.ext) || encryptedAudioExtensions.has(file.ext));
+      const coverName = match(stem, coverExtensions) ?? (legacyCoverIsSong ? undefined : match(legacyCoverStem, coverExtensions)) ?? (archived &&
         (archived[2].toUpperCase() === "B" ? match(archived[1], coverExtensions, "封面 B") : undefined)) ??
         (archived ? match(archived[1], coverExtensions, "封面") ?? match(stem + "_发布封面", coverExtensions) : undefined);
       // Whether a lyric attachment exists is determined by the matching TXT file, not the artist's local song-type default.
@@ -277,7 +285,7 @@ function scanRecordings(directory: string, entries: fs.Dirent[], scope: SingerFo
       if (lyrics && lyrics.bytes > 1024 * 1024) throw Error("FANQIE_LYRICS_INVALID");
       if (proof && (proof.bytes < 1 || proof.bytes > 200 * 1024 * 1024)) throw Error("FANQIE_DOWNLOAD_PROOF_INVALID");
       if (typeof coverName !== "string") return { ...track, issue: "FANQIE_DOWNLOAD_COVER_REQUIRED",
-        coverRepair: { source: { audio, lyrics, proof }, filename: stem + (archived ? "_发布封面.jpg" : ".jpg") } };
+        coverRepair: { source: { audio, lyrics, proof }, filename: stem + ".jpg" } };
       const cover = snapshotFile(path.join(directory, coverName));
       if (cover.bytes < 1 || cover.bytes > 10 * 1024 * 1024) throw Error("FANQIE_COVER_FORMAT");
       return { ...track, source: { audio, cover, lyrics, proof } };

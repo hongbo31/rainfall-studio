@@ -10,6 +10,8 @@ import { enabledPublicationTaskPlanIds, publicationRunActive, publicationTaskNee
   type PublicationPlanProgress, type PublicationTaskPage } from "../../shared/publication-tasks";
 import "../publication-tasks.css";
 
+const dashboardRevision = (value: PublicationTaskPage) => value.revisionToken;
+
 const states = {
   pending: "待执行", disabled: "已停用", running: "执行中", waiting: "等待计划",
   action_required: "待处理", completed: "已完成", partial: "部分失败", failed: "失败", stopped: "已停止",
@@ -64,21 +66,27 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
     return () => clearTimeout(timer);
   }, [query]);
   const readDashboard = useCallback((): Promise<PublicationTaskPage> =>
-    call("publicationTasks.page", { query: searchQuery, status, page: listPage, pageSize }),
+    call("publicationTasks.page", { query: searchQuery, status, page: listPage, pageSize, includePlanProgress: true }),
   [call, listPage, pageSize, searchQuery, status]);
   const revisionProbe = useCallback((): Promise<string> =>
     call("snapshot.revision", {scope:"task"}, "automatic"), [call]);
   const dashboardQuery = useCenterQuery(readDashboard,
-    { key: `publicationTasks.page:${data.mode}:${searchQuery}:${status}:${listPage}`, interval: 1000, revisionProbe });
+    { key: `publicationTasks.page:${data.mode}:${searchQuery}:${status}:${listPage}`, interval: 1000, revisionProbe, revisionOf: dashboardRevision });
   const dashboard = dashboardQuery.value;
   const expandedRow = dashboard?.tasks.find(row => row.task.id === expandedTaskId);
   const recordRun = dashboard?.tasks.find(row => row.task.id === record?.taskId)?.run;
   const activeRecordRun = recordRun && publicationRunActive(recordRun.state) ? recordRun : undefined;
   const readExpandedProgress = useCallback((): Promise<PublicationPlanProgress[]> =>
     call("publicationTasks.progress", { id: expandedTaskId }), [call, expandedTaskId]);
-  const expandedProgressQuery = useCenterQuery(expandedRow ? readExpandedProgress : null,
+  const expandedProgressQuery = useCenterQuery(expandedRow && !expandedRow.planProgress ? readExpandedProgress : null,
     { key: `publicationTasks.progress:${data.mode}:${expandedTaskId}:${expandedRow?.run?.id ?? ""}`,
       interval: expandedRow?.run && publicationRunActive(expandedRow.run.state) ? 1000 : 4000 });
+  const readPlanStages = useCallback(async (planId: string, runId: string) => {
+    const plans: PublicationPlanProgress[] = await call("publicationTasks.progress", { id: expandedTaskId, planId });
+    const selected = plans.find(plan => plan.planId === planId && plan.runId === runId);
+    if (!selected) throw Error("计划执行已更新，请重试");
+    return selected;
+  }, [call, expandedTaskId]);
   useEffect(() => {
     if (dashboard && dashboard.page !== listPage) setListPage(dashboard.page);
   }, [dashboard, listPage]);
@@ -137,7 +145,7 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
           {pageRows.map(({ task, run, result, planNames, planProgress, plansUnavailable, needsPlanConfirmation }) => {
             const taskIsActive = publicationRunActive(run?.state);
             const open = expandedTaskId === task.id;
-            const currentPlanProgress = open ? expandedProgressQuery.value ?? planProgress : planProgress;
+            const currentPlanProgress = open ? planProgress ?? expandedProgressQuery.value : planProgress;
             const enabledPlans = new Set(enabledPublicationTaskPlanIds(task));
             const linkedIds = task.steps[0].planIds;
             const progressIds = new Set(currentPlanProgress?.map(plan => plan.planId));
@@ -190,6 +198,8 @@ export default function PublishCenter({ browser = false }: { browser?: boolean }
                     </p>)}
                   <PublicationTaskProgress plans={displayedPlans} formatIssue={details}
                     openPlan={browser ? undefined : id => go("plans", id)}
+                    readPlanStages={planProgress ? readPlanStages : undefined}
+                    revisionToken={dashboard?.revisionToken}
                     planAction={plan => linkedIds.includes(plan.planId) && <button type="button" role="switch"
                       className="publication-plan-switch" aria-checked={enabledPlans.has(plan.planId)}
                       aria-label={`在本任务中运行 ${plan.title}`} disabled={locked}

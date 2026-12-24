@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { recordPlanLyricPerformance } from "./plan-lyric-performance";
 import type { PlanCenterItem, PlanCenterPlan, PlanCenterRun } from "../shared/plan-center";
 import type { DoubaoPhase } from "../shared/doubao-lyrics";
 import { planLyricPromptEngine, workflowLyricComposition } from "../shared/plan-workflow-fields";
@@ -94,6 +95,7 @@ export function tickDoubaoPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCe
         theme: workflow.inspiration || run.snapshot.theme || run.snapshot.storyContext?.storyBeat,
         guidance,
       };
+      recordPlanLyricPerformance(s, run, "lyric.doubao-local-start");
       const job = options.reviewSettings ? jobs.startReviewed(input, owner) : jobs.start(input, owner);
       center.record({ attemptId: attempt.id, status: "waiting", externalTaskId: job.requestId,
         reason: lyricProgress[job.phase], result: { phase: job.phase, round: job.round } });

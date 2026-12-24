@@ -9,12 +9,14 @@ import type { Repository } from "./database";
 import { resolveDownloadArchiveRoot } from "./download-archive";
 import { publicationDirectoryPart } from "./download-filenames";
 import { assertPublicationCoverAsset } from "./publication-cover";
+import { assertLyricStyleSource } from "./lyric-styles";
 
 const key = (accountId: string) => "migu-templates:" + accountId;
 const batchLimitsKey = (accountId: string) => "migu-template-batch-limits:" + accountId;
 const coverResolutionsKey = (accountId: string) => "migu-template-cover-resolutions:" + accountId;
 const gendersKey = (accountId: string) => "migu-template-genders:" + accountId;
 const coversKey = (accountId: string) => "migu-template-static-covers:" + accountId;
+const lyricStylesKey = (accountId: string) => "migu-template-lyric-styles:" + accountId;
 const batchLimitsSchema = z.record(z.uuid(), MiguBatchLimitSchema);
 const coverResolutionsSchema = z.record(z.uuid(), coverResolutionSchema);
 const gendersSchema = z.record(z.uuid(), z.enum(["male", "female"]));
@@ -33,16 +35,23 @@ function templates(repo: Repository, accountId: string) {
   const coverResolutions = coverResolutionsSchema.parse(repo.maybe("settings", coverResolutionsKey(accountId))?.value ?? {});
   const genders = gendersSchema.parse(repo.maybe("settings", gendersKey(accountId))?.value ?? {});
   const covers = coversSchema.parse(repo.maybe("settings", coversKey(accountId))?.value ?? {});
+  const lyricStyles: Record<string, string> = repo.maybe("settings", lyricStylesKey(accountId))?.value ?? {};
   return stored.map(template => ({ ...template, batchLimit: batchLimits[template.id] ?? template.batchLimit,
     coverResolution: coverResolutions[template.id] ?? template.coverResolution, gender: genders[template.id] ?? template.gender,
     generateCover: covers[template.id]?.generateCover ?? template.generateCover,
-    coverAssetId: covers[template.id]?.coverAssetId ?? template.coverAssetId }));
+    coverAssetId: covers[template.id]?.coverAssetId ?? template.coverAssetId,
+    ...(lyricStyles[template.id] ? { promptTemplateId: null, lyricStyleId: lyricStyles[template.id] } : {}) }));
 }
 
 function writeTemplates(repo: Repository, accountId: string, templates: MiguTemplate[]) {
   // Keep the template records readable by older clients that reject extra fields.
-  const value = templates.map(({ copyrightProofMode, batchLimit, coverResolution, gender, generateCover, coverAssetId, ...template }) => template);
+  const previous: MiguTemplate[] = repo.maybe("settings", key(accountId))?.value ?? [];
+  const previousIds = new Map(previous.map(template => [template.id, template.promptTemplateId]));
+  const value = templates.map(({ copyrightProofMode, batchLimit, coverResolution, gender, generateCover, coverAssetId, lyricStyleId, ...template }) =>
+    lyricStyleId ? { ...template, promptTemplateId: previousIds.get(template.id) ?? template.id } : template);
   repo.save("settings", { id: key(accountId), value });
+  repo.save("settings", { id: lyricStylesKey(accountId), value: Object.fromEntries(templates
+    .filter(template => template.lyricStyleId).map(template => [template.id, template.lyricStyleId])) });
   const overrides = templates.filter(template => template.batchLimit !== miguBatchLimit);
   repo.save("settings", { id: batchLimitsKey(accountId),
     value: Object.fromEntries(overrides.map(({ id, batchLimit }) => [id, batchLimit])) });
@@ -76,7 +85,7 @@ export function resolveMiguCreation(repo: Repository, selection: {
   const template = requireMiguTemplate(repo, accountId, templateId);
   if (selection.templateRevision !== undefined && selection.templateRevision !== template.revision)
     throw Error("MIGU_TEMPLATE_CHANGED");
-  const prompt = repo.maybe("promptTemplates", template.promptTemplateId);
+  const prompt = template.promptTemplateId && repo.maybe("promptTemplates", template.promptTemplateId);
   if (!prompt || typeof prompt.content !== "string" || !prompt.content.trim()) throw Error("MIGU_PROMPT_REQUIRED");
   if (selection.promptTemplateRevision !== undefined && selection.promptTemplateRevision !== prompt.revision)
     throw Error("MIGU_PROMPT_CHANGED");
@@ -97,7 +106,8 @@ export function saveMiguTemplate(repo: Repository, raw: unknown) {
   if (folderKey(aName) === folderKey(bName)) throw Error("MIGU_VARIANT_NAMES_DUPLICATE");
   return repo.transaction(() => {
     requireMiguAccount(repo, accountId);
-    if (!repo.maybe("promptTemplates", values.promptTemplateId)) throw Error("MIGU_PROMPT_REQUIRED");
+    assertLyricStyleSource(repo, values);
+    if (values.promptTemplateId && !repo.maybe("promptTemplates", values.promptTemplateId)) throw Error("MIGU_PROMPT_REQUIRED");
     const all = templates(repo, accountId);
     const existing = templateId ? all.find(template => template.id === templateId) : undefined;
     if (templateId && (!existing || expectedRevision !== existing.revision)) throw Error("REVISION_CONFLICT");

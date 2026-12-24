@@ -59,7 +59,8 @@ export function createProviderTextBroker(options: Options) {
         const claimedAt = performance.now();
         const report = (stage: "queue" | "claim" | "connected" | "dispatch_allowed" | "dispatch" | "write_finished" | "response_headers" | "response_complete" | "response" | "unconfirmed" | "unsent", durationMs: number) => {
           if (!recordTiming || !Number.isFinite(durationMs) || durationMs < 0) return;
-          try { recordTiming({ kind: "lyric-provider-phase", name: `${request.phase}.${stage}`, traceId, operationId:request.operationId, durationMs }); }
+          try { recordTiming({ kind: "lyric-provider-phase", name: `${request.phase}.${stage}`,
+            traceId, operationId: request.operationId, lyricJobId: job.id, durationMs }); }
           catch { /* Performance diagnostics must not affect the request. */ }
         };
         report("queue", queueWaitMs);

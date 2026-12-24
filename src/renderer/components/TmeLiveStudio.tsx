@@ -33,6 +33,7 @@ const reason: Record<string, string> = {
   EXTERNAL_AUTHORS_REQUIRE_OFFICIAL_FORM:
     "非本人作者需在官网手工核对署名和授权",
   CONTROL_NOT_UNIQUE: "页面控件发生变化，已停止；请在官网核对当前表单",
+  UPLOAD_CONTROL_OBSCURED: "上传控件仍被遮挡或未显示，请在腾讯音乐人核对当前表单",
   VISIBLE_ROW_REQUIRES_MANUAL_RECORDING_MATCH:
     "只匹配了可见歌名和专辑，尚未验证是同一录音",
 };

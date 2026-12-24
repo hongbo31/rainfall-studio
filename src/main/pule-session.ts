@@ -104,7 +104,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
   // after Radix marks them aria-hidden; display-hidden and inert layers stay out.
   const popupCloseButton = async (scope: Page | Locator = page) => {
     const explicitClose = visible(
-      scope.locator('button[aria-label="关闭"],button[title="关闭"],button[aria-label="Close"],button[title="Close"]')
+      scope.locator('button[aria-label="关闭"],button[title="关闭"],button[aria-label="Close"],button[title="Close"],button[aria-label="Dismiss"]')
         .or(scope.locator("button").filter({ hasText: closeName })),
     );
     // Prefer a real close control. “稍后” is also present on announcement
@@ -173,10 +173,15 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
   const knownPopup = (dialog: Locator) => dialog.filter({
     has: page.getByText(/(?:HappyWan 上线|谱乐\s*AI\s*上线\s*Nano Banana 3|你真的要离开吗|登录领取积分|新用户登录即送积分|氛围 MV 大升级)/u),
   });
+  const holidayPopup = (dialog: Locator) => dialog
+    .and(page.locator('[role="dialog"], dialog[open], [aria-modal="true"]'))
+    .filter({ has: page.getByText(/^(?:圣诞邀请函|圣诞音乐盲盒)$/u, { exact: true }) })
+    .filter({ has: page.getByText(/^(?:看看怎么玩|活动规则)$/u) })
+    .filter({ has: page.getByText("去创作", { exact: true }) });
   const isActivityCarousel = (dialog: Locator) => dialog.evaluateAll(elements =>
     elements.some(element => element.matches('section[aria-label="创作指南与活动"]')));
   const isKnownPopup = async (dialog: Locator) =>
-    await isActivityCarousel(dialog) || await knownPopup(dialog).count() > 0 ||
+    await isActivityCarousel(dialog) || await knownPopup(dialog).count() > 0 || await holidayPopup(dialog).count() > 0 ||
     await dialog.locator('img[alt="新用户登录即送积分"]').count() > 0;
   type PopupKind = "sign_in" | "leave_prompt" | "announcement" | "generic";
   type PopupVisibility = "visible" | "display_none" | "visibility_hidden" | "transparent" | "zero_size" | "inert";
@@ -195,7 +200,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
     const activityCarousel = element.matches('section[aria-label="创作指南与活动"]');
     const kind: PopupKind = /继续你的音乐创作/u.test(content) ? "sign_in" :
       /(?:登录领取积分|新用户登录即送积分|你真的要离开吗)/u.test(content) ? "leave_prompt" :
-      activityCarousel || /(?:HappyWan|Nano Banana|氛围 MV 大升级)/iu.test(content) ? "announcement" : "generic";
+      activityCarousel || /(?:HappyWan|Nano Banana|氛围 MV 大升级|圣诞邀请函|圣诞音乐盲盒)/iu.test(content) ? "announcement" : "generic";
     const zIndex = Number.parseInt(style.zIndex, 10);
     const pointerMode = (value: string): PopupPointerMode => value === "none" ? "none" : value === "auto" ? "auto" : "other";
     return { kind, visibility, ariaHidden: !!hiddenBy, pointerEvents: pointerMode(style.pointerEvents),
@@ -243,7 +248,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
     // Only treat a dialog as a generic popup when it offers no affirmative or destructive action.
     const labels = await visible(dialog.locator("button")).evaluateAll(buttons => buttons.map(button =>
       (button.getAttribute("aria-label") ?? button.getAttribute("title") ?? button.textContent ?? "").trim()));
-    return labels.every(label => !!label && !/(?:确认|确定|继续|接受|同意|登录|提交|生成|发布|删除|购买|支付|confirm|continue|accept|submit|generate|publish|delete|buy|pay)/iu.test(label));
+    return labels.every(label => !!label && !/(?:确认|确定|继续|接受|同意|登录|提交|生成|发布|删除|购买|支付|重试|再试|confirm|continue|accept|submit|generate|publish|delete|buy|pay|retry|try again)/iu.test(label));
   };
   const getActivePopups = async () => {
     type PopupCandidate = { popup: Locator; knownPopup: boolean; zIndex: number; hitOrder: number;

@@ -24,6 +24,7 @@ export type PerformanceEvent = {
   at?: string;
   traceId?: string;
   operationId?: string;
+  lyricJobId?: string;
 };
 
 type PerformanceRow = {
@@ -45,6 +46,7 @@ type PerformanceRow = {
   automaticSkipped?: number;
   traceId?: string;
   operationId?: string;
+  lyricJobId?: string;
 };
 
 const rendererEvents = new Map([
@@ -54,6 +56,7 @@ const rendererEvents = new Map([
   ['query', new Set(['snapshot', 'snapshot-revision', 'center-query', 'bridge-call', 'scheduler-state'])],
 ]);
 const coreKinds = new Set(['core-request', 'core-tick', 'core-tick-phase', 'core-tick-error', 'core-query-phase', 'core-database', 'core-database-query']);
+const corePlanWorkNames = new Set(['task.plan-linked', 'task.plan-terminal-observed', 'lyric.local-start', 'lyric.job-linked', 'lyric.doubao-local-start', 'lyric.tianyin-local-start']);
 const coreStartupNames = new Set(['repository-open', 'recovery', 'studio-init', 'runtime-setup']);
 const coreHealthNames = new Set(['event-loop-delay-max', 'memory-rss', 'memory-heap-used', 'database-file-bytes', 'database-wal-bytes']);
 const mainKinds = new Set(['main-rpc', 'main-rpc-timeout', 'main-rpc-error', 'credential-lock']);
@@ -128,6 +131,7 @@ export class PerformanceTelemetry {
       ? rendererEvents.get(event.kind)?.has(event.name) === true
       : source === 'core'
         ? (coreKinds.has(event.kind) && safeName.test(event.name)) ||
+          (event.kind === 'core-plan-work' && corePlanWorkNames.has(event.name)) ||
           (event.kind === 'core-startup' && coreStartupNames.has(event.name)) ||
           (event.kind === 'core-health' && coreHealthNames.has(event.name))
         : (mainKinds.has(event.kind) && safeName.test(event.name) &&
@@ -147,8 +151,11 @@ export class PerformanceTelemetry {
       name: event.name,
     };
     if (typeof event.traceId === 'string' && safeTraceId.test(event.traceId)) row.traceId = event.traceId;
-    if (event.kind === 'lyric-provider-phase' && typeof event.operationId === 'string' && safeTraceId.test(event.operationId))
+    if ((event.kind === 'lyric-provider-phase' || event.kind === 'core-plan-work') &&
+        typeof event.operationId === 'string' && safeTraceId.test(event.operationId))
       row.operationId = event.operationId;
+    if (event.kind === 'lyric-provider-phase' && typeof event.lyricJobId === 'string' && safeTraceId.test(event.lyricJobId))
+      row.lyricJobId = event.lyricJobId;
     const durationMs = metric(event.durationMs,
       event.kind === 'lyric-provider-phase' && event.name.endsWith('.queue') ? diagnosticRetentionMs : maxMetric);
     const queueWaitMs = metric(event.queueWaitMs);

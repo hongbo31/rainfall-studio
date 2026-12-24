@@ -129,6 +129,76 @@ test("汽水等页面和歌曲详情加载稳定后才点击已经可见的发�
   assert.ok(observed.stableMs >= 2_000);
 });
 
+test("汽水详情的发行全曲使用已验证的屏幕坐标，避免边框偏移导致点击失败", { timeout: 14_000 }, async t => {
+  const page = await setup(t, `<aside data-testid="agent-right-workspace">
+    <div data-testid="agent-song-workspace-body"><div class="songTitle-test">发布歌名</div></div>
+    <div data-testid="agent-song-workspace-footer">
+      <button type="button" style="position:fixed;right:36px;bottom:24px;width:180px;height:44px;border:14px solid transparent"
+        onclick="sessionStorage.setItem('releaseTrusted', String(event.isTrusted));
+          sessionStorage.setItem('releaseClicks', Number(sessionStorage.getItem('releaseClicks') ?? '0') + 1);
+          location.href='/console/complete-publish-astra?issuedId=8105'"><span>发行全曲</span></button>
+    </div></aside>`);
+  const release = page.getByRole("button", { name: "发行全曲", exact: true });
+  await release.evaluate(button => {
+    const { x, y, width, height } = button.getBoundingClientRect();
+    const center = x + width / 2;
+    for (const [left, right] of [[x, center - 5], [center + 5, x + width]]) {
+      const covering = document.createElement("div");
+      covering.style.cssText = `position:fixed;z-index:5;left:${left}px;top:${y}px;width:${right - left}px;height:${height}px`;
+      covering.onclick = () => sessionStorage.setItem("wrongReleaseClick", "1");
+      document.body.append(covering);
+    }
+  });
+  let checkpoints = 0;
+  const target = await openQishuiReleaseFromButton(page, release, "发布歌名", () => {}, () => {}, () => {}, undefined, {
+    entryTimeout: 2800, beforeClick: async () => { checkpoints++; },
+  });
+  assert.match(target.url(), /issuedId=8105$/u);
+  assert.equal(checkpoints, 1);
+  assert.deepEqual(await target.evaluate(() => [
+    sessionStorage.getItem("releaseTrusted"), sessionStorage.getItem("releaseClicks"), sessionStorage.getItem("wrongReleaseClick"),
+  ]), ["true", "1", null]);
+});
+
+test("汽水发行检查点后遇到弹窗及按钮重绘，只在弹窗关闭后点击一次", { timeout: 13_000 }, async t => {
+  const page = await setup(t, `<aside data-testid="agent-right-workspace">
+    <div data-testid="agent-song-workspace-body"><div class="songTitle-test">发布歌名</div></div>
+    <div data-testid="agent-song-workspace-footer"><button type="button" style="position:fixed;right:20px;bottom:20px"
+      onclick="sessionStorage.setItem('releaseClicks', Number(sessionStorage.getItem('releaseClicks') ?? '0') + 1);
+        sessionStorage.setItem('releaseTrusted', String(event.isTrusted));
+        location.href='/console/complete-publish-astra?issuedId=8106'">发行全曲</button></div></aside>`);
+  const release = page.getByRole("button", { name: "发行全曲", exact: true });
+  let checkpoints = 0;
+  const target = await openQishuiReleaseFromButton(page, release, "发布歌名", () => {}, () => {}, () => {}, undefined, {
+    entryTimeout: 5000,
+    beforeClick: async () => {
+      checkpoints++;
+      await release.evaluate(button => {
+        const previous = button.getBoundingClientRect();
+        const replacement = button.cloneNode(true);
+        replacement.style.right = "180px";
+        button.replaceWith(replacement);
+        const modal = document.createElement("div");
+        modal.setAttribute("role", "dialog");
+        modal.setAttribute("aria-modal", "true");
+        modal.textContent = "测试弹窗";
+        modal.style.cssText = `position:fixed;z-index:10;left:${previous.x}px;top:${previous.y}px;
+          width:${previous.width}px;height:${previous.height}px`;
+        modal.onclick = () => sessionStorage.setItem("modalClicked", "1");
+        document.body.append(modal);
+        setTimeout(() => {
+          sessionStorage.setItem("modalClosed", "1");
+          modal.remove();
+        }, 600);
+      });
+    },
+  });
+  assert.match(target.url(), /issuedId=8106$/u);
+  assert.equal(checkpoints, 1);
+  assert.deepEqual(await target.evaluate(() => ["releaseTrusted", "releaseClicks", "modalClosed", "modalClicked"]
+    .map(key => sessionStorage.getItem(key))), ["true", "1", "1", null]);
+});
+
 test("汽水在对话底部等待同名双候选，并从正确时长的详情重试编辑器按钮", { timeout: 18_000 }, async t => {
   const page = await setup(t, `
     <section class="chatPanel-test">
@@ -459,6 +529,48 @@ test("AI 写歌等待回复完成且生成按钮可点击才提交一次", { tim
   assert.deepEqual(pair.map(song => song.title), ["饭又热了", "别再牵挂"]);
   assert.equal(await page.locator("body").getAttribute("data-clicks"), "1");
   assert.equal(await page.locator("body").getAttribute("data-early"), null);
+});
+
+for (const scenario of ["matched-panel", "stale-panel", "edge-hit"]) test(`AI 确认卡遮挡时只操作已核对的按钮（${scenario}）`, { timeout: 12_000 }, async t => {
+  const edge = scenario === "edge-hit";
+  const style = "隔离参数，用短句和低密度打击乐反复对白并逐步抬高副歌层次，收束时保留余韵。";
+  const page = await setup(t, `<div data-agent-message-id="params" class="assistantMessageRow-test">
+    <div class="textContent-test"><div class="markdownContent-test">确认卡已准备好，请确认生成。</div></div>
+    <h3>歌曲参数</h3><p>${style}</p><div style="position:relative;width:160px;height:40px">
+    <button id="inline" style="width:100%;height:100%">生成歌曲</button>
+    <div style="position:absolute;top:0;bottom:0;${edge ? "left:49%;right:49%" : "left:0;right:0"}"></div></div></div>
+    <div data-testid="agent-right-workspace" ${scenario === "stale-panel" ? 'data-agent-message-id="old"' : ""}>
+    <h3>歌曲参数</h3><textarea>${style}</textarea><button id="side">生成歌曲</button></div>
+    <script>
+      const record = (id,event) => {
+        document.body.dataset[id] = String(Number(document.body.dataset[id] || 0) + 1);
+        if (!event.isTrusted) document.body.dataset.untrusted = '1';
+        document.body.insertAdjacentHTML('beforeend','<div class="assistantMessageRow-test" data-agent-message-id="results">' +
+          '<div class="songCard-test songCompletedCard-test" aria-label="验收甲"></div>' +
+          '<div class="songCard-test songCompletedCard-test" aria-label="验收乙"></div></div>');
+      };
+      inline.onclick = event => record('inline',event);
+      side.onclick = event => record('side',event);
+    </script>`);
+  const realNow = Date.now.bind(Date);
+  let offset = 0;
+  t.mock.method(Date, "now", () => realNow() + offset);
+  const pair = waitForQishuiAiSongPair(page, new Set(["old"]), () => {}, { suppliedLyrics: true });
+  // Advance only the application clock, after it has observed the action and tried a click.
+  const clock = setTimeout(() => { offset = scenario === "stale-panel" ? 26_000 : 610_000; }, 4800);
+  try {
+    if (scenario === "stale-panel") {
+      await assert.rejects(pair, { message: "QISHUI_AI_REPLY_ACTION_UNAVAILABLE" });
+      assert.equal(await page.locator("body").getAttribute("data-side"), null);
+      assert.equal(await page.locator("body").getAttribute("data-inline"), null);
+    } else {
+      assert.deepEqual((await pair).map(card => card.title), ["验收甲", "验收乙"]);
+      assert.equal(await page.locator("body").getAttribute(edge ? "data-inline" : "data-side"), "1");
+      assert.equal(await page.locator("body").getAttribute(edge ? "data-side" : "data-inline"), null);
+      assert.equal(await page.locator("body").getAttribute("data-untrusted"), null);
+    }
+    assert.equal(await page.locator("body").getAttribute("data-sent"), null);
+  } finally { clearTimeout(clock); }
 });
 
 test("AI 写歌不在回复流式输出时跟进提问或接收成品", { timeout: 12_000 }, async t => {
@@ -1679,7 +1791,7 @@ test("AI 写歌导出后保存临时音频，供其他平台归档", async t => 
   await fs.rm(result.file, { force: true });
 });
 
-test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对应歌词", { timeout: 30_000 }, async t => {
+test("非汽水 AI 写歌回到对话底部找回第二张卡片，经受遮挡的编辑器按钮导出", { timeout: 40_000 }, async t => {
   const page = await setup(t);
   await installExportFixture(page);
   await page.evaluate(() => {
@@ -1691,6 +1803,16 @@ test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对�
     };
     document.body.append(previous);
     const row = document.querySelector('[data-agent-message-id="export-message"]');
+    const chat = document.createElement("section");
+    chat.className = "chatPanel-test";
+    chat.innerHTML = '<div data-testid="agent-message-list"><p>长提示词</p></div><button>回到底部</button>';
+    chat.querySelector("button").onclick = () => {
+      document.body.dataset.returnedToBottom = String(Number(document.body.dataset.returnedToBottom || 0) + 1);
+      chat.querySelector("button").remove();
+      setTimeout(() => chat.querySelector('[data-testid="agent-message-list"]').append(row), 250);
+    };
+    row.remove();
+    document.body.append(chat);
     [...row.querySelectorAll('[class*="songCompletedCard-"]')].forEach((card, index) => {
       const title = document.createElement("div");
       title.className = "assetTitle-test";
@@ -1703,7 +1825,7 @@ test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对�
           <div class="songTitle-test"></div>
           <section class="detailLyricsSection-test"><div class="lyricsPreview-test"></div></section></div>
           <div data-testid="agent-song-workspace-footer">
-            <button>编辑器</button><button>发行全曲</button></div>
+            <button style="position:fixed;right:36px;top:180px;width:180px;height:44px;border:14px solid transparent">编辑器</button><button>发行全曲</button></div>
           <button aria-label="收起面板">收起</button>`;
         detail.querySelector('.songTitle-test').textContent = card.getAttribute("aria-label");
         setTimeout(() => { detail.querySelector('.lyricsPreview-test').textContent = `第${index + 1}首的歌词`; }, 1200);
@@ -1711,10 +1833,21 @@ test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对�
         detail.querySelector('[data-testid="agent-song-workspace-footer"] button').onclick = event => {
           document.body.dataset.detailEditorClicked = String(event.isTrusted);
           detail.remove();
+          document.querySelectorAll(".editor-hit-test-cover").forEach(cover => cover.remove());
           row.querySelector('button[aria-label="更多操作"]').click();
           document.querySelector('[role="menuitem"]').click();
         };
         document.body.append(detail);
+        const editor = detail.querySelector('[data-testid="agent-song-workspace-footer"] button');
+        const { x, y, width, height } = editor.getBoundingClientRect();
+        const center = x + width / 2;
+        for (const [left, right] of [[x, center - 5], [center + 5, x + width]]) {
+          const blocker = document.createElement("div");
+          blocker.className = "editor-hit-test-cover";
+          blocker.style.cssText = `position:fixed;z-index:5;left:${left}px;top:${y}px;width:${right-left}px;height:${height}px`;
+          blocker.onclick = () => { document.body.dataset.wrongEditorClick = "true"; };
+          document.body.append(blocker);
+        }
         const footerBounds = detail.querySelector('[data-testid="agent-song-workspace-footer"]').getBoundingClientRect();
         const reminder = document.createElement("div");
         reminder.className = "floating-feedback";
@@ -1735,8 +1868,9 @@ test("非汽水 AI 写歌按当前批次第二张卡片进入详情并带回对�
   assert.equal(result.lyrics, "第2首的歌词");
   assert.equal(await fs.readFile(result.file, "utf8"), "fixture audio");
   assert.deepEqual(await page.evaluate(() => [document.body.dataset.openedOrdinal,
-    document.body.dataset.detailEditorClicked, document.body.dataset.previousDetailCollapsed, document.body.dataset.bookmarkDismissed]),
-  ["1", "true", "true", "true"]);
+    document.body.dataset.detailEditorClicked, document.body.dataset.previousDetailCollapsed, document.body.dataset.bookmarkDismissed,
+    document.body.dataset.returnedToBottom, document.body.dataset.wrongEditorClick, document.body.dataset.sent]),
+  ["1", "true", "true", "true", "1", undefined, undefined]);
   await fs.rm(result.file, { force: true });
 });
 
@@ -1810,6 +1944,73 @@ async function setupExportRetry(t, successOn, retryLabel = "重试导出", fastF
   }, { successOn, fastFailure });
   return page;
 }
+
+for (const outcome of ["saved", "stopped", "old-guard"]) test(`经典导出离开编辑页后处理已接收的下载（${outcome}）`, async t => {
+  const page = await setup(t, `
+    <div role="dialog"><div data-export-stage="success">
+      <div data-testid="agent-export-result-card">等雪落</div>
+      <button onclick="downloadWork()">下载作品</button>
+    </div></div>
+    <script>
+      function downloadWork() {
+        sessionStorage.setItem('downloadClicks', String(Number(sessionStorage.getItem('downloadClicks') || '0') + 1));
+        const link = document.createElement('a');
+        link.download = 'fixture.wav';
+        link.href = URL.createObjectURL(new Blob(['isolated download fixture']));
+        link.click();
+      }
+    </script>`);
+  const editorUrl = page.url();
+  let transferred = 0;
+  const guard = () => {
+    if (page.url() !== editorUrl) throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+  };
+  const transferGuard = () => {
+    if (outcome === "stopped" && page.url() !== editorUrl) throw Error("QISHUI_STUDIO_STOPPED");
+  };
+  page.on("download", download => {
+    transferred++;
+    const failure = download.failure.bind(download);
+    download.failure = async () => {
+      await page.goto("https://music.douyin.com/download-finished");
+      return failure();
+    };
+  });
+  const result = saveQishuiEditorExportDownload(page, "等雪落", guard, outcome === "old-guard" ? {} : { transferGuard });
+  if (outcome === "saved") {
+    const file = await result;
+    t.after(() => fs.rm(file, { force: true }));
+    assert.equal(await fs.readFile(file, "utf8"), "isolated download fixture");
+  } else {
+    await assert.rejects(result, { message: outcome === "stopped" ? "QISHUI_STUDIO_STOPPED" : "QISHUI_STUDIO_PAGE_CHANGED" });
+  }
+  assert.equal(transferred, 1);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("downloadClicks")), "1");
+});
+
+test("经典导出离开编辑页后拒收无关联的下载", async t => {
+  const page = await setup(t, `
+    <div role="dialog"><div data-export-stage="success">
+      <div data-testid="agent-export-result-card">等雪落</div>
+      <button onclick="location.href='/other-page'">下载作品</button>
+    </div></div>`);
+  await page.route("**/other-page", route => route.fulfill({ contentType: "text/html", body: `
+    <script>
+      setTimeout(() => {
+        const link = document.createElement('a');
+        link.download = 'unrelated.wav';
+        link.href = URL.createObjectURL(new Blob(['unrelated']));
+        link.click();
+      }, 100);
+    </script>` }));
+  const editorUrl = page.url();
+  let received = 0;
+  page.on("download", () => { received++; });
+  await assert.rejects(saveQishuiEditorExportDownload(page, "等雪落", () => {
+    if (page.url() !== editorUrl) throw Error("QISHUI_STUDIO_PAGE_CHANGED");
+  }, { transferGuard: () => {} }), /QISHUI_EXPORT_DOWNLOAD_SOURCE_UNVERIFIED/);
+  assert.equal(received, 1);
+});
 
 test("导出成功后的下载连续中断时最多下载三次同一作品", async t => {
   const page = await setup(t, `

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { recordPlanLyricPerformance } from "./plan-lyric-performance";
 import type { PlanCenterItem, PlanCenterPlan, PlanCenterRun } from "../shared/plan-center";
 import { TianyinLyricOptionsSchema, tianyinPromptLimit, tianyinWriter } from "../shared/tianyin-lyrics";
 import { tianyinLyricUpstream } from "../shared/plan-workflow-graph";
@@ -117,7 +118,7 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
 
   if (run.stopRequested || !["ready", "dispatching"].includes(next.state) &&
       !(upstreamId && ["waiting", "unknown"].includes(next.state))) return;
-  s.repo.transaction(() => {
+  const linkedUpstreamJobId = s.repo.transaction(() => {
     const attempt = existing ?? center.claim({ runId: run.id, itemId: item.id, stage: "lyric_write" });
     if (!("id" in attempt) || typeof attempt.id !== "string" ||
         !(attempt.state === "dispatching" || upstreamId && ["waiting", "unknown"].includes(attempt.state))) return;
@@ -130,12 +131,12 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
       let prompt = source?.kind === "engine" ? enginePrompt(s.repo, run.snapshot) : options.prompt;
       if (tianyinNeedsUpstream(run.snapshot.workflow)) {
         if (!upstreamId) {
-          s.repo.transaction(() => {
+          return s.repo.transaction(() => {
             const upstream = startUpstream(attemptId);
             center.record({ attemptId, status: "waiting", reason: "TIANYIN_WAITING_UPSTREAM",
               result: { ...existing?.result, tianyinUpstreamJobId: upstream.id } });
+            return upstream.id;
           });
-          return;
         }
         if (s.repo.maybe("lyricJobs", upstreamId)?.planAttemptId !== attemptId)
           throw Error("WORKFLOW_LYRICS_EVIDENCE_REQUIRED");
@@ -163,6 +164,7 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
         }
       }
       const writer = tianyinWriter(options.writer);
+      recordPlanLyricPerformance(s, run, "lyric.tianyin-local-start");
       const job = jobs.start({
         requestId: randomUUID(), accountId: options.accountId, writer: writer.name, prompt: boundedPrompt(prompt),
         title: songTitle(run.snapshot, item), alternateTitle: songTitle(run.snapshot, item, "B"),
@@ -179,4 +181,5 @@ export function tickTianyinPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanC
       else center.record(failure);
     }
   });
+  if (linkedUpstreamJobId) recordPlanLyricPerformance(s, run, "lyric.job-linked", linkedUpstreamJobId);
 }

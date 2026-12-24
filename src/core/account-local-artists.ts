@@ -5,6 +5,7 @@ import {
 } from "../shared/local-artist";
 import type { ArtistDefaults } from "../shared/schemas";
 import type { Repository, Row } from "./database";
+import { assertLyricStyleSource } from "./lyric-styles";
 
 const importMarker = "account-local-artists:imported-v1";
 
@@ -55,6 +56,7 @@ type SaveLocalArtist = {
   profile: ArtistProfile;
   secondSinger?: SecondSinger | null;
   promptTemplateId: string | null;
+  lyricStyleId?: string | null;
 };
 
 function saveArtist(repo: Repository, artist: Row) {
@@ -74,6 +76,8 @@ export function saveAccountLocalArtist(repo: Repository, input: SaveLocalArtist)
       repo.get("accounts", accountId);
     }
     if (promptTemplateId && !repo.maybe("promptTemplates", promptTemplateId)) throw Error("ARTIST_PROMPT_NOT_FOUND");
+    const lyricStyleId = input.lyricStyleId === undefined && !promptTemplateId ? previous?.lyricStyleId : input.lyricStyleId;
+    assertLyricStyleSource(repo, { promptTemplateId, lyricStyleId });
     const singerChanged = !previous || previous.profile.singer !== profile.singer;
     const { secondSinger: oldSinger, ...current } = previous ?? {};
     const secondSinger = secondSingerSchema.nullish().parse(input.secondSinger === undefined ? oldSinger : input.secondSinger);
@@ -93,6 +97,7 @@ export function saveAccountLocalArtist(repo: Repository, input: SaveLocalArtist)
       profile,
       ...(secondSinger ? { secondSinger } : {}),
       promptTemplateId,
+      ...(lyricStyleId !== undefined ? { lyricStyleId } : promptTemplateId && current.lyricStyleId ? { lyricStyleId: null } : {}),
     });
   });
 }
@@ -141,6 +146,7 @@ export function copyAccountLocalArtist(repo: Repository, { id, expected, account
     return saveArtist(repo, {
       id: requestId, revision: 1, accountId, name, copiedFrom: id, copiedFromRevision: expected,
       defaults: source.defaults, profile: source.profile, promptTemplateId: source.promptTemplateId,
+      ...(source.lyricStyleId ? { lyricStyleId: source.lyricStyleId } : {}),
       ...(source.musicType ? { musicType: source.musicType } : {}),
       ...(source.songAttribute ? { songAttribute: source.songAttribute } : {}),
       ...(source.originalSinger ? { originalSinger: source.originalSinger } : {}),

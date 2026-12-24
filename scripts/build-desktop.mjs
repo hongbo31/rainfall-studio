@@ -37,6 +37,12 @@ if (updateFeedUrl) {
   if (!parsed.pathname.endsWith("/")) parsed.pathname += "/";
 }
 await fs.mkdir(output, { recursive: true });
+const cacheRetention = path.join(output, "build-cache-retention");
+await fs.mkdir(cacheRetention, { recursive: true });
+for (const name of ["Build-CacheRetention.ps1", "Build-ArtifactRetention.ps1", "Build-OutputRetention.ps1",
+  "Build-QaArtifactRetention.ps1", "Browser-ArtifactRetention.ps1"]) {
+  await fs.copyFile(path.join(projectRoot, "scripts", name), path.join(cacheRetention, name));
+}
 for (const [name, source] of Object.entries({
   "dot-rename-exclusive.ps1": "src/core/inbox/dot-rename-exclusive.ps1",
   "dot-volume-facts.ps1": "src/core/inbox/dot-volume-facts.ps1",
@@ -48,7 +54,7 @@ for (const [name, source] of Object.entries({
   await fs.copyFile(path.join(projectRoot, source), path.join(output, name));
 }
 for (const [name, entry] of Object.entries({
-  main: "src/main/bootstrap.ts",
+  main: "src/main/desktop-entry.ts",
   preload: "src/preload/index.ts",
   core: "src/core/index.ts",
   'dot-inbox-host': "src/core/inbox/headless-host.ts",

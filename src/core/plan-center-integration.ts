@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import {z} from 'zod';
 import type {Studio} from './studio';
-import {defaultPlanCenterListPreferences,PlanCenterListPreferencesSchema,PlanCenterListPreferencesPatchSchema} from '../shared/plan-center';
+import {defaultPlanCenterListPreferences,PlanCenterListPreferencesSchema,PlanCenterListPreferencesPatchSchema,type PlanDashboardPageWithPreferences} from '../shared/plan-center';
+import { publicationPlatformOptions } from '../shared/platform-directory';
 import {PlanCenterService} from './plan-center';
 import {CenterStore} from './plan-center/storage';
 import {preparePlanCoverWork,assertPlanCoverWork} from './plan-cover-work';
@@ -206,6 +207,15 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
   case 'planCenter.dashboard':{
    const input=PlanDashboardRequestSchema.parse(raw);
    const store=new CenterStore(s.repo),recordPhase=(label:string,startedAt:number)=>s.recordCorePerformancePhase?.(`planCenter.dashboard.${label}`,startedAt);
+   if ('useSavedPreferences' in input) {
+    const revisionToken=s.snapshotRevision('plan');
+    const saved=readPlanListPreferences(s);
+    const selected=input.preferences?.platform === undefined ? saved.platform : input.preferences.platform;
+    const platform=publicationPlatformOptions().find(option=>option.id===selected)?.id;
+    const pageSize=input.preferences?.pageSize??saved.pageSize;
+    const page=readPlanDashboardPage(store,input.page,input.query,recordPhase,{platform,pageSize});
+    return {...page,preferences:{platform:platform??null,pageSize},revisionToken} satisfies PlanDashboardPageWithPreferences;
+   }
    return 'page' in input
     ?readPlanDashboardPage(store,input.page,input.query,recordPhase,input)
     :readPlanDashboard(store,recordPhase);

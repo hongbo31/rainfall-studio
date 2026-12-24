@@ -6,9 +6,11 @@ import { planPuleSunoRows, sunoCreationTime, type PlanPuleSunoRows } from "../sh
 import { puleDownloadRetryLimit, textareaValue, type PuleVersion } from "../shared/pule-browser";
 import type { PulePageHooks, PulePageInput } from "./pule-browser-page";
 import { browserConnectionFailure, navigatePlatformPage } from "./browser-navigation";
+import { clickBrowserControl } from "./browser-control";
 import type { SunoWavDiagnostic } from "../shared/automation-browser";
 import { sizeOpenedBrowserPage } from "./browser-window";
 import { traceBrowserOperation } from "./browser-step-log";
+import { recoverPlatformLogin } from "./platform-login-recovery";
 
 // WAV preparation can remain pending on the provider after generation has completed.
 // Keep it separate from generation time and allow callers to override it per execution.
@@ -594,7 +596,9 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     await guard();
     await dismissActivityVoucher();
     await traceBrowserOperation("click", target, target, control,
-      () => visible(locator).click({ timeout: control }));
+      () => clickBrowserControl(page, visible(locator), {
+        timeout: control, guard, searchWithin: page.locator("main:visible"),
+      }));
   };
   const login = visible(page.getByRole("button", { name: "登录", exact: true }));
   const loginPrompt = visible(page.getByText("登录解锁更多玩法", { exact: true }));
@@ -605,7 +609,18 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       });
       await guard();
     }
-    if (await loginPrompt.count() || await login.count()) throw Error("SUNO_CN_LOGIN_REQUIRED");
+    if (await loginPrompt.count() || await login.count()) {
+      if (!restoring && !downloadState.resumeRows) throw Error("SUNO_CN_LOGIN_REQUIRED");
+      await recoverPlatformLogin(page, {
+        code: "SUNO_CN_LOGIN_REQUIRED", guard: hooks.guard, returnUrl: create.href, loginUrl: create.href,
+        waiting: () => hooks.step("login"),
+        authenticated: async candidate => !await visible(candidate.getByRole("button", { name: "登录", exact: true })).count() &&
+          !await visible(candidate.getByText("登录解锁更多玩法", { exact: true })).count() &&
+          await visible(candidate.locator(".c-suno")).first().isVisible() &&
+          await visible(candidate.locator(listSelector)).first().isVisible(),
+      });
+      if (!restoring) throw new ReopenSunoDownloadPage();
+    }
   };
   await hooks.guard();
   await hooks.step("opening");
@@ -837,7 +852,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         }
         try {
           await traceBrowserOperation("wait", "generation-submit-ready", "generate-song-button", control,
-            () => submit.click({ trial: true, timeout: control }));
+            () => clickBrowserControl(page, submit, { trial: true, timeout: control, guard, searchWithin: form }));
         } catch (error) {
           await guard();
           await signedIn();
@@ -993,7 +1008,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
         const more = await moreControl(row);
         if (!more) return false;
         try { await traceBrowserOperation("click", "close-song-menu", "song-more-button", timeout(),
-          () => more.click({ timeout: timeout() })); }
+          () => clickBrowserControl(page, more, { timeout: timeout(), guard })); }
         catch { await guard(); return false; }
         finally { await more.dispose(); }
         return !(await moreMenuOpen(row));
@@ -1024,12 +1039,12 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
           // trigger closes it and leaves the WAV action unavailable.
           if (!await moreMenuOpen(row)) {
             await traceBrowserOperation("click", "open-song-menu", "song-more-button", timeout(),
-              () => more.click({ timeout: timeout() }));
+              () => clickBrowserControl(page, more, { timeout: timeout(), guard }));
           }
           if (await dismissActivityVoucher() && !await moreMenuOpen(row)) {
             await assertSong(row, expected);
             await traceBrowserOperation("click", "open-song-menu", "song-more-button", timeout(),
-              () => more.click({ timeout: timeout() }));
+              () => clickBrowserControl(page, more, { timeout: timeout(), guard }));
           }
           const popupId = await more.evaluate(node => node.closest("[aria-controls]")?.getAttribute("aria-controls"));
           const popup = popupId && /^[\w:-]+$/u.test(popupId) ? visible(page.locator(`[id="${popupId}"]`)) : undefined;

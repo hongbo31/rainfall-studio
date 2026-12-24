@@ -62,10 +62,11 @@ test("Plan Center filters by platform and name, pages results and restores the s
   rows[0].active = { id: "older-run", state: "waiting", source: "manual", createdAt: "2026-12-05T15:00:00Z" };
   const requests = [];
   let preferences = { platform: null, pageSize: 50 };
+  let revision = "fixture-revision-1";
   let holdNextSave;
   async function call(method, input = {}) {
     requests.push({ method, input });
-    if (method === "planCenter.listPreferences") return preferences;
+    if (method === "snapshot.revision") return revision;
     if (method === "planCenter.saveListPreferences") {
       const hold = holdNextSave;
       holdNextSave = undefined;
@@ -74,12 +75,16 @@ test("Plan Center filters by platform and name, pages results and restores the s
       return preferences;
     }
     if (method === "planCenter.dashboard") {
-      const { pageSize = 50, query, platform } = input;
+      assert.equal(input.useSavedPreferences, true);
+      const effective = { ...preferences, ...input.preferences };
+      const { pageSize, platform } = effective;
+      const { query } = input;
       const matches = rows.filter(({ plan }) =>
         (!platform || plan.workflow.platform === platform) && plan.title.includes(query));
       const page = Math.min(input.page, Math.max(1, Math.ceil(matches.length / pageSize)));
       const offset = (page - 1) * pageSize;
-      return { rows: matches.slice(offset, offset + pageSize), total: matches.length, page, pageSize };
+      return { rows: matches.slice(offset, offset + pageSize), total: matches.length, page, pageSize,
+        preferences: effective, revisionToken: revision };
     }
     throw Error("UNEXPECTED_METHOD:" + method);
   }
@@ -102,6 +107,12 @@ test("Plan Center filters by platform and name, pages results and restores the s
   const latestDashboard = () => requests.findLast(request => request.method === "planCenter.dashboard")?.input;
   const view = await openPlanCenter();
   await expect(view.names).toHaveCount(50);
+  assert.deepEqual(requests.map(request => request.method), ["planCenter.dashboard"]);
+  assert.ok(!requests.some(request => request.method === "planCenter.listPreferences"));
+  await expect.poll(() => requests.some(request => request.method === "snapshot.revision")).toBe(true);
+  assert.equal(requests.filter(request => request.method === "planCenter.dashboard").length, 1);
+  revision = "fixture-revision-2";
+  await expect.poll(() => requests.filter(request => request.method === "planCenter.dashboard").length).toBe(2);
   const table = view.page.getByRole("table", { name: "计划列表" });
   await expect(table.getByRole("columnheader")).toHaveText(["名称", "画布流程", "创建时间", "最新执行时间", "执行结果", "操作"]);
   const recent = table.getByRole("row").filter({ has: view.page.getByRole("rowheader", { name: "秋风咪咕1", exact: true }) });
@@ -138,7 +149,7 @@ test("Plan Center filters by platform and name, pages results and restores the s
   for (const size of ["10", "50", "100", "500"]) {
     await expect(view.size.locator(`option[value="${size}"]`)).toHaveCount(1);
   }
-  await expect.poll(latestDashboard).toEqual({ page: 1, query: "", pageSize: 50 });
+  await expect.poll(latestDashboard).toEqual({ page: 1, query: "", useSavedPreferences: true });
 
   await view.size.selectOption("10");
   await expect(view.names).toHaveCount(10);
@@ -155,19 +166,19 @@ test("Plan Center filters by platform and name, pages results and restores the s
   await expect(view.names.first()).toHaveText("夜雨番茄1");
   const single = table.getByRole("row").filter({ has: view.page.getByRole("rowheader", { name: "夜雨番茄1", exact: true }) });
   await expect(single.getByRole("cell").first()).toHaveText("番茄音乐");
-  await expect.poll(latestDashboard).toEqual({ page: 1, query: "", platform: "fanqie", pageSize: 10 });
+  await expect.poll(latestDashboard).toEqual({ page: 1, query: "", useSavedPreferences: true, preferences: { platform: "fanqie", pageSize: 10 } });
   await next.click();
   await expect(view.names.first()).toHaveText("夜雨番茄11");
   await view.search.fill("秋风");
   await expect(view.names).toHaveText(["秋风番茄1", "秋风番茄2", "秋风番茄3", "秋风番茄4"]);
-  await expect.poll(latestDashboard).toEqual({ page: 1, query: "秋风", platform: "fanqie", pageSize: 10 });
+  await expect.poll(latestDashboard).toEqual({ page: 1, query: "秋风", useSavedPreferences: true, preferences: { platform: "fanqie", pageSize: 10 } });
 
   await view.search.fill("");
   await next.click();
   await expect(view.names.first()).toHaveText("夜雨番茄11");
   await view.size.selectOption("100");
   await expect(view.names).toHaveCount(16);
-  await expect.poll(latestDashboard).toEqual({ page: 1, query: "", platform: "fanqie", pageSize: 100 });
+  await expect.poll(latestDashboard).toEqual({ page: 1, query: "", useSavedPreferences: true, preferences: { platform: "fanqie", pageSize: 100 } });
   await expect.poll(() => preferences).toEqual({ platform: "fanqie", pageSize: 100 });
   await view.page.close();
 
@@ -178,11 +189,11 @@ test("Plan Center filters by platform and name, pages results and restores the s
   await expect(reopened.platform).toHaveValue("fanqie");
   await expect(reopened.size).toHaveValue("100");
   const firstReopenedDashboard = requests.slice(initialReads).find(request => request.method === "planCenter.dashboard");
-  expect(firstReopenedDashboard?.input).toEqual({ page: 1, query: "", platform: "fanqie", pageSize: 100 });
+  expect(firstReopenedDashboard?.input).toEqual({ page: 1, query: "", useSavedPreferences: true });
 
   await reopened.platform.selectOption({ label: "全部平台" });
   await expect(reopened.names).toHaveCount(rows.length);
-  await expect.poll(latestDashboard).toEqual({ page: 1, query: "", pageSize: 100 });
+  await expect.poll(latestDashboard).toEqual({ page: 1, query: "", useSavedPreferences: true, preferences: { platform: null } });
   await expect.poll(() => preferences).toEqual({ platform: null, pageSize: 100 });
 
   let resumeSave;
@@ -192,7 +203,7 @@ test("Plan Center filters by platform and name, pages results and restores the s
     await reopened.platform.selectOption("migu");
     await reopened.size.selectOption("500");
     await expect(reopened.names).toHaveCount(55);
-    await expect.poll(latestDashboard).toEqual({ page: 1, query: "", platform: "migu", pageSize: 500 });
+    await expect.poll(latestDashboard).toEqual({ page: 1, query: "", useSavedPreferences: true, preferences: { platform: "migu", pageSize: 500 } });
     expect(preferences).toEqual({ platform: null, pageSize: 100 });
 
     await reopened.page.evaluate(() => window.showFixturePlanCenter(false));
@@ -207,5 +218,5 @@ test("Plan Center filters by platform and name, pages results and restores the s
   await expect(reopened.size).toHaveValue("500");
   await expect(reopened.names).toHaveCount(55);
   const firstResumedDashboard = requests.slice(resumedReads).find(request => request.method === "planCenter.dashboard");
-  expect(firstResumedDashboard?.input).toEqual({ page: 1, query: "", platform: "migu", pageSize: 500 });
+  expect(firstResumedDashboard?.input).toEqual({ page: 1, query: "", useSavedPreferences: true });
 });

@@ -68,7 +68,7 @@ import {executePlanMaterialFileAction,isPlanMaterialFileAction} from './plan-cen
 import {selectWorkAsset} from './work-asset-selection';
 import {importManagedFile,isManagedImportRole} from './managed-asset-import';
 import {createMediaAssetLookup} from './media-asset-lookup';
-import {cleanupLocalSongAudio} from './local-audio-retention';
+import {cleanupLocalSongAudioInSlices} from './local-audio-retention';
 import {isLyricFileMethod} from './lyrics';
 import {executeTmeAiSubmission,executeTmeSubmissionFileAction,inspectTmeAiSubmissionWorkAsync,isTmeSubmissionFileAction} from './tme-ai-submission-integration';
 import {createAccountIdentityBridge} from './account-identity-channel';
@@ -251,6 +251,9 @@ if (!startFanqieDownloadWorker() && port) {
   process.once('exit',()=>{clearInterval(coreHealthTimer);coreEventLoopDelay.disable();});
   const identityBridge=createAccountIdentityBridge(port,{invalidated:()=>studio.accountIdentityService().invalidateSessions()});
   let pendingWorkspaceRestore: Promise<void> | undefined;
+  let updatePreparedUntil = 0;
+  let inFlightRequests = 0;
+  const updatePrepared = () => performance.now() < updatePreparedUntil;
   let workspaceRestoreEpoch = 0;
   const queue = createCoreRequestQueue(timing => {
     studio.recordCorePerformance(timing);
@@ -258,7 +261,7 @@ if (!startFanqieDownloadWorker() && port) {
   const notifyPlanOutcomePending = createPublicationTaskPlanOutcomeWake(
     advance => queue.enqueue(advance, "publicationTasks.planOutcome"),
     repo => {
-      if (!pendingWorkspaceRestore) advancePublicationTasksForPlanOutcomes(studio, repo);
+      if (!pendingWorkspaceRestore && !updatePrepared()) advancePublicationTasksForPlanOutcomes(studio, repo);
     },
     () => studio.recordCorePerformance({kind:"tick-error", label:"PUBLICATION_TASK_OUTCOME_WAKE_FAILED", durationMs:0}),
   );
@@ -291,6 +294,7 @@ if (!startFanqieDownloadWorker() && port) {
   let configuredExportAbort = new AbortController();
   const pendingConfiguredExports = new Set<Promise<void>>();
   const backupDatabaseTransfers = new Set<ReturnType<Studio["db"]["backup"]>>();
+  let localAudioSweepRunning = false;
   const publicationCheckpoint = <T>(step: () => T) => queue.enqueue(step, 'publication.preparationCheckpoint');
   const fanqieVerificationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
   const unifiedVerificationQueue = createCoreRequestQueue(timing => studio.recordCorePerformance(timing));
@@ -348,6 +352,28 @@ if (!startFanqieDownloadWorker() && port) {
   recoverCoverImages(studio);
   const execute = async (method: string, input: any, configuredExportSignal?: AbortSignal,
     backupTarget?: ReturnType<typeof captureBackupDestination>) => {
+    if (method === 'internal.update.resume') {
+      updatePreparedUntil = 0;
+      return true;
+    }
+    if (method === 'internal.update.prepare') {
+      if (studio.closing || inFlightRequests > 1 || networkPending.size ||
+          pendingWorkspaceRestore || pendingManagedImports.size || pendingConfiguredExports.size ||
+          pendingInboxScan || pendingCoverInboxScan || backupDatabaseTransfers.size) return false;
+      const repo = studio.repo;
+      if (repo.activePlanCenterRuns().some(row => row.value.state !== 'blocked') ||
+          repo.activePublicationTaskRuns().some(row => row.value.state !== 'action_required') ||
+          repo.lyricWritingJobsByState('dispatching').length || repo.lyricWritingJobsByState('ready').length ||
+          repo.unitsNeedingRecovery().length ||
+          repo.productionFlowRunnableRuns().some(row => row.value.state === 'waiting') ||
+          repo.operationsByKindStates('music', ['dispatching', 'accepted', 'polling']).length ||
+          ['production_flow', 'live_text', 'tme_ai_prepare', 'tme_ai_submission']
+            .some(kind => repo.operationsByKind(kind, 'dispatching').length)) return false;
+      // Main commits to shutdown immediately or releases the reservation. Its absence cannot pause Core indefinitely.
+      updatePreparedUntil = performance.now() + 30_000;
+      return true;
+    }
+    if (updatePrepared() && method !== 'internal.close') throw Error('WORKSPACE_CHANGED');
     if (method === 'planCenter.exportDotRequests') {
       z.strictObject({}).parse(input);
       const repo = studio.repo;
@@ -561,9 +587,15 @@ if (!startFanqieDownloadWorker() && port) {
       };
     }
     if (method === "internal.localAudio.retention") {
-      if (pendingWorkspaceRestore || pendingManagedImports.size || pendingConfiguredExports.size)
-        return { deferred: true };
-      return cleanupLocalSongAudio(studio);
+      if (localAudioSweepRunning) return { alreadyRunning: true };
+      const repo = studio.repo, restoreEpoch = workspaceRestoreEpoch;
+      const canContinue = () => studio.repo === repo && workspaceRestoreEpoch === restoreEpoch &&
+        !studio.closing && !restoreAbort.signal.aborted && !pendingWorkspaceRestore && !updatePrepared() &&
+        !pendingManagedImports.size && !pendingConfiguredExports.size;
+      const checkpoint = <T>(step: () => T) => queue.enqueue(step, "localAudio.retentionCheckpoint");
+      localAudioSweepRunning = true;
+      try { return await cleanupLocalSongAudioInSlices(studio, checkpoint, canContinue); }
+      finally { localAudioSweepRunning = false; }
     }
     if (method === "internal.close") {
       fanqieScanner.close();
@@ -622,7 +654,7 @@ if (!startFanqieDownloadWorker() && port) {
     }
     if (method === "internal.qishui.studio.archiveExport") {
       if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
-      return archiveQishuiStudioExport(studio.repo, input);
+      return archiveQishuiStudioExport(studio.repo, input, studio.root);
     }
     if (method === 'internal.qishui.work') return resolveQishuiWork(studio,input);
     if (method === "internal.qishui.studio.releaseFailures" || method === "internal.qishui.studio.releaseFailure") {
@@ -808,8 +840,10 @@ if (!startFanqieDownloadWorker() && port) {
     }
     const traceId=typeof data?.traceId==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(data.traceId)?data.traceId:undefined;
     if(data?.kind==='account-identity-result'||data?.kind==='account-identity-invalidated'){identityBridge.accept(data);return;}
-    if(['directoryTasks.pause','directoryTasks.stop','directoryTasks.save','internal.directoryTasks.configureDirectory','internal.pauseAutomation','internal.close'].includes(data.method))studio.directoryTasks().interrupt();
     if(data.kind==='music-provider-result'){const p=networkPending.get(data.id);if(p){clearTimeout(p.timer);networkPending.delete(data.id);if(data.ok)p.resolve(data.value);else p.reject(Error(receivedMusicErrors.has(data.error?.code)?data.error.code:'PROVIDER_OPERATION_FAILED'))}return;}
+    if (updatePrepared() && !['internal.update.prepare', 'internal.update.resume', 'internal.close'].includes(data.method))
+      return postQueueError(Error('WORKSPACE_CHANGED'));
+    if(['directoryTasks.pause','directoryTasks.stop','directoryTasks.save','internal.directoryTasks.configureDirectory','internal.pauseAutomation','internal.close'].includes(data.method))studio.directoryTasks().interrupt();
     if(['inbox.pause','inbox.bridge.pause','internal.inboxBridge.configure'].includes(data.method)){
       try{studio.inboxController().interruptRequest(data.method,data.input)}catch{/* Serialized execution returns the validation error. */}
     }
@@ -827,6 +861,7 @@ if (!startFanqieDownloadWorker() && port) {
     const mediaScope = data.method === 'internal.locate' ? mediaLookup.scope() : undefined;
     const verificationRepo = scopedFileAction || managedImport || mediaScope || backgroundExport ? studio.repo : undefined;
     const respond = async (initializeReadLane = false) => {
+      inFlightRequests++;
       try {
         const value = await studio.withPerformanceTrace(traceId,'request',async()=>{
           if (verificationRepo && (studio.closing || studio.repo !== verificationRepo || mediaScope?.aborted || configuredExportSignal?.aborted))
@@ -887,6 +922,8 @@ if (!startFanqieDownloadWorker() && port) {
             },
           },
         });
+      } finally {
+        inFlightRequests--;
       }
     };
     if (data.method === 'planCenter.runDetail') {
@@ -941,7 +978,7 @@ if (!startFanqieDownloadWorker() && port) {
       // Preserve FIFO for publication preparations while releasing the Core
       // writer during each file operation.
       void publicationArchiveQueue.enqueue(() => respond(), data.method, traceId).catch(() => undefined);
-    } else if (data.method === 'internal.fanqie.downloads' || data.method === 'internal.fanqie.workIds.list') {
+    } else if (data.method === 'internal.localAudio.retention' || data.method === 'internal.fanqie.downloads' || data.method === 'internal.fanqie.workIds.list') {
       // Asynchronous filesystem reads leave the dashboard and scheduler queues free.
       const startedAt = performance.now();
       void respond().finally(() => studio.recordCorePerformance({
@@ -973,7 +1010,7 @@ if (!startFanqieDownloadWorker() && port) {
     }
   });
   setInterval(() => {
-    void queue.tick(() => studio.withPerformanceTrace(undefined,'tick',()=>studio.closing || pendingWorkspaceRestore ||
+    void queue.tick(() => studio.withPerformanceTrace(undefined,'tick',()=>studio.closing || updatePrepared() || pendingWorkspaceRestore ||
       (membershipGated && membershipAccessUntil <= performance.now()) ? undefined :
       studio.tick(step => queue.enqueue(step, 'planCenter.archiveCheckpoint'), startCoverInboxScan, startInboxScan)), 'studio.tick').catch((error:any) => {
       const code=typeof error?.code==='string'&&/^[A-Z0-9_]+$/.test(error.code)?error.code:

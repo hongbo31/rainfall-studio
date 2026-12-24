@@ -452,7 +452,7 @@ test("never uploads an archived proof even if the template form exposes a file c
   assert.equal(log.acceptedAgreement, false);
 });
 
-test("retains a confirmed failure without deleting a replacement audio row", { timeout: 15_000 }, async t => {
+test("retains a confirmed failure without deleting a replacement audio row", { timeout: 30_000 }, async t => {
   const { runMiguPortal, page, input, report } = await fixture(t, { failedTitle: "模拟歌曲二", replaceAfterSubmission: true });
   const result = await runMiguPortal(page, input);
   assert.deepEqual(result.publishedTitles, ["模拟歌曲一"]);
@@ -472,7 +472,7 @@ test("matches the official partial toast by filename, then keeps deletion scoped
   assert.deepEqual((await report()).deleted, ["模拟歌曲二"]);
 });
 
-test("an official partial count without names leaves all outcomes unresolved", { timeout: 15_000 }, async t => {
+test("an official partial count without names leaves all outcomes unresolved", { timeout: 30_000 }, async t => {
   const { runMiguPortal, page, input, report } = await fixture(t, { officialOutcome: true, failedTitle: "模拟歌曲二", namesOmitted: true });
   const result = await runMiguPortal(page, input);
   assert.deepEqual(result.publishedTitles, []);

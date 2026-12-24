@@ -17,6 +17,7 @@ import {
   Menu,
   crashReporter,
   autoUpdater,
+  powerMonitor,
 } from "electron";
 import path from "node:path";
 import fs from "node:fs";
@@ -86,6 +87,8 @@ import {createUnifiedPublishBroker,createTmeAiTransportProvider} from './tme/uni
 import {externalReceiptBarrier,persistExternalReceiptBarrier,persistExternalReceiptStop} from './tme/external-receipt-barrier';
 import {installNativeDiagnostics} from './native-diagnostics';
 import {createAppUpdater} from './app-updater';
+import {canRelaunchUpdateInBackground, showDesktopWindowOnStartup, updateRelaunchArguments} from './app-update-relaunch';
+import {consumeLegacyUpdate} from './legacy-update-relaunch';
 import {createElectronDeltaFetcher, prepareAppUpdateDelta, watchNativeAppUpdate} from './app-update-delta';
 import type {AppUpdateStatus} from '../shared/app-update';
 import {cleanupExpiredDiagnostics} from './diagnostic-retention';
@@ -93,6 +96,7 @@ import { createAutomationBrowserSettings } from './automation-browser-settings';
 import { automationScreenshotFile, captureAutomationFailure, listAutomationFailures, readAutomationFailureHistory } from './automation-diagnostics';
 import { browserStepQuery, markBrowserStage, readBrowserStepLogs, recordBrowserStep, traceBrowserOperation, withBrowserStepLog } from './browser-step-log';
 import {cleanupExpiredCrashReports} from './runtime-artifact-retention';
+import {scheduleBuildCacheRetention} from './build-cache-retention';
 import {sweepPreparedRetention} from './fanqie/prepared-retention';
 import {schedulePreparedRetention} from './fanqie/prepared-retention-schedule';
 import {PerformanceTelemetry} from './performance-telemetry';
@@ -113,7 +117,7 @@ import {QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptS
 import {PlanWorkflowQishuiSubmittedSchema,type PlanWorkflowQishuiJob} from '../shared/plan-workflow-publication';
 import {QishuiFlow} from './qishui-flow';
 import { QishuiStudio, type OpenQishuiStudioRelease, type QishuiPlanExecution } from "./qishui-studio";
-import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiStudioSchemas, resolveQishuiPlanStyle,
+import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiAiExportResume, qishuiAiExportReview, qishuiStudioSchemas, resolveQishuiPlanStyle,
   type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 import type { PlanCenterRun } from "../shared/plan-center";
 import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
@@ -215,6 +219,12 @@ let restoringWorkspace=false;
 let browserStudio: ReturnType<typeof startBrowserStudio> | undefined;
 let appUpdater: ReturnType<typeof createAppUpdater> | undefined;
 let liveManagerForUpdate: TmeLiveManager | undefined;
+let tmeWorkInProgress = () => false;
+let mainOperationsInProgress = 0;
+function trackMainOperation<T>(run: () => T | Promise<T>): Promise<T> {
+  mainOperationsInProgress++;
+  return Promise.resolve().then(run).finally(() => { mainOperationsInProgress--; });
+}
 const browserCaller = Symbol("authenticated browser session");
 type Invocation = Electron.IpcMainInvokeEvent | typeof browserCaller;
 type Handler = (event: Invocation, ...args: any[]) => Promise<RpcResult> | RpcResult;
@@ -263,8 +273,15 @@ function registerHandler(channel: string, handler: Handler) {
       return invoke(event, ...args);
     });
   };
-  if (isBridgeChannel(channel)) browserHandlers.set(channel, tracedHandler);
-  ipcMain.handle(channel, tracedHandler);
+  const guardedHandler: Handler = (event, ...args) => {
+    if (channel === "rainfall:performance-telemetry" ||
+        channel === "rainfall:call" && typeof args[0] === "string" && args[0].startsWith("appUpdate."))
+      return tracedHandler(event, ...args);
+    if (closing) return { ok: false, error: { code: "WORKSPACE_UNAVAILABLE", message: "工作区暂不可用。" } };
+    return trackMainOperation(() => tracedHandler(event, ...args));
+  };
+  if (isBridgeChannel(channel)) browserHandlers.set(channel, guardedHandler);
+  ipcMain.handle(channel, guardedHandler);
 }
 
 async function browserDispatch(channel: BridgeChannel, args: unknown[]): Promise<RpcResult> {
@@ -305,7 +322,6 @@ if(offlineAcceptance){
   contents.session.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*','ws://*/*','wss://*/*']},(_details,callback)=>{offlineNetworkBlocks++;callback({cancel:true});});
  });
 }
-if (require("electron-squirrel-startup")) app.quit();
 protocol.registerSchemesAsPrivileged([
   {scheme:'material-cover',privileges:{standard:true,secure:true,supportFetchAPI:true}},
   {
@@ -439,7 +455,8 @@ const tmeAiNative=new TmeAiNativePort(path.join(__dirname,'tme-ai-uia-host.ps1')
 const tmeAiCloud=new TmeAiCloudSessionManager({enableExistingAlbum:true,available:()=>mode==='production'&&!switching&&!closing});
 const accountIdentity=createAccountIdentityBroker({session:tmeAiCloud,rpc:(method,input)=>rpc(method,input),available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
 const automationBrowsers = createAutomationBrowserSettings(root);
-const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get);
+const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get,
+  () => mode === "production" && !offlineAcceptance && !switching && !closing);
 async function checkBrowserLyricDispatch(kind: "doubaoLyrics" | "tianyinLyrics", requestId: string) {
   if (!membershipAccess.required) return;
   if (!membershipAccess.entitlementsEnabled) {
@@ -461,10 +478,21 @@ const tianyinRunner = new TianyinLyricRunner({
   rpc,
   generate: async ({ requestId, accountId, writer, prompt }) => {
     const { account, guard } = await tianyinAccountScope(accountId, true);
+    let checkedAt = 0;
+    const checkRun = async () => {
+      guard();
+      if (performance.now() < checkedAt + 500 && checkedAt) return;
+      const status = await rpc("tianyinLyrics.status", { requestId });
+      guard();
+      if (!status.ok || status.value?.state !== "running") throw Error("TIANYIN_RUN_STOPPED");
+      checkedAt = performance.now();
+    };
     return accountBrowsers.withTianyinPage(account, guard, page => writeTianyinLyrics(page, { writer, prompt }, async () => {
+      checkedAt = 0;
+      await checkRun();
       await checkBrowserLyricDispatch("tianyinLyrics", requestId);
       guard();
-    }),
+    }, checkRun),
       { closeAfterSuccess: true });
   },
 });
@@ -640,7 +668,8 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
     if (!resumed) throw Error("QISHUI_AI_ORIGINAL_RELEASE_MISSING");
     return resumed;
   }
-  if (current?.requestId === requestId) {
+  const resumeOriginalExport = plan?.resumeOriginalExport && (!current || current.state === "unknown");
+  if (current?.requestId === requestId && !resumeOriginalExport) {
     if (plan && current.state === "candidate_ready" && current.title && current.candidateId)
       return qishuiStudio.releaseCandidate(accountId, requestId, { id: current.candidateId, title: current.title },
         settings, guard, openStudio, browserMode, undefined, plan);
@@ -649,7 +678,10 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
   const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
   guard();
   if (!previous.ok) throw Error(previous.error.code);
-  if (previous.value) {
+  const resumedExport = resumeOriginalExport ? previous.value as QishuiStudioRun | null : undefined;
+  if (resumeOriginalExport && (!resumedExport?.exportCanResume || resumedExport.reason !== qishuiAiExportReview))
+    return resumedExport ?? { requestId, state: "unknown", step: "ai-export-review", reason: qishuiAiExportReview };
+  if (previous.value && !resumedExport) {
     if (plan && previous.value.state === "candidate_ready" && previous.value.title && previous.value.candidateId)
       return qishuiStudio.releaseCandidate(accountId, requestId,
         { id: previous.value.candidateId, title: previous.value.title }, settings, guard,
@@ -666,9 +698,10 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
       const archived = requireCompleteArchive ? undefined : await rpc("internal.qishui.studio.archiveExport", archiveInput);
       guard();
       if (archived && !archived.ok) throw Error(archived.error.code);
+      const audioPath = archived?.value?.audioPath;
       const staticCover = await rpc("internal.qishui.studio.saveStaticCover", {
         accountId, requestId: input.requestId, target: input.publication, variant, title,
-        ...(requireCompleteArchive ? { prepareOnly: true } : {}),
+        ...(requireCompleteArchive ? { prepareOnly: true } : { audioPath }),
       });
       guard();
       if (!staticCover.ok) throw Error(staticCover.error.code);
@@ -704,7 +737,7 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
           const base64 = cover.toString("base64");
           if (requireCompleteArchive) coverBase64 = base64;
           else {
-            const saved = await rpc("internal.qishui.studio.saveCover", { ...coverInput, base64 });
+            const saved = await rpc("internal.qishui.studio.saveCover", { ...coverInput, base64, audioPath });
             guard();
             if (!saved.ok) throw Error(saved.error?.code ?? "DOWNLOAD_WRITE_FAILED");
           }
@@ -725,7 +758,7 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
       guard();
       if (!completed.ok) throw Error(completed.error.code);
       return completed.value;
-    });
+    }, resumedExport ?? undefined);
 }
 
 async function qishuiStudioAction(method: string, raw: unknown): Promise<RpcResult> {
@@ -911,12 +944,12 @@ async function pumpQishuiPlans() {
       attemptId: string; input: QishuiStudioInput; settings: QishuiStudioSettings; resume?: QishuiStudioRun;
     }> = jobs.value;
     const advance = async (job: typeof plans[number]) => {
-      const { runId, attemptId, input, settings, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease } = job;
+      const { runId, attemptId, input, settings, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease, resumeOriginalExport } = job;
       const recordWaiting = async () => {
         guard();
         await rpc("internal.planWorkflow.qishuiStudioRecord", { runId, status: {
           ...job.resume, requestId: input.requestId, state: "running", step: "waiting-account",
-          reason: retryOriginalRelease ? qishuiAiOriginalReleaseRetry : job.resume ? "QISHUI_RELEASE_WAITING_ACCOUNT" : "QISHUI_STUDIO_WAITING_ACCOUNT",
+          reason: resumeOriginalExport ? qishuiAiExportResume : retryOriginalRelease ? qishuiAiOriginalReleaseRetry : job.resume ? "QISHUI_RELEASE_WAITING_ACCOUNT" : "QISHUI_STUDIO_WAITING_ACCOUNT",
         } });
       };
       const check = async () => {
@@ -930,7 +963,7 @@ async function pumpQishuiPlans() {
       await check();
       let status: QishuiStudioRun;
       try {
-        status = await startQishuiStudio(input, settings, guard, { runId, check, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease });
+        status = await startQishuiStudio(input, settings, guard, { runId, check, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease, resumeOriginalExport });
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
         if (reason === "QISHUI_STUDIO_BUSY") return recordWaiting();
@@ -1216,6 +1249,8 @@ async function platformSession(method:string,input:unknown){
     const opening = method === "accountSession.open";
     if (opening) {
       if (offlineAcceptance) throw Error("TIANYIN_OFFLINE");
+      if (accountBrowsers.status(accountId).loginRecoveryPending)
+        return accountBrowsers.open(account, platformAccountLoginUrl(account.provider), guard, artistId);
       await accountBrowsers.withTianyinPage(account, guard, openTianyin);
     }
     const status = await accountBrowsers.neteaseStatus(accountId);
@@ -1234,7 +1269,7 @@ async function platformSession(method:string,input:unknown){
   }
   return method.endsWith('.open')
     ?accountBrowsers.open(account,platformAccountLoginUrl(account.provider),guard,artistId)
-    :{...(account.provider==='qishui'?await accountBrowsers.qishuiStatus(accountId):await accountBrowsers.webStatus(accountId,official[account.provider])),workWindow:accountBrowsers.workWindow(account)};
+    :{...(account.provider==='qishui'||account.provider==='miaoxiang'?await accountBrowsers.qishuiStatus(accountId):await accountBrowsers.webStatus(accountId,official[account.provider])),workWindow:accountBrowsers.workWindow(account)};
 }
 async function prepareQishuiRelease(input:unknown){
   const selection=QishuiReleaseSchema.parse(input);
@@ -1378,28 +1413,23 @@ function checkScheduledMembership(task: (allowed: boolean) => void) {
 setInterval(checkScheduledMembership(allowed => {
   if (!allowed) return;
   if (!offlineAcceptance) {
-    void lyricWriting.pump().catch(() => undefined);
-    void productionFlow.pump();
-    void unifiedPublish.pump();
-    void providerText.pump().catch(() => undefined);
-    void materialWorkbench.pump().catch(() => undefined);
-    void planPuleRunner.pump().catch(() => undefined);
-    void planCoverImageRunner.pump().catch(() => undefined);
-    void planFanqiePublisher.pump().catch(() => undefined);
-    void planFanqieDirectoryPublisher.pump().catch(() => undefined);
-  }
-  void pumpQishuiPlans().catch(() => undefined);
+    void trackMainOperation(() => Promise.allSettled([
+      lyricWriting.pump(), productionFlow.pump(), unifiedPublish.pump(), providerText.pump(), materialWorkbench.pump(),
+      planPuleRunner.pump(), planCoverImageRunner.pump(), planFanqiePublisher.pump(), planFanqieDirectoryPublisher.pump(),
+      pumpQishuiPlans(),
+    ])).catch(() => undefined);
+  } else void pumpQishuiPlans().catch(() => undefined);
 }), 2000).unref();
 setInterval(checkScheduledMembership(allowed => {
-  if (allowed) void planMiguDirectoryPublisher.pump().catch(() => undefined);
+  if (allowed) void trackMainOperation(() => planMiguDirectoryPublisher.pump()).catch(() => undefined);
 }), 1000).unref();
 setInterval(checkScheduledMembership(allowed => {
   if (!allowed) return;
   doubaoRunner.wake();
   tianyinRunner.wake();
   if(offlineAcceptance)return;
-  void fanqieAccounts.pumpDownloadCleanup()
-    .then(()=>planFanqieDirectoryPublisher.recoverLegacyCleanup()).catch(()=>undefined);
+  void trackMainOperation(() => fanqieAccounts.pumpDownloadCleanup()
+    .then(() => planFanqieDirectoryPublisher.recoverLegacyCleanup())).catch(() => undefined);
 }),15_000).unref();
 const pending = new Map<
   string,
@@ -1629,13 +1659,68 @@ function trusted(event: Invocation) {
   )
     throw Error("IPC_SOURCE_REJECTED");
 }
+function desktopReadyForUpdate() {
+  const nativeWindow = window;
+  return !!nativeWindow && !nativeWindow.isDestroyed() && !closing && !switching && !restoringWorkspace &&
+    !browserStudio && !publishWorkbench && !mainOperationsInProgress && !pending.size &&
+    !puleJobs.isBusy() && !sunoCnJobs.isBusy() && !miguPublication.isBusy() && !qishuiStudio.isBusy() &&
+    !accountBrowsers.hasInteractiveWork() && !fanqieAccounts.hasActivePreparedMaterials() && !tmeWorkInProgress() &&
+    !nativeWindow.webContents.isCurrentlyAudible() &&
+    BrowserWindow.getAllWindows().every(candidate => candidate === nativeWindow || !candidate.isVisible());
+}
+
+function desktopReadyForAutomaticUpdate() {
+  const nativeWindow = window;
+  return !!nativeWindow && desktopReadyForUpdate() &&
+    canRelaunchUpdateInBackground(nativeWindow, sessionRuntime.status().backgroundEnabled) &&
+    powerMonitor.getSystemIdleTime() >= 60;
+}
+
+async function prepareWorkspaceUpdate(automatic: boolean, shouldContinue: () => boolean) {
+  const nativeWindow = window;
+  const safeToLeave = () => desktopReadyForUpdate() && (!automatic || shouldContinue());
+  if (!nativeWindow || !safeToLeave() || !nativeWindow.webContents.getURL().startsWith("app://ui/")) return false;
+  // Be conservative with local drafts while the renderer has an editor or prompt open,
+  // even if the workspace window has been minimized.
+  const hasInteractiveContent = await nativeWindow.webContents.executeJavaScript(
+    "(" + (() => {
+      const visible = (element: Element) => element.getClientRects().length > 0;
+      const editors = document.querySelectorAll(
+        "dialog[open], [role=dialog], [class*=editor-drawer], textarea:not([readonly]), [contenteditable=true]"
+      );
+      const filledInputs = document.querySelectorAll<HTMLInputElement>("form input:not([readonly])");
+      return [...editors].some(visible) ||
+        [...filledInputs].some(input => visible(input) && input.value !== "" && !["checkbox", "radio"].includes(input.type)) ||
+        [...document.querySelectorAll("video")].some(video => !!video.srcObject && !video.ended);
+    }).toString() + ")()"
+  ).catch(() => true);
+  if (hasInteractiveContent || !safeToLeave()) return false;
+  let leaving = false;
+  try {
+    const reservation = await rpc("internal.update.prepare").catch(() => undefined);
+    if (!reservation?.ok || reservation.value !== true || !safeToLeave()) return false;
+    leaving = true;
+    await shutdownWorkspaceForUpdate();
+    return true;
+  } finally {
+    if (!leaving) await rpc("internal.update.resume").catch(() => undefined);
+  }
+}
+
+function recoverWorkspaceAfterUpdateFailure() {
+  closing = false;
+  shutdownComplete = false;
+  startCore();
+  ready.catch(() => undefined);
+}
+
 async function shutdownWorkspaceForUpdate() {
   if (closing) throw Error("APP_CLOSING");
   closing = true;
   browserStudio?.close();
   publishWorkbench?.close();
   tmeAiNative.interrupt();
-  await Promise.allSettled([
+  const [coreClosed] = await Promise.allSettled([
     rpc("internal.close"),
     miguPublication.close(),
     puleJobs.close(),
@@ -1646,8 +1731,12 @@ async function shutdownWorkspaceForUpdate() {
     liveManagerForUpdate?.dispose(),
   ]);
   child?.kill();
-  await performanceTelemetry.close();
+  await performanceTelemetry.close().catch(() => undefined);
   shutdownComplete = true;
+  if (coreClosed.status !== "fulfilled" || !coreClosed.value.ok) {
+    recoverWorkspaceAfterUpdateFailure();
+    throw Error("APP_UPDATE_CORE_CLOSE_FAILED");
+  }
 }
 async function safe(fn: () => any, messages?: Record<string, string>) {
   try {
@@ -1753,6 +1842,7 @@ function handlers() {
   liveManagerForUpdate = liveManager;
   const liveScope=registerTmeLiveHandlers((name,fn)=>registerHandler(name,fn),trusted,liveManager,{mode:()=>mode,generation:()=>coreGeneration,unavailable:()=>switching||closing});
   checkLiveScope=liveScope.assertScope;
+  tmeWorkInProgress = () => tmeScope.isBusy() || liveScope.isBusy();
   interruptTme=()=>{void tmeAiCloud.disconnect().catch(()=>{});tmeScope.invalidate();liveScope.invalidate();tmeAiNative.interrupt();};
   app.on('before-quit',()=>liveManager.dispose());
   registerApiCredentialHandlers(
@@ -1774,8 +1864,8 @@ function handlers() {
         if (updater.status().state !== "downloaded") {
           return { ok: false, error: { code: "APP_UPDATE_NOT_READY", message: "新版尚未下载完成。" } };
         }
-        await shutdownWorkspaceForUpdate();
-        updater.install();
+        if (!await updater.install())
+          return { ok: false, error: { code: "APP_UPDATE_BUSY", message: "工作台仍有操作进行中，请结束操作后再更新。" } };
         return { ok: true, value: null };
       }
       if (method === "automation.stepLogs")
@@ -2234,7 +2324,7 @@ function handlers() {
           const denied = await requirePlatform(["netease_tianyin"], "platform-management", "generate");
           if (denied && !denied.ok) throw Error(denied.error.code);
           guard();
-        }));
+        }, guard));
         return { ok: true, value };
       }
       throw Error("TIANYIN_ACTION");
@@ -2317,6 +2407,8 @@ app
       return;
     }
     lease = await acquireWorkspaceLease(root);
+    const legacyUpdate = process.platform === "win32" && app.isPackaged && !browserOnly && !offlineAcceptance &&
+      consumeLegacyUpdate(process.execPath, process.argv.slice(1), root);
     if (process.platform === "win32" && app.isPackaged && !browserOnly && !offlineAcceptance &&
         mode === "production" && membershipAccess.required) {
       const handler = membershipInvitationHandler(root, app.getPath("appData"));
@@ -2328,9 +2420,16 @@ app
     startCore();
     const coreReady = ready.then(() => {
       performanceTelemetry.record('main', {kind:'main-startup',name:'core-ready',durationMs:performance.now()-coreStartedAt});
+      if (!offlineAcceptance) scheduleBuildCacheRetention(root, () => mode === "production" && !switching && !closing);
     });
     const updateExe = path.resolve(path.dirname(app.getPath("exe")), "..", "Update.exe");
     const currentVersion = app.getVersion();
+    // This is Squirrel's version-selecting launcher, outside the current version directory.
+    const installedLauncher = path.join(path.dirname(updateExe), path.basename(app.getPath("exe")));
+    const hasInstalledLauncher = () => {
+      try { return fs.statSync(installedLauncher, { throwIfNoEntry: false })?.isFile() === true; }
+      catch { return false; }
+    };
     const packagesDirectory = path.join(path.dirname(updateExe), "packages");
     const fetchUpdate = createElectronDeltaFetcher(net.request);
     appUpdater = createAppUpdater({
@@ -2339,6 +2438,26 @@ app
       feedUrl: process.env.RAINFALL_UPDATE_FEED_URL ?? "",
       squirrelInstalled: !browserOnly && process.platform === "win32" && app.isPackaged && fs.existsSync(updateExe),
       squirrelFirstRun: process.argv.includes("--squirrel-firstrun"),
+      canInstallAutomatically: () => desktopReadyForAutomaticUpdate() && hasInstalledLauncher(),
+      prepareInstall: prepareWorkspaceUpdate,
+      restartForUpdate(automatic) {
+        try {
+          if (!hasInstalledLauncher()) {
+            if (automatic) throw Error("APP_UPDATE_LAUNCHER_UNAVAILABLE");
+            process.env.RAINFALL_DATA_ROOT = root;
+            autoUpdater.quitAndInstall();
+            return;
+          }
+          const background = !!window && canRelaunchUpdateInBackground(window, sessionRuntime.status().backgroundEnabled);
+          const args = updateRelaunchArguments(root, automatic, background);
+          app.relaunch({ execPath: installedLauncher, args });
+          app.quit();
+        } catch (error) {
+          // Keep an actionable workspace if Windows could not schedule the replacement process.
+          recoverWorkspaceAfterUpdateFailure();
+          throw error;
+        }
+      },
       prepareDeltaFeed: offlineAcceptance ? undefined : (feedUrl, onDownloadProgress) => prepareAppUpdateDelta({
         feedUrl,
         currentVersion,
@@ -2390,7 +2509,15 @@ app
       const [, nativeWindow] = await Promise.all([coreReady, windowReady]);
       performanceTelemetry.record('main', {kind:'main-startup',name:'desktop-ready',durationMs:performance.now()-startupStartedAt});
       if(!offlineAcceptance){scheduleFanqiePreparedRetention();scheduleLocalAudioRetention();}
-      if (!performanceHeadless && (!process.argv.includes("--rainfall-background") || !sessionRuntime.status().backgroundEnabled)) nativeWindow.show();
+      const backgroundEnabled = sessionRuntime.status().backgroundEnabled;
+      if (legacyUpdate && !backgroundEnabled) {
+        setTrayEnabled(true);
+        nativeWindow.once("show", () => {
+          if (!sessionRuntime.status().backgroundEnabled) setTrayEnabled(false);
+        });
+      }
+      if (!performanceHeadless && !legacyUpdate && showDesktopWindowOnStartup(process.argv, backgroundEnabled))
+        nativeWindow.show();
     }
   })
   .catch((err) => {

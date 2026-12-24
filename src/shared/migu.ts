@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { lyricStyleIdSchema } from "./lyric-styles";
 import { coverResolutionSchema } from "./cover-handoff";
 import { miguLoginErrors, miguLoginSchemas, type MiguIdentityConfirmation } from "./migu-login";
 
@@ -56,7 +57,8 @@ const legacyProofPath = z.string().min(1).max(32767).nullable();
 const coverAssetId = z.uuid().nullable();
 const miguTemplateFields = miguAccount.extend({
   name: name.refine(value => value.length <= 30, "MIGU_TEMPLATE_NAME_TOO_LONG"),
-  promptTemplateId: z.uuid(),
+  promptTemplateId: z.uuid().nullable(),
+  lyricStyleId: lyricStyleIdSchema.nullish(),
   language: z.enum(miguLanguages),
   instrumental: z.boolean(),
   gender: z.enum(["male", "female"]).default("female"),
@@ -89,7 +91,8 @@ export const MiguTemplateInputSchema = miguTemplateFields.extend({
   batchLimit: MiguBatchLimitSchema.optional(),
   coverResolution: coverResolutionSchema.optional(),
   generateCover: z.boolean().optional(), coverAssetId: coverAssetId.optional(),
-}).refine(input => !!input.templateId === !!input.expectedRevision, "MIGU_TEMPLATE_REVISION_REQUIRED");
+}).refine(input => !!input.templateId === !!input.expectedRevision, "MIGU_TEMPLATE_REVISION_REQUIRED")
+  .refine(input => Boolean(input.promptTemplateId) !== Boolean(input.lyricStyleId), "MIGU_PROMPT_REQUIRED");
 export const MiguTemplateDeleteSchema = MiguPublishSelectionSchema.extend({ expectedRevision: revision });
 export const MiguPublishSourceSchema = MiguPublishSelectionSchema.extend({
   directory: z.string().max(32767).optional(), batchLimit: MiguBatchLimitSchema.optional(),

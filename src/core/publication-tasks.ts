@@ -23,8 +23,15 @@ type Ports = {
   observePlanState: (id: string) => string | undefined;
   observePlan: (id: string, includeActivities?: boolean) => { state: string; detail?: string; failure?: string; activities?: PublicationTaskActivity[] } | undefined;
   trackPlanTimelines?: boolean;
+  planLinked?: (link: PlanLinkDiagnostic) => void;
   stopPlan: (id: string) => void;
   observePublication: (dispatch: PublicationDispatch, prepareContract?: boolean) => { state: PublicationRunState; detail: string; activities?: PublicationTaskActivity[] };
+};
+
+type PlanLinkDiagnostic = {
+  taskRunId: string;
+  planRunId: string;
+  predecessor?: { planRunId: string; observedAt: string; observedSince: number };
 };
 
 type ActivityCursor = { runId: string; sources: Record<string, { fingerprint: string; at: string }> };
@@ -170,9 +177,11 @@ export class PublicationTaskService {
     return false;
   }
 
-  private summarizeTask(task: PublicationTask, selected?: { row?: Row; busy: boolean }): PublicationTaskList["tasks"][number] {
+  private summarizeTask(task: PublicationTask, selected?: { row?: Row; busy: boolean },
+    selectedRuns?: Map<string, PublicationTaskRun>): PublicationTaskList["tasks"][number] {
     const run = selected?.row?.value as PublicationTaskRun | undefined;
     if (!run) return { task };
+    selectedRuns?.set(run.id, run);
     const { snapshot, logs, ...summary } = run;
     if (selected?.busy && !publicationRunActive(summary.state)) {
       summary.state = "waiting";
@@ -185,22 +194,23 @@ export class PublicationTaskService {
     return { task, run: summary };
   }
 
-  private dashboard(tasks: PublicationTask[]): PublicationTaskList["tasks"] {
+  private dashboard(tasks: PublicationTask[], selectedRuns?: Map<string, PublicationTaskRun>): PublicationTaskList["tasks"] {
     const selected = this.repo.publicationTaskDashboardRuns(tasks.map(task => task.id));
     const runsByTask = new Map(selected.map(entry => [entry.row.value.taskId, entry]));
-    return tasks.map(task => this.summarizeTask(task, runsByTask.get(task.id)));
+    return tasks.map(task => this.summarizeTask(task, runsByTask.get(task.id), selectedRuns));
   }
   list(): PublicationTaskList["tasks"] {
     return this.repo.db.transaction(() => this.dashboard(this.definitions().filter(task => !task.deleted)))();
   }
-  listPage(input: { query: string; status: string; page: number; pageSize: number }): Omit<PublicationTaskPage, "plans"> {
+  listPage(input: { query: string; status: string; page: number; pageSize: number },
+    selectedRuns?: Map<string, PublicationTaskRun>): Omit<PublicationTaskPage, "plans" | "revisionToken"> {
     const query = input.query.trim();
     const pageSize = Math.max(1, Math.min(100, Math.floor(input.pageSize)));
     let page = Math.max(1, Math.floor(input.page));
     return this.repo.db.transaction(() => {
       if (input.status) {
         const result = this.repo.publicationTaskDashboardStatusPage(query, input.status, page, pageSize);
-        return { tasks: result.entries.map(entry => this.summarizeTask(entry.task.value as PublicationTask, entry)),
+        return { tasks: result.entries.map(entry => this.summarizeTask(entry.task.value as PublicationTask, entry, selectedRuns)),
           total: result.total, page: result.page, pageSize };
       }
       let result = this.repo.publicationTaskDefinitionPage(query, (page - 1) * pageSize, pageSize);
@@ -210,7 +220,7 @@ export class PublicationTaskService {
         result = this.repo.publicationTaskDefinitionPage(query, (page - 1) * pageSize, pageSize);
       }
       const tasks = result.rows.map(row => row.value as PublicationTask);
-      return { tasks: this.dashboard(tasks), total: result.total, page, pageSize };
+      return { tasks: this.dashboard(tasks, selectedRuns), total: result.total, page, pageSize };
     })();
   }
   dashboardTask(id: string): PublicationTaskList["tasks"][number] {
@@ -381,7 +391,7 @@ export class PublicationTaskService {
     // Start the first linked plan in the same foreground action. Later plans stay
     // sequential and are advanced by the coalesced scheduler tick after each result.
     if (publicationRunActive(started.state) && !started.dispatch) {
-      try { this.advance(started); }
+      try { this.reportPlanLinked(this.advance(started)); }
       catch (error) { this.note(started, "failed", errorDetail(error)); }
     }
     return (this.repo.maybe("settings", publicationRunKey + started.id)?.value as PublicationTaskRun | undefined) ?? started;
@@ -460,15 +470,21 @@ export class PublicationTaskService {
   private advanceActiveRuns(rows: readonly Row[]) {
     for (const row of rows) {
       const entry = row.value as PublicationTaskRun;
-      this.repo.transaction(() => {
+      const linked = this.repo.transaction(() => {
         const run = this.repo.get("settings", publicationRunKey + entry.id).value as PublicationTaskRun;
         if (!publicationRunActive(run.state)) return;
-        try { this.advance(run); }
+        try { return this.advance(run); }
         catch (error) { this.note(run, "failed", errorDetail(error)); }
       });
+      this.reportPlanLinked(linked);
     }
   }
-  private advance(run: PublicationTaskRun) {
+  private reportPlanLinked(link: PlanLinkDiagnostic | undefined) {
+    if (!link) return;
+    try { this.ports.planLinked?.(link); }
+    catch { /* Diagnostics must not change task results. */ }
+  }
+  private advance(run: PublicationTaskRun): PlanLinkDiagnostic | undefined {
     if (run.dispatch) {
       const { state, detail, activities = [] } = this.ports.observePublication(run.dispatch, run.snapshot.prepareContract);
       this.recordActivities(run, activities);
@@ -492,6 +508,10 @@ export class PublicationTaskService {
     const observed = links.map(link => ({
       link, result: this.ports.observePlan(link.id, !pending || pending.ids.has(link.id)),
     }));
+    const lastObserved = this.ports.planLinked ? observed.at(-1) : undefined;
+    const predecessor = lastObserved?.result && (lastObserved.result.failure !== undefined ||
+      ["completed", "failed", "stopped", "blocked"].includes(lastObserved.result.state))
+      ? { planRunId: lastObserved.link.id, observedAt: this.now(), observedSince: performance.now() } : undefined;
     const activities = observed.flatMap(row => row.result?.activities ?? []);
     if (pending?.ids.size) {
       // Commit the log, its deduplication cursor, and the acknowledgment together.
@@ -547,7 +567,7 @@ export class PublicationTaskService {
         return;
       }
       try {
-        this.repo.transaction(() => {
+        return this.repo.transaction(() => {
           if (run.snapshot.steps[1] && next.publishes) throw Error("PUBLICATION_PLAN_CONFIRMATION_REQUIRED");
           const includePlanPublication = run.snapshot.consent === true && !run.snapshot.steps[1];
           const occupied = run.source === "scheduled" && this.ports.scheduledPlanConflicts([nextId], run.requestId).length > 0;
@@ -572,6 +592,7 @@ export class PublicationTaskService {
           const updated = withDeferredPlanIds({ ...run, linked }, deferred);
           const nextStatus = status(linked, deferred);
           this.note(updated, nextStatus.state, nextStatus.detail);
+          return { taskRunId: run.id, planRunId: id, predecessor };
         });
       } catch (error) {
         const activeRunId = error instanceof Error

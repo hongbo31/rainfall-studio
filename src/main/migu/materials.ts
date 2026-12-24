@@ -76,11 +76,13 @@ async function directoryCandidates(directory: string, allowedFiles?: ReadonlySet
     group[kind].push(file);
     files.set(key, group);
   }
-  return [...files.values()].filter(group => group.audio.length).map(group => ({
-    ...group,
-    title: path.parse(group.audio[0]).name.trim().normalize("NFC"),
-    complete: group.audio.length === 1 && group.covers.length === 1 && group.lyrics.length === 1,
-  }));
+  return [...files].filter(([, group]) => group.audio.length).map(([key, group]) => {
+    const legacy = files.get(key + "-封面");
+    const matchedCovers = !group.covers.length && legacy && !legacy.audio.length ? legacy.covers : group.covers;
+    return { ...group, covers: matchedCovers,
+      title: path.parse(group.audio[0]).name.trim().normalize("NFC"),
+      complete: group.audio.length === 1 && matchedCovers.length === 1 && group.lyrics.length === 1 };
+  });
 }
 
 export async function scanMiguMaterials(directories: string[], guarded: ReadonlyMap<string, number>, batchLimit: number,

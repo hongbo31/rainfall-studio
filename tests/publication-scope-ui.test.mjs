@@ -85,8 +85,8 @@ test('task status filtering uses exact server totals and ignores a delayed previ
   const active=tasks.getByRole('row',{name:/已保存的发布任务/});
   await active.getByText('等待计划',{exact:true}).waitFor();
   const waiting=(await calls()).filter(input=>input.status==='waiting');
-  assert.deepEqual(waiting[0],{query:'',status:'waiting',page:1,pageSize:50});
-  assert.deepEqual((await calls()).find(input=>input.status==='failed'),{query:'',status:'failed',page:1,pageSize:50});
+  assert.deepEqual(waiting[0],{query:'',status:'waiting',page:1,pageSize:50,includePlanProgress:true});
+  assert.deepEqual((await calls()).find(input=>input.status==='failed'),{query:'',status:'failed',page:1,pageSize:50,includePlanProgress:true});
   await page.evaluate(async()=>{
    window.ui.resolveStatus();
    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -97,7 +97,7 @@ test('task status filtering uses exact server totals and ignores a delayed previ
   assert.equal(await pagination.count(),0);
   await tasks.getByRole('searchbox').fill('不存在的测试名称');
   await tasks.getByText('没有符合条件的任务',{exact:true}).waitFor();
-  assert.deepEqual((await calls()).at(-1),{query:'不存在的测试名称',status:'waiting',page:1,pageSize:50});
+  assert.deepEqual((await calls()).at(-1),{query:'不存在的测试名称',status:'waiting',page:1,pageSize:50,includePlanProgress:true});
  }
  assert.deepEqual(network,[]);
 });
@@ -141,6 +141,80 @@ test('task status history opens the active older execution selected by the task 
   await history.getByRole('button',{name:'关闭',exact:true}).click();
  }
  assert.deepEqual(network,[]);
+});
+test('expanding a task shows ten real states and fetches stages only for the opened plan',async t=>{
+ const {page,network}=await fixture(t);
+ for(const kind of ['center','center-browser']){
+  await page.evaluate(value=>{
+   window.ui.calls=[];window.ui.summaryFixture=true;delete window.ui.resolveSummaryStages;
+   window.ui.setKind(value);
+  },kind);
+  const task=page.getByRole('button',{name:'已保存的发布任务',exact:true});
+  await task.click();
+  const cards=page.getByRole('region',{name:'已保存的发布任务的关联计划',exact:true});
+  assert.equal(await cards.locator('article[data-state=completed]').count(),9);
+  assert.equal(await cards.locator('article[data-state=failed]').count(),1);
+  assert.equal(await cards.getByText('未执行',{exact:true}).count(),0);
+  const calls=()=>page.evaluate(()=>window.ui.calls);
+  assert.equal((await calls()).filter(row=>row.method==='publicationTasks.progress').length,0);
+  assert.equal((await calls()).find(row=>row.method==='publicationTasks.page')?.input.includePlanProgress,true);
+  await cards.locator('article[data-state=failed]').getByText('阶段明细',{exact:true}).click();
+  await page.waitForFunction(()=>typeof window.ui.resolveSummaryStages==='function');
+  const detailRequests=(await calls()).filter(row=>row.method==='publicationTasks.progress');
+  assert.equal(detailRequests.length,1);
+  assert.equal(detailRequests[0].input.planId,await page.evaluate(()=>window.ui.planOptions[0].id));
+  await page.evaluate(()=>window.ui.resolveSummaryStages());
+  await cards.getByText('单计划阶段记录',{exact:true}).waitFor();
+ }
+ assert.deepEqual(network,[]);
+});
+test('task center exposes the original Qishui conversation without retrying generation',async t=>{
+ for(const kind of ['center','center-browser']){
+  const {page,network}=await fixture(t);
+  await page.evaluate(value=>{window.ui.summaryFixture=true;window.ui.replyActionFailure=true;window.ui.setKind(value);},kind);
+  await page.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const card=page.locator('.publication-plan-card[data-state=failed]');
+  await card.getByText(/文案已送达 · 生成确认待处理/).waitFor();
+  await card.getByText('阶段明细',{exact:true}).click();
+  const address=card.getByRole('textbox',{name:'妙响原对话地址'});
+  await address.waitFor();
+  assert.equal(await address.inputValue(),'https://music.douyin.com/studio/agent?session_id=fixture-session');
+  assert.equal(await address.getAttribute('readonly'),'');
+  assert.equal((await page.evaluate(()=>window.ui.calls)).some(row=>row.method==='planCenter.retry'),false);
+  assert.deepEqual(network,[]);
+ }
+});
+test('task center shows the two export states and resumes the original export attempt in both views',async t=>{
+ for(const kind of ['center','center-browser']){
+  const {page,network}=await fixture(t);
+  await page.evaluate(value=>{window.ui.summaryFixture=true;window.ui.exportReview=true;window.ui.setKind(value);},kind);
+  await page.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const card=page.locator('.publication-plan-card[data-state=blocked]');
+  await card.getByText(/已生成，导出待核对/).waitFor();
+  await card.getByText('阶段明细',{exact:true}).click();
+  await card.getByText('A 版 已下载 · B 版 待导出',{exact:true}).waitFor();
+  await card.getByRole('button',{name:'从原任务补导',exact:true}).click();
+  await card.getByText('A 版 已下载 · B 版 导出回执待核对',{exact:true}).waitFor();
+  assert.equal(await card.getByRole('button',{name:'从原任务补导',exact:true}).count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(row=>row.method==='planCenter.retry')),
+   [{method:'planCenter.retry',input:{attemptId:'original-export-attempt'}}]);
+  assert.deepEqual(network,[]);
+ }
+});
+test('task center offers archive-only recovery when the source was rejected before any write',async t=>{
+ for(const kind of ['center','center-browser']){
+  const {page,network}=await fixture(t);
+  await page.evaluate(value=>{window.ui.summaryFixture=true;window.ui.exportReview=true;window.ui.archiveSourceFailure=true;window.ui.setKind(value);},kind);
+  await page.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const card=page.locator('.publication-plan-card[data-state=blocked]');
+  await card.getByText('阶段明细',{exact:true}).click();
+  await card.getByText('A 版 归档失败，可继续 · B 版 已下载',{exact:true}).waitFor();
+  await card.getByRole('button',{name:'继续归档',exact:true}).click();
+  await card.getByText('A 版 已下载 · B 版 导出回执待核对',{exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(row=>row.method==='planCenter.retry')),
+   [{method:'planCenter.retry',input:{attemptId:'original-export-attempt'}}]);
+  assert.deepEqual(network,[]);
+ }
 });
 test('task status expansion refetches progress when the selected execution changes and ignores its old response',async t=>{
  const {page,network}=await fixture(t);

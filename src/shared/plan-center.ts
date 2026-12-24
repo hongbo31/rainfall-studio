@@ -292,12 +292,20 @@ export const PlanDashboardPageRequestSchema = z.strictObject({
   pageSize: planDashboardPageSizeSchema.optional(),
 });
 export type PlanDashboardPageRequest = z.infer<typeof PlanDashboardPageRequestSchema>;
-export const PlanDashboardRequestSchema = z.union([z.strictObject({}), PlanDashboardPageRequestSchema]);
+const PlanDashboardSavedPreferencesRequestSchema = PlanDashboardPageRequestSchema.pick({ page: true, query: true }).extend({
+  useSavedPreferences: z.literal(true),
+  preferences: PlanCenterListPreferencesSchema.partial().optional(),
+});
+export const PlanDashboardRequestSchema = z.union([z.strictObject({}), PlanDashboardPageRequestSchema, PlanDashboardSavedPreferencesRequestSchema]);
 export type PlanDashboardPage = {
   rows: PlanDashboardRow[];
   page: number;
   pageSize: number;
   total: number;
+};
+export type PlanDashboardPageWithPreferences = PlanDashboardPage & {
+  preferences: PlanCenterListPreferences;
+  revisionToken: string;
 };
 export type PlanCenterHistory = {
   runs: (PlanRunSummary & { count: number; completed: number; local: boolean })[];

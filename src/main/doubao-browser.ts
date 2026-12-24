@@ -1,8 +1,10 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { Page } from "playwright-core";
+import { recoverPlatformLogin } from "./platform-login-recovery";
+import type { ElementHandle, Locator, Page } from "playwright-core";
 import type { DoubaoLyricOptions } from "../shared/doubao-lyrics";
 import { platformPageUrls } from "../shared/platform-directory";
 import { navigatePlatformPage } from "./browser-navigation";
+import { clickBrowserControl } from "./browser-control";
 import { traceBrowserOperation } from "./browser-step-log";
 
 export const doubaoOrigin = new URL(platformPageUrls.doubao_web).origin;
@@ -19,6 +21,7 @@ const failure = '[data-testid="message-error-fallback"], [data-testid="message_u
 const finished = '[data-streaming="false"], [data-status="complete"], [data-status="completed"], [data-message-status="complete"], [data-testid="message_feedback_copy_button"], [data-testid="message_action_bar"]';
 const history = user + "," + assistant + ',[data-message-id],[data-msg-id],[data-testid="message_text_content"]';
 const guidance = '[data-testid="flow_chat_guidance_page"]';
+const emptyChatSettleMs = 120;
 const selectors = { user, assistant, content, thinking, stop, failure, finished, history, guidance };
 export type DoubaoChat = { send(prompt: string, beforeSubmit?: () => Promise<void>): Promise<string> };
 type Mode = DoubaoLyricOptions["mode"];
@@ -31,6 +34,28 @@ function official(page: Page) {
 
 async function challenge(page: Page) {
   return page.getByRole("dialog").filter({ hasText: /安全验证|滑块验证|完成验证/u }).first().isVisible();
+}
+
+function clickDoubao(page: Page, control: Locator | ElementHandle, signal: AbortSignal, timeout: number) {
+  const guard = async () => {
+    signal.throwIfAborted();
+    official(page);
+    if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
+  };
+  const promotion = page.getByRole("dialog").filter({ visible: true })
+    .filter({ has: page.getByText(/^下载电脑版\s*新用户领\s*30\s*天订阅权益$/u) })
+    .filter({ has: page.getByRole("button", { name: "立即下载", exact: true }) });
+  const close = promotion.getByRole("button", { name: "关闭", exact: true }).filter({ visible: true });
+  let dismissed = false;
+  return clickBrowserControl(page, control, { timeout, guard: async () => {
+    await guard();
+    if (dismissed || await promotion.count() !== 1 || await close.count() !== 1) return;
+    dismissed = true;
+    const closeTimeout = Math.min(timeout, 2000);
+    await traceBrowserOperation("click", "doubao-dismiss-desktop-promotion", "promotion-close", closeTimeout,
+      () => clickBrowserControl(page, close, { timeout: closeTimeout, guard }));
+    await promotion.waitFor({ state: "hidden", timeout: closeTimeout });
+  }, searchWithin: page.locator("main:visible") });
 }
 
 export async function doubaoLoginState(page: Page): Promise<"valid" | "expired" | "unknown"> {
@@ -55,30 +80,30 @@ async function selectMode(page: Page, mode: Mode, signal: AbortSignal, timeout: 
     official(page);
     signal.throwIfAborted();
     if (!await current.isVisible()) { await traceBrowserOperation("click", "doubao-open-mode", "mode-selector", timeout,
-      () => tool.click({ timeout })); nested = true; }
+      () => clickDoubao(page, tool, signal, timeout)); nested = true; }
     await traceBrowserOperation("wait", "doubao-mode-ready", "mode-value", timeout, () => current.waitFor({ timeout }));
     if (!name.test((await current.innerText()).trim())) {
       await traceBrowserOperation("click", "doubao-open-mode-options", "mode-value", timeout,
-        () => current.click({ timeout }));
+        () => clickDoubao(page, current, signal, timeout));
       const option = page.locator('[role="menu"] [role="menuitem"], [role="listbox"] [role="option"]').filter({ visible: true });
       const titled = option.filter({ has: page.locator('[title="' + label + '"]') });
       const accessible = titled.or(option.filter({ hasText: name })).first();
       if (await accessible.count()) await traceBrowserOperation("click", "doubao-select-mode", "mode-option", timeout,
-        () => accessible.click({ timeout }));
+        () => clickDoubao(page, accessible, signal, timeout));
       else {
         // Doubao's model popover is not consistently exposed with menu/listbox roles.
         // The current value differs here, so the last visible exact label is its menu option.
         const visibleLabels = page.getByText(label, { exact: true }).filter({ visible: true });
         await traceBrowserOperation("click", "doubao-select-mode", "mode-option", timeout,
-          () => visibleLabels.last().click({ timeout }));
+          () => clickDoubao(page, visibleLabels.last(), signal, timeout));
       }
       if (!await current.isVisible() && await tool.isVisible()) { await traceBrowserOperation("click", "doubao-reopen-mode", "mode-selector", timeout,
-        () => tool.click({ timeout })); nested = true; }
+        () => clickDoubao(page, tool, signal, timeout)); nested = true; }
       await traceBrowserOperation("wait", "doubao-mode-selected", "mode-value", timeout,
         () => current.filter({ hasText: name }).waitFor({ timeout }));
     }
     if (nested) await traceBrowserOperation("click", "doubao-close-mode-options", "chat-composer", timeout,
-      () => page.locator(composer).filter({ visible: true }).first().click({ timeout }));
+      () => clickDoubao(page, page.locator(composer).filter({ visible: true }).first(), signal, timeout));
     signal.throwIfAborted();
   } catch {
     signal.throwIfAborted();
@@ -187,19 +212,25 @@ async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing:
     signal.throwIfAborted();
     official(page);
     await traceBrowserOperation("click", "doubao-send-prompt", "send-button", timing.controlMs,
-      () => submit.click({ timeout: timing.controlMs }));
+      () => clickDoubao(page, submit, signal, timing.controlMs));
   } finally { await submit.dispose().catch(() => undefined); }
   return traceBrowserOperation("wait", "doubao-wait-reply", "assistant-message", timing.replyMs, async () => {
   let previous = "", stableSince = 0, observedGeneration = false;
+  let conversation: string | undefined;
   const deadline = Date.now() + timing.replyMs;
   while (Date.now() < deadline) {
     signal.throwIfAborted();
     official(page);
     if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
-    if (await page.locator(guest).filter({ visible: true }).count()) throw Error("DOUBAO_LOGIN_REQUIRED");
+    if (await page.locator(guest).filter({ visible: true }).count()) {
+      if (!conversation) throw Error("DOUBAO_LOGIN_REQUIRED");
+      await recoverPlatformLogin(page, { code: "DOUBAO_LOGIN_REQUIRED", guard: () => signal.throwIfAborted(),
+        returnUrl: conversation, authenticated: async candidate => await doubaoLoginState(candidate) === "valid" });
+    }
     const reply = await page.evaluate(inspectTurn, { prompt, s: selectors, before });
     if (reply.interrupted) throw Error("DOUBAO_REPLY_INTERRUPTED");
     if (reply.matched && reply.busy) observedGeneration = true;
+    if (reply.matched && /^\/chat\/[^/]+\/?$/u.test(new URL(page.url()).pathname)) conversation = page.url();
     const finished = !reply.busy && (reply.complete || observedGeneration && await page.locator(send).first().isVisible());
     if (finished && reply.text.trim()) {
       if (previous !== reply.text) { previous = reply.text; stableSince = Date.now(); }
@@ -222,7 +253,11 @@ export async function prepareDoubaoChat(page: Page, mode: Mode, signal: AbortSig
     if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
     const auth = await doubaoLoginState(page);
     if (auth === "valid") break;
-    if (auth === "expired") throw Error("DOUBAO_LOGIN_REQUIRED");
+    if (auth === "expired") {
+      await recoverPlatformLogin(page, { code: "DOUBAO_LOGIN_REQUIRED", guard: () => signal.throwIfAborted(),
+        returnUrl: platformPageUrls.doubao_web, authenticated: async candidate => await doubaoLoginState(candidate) === "valid" });
+      break;
+    }
     if (Date.now() >= deadline) throw Error("DOUBAO_SESSION_UNKNOWN");
     await delay(timing.pollMs, undefined, { signal });
   }
@@ -231,11 +266,23 @@ export async function prepareDoubaoChat(page: Page, mode: Mode, signal: AbortSig
     // Always start from a dedicated, empty conversation, even if the landing page
     // happened to show an already-empty chat.
     await traceBrowserOperation("click", "doubao-new-chat", "create-conversation-button", timing.controlMs,
-      () => page.getByTestId("create_conversation_button").click({ timeout: timing.controlMs }));
+      () => clickDoubao(page, page.getByTestId("create_conversation_button"), signal, timing.controlMs));
     await traceBrowserOperation("wait", "doubao-chat-ready", "chat-guidance", timing.controlMs,
       () => guide.waitFor({ state: "visible", timeout: timing.controlMs }));
-    await traceBrowserOperation("wait", "doubao-clear-history", "chat-history", timing.controlMs,
-      () => page.waitForFunction(selector => !document.querySelector(selector), history, { timeout: timing.controlMs }));
+    await traceBrowserOperation("wait", "doubao-clear-history", "chat-history", timing.controlMs, async () => {
+      const deadline = performance.now() + timing.controlMs;
+      let emptySince: number | undefined;
+      do {
+        signal.throwIfAborted();
+        official(page);
+        if (await guide.isVisible() && await page.locator(history).count() === 0) {
+          emptySince ??= performance.now();
+          if (performance.now() - emptySince >= emptyChatSettleMs) return;
+        } else emptySince = undefined;
+        await delay(Math.min(timing.pollMs, Math.max(0, deadline - performance.now())), undefined, { signal });
+      } while (performance.now() < deadline);
+      throw Error("DOUBAO_REPLY_INTERRUPTED");
+    });
   } catch {
     signal.throwIfAborted();
     throw Error("DOUBAO_REPLY_INTERRUPTED");

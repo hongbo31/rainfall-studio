@@ -52,6 +52,7 @@ try{
   'outer' {if(-not (Get-Command Select-OuterControl -ErrorAction SilentlyContinue)){throw 'MISSING_SELECT_OUTER_CONTROL'};$node=Select-OuterControl -Candidates $script:fixtureNodes -Parent {param($n)Control-Parent $n};@{ok=$true;id=$node.Id}|ConvertTo-Json -Compress}
   'cover-state' {if(-not (Get-Command Get-ManualCoverState -ErrorAction SilentlyContinue)){throw 'MISSING_MANUAL_COVER_STATE'};@{ok=$true;state=(Get-ManualCoverState $script:fixtureNodes ([string]$data.text))}|ConvertTo-Json -Depth 8 -Compress}
   'cover-control' {if(-not (Get-Command Resolve-CoverUploadControl -ErrorAction SilentlyContinue)){throw 'MISSING_COVER_CONTROL_RESOLVER'};$node=Resolve-CoverUploadControl $script:fixtureNodes;@{ok=$true;id=$node.Id}|ConvertTo-Json -Compress}
+  'point-owner' {@{ok=$true;matches=(Test-NativePointOwner $lookup['1'] $lookup[[string]$data.hit] {param($item)Control-Parent $item})}|ConvertTo-Json -Compress}
   'form' {@{ok=$true;snapshot=(Form)}|ConvertTo-Json -Depth 12 -Compress}
   'crop-proof' {@{ok=$true;proof=(Crop-Proof)}|ConvertTo-Json -Depth 8 -Compress}
   'confirm-crop' {
@@ -139,6 +140,15 @@ try{
 `);
 function probe(input){const r=spawnSync('pwsh.exe',['-NoLogo','-NoProfile','-NonInteractive','-File',runner],{input:JSON.stringify(input),encoding:'utf8',windowsHide:true});assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout.replace(/^\uFEFF/,''));}
 const node=(id,type,name,extra={})=>({id,type,name,enabled:true,offscreen:false,...extra});
+
+test("a native hit may belong to the upload button or its child, never to an overlapping sibling", () => {
+ const nodes=[node(1,'Button','上传图片'),node(2,'Text','上传图片',{parentId:1}),node(3,'Button','遮挡')];
+ for(const [hit,matches] of [[1,true],[2,true],[3,false],[99,false]]){
+  const result=probe({action:'point-owner',nodes,hit});
+  assert.equal(result.ok,true,result.error);
+  assert.equal(result.matches,matches);
+ }
+});
 
 test('readback waits for a delayed observable value instead of failing immediately',()=>{
  const r=probe({action:'wait',readyAfter:3});assert.equal(r.ok,true,r.error);assert.equal(r.value,'ready');assert.equal(r.reads,3);
@@ -281,7 +291,7 @@ test('prefixed user text, hidden labels and editable descendants remain outside 
 });
 test('hidden cover controls are neither accepted as evidence nor clicked',()=>{
  const r=probe({action:'cover-state',nodes:[node(1,'Button','更换图片',{offscreen:true}),node(2,'Button','智能封面')]});assert.equal(r.ok,true,r.error);assert.equal(r.state.manualSelected,false);
- const target=probe({action:'cover-control',nodes:[node(1,'Button','上传图片',{offscreen:true})]});assert.equal(target.ok,false);assert.equal(target.error,'COVER_UPLOAD_CONTROL_NOT_UNIQUE');
+ const target=probe({action:'cover-control',nodes:[node(1,'Button','上传图片',{offscreen:true})]});assert.equal(target.ok,true,target.error);assert.equal(target.id,1);
 });
 test('crop confirmation invokes once and returns the settled snapshot despite a transient old success',()=>{
  const r=probe({action:'confirm-crop',nodes:cropNodes,sequence:[true,false,true,true,true]});assert.equal(r.ok,true,r.error);assert.equal(r.invocations,1);assert.equal(r.reads,5);assert.equal(r.snapshot.observedAt,'5');

@@ -13,7 +13,8 @@ import type { ArtistDefaults } from "../../shared/schemas";
 import { useStudio } from "../context";
 import { useCenterQuery } from "../use-center-query";
 import { useImageCredential } from "../image-credential";
-import ArtistProfileFields, { ArtistPromptSelect, formatCoverResolution, profileDraft, readProfile } from "./ArtistProfileFields";
+import ArtistProfileFields, { formatCoverResolution, profileDraft, readProfile } from "./ArtistProfileFields";
+import LyricStyleSourceSelect from "./LyricStyleSourceSelect";
 import { PublicationCoverName, PublicationCoverPicker, uploadPublicationCover } from "./PublicationCoverPicker";
 
 export type LocalArtist = {
@@ -31,6 +32,7 @@ export type LocalArtist = {
   profile?: ArtistProfile;
   secondSinger?: SecondSinger;
   promptTemplateId?: string | null;
+  lyricStyleId?: string | null;
 };
 
 const fanqieCoverResolution = 1440;
@@ -101,7 +103,8 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
   const prompts = useCenterQuery(fanqie && hasLinkedPrompts ? loadPrompts : null, { key: "fanqie-style-prompts:" + data.mode, interval: 0 });
   const displayName = (artist: LocalArtist) => {
     if (!fanqie) return artist.name;
-    if (!artist.promptTemplateId) return "未关联提示词引擎";
+    if (artist.lyricStyleId) return artist.lyricStyleId;
+    if (!artist.promptTemplateId) return "未关联提示词";
     return prompts.value?.find(prompt => prompt.id === artist.promptTemplateId)?.name
       ?? (prompts.error ? "提示词引擎读取失败" : prompts.value ? "提示词引擎不可用" : "正在读取提示词引擎…");
   };
@@ -297,7 +300,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
   const [isAiWork, setIsAiWork] = useState(artist?.isAiWork);
   const [hasCopyrightProof, setHasCopyrightProof] = useState(artist?.hasCopyrightProof);
   const [profile, setProfile] = useState(() => profileDraft(artist?.profile, artist?.secondSinger));
-  const [promptTemplateId, setPromptTemplateId] = useState(artist?.promptTemplateId ?? "");
+  const [source, setSource] = useState({ promptTemplateId: artist?.promptTemplateId ?? null, lyricStyleId: artist?.lyricStyleId ?? null });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const copyPrevious = () => {
@@ -313,7 +316,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
     setIsAiWork(previous.isAiWork);
     setHasCopyrightProof(previous.hasCopyrightProof);
     setProfile(profileDraft(previous.profile, previous.secondSinger));
-    setPromptTemplateId(previous.promptTemplateId ?? "");
+    setSource({ promptTemplateId: previous.promptTemplateId ?? null, lyricStyleId: previous.lyricStyleId ?? null });
     setError("");
   };
   const save = async (event: React.FormEvent) => {
@@ -360,7 +363,8 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         isAiWork,
         hasCopyrightProof,
         profile: credits, secondSinger,
-        promptTemplateId: promptTemplateId || null,
+        promptTemplateId: source.promptTemplateId,
+        ...(source.lyricStyleId || artist?.lyricStyleId ? { lyricStyleId: source.lyricStyleId } : {}),
       }, { refreshSnapshot: true });
       onClose();
       notify((artist ? "已保存 " : "已新增 ") + saved.name);
@@ -402,7 +406,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         }} />
       {previous && <button type="button" disabled={saving} onClick={copyPrevious}>{styleTemplates ? "复制上一个风格模板" : "复制上一位艺人"}</button>}
       <fieldset disabled={saving} className="form-grid artist-profile-fields">
-        <div className="artist-prompt-field"><ArtistPromptSelect value={promptTemplateId} onChange={setPromptTemplateId} /></div>
+        <div className="artist-prompt-field"><LyricStyleSourceSelect value={source} onChange={setSource} /></div>
         <label>创作类型<select value={songType} onChange={event => setSongType(event.target.value as SongType)}>
           <option value="vocal">带歌词</option>
           <option value="instrumental">纯音乐</option>

@@ -56,6 +56,12 @@ const statusCompleted=Array.from({length:53},(_,index)=>{
 const failedStatusTask={...historyTaskB,title:'失败筛选专用任务'};
 const statusRows=()=>[w.ui.nextStatusRun?successorStatusRow:activeStatusRow,...statusCompleted,
  {task:failedStatusTask,run:{...run,id:'failed-filter-run',taskId:taskB,state:'failed'}}];
+const summaryPlans=planOptions.slice(0,10);
+const summaryTask: PublicationTask={...publicationTask,steps:[{kind:'plans',planIds:summaryPlans.map(plan=>plan.id)}]};
+const summaryProgress: PublicationPlanProgress[]=summaryPlans.map((plan,index)=>({
+ planId:plan.id,title:plan.title,runId:`summary-run-${index}`,source:'publication_task',owned:true,
+ state:index===0?'failed':'completed',items:[],
+}));
 w.ui.activeStatusTaskRunId=activeStatusRun.id;
 w.ui.activeStatusStartedAt=activeStatusRun.startedAt;
 w.ui.activeStatusPlanRunId=activeStatusRun.linked[0].id;
@@ -66,7 +72,22 @@ const onePage=<T,>(items: T[], input: {page?: number;pageSize?:number}, limit:nu
  return {items:items.slice((page-1)*pageSize,page*pageSize),page,total:items.length,pageSize};
 };
 const call=async(method:string,input:any={})=>{
+ if(method==='planCenter.retry'&&w.ui.exportReview){
+  w.ui.calls.push({method,input});
+  w.ui.exportResumed=true;
+  return true;
+ }
  if(method==='publicationTasks.page'){
+  if(w.ui.summaryFixture){
+   w.ui.calls.push({method,input});
+   const progress=w.ui.replyActionFailure?summaryProgress.map((row,index)=>index===0?{
+    ...row,state:'failed',reason:'QISHUI_AI_REPLY_ACTION_UNAVAILABLE',
+   }:row):w.ui.exportReview?summaryProgress.map((row,index)=>index===0?{
+    ...row,state:'blocked',reason:'QISHUI_AI_EXPORT_REVIEW_REQUIRED',
+   }:row):summaryProgress;
+   return {tasks:[{task:summaryTask,run:{...run,state:'partial'},planProgress:progress}],
+    plans:summaryPlans,total:1,page:1,pageSize:50,revisionToken:'summary-revision'};
+  }
   if(w.ui.statusFixture){
    w.ui.calls.push({kind:'task-status',method,input});
    const query=(input.query??'').trim(),matching=statusRows().filter(row=>
@@ -82,6 +103,34 @@ const call=async(method:string,input:any={})=>{
   const tasks=w.ui.historyFixture?[{task:publicationTask,run:largeHistory[0]},{task:historyTaskB,run:largeHistory.at(-1)}]:
    [{task:w.ui.updatedTask??publicationTask,run}];
   return {tasks,plans:[plan],total:tasks.length,page:1,pageSize:50};
+ }
+ if(method==='publicationTasks.progress'&&w.ui.summaryFixture){
+  w.ui.calls.push({method,input});
+  const selected=summaryProgress.find(row=>row.planId===input.planId);
+  if(!selected)throw Error('UNEXPECTED_UNSCOPED_TASK_PROGRESS');
+  if(w.ui.replyActionFailure){
+   const reason='QISHUI_AI_REPLY_ACTION_UNAVAILABLE';
+   return [{...selected,state:'failed',reason,items:[{
+    id:'reply-item',ordinal:1,title:'原任务确认',state:'unknown',reason,stages:[{
+     id:'original-reply-attempt',stage:'music_submit',platform:'qishui',state:'unknown',reason,
+     conversationUrl:'https://music.douyin.com/studio/agent?session_id=fixture-session',
+    }],
+   }]}];
+  }
+  if(w.ui.exportReview){
+   const reason='QISHUI_AI_EXPORT_REVIEW_REQUIRED';
+   return [{...selected,state:'blocked',reason,items:[{
+    id:'export-item',ordinal:1,title:'妙响隔离双曲',state:'unknown',reason,stages:[{
+     id:'original-export-attempt',stage:'music_submit',platform:'qishui',state:'unknown',reason,
+     ...(w.ui.archiveSourceFailure && !w.ui.exportResumed ? {
+      exportProgress:['archiving','downloaded'],exportCanResume:false,exportIssue:'DOWNLOAD_SOURCE_INVALID',
+     } : {exportProgress:['downloaded',w.ui.exportResumed?'requested':'missing'],exportCanResume:!w.ui.exportResumed}),
+    }],
+   }]}];
+  }
+  return new Promise(resolve=>w.ui.resolveSummaryStages=()=>resolve([{
+   ...selected, items:[{id:'fixture-item',ordinal:1,title:'单计划阶段记录',state:'failed',stages:[]}],
+  }]));
  }
  if(method==='publicationTasks.progress'&&w.ui.statusFixture){
   const selected=w.ui.nextStatusRun?successorStatusRow.run:activeStatusRun;

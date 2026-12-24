@@ -62,7 +62,7 @@ function Test-RainfallRetentionChild([string]$Root, [string]$Candidate) {
     $candidatePath.StartsWith($rootPath + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
 }
 
-function Test-RainfallRetentionContents([string]$Directory, [string]$AllowedJunction = '') {
+function Test-RainfallRetentionContents([string]$Directory, [string]$AllowedJunction = '', [datetime]$Cutoff = [datetime]::MaxValue) {
     $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
     $pending.Push((Get-Item -LiteralPath $Directory -Force))
     while ($pending.Count) {
@@ -72,6 +72,7 @@ function Test-RainfallRetentionContents([string]$Directory, [string]$AllowedJunc
                     $item.LinkType -ne 'Junction') { return $false }
                 continue
             }
+            if ($item.LastWriteTimeUtc -gt $Cutoff) { return $false }
             if ($item -is [IO.DirectoryInfo]) { $pending.Push($item) }
         }
     }
@@ -85,31 +86,52 @@ function Get-RainfallRetentionProcessLines([string[]]$Provided) {
 
 function Test-RainfallRetentionActive([string]$Path, [string[]]$ProcessLines) {
     foreach ($line in $ProcessLines) {
-        if ($line.Contains($Path, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ($line.Replace('/', '\').Contains($Path, [StringComparison]::OrdinalIgnoreCase)) { return $true }
     }
     return $false
+}
+
+function Test-RainfallBrowserRetentionProtected([string]$Path, [string[]]$ProcessLines, [string[]]$ProtectedPaths) {
+    if ($Path -match '(?i)(^|[\\/])2026-10-15([\\/]|$)' -or (Test-RainfallRetentionActive $Path $ProcessLines)) { return $true }
+    foreach ($protectedPath in $ProtectedPaths) {
+        if ($Path -eq $protectedPath -or (Test-RainfallRetentionChild $protectedPath $Path) -or
+            (Test-RainfallRetentionChild $Path $protectedPath)) { return $true }
+    }
+    return $false
+}
+
+function Open-RainfallBrowserRuntimeLock([string]$Workspace, [int]$WaitSeconds = 0) {
+    $lockPath = Join-Path $Workspace '.runtime-retention.lock'
+    if (!(Test-RainfallRetentionPhysicalPath $lockPath)) { throw 'Browser runtime retention lock path contains a link.' }
+    $deadline = [datetime]::UtcNow.AddSeconds($WaitSeconds)
+    while ($true) {
+        try { return [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch [IO.IOException] {
+            if (($_.Exception.HResult -band 0xffff) -notin @(32, 33) -or [datetime]::UtcNow -ge $deadline) { throw }
+            Start-Sleep -Milliseconds 200
+        }
+    }
 }
 
 function Invoke-RainfallBrowserArtifactRetention {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Workspace,
-        [Parameter(Mandatory)][string]$CurrentSnapshot,
-        [Parameter(Mandatory)][string]$BuildCacheRoot,
-        [Parameter(Mandatory)][string]$CurrentBuildFingerprint,
+        [string]$CurrentSnapshot,
+        [string]$CurrentLockHash,
         [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow,
-        [string[]]$ProcessCommandLines = $null
+        [string[]]$ProcessCommandLines = $null,
+        [string[]]$ProtectedPaths = @()
     )
-    $report = [ordered]@{ snapshotsScanned = 0; snapshotsRemoved = 0; dependenciesRemoved = 0; tempRemoved = 0; buildCachesRemoved = 0; protected = 0; unsafe = 0; errors = 0 }
+    $report = [ordered]@{ snapshotsScanned = 0; snapshotsRemoved = 0; dependenciesRemoved = 0; detachedDependenciesRemoved = 0; tempRemoved = 0; protected = 0; unsafe = 0; errors = 0 }
     $workspacePath = Get-RainfallRetentionPath $Workspace
     $runtime = Join-Path $workspacePath 'runtime'
     $temp = Join-Path $workspacePath 'temp'
-    $cache = Get-RainfallRetentionPath $BuildCacheRoot
-    $current = Get-RainfallRetentionPath $CurrentSnapshot
+    $current = if ($CurrentSnapshot) { Get-RainfallRetentionPath $CurrentSnapshot }
+    $currentVersion = if ($current) { Split-Path -Path $current -Parent }
     $cutoff = $Now.UtcDateTime.AddDays(-7)
     if (!(Test-RainfallRetentionPhysicalPath $workspacePath) -or !(Test-RainfallRetentionPhysicalPath $runtime) -or
-        !(Test-RainfallRetentionPhysicalPath $temp) -or !(Test-RainfallRetentionPhysicalPath $cache) -or
-        !(Test-RainfallRetentionChild $runtime $current) -or $CurrentBuildFingerprint -notmatch '^[0-9a-f]{64}$') {
+        !(Test-RainfallRetentionPhysicalPath $temp) -or ($current -and !(Test-RainfallRetentionChild $runtime $current))) {
         $report.unsafe++; return [pscustomobject]$report
     }
     try { $processLines = Get-RainfallRetentionProcessLines $ProcessCommandLines }
@@ -124,9 +146,9 @@ function Invoke-RainfallBrowserArtifactRetention {
                 if ($snapshot.Name -notmatch '^source-[0-9a-f]{8}$' -or
                     !(Test-RainfallRetentionChild $version.FullName $snapshot.FullName) -or
                     !(Test-RainfallRetentionPhysicalPath $snapshot.FullName)) { $report.unsafe++; continue }
-                if ($snapshot.CreationTimeUtc -ge $cutoff) { continue }
+                if ($snapshot.CreationTimeUtc -ge $cutoff -or $snapshot.LastWriteTimeUtc -ge $cutoff) { continue }
                 if ($snapshot.FullName.Equals($current, [StringComparison]::OrdinalIgnoreCase) -or
-                    (Test-RainfallRetentionActive $snapshot.FullName $processLines)) { $report.protected++; continue }
+                    (Test-RainfallBrowserRetentionProtected $snapshot.FullName $processLines $ProtectedPaths)) { $report.protected++; continue }
                 $names = @(Get-ChildItem -LiteralPath $snapshot.FullName -Force | ForEach-Object Name)
                 $marked = '.rainfall-source-owner.json' -in $names
                 if ($marked) { $owned = Test-RainfallBrowserSnapshotMarker $snapshot $cutoff }
@@ -139,8 +161,9 @@ function Invoke-RainfallBrowserArtifactRetention {
                 }
                 $mediaJunction = Join-Path $snapshot.FullName 'tools/media'
                 try {
-                    if (!(Test-RainfallRetentionContents $snapshot.FullName $mediaJunction)) { $report.unsafe++; continue }
-                    if (Test-Path -LiteralPath $mediaJunction) {
+                    if (!(Test-RainfallRetentionContents $snapshot.FullName $mediaJunction $cutoff)) { $report.unsafe++; continue }
+                    $media = Get-Item -LiteralPath $mediaJunction -Force -ErrorAction SilentlyContinue
+                    if ($media -and $media.LinkType -eq 'Junction') {
                         Remove-Item -LiteralPath $mediaJunction -Force -ErrorAction Stop
                     }
                     if (!(Test-RainfallRetentionContents $snapshot.FullName)) { $report.unsafe++; continue }
@@ -149,22 +172,45 @@ function Invoke-RainfallBrowserArtifactRetention {
                 } catch { $report.errors++ }
             }
             if ($version.CreationTimeUtc -ge $cutoff -or
-                $version.FullName.Equals((Split-Path -Path $current -Parent), [StringComparison]::OrdinalIgnoreCase) -or
-                (Test-RainfallRetentionActive $version.FullName $processLines)) { continue }
+                $version.FullName.Equals($currentVersion, [StringComparison]::OrdinalIgnoreCase) -or
+                (Test-RainfallBrowserRetentionProtected $version.FullName $processLines $ProtectedPaths)) { continue }
             $versionNames = @(Get-ChildItem -LiteralPath $version.FullName -Force | ForEach-Object Name)
             $marker = Join-Path $version.FullName '.dependencies-ready'
-            if (@($versionNames | Where-Object { $_ -notin @('node_modules','.dependencies-ready','.prepare.lock','package-lock.json','package.json') }).Count -gt 0 -or
-                !(Test-Path -LiteralPath $marker -PathType Leaf) -or
-                (Get-Content -LiteralPath $marker -Raw).Trim() -notmatch ('^' + [regex]::Escape(($version.Name -split '-')[-1]) + '[0-9a-f]{48}$')) {
+            if (!(Test-Path -LiteralPath $marker -PathType Leaf) -or !(Test-RainfallRetentionPhysicalPath $marker) -or
+                (Get-Item -LiteralPath $marker).Length -gt 128) { $report.protected++; continue }
+            $ready = (Get-Content -LiteralPath $marker -Raw).Trim()
+            if ($ready -notmatch ('^' + [regex]::Escape(($version.Name -split '-')[-1]) + '[0-9a-f]{48}$') -or $ready -eq $CurrentLockHash) {
                 $report.protected++; continue
+            }
+            $hasOtherChildren = @($versionNames | Where-Object { $_ -notin @('node_modules','.dependencies-ready','.prepare.lock','package-lock.json','package.json') }).Count -gt 0
+            $target = $version
+            if ($hasOtherChildren) {
+                # Some historical runtimes contain unclassified QA results and snapshots. A verified dependency copy
+                # can be rebuilt from the pinned lockfile while those sibling directories stay available.
+                $lockfile = Join-Path $version.FullName 'package-lock.json'
+                $modules = Join-Path $version.FullName 'node_modules'
+                if ($CurrentLockHash -notmatch '^[0-9a-f]{64}$' -or
+                    !(Test-RainfallRetentionPhysicalPath $lockfile) -or !(Test-Path -LiteralPath $lockfile -PathType Leaf) -or
+                    !(Test-RainfallRetentionPhysicalPath $modules) -or !(Test-Path -LiteralPath $modules -PathType Container) -or
+                    (Get-FileHash -LiteralPath $lockfile -Algorithm SHA256).Hash -ine $ready -or
+                    (Get-Item -LiteralPath $marker).LastWriteTimeUtc -gt $cutoff -or
+                    (Get-ChildItem -LiteralPath $version.FullName -Directory -Filter 'source-*' -Force |
+                        Where-Object { $_.CreationTimeUtc -gt $cutoff -or $_.LastWriteTimeUtc -gt $cutoff } | Select-Object -First 1)) {
+                    $report.protected++; continue
+                }
+                $target = Get-Item -LiteralPath $modules -Force
+                if ($target.LastWriteTimeUtc -gt $cutoff) { continue }
             }
             $lock = $null
             try {
-                $lock = [IO.File]::Open((Join-Path $version.FullName '.prepare.lock'), 'Open', 'ReadWrite', 'None')
-                if (!(Test-RainfallRetentionContents $version.FullName)) { $report.unsafe++; continue }
-                $lock.Dispose(); $lock = $null
-                Remove-Item -LiteralPath $version.FullName -Recurse -Force -ErrorAction Stop
+                $preparePath = Join-Path $version.FullName '.prepare.lock'
+                if (!(Test-RainfallRetentionPhysicalPath $preparePath)) { $report.unsafe++; continue }
+                $lock = [IO.File]::Open($preparePath, 'Open', 'ReadWrite', 'None')
+                if (!(Test-RainfallRetentionContents $target.FullName '' $cutoff)) { $report.unsafe++; continue }
+                if (!$hasOtherChildren) { $lock.Dispose(); $lock = $null }
+                Remove-Item -LiteralPath $target.FullName -Recurse -Force -ErrorAction Stop
                 $report.dependenciesRemoved++
+                if ($hasOtherChildren) { $report.detachedDependenciesRemoved++ }
             } catch { $report.errors++ }
             finally { if ($lock) { $lock.Dispose() } }
         }
@@ -172,12 +218,19 @@ function Invoke-RainfallBrowserArtifactRetention {
 
     if (Test-Path -LiteralPath $temp -PathType Container) {
         foreach ($item in Get-ChildItem -LiteralPath $temp -Directory -Force) {
-            if ($item.Name -notmatch '^(?:rainfall-(?:fanqie-download|fanqie-test|offline-acceptance|public-login)|playwright-artifacts|playwright_chromiumdev_profile)-[A-Za-z0-9]{6}$' -or
+            if ($item.Name -notmatch '^(?:rainfall-(?:fanqie-download|fanqie-test|offline-acceptance|public-login)|electron-download|playwright-artifacts|playwright_chromiumdev_profile)-[A-Za-z0-9]{6}$' -or
                 $item.LastWriteTimeUtc -ge $cutoff) { continue }
             try {
                 if (!(Test-RainfallRetentionPhysicalPath $item.FullName) -or
                     !(Test-RainfallRetentionContents $item.FullName)) { $report.unsafe++; continue }
-                if (Test-RainfallRetentionActive $item.FullName $processLines) { $report.protected++; continue }
+                if ($item.Name -like 'rainfall-public-login-*' -or ($item.Name -like 'playwright_chromiumdev_profile-*' -and
+                    ((Test-Path -LiteralPath (Join-Path $item.FullName 'Default/Login Data')) -or
+                     (Test-Path -LiteralPath (Join-Path $item.FullName 'Default/Network/Cookies'))))) { $report.protected++; continue }
+                if ($item.Name -like 'electron-download-*' -and
+                    (Get-ChildItem -LiteralPath $item.FullName -Force | Where-Object {
+                        $_.PSIsContainer -or $_.Name -notmatch '^electron-v[\d.]+(?:-[a-z0-9.]+)?-win32-x64\.zip$'
+                    } | Select-Object -First 1)) { $report.unsafe++; continue }
+                if (Test-RainfallBrowserRetentionProtected $item.FullName $processLines $ProtectedPaths) { $report.protected++; continue }
                 $latest = @(Get-ChildItem -LiteralPath $item.FullName -Recurse -Force | Where-Object LastWriteTimeUtc -ge $cutoff | Select-Object -First 1)
                 if ($latest.Count) { continue }
                 Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
@@ -186,23 +239,5 @@ function Invoke-RainfallBrowserArtifactRetention {
         }
     }
 
-    if (Test-Path -LiteralPath $cache -PathType Container) {
-        foreach ($item in Get-ChildItem -LiteralPath $cache -Directory -Force) {
-            if ($item.Name -notmatch '^[0-9a-f]{64}$' -or $item.Name -eq $CurrentBuildFingerprint -or
-                $item.CreationTimeUtc -ge $cutoff) { continue }
-            try {
-                if (!(Test-RainfallRetentionPhysicalPath $item.FullName) -or
-                    !(Test-RainfallRetentionContents $item.FullName)) { $report.unsafe++; continue }
-                $names = @(Get-ChildItem -LiteralPath $item.FullName -Force | ForEach-Object Name)
-                $marker = Join-Path $item.FullName '.build-ready'
-                if (@($names | Where-Object { $_ -notin @('.build-ready','build') }).Count -gt 0 -or
-                    !(Test-Path -LiteralPath $marker -PathType Leaf) -or
-                    (Get-Content -LiteralPath $marker -Raw).Trim() -ne $item.Name -or
-                    (Test-RainfallRetentionActive $item.FullName $processLines)) { $report.protected++; continue }
-                Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
-                $report.buildCachesRemoved++
-            } catch { $report.errors++ }
-        }
-    }
     [pscustomobject]$report
 }

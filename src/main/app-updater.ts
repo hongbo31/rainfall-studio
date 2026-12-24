@@ -7,7 +7,9 @@ const phaseSettings = {
 } as const;
 type UpdatePhase = keyof typeof phaseSettings;
 const firstAutomaticCheckDelayMs = 15_000;
-const automaticCheckIntervalMs = 6 * 60 * 60_000;
+const automaticCheckIntervalMs = 15 * 60_000;
+const automaticInstallRetryMs = 15_000;
+const automaticInstallNoticeMs = 10_000;
 type PreparedUpdateFeed = { url: string; dispose: () => Promise<void> };
 export type UpdateByteProgress = (receivedBytes: number, totalBytes: number) => void;
 type Transfer = Omit<AppUpdateDownloadProgress, "idleSeconds"> & { lastBytesAt: number; sampleAt: number; sampleBytes: number };
@@ -32,12 +34,15 @@ export function createAppUpdater(options: {
   feedUrl: string;
   squirrelInstalled: boolean;
   squirrelFirstRun: boolean;
+  canInstallAutomatically?: () => boolean;
+  prepareInstall?: (automatic: boolean, shouldContinue: () => boolean) => Promise<boolean>;
+  restartForUpdate?: (automatic: boolean) => void;
   prepareDeltaFeed?: (feedUrl: string, report: UpdateByteProgress) => Promise<PreparedUpdateFeed | undefined>;
   watchFullDownload?: (feedUrl: string, signal: AbortSignal, report: UpdateByteProgress) => void | Promise<void>;
 }): {
   status(): AppUpdateStatus;
   check(): AppUpdateStatus;
-  install(): void;
+  install(): Promise<boolean>;
   startAutomaticChecks(): void;
   stopAutomaticChecks(): void;
 } {
@@ -60,6 +65,9 @@ export function createAppUpdater(options: {
   let automaticChecks = false;
   let automaticTimer: ReturnType<typeof setTimeout> | undefined;
   let lastCheckAt = -Infinity;
+  let installTimer: ReturnType<typeof setTimeout> | undefined;
+  let autoInstall: AppUpdateStatus["autoInstall"];
+  let installing = false;
 
   function reportTransfer(kind: Transfer["kind"], receivedBytes: number, totalBytes: number) {
     if (!Number.isSafeInteger(receivedBytes) || !Number.isSafeInteger(totalBytes) ||
@@ -174,6 +182,7 @@ export function createAppUpdater(options: {
       if (!nativeRunning || phase !== "downloading") return;
       releaseName = typeof name === "string" && name.trim() ? name.trim() : undefined;
       finish("downloaded");
+      scheduleAutomaticInstall();
     });
     options.updater.on("error", onNativeError);
   }
@@ -191,6 +200,7 @@ export function createAppUpdater(options: {
       ...(automaticChecks ? { automatic: true } : {}),
       ...(releaseName ? { releaseName } : {}),
       ...(failure ? { failure } : {}),
+      ...(autoInstall ? { autoInstall } : {}),
       ...(phase ? { pending: true } : {}),
       ...(download ? { download } : {}),
     };
@@ -230,6 +240,52 @@ export function createAppUpdater(options: {
     automaticTimer.unref?.();
   }
 
+  function automaticInstallAllowed() {
+    return automaticChecks && state === "downloaded" && failure !== "install-failed" &&
+      options.canInstallAutomatically?.() === true;
+  }
+
+  function scheduleAutomaticInstall(defer = false) {
+    if (!automaticChecks || !options.canInstallAutomatically || state !== "downloaded" ||
+        failure === "install-failed" || installing || installTimer) return;
+    autoInstall = !defer && automaticInstallAllowed() ? "scheduled" : "waiting";
+    const scheduled = autoInstall === "scheduled";
+    installTimer = setTimeout(() => {
+      installTimer = undefined;
+      if (scheduled && automaticInstallAllowed()) void install(true).catch(() => undefined);
+      else scheduleAutomaticInstall();
+    }, scheduled ? automaticInstallNoticeMs : automaticInstallRetryMs);
+    installTimer.unref?.();
+  }
+
+  async function install(automatic = false): Promise<boolean> {
+    if (state !== "downloaded") throw Error("APP_UPDATE_NOT_READY");
+    if (installing) return false;
+    installing = true;
+    clearTimeout(installTimer);
+    installTimer = undefined;
+    autoInstall = "installing";
+    failure = undefined;
+    let restarted = false;
+    try {
+      if (options.prepareInstall && !await options.prepareInstall(automatic, () => !automatic || automaticInstallAllowed()))
+        return false;
+      if (options.restartForUpdate) options.restartForUpdate(automatic);
+      else options.updater.quitAndInstall();
+      restarted = true;
+      return true;
+    } catch (error) {
+      failure = "install-failed";
+      throw error;
+    } finally {
+      if (!restarted) {
+        installing = false;
+        autoInstall = undefined;
+        scheduleAutomaticInstall(true);
+      }
+    }
+  }
+
   return {
     status: snapshot,
     check,
@@ -237,15 +293,16 @@ export function createAppUpdater(options: {
       if (automaticChecks || !supported || !feedUrl) return;
       automaticChecks = true;
       scheduleAutomaticCheck(Math.max(firstAutomaticCheckDelayMs, checkAvailableAt - Date.now()));
+      scheduleAutomaticInstall();
     },
     stopAutomaticChecks() {
       automaticChecks = false;
       if (automaticTimer) clearTimeout(automaticTimer);
       automaticTimer = undefined;
+      clearTimeout(installTimer);
+      installTimer = undefined;
+      if (!installing) autoInstall = undefined;
     },
-    install() {
-      if (state !== "downloaded") throw new Error("APP_UPDATE_NOT_READY");
-      options.updater.quitAndInstall();
-    },
+    install: () => install(),
   };
 }

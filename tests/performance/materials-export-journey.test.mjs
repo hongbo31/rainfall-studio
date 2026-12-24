@@ -20,14 +20,16 @@ async function archiveFixture(t, transform) {
   const unit = { id: "unit", workId: snapshot.id, accountId: "account", bindingId: "binding", destinations: ["netease"], snapshot, payload };
   const snapshotDigest = digest(JSON.stringify(snapshot));
   const prefix = `work-${snapshotDigest.slice(0, 8)}`;
-  const manifest = { formatVersion: 1, batchId: batch.id, mode: batch.mode, snapshotHash: batch.snapshotHash,
+  const coverName = "A/frozen title.png";
+  const manifest = { formatVersion: 2, batchId: batch.id, mode: batch.mode, snapshotHash: batch.snapshotHash,
     exportedAt: "2026-12-03T00:00:00.000Z", units: [{ unitId: unit.id, workId: unit.workId, accountId: unit.accountId,
-      bindingId: unit.bindingId, destinations: unit.destinations, recordingSlot: "audio_A", revision: 1, snapshotDigest, dataPrefix: prefix }] };
+      bindingId: unit.bindingId, destinations: unit.destinations, recordingSlot: "audio_A", revision: 1, snapshotDigest, dataPrefix: prefix,
+      assetFiles: { audio_A: "audio_A.wav", cover: coverName } }] };
   const content = new Map([
     ["README.txt", "未上传或发布任何作品。批次：batch"], ["manifest.json", JSON.stringify(manifest)],
     [`${prefix}/metadata.json`, JSON.stringify(snapshot)], [`${prefix}/publication-payload.json`, JSON.stringify(payload)],
     [`${prefix}/lyrics-original.txt`, snapshot.lyrics], [`${prefix}/lyrics.txt`, payload.lyrics.plainText],
-    [`${prefix}/audio_A.wav`, audio], [`${prefix}/cover.png`, cover],
+    [`${prefix}/audio_A.wav`, audio], [`${prefix}/${coverName}`, cover],
   ]);
   transform?.(content, prefix, manifest);
   const file = path.join(root, "export.zip");

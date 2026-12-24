@@ -8,6 +8,8 @@ import LyricBlueprintResult from "./LyricBlueprintResult";
 import { doubaoReviewOptions, DoubaoConfiguredReviewHistory, DoubaoOptionalReviewFields } from "./DoubaoOptionalReview";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PlatformCardHeader, { usePlatformPage } from "./PlatformCardHeader";
+import { LyricStylePicker } from "./LyricStyleLibrary";
+import { lyricStyleGuidanceLimit } from "../../shared/lyric-styles";
 
 export function DoubaoLyricFields({ value, accounts, change }: {
   value: DoubaoLyricOptions; accounts: PlatformAccount[]; change: (next: DoubaoLyricOptions) => void;
@@ -81,6 +83,8 @@ function DoubaoRunForm({ accounts, accountId, selectAccount }: {
   const call = useStudioRequest();
   const [options, setOptions] = useState<DoubaoLyricOptions>({ accountId, mode: defaultDoubaoLyricOptions.mode, ...singleReview });
   const [engine, setEngine] = useState("");
+  const [styleGuidance, setStyleGuidance] = useState("");
+  const [styleApplied, setStyleApplied] = useState(false);
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
   const edited = useRef(false);
@@ -113,6 +117,7 @@ function DoubaoRunForm({ accounts, accountId, selectAccount }: {
     if (!edited.current) {
       setOptions({ accountId, mode: run.mode, ...doubaoReviewOptions(run.reviewSettings) });
       setEngine(run.promptTemplateId);
+      setStyleGuidance(run.styleGuidance ?? "");
     }
   }, [running, run?.requestId, accountId, focus.id]);
   function change(value: DoubaoLyricOptions) {
@@ -129,10 +134,13 @@ function DoubaoRunForm({ accounts, accountId, selectAccount }: {
       if (running && run) next = await call("doubaoLyrics.stop", { accountId, requestId: run.requestId });
       else {
         const previous = retryRequest.current;
+        const guidance = styleGuidance.trim() || undefined;
         const same = previous?.accountId === accountId && previous.mode === options.mode && previous.promptTemplateId === engine &&
+          previous.styleGuidance === guidance &&
           previous.reviewSettings?.maxRounds === options.reviewSettings?.maxRounds && previous.reviewSettings?.targetScore === options.reviewSettings?.targetScore;
         id = same ? previous.requestId : crypto.randomUUID();
         const request: DoubaoLyricStart = { accountId, mode: options.mode, promptTemplateId: engine, requestId: id,
+          ...(guidance ? { styleGuidance: guidance } : {}),
           ...doubaoReviewOptions(options.reviewSettings) };
         retryRequest.current = request;
         next = await call(options.reviewSettings ? "doubaoLyrics.startReviewed" : "doubaoLyrics.start", request);
@@ -155,6 +163,9 @@ function DoubaoRunForm({ accounts, accountId, selectAccount }: {
         {(engines.value ?? []).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
       </select></label>
       <DoubaoLyricFields value={options} accounts={accounts} change={change} />
+      <LyricStylePicker disabled={busy || running} onApply={text => { edited.current = true; setStyleApplied(true); setStyleGuidance(text); }} />
+      {(styleApplied || !!styleGuidance) && <label>作词风格补充<textarea value={styleGuidance} maxLength={lyricStyleGuidanceLimit} rows={4}
+        onChange={event => { edited.current = true; setStyleGuidance(event.target.value); }} /></label>}
     </fieldset>
     {!accounts.length && <button type="button" onClick={() => go("platform-accounts", "doubao_web")}>添加豆包账号</button>}
     {engines.loading && <p role="status">正在读取提示词引擎…</p>}

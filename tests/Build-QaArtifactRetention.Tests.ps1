@@ -70,7 +70,73 @@ try {
   $report = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Now $future -Protection $protected
   Assert-Equal (Test-Path -LiteralPath $nested) $true 'recent nested output retained'
 
-  Write-Output 'PASS: marked old, fresh, unmarked, tampered, reserved, process, install, nested freshness'
+  $history = New-TestDirectory $testRoot 'historic-qa'
+  $payload = New-TestDirectory $history 'packages'
+  $account = New-TestDirectory $history 'private-profile'
+  $proof = Join-Path $history 'proof.json'
+  Set-Content -LiteralPath $proof -Value '{"fixture":true}'
+  Set-Content -LiteralPath (Join-Path $payload 'trial.nupkg') -Value 'temporary package'
+  Set-Content -LiteralPath (Join-Path $account 'Cookies') -Value 'account data'
+  $digest = (Get-FileHash -LiteralPath $proof).Hash.ToLowerInvariant()
+  $null = Register-RainfallHistoricalQaArtifact -BuildRoot $testRoot -RelativePath 'historic-qa/packages' `
+    -Evidence 'historic-qa/proof.json' -EvidenceSha256 $digest -Protection $protected
+  $blocked = $false
+  try {
+    $null = Register-RainfallHistoricalQaArtifact -BuildRoot $testRoot -RelativePath 'historic-qa/private-profile' `
+      -Evidence 'historic-qa/proof.json' -EvidenceSha256 $digest -Protection $protected
+  } catch { $blocked = $true }
+  Assert-Equal $blocked $true 'account directory could not be registered'
+  $null = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Now ([datetime]::UtcNow) -Protection $protected
+  Assert-Equal (Test-Path -LiteralPath $payload) $true 'new historical registration gets a seven-day retention window'
+  $oldTime = [datetime]::UtcNow.AddDays(-8)
+  [IO.Directory]::SetCreationTimeUtc($payload, $oldTime)
+  [IO.File]::SetLastWriteTimeUtc((Join-Path $payload 'result.txt'), $oldTime)
+  $packageFile = Join-Path $payload 'trial.nupkg'
+  [IO.File]::SetLastWriteTimeUtc($packageFile, $oldTime)
+  $blockedPaths = [pscustomobject]@{ Paths = @($payload); Processes = @() }
+  $report = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Protection $blockedPaths -ReviewedHistoricalPaths 'historic-qa/packages'
+  Assert-Equal $report.Removed 0 'reviewed cleanup respects active path protection'
+  Set-Content -LiteralPath $packageFile -Value 'new activity'
+  $report = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Protection $protected -ReviewedHistoricalPaths 'historic-qa/packages'
+  Assert-Equal $report.Removed 0 'reviewed cleanup respects recent payload writes'
+  [IO.File]::SetLastWriteTimeUtc($packageFile, $oldTime)
+  Set-Content -LiteralPath $proof -Value '{"fixture":false}'
+  $invalidProof = $false
+  try {
+    $null = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Protection $protected -ReviewedHistoricalPaths 'historic-qa/packages'
+  } catch { $invalidProof = $_.Exception.Message -like 'Reviewed historical payload lacks verified registration:*' }
+  Assert-Equal $invalidProof $true 'reviewed cleanup rejects changed proof'
+  Assert-Equal (Test-Path -LiteralPath $payload) $true 'changed proof blocked historical cleanup'
+  Set-Content -LiteralPath $proof -Value '{"fixture":true}'
+  $report = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Protection $protected -ReviewedHistoricalPaths 'historic-qa/packages'
+  Assert-Equal $report.Removed 1 'reviewed cleanup removed only the selected historical payload'
+  Assert-Equal (Test-Path -LiteralPath $payload) $false 'expired verified nested package cleared'
+  Assert-Equal (Test-Path -LiteralPath $proof) $true 'historical proof retained'
+  Assert-Equal (Test-Path -LiteralPath $account) $true 'account sibling retained'
+
+  $retained = Join-Path $testRoot 'retained-package.nupkg'
+  [IO.File]::WriteAllBytes($retained, [byte[]]::new(1MB))
+  $logical = 0L
+  $markerBytes = 0L
+  foreach ($name in 'qa-link-a', 'qa-link-b') {
+    $linked = Join-Path $testRoot $name
+    $null = New-Item -ItemType Directory -Path $linked
+    $null = New-Item -ItemType HardLink -Path (Join-Path $linked 'package.nupkg') -Target $retained
+    $marker = New-RainfallQaArtifactMarker -BuildRoot $testRoot -Directory $linked
+    $markerBytes += (Get-Item -LiteralPath $marker).Length
+    $logical += (Get-Item -LiteralPath (Join-Path $linked 'package.nupkg')).Length
+  }
+  $keepOther = [pscustomobject]@{ Paths = @($fresh); Processes = @() }
+  $report = Invoke-RainfallQaArtifactRetention -BuildRoot $testRoot -Now $past -Protection $keepOther
+  Assert-Equal $report.Removed 2 'two linked payload directories removed'
+  Assert-Equal $report.space.logicalBytesRemoved ($logical + $markerBytes) 'all deleted names counted logically'
+  Assert-Equal $report.space.uniqueFileBytesRemoved (1MB + $markerBytes) 'same NTFS file ID counted once across directories'
+  Assert-Equal $report.space.filesWithoutIdentity 0 'all files have NTFS identities'
+  Assert-Equal (Test-Path -LiteralPath $retained) $true 'external hard link still exists'
+  Assert-Equal ($null -ne $report.space.diskFreeDeltaBytes) $true 'volume delta measured independently'
+  Assert-Equal $report.space.diskFreeDeltaBytes ($report.space.diskFreeAfterBytes - $report.space.diskFreeBeforeBytes) 'volume delta equals observed change'
+
+  Write-Output 'PASS: marked and historical ownership, proof validation, active paths, account safety and age'
 } finally {
   $resolved = [IO.Path]::GetFullPath($testRoot)
   $temporary = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())

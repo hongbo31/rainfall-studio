@@ -10,8 +10,14 @@ import type { LyricJobHistoryCursor } from "../shared/lyric-writing";
 import type { InboxReceipt } from "../shared/inbox";
 import type { PlatformTarget } from "../shared/platform-config";
 import type { PublicationTaskHistoryEntry, PublicationTaskRunLog } from "../shared/publication-tasks";
+import type { PlanCenterRun } from "../shared/plan-center";
 import { artistProfileSchema, secondSingerSchema } from "../shared/local-artist";
 export type Row = Record<string, any>;
+export type TaskPlanRunSummary = Pick<PlanCenterRun, "id" | "state" | "source" | "reason" | "updatedAt"> & {
+  stopRequested: 0 | 1;
+  localPublication: "publish:fanqie" | "publish:migu" | null;
+  miguDetail: string | null;
+};
 const LARGE_INDEX_ASYNC_THRESHOLD = 2_000;
 const fanqiePollPredicate = `CASE WHEN json_valid(data) THEN (
   json_extract(data, '$.value.state')='ready'
@@ -2770,6 +2776,22 @@ export class Repository {
     const jsonMs = performance.now() - jsonStartedAt;
     this.reportQuery({ name: "settings.by-ids", operation: "read", durationMs: performance.now() - startedAt,
       sqlMs, jsonMs, rows: rows.length });
+    return rows;
+  }
+  taskPlanRunSummaries(ids: readonly string[]): TaskPlanRunSummary[] {
+    if (!ids.length) return [];
+    const startedAt = performance.now();
+    const rows = this.prepare(`SELECT ${settingValueField("data", "id")} AS id,
+      ${settingValueField("data", "state")} AS state, ${settingValueField("data", "source")} AS source,
+      ${settingValueField("data", "reason")} AS reason, ${settingValueField("data", "updatedAt")} AS updatedAt,
+      ${settingValueField("data", "stopRequested")} AS stopRequested,
+      ${settingValueField("data", "miguPublication.detail")} AS miguDetail,
+      CASE WHEN json_valid(data) THEN CASE WHEN ${localPublicationGraphSql("data", "snapshot.workflow.graph")}
+        THEN json_extract(data, '$.value.snapshot.workflow.graph.nodes[0]') END END AS localPublication
+      FROM settings WHERE id IN (SELECT 'plan-center:run:' || value FROM json_each(?)) AND json_valid(data)`)
+      .all(JSON.stringify(ids)) as TaskPlanRunSummary[];
+    const sqlMs = performance.now() - startedAt;
+    this.reportQuery({ name: "publication-task.plan-summaries", operation: "read", durationMs: sqlMs, sqlMs, jsonMs: 0, rows: rows.length });
     return rows;
   }
   planDotRunSettingsByIds(ids: readonly string[]): Map<string, Row> {
