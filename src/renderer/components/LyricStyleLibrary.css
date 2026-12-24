@@ -1,0 +1,56 @@
+.style-directory-path {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.style-directory-grid {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 245px), 1fr));
+  margin: 8px 0 16px;
+}
+
+.style-directory-grid button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--control);
+}
+
+.style-directory-grid button:hover,
+.style-directory-grid button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.style-directory-grid small {
+  margin-left: auto;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.style-folder-icon {
+  flex: 0 0 17px;
+  height: 12px;
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+  color: var(--accent);
+}
+
+.style-folder-icon::before {
+  content: "";
+  display: block;
+  width: 7px;
+  height: 3px;
+  margin: -4px 0 0 -1px;
+  border: 1px solid currentColor;
+  border-bottom: none;
+  border-radius: 2px 2px 0 0;
+}
