@@ -199,7 +199,7 @@ export class QishuiStudio {
       if (projectId) protectedIds.add(projectId);
       task.guard();
       if (keepConversation) cleanupPage = await openBackgroundOfficialPage(page);
-      await deleteQishuiUntitledProjects(cleanupPage, task.guard, protectedIds);
+      await deleteQishuiUntitledProjects(cleanupPage, task.guard, protectedIds, () => this.linkedProjectIds(accountId));
     } catch (error) {
       await recordBrowserStep("wait", "error", "project-files-cleanup", {
         target: "untitled-projects", code: error instanceof Error ? error.message : undefined });
