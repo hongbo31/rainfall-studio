@@ -283,7 +283,7 @@ const projects = `<meta charset="utf-8"><span onclick="openProjects()">工程文
     const list = document.querySelector('#projects');
     list.setAttribute('aria-busy', 'true');
     setTimeout(() => {
-      const items = [['新项目', 'old'], ['保留的工程', 'keep'], ['新项目', 'current']];
+      const items = [['新项目', 'old'], ['同一首歌', 'keep'], ['同一首歌', 'current']];
       if (window.fixtureUnidentifiedProject) items.push(['新项目', 'unknown']);
       for (const [name, id] of items) {
         const card = document.createElement('article');
@@ -510,8 +510,9 @@ for (const [scenario, title] of [
     if (resumeDownload) recordQishuiStudioCheckpoint(repo, checkpoint);
     checkpoints.push(structuredClone(checkpoint));
   };
-  let studio = new QishuiStudio(root, record,
-    async () => scenario === "publish" ? ["old"] : [], undefined, async (_accountId, _context, runId) => {
+  const linkedProjectIds = async () => scenario === "publish" ? ["old", "keep"] : ["keep"];
+  let studio = new QishuiStudio(root, record, linkedProjectIds, undefined,
+    async (_accountId, _context, runId) => {
       closedPlanIds.push({ runId, pageClosed: page.isClosed(), phase: checkpoints.at(-1).phase });
     });
   const plan = scenario === "plan" || instrumental || liveRelease ? { runId: "fixture-plan", check: async () => {},
@@ -540,7 +541,7 @@ for (const [scenario, title] of [
     await page.close();
     const resumedPage = await context.newPage();
     // A fresh studio instance verifies recovery using the original durable checkpoint and files.
-    studio = new QishuiStudio(root, record);
+    studio = new QishuiStudio(root, record, linkedProjectIds);
     studio.start(input, settings, () => {}, async () => resumedPage, undefined, undefined, undefined, archive, saved);
     const resumeDeadline = Date.now() + 60_000;
     while (studio.status(accountId)?.state === "running" && Date.now() < resumeDeadline)
