@@ -106,7 +106,7 @@ async function click(locator: Locator, guard: Guard, code?: string, waitTimeout 
   guard();
 }
 
-export async function deleteQishuiUntitledProjects(page: Page, check: Guard, protectedProjectIds: ReadonlySet<string> = new Set(),
+export async function deleteQishuiUnlinkedProjects(page: Page, check: Guard, protectedProjectIds: ReadonlySet<string>,
   refreshLinkedIds?: () => Promise<string[]>) {
   const assetsUrl = qishuiOrigin + "/studio/assets";
   const error = "QISHUI_PROJECT_CLEANUP_UNVERIFIED";
@@ -133,12 +133,12 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
   }, readyTimeout, "QISHUI_PROJECT_TAB_UNAVAILABLE");
   await click(tab, guard, "QISHUI_PROJECT_TAB_UNAVAILABLE", readyTimeout, "project-files-tab");
 
+  // Song titles are editable and can be shared by multiple IDs. Only linked IDs protect a project.
   const protectedIds = new Set(protectedProjectIds);
   const more = 'div[aria-label="更多操作"]';
   const list = page.locator('[role="list"][aria-label="工程文件列表"]:visible');
   const scrollRoot = page.locator("[data-assets-page-v2-scroll-root]:visible").filter({ has: list });
-  const projects = page.locator('article[aria-label="新项目"], article[aria-label="未命名工程 1"]')
-    .filter({ visible: true, has: page.locator(more) });
+  const projects = page.locator("article[aria-label]").filter({ visible: true, has: page.locator(more) });
   const panels = page.getByRole("tabpanel").filter({ visible: true });
   const loading = '[aria-busy="true"], .semi-spin-spinning, .semi-skeleton-active';
   const waitingSince = performance.now();
@@ -156,7 +156,7 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
       previousCount = undefined;
       return;
     }
-    // The official list appends 30 assets per page. A page of named or protected rows is not the end.
+    // The official list appends 30 assets per page. A page of protected rows is not the end.
     const loaded = await list.locator('[role="listitem"][data-asset-id]').count();
     const fingerprint = current + ":" + loaded;
     if (fingerprint !== previousCount) {
@@ -168,16 +168,22 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
     }
     if (performance.now() - stableSince >= (loaded ? 1_600 : 1_000)) return current;
   }, 60_000, "QISHUI_PROJECT_LIST_UNAVAILABLE");
-  await recordBrowserStep("wait", "ok", "project-files-count", { target: `untitled-project-count:${count}` });
+  await recordBrowserStep("wait", "ok", "project-files-count", { target: `project-count:${count}` });
   if (count === 0) return;
 
   const deleteAction = exactSpan(/^删除$/u);
   const scopedDelete = deleteAction.and(page.locator('[role="menu"] span, .semi-dropdown-menu span'));
   const deleteDialog = page.locator('[role="dialog"], [role="alertdialog"], .semi-modal-content, [aria-modal="true"]')
     .filter({ has: page.getByText(/^确定删除工程文件[？?]$/u) }).filter({ visible: true });
-  const deleteTarget = (name: string) => deleteDialog.locator('[class*="deleteConfirmTarget-"]')
-    .filter({ hasText: new RegExp("^" + name + "$", "u") })
-    .or(deleteDialog.getByText(new RegExp("确认删除\\s*" + name + "\\s*吗[？?]", "u"))).filter({ visible: true });
+  const matchesDeleteTarget = async (name: string) => {
+    const target = deleteDialog.locator('[class*="deleteConfirmTarget-"]:visible');
+    const count = await target.count();
+    if (count) return count === 1 && (await target.textContent())?.trim() === name;
+    // Older dialogs render the prompt as plain text. Song names can contain regular expression syntax.
+    const prompt = "确认删除" + name + "吗";
+    return await deleteDialog.getByText(prompt + "？", { exact: true })
+      .or(deleteDialog.getByText(prompt + "?", { exact: true })).filter({ visible: true }).count() === 1;
+  };
   // The current modal uses aria-label="confirm" with "删除" as its visible text.
   const dialogDelete = deleteDialog.getByRole("button").filter({ has: deleteAction }).filter({ visible: true });
   const confirm = page.getByRole("button", { name: "确定", exact: true })
@@ -193,7 +199,7 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
     if (await scopedDelete.count()) throw Error("QISHUI_PROJECT_DELETE_MENU_UNAVAILABLE");
     const trigger = project.locator(more).filter({ visible: true });
     await project.hover({ timeout: readyTimeout });
-    await click(trigger, guard, "QISHUI_PROJECT_MORE_UNAVAILABLE", readyTimeout, "untitled-project-more");
+    await click(trigger, guard, "QISHUI_PROJECT_MORE_UNAVAILABLE", readyTimeout, "project-more");
     const remove = await waitFor(guard, async () => {
       if (await scopedDelete.count() === 1) return scopedDelete;
       if (legacy && unrelatedDelete === 0 && await deleteAction.count() === 1) return deleteAction;
@@ -203,14 +209,14 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
     const confirmation = await waitFor(guard, async () => {
       const dialogs = await deleteDialog.count();
       if (dialogs > 0) {
-        if (dialogs !== 1 || !await deleteTarget(name).count()) throw Error(error);
+        if (dialogs !== 1 || !await matchesDeleteTarget(name)) throw Error(error);
         const deleteButtons = await dialogDelete.count();
         if (deleteButtons === 1) return dialogDelete;
         if (deleteButtons === 0 && await dialogConfirm.count() === 1) return dialogConfirm;
         return;
       }
       // Older projects used a generic confirmation inside the project dialog.
-      if (legacy && name === "新项目") {
+      if (legacy) {
         const oldConfirm = scopedConfirm.and(page.getByRole("dialog")
           .filter({ has: page.getByText(/^确定删除工程吗[？?]$/u) }).getByRole("button"))
           .or(scopedConfirm.and(page.locator(".semi-popconfirm button[aria-label=确认删除]")));
@@ -224,7 +230,7 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
     await click(confirmation, guard, "QISHUI_PROJECT_DELETE_CONFIRM_UNAVAILABLE", readyTimeout, "confirm-project-delete", async () => {
       guard();
       await verify();
-      if ((!legacy || await deleteDialog.count()) && !await deleteTarget(name).count()) throw Error(error);
+      if ((!legacy || await deleteDialog.count()) && !await matchesDeleteTarget(name)) throw Error(error);
       guard();
     });
     let removalChecks = 0;
@@ -246,15 +252,15 @@ export async function deleteQishuiUntitledProjects(page: Page, check: Guard, pro
       links: [...row.querySelectorAll("a[href]")].map(anchor => anchor.getAttribute("href") ?? ""),
     };
   }));
+  const modern = await list.count() > 0;
   const identify = (row: Awaited<ReturnType<typeof readCards>>[number]) => {
-    if (!row.isProject || (row.title !== undefined && row.title !== row.name)) return;
+    if (!row.name.trim() || !row.isProject || (row.title !== undefined && row.title !== row.name)) return;
     if (modern && !row.assetId) return;
     if (row.assetId != null && (!/^\d+$/u.test(row.assetId) || !row.title)) return;
     const ids = new Set([row.assetId, row.dataId?.trim(), ...row.links.map(qishuiProjectIdFromUrl)].filter(Boolean));
     if (ids.size === 1) return [...ids][0];
   };
   const attribute = (value: string) => `"${value.replace(/[\\"\n\r\f]/gu, ch => `\\${ch.codePointAt(0)!.toString(16)} `)}"`;
-  const modern = await list.count() > 0;
   const rows = await readCards(modern ? list.locator("article").and(projects) : projects);
   const seen = new Set<string>();
   let skipped = false;

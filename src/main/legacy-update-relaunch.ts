@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const previousDirectory = "app-0.12.0-preview48";
-const targetDirectory = "app-0.12.0-preview58";
+const targetDirectory = "app-0.12.0-preview59";
 
 function receiptPath(executable: string) {
   const target = path.dirname(executable);

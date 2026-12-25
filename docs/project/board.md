@@ -1,5 +1,7 @@
 # Rainfall Studio 项目台账
 
+2026-12-25，preview.59 按 ID 清理有歌名的未关联工程，保护当前工程和同账号已关联项。[验证记录](../../handoff/2026-12-25-preview59-release.md)
+
 2026-12-25，妙响默认工程清理和热更新验收规则纳入 [preview.58](../../handoff/2026-12-25-preview58-release.md)。
 
 2026-12-25，Windows 安装版热更新列入每版发布验收。运行中获取新版、下载流量和后台安全切换分别核验。preview.57 更新与登录回归 37/37 通过。[持续交付要求与验证范围](../../handoff/2026-12-25-client-hot-update.md)

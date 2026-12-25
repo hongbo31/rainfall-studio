@@ -15,7 +15,7 @@ const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
   findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, openQishuiClassicCandidateEditor, splitQishuiClassicTwoTracks,
-  deleteQishuiUntitledProjects, releaseAudioReadiness, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction,
+  deleteQishuiUnlinkedProjects, releaseAudioReadiness, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction,
   readBrowserStepLogs, withBrowserStepLog,
 } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 
@@ -1925,6 +1925,7 @@ async function projectAssets(t, scenario = "") {
       const list = root.firstElementChild;
       const scenario = "${scenario}";
       const unnamed = "未命名工程 1";
+      const song = "风吹过 (Live) [A+B] 2.0?";
       function add(id, name) {
         const row = document.createElement("div");
         row.role = "listitem";
@@ -1942,7 +1943,7 @@ async function projectAssets(t, scenario = "") {
             menu.remove();
             const modal = document.createElement("div");
             modal.role = "dialog";
-            const target = scenario === "wrong" ? "有歌名的工程" : name;
+            const target = scenario === "wrong" ? "风吹过 (Live) [A+B] 2.0? 续篇" : name;
             modal.innerHTML = '<h5>确定删除工程文件？</h5><p>确认删除<span class="deleteConfirmTarget-test">' +
               target + '</span>吗？</p><button aria-label="confirm"><span>删除</span></button>';
             document.body.append(modal);
@@ -1963,18 +1964,19 @@ async function projectAssets(t, scenario = "") {
           add("789", unnamed);
           add("789", unnamed);
         } else if (scenario) {
-          add("${unused}", unnamed);
+          add("${unused}", song);
         } else {
           add("${linked}", unnamed);
           add("222", "未命名工程 1 的故事");
           add("223", "未命名工程 2");
-          add("224", "有歌名的工程");
+          add("224", song);
+          add("227", song);
           root.onscroll = () => {
             root.onscroll = null;
             setTimeout(() => {
               add("${unused}", unnamed);
               add("225", "新项目");
-              add("226", "新项目");
+              add("226", song);
             }, 300);
           };
         }
@@ -1983,19 +1985,19 @@ async function projectAssets(t, scenario = "") {
   return { page, linked, unused };
 }
 
-test("工程文件按完整字符串 ID 跨页清理两个默认名称，保护同名链接和已有歌名", async t => {
+test("工程文件按完整字符串 ID 跨页清理，保护已关联的同名歌曲和默认名工程", async t => {
   const { page, linked, unused } = await projectAssets(t);
   assert.equal(Number(linked), Number(unused));
-  await deleteQishuiUntitledProjects(page, () => {}, new Set([linked]), async () => [linked, "226"]);
-  assert.deepEqual(await page.evaluate(() => window.removed), [unused, "225"]);
+  await deleteQishuiUnlinkedProjects(page, () => {}, new Set([linked, "224"]), async () => [linked, "224", "226"]);
+  assert.deepEqual(await page.evaluate(() => window.removed), ["222", "223", "227", unused, "225"]);
   assert.deepEqual(await page.locator("[data-asset-id]").evaluateAll(rows => rows.map(row => row.dataset.assetId)),
-    [linked, "222", "223", "224", "226"]);
+    [linked, "224", "226"]);
 });
 
 for (const scenario of ["invalid", "wrong", "rename", "linked"]) {
   test("工程文件缺失或冲突的 ID、弹窗错位、改名、新关联均禁止确认 " + scenario, async t => {
     const { page, unused } = await projectAssets(t, scenario);
-    await assert.rejects(deleteQishuiUntitledProjects(page, () => {}, new Set(),
+    await assert.rejects(deleteQishuiUnlinkedProjects(page, () => {}, new Set(),
       async () => scenario === "linked" ? [unused] : []), /QISHUI_PROJECT_CLEANUP_UNVERIFIED/u);
     assert.deepEqual(await page.evaluate(() => window.removed), []);
   });
@@ -2063,7 +2065,7 @@ test("工程文件等待四秒并逐项删除，只确认当前工程，保留�
         }, 750);
       };
     </script>` }));
-  await deleteQishuiUntitledProjects(page, () => {}, new Set(["protected"]));
+  await deleteQishuiUnlinkedProjects(page, () => {}, new Set(["protected"]));
   assert.deepEqual(removed, ["old-1", "old-2"]);
   assert.equal(await page.locator('article[aria-label="新项目"]').count(), 2);
   assert.equal(await page.evaluate(() => window.wrongDelete), undefined);
