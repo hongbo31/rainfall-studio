@@ -898,10 +898,11 @@ test("汽水专业模式在提交前复核并恢复重绘清空的歌词和风�
   assert.equal(await page.locator("body").getAttribute("data-sent"), "1");
 });
 
-for (const [variant, labelled, decorative] of [
+for (const [variant, labelled, decorative, delayedPointer] of [
   ["旧版开关", false, false],
   ["官网开关滑块", true, false],
   ["官网装饰滑块，轨道可点击", true, true],
+  ["官网滑块的指针核对延迟", true, false, true],
 ]) test(`汽水灵感创作确认纯音乐切换完成后再填词稿风格，空作品列表仍可生成（${variant}）`, async t => {
   const knob = `<div class="semi-switch-knob" aria-hidden="true"
     style="position:absolute;left:9px;width:4px;height:18px;background:white;${decorative ? "pointer-events:none" : ""}"></div>`;
@@ -927,6 +928,13 @@ for (const [variant, labelled, decorative] of [
     .replace('<button>来自PC</button>', '<p>期待你的作品</p>')
     .replace("addCard('301_302', '历史作品', 120000);", "");
   const { page, input, settings, guard } = await setup(t, emptyStudio);
+  if (delayedPointer) {
+    const move = page.mouse.move.bind(page.mouse);
+    page.mouse.move = async (...args) => {
+      await page.waitForTimeout(550);
+      return move(...args);
+    };
+  }
   const creation = await prepareQishuiCreation(page, input, settings, guard);
   assert.equal(await page.getByRole("switch").isChecked(), true);
   assert.equal(await page.locator("body").getAttribute("data-pure-clicks"), "1");

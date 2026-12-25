@@ -223,6 +223,10 @@ function install(options) {
             const retry = document.createElement("span");
             retry.textContent = "重新上传";
             row.cells[2].replaceChildren(retry);
+            if (options.audioRetryControlDelay) {
+              retry.style.pointerEvents = "none";
+              setTimeout(() => { retry.style.pointerEvents = ""; }, options.audioRetryControlDelay);
+            }
             retry.onclick = () => {
               attempts.push(name);
               row.cells[2].replaceChildren();

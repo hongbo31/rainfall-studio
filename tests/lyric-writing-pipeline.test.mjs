@@ -61,6 +61,34 @@ function exclusions(request, heading) {
   return JSON.parse(line.slice(heading.length));
 }
 
+test("发布账号风格模块按目录成对取材，重读沿用原抽样", t => {
+  const f = setup(t);
+  const artist = f.repo.get("accountLocalArtists", f.artistId);
+  const category = "粤语流行·46-60岁";
+  f.repo.save("accountLocalArtists", { ...artist, promptTemplateId: null, lyricStyleId: category });
+  const input = f.input();
+  f.service.start(input);
+  const original = f.repo.get("lyricJobs", input.id);
+  assert.equal(original.templateName, category);
+  assert.ok(original.template.startsWith("请根据风格描述和歌词分析给我生成歌词和两首歌名。"));
+  assert.ok(!original.template.includes(f.template));
+  f.service.start(input);
+  const stored = f.repo.get("lyricJobs", input.id);
+  assert.equal(stored.styleReferenceId, original.styleReferenceId);
+  assert.equal(stored.template, original.template);
+  const request = f.service.claim(input.id);
+  assert.ok(request.messages[1].content.includes(original.template));
+  assert.equal(f.record(request, { style, lyrics: initial, language: "中文" }).phase, "score");
+  const review = f.service.claim(input.id);
+  assert.ok(review.messages[1].content.includes(original.template));
+  f.record(review, { analysis: "隔离测试", lyrics: optimized, score: 88 });
+  const naming = f.service.claim(input.id);
+  assert.ok(naming.messages[0].content.includes("alternateTitle"));
+  const job = f.record(naming, { title: "测试甲一", alternateTitle: "测试乙二" });
+  assert.equal(job.state, "complete");
+  assert.deepEqual(job.versions.map(v => [v.title, v.alternateTitle]), [["测试甲一", "测试乙二"]]);
+});
+
 test("人声统一经过初稿、优化评分、命名，分数低也只评审一次，符号和空行原样保留", t => {
   const f = setup(t);
   f.history.accept(f.engine, randomUUID(), ["先前蓝本"]);

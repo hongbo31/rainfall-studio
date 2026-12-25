@@ -19,9 +19,11 @@ const { outputFiles } = await build({
     export { saveAccountLocalArtist } from './src/core/account-local-artists';
     export { ProviderTextAdapter } from './src/core/workflow/provider-text';
     export { saveGenerationConfig } from './src/core/generation-config';
+    export { drawStyleContext } from './src/core/lyric-styles';
     export { TianyinLyrics } from './src/core/tianyin-lyrics';
     export { tianyinPlanIssue } from './src/core/plan-tianyin-lyrics';
     export { planPuleAction } from './src/core/plan-pule';
+    export { freezeQishuiStudioPlan } from "./src/core/plan-qishui-studio";
     export { planQishuiStudioAction } from './src/core/plan-qishui-studio';
     export { planStageStatus } from './src/renderer/plan-execution-labels';
     export { saveQishuiStudioSettings, listQishuiStyles, saveQishuiStyle, listQishuiStudioGeneratedCandidates, readQishuiStudioRun,
@@ -106,6 +108,7 @@ function fixture(t, { secondSinger, instrumental = false, vocalGender = "female"
       archive ? [{ accountId, root: path.resolve("fixture-download"), rootIdentity: "fixture", name: "fixture" }] : [] });
   const lyrics = new LyricWritingService(repo, now);
   const studio = { repo, root, mode: "production", now, planCenterService: () => center, lyricWritingService: () => lyrics,
+    snapshotRevision: scope => String(repo.centerChangeVersion(scope)),
     get: (table, id) => repo.get(table, id), all: table => repo.all(table), save: (table, row) => repo.save(table, row),
     locate: id => ({ file: repo.get("assets", id).file }),
     saveWork: fields => repo.save("works", { ...fields, id: randomUUID() }),
@@ -175,6 +178,45 @@ function qishuiFixture(x, withLyrics = false, songType = "instrumental", promptO
   return { plan, run, settings, action };
 }
 
+test("style category in a Qishui plan draws one complete pair per writing job without a custom engine", t => {
+  const x = fixture(t, { archive: false });
+  const lyricStyleId = "粤语流行·46-60岁";
+  const { run } = qishuiFixture(x, true, "vocal", undefined, {}, defaults =>
+    saveQishuiStyle(x.repo, { ...defaults, name: "粤语风格", promptTemplateId: null, lyricStyleId }));
+  const engine = run.snapshot.workflow.qishuiStudioSnapshot.prompt;
+  assert.equal(engine.lyricStyleId, lyricStyleId);
+  assert.equal(x.repo.maybe("promptTemplates", engine.id), undefined);
+  tickPlanCenter(x.studio);
+  const [ready] = x.lyrics.ready();
+  const request = x.lyrics.claim(ready.id);
+  const saved = x.repo.get("lyricJobs", ready.id);
+  assert.match(saved.styleReferenceId, /^[a-f0-9]{64}$/u);
+  assert.equal(saved.templateName, lyricStyleId);
+  assert.equal(saved.referenceCount, 0);
+  assert.ok(request.messages[1].content.startsWith("请根据风格描述和歌词分析给我生成歌词和两首歌名。"));
+  assert.ok(request.messages[1].content.includes("【风格描述词】"));
+  assert.ok(request.messages[1].content.includes("【歌词分析】"));
+  assert.ok(request.messages[1].content.includes(saved.template));
+  assert.ok(!engine.content.includes("【歌词分析】"));
+});
+
+test("Fanqie publication artist supplies the category instead of the generator account default", t => {
+  const x = fixture(t, { archive: false });
+  const { plan } = qishuiFixture(x, true, "vocal");
+  const accountId = randomUUID(), artistId = randomUUID(), category = "粤语流行·46-60岁";
+  x.repo.save("accounts", { id: accountId, provider: "fanqie", name: "隔离发布账号" });
+  x.repo.save("accountLocalArtists", { ...x.artist, id: artistId, accountId, promptTemplateId: null, lyricStyleId: category });
+  const workflow = { ...plan.workflow, qishuiStudio: { ...plan.workflow.qishuiStudio,
+    publication: { platform: "fanqie", accountId, artistId } } };
+  const resolved = compiled.exports.freezeQishuiStudioPlan(x.repo, { ...plan, workflow });
+  const target = resolved.workflow.qishuiStudioSnapshot;
+  assert.equal(target.promptTemplateId, null);
+  assert.equal(target.prompt.lyricStyleId, category);
+  assert.equal(target.prompt.name, category);
+  assert.equal(target.accountId, workflow.accountId);
+  assert.notEqual(target.prompt.id, plan.workflow.qishuiStudioSnapshot.prompt.id);
+});
+
 test("Qishui graph schema keeps legacy lyric connections readable", () => {
   const legacyGraph = { nodes: ["lyrics", "music:qishui_studio"],
     edges: [{ from: "lyrics", to: "music:qishui_studio" }] };
@@ -182,6 +224,44 @@ test("Qishui graph schema keeps legacy lyric connections readable", () => {
   const tianyinGraph = { nodes: ["tianyin_lyrics", "music:qishui_studio"],
     edges: [{ from: "tianyin_lyrics", to: "music:qishui_studio" }] };
   assert.equal(PlanWorkflowGraphSchema.safeParse(tianyinGraph).success, true);
+});
+
+test("a changed publication account and non-default style round-trip across all three writing nodes", t => {
+  const x = fixture(t, { archive: false });
+  const { plan, settings, run } = qishuiFixture(x, true, "vocal");
+  x.rpc("stop", { runId: run.id });
+  const accountId = randomUUID(), writerId = randomUUID();
+  x.repo.save("accounts", { id: accountId, provider: "qishui", name: "另一个发布账号" });
+  x.repo.save("accounts", { id: writerId, provider: "netease_tianyin", name: "天音账号" });
+  saveQishuiStudioSettings(x.repo, { ...settings, accountId, songType: "instrumental" });
+  const selected = saveQishuiStyle(x.repo, { ...settings, accountId, promptTemplateId: null,
+    name: "发布账号指定风格", lyricStyleId: "粤语流行·46-60岁" });
+  assert.equal(selected.isDefault, false);
+  const nodes = ["lyrics", "tianyin_lyrics", "music:qishui_studio"];
+  const workflow = { ...plan.workflow, qishuiStudioSnapshot: undefined,
+    graph: { nodes, edges: nodes.slice(1).map((to, i) => ({ from: nodes[i], to })) },
+    lyricStyleFields: ["description"],
+    tianyinLyrics: { accountId: writerId, writer: "云疏月", prompt: "计划文案",
+      promptSource: { kind: "style", description: false, analysis: true } },
+    qishuiStudio: { ...plan.workflow.qishuiStudio, writingMode: "ai", styleFields: ["description", "analysis"],
+      styleTemplateId: selected.id, publication: { platform: "qishui", accountId, styleTemplateId: selected.id },
+      aiSong: { modelCategory: "auto", inspiration: "计划灵感", materials: { referenceImages: [], characters: [], scenes: [] } },
+      aiInputs: { titleA: "title", titleB: "alternateTitle", inspiration: ["style"] } } };
+  const saved = x.rpc("save", { expectedRevision: plan.revision, plan: { ...plan, workflow } });
+  const reopened = x.rpc("dashboard", { page: 1, query: "", pageSize: 50 }).rows[0].plan;
+  assert.equal(reopened.revision, saved.revision);
+  const updated = x.rpc("run", { ...x.startInput(reopened), confirmGeneration: true });
+  for (const current of [reopened.workflow, updated.snapshot.workflow]) {
+    assert.equal(current.accountId, settings.accountId);
+    assert.deepEqual(current.qishuiStudio.publication, workflow.qishuiStudio.publication);
+    assert.equal(current.qishuiStudio.styleTemplateId, selected.id);
+    assert.deepEqual(current.lyricStyleFields, workflow.lyricStyleFields);
+    assert.deepEqual(current.tianyinLyrics, workflow.tianyinLyrics);
+    assert.deepEqual(current.qishuiStudio.styleFields, workflow.qishuiStudio.styleFields);
+    assert.equal(current.qishuiStudioSnapshot.prompt.lyricStyleId, selected.settings.lyricStyleId);
+    assert.equal(current.qishuiStudioSnapshot.styleTemplateName, selected.name);
+  }
+  assert.equal(new CenterStore(x.repo).get("run", run.id).snapshot.workflow.qishuiStudioSnapshot.prompt.id, settings.promptTemplateId);
 });
 
 test("both center lists read saved AI lyrics to Tianyin to Qishui plans and execution snapshots", t => {
@@ -228,22 +308,255 @@ test("the plan dashboard reads a stored workflow style-template name in an execu
   assert.equal(store.get("run", run.id).snapshot.workflowSnapshot.styleTemplateName, "测试风格模板");
 });
 
-for (const source of ["legacy", "engine", "upstream", "custom"]) {
+test("Qishui AI refuses an oversized reference instead of submitting truncated inspiration", t => {
+  const x = fixture(t, { archive: false });
+  const { action, run } = qishuiFixture(x, false, "vocal", undefined, {
+    writingMode: "ai", styleFields: ["analysis"], titleA: "测试题目一", titleB: "测试题目二",
+    aiSong: { modelCategory: "auto", inspiration: "测".repeat(50_000),
+      materials: { referenceImages: [], characters: [], scenes: [] } },
+  }, defaults => saveQishuiStyle(x.repo, { ...defaults, name: "长度测试", promptTemplateId: null, lyricStyleId: "粤语流行·46-60岁" }));
+  assert.deepEqual(action("Jobs"), []);
+  const [item] = new CenterStore(x.repo).all("item", { field: "runId", values: [run.id] });
+  const [stage] = new CenterStore(x.repo).stagesForRunItem(run.id, item.id);
+  assert.equal(stage.reason, "QISHUI_STYLE_REFERENCE_TOO_LONG");
+  assert.equal(stage.externalTaskId, undefined);
+});
+
+for (const fields of [["description"], ["analysis"], ["description", "analysis"]]) {
+  test("Qishui AI style reference stays paired across polls: " + fields.join("+"), t => {
+    const x = fixture(t, { archive: false });
+    const category = "粤语流行·46-60岁";
+    const { action, run } = qishuiFixture(x, false, "vocal", undefined, {
+      writingMode: "ai", styleFields: fields, titleA: "测试标题甲", titleB: "测试标题乙",
+      aiSong: { modelCategory: "auto", inspiration: fields.length === 1 ? "手动文案" : "",
+        materials: { referenceImages: [], characters: [], scenes: [] } },
+    }, defaults => saveQishuiStyle(x.repo, { ...defaults, name: "测试模板", promptTemplateId: null, lyricStyleId: category }));
+    const [first] = action("Jobs");
+    const [again] = action("Jobs");
+    assert.equal(again.input.requestId, first.input.requestId);
+    const text = first.input.aiSong.inspiration;
+    assert.equal(again.input.aiSong.inspiration, text);
+    assert.equal(text.startsWith("手动文案"), fields.length === 1);
+    assert.equal(text.includes("【风格描述】"), fields.includes("description"));
+    assert.equal(text.includes("【歌词分析】"), fields.includes("analysis"));
+    const [item] = new CenterStore(x.repo).all("item", { field: "runId", values: [run.id] });
+    assert.equal(item.qishuiStyleReference.category, category);
+    assert.ok(text.endsWith(item.qishuiStyleReference.content));
+    assert.equal(x.lyrics.ready().length, 0);
+  });
+}
+
+test("Qishui AI combines custom, upstream and paired style text from a single reference", t => {
+  const x = fixture(t, { archive: false });
+  const category = "粤语流行·46-60岁";
+  const { action, run } = qishuiFixture(x, true, "instrumental", undefined, {
+    writingMode: "ai", styleFields: ["description", "analysis"],
+    aiSong: { modelCategory: "auto", inspiration: "文案标记", materials: { referenceImages: [], characters: [], scenes: [] } },
+    aiInputs: { titleA: "title", titleB: "alternateTitle", inspiration: ["style"] },
+  }, defaults => saveQishuiStyle(x.repo, { ...defaults, name: "测试模板", promptTemplateId: null, lyricStyleId: category }),
+  false, undefined, { titleOnly: { source: "style" } });
+  tickPlanCenter(x.studio);
+  const [{ id }] = x.lyrics.ready();
+  recordLyricReply(x.lyrics, x.lyrics.claim(id), { title: "测试一名", alternateTitle: "测试二名" });
+  tickPlanCenter(x.studio);
+  const [task] = action("Jobs");
+  const [item] = new CenterStore(x.repo).all("item", { field: "runId", values: [run.id] });
+  const saved = x.repo.get("lyricJobs", id);
+  assert.equal(item.qishuiStyleReference.referenceId, saved.styleReferenceId);
+  assert.ok(task.input.aiSong.inspiration.startsWith("文案标记"));
+  assert.ok(task.input.aiSong.inspiration.includes(saved.draft.style));
+  assert.ok(task.input.aiSong.inspiration.endsWith(saved.template));
+});
+
+test("title-only reads the custom prompt body and retries missing names without writing lyrics", t => {
+  const x = fixture(t, { archive: false });
+  const naming = { source: "style" };
+  const { run } = qishuiFixture(x, true, "instrumental", undefined, {}, undefined, false, undefined,
+    { titleOnly: naming });
+  const item = x.center.list().items.find(row => row.runId === run.id);
+  tickPlanCenter(x.studio);
+  const [{ id }] = x.lyrics.ready();
+  const request = x.lyrics.claim(id);
+  assert.equal(request.phase, "title");
+  const prompt = run.snapshot.workflow.qishuiStudioSnapshot.prompt;
+  assert.ok(request.messages.at(-1).content.includes(prompt.content));
+  assert.ok(!request.messages.at(-1).content.includes("【歌词分析】"));
+  assert.equal(x.repo.get("lyricJobs", id).styleReferenceId, undefined);
+  recordLyricReply(x.lyrics, request, { title: "测试主名" });
+  const retry = x.lyrics.claim(id);
+  assert.equal(retry.phase, "title");
+  recordLyricReply(x.lyrics, retry, { title: "测试主名", alternateTitle: "测试副名" });
+  tickPlanCenter(x.studio);
+  const result = x.center.list().items.find(row => row.id === item.id).material;
+  assert.equal(result?.title, "测试主名");
+  assert.equal(result?.alternateTitle, "测试副名");
+  assert.equal(result?.lyrics, null);
+});
+
+for (const field of ["description", "analysis"]) {
+  for (const onlyNames of [true, false]) {
+    test(`AI writing reads only the checked style field ${field} for ${onlyNames ? "title" : "lyrics"}`, t => {
+      const x = fixture(t, { archive: false });
+      const { run } = qishuiFixture(x, true, "instrumental", undefined, {}, defaults =>
+        saveQishuiStyle(x.repo, { ...defaults, name: "测试风格", promptTemplateId: null, lyricStyleId: "粤语流行·46-60岁" }),
+        false, undefined, { lyricStyleFields: [field], ...(onlyNames && { titleOnly: { source: "style" } }) });
+      tickPlanCenter(x.studio);
+      const [{ id }] = x.lyrics.ready();
+      const request = x.lyrics.claim(id);
+      const saved = x.repo.get("lyricJobs", id);
+      const input = request.messages.at(-1).content;
+      assert.equal(request.phase, onlyNames ? "title" : "generate");
+      assert.equal(input.includes("【风格描述词】") || input.includes("【风格描述】"), field === "description");
+      assert.equal(input.includes("【歌词分析】"), field === "analysis");
+      assert.ok(input.includes(saved.template));
+      assert.match(saved.styleReferenceId, /^[a-f0-9]{64}$/u);
+      assert.notEqual(saved.template, run.snapshot.workflow.qishuiStudioSnapshot.prompt.content);
+    });
+  }
+}
+
+test("Tianyin refuses oversized style prompts without submitting partial files", t => {
+  const x = fixture(t, { archive: false });
+  const accountId = x.repo.save("accounts", { id: randomUUID(), provider: "netease_tianyin", name: "天音账号" }).id;
+  const writer = new TianyinLyrics(x.repo);
+  x.studio.tianyinLyricsService = () => writer;
+  const nodes = ["tianyin_lyrics", "music:qishui_studio"];
+  const { run } = qishuiFixture(x, true, "vocal", undefined, {}, defaults =>
+    saveQishuiStyle(x.repo, { ...defaults, name: "风格测试", promptTemplateId: null, lyricStyleId: "粤语流行·46-60岁" }),
+    false, undefined, {
+      graph: { nodes, edges: [{ from: nodes[0], to: nodes[1] }] },
+      tianyinLyrics: { accountId, writer: "云疏月", prompt: "测".repeat(3000), promptSource: { kind: "style" } },
+    });
+  const item = x.center.list().items.find(row => row.runId === run.id);
+  tickPlanCenter(x.studio);
+  assert.equal(writer.ready().length, 0);
+  assert.equal(x.lyrics.ready().length, 0);
+  assert.equal(new CenterStore(x.repo).stagesForRunItem(run.id, item.id)[0].reason, "LYRIC_STYLE_PROMPT_TOO_LONG");
+});
+
+for (const keys of [["description"], ["analysis"], ["description", "analysis"]]) {
+  test("Tianyin reads only the selected reference files: " + keys.join("+"), t => {
+    const x = fixture(t, { archive: false });
+    const category = "粤语流行·46-60岁";
+    const accountId = x.repo.save("accounts", { id: randomUUID(), provider: "netease_tianyin", name: "测试天音" }).id;
+    const writer = new TianyinLyrics(x.repo);
+    x.studio.tianyinLyricsService = () => writer;
+    const nodes = ["tianyin_lyrics", "music:qishui_studio"];
+    const { run } = qishuiFixture(x, true, "vocal", undefined, {}, defaults =>
+      saveQishuiStyle(x.repo, { ...defaults, name: "天音风格", promptTemplateId: null, lyricStyleId: category }),
+      false, undefined, { graph: { nodes, edges: [{ from: nodes[0], to: nodes[1] }] },
+        tianyinLyrics: { accountId, writer: "云疏月", prompt: "文案标记", promptSource: {
+          kind: "style", description: keys.includes("description"), analysis: keys.includes("analysis"),
+        } } });
+    tickPlanCenter(x.studio);
+    const [{ requestId }] = writer.ready();
+    const task = writer.next(requestId);
+    const [item] = new CenterStore(x.repo).all("item", { field: "runId", values: [run.id] });
+    const [attempt] = new CenterStore(x.repo).stagesForRunItem(run.id, item.id);
+    const referenceId = attempt.result.styleReferenceId;
+    assert.ok(referenceId);
+    const pair = compiled.exports.drawStyleContext(x.repo, category, { referenceId, description: true, analysis: true });
+    const [description, analysis] = pair.content.split("\n\n【歌词分析】\n");
+    assert.ok(description && analysis);
+    const expected = ["文案标记", keys.includes("description") && description,
+      keys.includes("analysis") && "【歌词分析】\n" + analysis].filter(Boolean).join("\n\n");
+    assert.equal(task.prompt, expected);
+    assert.deepEqual(x.lyrics.ready(), []);
+  });
+}
+
+for (const direction of ["before", "after"]) {
+  test("Tianyin and title-only AI preserve both names and the writer output " + direction, t => {
+    const x = fixture(t, { archive: false });
+    const accountId = x.repo.save("accounts", { id: randomUUID(), provider: "netease_tianyin", name: "测试账号" }).id;
+    const writer = new TianyinLyrics(x.repo);
+    x.studio.tianyinLyricsService = () => writer;
+    const before = direction === "before";
+    const nodes = [...(before ? ["lyrics", "tianyin_lyrics"] : ["tianyin_lyrics", "lyrics"]), "music:qishui_studio"];
+    const graph = { nodes, edges: nodes.slice(1).map((to, i) => ({ from: nodes[i], to })) };
+    const category = "粤语流行·46-60岁";
+    const { run, action } = qishuiFixture(x, true, "vocal", undefined, before ? {
+      writingMode: "ai", styleFields: ["analysis"],
+      aiSong: { modelCategory: "auto", inspiration: "文案", materials: { referenceImages: [], characters: [], scenes: [] } },
+      aiInputs: { titleA: "title", titleB: "alternateTitle", inspiration: ["lyrics"] },
+    } : {}, defaults =>
+      saveQishuiStyle(x.repo, { ...defaults, name: "测试模板", promptTemplateId: null, lyricStyleId: category }),
+      false, undefined, {
+        graph, titleOnly: { source: before ? "style" : "upstream" },
+        tianyinLyrics: { accountId, writer: "云疏月", prompt: "测试文案", promptSource: {
+          kind: "style", description: true, analysis: before,
+        } },
+      });
+    const item = x.center.list().items.find(row => row.runId === run.id);
+    const names = { title: "测试甲名", alternateTitle: "测试乙名" };
+    const answer = "上游返回样本标记";
+    const namePair = () => {
+      const [{ id }] = x.lyrics.ready();
+      const request = x.lyrics.claim(id);
+      assert.equal(request.phase, "title");
+      const input = request.messages.at(-1).content;
+      assert.ok(input.includes(before ? "【歌词分析】" : answer));
+      assert.ok(!input.includes("生成歌词和两首歌名"));
+      recordLyricReply(x.lyrics, request, names);
+      assert.equal(x.lyrics.read(id).state, "complete");
+      return input;
+    };
+    tickPlanCenter(x.studio);
+    const context = before ? namePair() : "";
+    if (before) tickPlanCenter(x.studio);
+    const [{ requestId }] = writer.ready();
+    const task = writer.next(requestId);
+    assert.ok(task.prompt.startsWith("测试文案\n\n【风格描述】"));
+    assert.equal(task.prompt.includes("【歌词分析】"), before);
+    assert.ok(task.prompt.length <= 3000);
+    if (before) assert.ok(context.includes(task.prompt.slice("测试文案\n\n".length)));
+    writer.answer(requestId, answer, task.turnId, "上游原名");
+    tickPlanCenter(x.studio);
+    if (!before) {
+      tickPlanCenter(x.studio);
+      assert.equal(writer.ready().length, 0);
+      assert.equal(x.lyrics.ready().length, 1);
+      namePair();
+      tickPlanCenter(x.studio);
+    }
+    const saved = x.center.list().items.find(row => row.id === item.id).material;
+    assert.equal(saved?.title, names.title);
+    assert.equal(saved?.alternateTitle, names.alternateTitle);
+    assert.equal(saved?.lyrics, answer);
+    assert.equal(saved?.tianyinTitle, "上游原名");
+    assert.ok(saved?.styleReferenceId);
+    if (before) {
+      const [task] = action("Jobs");
+      assert.ok(task.input.aiSong.inspiration.includes("【歌词分析】"));
+      assert.ok(task.input.aiSong.inspiration.includes(answer));
+      const stored = new CenterStore(x.repo).get("item", item.id);
+      assert.equal(stored.qishuiStyleReference.referenceId, saved.styleReferenceId);
+    }
+    if (!before) assert.equal(x.center.next({ runId: run.id, itemId: item.id }).stage, "music_submit");
+  });
+}
+
+for (const source of ["legacy", "engine", "linked-engine", "upstream", "custom", "category"]) {
   test(`Tianyin resolves the ${source} prompt before advancing to Qishui`, t => {
     const x = fixture(t, { archive: false });
     const accountId = x.repo.save("accounts", { id: randomUUID(), provider: "netease_tianyin", name: "天音测试账号" }).id;
     const tianyin = new TianyinLyrics(x.repo);
     x.studio.tianyinLyricsService = () => tianyin;
     const fromUpstream = source === "upstream";
+    const linked = fromUpstream || source === "linked-engine";
+    const useEngine = source === "engine" || source === "linked-engine";
     const graph = {
-      nodes: [...(fromUpstream ? ["lyrics"] : []), "tianyin_lyrics", "music:qishui_studio"],
-      edges: [...(fromUpstream ? [{ from: "lyrics", to: "tianyin_lyrics" }] : []),
+      nodes: [...(linked ? ["lyrics"] : []), "tianyin_lyrics", "music:qishui_studio"],
+      edges: [...(linked ? [{ from: "lyrics", to: "tianyin_lyrics" }] : []),
         { from: "tianyin_lyrics", to: "music:qishui_studio" }],
     };
-    const promptSource = fromUpstream ? { kind: source, field: "style" } : { kind: source };
-    const { run, action } = qishuiFixture(x, true, "instrumental", undefined, {}, undefined, false, undefined, {
+    const promptSource = fromUpstream ? { kind: source, field: "style" } : { kind: source === "category" || useEngine ? "engine" : source };
+    const style = source === "category" ? defaults => saveQishuiStyle(x.repo, {
+      ...defaults, name: "天音分类", promptTemplateId: null, lyricStyleId: "粤语流行·46-60岁",
+    }) : undefined;
+    const { run, action } = qishuiFixture(x, true, "instrumental", undefined, {}, style, false, undefined, {
       graph, tianyinLyrics: { accountId, writer: "云疏月",
-        prompt: fromUpstream || source === "engine" ? "" : "自定义测试文案",
+        prompt: fromUpstream || useEngine ? "" : "自定义测试文案",
         ...(source !== "legacy" ? { promptSource } : {}) },
     });
     const item = x.center.list().items.find(row => row.runId === run.id);
@@ -267,7 +580,10 @@ for (const source of ["legacy", "engine", "upstream", "custom"]) {
     const [{ requestId }] = tianyin.ready();
     const job = tianyin.next(requestId);
     assert.equal(job.accountId, accountId);
-    assert.equal(job.prompt, source === "engine" ? "舒缓合成器与留白"
+    if (source === "category") {
+      assert.ok(job.prompt.includes("【风格描述词】") && job.prompt.includes("【歌词分析】"));
+      assert.ok(job.prompt.length <= 3000);
+    } else assert.equal(job.prompt, useEngine ? "舒缓合成器与留白"
       : fromUpstream ? "本轮上游返回的曲风" : "自定义测试文案");
     assert.equal(x.center.next({ runId: run.id, itemId: item.id }).stage, "lyric_write");
     tianyin.answer(requestId, "这是网易天音返回的测试歌词", job.turnId, "问归途");

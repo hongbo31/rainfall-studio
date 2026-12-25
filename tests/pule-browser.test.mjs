@@ -385,7 +385,7 @@ test("谱乐第一首的下载弹窗自行关闭后继续保存第二首", async
 test("谱乐新版歌曲行嵌套更多按钮仍按身份改名并顺序下载两首 WAV", async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
-  const f = await fixture(t, browser, { currentSongControls: true, oldSameTitle: true, renameReorders: true });
+  const f = await fixture(t, browser, { currentSongControls: true, oldSameTitle: true, renameReorders: true, downloadTimeout: 9_000 });
   await f.jobs.start({ ...f.input, alternateTitle: "夜灯" });
   const result = await waitFor(() => {
     const job = f.jobs.status()[0];

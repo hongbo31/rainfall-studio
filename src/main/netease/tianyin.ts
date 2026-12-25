@@ -1,4 +1,4 @@
-import type { Locator, Page } from "playwright-core";
+import type { ElementHandle, Locator, Page } from "playwright-core";
 import { platformPageUrls } from "../../shared/platform-directory";
 import { clickBrowserControl } from "../browser-control";
 import { recoverPlatformLogin } from "../platform-login-recovery";
@@ -20,10 +20,12 @@ async function assertTianyinAvailable(page: Page) {
   if (await unavailableNotice(page).isVisible()) throw Error("TIANYIN_SITE_UNAVAILABLE");
 }
 
-function clickTianyin(page: Page, locator: Locator, timeout: number, code?: string) {
+function clickTianyin(page: Page, locator: Locator | ElementHandle, timeout: number, code?: string,
+  guard?: () => void | Promise<void>) {
   return clickBrowserControl(page, locator, {
     timeout, code, searchWithin: page.locator("main:visible"),
     guard: async () => {
+      await guard?.();
       await assertTianyinAvailable(page);
       if (await loginVisible(page)) throw Error("TIANYIN_LOGIN_REQUIRED");
     },
@@ -167,8 +169,12 @@ export async function listTianyinWriters(page: Page) {
   return { needsLogin: false, url: page.url(), writers };
 }
 
+function tianyinRetryButtons(page: Page) {
+  return page.locator('xpath=//span[text()="重试"]');
+}
+
 function readTianyinResult(page: Page, prompt: string) {
-  return page.evaluate(prompt => {
+  return tianyinRetryButtons(page).evaluateAll((buttons, prompt) => {
     const visible = (node: HTMLElement) => node.getClientRects().length > 0 &&
       getComputedStyle(node).visibility === "visible";
     const stamp = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}:\d{2}$/u;
@@ -198,6 +204,12 @@ function readTianyinResult(page: Page, prompt: string) {
       if (echoes.at(-1)?.contains(element)) echoes.pop();
       echoes.push(element);
     }
+    // A failed response from an earlier prompt can still have a visible retry action.
+    const lastEcho = echoes.at(-1);
+    const retryIndex = lastEcho ? buttons.findLastIndex(button =>
+      !!(lastEcho.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+      !button.closest('nav, aside, [contenteditable], [aria-disabled="true"], :disabled') &&
+      visible(button as HTMLElement)) : -1;
     const cards = resultCards.map(({ title, at, depth, container }) => ({
       title, at, depth, precedingPrompts: echoes.filter(echo =>
         !!(echo.compareDocumentPosition(container) & Node.DOCUMENT_POSITION_FOLLOWING)).length,
@@ -227,10 +239,10 @@ function readTianyinResult(page: Page, prompt: string) {
           .map(input => input.value.trim()).filter(Boolean);
         const panelTitles = [...titles, ...lines];
         panel = { titles: panelTitles, lyrics };
-        if (lyrics && cards.some(card => panelTitles.includes(card.title))) return { cards, echoCount: echoes.length, panel };
+        if (lyrics && cards.some(card => panelTitles.includes(card.title))) return { cards, echoCount: echoes.length, panel, retryIndex };
       }
     }
-    return { cards, echoCount: echoes.length, panel };
+    return { cards, echoCount: echoes.length, panel, retryIndex };
   }, prompt);
 }
 
@@ -301,13 +313,32 @@ export async function writeTianyinLyrics(page: Page, input: { writer: string; pr
   let nextClickAt = 0;
   let previousLyrics = "";
   let oldPanel = before.panel;
+  let retryCount = 0;
+  let clickedRetry: ElementHandle | undefined;
   while (Date.now() < deadline) {
     await guard();
     // After dispatch, recover only the writer's result page and keep the original correlation.
     if (await loginVisible(page)) await recoverLogin(tianyinWriterUrl);
-    const { cards, echoCount, panel } = await readTianyinResult(page, input.prompt);
+    const { cards, echoCount, panel, retryIndex } = await readTianyinResult(page, input.prompt);
     const latest = cards.findLast(card => card.precedingPrompts === echoCount &&
       echoCount > before.echoCount && tianyinCardTime(card.at) >= submittedAt && !previousCards.has(cardKey(card)));
+    // A click may leave the old failure on screen during the next render.
+    if (clickedRetry && (latest || retryIndex < 0 || !await clickedRetry.isVisible())) {
+      await clickedRetry.dispose();
+      clickedRetry = undefined;
+    }
+    if (!latest && echoCount > before.echoCount && retryIndex >= 0 && !clickedRetry) {
+      if (retryCount >= 3) throw Error("TIANYIN_RETRY_EXHAUSTED");
+      const retry = await tianyinRetryButtons(page).nth(retryIndex).elementHandle({ timeout: 1000 });
+      try {
+        await clickTianyin(page, retry, Math.min(8000, Math.max(1, deadline - Date.now())), "TIANYIN_BROWSER_ACTION_FAILED", guard);
+      } catch (error) {
+        await retry.dispose();
+        throw error;
+      }
+      retryCount++;
+      clickedRetry = retry;
+    }
     if (!latest && panel?.lyrics) oldPanel = panel;
     const key = latest ? cardKey(latest) : "";
     if (key !== currentCard) {

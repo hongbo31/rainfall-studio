@@ -244,7 +244,12 @@ async function openQishuiPlanEditor(t) {
       const root = createRoot(document.body);
       const accounts = [{ id: 'first', name: '汽水首选账号', provider: 'qishui' },
         { id: 'second', name: '汽水备用账号', provider: 'qishui' },
-        { id: 'third', name: '妙响生成账号', provider: 'miaoxiang' }];
+        { id: 'third', name: '妙响生成账号', provider: 'miaoxiang' },
+        { id: 'publish', name: '素素', provider: 'fanqie' }];
+      window.fanqieRoster = [
+        { id: 'folder', name: '歌手甲', accountId: 'publish', profile: { singer: '甲歌手' }, revision: 1, lyricStyleId: '粤语流行·46-60岁' },
+        { id: 'custom', name: '歌手乙', accountId: 'publish', revision: 1, promptTemplateId: 'override' },
+      ];
       const prompts = [{ id: 'default', name: '账号引擎', content: '账号提示词' },
         { id: 'backup', name: '备用账号引擎', content: '备用账号提示词' },
         { id: 'override', name: '计划引擎', content: '计划独立提示词' },
@@ -254,7 +259,10 @@ async function openQishuiPlanEditor(t) {
           profiles: [{ id: 'qishui-text', kind: 'text', providerId: 'deepseek', label: '计划文本 API', modelId: 'deepseek-test', textPricing: {} }],
           defaults: { text: 'qishui-text' } } };
       const call = async (method, input) => {
-        if (method === 'promptLibrary.list') return prompts;
+        if (method === 'accountLocalArtist.list') return input.accountId === 'publish' ? window.fanqieRoster : [];
+        if (method === 'accountLocalArtist.read') return window.fanqieRoster.find(row => row.id === input.id) ?? null;
+        if (method === 'promptLibrary.list') return prompts.map(row => row.id === 'override' && window.currentPromptName
+          ? { ...row, name: window.currentPromptName } : row);
         if (method === 'promptLibrary.get') return prompts.find(prompt => prompt.id === input.id);
         if (method === 'qishui.studio.styles.list') {
           const first = input.accountId === 'first';
@@ -285,13 +293,82 @@ async function openQishuiPlanEditor(t) {
   return page;
 }
 
+test("Fanqie plan template names follow the published account across midnight and reopening the selector", async t => {
+  const page = await openQishuiPlanEditor(t);
+  await page.clock.install({ time: await page.evaluate(() => new Date(2026, 11, 24, 23, 59, 30).getTime()) });
+  await page.getByLabel("名称", { exact: true }).fill("素素_番茄音乐_");
+  await page.getByRole("combobox", { name: "发布平台", exact: true }).selectOption("fanqie");
+  const styles = page.getByLabel("风格模板", { exact: true });
+  await expect(styles.locator("option")).toHaveText(["选择风格模板", "粤语流行·46-60岁", "计划引擎"]);
+  await styles.selectOption("custom");
+  await page.getByLabel("歌曲生成次数", { exact: true }).fill("6");
+  await page.evaluate(() => {
+    window.currentPromptName = "改名后的引擎";
+    window.fanqieRoster[0].lyricStyleId = "国风古风·通用";
+    window.fanqieRoster[0].revision++;
+  });
+  await page.clock.fastForward(40_000);
+  await expect(styles.locator("option")).toHaveText(["选择风格模板", "国风古风·通用", "改名后的引擎"]);
+  await expect(styles).toHaveValue("custom");
+  await expect(page.getByLabel("名称", { exact: true })).toHaveValue("素素_番茄音乐_");
+  await expect(page.getByLabel("歌曲生成次数", { exact: true })).toHaveValue("6");
+  await page.evaluate(() => { window.currentPromptName = "当日更新"; });
+  await styles.focus();
+  await expect(styles.locator("option:checked")).toHaveText("当日更新");
+});
+
+test("妙响计划把发布账号和风格模板相邻展示，切换节点时保持选择", async t => {
+  const page = await openQishuiPlanEditor(t);
+  const header = page.locator(".plan-workflow-basics");
+  const palette = page.getByRole("group", { name: "流程模块" });
+  await header.getByLabel("发布平台", { exact: true }).selectOption("fanqie");
+  await header.getByLabel("风格模板", { exact: true }).selectOption("folder");
+  await palette.getByRole("button", { name: "妙响 · 生成歌曲", exact: true }).click();
+  const styles = header.getByRole("combobox", { name: "番茄音乐风格模板" });
+  await expect(styles).toHaveValue("folder");
+  await expect(page.locator(".plan-workflow-node-settings").getByRole("combobox", { name: /风格模板/ })).toHaveCount(0);
+  const labels = await header.locator(":scope > label").evaluateAll(rows => rows.map(row => row.firstChild.textContent));
+  assert.deepEqual(labels, ["名称", "发布平台", "发布账号", "风格模板", "歌曲生成次数"]);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const positions = await header.locator(":scope > label").evaluateAll(rows => rows.map(row => row.getBoundingClientRect().top));
+  assert.equal(new Set(positions).size, 1);
+  await palette.getByRole("button", { name: "AI作词", exact: true }).click();
+  await page.getByRole("button", { name: "配置AI作词", exact: true }).click();
+  await expect(styles).toHaveValue("folder");
+  await expect(page.getByRole("group", { name: "风格模板参考" })).toContainText("粤语流行·46-60岁");
+  await styles.selectOption("custom");
+  await expect(page.getByRole("group", { name: "风格模板参考" })).toHaveCount(0);
+  await page.getByRole("button", { name: "配置妙响 · 生成歌曲", exact: true }).click();
+  await expect(styles).toHaveValue("custom");
+  await page.getByLabel("妙响写歌模式").selectOption("ai");
+  await expect(page.getByRole("group", { name: "风格模板参考" })).toHaveCount(0);
+  await styles.selectOption("folder");
+  await expect(page.getByRole("group", { name: "风格模板参考" })).toContainText("粤语流行·46-60岁");
+  await page.setViewportSize({ width: 600, height: 760 });
+  await expect(styles).toBeVisible();
+  assert.ok(await header.evaluate(root => root.scrollWidth <= root.clientWidth + 1));
+});
+
+test("Miaoxiang uses the Fanqie publication template label and retains its original artist ID", async t => {
+  const page = await openQishuiPlanEditor(t);
+  const platform = page.getByRole("combobox", { name: "发布平台", exact: true });
+  await platform.selectOption("qishui");
+  await page.getByRole("group", { name: "流程模块" }).getByRole("button", { name: "妙响 · 生成歌曲", exact: true }).click();
+  await platform.selectOption("fanqie");
+  const styles = page.getByRole("combobox", { name: "番茄音乐风格模板" });
+  await expect(styles.locator("option")).toHaveText(["选择风格模板", "粤语流行·46-60岁", "计划引擎"]);
+  await styles.selectOption("folder");
+  await expect(styles).toHaveValue("folder");
+  await expect(page.getByText("甲歌手", { exact: true }).first()).toBeVisible();
+});
+
 test("Qishui plan editor only offers the selected account's styles and restores their settings", async t => {
   const page = await openQishuiPlanEditor(t);
   await page.getByRole("combobox", { name: "发布平台", exact: true }).selectOption("qishui");
   await page.getByRole("group", { name: "流程模块" }).getByRole("button", { name: "妙响 · 生成歌曲", exact: true }).click();
   await page.getByLabel("妙响生成账号", { exact: true }).selectOption("third");
   await page.getByLabel("妙响发布账号", { exact: true }).selectOption("first");
-  const prompt = page.getByLabel("汽水音乐风格模板", { exact: true });
+  const prompt = page.locator(".plan-workflow-basics").getByLabel("汽水音乐风格模板", { exact: true });
   await expect(page.getByLabel("艺人信息", { exact: true })).toHaveCount(0);
   await expect(prompt.locator("option")).toHaveText(["选择风格模板", "账号引擎", "国风风格"]);
   await expect(prompt.locator("option:checked")).toHaveText("账号引擎");
@@ -508,7 +585,9 @@ test("the workflow editor can create and edit a plan at the 100-round limit", as
       { ...artist, accountId: undefined }, { ...window.savedPlan, id: "legacy-scoped", title: "旧账号计划",
         workflow: { ...window.savedPlan.workflow, platform: "fanqie" } }), { account, artist });
     await expect.poll(() => page.evaluate(() => window.lastArtistRosterRead)).toEqual({ accountId: account.id });
-    await expect(edit.getByLabel("艺人信息", { exact: true })).toHaveValue(artist.id);
+    const retained = edit.getByRole("combobox", { name: "风格模板", exact: true });
+    await expect(retained).toHaveValue(artist.id);
+    await expect(retained.locator("option:checked")).toHaveText("未关联提示词");
     await expect(edit.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
   });
 
@@ -584,6 +663,19 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const renderer = await build({
     absWorkingDir: project, entryPoints: ["src/renderer/main.tsx"], bundle: true, write: false, outdir: "build",
   });
+  // The workspace snapshot includes the actual output definitions for each provider.
+  const { outputFiles: catalogFiles } = await build({
+    absWorkingDir: project, entryPoints: ["src/shared/platform-directory.ts"], bundle: true, write: false,
+    platform: "node", format: "cjs", packages: "external",
+  });
+  const directory = { exports: {} };
+  compileFunction(catalogFiles[0].text, ["module", "exports", "require"])(
+    directory, directory.exports, createRequire(import.meta.url));
+  const nodeFor = id => {
+    const node = directory.exports.workflowNodesCatalog.find(entry => entry.id === id);
+    assert.ok(node?.outputs?.length, "Missing output catalog for " + id);
+    return node;
+  };
   const calls = { overview: [], runDetail: [], legacyReads: [], read: [], save: [], run: [], stop: [], remove: [], archive: [], directoryTasks: [], lyricRead: [], retry: [], fanqieCatalog: [], artistList: [], artistReads: [], snapshotReads: [], pickerReads: [] };
   const firstLoad = Promise.withResolvers();
   let saving, snapshotGate, fanqieCleanup, retryReadStart, mode = "simulation";
@@ -1275,8 +1367,8 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const snapshotsBeforeCatalog = calls.snapshotReads.filter(method => method === "snapshot.workspace").length;
   platformWorkflow = {
     nodes: [
-      { id: "lyrics", label: "AI作词", kind: "lyrics", available: true },
-      { id: "text:deepseek", label: "DeepSeek", kind: "text", available: true },
+      nodeFor("lyrics"),
+      nodeFor("text:deepseek"),
       { id: "music:yourmusic", label: "谱乐 AI", kind: "music", available: true },
       { id: "music:suno_cn", label: "苏诺之音", kind: "music", available: true },
       { id: "publish:fanqie", label: "番茄音乐", kind: "publish", available: true },
@@ -1307,14 +1399,16 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const publishingAccount = dialog.getByLabel("发布账号", { exact: true });
   await expect(publishingAccount.locator("option")).toHaveText(["选择账号", fanqie.name, otherFanqie.name]);
   await publishingAccount.selectOption(fanqie.id);
-  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", fanqieArtist.name, instrumental.name]);
+  // The two artist records share an engine, so both labels need their artist suffix.
+  const fanqieOptions = ["选择风格模板", "民谣引擎 · " + fanqieArtist.name, "民谣引擎 · " + instrumental.name];
+  await expect(artistPicker.locator("option")).toHaveText(fanqieOptions);
   await artistPicker.selectOption(fanqieArtist.id);
   await expect(dialog.getByText("1440 × 1440", { exact: true })).toBeVisible();
   await expect(dialog.getByText("民谣引擎", { exact: true })).toBeVisible();
   await expect(dialog.getByText("独家签约", { exact: true })).toBeVisible();
   await publishingAccount.selectOption(otherFanqie.id);
   await expect(artistPicker).toHaveValue("");
-  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", otherArtist.name]);
+  await expect(artistPicker.locator("option")).toHaveText(["选择风格模板", "未关联提示词"]);
   await publishingAccount.selectOption(fanqie.id);
   await artistPicker.selectOption(fanqieArtist.id);
   const missingPublicationInput = dialog.getByRole("status").filter({ hasText: "发布节点需要上游作品" });
@@ -1379,15 +1473,22 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   const accountPicker = dialog.getByLabel("汽水音乐发布账号");
   await expect(accountPicker).toHaveValue(qishui.id);
   await accountPicker.selectOption(otherQishui.id);
+  // A second publication branch must be rejected. Save each target as a single chain.
+  await expect(canvas.locator(".plan-workflow-edges path[marker-end]")).toHaveCount(3);
+  await expect(save).toBeDisabled();
+  await canvas.getByRole("button", { name: "移除汽水音乐" }).click();
+  await canvas.getByRole("button", { name: "配置番茄音乐" }).press("ArrowDown");
+  await expect(save).toBeEnabled();
   await save.click();
   const graphPlan = calls.save.at(-1).plan;
   assert.deepEqual(graphPlan.workflow.graph.edges, [
-    { from: "text:deepseek", to: "music:yourmusic" }, { from: "music:yourmusic", to: "publish:qishui" },
+    { from: "text:deepseek", to: "music:yourmusic" },
     { from: "music:yourmusic", to: "publish:fanqie" },
   ]);
-  assert.ok(graphPlan.workflow.graph.positions["publish:qishui"].y > 0);
+  assert.ok(graphPlan.workflow.graph.positions["publish:fanqie"].y > 0);
   assert.equal(graphPlan.workflow.platform, "fanqie");
   assert.equal(graphPlan.workflow.accountId, fanqie.id);
+  assert.equal(graphPlan.artistId, instrumental.id);
   assert.equal(graphPlan.workflow.maxRewrites, 0);
   assert.equal(graphPlan.workflow.targetScore, undefined);
   assert.deepEqual(graphPlan.workflow.browserMusic, { provider: "yourmusic", creationMode: "custom", accountId: account.id,
@@ -1396,7 +1497,6 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   assert.equal(graphPlan.songType, "instrumental");
   assert.deepEqual(graphPlan.workflow.publications, [
     { platform: "fanqie", accountId: fanqie.id, fanqieBatch: { limit: 1, signContract: false } },
-    { platform: "qishui", accountId: otherQishui.id },
   ]);
   assert.deepEqual(graphPlan.routing.text, { source: "override", profileId: "deepseek-text" });
   assert.equal(graphPlan.outputs.cover, true);
@@ -1407,7 +1507,8 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(editor.getByLabel("发布账号", { exact: true })).toHaveValue(fanqie.id);
   await expect.poll(() => calls.artistList.at(-1)).toEqual({ accountId: fanqie.id });
   await expect(editor.getByLabel("风格模板", { exact: true }).locator("option"))
-    .toHaveText(["选择风格模板", fanqieArtist.name, instrumental.name]);
+    .toHaveText(fanqieOptions);
+  await expect(editor.getByLabel("风格模板", { exact: true })).toHaveValue(instrumental.id);
   await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
   await editor.getByRole("button", { name: "配置谱乐 AI" }).click();
   await expect(editor.getByLabel("歌名", { exact: true })).toHaveValue("alternateTitle");
@@ -1418,8 +1519,6 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await editor.getByLabel("风格模板", { exact: true }).selectOption(instrumental.id);
   await expect(editor.getByLabel("提供商 / 渠道", { exact: true })).toHaveValue("doubao_image");
   await expect(editor.getByLabel("图像模型", { exact: true })).toHaveValue("doubao-seedream-5-0-pro-260628");
-  await editor.getByRole("button", { name: "配置汽水音乐" }).click();
-  await expect(editor.getByLabel("汽水音乐发布账号")).toHaveValue(otherQishui.id);
   await editor.getByRole("button", { name: "配置番茄音乐" }).click();
   const savedFanqieSettings = editor.getByRole("group", { name: "番茄音乐节点配置", exact: true });
   const savedBatchLimit = savedFanqieSettings.getByRole("spinbutton", { name: "每批上传上限" });
@@ -1429,10 +1528,26 @@ test("plan center saves a linked graph, starts it directly, and confirms deletio
   await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeEnabled();
   await savedBatchLimit.fill("201");
   await expect(editor.getByRole("button", { name: "保存计划", exact: true })).toBeDisabled();
-  await expect(editor.locator(".plan-workflow-edges path[marker-end]")).toHaveCount(3);
+  await expect(editor.locator(".plan-workflow-edges path[marker-end]")).toHaveCount(2);
+  await savedBatchLimit.fill("1");
+  await editor.getByRole("button", { name: "移除番茄音乐" }).click();
+  await editor.getByRole("group", { name: "流程模块" }).getByRole("button", { name: "汽水音乐", exact: true }).click();
+  await editor.getByRole("button", { name: "谱乐 AI输出" }).click();
+  await editor.getByRole("button", { name: "汽水音乐输入" }).click();
+  await editor.getByRole("button", { name: "配置汽水音乐" }).click();
+  await editor.getByLabel("汽水音乐发布账号").selectOption(otherQishui.id);
+  await editor.getByRole("button", { name: "保存计划", exact: true }).click();
+  const updatedGraph = calls.save.at(-1).plan.workflow;
+  assert.deepEqual(updatedGraph.publications, [{ platform: "qishui", accountId: otherQishui.id }]);
+  assert.deepEqual(updatedGraph.graph.edges, [
+    { from: "text:deepseek", to: "music:yourmusic" }, { from: "music:yourmusic", to: "publish:qishui" },
+  ]);
+  await graphRow.getByRole("button", { name: "编辑", exact: true }).click();
+  await editor.getByRole("button", { name: "配置汽水音乐" }).click();
+  await expect(editor.getByLabel("汽水音乐发布账号")).toHaveValue(otherQishui.id);
   await editor.getByRole("button", { name: "取消", exact: true }).click();
   await graphRow.getByRole("button", { name: "立刻执行", exact: true }).click();
-  await expect(details.getByText("DeepSeek → 谱乐 AI → 汽水音乐 / 番茄音乐", { exact: true })).toBeVisible();
+  await expect(details.getByText("DeepSeek → 谱乐 AI → 汽水音乐", { exact: true })).toBeVisible();
   await expect(confirmation).toHaveCount(0);
   assert.equal(calls.run.at(-1).confirmPublication, true);
   assert.equal(calls.run.at(-1).confirmGeneration, true);

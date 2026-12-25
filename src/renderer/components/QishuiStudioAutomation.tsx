@@ -163,7 +163,8 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
       : publicationPlatform === "migu" && miguTemplate
         ? miguTemplate.gender
         : undefined;
-  const templatePromptId = miguTemplate?.promptTemplateId ?? qishuiStyle?.settings.promptTemplateId ?? fanqieArtist?.promptTemplateId ?? undefined;
+  const templateSource = miguTemplate ?? qishuiStyle?.settings ?? fanqieArtist;
+  const templatePromptId = templateSource?.promptTemplateId;
   const imageProfiles = data.platformWorkflow?.profiles ?? [];
   const defaultImageProfile = imageProfiles.find((profile: any) => profile.kind === "image" && profile.id === data.platformWorkflow?.defaults?.image);
   const configuredImageProvider = imageApiProviders.find(provider => imageProfiles.some((profile: any) => profile.kind === "image" && profile.providerId === provider.id));
@@ -582,18 +583,19 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
         {!!platformTemplateReady && <details className="qishui-studio-template" open>
           <summary>已选配置内容</summary>
           {miguTemplate && <dl>
-            <dt>提示词引擎</dt><dd>{templatePrompt.value?.name ?? "正在读取提示词…"}</dd>
+            <dt>提示词引擎</dt><dd>{templateSource?.lyricStyleId ?? templatePrompt.value?.name ?? "正在读取提示词…"}</dd>
             <dt>语种 / 曲风</dt><dd>{miguTemplate.language} · {miguTemplate.genres.join("、")}</dd>
             <dt>创作类型</dt><dd>{miguTemplate.instrumental ? "纯音乐" : "带歌词"}</dd>
             <dt>A / B 名称</dt><dd>{miguTemplate.aName} / {miguTemplate.bName}</dd>
           </dl>}
           {qishuiStyle && <dl>
-            <dt>提示词引擎</dt><dd>{templatePrompt.value?.name ?? "正在读取提示词…"}</dd>
+            <dt>提示词引擎</dt><dd>{templateSource?.lyricStyleId ?? templatePrompt.value?.name ?? "正在读取提示词…"}</dd>
             <dt>创作类型 / 声线</dt><dd>{qishuiStyle.settings.songType === "instrumental" ? "纯音乐" : "带歌词"} · {qishuiStyle.settings.voice === "male" ? "男声" : "女声"}</dd>
             <dt>发行范围</dt><dd>{qishuiRegions[qishuiStyle.settings.region]}</dd>
           </dl>}
           {fanqieArtist && <dl>
             <dt>艺人 / 声线</dt><dd>{fanqieArtist.profile?.singer || fanqieArtist.name} · {targetVoice === "male" ? "男声" : targetVoice === "female" ? "女声" : "未配置"}</dd>
+            {templateSource?.lyricStyleId && <><dt>风格模块</dt><dd>{templateSource.lyricStyleId}</dd></>}
             <dt>曲风 / 创作类型</dt><dd>{fanqieArtist.defaults?.genre || "未配置"} · {targetSongType === "instrumental" ? "纯音乐" : "带歌词"}</dd>
           </dl>}
           {templatePrompt.value?.content && <pre>{templatePrompt.value.content}</pre>}

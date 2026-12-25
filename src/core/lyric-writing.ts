@@ -3,7 +3,7 @@ import { z } from "zod";
 import { apiProfileSchema, type TextPricing } from "../shared/api-profiles";
 import { artistSongType, type SongType } from "../shared/local-artist";
 import type { MiguCreationSnapshot } from "../shared/migu";
-import type { QishuiStudioPlanSnapshot, WorkflowPromptSnapshot } from "../shared/plan-center";
+import { StyleReferenceFieldsSchema, type QishuiStudioPlanSnapshot, type WorkflowPromptSnapshot } from "../shared/plan-center";
 import { puleCustomLyricsLimit } from "../shared/plan-pule";
 import { accountSupportsTarget } from "../shared/platform-accounts";
 import { publicationPlatforms } from "../shared/platform-config";
@@ -31,6 +31,7 @@ import {
 } from "./lyric-pipeline";
 import { LyricReferenceHistory } from "./lyric-reference-history";
 import { retainUniqueLyricTitles } from "./lyric-title-repair";
+import { drawStyleContext, drawStylePrompt, resolveLyricEngine } from "./lyric-styles";
 import { resolveMiguCreation } from "./migu-templates";
 import { CenterStore } from "./plan-center/storage";
 import { qishuiStudioSettings } from "./qishui-studio";
@@ -43,6 +44,8 @@ type Job = LyricJob & {
   providerId: ProviderTextRequest["providerId"];
   price: TextPricing;
   promptEngineId?: string;
+  styleReferenceId?: string;
+  namingOnly?: true;
   template?: string | null;
   promptTemplateId?: string | null;
   promptTemplateRevision?: number | null;
@@ -70,6 +73,11 @@ type Job = LyricJob & {
 };
 
 const PlanStart = LyricStartFieldsSchema.extend({
+  styleFields: StyleReferenceFieldsSchema.optional(),
+  naming: z.strictObject({
+    style: z.string(), context: z.string(), useEngine: z.boolean(),
+    tianyin: z.strictObject({ description: z.boolean(), analysis: z.boolean(), prompt: z.string(), limit: z.number() }).optional(),
+  }).optional(),
   compositionKind: z.enum(["vocal", "instrumental", "inspiration", "auto"]).optional(),
 });
 type StartInput = z.output<typeof PlanStart> | z.output<typeof LyricInspirationStartSchema>
@@ -293,10 +301,10 @@ export class LyricWritingService {
       if ("qishuiSettings" in input) {
         const settings = qishuiStudioSettings(this.repo, input.qishuiSettings.accountId);
         if (!settings || hash(settings) !== hash(input.qishuiSettings)) throw Error("QISHUI_STUDIO_SETTINGS_CHANGED");
-        const row = settings.promptTemplateId && this.repo.maybe("promptTemplates", settings.promptTemplateId);
+        const row = resolveLyricEngine(this.repo, settings);
         if (!row || typeof row.content !== "string" || !row.content.trim()) throw Error("QISHUI_PROMPT_REQUIRED");
         if (row.revision !== input.promptTemplateRevision) throw Error("WORKFLOW_TEMPLATE_CHANGED");
-        qishui = { ...settings, prompt: { id: row.id, name: row.name, content: row.content, revision: row.revision } };
+        qishui = { ...settings, prompt: { id: row.id, name: row.name, content: row.content, revision: row.revision, lyricStyleId: row.lyricStyleId } };
       }
 
       const artistId = "artistId" in input ? input.artistId : null;
@@ -314,15 +322,32 @@ export class LyricWritingService {
       const explicitTemplateId = !plan && "artistId" in input && "templateId" in input ? input.templateId : undefined;
       const templateId = explicitTemplateId === undefined ? artist?.promptTemplateId : explicitTemplateId;
       const frozenPrompt = plan?.prompt;
-      const templateRow = qishui?.prompt ?? migu?.prompt ?? (templateId
-        ? frozenPrompt && frozenPrompt.id === templateId && frozenPrompt.content !== undefined
-          ? frozenPrompt : this.repo.get("promptTemplates", templateId)
-        : null);
-      const template = typeof templateRow?.content === "string" ? templateRow.content : null;
+      let templateRow: Row | null | undefined = qishui?.prompt ?? migu?.prompt;
+      if (!templateRow && explicitTemplateId === undefined && !plan && artist?.lyricStyleId)
+        templateRow = resolveLyricEngine(this.repo, artist);
+      if (!templateRow && templateId) {
+        templateRow = frozenPrompt && frozenPrompt.id === templateId && frozenPrompt.content !== undefined
+          ? frozenPrompt : this.repo.get("promptTemplates", templateId);
+      }
+      const category = templateRow?.lyricStyleId;
+      const naming = plan && "naming" in input ? input.naming : undefined;
+      const fields = plan && "styleFields" in input ? input.styleFields : undefined;
+      const selection = { description: !fields || fields.includes("description"), analysis: !fields || fields.includes("analysis") };
+      const prior = (category || naming) && plan?.retrySource ? this.find(plan.retrySource.jobId) : undefined;
+      const namingPair = naming?.useEngine && category ? drawStyleContext(this.repo, category, {
+        writer: naming.tianyin, referenceId: prior?.styleReferenceId, ...selection,
+      }) : undefined;
+      const pair = !naming && category ? prior?.styleReferenceId && prior.promptTemplateId === templateRow?.id && prior.template
+        ? { referenceId: prior.styleReferenceId, content: prior.template }
+        : drawStylePrompt(this.repo, category, songType === "instrumental", undefined, selection) : undefined;
+      const engineText = typeof templateRow?.content === "string" ? templateRow.content : null;
+      const titleContext = naming?.useEngine && engineText?.trim() ? engineText : naming?.context ?? null;
+      const template = naming ? prior?.template ?? namingPair?.content ?? titleContext : pair?.content ?? engineText;
       const promptTemplateId = typeof templateRow?.id === "string" ? templateRow.id : null;
       const manualInspiration = "platform" in input || ("mode" in input && input.mode === "inspiration");
-      const compositionKind: LyricCompositionMode = plan && "compositionKind" in input && input.compositionKind
-        ? input.compositionKind : !plan && manualInspiration ? "inspiration" : songType;
+      const compositionKind: LyricCompositionMode = naming ? "inspiration" : plan && "compositionKind" in input && input.compositionKind
+        ? pair && input.compositionKind === "auto" ? songType : input.compositionKind
+        : !plan && manualInspiration ? "inspiration" : songType;
       const miguCreation = migu && { accountId: migu.accountId, templateId: migu.templateId, templateName: migu.templateName,
         templateRevision: migu.templateRevision, language: migu.language, genres: migu.genres, instrumental: migu.instrumental };
       const qishuiCreation = qishui && { accountId: qishui.accountId, songType: qishui.songType, voice: qishui.voice };
@@ -339,12 +364,19 @@ export class LyricWritingService {
         modelId: profile.modelId, providerId: profile.providerId, price: profile.price, currency: profile.price.currency,
         template, templateName: templateRow?.name ?? null, promptTemplateId, promptTemplateRevision: templateRow?.revision ?? null,
         promptEngineId: promptTemplateId ? "template:" + promptTemplateId : "builtin:lyric-writing",
-        referenceCount: requestedLyricReferenceCount(this.repo, promptTemplateId, template),
+        ...(pair && { styleReferenceId: pair.referenceId }),
+        referenceCount: pair || naming ? 0 : requestedLyricReferenceCount(this.repo, promptTemplateId, template),
         budgetMicros: input.budgetMicros ?? 0, ...(input.budgetMicros === undefined ? { automaticBudget: true } : {}),
         maxRewrites: 0, rewrites: 0, versions: [], suggestedPrompt: null,
         state: "ready", phase: "generate", reason: null, stopRequested: false,
         spentMicros: 0, reservedMicros: 0, operationId: null, createdAt: this.now().toISOString(),
       };
+      if (naming) {
+        const style = limitLyricStyle(namingPair?.style || naming.style);
+        if (!style || !template?.trim()) throw Error("WORKFLOW_TITLE_SOURCE_REQUIRED");
+        Object.assign(job, { namingOnly: true, phase: "title", draftId: randomUUID(), draft: { style },
+          styleReferenceId: namingPair?.referenceId });
+      }
       if (plan?.retrySource) Object.assign(job, this.retryDraft(job, plan.retrySource));
       if (job.automaticBudget) job.budgetMicros = this.estimateBudget(job);
       return this.view(this.save(job));
@@ -366,7 +398,7 @@ export class LyricWritingService {
     if (prior.pipelineVersion !== 1) return {};
     const upgradedQishuiMode = !!job.qishuiCreation && prior.compositionKind !== job.compositionKind &&
       (prior.compositionKind === "auto" || job.compositionKind === "auto");
-    if (prior.profileId !== job.profileId || prior.profileRevision !== job.profileRevision ||
+    if (prior.namingOnly !== job.namingOnly || prior.profileId !== job.profileId || prior.profileRevision !== job.profileRevision ||
         prior.promptEngineId !== job.promptEngineId || prior.template !== job.template ||
         (prior.compositionKind !== job.compositionKind && !upgradedQishuiMode) ||
         prior.artistId !== job.artistId || prior.inspiration !== job.inspiration ||
@@ -409,12 +441,12 @@ export class LyricWritingService {
     const bounds: Record<Phase, number> = {
       generate: engineBytes + bound(source) + referenceBytes + lyricBytes + 8192,
       score: lyricBytes + engineBytes + bound(job.inspiration) + reviewedReferenceBytes + 12_000,
-      title: lyricBytes + 500 * (2 * 40 * 6 + 6) + 40_000,
+      title: (job.namingOnly ? engineBytes : lyricBytes) + 500 * (2 * 40 * 6 + 6) + 40_000,
     };
-    const phases: Phase[] = canReturnLyrics ? ["generate", "score", "title"] : ["generate", "title"];
+    const phases: Phase[] = job.namingOnly ? ["title"] : canReturnLyrics ? ["generate", "score", "title"] : ["generate", "title"];
     const estimate = phases.reduce((total, phase) => {
       const initialRequests = lyricFormatRequestLimit;
-      const retryRequests = lyricTitleRegenerationLimit * initialRequests;
+      const retryRequests = job.namingOnly ? 0 : lyricTitleRegenerationLimit * initialRequests;
       const price = providerTextCost(job.price, {
         promptTokens: bounds[phase], completionTokens: outputTokens[phase] * (phase === "title" ? 1 : 2),
       });
@@ -474,7 +506,8 @@ export class LyricWritingService {
         (typeof job.musician?.language === "string" ? job.musician.language : undefined),
       referenceTitles: job.referenceTitles,
       referenceTheme: job.draft.referenceTheme,
-      template: job.template,
+      template: job.namingOnly ? null : job.template,
+      namingContext: job.namingOnly ? job.template : undefined,
       feedback: job.feedback,
     });
   }
@@ -621,7 +654,7 @@ export class LyricWritingService {
         ? "歌名像一句描述而非正式歌名，或含宣传标签/超出长度。请改为简短、自然、易记且贴合本首主题的歌名。已保留的合格歌名保持原样。"
         : "重名或不合规则的字段请换新名字。已保留的歌名保持原样。");
       const titleRegenerations = job.titleRegenerations ?? 0;
-      if (!job.manualTitleRepair && (job.attempts?.title ?? 0) >= lyricPhaseRequestLimit.title &&
+      if (!job.namingOnly && !job.manualTitleRepair && (job.attempts?.title ?? 0) >= lyricPhaseRequestLimit.title &&
           titleRegenerations < lyricTitleRegenerationLimit) {
         const regenerate = { state: "ready", reason: null, phase: "generate", attempts: {}, textIssue: undefined,
           feedback: "上一稿未能取得两个合格且不同的歌名。请按同一提示词引擎和本次创作要求重新创作。",

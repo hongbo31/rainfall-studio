@@ -1,3 +1,4 @@
+import { drawStylePrompt } from "./lyric-styles";
 import { randomUUID } from "node:crypto";
 import { recordPlanLyricPerformance } from "./plan-lyric-performance";
 import type { PlanCenterItem, PlanCenterPlan, PlanCenterRun } from "../shared/plan-center";
@@ -89,9 +90,12 @@ export function tickDoubaoPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCe
       if (!engine?.content) throw Error("DOUBAO_ENGINE_REQUIRED");
       const workflow = run.snapshot.workflow!;
       const input = { ...options, requestId: randomUUID(), promptTemplateId: engine.id };
+      const style = engine.lyricStyleId ? drawStylePrompt(s.repo, engine.lyricStyleId, run.snapshot.songType === "instrumental") : undefined;
+      const kind = workflowLyricComposition(run.snapshot.songType, workflow);
       const owner = {
-        runId: run.id, itemId: item.id, attemptId: attempt.id, templateContent: engine.content,
-        kind: workflowLyricComposition(run.snapshot.songType, workflow),
+        runId: run.id, itemId: item.id, attemptId: attempt.id, templateContent: style?.content ?? engine.content,
+        styleReferenceId: style?.referenceId,
+        kind: style && kind === "auto" ? run.snapshot.songType : kind,
         theme: workflow.inspiration || run.snapshot.theme || run.snapshot.storyContext?.storyBeat,
         guidance,
       };

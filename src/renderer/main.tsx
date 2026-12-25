@@ -8,6 +8,7 @@ import "./plan-center.css";
 import "./loading-indicator.css";
 import "./themes.css";
 import "./account-style.css";
+import "./components/LyricStyleLibrary.css";
 import { initializeTheme } from "./theme";
 import ThemeToggle from "./components/ThemeToggle";
 import HelpHint from "./components/HelpHint";

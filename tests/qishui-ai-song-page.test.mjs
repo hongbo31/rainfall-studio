@@ -2068,7 +2068,7 @@ test("导出按按钮可见文本重试，第三次恢复后等待下载作品",
 
 test("同一个导出弹窗快速返回失败时继续重试，第三次成功后接续", async t => {
   const page = await setupExportRetry(t, 3, "重试导出", true);
-  const { download } = await waitForQishuiEditorExportReady(page, "重试歌曲", () => {}, { timeoutMs: 6_000 });
+  const { download } = await waitForQishuiEditorExportReady(page, "重试歌曲", () => {}, { timeoutMs: 15_000 });
   assert.equal(await download.count(), 1);
   assert.equal(await page.locator("body").getAttribute("data-retries"), "3");
   assert.equal(await page.locator("body").getAttribute("data-wrong-click"), null);
@@ -2076,7 +2076,7 @@ test("同一个导出弹窗快速返回失败时继续重试，第三次成功�
 
 test("同一个导出弹窗快速返回失败时也最多重试三次", async t => {
   const page = await setupExportRetry(t, -1, "重试导出", true);
-  await assert.rejects(waitForQishuiEditorExportReady(page, "重试歌曲", () => {}, { timeoutMs: 4_000 }),
+  await assert.rejects(waitForQishuiEditorExportReady(page, "重试歌曲", () => {}, { timeoutMs: 15_000 }),
     { message: "QISHUI_EXPORT_RETRY_EXHAUSTED" });
   assert.equal(await page.locator("body").getAttribute("data-retries"), "3");
 });

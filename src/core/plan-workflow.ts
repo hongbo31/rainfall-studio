@@ -1,4 +1,5 @@
-import { tianyinNeedsUpstream } from "../shared/plan-workflow-fields";
+import { tianyinNeedsUpstream, planLyricPromptEngine } from "../shared/plan-workflow-fields";
+import { resolveLyricEngine, styleEngine } from "./lyric-styles";
 import { randomUUID } from "node:crypto";
 import { recordPlanLyricPerformance } from "./plan-lyric-performance";
 import { CreationTaskDraftSchema } from "../shared/generation-config";
@@ -12,6 +13,7 @@ import { freezeQishuiStudioPlan, qishuiStudioPlanIssue } from "./plan-qishui-stu
 import { doubaoPlanIssue, doubaoPlanMaterial, tickDoubaoPlanLyrics } from "./plan-doubao-lyrics";
 import { tickTianyinPlanLyrics, tianyinPlanIssue, tianyinPlanMaterial } from "./plan-tianyin-lyrics";
 import { withoutWorkflowLyrics, workflowBrowserMusic, workflowLyricComposition, workflowOutputText, workflowPuleInputsComplete, workflowSourceIsLyrics } from "../shared/plan-workflow-fields";
+import { tianyinPromptLimit } from "../shared/tianyin-lyrics";
 import { puleCustomLyricsLimit } from "../shared/plan-pule";
 import { cleanPuleGeneratedText, puleContentRejected, puleSongFields } from "../shared/pule-browser";
 import { z } from "zod";
@@ -91,7 +93,7 @@ function downloadTargetIssue(repo: Repository, plan: PlanCenterPlan) {
   if (target.platform === "migu") {
     const template = findMiguTemplate(repo, target.accountId, target.templateId);
     if (!template) return "MIGU_TEMPLATE_REQUIRED";
-    if (!template.promptTemplateId || !repo.maybe("promptTemplates", template.promptTemplateId)) return "MIGU_PROMPT_REQUIRED";
+    if (!resolveLyricEngine(repo, template)) return "MIGU_PROMPT_REQUIRED";
   } else {
     const creative = repo.maybe("accountLocalArtists", plan.artistId);
     if (!creative) return "WORKFLOW_ARTIST_CHANGED";
@@ -112,23 +114,23 @@ function withWorkflowArtist(repo: Repository, plan: PlanCenterPlan, artist: Row,
       : artistSongType(artist.defaults) === "instrumental" ? (profile.gender === "male" ? "male" : "female") : artist.defaults?.voice,
   } : artist.defaults;
   const songType = artistSongType(defaults);
-  const promptId = downloadTemplate?.promptTemplateId ?? artist.promptTemplateId;
-  const template = promptId ? repo.maybe("promptTemplates", promptId) : null;
+  const template = resolveLyricEngine(repo, downloadTemplate ?? artist);
   return { ...withArtistSnapshot(plan, { ...artist, defaults, profile, secondSinger, accountLocalArtist: true }),
     songType, outputs: { ...plan.outputs, lyrics: songType === "vocal", ...(downloadTemplate && { cover: true }) },
     workflowSnapshot: { accountName, artist: profile, secondSinger: secondSinger ?? undefined,
       ...(downloadTemplate && { downloadTemplateName: downloadTemplate.name, downloadTemplateRevision: downloadTemplate.revision }),
-      template: template ? { id: template.id, name: template.name, revision: template.revision } : null },
+      template: template ? { id: template.id, name: template.name, revision: template.revision,
+        ...(template.lyricStyleId && { lyricStyleId: template.lyricStyleId, content: template.content }) } : null },
   };
 }
 
 function withMiguCreation(plan: PlanCenterPlan, accountName: string, miguCreation: MiguCreationSnapshot): PlanCenterPlan {
   const { miguTemplateRevision, miguPromptTemplateRevision, ...workflow } = plan.workflow!;
-  const { id, revision, name } = miguCreation.prompt;
+  const { id, revision, name, lyricStyleId } = miguCreation.prompt;
   return { ...plan, workflow, artistId: "", artistSnapshot: undefined,
     songType: miguCreation.instrumental ? "instrumental" : "vocal",
     outputs: { ...plan.outputs, lyrics: !miguCreation.instrumental, cover: true },
-    workflowSnapshot: { accountName, template: { id, revision, name }, miguCreation,
+    workflowSnapshot: { accountName, template: { id, revision, name, ...(lyricStyleId && { lyricStyleId }) }, miguCreation,
       downloadTemplateName: miguCreation.templateName, downloadTemplateRevision: miguCreation.templateRevision },
   };
 }
@@ -182,7 +184,7 @@ export function refreshPlanArtist(repo: Repository, plan: PlanCenterPlan): PlanC
   const migu = plan.workflowSnapshot?.miguCreation;
   if (migu) {
     const template = findMiguTemplate(repo, migu.accountId, migu.templateId);
-    const prompt = template?.promptTemplateId ? repo.maybe("promptTemplates", template.promptTemplateId) : undefined;
+    const prompt = template && resolveLyricEngine(repo, template);
     const account = repo.maybe("accounts", migu.accountId);
     if (!template || !account?.name?.trim() || typeof prompt?.content !== "string" || !prompt.content.trim()) return plan;
     if (account.name === plan.workflowSnapshot?.accountName && migu.templateRevision === template.revision &&
@@ -198,14 +200,14 @@ export function refreshPlanArtist(repo: Repository, plan: PlanCenterPlan): PlanC
   const downloadTemplate = download?.platform === "migu" ? findMiguTemplate(repo, download.accountId, download.templateId) : undefined;
   if (download?.platform === "migu" && !downloadTemplate) return plan;
   const savedPrompt = plan.workflowSnapshot?.template;
-  const promptId = downloadTemplate?.promptTemplateId ?? artist.promptTemplateId;
-  const prompt = plan.workflowSnapshot && promptId ? repo.maybe("promptTemplates", promptId) : undefined;
+  const selectedSource = downloadTemplate ?? artist;
+  const prompt = plan.workflowSnapshot ? resolveLyricEngine(repo, selectedSource) : undefined;
   const promptUnchanged = savedPrompt?.id === prompt?.id && savedPrompt?.revision === prompt?.revision;
   const downloadUnchanged = !downloadTemplate || (downloadTemplate.revision === plan.workflowSnapshot?.downloadTemplateRevision &&
-    savedPrompt?.id === downloadTemplate.promptTemplateId &&
+    savedPrompt?.id === prompt?.id &&
     (!workflowPublicationPlatforms(plan.workflow?.graph).includes("migu") || saved?.defaults.coverResolution === downloadTemplate.coverResolution));
   if (saved && saved.id === artist.id && saved.revision === artist.revision && downloadUnchanged &&
-      (promptUnchanged || savedPrompt?.id === promptId && !prompt)) return plan;
+      (promptUnchanged || savedPrompt?.id === selectedSource.promptTemplateId && !prompt)) return plan;
   if (!plan.workflow) return withArtistSnapshot(plan, { ...artist, accountLocalArtist: true });
   if (!plan.workflowSnapshot || artist.accountId && artist.accountId !== plan.workflow.accountId) return plan;
   const details = workflowArtistDetails.safeParse(artist);
@@ -215,7 +217,7 @@ export function refreshPlanArtist(repo: Repository, plan: PlanCenterPlan): PlanC
 export function freezeWorkflowPromptForRun(repo: Repository, plan: PlanCenterPlan): PlanCenterPlan {
   const snapshot = plan.workflowSnapshot;
   const template = snapshot?.template;
-  if (!template || snapshot.miguCreation) return plan;
+  if (!template || snapshot.miguCreation || template.lyricStyleId) return plan;
   const prompt = repo.maybe("promptTemplates", template.id);
   if (prompt?.revision !== template.revision || typeof prompt.content !== "string") return plan;
   return { ...plan, workflowSnapshot: { ...snapshot, template: { ...template, content: prompt.content } } };
@@ -270,6 +272,13 @@ export function authorizeGraphPlanExecution(plan: PlanCenterPlan, publish = fals
 
 export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source: "definition" | "run" = "definition") {
   if (!plan.workflow) return;
+  const naming = plan.workflow.titleOnly;
+  const engine = planLyricPromptEngine(plan);
+  if (naming?.source === "style" && !engine?.lyricStyleId && !engine?.content?.trim() &&
+      !(engine && repo.maybe("promptTemplates", engine.id)?.content?.trim()) &&
+      !(naming.description?.trim() && naming.analysis?.trim())) return "WORKFLOW_TITLE_SOURCE_REQUIRED";
+  if (naming && !plan.workflow.tianyinLyrics && workflowLyricComposition(plan.songType, plan.workflow) === "vocal")
+    return "WORKFLOW_TITLE_LYRICS_REQUIRED";
   if (plan.workflow.doubaoLyrics) {
     const issue = doubaoPlanIssue(repo, plan);
     if (issue) return issue;
@@ -291,7 +300,7 @@ export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source
     if (source === "definition") {
       const template = findMiguTemplate(repo, migu.accountId, migu.templateId);
       if (!template || template.revision !== migu.templateRevision) return "MIGU_TEMPLATE_CHANGED";
-      const prompt = template.promptTemplateId ? repo.maybe("promptTemplates", template.promptTemplateId) : undefined;
+      const prompt = resolveLyricEngine(repo, template);
       if (typeof prompt?.content !== "string" || !prompt.content.trim()) return "MIGU_PROMPT_REQUIRED";
       if (prompt.id !== migu.prompt.id || prompt.revision !== migu.prompt.revision) return "MIGU_PROMPT_CHANGED";
     }
@@ -304,8 +313,10 @@ export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source
         (source === "definition" && artist.revision !== snapshot.revision)) return "WORKFLOW_ARTIST_CHANGED";
     const template = plan.workflowSnapshot?.template;
     if (!plan.workflow.graph && plan.workflow.mode === "musician" && !template) return "WORKFLOW_TEMPLATE_REQUIRED";
-    if (template && !(source === "run" && template.content !== undefined) &&
-      repo.maybe("promptTemplates", template.id)?.revision !== template.revision) return "WORKFLOW_TEMPLATE_CHANGED";
+    if (template && !(source === "run" && template.content !== undefined)) {
+      const current = styleEngine(repo, template.lyricStyleId) ?? repo.maybe("promptTemplates", template.id);
+      if (current?.id !== template.id || current?.revision !== template.revision) return "WORKFLOW_TEMPLATE_CHANGED";
+    }
   }
   const graph = plan.workflow.graph;
   if (graph?.nodes.some(id => !workflowNodesCatalog.some(node => node.id === id && node.available))) return "WORKFLOW_NODE_UNAVAILABLE";
@@ -484,7 +495,7 @@ const invalidLyricResults = new Set([
 ]);
 
 function startPlanLyricJob(s: Studio, run: PlanCenterRun, attemptId: string,
-  retrySource?: { jobId: string; attemptId: string }, compositionGuidance?: string) {
+  retrySource?: { jobId: string; attemptId: string }, compositionGuidance?: string, upstream?: { style: string; lyrics: string }) {
   const workflow = run.snapshot.workflow!;
   const { artistSnapshot, workflowSnapshot, routeSnapshot } = run.snapshot;
   const qishui = workflow.qishuiStudioSnapshot;
@@ -493,7 +504,20 @@ function startPlanLyricJob(s: Studio, run: PlanCenterRun, attemptId: string,
     throw Error("LYRIC_PLAN_SNAPSHOT_INCOMPLETE");
   const text = routeSnapshot!.text;
   const lyricService = s.lyricWritingService();
+  const naming = workflow.titleOnly;
+  const writer = workflow.tianyinLyrics;
+  const source = writer?.promptSource;
+  const engine = planLyricPromptEngine(run.snapshot);
+  const fallbackStyle = engine?.lyricStyleId || engine?.name || naming?.description || "";
   const input = {
+    styleFields: workflow.lyricStyleFields,
+    ...(naming && { naming: {
+      style: upstream?.style ?? fallbackStyle,
+      context: upstream?.lyrics ?? [naming.description, naming.analysis].filter(Boolean).join("\n"),
+      useEngine: naming.source === "style",
+      ...(writer && source?.kind === "style" && { tianyin: { description: source.description, analysis: source.analysis,
+        prompt: writer.prompt, limit: tianyinPromptLimit } }),
+    } }),
     id: randomUUID(), mode: workflow.mode,
     inspiration: workflow.inspiration || run.snapshot.theme || run.snapshot.storyContext?.storyBeat || "",
     compositionKind: run.snapshot.songType !== "instrumental" && workflow.tianyinLyrics?.promptSource?.kind === "upstream" &&
@@ -536,7 +560,7 @@ export function tickPlanLyrics(s: Studio, run: PlanCenterRun, item: PlanCenterIt
       compositionGuidance = "汽水音乐刚刚拒绝了上一版歌曲描述。请重新构思本首歌词与风格描述，保留提示词引擎、主题和借鉴蓝本方向，但彻底重写表达；避免引用或复现参考歌曲原句，使用清晰、简洁且适合汽水生成的原创内容。";
   }
   if (run.snapshot.workflow?.tianyinLyrics) return tickTianyinPlanLyrics(s, run, item, next,
-    attemptId => startPlanLyricJob(s, run, attemptId, undefined, compositionGuidance));
+    (attemptId, upstream) => startPlanLyricJob(s, run, attemptId, undefined, compositionGuidance, upstream));
   if (run.snapshot.workflow?.doubaoLyrics) return tickDoubaoPlanLyrics(s, run, item, next, compositionGuidance);
   const center = s.planCenterService();
   if (run.stopRequested && existing && !existing.externalTaskId) {

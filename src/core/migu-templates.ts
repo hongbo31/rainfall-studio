@@ -9,7 +9,7 @@ import type { Repository } from "./database";
 import { resolveDownloadArchiveRoot } from "./download-archive";
 import { publicationDirectoryPart } from "./download-filenames";
 import { assertPublicationCoverAsset } from "./publication-cover";
-import { assertLyricStyleSource } from "./lyric-styles";
+import { assertLyricStyleSource, resolveLyricEngine } from "./lyric-styles";
 
 const key = (accountId: string) => "migu-templates:" + accountId;
 const batchLimitsKey = (accountId: string) => "migu-template-batch-limits:" + accountId;
@@ -85,14 +85,14 @@ export function resolveMiguCreation(repo: Repository, selection: {
   const template = requireMiguTemplate(repo, accountId, templateId);
   if (selection.templateRevision !== undefined && selection.templateRevision !== template.revision)
     throw Error("MIGU_TEMPLATE_CHANGED");
-  const prompt = template.promptTemplateId && repo.maybe("promptTemplates", template.promptTemplateId);
+  const prompt = resolveLyricEngine(repo, template);
   if (!prompt || typeof prompt.content !== "string" || !prompt.content.trim()) throw Error("MIGU_PROMPT_REQUIRED");
   if (selection.promptTemplateRevision !== undefined && selection.promptTemplateRevision !== prompt.revision)
     throw Error("MIGU_PROMPT_CHANGED");
   const { language, genres, instrumental, gender, aName, bName, name, revision, coverResolution } = template;
   return MiguCreationSnapshotSchema.parse({ accountId, templateId, templateName: name, templateRevision: revision,
     language, genres, instrumental, gender, aName, bName, coverResolution,
-    prompt: { id: prompt.id, name: prompt.name, revision: prompt.revision, content: prompt.content } });
+    prompt: { id: prompt.id, ...(prompt.lyricStyleId && { lyricStyleId: prompt.lyricStyleId }), name: prompt.name, revision: prompt.revision, content: prompt.content } });
 }
 
 export function listMiguTemplates(repo: Repository, { accountId }: { accountId: string }) {
