@@ -33,7 +33,8 @@ export function doubaoPlanMaterial(repo: Repository, attemptId: string, jobId: s
 
 const lyricProgress: Record<DoubaoPhase, string> = {
   generate: "LYRIC_CREATING_DRAFT",
-  review: "LYRIC_OPTIMIZING_AND_SCORING",
+  review: "DOUBAO_LYRIC_REVIEW",
+  rewrite: "DOUBAO_LYRIC_REWRITE",
   title: "LYRIC_GENERATING_TITLES",
 };
 

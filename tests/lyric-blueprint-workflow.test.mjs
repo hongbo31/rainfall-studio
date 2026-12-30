@@ -148,8 +148,9 @@ test("实际计划只登记已接受的蓝本，下一次执行在完整提示�
   const later = service.claim(laterAttempt.externalTaskId);
   assert.deepEqual(exclude(later), [sourceName]);
   const conflict = record(service, later, { style: "国风慢板", referenceTitles: ["《月 台 试 验 曲》"] });
-  assert.equal(conflict.phase, "generate");
-  assert.deepEqual(readLyricBlueprintSettings(repo, promptId).recentTitles, [sourceName]);
+  assert.equal(conflict.phase, "title");
+  assert.equal(conflict.referenceIssue.kind, "recent");
+  assert.deepEqual(readLyricBlueprintSettings(repo, promptId).recentTitles, ["《月 台 试 验 曲》"]);
 });
 
 test("Studio 手动灵感可跳过歌词并在重开后保留蓝本和完整结果", async t => {

@@ -223,6 +223,22 @@ function artistNames(region: Locator) {
   return visible(region.locator('.arco-tag-content .name')).allInnerTexts().then(names => names.map(name => name.trim()));
 }
 
+// Some selected tags retain a numeric artist key. It can veto a conflicting
+// selection, but never substitutes for the verified details response.
+async function rejectConflictingSingerTag(region: Locator, expectedId: string) {
+  const conflict = await visible(region.locator('.arco-tag-content .name')).evaluateAll((names, expected) =>
+    names.some(name => {
+      const tag = name.closest('.arco-tag');
+      if (!tag) return false;
+      const property = Object.keys(tag).find(key => key.startsWith('__reactFiber$'));
+      if (!property) return false;
+      const fiber = Reflect.get(tag, property);
+      const id = /^([1-9]\d{4,24})-tag$/u.exec(fiber?.return?.key ?? '')?.[1];
+      return id !== undefined && id !== expected;
+    }), expectedId);
+  if (conflict) throw Error(singerIdError);
+}
+
 async function waitForArtistSelection(region: Locator, role: keyof typeof authors, artist: string) {
   const startedAt = performance.now(), deadline = startedAt + artistSearchResultTimeoutMs;
   let selected: string[] = [];
@@ -847,6 +863,7 @@ async function selectCredit(page: Page, card: Locator, index: number, role: keyo
     }
     try {
       await waitForArtistSelection(region, role, artist);
+      if (artistId) await rejectConflictingSingerTag(region, artistId);
       currentDiagnostics = {...currentDiagnostics, stage: 'selection-readback', selectedNames: [artist],
         elapsedMs: performance.now() - confirmStartedAt};
       await trace(`credit:${role}:selection-readback`, async () => {
@@ -1067,6 +1084,8 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
         const [field, name] = authors[role];
         const region = await fieldRegion(tab, card, index, field, name);
         credit[role] = await artistNames(region);
+        if (role === 'singer' && song.singerArtistId)
+          await rejectConflictingSingerTag(region, song.singerArtistId);
         if (!credit[role].length) fields.add(role);
         else if (role === 'singer' && song.singerArtistId &&
           (!entry.singerIdConfirmed || credit.singer.length !== 1 || credit.singer[0] !== song.authors.singer))

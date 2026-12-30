@@ -29,7 +29,7 @@ type MiguPortalInput = {
   onStep?: (step: string, detail?: string) => void | Promise<void>;
   onFailure?: (page: Page, error: Error) => void | Promise<void>;
   passwordLogin?: MiguPasswordLogin;
-  verifyLogin?: (marker: string, recheck: () => Promise<void>, maskedAccount?: string) => void | Promise<void>;
+  verifyLogin?: (marker: string, recheck: () => Promise<void>, maskedAccount?: string, creatorId?: string) => void | Promise<void>;
   beforeFileUpload?: (paths: readonly string[]) => void | Promise<void>;
   onAudioHandoff?: () => void;
 };
@@ -315,14 +315,27 @@ async function runMiguPortalSteps(page: Page, input: MiguPortalInput, reportFail
       throw new MiguPortalError("咪咕平台账号" + input.accountName + "未登录，请先在账号管理登录缓存登录状态");
     } else login = state.marker;
   }
-  const initialCreatorId = await miguPortalCreatorId(page);
+  let initialCreatorId = await miguPortalCreatorId(page);
+  // The authenticated header can precede the creator sidebar. Refresh only
+  // before opening the upload form, never after handing over any materials.
+  if (input.passwordLogin && !initialCreatorId) {
+    initialCreatorId = await pollMigu(signal, 1500, () => miguPortalCreatorId(page));
+    if (!initialCreatorId) {
+      await checkAuthorization?.();
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
+      await verifyMiguAuthenticated(page, login, signal);
+      initialCreatorId = await pollMigu(signal, 3000, () => miguPortalCreatorId(page));
+      if (!initialCreatorId) throw Error("MIGU_IDENTITY_UNVERIFIED");
+    }
+  }
   const verifyPasswordSession = input.passwordLogin ? async () => {
     await checkAuthorization?.();
     await verifyMiguAuthenticated(page, login, signal);
   } : undefined;
   const portal = miguPage(page, login, signal, input.beforeFileUpload, verifyPasswordSession, initialCreatorId);
   const maskedAccount = input.verifyLogin && input.passwordLogin ? await readMiguMaskedAccount(page) : undefined;
-  await input.verifyLogin?.(login, portal.verifyAccount, maskedAccount);
+  await input.verifyLogin?.(input.passwordLogin && initialCreatorId ? "creator:" + initialCreatorId : login,
+    portal.verifyAccount, maskedAccount, initialCreatorId);
   await portal.verifyAccount();
 
   await stage("opening-audio-upload");

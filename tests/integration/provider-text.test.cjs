@@ -98,29 +98,31 @@ test('Main credentials isolate providers and Doubao authentication checks never 
  let networkCalls=0;const api=new m.ApiCredentials({vault,getProfile:async id=>id===f.p.id?f.p:undefined,context:()=>({mode:'production',generation:1}),textRequest:async()=>{networkCalls++;throw Error('offline')}});
  await api.writeApiCredential({profileId:f.p.id,expectedRevision:1,secret:'OFFLINE_DOUBAO_ONLY'});assert.equal((await api.apiCredentialStatus({profileId:f.p.id})).state,'stored_unverified');
  await assert.rejects(api.checkApiConnection({profileId:f.p.id,expectedRevision:1}),/UNSUPPORTED/);assert.equal(networkCalls,0);
- const j=f.service.prepare(f.input),c=f.service.claim({id:j.id});await api.withProviderTextAdapter({profileId:f.p.id,expectedRevision:1},async adapter=>{await assert.rejects(adapter.invoke({...c.request,providerId:'deepseek'}),/SCOPE|PRICE/);await adapter.invoke(c.request);});
+ const j=f.service.prepare(f.input),c=f.service.claim({id:j.id});await api.withProviderTextAdapter({profileId:f.p.id,expectedRevision:1},async adapter=>{const wrong=await adapter.invoke({...c.request,providerId:'deepseek'});
+ assert.equal(wrong.status,'confirmed_unsent');assert.equal(wrong.reason,'TEXT_CREDENTIAL_SCOPE');assert.equal(networkCalls,0);
+ await adapter.invoke(c.request);});
  assert.deepEqual(requested,['doubao:'+f.p.id]);assert.equal(networkCalls,1);
  }finally{f.close()}
 });
-test('a stop after credential acquisition blocks dispatch and records an uncertain claim',async()=>{
+test('a stop after credential acquisition proves the claim was never sent',async()=>{
  const f=fixture();try{const j=f.service.prepare(f.input),c=f.service.claim({id:j.id});let requests=0;
  const adapter=new m.ProviderTextAdapter({credential:async()=>{f.service.stop(f.input.ownerKey);return'OFFLINE_ONLY'},request:async()=>{requests++;throw Error('must not send')}});
- const response=await adapter.invoke(c.request,async()=>{const {job}=f.service.context(j.id);if(job.stopRequested)throw Error('TEXT_STOP_REQUESTED');});
- assert.equal(requests,0);assert.equal(response.status,'unknown');
+ const response=await adapter.invoke(c.request,async()=>{const {job}=f.service.context(j.id);if(job.stopRequested)throw Error('TEXT_DISPATCH_BLOCKED');});
+ assert.equal(requests,0);assert.equal(response.status,'confirmed_unsent');assert.equal(response.reason,'TEXT_DISPATCH_BLOCKED');
  }finally{f.close()}
 });
 test('Main pump claims and stores each phase through internal RPC without exposing credentials',async()=>{
  const f=fixture();try{const j=f.service.prepare(f.input);let credentialReads=0;let calls=0;
  const adapter=new m.ProviderTextAdapter({credential:async()=>{credentialReads++;return'OFFLINE_MAIN_SECRET'},request:async req=>{
-  calls++;const payload=JSON.parse(req.body.messages[1].content);return{status:200,body:{id:'fixture-'+calls,model:f.p.modelId,usage:{prompt_tokens:20,completion_tokens:10},choices:[{finish_reason:'stop',message:{content:JSON.stringify(payload.revisionId?{revisionId:payload.revisionId,dimensions:{lyrics:90,style:90,coherence:90},findings:['The phrase "starlight river" gives the song a coherent original visual identity.']}:draft)}}]}};
+  await req.assertDispatch();req.onDispatch();calls++;const payload=JSON.parse(req.body.messages[1].content);return{status:200,body:{id:'fixture-'+calls,model:f.p.modelId,usage:{prompt_tokens:20,completion_tokens:10},choices:[{finish_reason:'stop',message:{content:JSON.stringify(payload.revisionId?{revisionId:payload.revisionId,dimensions:{lyrics:90,style:90,coherence:90},findings:['The phrase "starlight river" gives the song a coherent original visual identity.']}:draft)}}]}};
  }});
- const broker=m.createProviderTextBroker({credentials:{apiCredentialStatus:async()=>({configured:true}),withProviderTextAdapter:async(_input,fn)=>fn(adapter)},available:()=>true,generation:()=>1,rpc:async(method,input)=>{const name=method.replace('internal.providerText.','');try{return{ok:true,value:name==='context'?f.service.context(input.id):f.service[name](input)}}catch(e){return{ok:false,error:{code:e.message}}}}});
+ const broker=m.createProviderTextBroker({credentials:{apiCredentialStatus:async()=>({configured:true}),withProviderTextAdapter:async(_input,fn)=>fn(adapter)},available:()=>true,generation:()=>1,rpc:async(method,input)=>{const name=method.replace('internal.providerText.','');try{return{ok:true,value:name==='context'?f.service.context(input.id):name==='list'?f.service.list():f.service[name](input)}}catch(e){return{ok:false,error:{code:e.message}}}}});
  assert.equal((await broker.pump()).processed,1);assert.equal((await broker.pump()).processed,1);assert.equal(f.service.context(j.id).job.state,'complete');assert.equal(credentialReads,2);assert.equal(calls,2);assert.equal((await broker.pump()).processed,0);broker.stop();assert.equal((await broker.pump()).processed,0);assert(!JSON.stringify(f.service.list()).includes('OFFLINE_MAIN_SECRET'));
  }finally{f.close()}
 });
 test('missing credentials are visible and remain resumable without creating an operation',async()=>{
  const f=fixture();try{const j=f.service.prepare(f.input);
- const broker=m.createProviderTextBroker({credentials:{apiCredentialStatus:async()=>({configured:false,state:'absent'}),withProviderTextAdapter:async()=>{throw Error('must not run')}},available:()=>true,rpc:async(method,input)=>{const name=method.replace('internal.providerText.','');return{ok:true,value:f.service[name](input)}}});
+ const broker=m.createProviderTextBroker({credentials:{apiCredentialStatus:async()=>({configured:false,state:'absent'}),withProviderTextAdapter:async()=>{throw Error('must not run')}},available:()=>true,rpc:async(method,input)=>{const name=method.replace('internal.providerText.','');return{ok:true,value:name==='list'?f.service.list():f.service[name](input)}}});
  await broker.pump();const job=f.service.context(j.id).job;assert.equal(job.reason,'CREDENTIAL_REQUIRED');assert.equal(job.state,'ready');assert.equal(job.operations.length,0);
  }finally{f.close()}
 });

@@ -18,7 +18,7 @@ compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname
 );
 const { DoubaoLyrics, Repository } = compiled.exports;
 
-test("加载带旧评审配置的豆包请求时仍只进行一次有效评审", t => {
+test("旧配置兼容新任务低分只诊断、改写后达标再命名", t => {
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
   const core = new DoubaoLyrics(repo);
@@ -39,8 +39,12 @@ test("加载带旧评审配置的豆包请求时仍只进行一次有效评审",
   job = receive(job, { kind: "vocal", style: "国风", lyrics });
   const finalLyrics = "[Outro · 骨笛]\r\n你回来~\r\n（收声）";
   job = receive(job, { analysis: "补全尾声", lyrics: finalLyrics, score: 81 });
+  assert.equal(job.phase, "rewrite");
+  job = receive(job, { lyrics: finalLyrics });
+  assert.equal(job.phase, "review");
+  job = receive(job, { analysis: "保留", score: 90 });
   assert.equal(job.phase, "title");
-  assert.deepEqual(job.reviews.map(r => [r.round, r.score]), [[1, 81]]);
+  assert.deepEqual(job.reviews.map(r => [r.round, r.score]), [[1, 81], [2, 90]]);
   job = receive(job, { title: "明月微风", alternateTitle: "绿雨听歌" });
   assert.equal(job.state, "completed");
   assert.equal(job.result.lyrics, finalLyrics);

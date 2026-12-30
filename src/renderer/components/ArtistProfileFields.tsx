@@ -101,10 +101,12 @@ export default function ArtistProfileFields({
   value,
   onChange,
   required = false,
+  showContract = true,
 }: {
   value: ArtistProfileDraft;
   onChange?: (profile: ArtistProfileDraft) => void;
   required?: boolean;
+  showContract?: boolean;
 }) {
   const readOnly = !onChange;
   return (
@@ -124,7 +126,7 @@ export default function ArtistProfileFields({
           />
         </label>
       ))}
-      <label>
+      {showContract && <label>
         签约模式
         <select
           required={required}
@@ -139,7 +141,7 @@ export default function ArtistProfileFields({
           <option value="exclusive">独家签约</option>
           <option value="non_exclusive">非独家签约</option>
         </select>
-      </label>
+      </label>}
       <label>
         歌手数量
         <select disabled={readOnly} value={value.secondSinger ? "2" : "1"} onChange={(event) => onChange?.({

@@ -31,6 +31,9 @@ export type FanqieVisibleForm = {
   coverPreview: {complete: boolean; width: number; height: number}[];
 };
 export type FanqieExpectedForm = {
+  // The single-song instrumental editor omits the lyricist. Directory
+  // forms provide their own credits even when no lyric file is attached.
+  omitLyricist?: boolean;
   title: string; ai: boolean; musicType: 'original' | 'cover';
   authors: {lyricist: string; composer: string; singer: string};
   audio: {displayName: string; format: 'WAV' | 'MP3'; displaySize: string; bytes?: number};
@@ -99,6 +102,10 @@ export function assertFanqieFirstStepReadback(actual: FanqieVisibleForm, expecte
   if (actual.musicType !== (expected.musicType === 'original' ? '原创' : '翻唱'))
     throw Error('FANQIE_METADATA_READBACK_REQUIRED:music-type');
   for (const role of ['lyricist', 'composer', 'singer'] as const) {
+    if (role === 'lyricist' && expected.omitLyricist && !expected.lyrics) {
+      if (actual.authors[role].length) throw Error('FANQIE_AUTHOR_READBACK_REQUIRED');
+      continue;
+    }
     if (actual.authors[role].length !== 1 || actual.authors[role][0] !== expected.authors[role]) throw Error('FANQIE_AUTHOR_READBACK_REQUIRED');
   }
   if (!fanqieTransferVerified(actual.audioText, expected.audio) ||

@@ -210,6 +210,60 @@ test("谱乐圣诞活动的两个遮挡层只使用各自的关闭控件", async
   assert.equal(await inspectPuleSession(page), "signed_in");
 });
 
+test("谱乐创作页圣诞邀请函延迟重绘后只关闭已核实的公告", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const invite = '<header>圣诞邀请函<span>12/21 – 1/3</span><h2>写首歌，拆个盲盒</h2></header><button aria-label="关闭">×</button>' +
+    '<button>继续创作</button><button>看看怎么玩</button>';
+  await page.setContent(account + '<button id="custom">自定义模式</button><script>window.clicks = [];' +
+    'document.addEventListener("click", e => { window.clicks.push(e.target.getAttribute("aria-label") || e.target.innerText);' +
+    'if (e.target.getAttribute("aria-label") === "关闭") e.target.closest("[role=dialog]").remove(); });</script>');
+  await page.evaluate(markup => {
+    setTimeout(() => document.body.insertAdjacentHTML("beforeend",
+      '<div role="dialog" aria-hidden="true" style="position:fixed;inset:20%;z-index:1000;background:#fff">' + markup + '</div>'), 70);
+  }, invite);
+  let redrawn = false;
+  const dismissed = await dismissPuleStartupPopups(page, () => {}, 5_000, false, async event => {
+    if (redrawn || event.code !== "PULE_POPUP_PAGE_ACTIVATION_STARTED") return;
+    redrawn = true;
+    await page.locator('[role="dialog"]').evaluate((element, markup) => { element.innerHTML = markup; }, invite);
+  });
+  assert.equal(dismissed, true);
+  assert.equal(redrawn, true);
+  await page.locator("#custom").click({ timeout: 1500 });
+  assert.deepEqual(await page.evaluate(() => window.clicks), ["关闭", "自定义模式"]);
+  for (const extra of ['<button>下载 WAV</button>', '<button>微信登录</button>', '<button>确认支付</button>',
+    '<button>签约</button>', '<button>重试</button>', '<button aria-label="关闭">×</button>']) {
+    await page.setContent(account + `<div role="dialog" id="blocked">${invite}${extra}</div>`);
+    assert.equal(await dismissPuleStartupPopups(page, () => {}, 1_500), false, extra);
+    assert.equal(await page.locator("#blocked").count(), 1);
+  }
+});
+
+
+test("谱乐重试 WAV 渲染为下载文件时不得关闭原弹窗", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(account + `<dialog open id="wav"><p>处理失败</p>
+    <button id="action">重试</button><button aria-label="关闭" onclick="this.closest('dialog').remove()">×</button></dialog>`);
+  assert.equal(await dismissPuleStartupPopups(page, () => undefined, 1_000), false);
+  await page.locator("#action").evaluate(action => action.remove());
+  let rendered = false;
+  const dismissed = await dismissPuleStartupPopups(page, () => undefined, 1_000, true, async event => {
+    if (rendered || event.code !== "PULE_POPUP_PAGE_ACTIVATION_STARTED") return;
+    rendered = true;
+    await page.locator("#wav").evaluate(dialog => {
+      dialog.querySelector("p").textContent = "下载 WAV";
+      dialog.insertAdjacentHTML("beforeend", "<button>下载文件</button>");
+    });
+  });
+  assert.equal(rendered, true);
+  assert.equal(dismissed, false);
+  assert.equal(await page.getByRole("button", { name: "下载文件" }).count(), 1);
+});
+
 test("谱乐 WAV 下载框在扫描过程中自动消失时继续后续控制", async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());

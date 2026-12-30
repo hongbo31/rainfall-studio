@@ -1053,7 +1053,7 @@ export class PlanCenterService {
       const itemAttempts=stages.filter(a=>a.itemId===item.id);
       const next=this.itemNext(run,item,itemAttempts,required);
       if(!next) {
-        if(qishuiReleaseHandledByGeneration){
+        if(qishuiReleaseHandledByGeneration || qishuiStudio && workflowPlatform.includes("netease") && item.ordinal < run.snapshot.count){
           complete++;
           this.store.put('item',{...item,state:'completed',reason:undefined,updatedAt:now});
           continue;

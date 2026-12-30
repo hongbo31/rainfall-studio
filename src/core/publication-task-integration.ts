@@ -195,7 +195,7 @@ function planActivities(store: CenterStore, run: PlanCenterRun, items: PlanCente
   const rows: PublicationTaskActivity[] = [];
   const isMigu = localPublicationPlatform(run.snapshot.workflow?.graph) === "migu";
   const qishuiStudio = isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
-  const planReason = isMigu ? miguRunDetail(run) : run.reason;
+  const planReason = isMigu ? miguRunDetail(run) : run.neteasePublication?.detail ?? run.reason;
   rows.push(activity({
     sourceId: `plan:${run.id}`, fingerprintValue: [run.state, run.stopRequested, planReason], at: run.updatedAt,
     kind: "plan", planId: run.planId, planRunId: run.id,
@@ -462,9 +462,10 @@ function taskService(s: Studio) {
       if (qishuiStudio && run.state === "blocked" && run.reason === qishuiAiExportReview)
         return { state: "action_required", detail: "已生成，导出待核对", activities };
       if (local) {
-        const detail = local === "migu" ? miguRunDetail(run) : run.reason && (fanqieDownloadIssues[run.reason] ?? run.reason);
+        const detail = local === "netease" ? run.neteasePublication?.detail ?? run.reason :
+          local === "migu" ? miguRunDetail(run) : run.reason && (fanqieDownloadIssues[run.reason] ?? run.reason);
         return {
-          state, detail, failure: run.state === "blocked" ? detail ?? (local === "migu" ? miguErrors.MIGU_OUTCOME_UNKNOWN : "番茄上传待核对") : undefined,
+          state, detail, failure: run.state === "blocked" ? detail ?? (local === "migu" ? miguErrors.MIGU_OUTCOME_UNKNOWN : local === "netease" ? "网易云上传待核对" : "番茄上传待核对") : undefined,
           activities,
         };
       }

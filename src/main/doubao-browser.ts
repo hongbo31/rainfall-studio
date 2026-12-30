@@ -74,7 +74,9 @@ async function selectMode(page: Page, mode: Mode, signal: AbortSignal, timeout: 
   const name = new RegExp("^" + label + "(?:模式)?$");
   const tool = page.getByTestId("chat_input_action_mode");
   const model = page.getByTestId("chat_input_action_model");
-  const current = model.filter({ visible: true }).first();
+  const inlineMode = page.locator('[data-testid="chat_input"] button,[data-testid="chat_input"] [role="button"]')
+    .filter({ hasText: /^(快速|专家)(模式)?$/u });
+  const current = model.or(inlineMode).filter({ visible: true }).first();
   let nested = false;
   try {
     official(page);
@@ -180,7 +182,7 @@ function inspectTurn({ prompt, s, before }: { prompt: string; s: typeof selector
     interrupted: false, text: textParts.filter(Boolean).join("\n") };
 }
 
-async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing: Timings, firstTurn: boolean, beforeSubmit?: () => Promise<void>) {
+async function sendTurn(page: Page, mode: Mode, prompt: string, signal: AbortSignal, timing: Timings, firstTurn: boolean, beforeSubmit?: () => Promise<void>) {
   official(page);
   signal.throwIfAborted();
   if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
@@ -200,6 +202,12 @@ async function sendTurn(page: Page, prompt: string, signal: AbortSignal, timing:
       ? el.value : el instanceof HTMLElement ? el.innerText : "");
     if (typed.replace(/\r\n?/gu, "\n") !== prompt.replace(/\r\n?/gu, "\n")) throw Error("DOUBAO_PROMPT_INCOMPLETE");
   } finally { await input.dispose().catch(() => undefined); }
+  await selectMode(page, mode, signal, timing.controlMs);
+  official(page);
+  signal.throwIfAborted();
+  const confirmed = await page.locator(composer).filter({ visible: true }).first().evaluate(el =>
+    el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement ? el.value : el instanceof HTMLElement ? el.innerText : "");
+  if (confirmed.replace(/\r\n?/gu, "\n") !== prompt.replace(/\r\n?/gu, "\n")) throw Error("DOUBAO_PROMPT_INCOMPLETE");
   const submit = await page.locator(send).or(page.getByRole("button", { name: /^发送$/u })).filter({ visible: true }).first()
     .elementHandle({ timeout: timing.controlMs });
   let before: TranscriptSnapshot;
@@ -287,10 +295,9 @@ export async function prepareDoubaoChat(page: Page, mode: Mode, signal: AbortSig
     signal.throwIfAborted();
     throw Error("DOUBAO_REPLY_INTERRUPTED");
   }
-  await selectMode(page, mode, signal, timing.controlMs);
   let firstTurn = true;
   return { send: async (prompt, beforeSubmit) => {
-    const reply = await sendTurn(page, prompt, signal, timing, firstTurn, beforeSubmit);
+    const reply = await sendTurn(page, mode, prompt, signal, timing, firstTurn, beforeSubmit);
     firstTurn = false;
     return reply;
   } };

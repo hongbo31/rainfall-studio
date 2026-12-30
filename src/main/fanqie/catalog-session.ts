@@ -352,8 +352,6 @@ export class FanqieCatalogSession {
     names: readonly string[], trace?: FanqieDirectoryTracePort): Promise<ReadonlyMap<string, FanqieDirectorySinger>> {
     const keys = new Set(names.map(fanqieRosterNameKey));
     if (!keys.size) return new Map();
-    // The upload form independently rechecks the bound account before any write.
-    // Avoid a redundant trailing profile read after the read-only artist lookup.
     const { value, accountKey } = await this.observeAccount(context, guard, async (_document, go, page, before) => {
       if (before !== expectedAccountKey) throw Error('FANQIE_CATALOG_SCOPE_CHANGED');
       this.options.verifyAccount?.(before);
@@ -366,7 +364,7 @@ export class FanqieCatalogSession {
       }
       await trace?.trace('catalog:artists','ok',page);
       return found;
-    }, {trace, verifyAfterRead:false});
+    }, {trace});
     guard();
     if (accountKey !== expectedAccountKey) throw Error('FANQIE_CATALOG_SCOPE_CHANGED');
     this.verifiedAccountKey = accountKey;

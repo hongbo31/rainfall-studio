@@ -167,7 +167,7 @@ function canRetryDownload(job:FanqieUploadJob,track:FanqieDownloadTrack) {
   return job.phase!=="uploading"&&!job.archiveObservedAt&&!job.preparedExpiredAt&&
     // A missing receipt after final confirmation is an unknown submission,
     // not an interrupted draft transfer. Preserve the original job for reconciliation.
-    (!!job.officialRecord||!!job.pending&&job.pending!==finalIntent)&&
+    !job.officialRecord&&!!job.pending&&job.pending!==finalIntent&&
     job.title===track.title&&job.download?.id===track.id&&job.download.originalTitle===track.originalTitle&&
     job.download.sourceIdentity===fanqieDirectoryAudio(track)?.identity;
 }
@@ -185,8 +185,8 @@ export function canRecoverExpiredPreFinal(job:FanqieUploadJob,catalog:FanqieCata
 }
 
 function hasOpenUploadEditor(context:BrowserContext, ownedPages?:Map<Page,WorkPage>) {
-  const pages=ownedPages?[...ownedPages.keys()]:context.pages();
-  return pages.some(page=>!page.isClosed()&&page.url().startsWith(formUrl));
+  const pages = new Set([...context.pages(), ...(ownedPages?.keys() ?? [])]);
+  return [...pages].some(page=>!page.isClosed()&&page.url().startsWith(formUrl));
 }
 
 export class FanqieDirectoryRun {
@@ -538,6 +538,9 @@ export class FanqieDirectoryRun {
       await this.options.session.run(async(context,guard)=>{
         const page=this.options.plan?await this.runPage(journal,context,guard,trace):undefined;
         if(hasOpenUploadEditor(context,this.workPages)){
+          for(const item of pendingItems)item.issue="FANQIE_UPLOAD_EDITOR_OPEN";
+          journal.issue="FANQIE_UPLOAD_EDITOR_OPEN";
+          this.save(journal);
           await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
             Error("FANQIE_UPLOAD_EDITOR_OPEN"),{candidateCount:pendingItems.length,automaticReleasePaused:true});
           return;
@@ -569,19 +572,15 @@ export class FanqieDirectoryRun {
                 eligibleJobCount:candidates.length,automaticReleasePaused:true});
             continue;
           }
-          if(!candidates.length){
-            const remaining=this.options.jobs().some(sameAudio);
-            if(remaining){
-              await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
-                Error("FANQIE_RELEASE_SCOPE_CHANGED"),{songTitle:item.title,matchingJobCount:audioJobs.length,
-                  eligibleJobCount:0,automaticReleasePaused:true});
-              continue;
-            }
-            item.state="queued";item.issue=undefined;item.pendingJobId=undefined;item.workId=undefined;item.officialStatus=undefined;
-            this.save(journal);
-            await trace.trace("directory:pending-receipt:auto-release","ok",undefined,undefined,undefined,
-              {songTitle:item.title,localPendingJobFound:false,catalogQueryComplete:false,
-                releaseReason:"local-job-missing",uploadContinuesInThisRun:true});
+          // A journal without its matching job cannot prove that an earlier upload was rejected.
+          if(!candidates.length||(item.pendingJobId&&!referenced)){
+            await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
+              Error("FANQIE_RELEASE_SCOPE_CHANGED"),{songTitle:item.title,automaticReleasePaused:true});
+            continue;
+          }
+          if(candidates.some(job=>job.pending!==finalIntent&&job.download?.id!==item.id)){
+            await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
+              Error("FANQIE_AUDIO_JOB_PENDING"),{songTitle:item.title,automaticReleasePaused:true});
             continue;
           }
           if(candidates.some(job=>job.phase!=="unknown"||!job.pending||job.officialRecord||job.archiveObservedAt)){
@@ -637,6 +636,11 @@ export class FanqieDirectoryRun {
                   alreadySubmitted:true,reuploadPrevented:true});
               continue;
             }
+            // Catalog visibility can lag confirmation. Keep the original job for a later receipt check.
+            await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
+              Error("FANQIE_AUDIO_JOB_PENDING"),{songTitle:item.title,newRecordCount:0,
+                automaticReleasePaused:true});
+            continue;
           }
           this.options.guard(generation);
           if(this.options.plan)await this.checkPlan(generation);
@@ -651,8 +655,7 @@ export class FanqieDirectoryRun {
           this.save(journal);
           await trace.trace("directory:pending-receipt:auto-release","ok",undefined,undefined,undefined,
             {songTitle:item.title,matchingJobCount:audioJobs.length,archivedJobCount:candidates.length,
-              catalogQueryComplete:finalCandidates.length>0,
-              releaseReason:finalCandidates.length?"complete-catalog-no-new-receipt":"before-final-confirmation",
+              catalogQueryComplete:false,releaseReason:"before-final-confirmation",
               uploadContinuesInThisRun:true});
         }
       },{independentDirectory:!!this.options.plan});
@@ -1099,6 +1102,8 @@ export class FanqieDirectoryRun {
     }
     let prior:FanqieUploadJob|undefined=priorMatches[0];
     let releasedPreFinalJobCount=0;
+    const differentSource=priorMatches.find(job=>job.download?.id!==track.id&&canRetryBeforeFinalConfirmation(job));
+    if(differentSource)throw reconciliationError('existing-audio-job',differentSource.id,priorMatches.length);
     if(priorMatches.length&&(expiredPreFinal||priorMatches.every(canRetryBeforeFinalConfirmation))){
       if(hasOpenUploadEditor(context,this.workPages))throw reconciliationError('upload-editor-open',priorMatches[0].id,priorMatches.length);
       for(const job of priorMatches){
@@ -1167,8 +1172,7 @@ export class FanqieDirectoryRun {
     }
     return {input,audioSha256,previousRecord:prior?.officialRecord,releasedPreFinalJobCount};
   }
-  private observeReceipts(journal:Journal,account:CatalogAccount,reconcile:boolean,editorOpen=false):Set<string> {
-    const queuedWithoutLocalJob=new Set<string>();
+  private observeReceipts(journal:Journal,account:CatalogAccount,reconcile:boolean,editorOpen=false) {
     const ids=journal.active?new Set(journal.active.trackIds):undefined;
     const allJobs=this.options.jobs();
     const jobs=new Map(allJobs.filter(job=>job.download?.batchId===journal.id).map(job=>[job.download!.id,job]));
@@ -1179,13 +1183,10 @@ export class FanqieDirectoryRun {
       if(ids&&!ids.has(item.id)&&!item.pendingJobId&&!pendingWithoutActive)continue;
       const job=item.pendingJobId?jobsById.get(item.pendingJobId):jobs.get(item.id);
       if(!job){
-        if(reconcile&&!editorOpen&&item.state==="needs_review"&&
-          (item.issue==="FANQIE_AUDIO_JOB_PENDING"||item.issue==="FANQIE_PENDING_RECEIPT_RELEASED_FOR_RETRY")){
-          // No active local receipt exists for this item. After the caller has
-          // verified the account and complete catalog, allow a fresh upload attempt.
-          // Same-title catalog rows cannot establish identity for missing audio bytes.
-          item.state="queued";item.issue=undefined;item.workId=undefined;item.officialStatus=undefined;
-          item.pendingJobId=undefined;queuedWithoutLocalJob.add(item.id);
+        // Missing local evidence does not establish that an earlier upload was rejected.
+        if(pendingWithoutActive||item.pendingJobId){
+          item.state="needs_review";
+          item.issue="FANQIE_AUDIO_JOB_PENDING";
           continue;
         }
         if(item.state==="uploading"||item.state==="needs_review"){
@@ -1212,8 +1213,10 @@ export class FanqieDirectoryRun {
         if(reconcile&&!job.officialRecord&&job.pending&&job.pending!==finalIntent&&!editorOpen&&
           (job.preparedExpiredAt?canRecoverExpiredPreFinal(job,account.catalog):
             checkFanqieUploadTitle(account.catalog,job.title,job.download?.originalTitle).allowed)){
+          // A status check can clear an interrupted draft, but cannot authorize another transfer.
           this.options.archive(job);
-          item.state="queued";item.issue=undefined;item.workId=undefined;item.officialStatus=undefined;item.pendingJobId=undefined;
+          item.state="failed";item.issue="FANQIE_DOWNLOAD_UPLOAD_NOT_CONFIRMED";
+          item.workId=undefined;item.officialStatus=undefined;item.pendingJobId=undefined;
         }else{
           item.state="needs_review";
           item.issue=job.pending===finalIntent&&!job.officialRecord
@@ -1231,7 +1234,6 @@ export class FanqieDirectoryRun {
         officialRecord:record,pending:null,reason:undefined});
       item.state="uploaded";item.issue=undefined;item.pendingJobId=undefined;
     }
-    return queuedWithoutLocalJob;
   }
   private async prepareContract(journal:Journal,config:Configuration|null,generation:number,trace:FanqieDirectoryTracePort,
     {editor,catalog}:{editor?:Page;catalog?:FanqieCatalog}={}) {
@@ -1397,16 +1399,12 @@ export class FanqieDirectoryRun {
         if(afterSignature&&!roundReceipts(journal,current.catalog,!!journal.prepareContracts))return null;
         journal.accountKey=current.report.accountKey;
         if(showSigning)return current;
-        const priorStates=new Map(journal.items.map(item=>[item.id,item.state]));
-        const queuedWithoutLocalJob=this.observeReceipts(journal,current,true,editorOpen);
-        for(const item of journal.items)if(priorStates.get(item.id)!=="queued"&&item.state==="queued"){
-          if(queuedWithoutLocalJob.has(item.id))
-            await trace.trace("directory:reconcile:retry-missing-local-job","ok",undefined,undefined,undefined,
-              {songTitle:item.title,localPendingJobFound:false,catalogQueryComplete:current.catalog.complete,
-                uploadContinuesInThisRun:true});
-          else
-            await trace.trace("directory:reconcile:retry-unsent","ok",undefined,undefined,undefined,
-              {songTitle:item.title,finalConfirmationNotSent:true});
+        const previousStates=new Map(journal.items.map(item=>[item.id,item.state]));
+        this.observeReceipts(journal,current,true,editorOpen);
+        for(const item of journal.items)if(previousStates.get(item.id)!=="failed"&&item.state==="failed"&&
+          item.issue==="FANQIE_DOWNLOAD_UPLOAD_NOT_CONFIRMED"){
+          await trace.trace("directory:reconcile:retry-unsent","ok",undefined,undefined,undefined,
+            {songTitle:item.title,finalConfirmationNotSent:true});
         }
         return current;
       },{independentDirectory:!!this.options.plan});

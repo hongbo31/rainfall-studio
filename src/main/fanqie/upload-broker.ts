@@ -392,6 +392,9 @@ export class FanqieUploadBroker {
       current.catalog.rows.some(row=>row.title===job.title)))return false;
     const duplicate = checkUploadTitle(current.catalog, job.title);
     if (!duplicate.allowed) return false;
+    // A title match alone cannot identify a recording. A new matching ID
+    // since the interrupted attempt does require reconciliation before retry.
+    if (duplicate.matches.some(row => !job.baselineIds.includes(row.id))) return false;
     if (hasUploadEditor(context)) throw Error('FANQIE_EXISTING_FORM_REQUIRES_RECONCILIATION');
     this.archive(job);
     return true;
@@ -714,11 +717,12 @@ export class FanqieUploadBroker {
           if(this.batchAccountKey&&current.report.accountKey!==this.batchAccountKey)throw Error('FANQIE_BATCH_SCOPE_CHANGED');
           const duplicate=checkFanqieNewUpload(current.catalog,bundle.title);
           if (!duplicate.allowed) {this.result={title:bundle.title,...duplicate};return this.status();}
-          const artists=Object.fromEntries(Object.entries(bundle.authors).map(([role,author])=>{
+          const artists=Object.fromEntries(Object.entries(bundle.authors).flatMap(([role,author])=>{
+            if (role === 'lyricist' && !bundle.assets.lyrics) return [];
             const matches=current.artists.filter(artist=>artist.name===author);
             if(!matches.length){const error=Error('FANQIE_ARTIST_NAME_NOT_FOUND') as Error & {fanqieMissingArtistName?:string};error.fanqieMissingArtistName=author;throw error;}
             if(matches.length!==1)throw Error('FANQIE_ARTIST_NAME_AMBIGUOUS');
-            return[role,matches[0].artistId];
+            return [[role,matches[0].artistId]];
           }));
           const jobId=sha({account:current.report.accountKey,audio:bundle.assets.audio.sha256});
           if (this.jobs().some(job=>job.id===jobId)) throw Error('FANQIE_RECONCILIATION_REQUIRED');

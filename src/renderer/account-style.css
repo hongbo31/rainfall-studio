@@ -1,3 +1,5 @@
+@import "./netease-album.css";
+
 .choice-buttons {
   display: flex;
   flex-wrap: wrap;

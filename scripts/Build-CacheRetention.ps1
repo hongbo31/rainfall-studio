@@ -6,6 +6,8 @@ param([string]$DataRoot, [string]$CurrentBrowserFingerprint, [string]$BrowserWor
 . (Join-Path $PSScriptRoot 'Build-QaArtifactRetention.ps1')
 . (Join-Path $PSScriptRoot 'Browser-ArtifactRetention.ps1')
 . (Join-Path $PSScriptRoot 'Build-OutputRetention.ps1')
+. (Join-Path $PSScriptRoot 'Build-UpdateTrialRetention.ps1')
+. (Join-Path $PSScriptRoot 'Build-FixtureRetention.ps1')
 
 function Get-RainfallSourceBuildRoot([string]$SourceRoot) {
   $source = Get-RainfallAbsolutePath $SourceRoot
@@ -114,6 +116,10 @@ function Invoke-RainfallBuildCacheRetention {
     $report.status = 'done'
     $packageAndQa = New-RainfallRemovalMeasurement $root
     try {
+      $report.updateTrials = Invoke-RainfallUpdateTrialRetention -BuildRoot $root -Now $Now -Protection $protection -CombinedMeasurement $packageAndQa
+      $report.errors += $report.updateTrials.errors
+    } catch { $report.errors++; $report.updateTrialError = $_.Exception.Message }
+    try {
       $report.buildOutputs = Invoke-RainfallBuildOutputRetention $root ($Now.ToUniversalTime().AddDays(-7)) $protection $packageAndQa
       $report.errors += $report.buildOutputs.errors
     } catch { $report.errors++ }
@@ -121,6 +127,11 @@ function Invoke-RainfallBuildCacheRetention {
       $report.qaArtifacts = Invoke-RainfallQaArtifactRetention -BuildRoot $root -Now $Now -Protection $protection -CombinedMeasurement $packageAndQa
       $report.errors += $report.qaArtifacts.errors
     } catch { $report.errors++ }
+    try {
+      $report.fixtures = Invoke-RainfallFixtureRetention -BuildRoot $root -Protection $protection `
+        -Cutoff ($Now.ToUniversalTime().AddDays(-7)) -CombinedMeasurement $packageAndQa
+      $report.errors += $report.fixtures.errors
+    } catch { $report.errors++; $report.fixtureError = $_.Exception.Message }
     $report.packageAndQaSpace = Get-RainfallRemovalMeasurement $packageAndQa
     $browserLock = $null
     try {
@@ -144,8 +155,19 @@ function Invoke-RainfallBuildCacheRetention {
         }
       }
     } catch { $report.errors++ }
-    if ($OnlyAgedArtifacts -or $scopedQa.Count) { return [pscustomobject]$report }
+    if ($scopedQa.Count) { return [pscustomobject]$report }
     $cache = Join-Path $root 'cache'
+    if ($OnlyAgedArtifacts) {
+      # A scoped browser QA job can still be using shared downloads. Only the idle
+      # scheduled pass may expire them, after an independently verified delivery.
+      try {
+        $cutoff = $Now.ToUniversalTime().AddDays(-7)
+        if ([IO.Directory]::Exists($cache) -and (Get-RainfallCompletedUpdateRelease $root)) {
+          $report.cacheBytes = Remove-RainfallBuildCaches $cache (Join-Path $root 'out') $protection -Cutoff $cutoff 3>$null
+        }
+      } catch { $report.errors++; $report.cacheError = $_.Exception.Message }
+      return [pscustomobject]$report
+    }
     try { $report.cacheBytes = Remove-RainfallBuildCaches $cache (Join-Path $root 'out') $protection 3>$null }
     catch { $report.errors++ }
     $preview = Join-Path $root 'browser-preview-builds'

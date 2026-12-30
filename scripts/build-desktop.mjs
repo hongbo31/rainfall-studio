@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { build } from "esbuild";
 import { build as viteBuild } from "vite";
 import fs from "node:fs/promises";
@@ -37,10 +38,21 @@ if (updateFeedUrl) {
   if (!parsed.pathname.endsWith("/")) parsed.pathname += "/";
 }
 await fs.mkdir(output, { recursive: true });
+if (process.platform === "win32") {
+  const framework = path.join(process.env.SystemRoot, "Microsoft.NET", "Framework64", "v4.0.30319");
+  const metadata = path.join(process.env.SystemRoot, "System32", "WinMetadata");
+  execFileSync(path.join(framework, "csc.exe"), [
+    "/nologo", "/target:exe", "/out:" + path.join(output, "page-text.exe"),
+    ...["System.Runtime", "System.Runtime.WindowsRuntime"].map(name => "/r:" + path.join(framework, name + ".dll")),
+    ...["Foundation", "Storage", "Graphics", "Media", "Globalization"].map(name =>
+      "/r:" + path.join(metadata, "Windows." + name + ".winmd")),
+    path.join(projectRoot, "src/main/page-text.cs"),
+  ], { windowsHide: true, env: { ...process.env, TEMP: output, TMP: output } });
+}
 const cacheRetention = path.join(output, "build-cache-retention");
 await fs.mkdir(cacheRetention, { recursive: true });
 for (const name of ["Build-CacheRetention.ps1", "Build-ArtifactRetention.ps1", "Build-OutputRetention.ps1",
-  "Build-QaArtifactRetention.ps1", "Browser-ArtifactRetention.ps1"]) {
+  "Build-QaArtifactRetention.ps1", "Build-UpdateTrialRetention.ps1", "Build-FixtureRetention.ps1", "Browser-ArtifactRetention.ps1"]) {
   await fs.copyFile(path.join(projectRoot, "scripts", name), path.join(cacheRetention, name));
 }
 for (const [name, source] of Object.entries({

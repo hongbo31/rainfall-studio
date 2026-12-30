@@ -132,7 +132,7 @@ test("the Qishui execution drawer fills its width and stacks inputs in a narrow 
   await expect(engineeringLink).toHaveValue(projectUrl);
   await expect(release.getByLabel("汽水发布跳转链接", { exact: true })).toHaveCount(0);
   await expect(release.getByLabel("待发行歌曲")).toHaveCount(0);
-  const lyrics = release.locator("textarea").and(release.getByRole("textbox", { name: "歌词", exact: true }));
+  const lyrics = release.locator("textarea").and(release.getByRole("textbox", { name: "描述", exact: true }));
   await lyrics.fill(releaseLyrics);
   const execute = release.getByRole("button", { name: "执行", exact: true });
   const executeAndAuthorize = release.getByRole("button", { name: "同意授权并执行", exact: true });

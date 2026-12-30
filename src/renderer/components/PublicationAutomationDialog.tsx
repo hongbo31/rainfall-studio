@@ -47,7 +47,7 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
   const handler = data.mode === "production" && !runtime.offlineAcceptance && (migu || netease || node.available)
     ? migu ? "migu" : netease ? "netease" : publicationWorkflowHandler(platform) : undefined;
   return <PlatformAutomationPanel title={`${node.label} · ${migu ? "目录发布" : handler === "fanqie" ? "目录上传"
-    : handler === "qishui" ? "发行歌曲" : handler === "netease" ? "内部上传" : "自动化调试"}`}
+    : handler === "qishui" ? "发行歌曲" : handler === "netease" ? "普通专辑发布" : "自动化调试"}`}
     onClose={onClose} closeDisabled={uploading}>
     <label>发布账号<select aria-label="发布账号" value={account?.id ?? ""} disabled={!accounts.length || uploading}
       onChange={event => setAccountId(event.target.value)}>
@@ -59,7 +59,7 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
     {!handler && <p className="muted">{migu ? "请在真实本地库执行咪咕目录发布。"
       : node.available ? "当前工作区支持本地材料预检" : "自动上传待接入 · 可执行本地材料预检"}</p>}
     {handler === "migu" ? account && <MiguAutomation key={account.id} accountId={account.id} onBusy={setUploading} />
-      : handler === "netease" ? account && <NeteaseInternalPublisher key={account.id} accountId={account.id} />
+      : handler === "netease" ? account && <NeteaseInternalPublisher key={account.id} accountId={account.id} onBusy={setUploading} />
       : handler === "qishui" ? <>
         <QishuiStudioAutomation mode="release" releaseAccountId={account?.id}
           onReleaseAccountChange={id => setAccountId(accounts.some(account => account.id === id) ? id : "")}

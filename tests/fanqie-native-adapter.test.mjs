@@ -49,7 +49,9 @@ test('a duplicate on a later catalog page remains visible to preflight',async t=
  assert.equal(full.complete,true);
  assert.deepEqual(full.rows.map(row=>row.id),['9876543210987654321','9876543210987654322']);
  assert.equal(full.rows[1].stage,'unknown');
- assert.equal(checkFanqieNewUpload(full,'第二页重复作品').reason,'FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS');
+ const matched=checkFanqieNewUpload(full,'第二页重复作品');
+ assert.equal(matched.allowed,true);
+ assert.deepEqual(matched.matches.map(row=>row.id),['9876543210987654322']);
 });
 
 test('artist reader waits for the roster after its search field has already mounted',async()=>{
@@ -146,7 +148,7 @@ test('native broker reads delayed catalog, uploads once, verifies saved ID and r
  const foregroundTabs=t.mock.method(f.context,'newPage');
  const read=await f.session.ui('read');assert.equal(read.report.complete,true);assert.equal(read.report.total,1);
  assert.equal(read.report.rows[0].stage,'unknown');
- assert.equal(checkFanqieNewUpload(read.report,'已有合成作品').reason,'FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS');
+ assert.equal(checkFanqieNewUpload(read.report,'已有合成作品').matches.length,1);
  assert.equal(foregroundTabs.mock.callCount(),0,'Catalog reads must stay in the background');
  const selection={workId:'00000000-0000-4000-8000-000000000003',variant:'A'};
  await assert.rejects(f.broker.ui('publishConfigured',selection),/FANQIE_CONFIGURATION_REQUIRED/);
@@ -161,8 +163,9 @@ test('native broker reads delayed catalog, uploads once, verifies saved ID and r
  assert.equal(f.site.events.filter(event=>event.kind==='crop').length,1);assert.equal(f.site.events.filter(event=>event.kind==='confirm-upload').length,1);
  assert.equal(f.site.events.some(event=>event.kind==='SIGN_FORBIDDEN'),false);
  const count=f.site.events.length;
- const duplicate=await f.broker.ui('check',{title:f.title});assert.equal(duplicate.result.reason,'FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS');
- const again=await f.broker.ui('prepare',{rightsConfirmed:true,lyricsMatchConfirmed:true});assert.equal(again.ready,false);assert.equal(f.site.events.length,count);
+ const duplicate=await f.broker.ui('check',{title:f.title});assert.equal(duplicate.result.matches.length,1);
+ await assert.rejects(f.broker.ui('prepare',{rightsConfirmed:true,lyricsMatchConfirmed:true}),/FANQIE_RECONCILIATION_REQUIRED/);
+ assert.equal(f.site.events.length,count);
  assert.deepEqual(f.site.failures,[]);
  const editor=f.context.pages().find(page=>page.url().endsWith('/uploadProduct'));assert(editor);assert.equal(await editor.getByRole('heading',{name:'选择签约模式',exact:true}).count(),1);
 });

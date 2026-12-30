@@ -7,6 +7,7 @@ const invalidFolderCharacter = /[<>:"/\\|?*\u0000-\u001f]/u;
 const windowsDeviceName = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$)(?:\.|$)/iu;
 export const downloadSupportFolders = { certificate: "原创证书", rights: "授权附件", video: "视频" } as const;
 export const fanqieArchiveDirectory = "番茄音乐";
+export const neteaseArchiveDirectory = "网易云音乐";
 export const miguArchiveDirectory = "咪咕音乐";
 
 export function safeDownloadLabel(value: string, fallback: string, limit = 55) {

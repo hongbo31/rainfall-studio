@@ -88,6 +88,8 @@ files.push(
   "tests/doubao-lyric-ui.test.mjs",
   "tests/lyric-title-preflight.test.mjs",
   "tests/lyric-title-repair.test.mjs",
+  "tests/internet-remote-sms.test.mjs",
+  "tests/internet-remote-background.test.mjs",
   "tests/app-updater.test.mjs",
   "tests/app-update-delta.test.mjs",
   "tests/windows-update-delta-build.test.mjs",

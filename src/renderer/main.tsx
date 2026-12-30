@@ -62,6 +62,7 @@ function App() {
   const [data, setData] = useState<any>(null),
     [runtime, setRuntime] = useState<any>({}),
     [page, setPage] = useState("overview"),
+    [remoteMounted, setRemoteMounted] = useState(false),
     [id, setId] = useState(""),
     [creationEditors, setCreationEditors] = useState<Record<string, CreationEditor>>({}),
     [publishSelection, setSelectionState] = useState<PublishSelection>({
@@ -210,6 +211,7 @@ function App() {
   const go = useCallback((p: string, workId?: string) => {
     const issue = membershipPolicyIssue(membershipPolicy, "modules", policyPage(p));
     if (issue) { notify(issue); return; }
+    if (p === "remote-assist") setRemoteMounted(true);
     if (p !== pageRef.current) pageChangeStartedAt.current = { page: p, startedAt: performance.now() };
     setPage(p);
     if (p === "accounts") {
@@ -368,8 +370,10 @@ function App() {
           </div>
         </header>
         <div id="content">
-          {!membershipPolicyIssue(membershipPolicy, "modules", "remote-assist") &&
-            page === "remote-assist" && <MemoRemoteAssist key={data.mode} />}
+          {!membershipPolicyIssue(membershipPolicy, "modules", "remote-assist") && remoteMounted &&
+            <div className="remote-assist-route" hidden={page !== "remote-assist"}>
+              <MemoRemoteAssist key={data.mode} />
+            </div>}
           <Suspense fallback={<div className="route-loading" role="status" aria-busy="true">页面加载中…</div>}>
             <RouteCommit
               page={page}

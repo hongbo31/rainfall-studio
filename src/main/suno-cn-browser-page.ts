@@ -573,7 +573,28 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
   // The gift overlay can be rendered without an accessible dialog container.
   const giftPanel = giftTitle.locator('xpath=ancestor::*[.//*[contains(normalize-space(.), "领取大礼包")]][1]')
     .filter({ has: page.getByRole("button", { name: /^(?:\s*0\s*元\s*)?领取大礼包\s*$/u }) });
+  const registrationGift = visible(page.getByRole("dialog", { name: "新客注册礼", exact: true }))
+    .and(page.locator('[aria-modal="true"]'))
+    .filter({ has: page.getByRole("heading", { name: "新客注册礼", exact: true }) })
+    .filter({ has: page.getByRole("button", { name: "登录领取", exact: true }) })
+    .filter({ hasNot: page.locator('input, textarea, select, [contenteditable=true], [role=checkbox], [role=switch], [role=dialog]') });
+  const dismissRegistrationGift = async () => {
+    if (await registrationGift.count() !== 1) return;
+    const close = visible(registrationGift.getByRole("button", { name: "关闭此对话框", exact: true }));
+    if (await close.count() !== 1 || await registrationGift.getByRole("button").count() !== 2) return;
+    await guard();
+    await traceBrowserOperation("click", "dismiss-promotion", "registration-gift-close", controlBudget(),
+      () => close.click({ timeout: controlBudget() }));
+    await registrationGift.waitFor({ state: "hidden", timeout: controlBudget() });
+    await guard();
+  };
+  const guardFormClick = async () => {
+    await guard();
+    await dismissRegistrationGift();
+  };
+
   const dismissActivityVoucher = async () => {
+    await dismissRegistrationGift();
     const panel = await voucherDialog.count() ? voucherDialog : giftPanel;
     if (!await panel.count()) return false;
     await guard();
@@ -597,7 +618,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     await dismissActivityVoucher();
     await traceBrowserOperation("click", target, target, control,
       () => clickBrowserControl(page, visible(locator), {
-        timeout: control, guard, searchWithin: page.locator("main:visible"),
+        timeout: control, guard: guardFormClick, searchWithin: page.locator("main:visible"),
       }));
   };
   const login = visible(page.getByRole("button", { name: "登录", exact: true }));
@@ -610,6 +631,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
       await guard();
     }
     if (await loginPrompt.count() || await login.count()) {
+      await dismissRegistrationGift();
       if (!restoring && !downloadState.resumeRows) throw Error("SUNO_CN_LOGIN_REQUIRED");
       await recoverPlatformLogin(page, {
         code: "SUNO_CN_LOGIN_REQUIRED", guard: hooks.guard, returnUrl: create.href, loginUrl: create.href,

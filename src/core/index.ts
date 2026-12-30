@@ -13,6 +13,8 @@ import { materialEntries } from "./materials";
 export { materialEntries };
 export { probe, ffmpeg, ffprobe } from "./assets";
 import { Studio } from "./studio";
+import { neteaseAlbumSelection, neteaseTemplateSchema } from "../shared/netease-album";
+import { assertPublicationCoverAsset as verifyAlbumCoverAsset } from "./publication-cover";
 import { AsyncResource } from "node:async_hooks";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { createCoreRequestQueue, coreTickIntervalMs } from "./request-queue";
@@ -61,6 +63,7 @@ import { imageChoiceSchema } from "../shared/platform-image";
 import {isPlanFanqieFileAction,planFanqieAction,planFanqieFileActionAsync,recoverPlanFanqie} from './plan-fanqie';
 import {planFanqieDirectoryAction} from './plan-fanqie-directory';
 import {planMiguDirectoryAction} from './plan-migu-directory';
+import {planNeteaseDirectoryAction} from './plan-netease-directory';
 import {planQishuiStudioAction} from './plan-qishui-studio';
 import {planPuleAction} from './plan-pule';
 import {executePlanCenterRunDetail} from './plan-center-integration';
@@ -398,6 +401,7 @@ if (!startFanqieDownloadWorker() && port) {
       step => queue.enqueue(AsyncResource.bind(step), `${method}.checkpoint`));
     if(method.startsWith('internal.planFanqieDirectory.'))return planFanqieDirectoryAction(studio,method.slice('internal.planFanqieDirectory.'.length),input);
     if(method.startsWith('internal.planMiguDirectory.'))return planMiguDirectoryAction(studio,method.slice('internal.planMiguDirectory.'.length),input);
+    if(method.startsWith('internal.planNeteaseDirectory.'))return planNeteaseDirectoryAction(studio,method.slice('internal.planNeteaseDirectory.'.length),input);
     if(method.startsWith(fanqiePlanPrefix)){
       const action=method.slice(fanqiePlanPrefix.length);
       return isPlanFanqieFileAction(action)?planFanqieFileActionAsync(studio,action,input,fanqieCheckpoint):
@@ -604,7 +608,23 @@ if (!startFanqieDownloadWorker() && port) {
     }
     if (method === 'internal.fanqie.work') return resolveFanqieWorkAsync(studio,input,fanqieCheckpoint);
     if (method === 'internal.fanqie.downloads') return fanqieScanner.scan(studio,input);
-    if (method === 'internal.fanqie.coverProfile') {
+    if (method === "internal.netease.albumScope") {
+      if (studio.mode !== "production") throw Error("PRODUCTION_REQUIRED");
+      const { accountId, artistId } = neteaseAlbumSelection.parse(input);
+      const owner = studio.repo.maybe("accounts", accountId);
+      const artist = studio.repo.maybe("accountLocalArtists", artistId);
+      if (owner?.provider !== "netease" || owner.deleted || !artist || artist.accountId !== accountId)
+        throw Error("NETEASE_ALBUM_TEMPLATE_REQUIRED");
+      const parsed = neteaseTemplateSchema.safeParse(artist.defaults?.neteaseAlbum);
+      if (!parsed.success) throw Error("NETEASE_ALBUM_TEMPLATE_REQUIRED");
+      const { coverAssetId, coverResolution, coverStyle } = artist.defaults;
+      if (coverAssetId) verifyAlbumCoverAsset(studio.repo, coverAssetId, coverResolution);
+      return {
+        template: parsed.data, coverStyle, coverResolution, revision: artist.revision, coverAssetId,
+        coverPath: coverAssetId ? studio.locate(coverAssetId).file : undefined,
+      };
+    }
+    if (method === 'internal.fanqie.coverProfile' || method === 'internal.netease.coverProfile') {
       if (studio.mode !== 'production') throw Error('PRODUCTION_REQUIRED');
       return resolveMusicBrowserCoverProfile(studio.repo);
     }

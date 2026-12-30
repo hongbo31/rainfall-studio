@@ -205,12 +205,22 @@ export async function miguControl(portal: MiguPortalPage, locator: Locator, mess
 
 export async function clickMigu(portal: MiguPortalPage, locator: Locator, message: string, timeout = stepTimeout) {
   portal.guard();
+  const target = miguLogTarget(message);
+  const deadline = performance.now() + timeout;
   try {
-    await traceBrowserOperation("click", "migu-click", miguLogTarget(message), timeout,
-      () => clickBrowserControl(portal.page, locator, {
-        timeout, guard: () => portal.guard(),
-        searchWithin: portal.page.locator("section.publish-audio-home:visible, section.audio-batch-manage:visible"),
-      }));
+    const control = {
+      guard: () => portal.guard(),
+      searchWithin: portal.page.locator("section.publish-audio-home:visible, section.audio-batch-manage:visible"),
+    };
+    await traceBrowserOperation("wait", "migu-control-ready", target, timeout, async () => {
+      const count = await locator.count();
+      if (count > 1) throw new MiguPortalError(message);
+      if (!count) await clickBrowserControl(portal.page, locator, { ...control, timeout, trial: true });
+    });
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) throw new MiguPortalError(message);
+    await traceBrowserOperation("click", "migu-click", target, remaining,
+      () => clickBrowserControl(portal.page, locator, { ...control, timeout: remaining }));
   } catch {
     portal.guard();
     throw new MiguPortalError(message);

@@ -127,12 +127,13 @@ $configuredBuildCache = if ($env:RAINFALL_WEB_BUILD_CACHE) {
 $buildCache = Join-Path $configuredBuildCache $buildFingerprint
 $buildCacheMarker = Join-Path $buildCache '.build-ready'
 $requiredBuildFiles = @(
-    'build/main.cjs','build/preload.cjs','build/core.cjs','build/dot-inbox-host.cjs',
+    'build/main.cjs','build/page-text.exe','build/preload.cjs','build/core.cjs','build/dot-inbox-host.cjs',
     'build/vault.cjs','build/api-credentials.cjs','build/live-music.cjs','build/quality.cjs',
     'build/tme-browser.cjs','build/ui/index.html',
     'build/build-cache-retention/Build-CacheRetention.ps1','build/build-cache-retention/Build-ArtifactRetention.ps1',
     'build/build-cache-retention/Build-QaArtifactRetention.ps1','build/build-cache-retention/Build-OutputRetention.ps1',
-    'build/build-cache-retention/Browser-ArtifactRetention.ps1'
+    'build/build-cache-retention/Build-UpdateTrialRetention.ps1',
+    'build/build-cache-retention/Build-FixtureRetention.ps1', 'build/build-cache-retention/Browser-ArtifactRetention.ps1'
 )
 $cacheLock = $null
 Assert-RainfallPhysicalPath $buildRoot

@@ -80,6 +80,8 @@ const active = (task?: Task) => task?.view.state === "running" || task?.view.sta
 
 export class QishuiStudio {
   private readonly tasks = new Map<string, Task>();
+  // Page shutdown can finish before the plan worker polls its cancellation.
+  private readonly stoppedReceipts = new Map<string, QishuiStudioRun>();
   private readonly cleaningAccounts = new Set<string>();
 
   isBusy() {
@@ -131,6 +133,7 @@ export class QishuiStudio {
 
   status(accountId: string, requestId?: string) {
     const task = this.findTask(accountId, requestId);
+    if (!task && requestId) return this.stoppedReceipts.get(accountId + ":" + requestId) ?? null;
     if (!task) return null;
     if (task.view.state === "authorization") {
       try {
@@ -220,7 +223,16 @@ export class QishuiStudio {
     const pages = this.planPages.get(runId);
     if (pages) await this.closePages(pages.tabs);
     const key = taskKey("", runId);
-    if (!active(this.tasks.get(key))) this.tasks.delete(key);
+    const task = this.tasks.get(key);
+    if (!task || active(task)) return;
+    if (task.view.state === "stopped") {
+      // Keep only the final state, never the page, session or task callbacks.
+      const receiptKey = task.settings.accountId + ":" + task.view.requestId;
+      this.stoppedReceipts.set(receiptKey, task.view);
+      if (this.stoppedReceipts.size > 100)
+        this.stoppedReceipts.delete(this.stoppedReceipts.keys().next().value!);
+    }
+    this.tasks.delete(key);
   }
 
   start(input: QishuiStudioInput, settings: QishuiStudioSettings, workspace: () => void,
@@ -918,6 +930,7 @@ export class QishuiStudio {
     for (const [runId, entry] of this.prepared) this.closePrepared(runId, entry);
     for (const task of this.tasks.values()) task.stopped = true;
     this.tasks.clear();
+    this.stoppedReceipts.clear();
     this.planPages.clear();
   }
 

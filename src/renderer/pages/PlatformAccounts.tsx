@@ -15,6 +15,8 @@ import AccountBinding from "../components/AccountBinding";
 import ChoiceButtons from "../components/ChoiceButtons";
 import LocalArtistCreator, { usesLocalStyleTemplates, type LocalArtist } from "../components/LocalArtistCreator";
 import MiguLoginCredentials from "../components/MiguLoginCredentials";
+import NeteaseLoginCredentials from "../components/NeteaseLoginCredentials";
+import { neteaseLoginMessages } from "../../shared/netease-login";
 import { miguErrorText } from "../components/MiguTemplateSelection";
 import MiguTemplates from "../components/MiguTemplates";
 import QishuiStudioSettings from "../components/QishuiStudioSettings";
@@ -45,6 +47,8 @@ function AccountDetails({ account, artists, status, onStatus, onEdited }: {
   const tianyin = account.provider === "netease_tianyin";
   const production = data.mode === "production";
   const miguProduction = migu && production && !runtime.offlineAcceptance;
+  const neteaseProduction = (netease || tianyin) && production && !runtime.offlineAcceptance;
+  const CredentialsDialog = migu ? MiguLoginCredentials : NeteaseLoginCredentials;
   const supportedTargets = platformTargets.filter((target) => accountSupportsTarget(account.provider, target));
   const configurations: PlatformConfiguration[] = data.platformConfigurations ?? [];
 
@@ -134,7 +138,7 @@ function AccountDetails({ account, artists, status, onStatus, onEdited }: {
             setAccountName(account.name);
             setDailyLimit(String(account.dailyLimit ?? 3));
           }}>编辑账号</button>
-          {miguProduction && <button type="button" ref={credentialsButton} aria-haspopup="dialog" disabled={busy}
+          {(miguProduction || neteaseProduction) && <button type="button" ref={credentialsButton} aria-haspopup="dialog" disabled={busy}
             onClick={() => setLoginCredentialsOpen(true)}>账号密码</button>}
           {fanqie && (
             <button
@@ -159,7 +163,8 @@ function AccountDetails({ account, artists, status, onStatus, onEdited }: {
           <button type="submit" disabled={busy || !accountName.trim()}>保存修改</button>
           <button type="button" disabled={busy} onClick={() => setAccountName(undefined)}>取消</button>
         </form>}
-        {miguProduction && loginCredentialsOpen && <MiguLoginCredentials accountId={account.id} accountName={account.name}
+        {neteaseProduction && status?.loginIssue && <p className="notice" role="status">{neteaseLoginMessages[status.loginIssue]}</p>}
+        {(miguProduction || neteaseProduction) && loginCredentialsOpen && <CredentialsDialog accountId={account.id} accountName={account.name}
           onClose={() => {
             setLoginCredentialsOpen(false);
             credentialsButton.current?.focus();

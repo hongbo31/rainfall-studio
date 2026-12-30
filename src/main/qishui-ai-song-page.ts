@@ -333,7 +333,32 @@ async function openAiModelPanel(page: Page, trigger: Locator, guard: Guard) {
   return panel!;
 }
 
-async function setAiModelAuto(page: Page, trigger: Locator, guard: Guard, enabled: boolean) {
+// In the compact composer music is a read-only summary. Only the video row opens a menu.
+async function fixedMusicActions(panel: Locator) {
+  const actions = panel.locator('[data-model-actions="true"]:visible');
+  if (await actions.count() !== 1) return;
+  if (await actions.locator('[role="switch"], [aria-checked], input[type="checkbox"], [role="tab"]').count()) return;
+  const music = actions.locator(":scope > div:visible").filter({ has: panel.page().getByText("音乐", { exact: true }) });
+  if (await music.count() !== 1) return;
+  const labels = await music.locator(":scope > span:visible").allTextContents();
+  const values = labels.map(text => text.trim()).filter(Boolean);
+  if (values.length === 2 && values[0] === "音乐" && values[1] === "自动") return actions;
+}
+
+async function selectVideoMenuModel(page: Page, actions: Locator, name: string, guard: Guard) {
+  const video = actions.locator('button[aria-haspopup="menu"]:visible')
+    .filter({ has: page.getByText("视频", { exact: true }) });
+  if (await video.count() !== 1) throw Error(modelCategoryError);
+  const matches = async () => await video.getByText(name, { exact: true }).filter({ visible: true }).count() === 1;
+  if (await matches()) return;
+  if (await video.getAttribute("aria-expanded") !== "true") await clickModelControl(video, guard, modelCategoryError);
+  const menu = page.getByRole("menu").filter({ visible: true });
+  await waitUntil(guard, async () => await menu.count() === 1, modelWaitMs, modelCategoryError);
+  await clickModelControl(menu.getByText(name, { exact: true }).filter({ visible: true }), guard, modelChoiceError);
+  await waitUntil(guard, async () => !await menu.count() && await matches(), modelWaitMs, modelStateError);
+}
+
+async function setAiModelAuto(page: Page, trigger: Locator, guard: Guard, enabled: boolean, panel: Locator) {
   const auto = async (panel: Locator) => {
     const named = panel.getByRole("switch", { name: "自动", exact: true })
       .or(panel.getByRole("checkbox", { name: "自动", exact: true })).filter({ visible: true });
@@ -343,7 +368,6 @@ async function setAiModelAuto(page: Page, trigger: Locator, guard: Guard, enable
     return panel.getByText("自动", { exact: true }).locator("..").locator('button[aria-checked], input[type="checkbox"]')
       .filter({ visible: true });
   };
-  let panel = await openAiModelPanel(page, trigger, guard);
   const read = async () => {
     const control = await auto(panel);
     if (await control.count() !== 1) return;
@@ -407,9 +431,26 @@ export async function selectQishuiAiSongModel(page: Page, request: QishuiAiSongR
 
   const modelName = request.model === "modelName-aATc2D" ? "Seedance 2.5" : request.model?.trim();
   if (request.modelCategory !== "auto" && !modelName) throw Error("QISHUI_AI_MODEL_REQUIRED");
+  const finishFallback = async (panel: Locator, target: string) => {
+    await closePanel(panel);
+    await recordBrowserStep("wait", "ok", "ai-model-fallback-to-auto", { target });
+    return "fallback" as const;
+  };
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const panel = await setAiModelAuto(page, trigger, guard, request.modelCategory === "auto");
+      const opened = await openAiModelPanel(page, trigger, guard);
+      const actions = await fixedMusicActions(opened);
+      if (actions) {
+        if (request.modelCategory === "music") return await finishFallback(opened, "music-auto-summary");
+        if (request.modelCategory === "video" && modelName) {
+          await selectVideoMenuModel(page, actions, modelName, guard);
+          await closePanel(opened);
+          return "selected";
+        }
+        await closePanel(opened);
+        return "auto";
+      }
+      const panel = await setAiModelAuto(page, trigger, guard, request.modelCategory === "auto", opened);
       if (request.modelCategory !== "auto" && modelName) {
         const categoryName = request.modelCategory === "music" ? "音乐" : "视频";
         const tab = panel.getByRole("tab", { name: categoryName, exact: true }).filter({ visible: true });
@@ -440,10 +481,9 @@ export async function selectQishuiAiSongModel(page: Page, request: QishuiAiSongR
       await recordBrowserStep("wait", "error", "ai-verify-model-selection", { code });
     }
   }
-  const fallback = await setAiModelAuto(page, trigger, guard, true);
-  await closePanel(fallback);
-  await recordBrowserStep("wait", "ok", "ai-model-fallback-to-auto", { target: "model-auto-switch" });
-  return "fallback";
+  const panel = await openAiModelPanel(page, trigger, guard);
+  if (await fixedMusicActions(panel)) return finishFallback(panel, "music-auto-summary");
+  return finishFallback(await setAiModelAuto(page, trigger, guard, true, panel), "model-auto-switch");
 }
 
 function aiSongInstrumental(input: AiInput) {

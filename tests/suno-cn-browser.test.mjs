@@ -825,6 +825,59 @@ test("苏诺原 WAV 关闭挡住下载菜单的限时免费大礼包并继续下
   assert.equal(traces.filter(event => event === "generated").length, 1);
 });
 
+for (const scenario of ["open", "late-redraw", "late-login", "consent", "duplicate"]) {
+  test(`苏诺新客注册礼仅点唯一关闭并回到原表单 ${scenario}`, async t => {
+    const browser = await launchHeadlessChromium(chromium);
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const body = html.replace("SCENARIO", "default").replace("</script>", `
+      const offer = document.createElement("div");
+      offer.setAttribute("role", "dialog");
+      offer.setAttribute("aria-modal", "true");
+      offer.setAttribute("aria-label", "新客注册礼");
+      offer.style.cssText = "position:fixed;inset:0;z-index:2250;background:#0008;display:grid;place-items:center";
+      offer.innerHTML = '<span role="heading">新客注册礼</span><button aria-label="关闭此对话框"></button><button>登录领取</button>';
+      if ("${scenario}" === "consent") offer.insertAdjacentHTML("beforeend", '<label><input type="checkbox">阅读并同意用户协议</label>');
+      if ("${scenario}" === "duplicate") offer.insertAdjacentHTML("beforeend", '<button aria-label="关闭此对话框"></button>');
+      offer.addEventListener("click", event => {
+        if (event.target.getAttribute("aria-label") === "关闭此对话框") { log("promo-closed"); offer.remove(); }
+        else log("wrong-target");
+      });
+      if ("${scenario}" === "late-redraw") {
+        byId("custom").addEventListener("click", () => {
+          setTimeout(() => document.body.append(offer), 20);
+          setTimeout(() => { offer.innerHTML = offer.innerHTML; log("redrawn"); }, 45);
+        });
+      } else if ("${scenario}" === "late-login") {
+        document.body.insertAdjacentHTML("beforeend", '<button>登录</button>');
+        setTimeout(() => document.body.append(offer), 100);
+      } else document.body.append(offer);
+    </script>`);
+    await context.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+      ? route.fulfill({ contentType: "text/html; charset=utf-8", body }) : route.abort());
+    const page = await context.newPage();
+    const traces = [], charges = [];
+    page.on("console", message => {
+      if (message.text().startsWith("fixture:")) traces.push(JSON.parse(message.text().slice(8)));
+    });
+    const run = runSunoCnBrowser(page, {
+      requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom",
+      title: "隔离表单", instrumental: true, style: "安静", lyrics: "",
+    }, {
+      guard: () => {}, step: () => {}, beforeGeneration: () => { throw Error("FORM_REACHED"); },
+      beforeCharge: kind => charges.push(kind),
+    }, { prepareOnly: true, control: 1800, poll: 25 });
+    const allowed = scenario === "open" || scenario === "late-redraw";
+    const requiresLogin = scenario === "late-login";
+    const expected = requiresLogin ? /SUNO_CN_LOGIN_REQUIRED/u : allowed ? /FORM_REACHED/u : /SUNO_CN_CONTROL_/u;
+    await assert.rejects(run, expected);
+    assert.equal(traces.filter(e => e === "promo-closed").length, allowed || requiresLogin ? 1 : 0);
+    if (scenario === "late-redraw") assert.ok(traces.includes("redrawn"));
+    assert.equal(traces.includes("wrong-target"), false);
+    assert.deepEqual(charges, []);
+  });
+}
+
 for (const when of ["open", "generating"]) {
   test(`苏诺之音关闭活动优惠券 ${when}`, async t => {
     const browser = await launchHeadlessChromium(chromium);

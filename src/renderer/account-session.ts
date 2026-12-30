@@ -3,6 +3,7 @@ import type { QishuiSessionState } from "../shared/qishui";
 import type { AccountLoginState } from "../shared/platform-accounts";
 
 export type AccountSessionStatus = {
+  loginIssue?: string;
   opened: boolean;
   savedProfile: boolean;
   manualLoginPending?: boolean;

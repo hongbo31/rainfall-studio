@@ -99,6 +99,15 @@ try {
   Assert-That (Test-Path -LiteralPath $cacheEntry) 'Failure removed the dependency cache'
   Set-Content -LiteralPath "$freshPath.sha256" -Value $sidecar -NoNewline
 
+  $interrupted = Add-TestRun 'rsb-77777777' ([int]::MaxValue) 1
+  $busy = [IO.File]::Open((Join-Path $interrupted 'verification-data/library.sqlite'), 'Open', 'Read', 'None')
+  try {
+    $failed = $false
+    try { $null = Remove-RainfallBuildRun $runs $interrupted $protection } catch { $failed = $true }
+    Assert-That ($failed -and (Read-RainfallRunOwner $runs $interrupted)) 'Interrupted cleanup lost the build marker.'
+  } finally { $busy.Dispose() }
+  Assert-That (Remove-RainfallBuildRun $runs $interrupted $protection) 'Retry did not reclaim the interrupted run.'
+
   $result = Remove-RainfallSupersededBuilds $records $runs $fresh $protection -CacheRoot $cache
   Assert-That ($result.Archives -eq 1 -and $result.Runs -eq 1) 'Unexpected cleanup scope'
   Assert-That (!(Test-Path -LiteralPath (Join-Path $out $old.archiveName))) 'Old archive still exists'

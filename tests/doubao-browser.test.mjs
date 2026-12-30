@@ -125,13 +125,15 @@ test("guest and unhydrated anonymous chat shells cannot send, a challenge is rep
 
 test("both requested modes are verified and each turn returns only its complete answer with punctuation", async t => {
   for (const [mode, expected] of [["fast","快速"], ["expert","专家"]]) {
-    const page = await withPage(t);
+    const page = await withPage(t, "window.beforeMode=[]; document.querySelector('[data-testid=chat_input_action_mode]').addEventListener('click', () => beforeMode.push(editor.value));");
     const chat = await prepareDoubaoChat(page, mode, new AbortController().signal, timing);
+    assert.equal(await page.evaluate(() => new URL(performance.getEntriesByType("navigation")[0].name).searchParams.get("channel")), "YR6cn");
     for (const turn of ["1", "2"]) {
       const result = JSON.parse(await chat.send("相同提示\n专家 · 快速"));
       assert.deepEqual(result, { lyrics: "[Verse 1 | 中阮]\n红~‿", turn });
     }
     assert.deepEqual(await page.evaluate(() => sent.map(x => x.mode)), [expected, expected]);
+    assert.ok(await page.evaluate(() => beforeMode.length > 0 && beforeMode.every(value => value.includes("相同提示"))));
   }
 });
 
@@ -165,7 +167,8 @@ test("a delayed desktop promotion can redraw before closing and does not block a
 
 test("an option click without actual mode change sends nothing", async t => {
   const page = await withPage(t, "scenario='wrong-mode'; document.querySelector('#messages').textContent='专家';");
-  await assert.rejects(prepareDoubaoChat(page, "expert", new AbortController().signal, timing), /DOUBAO_MODE_UNAVAILABLE/);
+  const chat = await prepareDoubaoChat(page, "expert", new AbortController().signal, timing);
+  await assert.rejects(chat.send("模式校验"), /DOUBAO_MODE_UNAVAILABLE/);
   assert.equal(await page.evaluate(() => sent.length), 0);
 });
 

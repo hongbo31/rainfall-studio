@@ -147,7 +147,7 @@ function Get-RainfallArtifactProtection([string]$LauncherRoot = (Join-Path $env:
   }
   foreach ($reference in $references) {
     foreach ($value in @($reference.packageRoot, $reference.executable, $reference.exe, $reference.dataRoot,
-        $reference.backupRoot, $reference.backupPath)) {
+        $reference.browserDataRoot, $reference.backupRoot, $reference.backupPath)) {
       if (!$value) { continue }
       if (![IO.Path]::IsPathFullyQualified($value)) { throw '交付记录中存在无法确认的路径。' }
       $paths.Add((Get-RainfallAbsolutePath $value))
@@ -218,7 +218,7 @@ function Remove-RainfallArtifactFile([IO.FileInfo]$File) {
   [IO.File]::Delete($current.FullName)
 }
 
-function Remove-RainfallArtifactTree([IO.DirectoryInfo]$Directory, [IO.FileInfo[]]$Files) {
+function Remove-RainfallArtifactTree([IO.DirectoryInfo]$Directory, [IO.FileInfo[]]$Files, [IO.FileInfo]$OwnerMarker) {
   $root = Get-RainfallArtifactChild (Split-Path -Parent $Directory.FullName) $Directory.FullName
   $prefix = $root.FullName + [IO.Path]::DirectorySeparatorChar
   $folders = @(Get-ChildItem -LiteralPath $root.FullName -Directory -Recurse -Force)
@@ -228,13 +228,20 @@ function Remove-RainfallArtifactTree([IO.DirectoryInfo]$Directory, [IO.FileInfo[
   }
   foreach ($group in $Files | Group-Object DirectoryName) {
     Assert-RainfallPhysicalPath $group.Name
-    foreach ($file in $group.Group) { Remove-RainfallArtifactFile $file }
+    foreach ($file in $group.Group) {
+      if ($OwnerMarker -and $file.FullName -eq $OwnerMarker.FullName) { continue }
+      Remove-RainfallArtifactFile $file
+    }
   }
   foreach ($folder in $folders | Sort-Object { $_.FullName.Length } -Descending) {
     $entry = Get-RainfallArtifactChild (Split-Path -Parent $folder.FullName) $folder.FullName
     [IO.Directory]::Delete($entry.FullName)
   }
   $root = Get-RainfallArtifactChild (Split-Path -Parent $root.FullName) $root.FullName
+  if ($OwnerMarker) {
+    Assert-RainfallPhysicalPath $root.FullName
+    Remove-RainfallArtifactFile $OwnerMarker
+  }
   [IO.Directory]::Delete($root.FullName)
 }
 
@@ -308,7 +315,12 @@ function Remove-RainfallBuildRun([string]$RunsRoot, [string]$Path, $Protection, 
     foreach ($junction in $confirmed) { [IO.Directory]::Delete($junction) }
     $files = @(Get-RainfallArtifactFiles $directory)
   }
-  Remove-RainfallArtifactTree $directory $files
+  # Keep ownership evidence until every payload and subdirectory is gone. If a
+  # tool is still locked Windows can leave a partial run for the next idle pass.
+  $marker = Get-RainfallArtifactChild $directory.FullName (Join-Path $directory.FullName 'rainfall-build-run.json')
+  if (!$marker.PSIsContainer -and $marker.FullName -in $files.FullName) {
+    Remove-RainfallArtifactTree $directory $files -OwnerMarker $marker
+  } else { return $false }
   $true
 }
 
@@ -369,14 +381,14 @@ function Test-RainfallCacheHasData([string]$Root, $Files) {
   $false
 }
 
-function Remove-RainfallBuildCaches([string]$CacheRoot, [string]$OutputDirectory, $Protection) {
+function Remove-RainfallBuildCaches([string]$CacheRoot, [string]$OutputDirectory, $Protection, [datetime]$Cutoff = [datetime]::MaxValue) {
   Assert-RainfallPhysicalPath $CacheRoot
   $downloads = Join-Path $CacheRoot 'downloads'
   Assert-RainfallPhysicalPath $downloads
   $entries = @(
     if (Test-Path -LiteralPath $downloads -PathType Container) {
       Get-ChildItem -LiteralPath $downloads -File -Force |
-        Where-Object Name -Match '^(?:(?:node-v\d+\.\d+\.\d+-win-x64|electron-v\d+\.\d+\.\d+-win32-x64|ffmpeg-\d+(\.\d+)+-essentials_build|PowerShell-\d+\.\d+\.\d+-win-x64|chrome-win64)\.zip|7z\d+-x64\.exe)(?:\.partial-[0-9a-f]{8})?$' |
+        Where-Object Name -Match '^(?:(?:node-v\d+\.\d+\.\d+-win-x64|electron-v\d+\.\d+\.\d+-win32-x64|ffmpeg-\d+(\.\d+)+-essentials_build|PowerShell-\d+\.\d+\.\d+-win-x64|chrome-win64)\.zip|7z\d+-x64\.exe)(?:\.partial-[0-9a-f]{8}|\.curl|\.sample|\.fresh)?$' |
         ForEach-Object FullName
     }
     Join-Path $CacheRoot 'npm/_cacache'
@@ -393,10 +405,13 @@ function Remove-RainfallBuildCaches([string]$CacheRoot, [string]$OutputDirectory
       $item = Get-RainfallArtifactChild (Split-Path -Parent $entry) $entry
       if ($item.PSIsContainer) {
         $files = @(Get-RainfallArtifactFiles $item)
+        if ($Cutoff -ne [datetime]::MaxValue -and ($item.CreationTimeUtc -gt $Cutoff -or $item.LastWriteTimeUtc -gt $Cutoff -or
+            ($files | Where-Object { $_.CreationTimeUtc -gt $Cutoff -or $_.LastWriteTimeUtc -gt $Cutoff } | Select-Object -First 1))) { continue }
         if (Test-RainfallCacheHasData $item.FullName $files) { continue }
         $size = ($files | Measure-Object -Property Length -Sum).Sum
         Remove-RainfallArtifactTree $item $files
       } else {
+        if ($item.CreationTimeUtc -gt $Cutoff -or $item.LastWriteTimeUtc -gt $Cutoff) { continue }
         $size = $item.Length
         Remove-RainfallArtifactFile $item
       }

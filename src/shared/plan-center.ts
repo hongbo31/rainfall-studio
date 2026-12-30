@@ -40,11 +40,18 @@ const workflowPublicationSchema = z.strictObject({
   accountKey: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   configurationHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   fanqieBatch: fanqieDirectoryPreferencesSchema.optional(),
+  neteaseTemplateId: z.uuid().optional(),
+  neteaseTemplateRevision: revision.optional(),
+  neteaseUploadDirectory: MiguUploadDirectorySchema.optional(),
+  neteaseGenerateCover: z.boolean().optional(),
   miguTemplateId: z.uuid().optional(),
   miguUploadDirectory: MiguUploadDirectorySchema.optional(),
   miguBatchLimit: MiguBatchLimitSchema.optional(),
 }).refine(target => {
   const hasMiguOptions = target.miguUploadDirectory !== undefined || target.miguBatchLimit !== undefined;
+  if (target.platform === 'netease')
+    return !target.accountKey && !target.configurationHash && !target.fanqieBatch && !target.miguTemplateId && !hasMiguOptions;
+  if (target.neteaseTemplateId || target.neteaseTemplateRevision || target.neteaseUploadDirectory !== undefined || target.neteaseGenerateCover !== undefined) return false;
   if (target.platform === 'migu') {
     return !target.accountKey && !target.configurationHash && !target.fanqieBatch &&
       (!hasMiguOptions || !!target.miguTemplateId);
@@ -184,6 +191,7 @@ export const PlanCenterPlanSchema = z.strictObject({
   if(localPublication){
     if(p.material.source!=='workflow'||generates||p.artistId||p.routing||p.routeSnapshot||p.workflowSnapshot||
       p.workflow?.platform!==localPublication||p.workflow.downloadTarget||p.workflow.publications?.[0]?.accountId!==p.workflow.accountId||
+      (localPublication==='netease'&&(!p.workflow.publications?.[0]?.neteaseTemplateId||!p.workflow.publications[0].neteaseUploadDirectory))||
       (localPublication==='migu'&&!p.workflow.publications?.[0]?.miguTemplateId)||
       p.authorization.text||p.authorization.music||p.text.consent||p.music.consent)
       ctx.addIssue({code:'custom',message:'PLAN_WORKFLOW_INVALID',path:['workflow']});
@@ -208,7 +216,8 @@ export const PlanCenterPlanSchema = z.strictObject({
   if(p.material.source==='pule_prompt'&&(!p.outputs.lyrics||!p.outputs.music||p.music.route!=='pule'||p.music.versionPolicy!=='first'))
     ctx.addIssue({code:'custom',message:'PULE_PROMPT_REQUIRES_LYRICS_MUSIC_AND_FIRST_VERSION',path:['material','source']});
   const draft=p.creationDraft;
-  if (p.workflow?.browserMusic && !p.outputs.cover)
+  if (p.workflow?.browserMusic && !p.outputs.cover && !p.workflow.graph?.nodes.includes('publish:netease') &&
+      !(p.workflow.platform==='netease' && !workflowPublicationPlatforms(p.workflow.graph).length))
     ctx.addIssue({code:'custom',message:'WORKFLOW_IMAGE_SELECTION_REQUIRED',path:['outputs','cover']});
   if(p.material.source==='creation' ? !draft||p.count!==1||p.schedule.kind!=='once'||p.authorization.publish||p.publishTargets.length>0||
     !!p.fanqie||!p.songType||p.outputs.lyrics!==(p.songType==='vocal')||!!draft.lyrics.trim()!==p.outputs.lyrics||
@@ -268,7 +277,13 @@ export const MiguPlanPublicationResultSchema = z.strictObject({
   diagnosticsPath: z.string().min(1).max(32767).optional(),
   screenshot: MiguFailureScreenshotSchema.optional(),
 });
-export const PlanCenterRunRecordSchema = z.strictObject({id,planId:id,planRevision:revision,snapshot:PlanCenterPlanSchema,summaryHash:id,requestId:id,source:z.enum(['manual','debug','scheduled','directory','publication_task']),occurrenceKey:id.optional(),prepareContract:z.boolean().optional(),state:z.enum(['running','waiting','blocked','stopping','stopped','completed','failed']),stopRequested:z.boolean(),createdAt:stamp,updatedAt:stamp,reason:z.string().optional(),reasonDetail:z.string().max(1000).optional(),lastFailureReason:z.string().optional(),lastFailureAt:stamp.optional(),downloadFolders:z.array(DownloadArchiveFolderSchema).optional(),miguPublication:MiguPlanPublicationResultSchema.optional()});
+export const NeteasePlanResultSchema = z.strictObject({
+  state: z.enum(['running','waiting','blocked','completed','failed','stopped']),
+  detail: z.string().max(1000),
+  completed: z.number().int().nonnegative(), total: z.number().int().nonnegative(),
+  batch: z.number().int().nonnegative(), batches: z.number().int().nonnegative(),
+});
+export const PlanCenterRunRecordSchema = z.strictObject({id,planId:id,planRevision:revision,snapshot:PlanCenterPlanSchema,summaryHash:id,requestId:id,source:z.enum(['manual','debug','scheduled','directory','publication_task']),occurrenceKey:id.optional(),prepareContract:z.boolean().optional(),state:z.enum(['running','waiting','blocked','stopping','stopped','completed','failed']),stopRequested:z.boolean(),createdAt:stamp,updatedAt:stamp,reason:z.string().optional(),reasonDetail:z.string().max(1000).optional(),lastFailureReason:z.string().optional(),lastFailureAt:stamp.optional(),downloadFolders:z.array(DownloadArchiveFolderSchema).optional(),neteasePublication:NeteasePlanResultSchema.optional(),miguPublication:MiguPlanPublicationResultSchema.optional()});
 export type PlanCenterRun = z.infer<typeof PlanCenterRunRecordSchema>;
 export const PlanCenterItemSchema = z.strictObject({id,runId:id,planId:id,
   qishuiStyleReference: z.strictObject({

@@ -50,8 +50,8 @@ export function tickPlanMusic(s:Studio,run:PlanCenterRun,item:PlanCenterItem){
   else if(['failed','blocked'].includes(state.state))record(submit,'failed',proof,state.reasons[0]??'MUSIC_BLOCKED');
  }
  let assets=itemStages().filter(a=>a.stage==='music_assets').at(-1);
- const next=service.next({runId:run.id,itemId:item.id});
- if(!assets&&!run.stopRequested&&next?.stage==='music_assets'&&next.state==='ready'){
+ const next=run.stopRequested?null:service.next({runId:run.id,itemId:item.id});
+ if(!assets&&next?.stage==='music_assets'&&next.state==='ready'){
   const claimed=service.claim({runId:run.id,itemId:item.id,stage:'music_assets'});if('id'in claimed)assets=claimed;
  }
  if(assets){

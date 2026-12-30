@@ -128,6 +128,8 @@ test("platform cards open their configured pages and execute through the matchin
   await page.exposeFunction("studioCall", (method, input = {}) => {
     switch (method) {
       case "runtime": return ok({});
+      case "works.page": return ok({ items: works, nextCursor: null });
+      case "work.read": return ok(works.find(work => work.id === input.id) ?? null);
       case "snapshot": case "snapshot.workspace": return ok({ mode: "production", accounts, artists, accountLocalArtists: artists,
         works, assets: [], series: [], exceptions: [], resources: { finished: 0, cost: {}, candidate: {} },
         platformConfigurations: [platformConfiguration, { target: "fanqie", accountId: "fanqie-a", revision: 2 }],
@@ -258,8 +260,10 @@ test("platform cards open their configured pages and execute through the matchin
         return ok(Object.assign(job, stopping ? { status: "stopped", code: "PULE_STOPPED" }
           : { status: "running", step: "processing", quote: undefined }));
       }
-      case "publicationTasks.page": return ok({ tasks: tasks.map(row => row.task.id === input.expandedTaskId && row.run?.id === batchRun.id
+      case "publicationTasks.page": return ok({ tasks: tasks.map(row => input.includePlanProgress && row.run?.id === batchRun.id
         ? { ...row, planProgress: batchProgress } : row), plans, total: tasks.length, page: 1, pageSize: input.pageSize ?? 50 });
+      case "publicationTasks.progress": return ok(batchProgress.filter(row =>
+        input.id === batchTask.id && (!input.planId || row.planId === input.planId)));
       case "publicationTasks.plans": return ok(plans);
       case "publicationTasks.plansByIds": return ok(input.ids.flatMap(id => plans.find(plan => plan.id === id) ?? []));
       case "publicationTasks.plansPage": {
@@ -282,13 +286,13 @@ test("platform cards open their configured pages and execute through the matchin
       case "publicationTasks.start": {
         taskExecutionCalls.push({ method, input });
         const row = tasks.find(row => row.task.id === input.id);
-        row.run = { ...batchRun, id: "current-task-run", state: "waiting", detail: "正在执行第一个计划" };
+        row.run = { ...batchRun, id: "current-task-run", state: "waiting", updatedAt: "2026-11-20T08:06:00Z", detail: "正在执行第一个计划" };
         return ok(row.run);
       }
       case "publicationTasks.stop": {
         taskExecutionCalls.push({ method, input });
-        const row = tasks.find(row => row.run?.id === input.id);
-        row.run = { ...row.run, state: "stopped", detail: "已停止后续步骤" };
+        const row = tasks.find(row => row.task.id === input.id && row.run?.state === "waiting");
+        row.run = { ...row.run, state: "stopped", updatedAt: "2026-11-20T08:07:00Z", detail: "已停止后续步骤" };
         return ok(row.run);
       }
       case "publicationTasks.save":
@@ -376,9 +380,12 @@ test("platform cards open their configured pages and execute through the matchin
       clearApiCredential: window.studioClearCredential,
     };
   });
-  await page.goto(url);
-  await page.addStyleTag({ content: renderer.outputFiles.find(file => file.path.endsWith(".css")).text });
-  await page.addScriptTag({ content: renderer.outputFiles.find(file => file.path.endsWith(".js")).text });
+  async function openWorkspace() {
+    await page.goto(url);
+    await page.addStyleTag({ content: renderer.outputFiles.find(file => file.path.endsWith(".css")).text });
+    await page.addScriptTag({ content: renderer.outputFiles.find(file => file.path.endsWith(".js")).text });
+  }
+  await openWorkspace();
 
   const navigation = page.getByRole("navigation");
   await navigation.getByRole("button", { name: "平台管理", exact: true }).click();
@@ -389,19 +396,19 @@ test("platform cards open their configured pages and execute through the matchin
   assert.match(labels[lyricsIndex + 3], /任务中心$/);
   const platforms = page.getByRole("region", { name: "发布平台", exact: true });
   await expect(platforms.getByRole("heading", { level: 3 })).toHaveText([
-    "网易云音乐", "汽水音乐", "QQ 音乐", "酷狗音乐", "抖音视频", "番茄音乐",
+    "网易云音乐", "汽水音乐", "QQ 音乐", "酷狗音乐", "抖音视频", "番茄音乐", "咪咕音乐",
   ]);
   await expect(platforms.getByText("支持工作流发布", { exact: true })).toHaveCount(3);
-  await expect(platforms.getByText("暂不支持工作流发布", { exact: true })).toHaveCount(2);
+  await expect(platforms.getByText("暂不支持工作流发布", { exact: true })).toHaveCount(1);
   await expect(platforms.getByRole("article", { name: "汽水音乐", exact: true })
-    .getByText("支持计划工作流发布", { exact: true })).toBeVisible();
+    .getByText("支持歌曲发行", { exact: true })).toBeVisible();
   const qq = platforms.getByRole("article", { name: "QQ 音乐", exact: true });
   const openPage = card => card.getByRole("button", { name: /^打开 .* 页面$/u });
   const execute = card => card.getByRole("button", { name: "执行", exact: true });
   const allCards = page.locator(".platform-management-grid > article").filter({
     has: page.getByRole("button", { name: "执行", exact: true }),
   });
-  await expect(allCards).toHaveCount(15);
+  await expect(allCards).toHaveCount(18);
   for (const card of await allCards.all()) {
     const header = card.locator(":scope > .platform-management-card-header");
     await expect(openPage(header)).toBeVisible();
@@ -433,12 +440,14 @@ test("platform cards open their configured pages and execute through the matchin
   assert.deepEqual(openedAccounts, [{ accountId: "account-b" }, { accountId: "fanqie-a" }]);
   assert.deepEqual(opened, []);
   await openPage(platforms.getByRole("article", { name: "网易云音乐", exact: true })).click();
-  await expect.poll(() => opened).toEqual(["netease"]);
+  await expect(platforms.getByRole("article", { name: "网易云音乐", exact: true })
+    .getByText("请先添加并选择平台账号。", { exact: true })).toBeVisible();
+  assert.deepEqual(opened, []);
 
-  await expect(platforms.getByRole("button", { name: "执行", exact: true })).toHaveCount(6);
+  await expect(platforms.getByRole("button", { name: "执行", exact: true })).toHaveCount(7);
   const openDebug = async title => {
     await platforms.getByRole("article", { name: title, exact: true }).getByRole("button", { name: "执行", exact: true }).click();
-    const dialog = page.getByRole("dialog", { name: title + (title === "番茄音乐" ? " · 目录上传" : " · 自动化调试") });
+    const dialog = page.getByRole("dialog", { name: title + (title === "番茄音乐" ? " · 目录上传" : title === "汽水音乐" ? " · 发行歌曲" : title === "网易云音乐" ? " · 普通专辑发布" : " · 自动化调试") });
     await expect(dialog).toBeVisible();
     const bounds = await dialog.boundingBox();
     assert.ok(bounds && Math.abs(bounds.x + bounds.width - page.viewportSize().width) <= 1);
@@ -461,9 +470,10 @@ test("platform cards open their configured pages and execute through the matchin
     !!section.previousElementSibling?.querySelector('input[type="number"]') &&
     section.nextElementSibling?.getAttribute("aria-label") === "最近一批投稿"
   ), "upload settings precede the download list, which sits directly above the latest submission");
-  const executeUpload = fanqieDebug.getByRole("button", { name: "执行上传", exact: true });
+  const executeUpload = fanqieDebug.locator('button[type="submit"]').filter({hasText: /^(执行上传|核对投稿并继续|重试回收)$/u});
+  await expect(executeUpload).toHaveText("核对投稿并继续");
   const separateActions = fanqieDebug.getByRole("button", { name: /核对投稿状态|恢复批次|核对并继续下一批/u });
-  const confirmRemaining = fanqieDebug.getByRole("checkbox", { name: /确认本批/ });
+  const confirmRemaining = fanqieDebug.getByRole("checkbox", { name: /确认发布权/ });
   await expect(separateActions).toHaveCount(0);
   await expect(executeUpload).toBeDisabled();
   await expect(confirmRemaining).toBeEnabled();
@@ -508,7 +518,7 @@ test("platform cards open their configured pages and execute through the matchin
   await fanqieDebug.getByRole("spinbutton", { name: "每批上传上限" }).fill("2");
   await fanqieDebug.getByRole("combobox", { name: "是否签约" }).selectOption("true");
   await expect(fanqieDebug.getByText("本批最多处理 1 首", { exact: true })).toBeVisible();
-  await fanqieDebug.getByRole("checkbox", { name: /确认本批/ }).check();
+  await fanqieDebug.getByRole("checkbox", { name: /确认发布权/ }).check();
   await fanqieDebug.getByRole("button", { name: "执行上传", exact: true }).click();
   await expect(fanqieDebug.getByText(/下载文件未能移入回收站/)).toBeVisible();
   await expect(downloads.getByText("该账号的下载目录下暂无歌曲。", { exact: true })).toBeVisible();
@@ -553,9 +563,11 @@ test("platform cards open their configured pages and execute through the matchin
 
   const qishuiDebug = await openDebug("汽水音乐");
   await expect(qishuiDebug.getByRole("combobox", { name: "发布账号", exact: true })).toHaveValue("qishui-a");
-  await selectWork(qishuiDebug);
-  await expect(qishuiDebug.getByRole("textbox", { name: "表演者", exact: true })).toHaveValue("二号歌手");
-  await qishuiDebug.getByRole("button", { name: "填写并上传到官网", exact: true }).click();
+  await qishuiDebug.getByText("发布已有作品", { exact: true }).click();
+  const existingRelease = qishuiDebug.locator("details.qishui-existing-publication");
+  await selectWork(existingRelease);
+  await expect(existingRelease.getByRole("textbox", { name: "表演者", exact: true })).toHaveValue("二号歌手");
+  await existingRelease.getByRole("button", { name: "填写并上传到官网", exact: true }).click();
   await expect(qishuiDebug.getByText("已填表上传，请核对官网", { exact: true })).toBeVisible();
   await closeDebug(qishuiDebug);
 
@@ -566,22 +578,24 @@ test("platform cards open their configured pages and execute through the matchin
   await expect(douyinDebug.getByRole("button", { name: "执行上传", exact: true })).toHaveCount(0);
   await closeDebug(douyinDebug);
   const neteaseDebug = await openDebug("网易云音乐");
-  await selectWork(neteaseDebug);
-  await neteaseDebug.getByRole("button", { name: "执行预检", exact: true }).click();
-  await expect(neteaseDebug.getByText("缺少封面", { exact: true })).toBeVisible();
+  await expect(platforms.getByRole("article", { name: "网易云音乐", exact: true })
+    .getByText("支持普通专辑发布", { exact: true })).toBeVisible();
+  await expect(neteaseDebug.getByRole("combobox", { name: "发布账号", exact: true })).toBeDisabled();
+  await expect(neteaseDebug.getByRole("button", { name: "开始上传", exact: true })).toHaveCount(0);
+  await expect(neteaseDebug.getByRole("status")).toHaveText("执行前请选择发布账号。");
+  await expect(neteaseDebug.getByRole("button", { name: "管理账号", exact: true })).toBeVisible();
+  await expect(neteaseDebug.getByRole("button", { name: "进入上传页", exact: true })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(neteaseDebug).toHaveCount(0);
   assert.deepEqual(debugCalls, [
-    { method: "publishDownloads", input: { accountId: "fanqie-a", fingerprint: "a".repeat(64), consent: true,
-      limit: 6, signContract: false, replaceBatchId: pausedBatchId } },
+    { method: "reconcileDownloads", input: { accountId: "fanqie-a", batchId: pausedBatchId, preferences: { limit: 6, signContract: false } } },
     { method: "publishDownloads", input: { accountId: "fanqie-b", fingerprint: "b".repeat(64), consent: true, limit: 2, signContract: true } },
     { method: "reconcileDownloads", input: { accountId: "fanqie-b", batchId: archiveBatchId, preferences: { limit: 2, signContract: true } } },
     { method: "publish.simple", input: { workIds: ["debug-work"], targets: ["qqmusic"], accountOverrides: { qqmusic: "account-b" } } },
     { method: "publish.simple", input: { workIds: ["debug-work"], targets: ["kugou"], accountOverrides: { kugou: "account-a" } } },
     { method: "publish.qishui.fill", input: { accountId: "qishui-a", workId: "debug-work", variant: "B",
-      useVersionMetadata: true, performer: "二号歌手", composer: "作者乙", lyricist: "作者甲", ai: true, aiTool: "Suno" } },
+      writingMode: "classic", useVersionMetadata: true, performer: "二号歌手", composer: "作者乙", lyricist: "作者甲", ai: true, aiTool: "Suno" } },
     { method: "publish.preview", input: { target: "douyin", accountId: null, workId: "debug-work" } },
-    { method: "publish.preview", input: { target: "netease", accountId: null, workId: "debug-work" } },
   ]);
 
   const models = page.getByRole("region", { name: "文本模型", exact: true });
@@ -762,25 +776,26 @@ test("platform cards open their configured pages and execute through the matchin
   const pule = generation.getByRole("article", { name: "谱乐 AI", exact: true });
   const suno = generation.getByRole("article", { name: "Suno", exact: true });
   const sunoCn = generation.getByRole("article", { name: "苏诺之音", exact: true });
-  const miaoxiang = generation.getByRole("article", { name: "妙响", exact: true });
+  const miaoxiang = generation.getByRole("article", { name: "妙响 · 生成歌曲", exact: true });
   await expect(generation.getByRole("heading", { name: "谱乐 AI", exact: true })).toBeVisible();
   await expect(pule.getByRole("form", { name: "谱乐 AI 自动制作" })).toHaveCount(0);
   await expect(generation.getByText("支持工作流生成", { exact: true })).toBeVisible();
   await expect(suno
     .getByText("API 合同待核验", { exact: true })).toBeVisible();
-  await expect(miaoxiang
-    .getByText("API 接入待确认", { exact: true })).toBeVisible();
+  await expect(miaoxiang.locator(".platform-management-card-status")).toHaveText("支持歌曲生成");
   await suno.getByLabel("Suno 账号").selectOption("suno-b");
   await openPage(suno).click();
   await expect.poll(() => openedAccounts.at(-1)).toEqual({ accountId: "suno-b" });
+  const beforeMissingAccount = [...opened];
   await openPage(miaoxiang).click();
-  await expect.poll(() => opened.at(-1)).toBe("miaoxiang");
-  await execute(miaoxiang).click();
-  await expect(miaoxiang.getByText("自动化暂未接入", { exact: true })).toBeVisible();
+  assert.deepEqual(opened, beforeMissingAccount);
+  await expect(execute(miaoxiang)).toBeDisabled();
+  await expect(miaoxiang.getByRole("combobox", { name: "妙响账号" })).toBeDisabled();
   await expect(sunoCn.getByText("官网自动创作", { exact: true })).toBeVisible();
   await openPage(sunoCn).click();
-  await expect.poll(() => opened.at(-1)).toBe("suno_cn");
+  await expect(sunoCn.getByRole("alert")).toHaveText("请先添加并选择平台账号。");
   await sunoCn.getByRole("button", { name: "管理账号", exact: true }).click();
+  assert.deepEqual(opened, beforeMissingAccount);
   await expect(page.getByRole("combobox", { name: "账号平台" })).toHaveValue("suno_cn");
   const sunoCnAccounts = page.getByRole("region", { name: "平台账号列表" });
   await expect(sunoCnAccounts.getByText("暂无账号", { exact: true })).toBeVisible();
@@ -817,7 +832,7 @@ test("platform cards open their configured pages and execute through the matchin
   await sunoForm.getByRole("button", { name: "开始制作", exact: true }).click();
   await expect.poll(() => sunoRequests.length).toBe(1);
   assert.deepEqual({ ...sunoRequests[0], requestId: "id" }, { requestId: "id", accountId: "suno-cn-a", artistId: "artist-fanqie-c",
-    mode: "custom", title: "苏诺曲 A", alternateTitle: "苏诺曲 B", lyrics: "", style: "钢琴", instrumental: true,
+    mode: "custom", creationMode: "custom", title: "苏诺曲 A", alternateTitle: "苏诺曲 B", lyrics: "", style: "钢琴", instrumental: true,
     coverImage: { providerId: "zhipu_image", modelId: "glm-image", profileId: "zhipu-primary", expectedRevision: 2 } });
   await sunoForm.getByRole("button", { name: "执行记录", exact: true }).click();
   const sunoHistory = page.getByRole("dialog", { name: "苏诺之音 · 执行记录", exact: true });
@@ -860,7 +875,7 @@ test("platform cards open their configured pages and execute through the matchin
   const publicationPlatform = automation.getByLabel("发布平台", { exact: true });
   const publicationAccount = automation.getByLabel("发布账号", { exact: true });
   const musicArtist = automation.getByLabel("艺人信息", { exact: true });
-  const musicStyleTemplate = automation.getByLabel("风格模板", { exact: true });
+  const musicStyleTemplate = automation.getByRole("combobox", { name: "风格模板", exact: true });
   const musicStyle = automation.getByRole("textbox", { name: "音乐风格", exact: true });
   const lyrics = automation.getByRole("textbox", { name: "歌词", exact: true });
   const artistDetails = automation.getByRole("group", { name: "艺人资料", exact: true });
@@ -1045,7 +1060,7 @@ test("platform cards open their configured pages and execute through the matchin
     { method: "puleBrowser.stop", input: { id: coverJob.id } },
   ]);
   puleJobs.set("pule-a", { ...coverJob, id: "newer-job", title: "更新的制作", code: undefined, status: "completed" });
-  await expect(jobs.getByText("更新的制作", { exact: true })).toBeVisible();
+  await expect(jobs.getByText("更新的制作", { exact: true })).toBeVisible({ timeout: 12_000 });
   await expect(aJob.getByRole("status")).toHaveText("已停止任务。");
   await closePuleHistory.click();
   await expect(puleHistory).toHaveCount(0);
@@ -1075,7 +1090,7 @@ test("platform cards open their configured pages and execute through the matchin
   const linkedPlans = page.getByRole("region", { name: `${batchTask.title}的关联计划` });
   const failedPlan = linkedPlans.getByRole("article", { name: "计划 2" });
   await expect(failedPlan.locator(".publication-plan-card-head").getByText("失败", { exact: true })).toBeVisible();
-  await expect(failedPlan.getByText(/谱乐音频下载超过 10 分钟/u)).toBeVisible();
+  await expect(failedPlan.getByText(/原始音频下载超时，可重试下载原曲/u)).toBeVisible();
   await failedPlan.getByText("阶段明细", { exact: true }).click();
   await expect(failedPlan.getByText("下载歌曲", { exact: true })).toBeVisible();
   await expect(linkedPlans.getByRole("article", { name: "计划 3" }).getByText("已完成", { exact: true })).toBeVisible();
@@ -1098,7 +1113,7 @@ test("platform cards open their configured pages and execute through the matchin
   await expect(batch.getByText("已停止", { exact: true })).toBeVisible();
   await expect(batch.getByRole("button", { name: "立即执行", exact: true })).toBeEnabled();
   assert.deepEqual(taskExecutionCalls.map(({ method, input }) => [method, input.id]), [
-    ["publicationTasks.start", batchTask.id], ["publicationTasks.stop", "current-task-run"],
+    ["publicationTasks.start", batchTask.id], ["publicationTasks.stop", batchTask.id],
   ]);
   const legacy = page.getByRole("row", { name: /既有任务/ });
   await expect(legacy.getByRole("button", { name: "立即执行", exact: true })).toBeDisabled();
@@ -1140,6 +1155,8 @@ test("platform cards open their configured pages and execute through the matchin
     { id: "music:fixture_api", label: "测试歌曲渠道", kind: "music", available: false, reason: "测试歌曲待接入" },
     { id: "text:fixture_api", label: "测试文本模型", kind: "text", available: false, reason: "测试模型待接入" },
   ] };
+  // Availability is part of the workspace snapshot loaded on startup.
+  await openWorkspace();
   await navigation.getByRole("button", { name: "平台管理", exact: true }).click();
   await expect(qq.getByText("测试发布暂停", { exact: true })).toBeVisible();
   await expect(qq.getByRole("combobox", { name: "QQ 音乐默认发布账号" })).toHaveValue("account-b");

@@ -77,7 +77,7 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
   };
   let checkpoint='browser:home';
   const intent = async (step: string) => {checkpoint=step; await account(); await callbacks.intent(step); callbacks.guard();};
-  const expected = expectedFanqieForm(input);
+  const expected = {...expectedFanqieForm(input), omitLyricist: !input.assets.lyrics};
   // Keep this page on success or failure so the user can inspect the exact upload/contract boundary.
   try {
   await account(); callbacks.progress('正在打开新作品表单');
@@ -107,6 +107,7 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
       ()=>ai.getByText(input.ai ? '是' : '否', {exact:true}).click());
   }
   for (const role of ['lyricist','composer','singer'] as const) {
+    if (role === 'lyricist' && expected.omitLyricist) continue;
     callbacks.progress('正在填写署名');
     await selectFanqieCredit(adapter, role, input.authors[role], intent, assertScope);
   }

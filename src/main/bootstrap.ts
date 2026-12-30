@@ -40,6 +40,7 @@ import {
 import { acquireWorkspaceLease, SessionRuntime } from "./session-runtime";
 import { resolveDataRoot } from "./data-root";
 import { neteaseUploadUrl } from "./netease/session";
+import { NeteaseAlbumPublisher, albumErrors } from "./netease/album-publisher";
 import { listTianyinWriters, openTianyin, tianyinStatus, writeTianyinLyrics } from "./netease/tianyin";
 import {TmeBrowserManager} from './tme/manager';
 import {registerTmeBrowserHandlers} from './tme/ipc';
@@ -68,8 +69,12 @@ import { MiguPublication, miguPublicationFailure } from "./migu/publication";
 import { isMiguLoginMethod, MiguLoginControls } from "./migu/login-controls";
 import { miguPortalCreatorId } from "./migu/portal-page";
 import { MiguLoginCredentials } from "./migu/login-credentials";
+import { NeteaseLoginCredentials } from "./netease/login-credentials";
+import { NeteaseLogin } from "./netease/password-login";
+import { neteaseTerms } from "../shared/netease-login";
 import { miguLoginTerms } from "../shared/migu-login";
 import { createPlanMiguDirectoryPublisher } from "./migu/plan-directory-publisher";
+import { createPlanNeteaseDirectoryPublisher } from "./netease/plan-directory-publisher";
 import { runMiguPortal } from "./migu/portal";
 import { MiguPublishSelectionSchema, MiguPublishSourceSchema, MiguPublishStartSchema } from "../shared/migu";
 import { createPuleBrowserJobs } from "./pule-browser";
@@ -98,6 +103,7 @@ import { browserStepQuery, markBrowserStage, readBrowserStepLogs, recordBrowserS
 import {cleanupExpiredCrashReports} from './runtime-artifact-retention';
 import {scheduleBuildCacheRetention} from './build-cache-retention';
 import {sweepPreparedRetention} from './fanqie/prepared-retention';
+import {confirmedPreparedCleanup} from './fanqie/completed-prepared';
 import {schedulePreparedRetention} from './fanqie/prepared-retention-schedule';
 import {PerformanceTelemetry} from './performance-telemetry';
 import {chooseInboxBridgeProject} from './inbox-bridge';
@@ -145,7 +151,7 @@ const membershipAccess = createMembershipAccess(
   },
 );
 const internetRemoteAssist = createInternetRemoteAssist({
-  ...resolveInternetRemoteSettings(),
+  settings: () => resolveInternetRemoteSettings(),
   tokenForOrigin: membershipAccess.tokenForOrigin,
   available: () => mode === "production" && !switching && !closing && !offlineAcceptance && membershipAccess.canUse(),
   openExternal: url => shell.openExternal(url),
@@ -182,6 +188,7 @@ async function requirePlatform(platformKeys: string[], moduleKey = "platform-man
 }
 
 function workbenchPlatform(method: string, input: any) {
+  if (method.startsWith("netease.album.")) return ["netease"];
   if (method.startsWith("migu.")) return ["migu"];
   if (method.startsWith("qishui.studio.")) return ["miaoxiang"];
   if (method.startsWith("publish.qishui.")) return ["qishui"];
@@ -455,8 +462,9 @@ const tmeAiNative=new TmeAiNativePort(path.join(__dirname,'tme-ai-uia-host.ps1')
 const tmeAiCloud=new TmeAiCloudSessionManager({enableExistingAlbum:true,available:()=>mode==='production'&&!switching&&!closing});
 const accountIdentity=createAccountIdentityBroker({session:tmeAiCloud,rpc:(method,input)=>rpc(method,input),available:()=>mode==='production'&&!switching&&!closing,generation:()=>coreGeneration});
 const automationBrowsers = createAutomationBrowserSettings(root);
+const neteasePasswords = new NeteaseLoginCredentials(root, safeStorage);
 const accountBrowsers = new PlatformBrowserSessions(root, undefined, undefined, automationBrowsers.get,
-  () => mode === "production" && !offlineAcceptance && !switching && !closing);
+  () => mode === "production" && !offlineAcceptance && !switching && !closing, new NeteaseLogin(neteasePasswords));
 async function checkBrowserLyricDispatch(kind: "doubaoLyrics" | "tianyinLyrics", requestId: string) {
   if (!membershipAccess.required) return;
   if (!membershipAccess.entitlementsEnabled) {
@@ -531,8 +539,48 @@ const miguLogin = new MiguLoginControls({
     return creatorId ? { creatorId } : null;
   },
 });
+const neteaseAlbums = new NeteaseAlbumPublisher({
+  protectedRoot: root,
+  workspace: () => {
+    if (offlineAcceptance || mode !== "production" || switching || closing) throw Error("PRODUCTION_REQUIRED");
+    return coreGeneration + ":" + importEpoch;
+  },
+  choose: async () => {
+    const result = await showOpenDialog({ title:"选择网易云歌曲目录", properties:["openDirectory"] });
+    return result.canceled ? undefined : result.filePaths[0];
+  },
+  scope: async selection => {
+    const result = await rpc("internal.netease.albumScope", selection);
+    if (!result.ok) throw Error(result.error.code);
+    return result.value;
+  },
+  history: id => scopedDirectory(root, "production", "netease-albums", "accounts", id),
+  preparePage: (id, guard) => accountBrowsers.openNeteaseAlbum(id, guard),
+  generate: async ({template,coverStyle,coverResolution = 1440}, check, guard) => {
+    const result = await rpc("internal.netease.coverProfile");
+    if (!result.ok || !result.value) throw Error("NETEASE_ALBUM_COVER");
+    const profile = result.value;
+    const status = await apiCredentials.apiCredentialStatus({ profileId:profile.profileId });
+    guard();
+    if (!status.configured) throw Error("NETEASE_ALBUM_COVER");
+    const prompt = `创作一张正方形的音乐专辑封面。专辑名《${template.album}》。风格：${coverStyle || template.description}。避免文字、水印和商标。`;
+    try {
+      const image = await apiCredentials.generatePlanCover(profile, prompt, check, guard, coverResolution);
+      guard();
+      return await resizeCover(image, coverResolution, "jpeg");
+    } catch {
+      guard();
+      throw Error("NETEASE_ALBUM_IMAGE");
+    }
+  },
+});
 const planMiguDirectoryPublisher = createPlanMiguDirectoryPublisher({
   publication: miguPublication, rpc,
+  available: () => !offlineAcceptance && mode === "production" && !switching && !closing,
+  generation: () => `${coreGeneration}:${importEpoch}`,
+});
+const planNeteaseDirectoryPublisher = createPlanNeteaseDirectoryPublisher({
+  publisher: neteaseAlbums, rpc,
   available: () => !offlineAcceptance && mode === "production" && !switching && !closing,
   generation: () => `${coreGeneration}:${importEpoch}`,
 });
@@ -578,6 +626,7 @@ const createMusicBrowserJobs = (suno: boolean) => createPuleBrowserJobs({
 const puleJobs = createMusicBrowserJobs(false);
 const sunoCnJobs = createMusicBrowserJobs(true);
 function invalidateMusicBrowserJobs(code?: string) {
+  neteaseAlbums.close();
   doubaoRunner.close();
   puleJobs.invalidate(code);
   sunoCnJobs.invalidate(code);
@@ -693,8 +742,14 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
       guard();
       if (input.publication.platform === "qishui") throw Error("QISHUI_EXPORT_ARCHIVE_UNAVAILABLE");
       const requireCompleteArchive = input.writingMode === "ai";
-      if (requireCompleteArchive && !lyrics.trim()) throw Error("QISHUI_ARCHIVE_LYRICS_REQUIRED");
       const archiveInput = { accountId, target: input.publication, variant, title, sourceFile: file, lyrics };
+      if (input.publication.platform === "netease") {
+        const result = await rpc("internal.qishui.studio.archiveExport", { ...archiveInput, requestId: input.requestId });
+        guard();
+        if (!result.ok) throw Error(result.error.code);
+        return result.value;
+      }
+      if (requireCompleteArchive && !lyrics.trim()) throw Error("QISHUI_ARCHIVE_LYRICS_REQUIRED");
       const archived = requireCompleteArchive ? undefined : await rpc("internal.qishui.studio.archiveExport", archiveInput);
       guard();
       if (archived && !archived.ok) throw Error(archived.error.code);
@@ -1296,6 +1351,7 @@ async function stopPlanWindows(method:string,input:unknown){
     const stop=(runId:string)=>{
       planPuleRunner.stop(runId);
       planMiguDirectoryPublisher.stop(runId);
+      planNeteaseDirectoryPublisher.stop(runId);
       if (qishuiStudio.stopPlan(runId)) void accountBrowsers.closeQishuiPlanSessions(runId).catch(() => undefined);
     };
     if(method==='planCenter.stop')stop(result.value.id);
@@ -1422,6 +1478,7 @@ setInterval(checkScheduledMembership(allowed => {
 }), 2000).unref();
 setInterval(checkScheduledMembership(allowed => {
   if (allowed) void trackMainOperation(() => planMiguDirectoryPublisher.pump()).catch(() => undefined);
+  if (allowed) void trackMainOperation(() => planNeteaseDirectoryPublisher.pump()).catch(() => undefined);
 }), 1000).unref();
 setInterval(checkScheduledMembership(allowed => {
   if (!allowed) return;
@@ -1613,28 +1670,29 @@ function scheduleFanqiePreparedRetention(){
         console.warn('FANQIE_PREPARED_RETENTION_DEFERRED',snapshot.unreadableJobs?'unreadable-job':'active-upload');
         return;
       }
+      const confirmed=confirmedPreparedCleanup(root);
+      if(confirmed.uploading)return;
       let cursor:string|undefined,scanned=0,eligible=0,removed=0,bytesRemoved=0;
       let fresh=0,active=0,unapproved=0,unsafe=0,errors=0;
       do{
         if(closing||switching||mode!=='production'||generation!==coreGeneration)return;
-        const report=await sweepPreparedRetention(root,{limit:50,afterId:cursor,allowLegacy:true,
+        const report=await sweepPreparedRetention(root,{limit:50,afterId:cursor,immediate:true,
           isActive:()=>fanqieAccounts.hasActivePreparedMaterials()||closing||switching||generation!==coreGeneration,
           canDelete:candidate=>{
             if(closing||switching||generation!==coreGeneration||fanqieAccounts.hasActivePreparedMaterials())return false;
             const key=process.platform==='win32'?path.resolve(candidate.folder).toLowerCase():path.resolve(candidate.folder);
             const reference=snapshot.folders.get(key);
-            if(!reference)return true;
-            if(reference.state==='active')return false;
-            return reference.refs.every(({upload,reference:job})=>
-              upload.canExpirePreparedFolder(candidate.folder,job));
+            if(reference?.state!=='receipt'||reference.refs.length!==1)return false;
+            const {upload,reference:job}=reference.refs[0];
+            return upload.canExpirePreparedFolder(candidate.folder,job)&&confirmed.canDelete(candidate);
           },
           beforeDelete:candidate=>{
             if(closing||switching||generation!==coreGeneration||fanqieAccounts.hasActivePreparedMaterials())return false;
             const key=process.platform==='win32'?path.resolve(candidate.folder).toLowerCase():path.resolve(candidate.folder);
             const reference=snapshot.folders.get(key);
-            if(!reference)return true;
-            return reference.refs.every(({upload,reference:job})=>
-              upload.markPreparedFolderExpired(candidate.folder,new Date().toISOString(),job));
+            if(reference?.state!=='receipt'||reference.refs.length!==1||!confirmed.beforeDelete(candidate))return false;
+            const {upload,reference:job}=reference.refs[0];
+            return upload.markPreparedFolderExpired(candidate.folder,new Date().toISOString(),job);
           }});
         scanned+=report.scanned;eligible+=report.eligible;removed+=report.removed;
         bytesRemoved+=report.bytesRemoved;fresh+=report.fresh;active+=report.active;
@@ -1664,7 +1722,7 @@ function desktopReadyForUpdate() {
   return !!nativeWindow && !nativeWindow.isDestroyed() && !closing && !switching && !restoringWorkspace &&
     !browserStudio && !publishWorkbench && !mainOperationsInProgress && !pending.size &&
     !puleJobs.isBusy() && !sunoCnJobs.isBusy() && !miguPublication.isBusy() && !qishuiStudio.isBusy() &&
-    !accountBrowsers.hasInteractiveWork() && !fanqieAccounts.hasActivePreparedMaterials() && !tmeWorkInProgress() &&
+    !neteaseAlbums.isBusy() && !accountBrowsers.hasInteractiveWork() && !fanqieAccounts.hasActivePreparedMaterials() && !tmeWorkInProgress() &&
     !nativeWindow.webContents.isCurrentlyAudible() &&
     BrowserWindow.getAllWindows().every(candidate => candidate === nativeWindow || !candidate.isVisible());
 }
@@ -1760,6 +1818,7 @@ async function safe(fn: () => any, messages?: Record<string, string>) {
   }
 }
 const official: Record<string, string> = {
+  ...neteaseTerms,
   miguLoginService: miguLoginTerms.service,
   miguLoginPrivacy: miguLoginTerms.privacy,
   ...platformPageUrls,
@@ -1870,6 +1929,32 @@ function handlers() {
       }
       if (method === "automation.stepLogs")
         return { ok: true, value: await readBrowserStepLogs(root, browserStepQuery.parse(input)) };
+      if (typeof method === "string" && method.startsWith("netease.album.")) {
+        return safe(async () => {
+          const value = validate(method, input) as { accountId: string };
+          const { account, guard } = await tianyinAccountScope(value.accountId, true);
+          if (account.provider !== "netease") throw Error("ACCOUNT_PROVIDER_MISMATCH");
+          if (membershipAccess.entitlementsEnabled && !["netease.album.stop","netease.album.status"].includes(method)) {
+            const permission = await managedAccountSlots.authorize(account.id, "netease");
+            if (!permission.ok) return permission;
+          }
+          guard();
+          return { ok:true, value:await neteaseAlbums.run(method, value) };
+        }, albumErrors);
+      }
+      if (typeof method === "string" && method.startsWith("netease.credentials.")) {
+        if (offlineAcceptance || mode !== "production" || switching || closing) throw Error("PRODUCTION_REQUIRED");
+        const value = validate(method, input) as { accountId: string };
+        const { account, guard } = await tianyinAccountScope(value.accountId, true);
+        if (membershipAccess.entitlementsEnabled) {
+          const permission = await managedAccountSlots.authorize(account.id, account.provider);
+          if (!permission.ok) return permission;
+        }
+        guard();
+        if (method === "netease.credentials.save") return { ok: true, value: neteasePasswords.save(account, value) };
+        if (method === "netease.credentials.clear") neteasePasswords.clear(account.id);
+        return { ok: true, value: neteasePasswords.status(account) };
+      }
       if (typeof method === "string" && method.startsWith("migu.")) {
         try { return await miguAction(method, validate(method, input)); }
         catch (error) { return { ok: false, error: miguPublicationFailure(error) }; }
@@ -1988,8 +2073,13 @@ function handlers() {
       if (membershipAccess.entitlementsEnabled && method === "account.save") {
         return managedAccountSlots.save(parsed as Parameters<typeof managedAccountSlots.save>[0]);
       }
+      if (method === "account.delete" && neteaseAlbums.isBusy((parsed as { accountId:string }).accountId))
+        return { ok:false, error:{ code:"NETEASE_ALBUM_BUSY", message:albumErrors.NETEASE_ALBUM_BUSY } };
       if (membershipAccess.entitlementsEnabled && method === "account.delete") {
-        return managedAccountSlots.remove(parsed as Parameters<typeof managedAccountSlots.remove>[0]);
+        const removed = await managedAccountSlots.remove(parsed as Parameters<typeof managedAccountSlots.remove>[0]);
+        if (removed.ok && mode === "production" && !offlineAcceptance)
+          neteasePasswords.clear((parsed as { accountId: string }).accountId);
+        return removed;
       }
       if (membershipAccess.entitlementsEnabled && method === "binding.save") {
         const { accountId } = parsed as { accountId: string };
@@ -2077,8 +2167,12 @@ function handlers() {
       }
       if(method==='publicationTasks.stop'||method==='planCenter.stop')return stopPlanWindows(method,parsed);
       if(method==='planCenter.run')return startPlanExecution(parsed);
-      if (method === "account.delete" && mode === "production" && !offlineAcceptance)
-        return miguLogin.deleteAccount((parsed as { accountId: string }).accountId, () => rpc(method, parsed));
+      if (method === "account.delete" && mode === "production" && !offlineAcceptance) {
+        const id = (parsed as { accountId: string }).accountId;
+        const removed = await miguLogin.deleteAccount(id, () => rpc(method, parsed));
+        if (removed.ok) neteasePasswords.clear(id);
+        return removed;
+      }
       return ["apiProfile.save", "platformImage.prepareCredential", "platformImage.setDefault"].includes(method)
         ? apiCredentials.runExclusive(() => rpc(method, parsed))
         : rpc(method, parsed);
@@ -2253,7 +2347,8 @@ function handlers() {
       }
       if (typeof provider !== "string" || !Object.hasOwn(official, provider)) throw Error("PROVIDER");
       const key = provider === "yourmusicWorks" ? "yourmusic" : provider.startsWith("miguLogin") ? "migu" : provider;
-      const failure = await requirePlatform([key], "platform-management", "open", true);
+      const failure = Object.hasOwn(neteaseTerms, provider) ? undefined :
+        await requirePlatform([key], "platform-management", "open", true);
       if (failure) return failure;
       await shell.openExternal(official[provider]);
       return { ok: true, value: true };
@@ -2291,7 +2386,7 @@ function handlers() {
         return { ok: true, value };
       }
       throw Error("NETEASE_ACTION");
-    }),
+    }, tianyinReasonLabels),
   );
   registerHandler("rainfall:netease-tianyin", (e, action, input) =>
     safe(async () => {

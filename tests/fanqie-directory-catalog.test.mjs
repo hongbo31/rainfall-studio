@@ -44,7 +44,7 @@ const newTitle = '本批首次上传';
 const oldTitle = '已经提交的歌曲';
 const newId = '9876543210987654321';
 
-test('a paused directory run uploads once and verifies its new ID without opening the 2,876-page catalog', {timeout: 120000}, async t => {
+test('a paused directory run submits once and separates two new IDs from a same-title record across 2,876 pages', {timeout: 120000}, async t => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rainfall-scoped-catalog-')));
   const downloads = path.join(root, 'downloads');
   const folder = path.join(downloads, '番茄测试账号_' + artist + '_提示词');
@@ -58,6 +58,8 @@ test('a paused directory run uploads once and verifies its new ID without openin
   t.after(() => repo.close());
   const accountId = randomUUID();
   repo.save('accounts', {id: accountId, name: '番茄测试账号', provider: 'fanqie'});
+  repo.save('accountLocalArtists', {id:randomUUID(), accountId, name:artist,
+    profile:{singer:artist,lyricist:artist,composer:artist,contractMode:'non_exclusive'}});
   setDownloadDirectory(repo, {root: downloads, expectedRevision: 0});
 
   const browser = await launchHeadlessChromium(chromium, {chromiumSandbox: true});
@@ -80,7 +82,11 @@ test('a paused directory run uploads once and verifies its new ID without openin
   await context.route(origin + '/creator/music/account/artist', route => {
     rosterVisits++;
     return route.fulfill({contentType: 'text/html; charset=utf-8',
-      body: `<input placeholder="请输入艺人名">
+      body: `<div class="artist-search"><input placeholder="请输入艺人名"></div>
+      <div class="artist-item"><span class="artist-name">${artist}</span>
+        <span class="artist-id-text">ID：${singerArtistId}</span>
+        <img class="artist-avatar" src="https://artists-fixture.byteimg.com/avatar/${singerArtistId}~large">
+      </div>
       <div class="pagination-container"><button class="arco-pagination-item-next">下一页</button></div><script>
         const field = document.querySelector('input');
         const search = page => {
@@ -106,6 +112,7 @@ test('a paused directory run uploads once and verifies its new ID without openin
       .replace(/("author_id":)"(\d+)"/gu, '$1$2');
     return route.fulfill({contentType: 'application/json', body});
   });
+  const otherRecordingId = '9876543210987654322';
   let ignoringFilter = true, postReads = 0, released = false, catalogVisits = 0;
   const requests = [];
   const fuzz = Array.from({length: 10}, (_, index) => ({
@@ -121,9 +128,17 @@ test('a paused directory run uploads once and verifies its new ID without openin
     requests.push({title, id, index, submitted});
     let total = 0, list = [];
     if (ignoringFilter) [total, list] = [28756, fuzz];
-    else if (title === oldTitle) [total, list] = [11, index === 0 ? fuzz : [
-      {product_id: '1234567890987654321', name: oldTitle, music_ugc_product_status: 4},
-    ]];
+    else if (title === oldTitle) {
+      const existing = {product_id: '1234567890987654321', name: oldTitle, music_ugc_product_status: 4};
+      const receipts = [existing];
+      if (submitted) receipts.push({product_id: otherRecordingId, name: oldTitle, music_ugc_product_status: released ? 7 : 0});
+      if (id) {
+        list = receipts.filter(row => row.product_id === id);
+        total = list.length;
+      } else {
+        [total, list] = [fuzz.length + receipts.length, index === 0 ? fuzz : receipts];
+      }
+    }
     else if (submitted && (++postReads > 1 || id)) [total, list] = [1, [
       {product_id: newId, name: newTitle, music_ugc_product_status: released ? 7 : 0},
     ]];
@@ -142,9 +157,10 @@ test('a paused directory run uploads once and verifies its new ID without openin
     },
     verify: async () => {},
     authorize: async (_root, _session, _account, ids, _preference, _guard, _state, _wholeBatch, {uploadedPage}) => {
-      assert.deepEqual(ids, [newId]);
+      assert.deepEqual([...ids].sort(), [newId, otherRecordingId]);
       assert.equal(uploadedPage, openedPages[0]);
-      return [{id: newId, title: newTitle, phase: 'awaiting_signature', status: '等待合同确认'}];
+      return [[newId,newTitle],[otherRecordingId,oldTitle]].map(([id,title]) =>
+        ({id,title,phase:'awaiting_signature',status:'等待合同确认'}));
     },
   });
   await broker.ui('saveConfiguration', {version: 1, useWorkMaterials: true, publicationConsent: true,
@@ -162,13 +178,13 @@ test('a paused directory run uploads once and verifies its new ID without openin
   ignoringFilter = false;
   const batch = await broker.ui('reconcileDownloads');
   assert.equal(batch.state, 'awaiting_signature', batch.issue);
-  assert.equal(batch.items.find(item => item.title === oldTitle).state, 'skipped');
+  assert.equal(batch.items.find(item => item.title === oldTitle).workId, otherRecordingId);
   assert.equal(batch.items.find(item => item.title === newTitle).workId, newId);
   assert.deepEqual(site.events.filter(event => event.kind === 'credit').map(({role, name}) => [role, name]), [
-    ['lyricist_id_list', '锤七叶'], ['composer_id_list', '锤七叶'], ['singer_id_list', '锤七叶'],
+    ...Array(2).fill([['lyricist_id_list', artist], ['composer_id_list', artist], ['singer_id_list', artist]]).flat(),
   ]);
   assert.deepEqual(site.events.filter(event => event.kind === 'credit' && event.role === 'singer_id_list')
-    .map(event => event.artistId), [singerArtistId]);
+    .map(event => event.artistId), [singerArtistId, singerArtistId]);
   assert.equal(site.events.filter(event => event.kind === 'confirm').length, 1);
   assert.equal(openedPages[0].isClosed(), false, 'pending authorization keeps the working tab open');
   assert(requests.some(request => request.title === oldTitle && request.index === 1), 'a filtered second result page still guards against duplicates');
@@ -176,13 +192,17 @@ test('a paused directory run uploads once and verifies its new ID without openin
 
   released = true;
   const review = await broker.ui('reconcileDownloads');
-  assert.equal(review.state, 'complete');
+  assert.equal(review.state, 'complete', review.issue);
   assert.equal(review.items.find(item => item.title === newTitle).officialStatus, '已上架');
-  assert.deepEqual(requests.at(-1), {title: newTitle, id: newId, index: 0, submitted: true});
+  for (const [title, id] of [[newTitle,newId],[oldTitle,otherRecordingId]]) {
+    assert(requests.some(row => row.title === title && row.id === id && row.submitted));
+  }
+  assert.equal(site.events.filter(event => event.kind === 'confirm').length, 1);
   assert.equal(catalogVisits, 0);
   assert(rosterVisits > 0);
   assert.deepEqual(rosterRequests.filter(request => request.name), [
     {author: '12345678', page: '0', name: artist}, {author: '12345678', page: '1', name: artist},
+    {author: '12345678', page: '0', name: artist}, // In-form avatar verification.
   ]);
   assert(order.indexOf('open-form') > order.indexOf('roster-page-1'), 'both roster pages precede navigation to the upload form');
   assert.equal(fs.existsSync(path.join(root, 'production/fanqie/catalog.json')), false);
@@ -210,7 +230,7 @@ test('scoped receipts distinguish uncreated and existing contracts without round
     locator: () => ({
       evaluate: async (_read, {request}) => {
         const title = new URL(request, origin).searchParams.get('name');
-        return '{"code":0,"data":{"total_count":1,"music_ugc_product_list":[' + rows[title] + ']}}';
+        return {kind:'response',text:'{"code":0,"data":{"total_count":1,"music_ugc_product_list":[' + rows[title] + ']}}'};
       },
     }),
   };

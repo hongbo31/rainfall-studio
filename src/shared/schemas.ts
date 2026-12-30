@@ -10,6 +10,8 @@ import { QishuiReleaseSchema,QishuiFillSchema,QishuiJobSchema,QishuiAuthorizatio
 import {DirectoryTaskSchemas} from './directory-tasks';
 import { DownloadArchiveSchemas } from './download-archive';
 import { miguSchemas } from './migu';
+import { neteaseCredentials } from "./netease-login";
+import { neteaseAlbumSchemas, neteaseTemplateSchema } from "./netease-album";
 import { automationBrowserUpdateSchema, automationFailureHistoryRequestSchema } from './automation-browser';
 import { platformImageSchemas } from './platform-image';
 import {PlanCenterListPreferencesPatchSchema,PlanCenterPrepareCoverWorkSchema} from './plan-center';
@@ -47,6 +49,7 @@ export const defaultsSchema = z
     coverResolution: coverResolutionSchema.optional(),
     generateCover: z.boolean().optional(),
     coverAssetId: id.optional(),
+    neteaseAlbum: neteaseTemplateSchema.optional(),
     instruments: z.string().max(1000).optional(),
     seriesStory: z.string().max(4000).optional(),
     language: z.string().max(100),
@@ -109,6 +112,10 @@ export const methodSchemas: Record<string, z.ZodType> = {
   ...DirectoryTaskSchemas,
   ...DownloadArchiveSchemas,
   ...miguSchemas,
+  ...neteaseAlbumSchemas,
+  "netease.credentials.status": PlatformAccountIdSchema,
+  "netease.credentials.save": neteaseCredentials,
+  "netease.credentials.clear": PlatformAccountIdSchema,
   ...qishuiStudioSchemas,
   ...platformImageSchemas,
   ...SimplePublishingSchemas,

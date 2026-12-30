@@ -1191,6 +1191,50 @@ async function aiModelFixture(t, { initiallyAuto = true, emptyMusic = false, ref
   return page;
 }
 
+async function fixedMusicPanel(t, music = "自动") {
+  const page = await setup(t, `
+    <div data-composer-left-actions="true">
+      <button aria-label="选择模型" aria-haspopup="dialog" aria-expanded="true"
+        onclick="const dialog = document.querySelector('[role=dialog]'); dialog.hidden = !dialog.hidden; this.setAttribute('aria-expanded',String(!dialog.hidden))">模型</button>
+    </div>
+    <div role="dialog" data-composer-panel="true" aria-label="模型选择">
+      <div data-model-actions="true">
+        <div>模型选择</div>
+        <div><span aria-hidden="true"></span><span>音乐</span><span>${music}</span></div>
+        <button aria-haspopup="menu" aria-expanded="false" onclick="this.setAttribute('aria-expanded','true'); document.querySelector('[role=menu]').hidden=false">
+          <span>视频</span><span id="video-name">Seedance 2.0 Mini</span>
+        </button>
+      </div>
+    </div>
+    <div role="menu" hidden><button role="menuitem" onclick="document.querySelector('#video-name').textContent=this.textContent;this.parentElement.hidden=true">Seedance 2.0 Pro</button></div>`);
+  return page;
+}
+
+test("AI 写歌识别只读音乐自动，指定音乐型号兜底且只发送一次", async t => {
+  const page = await fixedMusicPanel(t);
+  assert.equal(await selectQishuiAiSongModel(page, { modelCategory: "auto" }, () => {}), "auto");
+  const events = [];
+  await sendQishuiAiSongPrompt(page, { inspiration: "测试", modelCategory: "music", model: "Sway v5.5" },
+    () => {}, () => events.push("dispatch"), () => events.push("fallback"));
+  assert.deepEqual(events, ["fallback", "dispatch"]);
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  assert.equal(await page.locator("[aria-haspopup=menu]").getAttribute("aria-expanded"), "false");
+});
+
+test("AI 写歌新版视频下拉按型号选择并读回", async t => {
+  const page = await fixedMusicPanel(t);
+  assert.equal(await selectQishuiAiSongModel(page, { modelCategory: "video", model: "Seedance 2.0 Pro" },
+    () => {}), "selected");
+  assert.equal(await page.locator("#video-name").textContent(), "Seedance 2.0 Pro");
+});
+
+test("AI 写歌视频自动不能替代音乐自动", async t => {
+  const page = await fixedMusicPanel(t, "未知");
+  await page.locator("#video-name").evaluate(node => { node.textContent = "自动"; });
+  await assert.rejects(selectQishuiAiSongModel(page, { modelCategory: "auto" }, () => {}),
+    /QISHUI_AI_MODEL_AUTO_CONTROL_UNAVAILABLE/u);
+});
+
 test("AI 写歌从已展开的新模型面板选择精确型号并读回", async t => {
   const page = await aiModelFixture(t, { initiallyOpen: true, genericOptions: true });
   assert.equal(await selectQishuiAiSongModel(page,

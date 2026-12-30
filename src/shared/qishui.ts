@@ -140,6 +140,7 @@ const studioInput = account.extend({
   publication: z.discriminatedUnion("platform", [
     z.strictObject({ platform: z.literal("qishui"), accountId: z.uuid().optional(), styleTemplateId: z.uuid().optional() }),
     z.strictObject({ platform: z.literal("migu"), accountId: z.uuid(), templateId: z.uuid() }),
+    z.strictObject({ platform: z.literal("netease"), accountId: z.uuid(), artistId: z.uuid() }),
     z.strictObject({ platform: z.literal("fanqie"), accountId: z.uuid(), artistId: z.uuid() }),
   ]).default({ platform: "qishui" }),
   songType: z.enum(["vocal", "instrumental"]).optional(),
@@ -163,14 +164,18 @@ export const QishuiStudioCoverSchema = account.extend({
 });
 export const QishuiStudioExportArchiveSchema = z.strictObject({
   accountId: z.uuid(),
-  target: miaoxiangCoverTarget,
+  target: z.discriminatedUnion("platform", [
+    ...miaoxiangCoverTarget.options,
+    z.strictObject({ platform: z.literal("netease"), accountId: z.uuid(), artistId: z.uuid() }),
+  ]),
   variant: z.enum(["A", "B"]),
   title: z.string().trim().min(1).max(80),
   sourceFile: z.string().min(1).max(32767),
   lyrics: z.string().max(50_000).optional(),
+  requestId: z.uuid().optional(),
   strictRequestId: z.uuid().optional(),
   coverBase64: z.string().min(1).max(40_000_000).optional(),
-}).refine(input => !!input.strictRequestId || (input.lyrics?.length ?? 0) <= 2000);
+}).refine(input => !!input.strictRequestId || input.target.platform === "netease" || (input.lyrics?.length ?? 0) <= 2000);
 const releaseRun = account.extend({ requestId: z.uuid(), releaseLyrics: z.string().max(qishuiReleaseLyricsLimit).optional() });
 const confirmAuthorization = z.literal(true).optional();
 const releaseWritingMode = z.enum(["classic", "ai"]);
@@ -348,7 +353,7 @@ export type QishuiStudioCheckpoint = z.infer<typeof QishuiStudioCheckpointSchema
 export const qishuiStudioCreationErrors = {
   QISHUI_AI_MODEL_CONTROL_UNAVAILABLE: "妙响写歌区未找到可用的「选择模型」按钮。",
   QISHUI_AI_MODEL_PANEL_UNAVAILABLE: "妙响模型面板暂未就绪，请查看官网窗口。",
-  QISHUI_AI_MODEL_AUTO_CONTROL_UNAVAILABLE: "无法确认妙响的自动选模型开关，创作请求未发送。",
+  QISHUI_AI_MODEL_AUTO_CONTROL_UNAVAILABLE: "无法确认妙响是否已启用音乐自动选模，请检查「模型选择」中的音乐状态。创作请求未发送。",
   QISHUI_AI_MODEL_CATEGORY_UNAVAILABLE: "妙响模型面板未显示所选类别。",
   QISHUI_AI_MODEL_UNAVAILABLE: "妙响模型列表未显示指定型号。",
   QISHUI_AI_MODEL_SELECTION_UNVERIFIED: "妙响未确认选中的模型，创作请求未发送。",

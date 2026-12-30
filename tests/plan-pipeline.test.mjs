@@ -994,7 +994,11 @@ test('Fanqie plan automatically binds A and materials then waits for durable off
   },
  }
  });
- await publisher.pump();await publisher.pump();
+ // The publisher schedules each account independently of the scan.
+ await publisher.pump();
+ await new Promise(resolve=>setImmediate(resolve));
+ await publisher.pump();
+ await new Promise(resolve=>setImmediate(resolve));
  assert.equal(uploads,1);assert.equal(api.planFanqieJobs(x.s)[0].state,'uploaded');
  assert.equal(api.planFanqieJobs(x.s)[0].authorization,'awaiting_signature');
  assert.equal(x.center.list().runs[0].state,'completed');

@@ -41,10 +41,10 @@ export function freezeQishuiStudioPlan(repo: Repository, plan: PlanCenterPlan): 
     settings = { accountId: generator.id, promptTemplateId: template.promptTemplateId, lyricStyleId: template.lyricStyleId,
       songType: template.instrumental ? "instrumental" : "vocal", region: "global", artistLink: "none", voice: template.gender };
     styleName = template.name;
-  } else if (target.platform === "fanqie") {
+  } else if (target.platform === "fanqie" || target.platform === "netease") {
     const account = repo.maybe("accounts", target.accountId);
     const artist = repo.maybe("accountLocalArtists", target.artistId);
-    if (!account || account.deleted || !accountSupportsTarget(account.provider, "fanqie") ||
+    if (!account || account.deleted || !accountSupportsTarget(account.provider, target.platform) ||
       !artist || artist.accountId !== account.id) throw Error("QISHUI_PUBLICATION_ARTIST_REQUIRED");
     const songType = artistSongType(artist.defaults) === "instrumental" ? "instrumental" : "vocal";
     const voice = artist.defaults?.voice === "male" || artist.defaults?.voice === "female"

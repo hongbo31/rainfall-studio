@@ -16,7 +16,8 @@ import { workVersionTitle } from "../shared/work-versions";
 import { digest as fileDigest, digestAsync as fileDigestAsync, locateAsync as locateArchiveAssetAsync, probeAsync } from "./assets";
 import type { Repository, Row } from "./database";
 import { downloadSupportFolders, ensureDownloadSubfolder, fanqieArchiveDirectory, fanqieArchiveParts, isDownloadFolderPart,
-  miguArchiveDirectory, miguArchiveParts, publicationDirectoryPart, safeDownloadLabel as safeName, snapshotDownloadFile, songDownloadCollisionStem, type DownloadFileSnapshot } from "./download-filenames";
+  neteaseArchiveDirectory, miguArchiveDirectory, miguArchiveParts, publicationDirectoryPart, safeDownloadLabel as safeName, snapshotDownloadFile, songDownloadCollisionStem, type DownloadFileSnapshot } from "./download-filenames";
+import { neteaseTemplateSchema } from "../shared/netease-album";
 import { requireMiguTemplate } from "./migu-templates";
 import { resolveImageSelection } from "./platform-image";
 import { QishuiStudioCheckpointSchema, QishuiStudioCoverSchema, QishuiStudioExportArchiveSchema } from "../shared/qishui";
@@ -369,7 +370,11 @@ export async function archiveQishuiStudioExport(repo: Repository, raw: unknown, 
   const targetAccount = publicationAccount(repo, input.target.accountId, input.target.platform);
   let folders: string[];
   let coverResolution: unknown;
-  if (input.target.platform === "migu") {
+  if (input.target.platform === "netease") {
+    if (!input.requestId || input.strictRequestId || input.coverBase64) throw Error("QISHUI_STUDIO_RUN_CHANGED");
+    const { parents, names } = neteaseRecordingFolders(repo, targetAccount.id, input.target.artistId);
+    folders = [...parents, names[input.variant]];
+  } else if (input.target.platform === "migu") {
     const template = requireMiguTemplate(repo, targetAccount.id, input.target.templateId);
     coverResolution = template.coverResolution;
     const { parents, names } = miguRecordingFolders(targetAccount.name, template);
@@ -415,19 +420,29 @@ export async function archiveQishuiStudioExport(repo: Repository, raw: unknown, 
     return saveQishuiExportPackage(repo, source, extension, input.title, input.lyrics, cover, folders, entry?.artifact?.sha256);
   }
   const { source, extension, info } = qishuiExportSource(input.sourceFile);
+  if (input.target.platform === "netease") {
+    await validateQishuiStudioExportAudio(source, extension);
+    if (targetAccount.id !== input.target.accountId || !input.requestId) throw Error("QISHUI_STUDIO_RUN_CHANGED");
+  }
   const filename = safeWorkFilenameStem(input.title) + "." + extension;
   const audio = await saveConfiguredDownload(repo, filename, destination => {
     fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
     return { bytes: info.size };
-  }, folders);
+  }, folders, input.target.platform === "netease" ? "exact" : undefined);
   let lyricPath: string | undefined;
   if (input.lyrics?.trim()) {
     const lyricName = safeWorkFilenameStem(input.title) + ".txt";
     const lyric = await saveConfiguredDownload(repo, lyricName, destination => {
       fs.writeFileSync(destination, input.lyrics!, { flag: "wx" });
       return { bytes: Buffer.byteLength(input.lyrics!) };
-    }, folders);
+    }, folders, input.target.platform === "netease" ? "exact" : undefined);
     lyricPath = lyric.path;
+  }
+  if (input.target.platform === "netease") {
+    const paths = lyricPath ? [audio.path, lyricPath] : [audio.path];
+    const files = paths.map(file => ({file, sha256:fileDigest(file)}));
+    repo.save("settings", { id: neteaseExportKey(input.accountId, input.requestId!, input.variant),
+      value:{ target:input.target, files } });
   }
   return { audioPath: audio.path, lyricPath };
 }
@@ -545,7 +560,10 @@ function recordingArchiveFolders(repo: Repository, accountName: string, artist: 
   };
 }
 
-function publicationAccount(repo: Repository, accountId: string, provider: "fanqie" | "migu") {
+export const neteaseExportKey = (accountId:string, requestId:string, variant:"A"|"B") =>
+  "netease-plan-exports:" + accountId + ":" + requestId + ":" + variant;
+
+function publicationAccount(repo: Repository, accountId: string, provider: "fanqie" | "migu" | "netease") {
   const account = repo.maybe("accounts", accountId);
   if (account?.provider !== provider || !account.name?.trim()) throw Error("DOWNLOAD_ACCOUNT_REQUIRED");
   const label = comparePath(publicationDirectoryPart(account.name));
@@ -567,6 +585,18 @@ function versionFolders(base: Omit<DownloadArchiveFolder, "name" | "audioVersion
     { ...base, name: names.A, audioVersion: "A" },
     { ...base, name: names.B, audioVersion: "B" },
   ];
+}
+
+function neteaseRecordingFolders(repo: Repository, accountId: string, artistId: string) {
+  const account = publicationAccount(repo, accountId, "netease");
+  const artist = repo.maybe("accountLocalArtists", artistId);
+  const parsed = neteaseTemplateSchema.safeParse(artist?.defaults?.neteaseAlbum);
+  if (!parsed.success || artist?.accountId !== accountId) throw Error("NETEASE_ALBUM_TEMPLATE_REQUIRED");
+  const { name, aName, bName } = parsed.data;
+  const parents = [neteaseArchiveDirectory, publicationDirectoryPart(account.name), publicationDirectoryPart(name)];
+  const names = { A:publicationDirectoryPart(aName), B:publicationDirectoryPart(bName) };
+  if (comparePath(names.A) === comparePath(names.B)) throw Error("DOWNLOAD_FOLDER_INVALID");
+  return { parents, names };
 }
 
 function miguRecordingFolders(accountName: string, template: Pick<MiguTemplate, "name" | "aName" | "bName">) {
@@ -779,6 +809,14 @@ export function preparePlanDownloads(repo: Repository, plan: PlanCenterPlan): Do
   }
   const workflow = plan.workflow;
   const target = workflow?.downloadTarget;
+  const netease = workflow?.publications?.find(publication => publication.platform === "netease");
+  if (netease?.neteaseTemplateId || workflow?.platform === "netease" && plan.artistId && !target) {
+    const accountId = netease?.accountId ?? workflow!.accountId;
+    const { parents, names } = neteaseRecordingFolders(repo, accountId, netease?.neteaseTemplateId ?? plan.artistId);
+    const folders = versionFolders({ accountId, ...configuredRoot(settings), parents }, names);
+    for (const folder of folders) ensureFolder(folder);
+    return folders;
+  }
   if (target?.platform === "migu") {
     const account = publicationAccount(repo, target.accountId, "migu");
     const frozen = frozenMiguFolders(settings, plan);
@@ -966,25 +1004,28 @@ export function archivePlanWorkDownloads(s: Studio, run: PlanCenterRun, workId: 
   return runArchiveSteps(s, archivePlanSteps(s, run, workId, verifyExisting));
 }
 
+export const miguGeneratedArchive = (s:Studio, run:PlanCenterRun, workId:string) => planGeneratedArchive(s,run,workId,"migu");
+
 /** Only expose the exact recording and sidecars produced for this run's A/B folders. */
-export function miguGeneratedArchive(s: Studio, run: PlanCenterRun, workId: string) {
+export function planGeneratedArchive(s: Studio, run: PlanCenterRun, workId: string,
+  platform: "migu" | "netease") {
   const work = s.get("works", workId);
   const archived: WorkArchive | undefined = s.repo.maybe("settings", workKey(workId))?.value;
   const files = archiveFiles(s, work);
   return (run.downloadFolders ?? []).flatMap(folder => {
-    if (folder.parents?.[0] !== miguArchiveDirectory || !folder.audioVersion) return [];
+    if (folder.parents?.[0] !== (platform === "migu" ? miguArchiveDirectory : neteaseArchiveDirectory) || !folder.audioVersion) return [];
     const directory = path.join(folder.root, ...downloadArchiveFolderParts(folder));
     const audio = files.get(folder.audioVersion === "B" ? "audio_B" : "audio_A");
     if (!audio) return [];
     const cover = folder.audioVersion === "B" ? files.get("cover_B") ?? files.get("cover") : files.get("cover");
-    const lyrics = files.get("lyrics");
-    const materials = new Map([audio, cover, lyrics].flatMap(file => file ? [[file.ext, file.sha256] as const] : []));
+    const lyrics = work.parameters?.voice === "instrumental" ? undefined : files.get("lyrics");
+    const materials = new Map([audio, platform === "migu" ? cover : undefined, lyrics].flatMap(file => file ? [[file.ext, file.sha256] as const] : []));
     const result = (archived?.files ?? []).flatMap(file => {
       if (comparePath(path.dirname(file)) !== comparePath(directory)) return [];
       const sha256 = materials.get(path.extname(file).slice(1).toLowerCase());
       return sha256 ? [{ file, sha256 }] : [];
     });
-    if (!result.some(file => file.sha256 === audio.sha256)) throw Error("MIGU_WORKFLOW_MATERIALS_CHANGED");
+    if (!result.some(file => file.sha256 === audio.sha256)) throw Error(platform === "migu" ? "MIGU_WORKFLOW_MATERIALS_CHANGED" : "NETEASE_ALBUM_CHANGED");
     return result;
   });
 }
@@ -1121,7 +1162,7 @@ function* archiveWorkSteps(s: Studio, workId: string, folders: DownloadArchiveFo
   for (const { directory, folder } of directories) {
     const folderKey = archiveFolderKey(folder);
     // Migu's lyric intake must not treat a generation style description as the song's lyrics.
-    const archiveLyricCompanion = folder.parents?.[0] !== miguArchiveDirectory || work.parameters?.voice !== "instrumental";
+    const archiveLyricCompanion = ![miguArchiveDirectory, neteaseArchiveDirectory].includes(folder.parents?.[0] ?? "") || work.parameters?.voice !== "instrumental";
     if (legacyFolders.has(folderKey)) {
       const title = safeName(work.title, "作品", 100);
       const targets: { role: ArchiveRole; file: ArchiveFile; target: string }[] = [];

@@ -64,6 +64,7 @@ export function localPublicationPlatform(graph?: { nodes: readonly string[]; edg
   if (!graph || graph.nodes.length !== 1 || graph.edges.length) return;
   const [node] = graph.nodes;
   if (node === "publish:fanqie") return "fanqie";
+  if (node === "publish:netease") return "netease";
   if (node === "publish:migu") return "migu";
 }
 

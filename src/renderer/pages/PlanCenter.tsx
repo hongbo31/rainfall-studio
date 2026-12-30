@@ -606,6 +606,11 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
      {currentRun.reasonDetail&&<p role="status">{currentRun.reasonDetail}</p>}
      {!hasFailedStage&&browserRunFailed&&<AutomationFailureScreenshot
       failure={automationFailures?.find(failure=>failure.platform===currentBrowserMusic?.provider)}/>}
+     {currentRun.neteasePublication&&<section aria-label="网易云发布结果">
+      <p>网易云音乐 · 已提交 {currentRun.neteasePublication.completed}/{currentRun.neteasePublication.total} 首
+       {currentRun.neteasePublication.batches>0&&` · 第 ${currentRun.neteasePublication.batch}/${currentRun.neteasePublication.batches} 批`}</p>
+      {currentRun.neteasePublication.detail!==currentRun.reasonDetail&&<p role="status">{currentRun.neteasePublication.detail}</p>}
+     </section>}
      {miguRun&&<section className="migu-feedback" aria-label="咪咕发布结果">
       {miguRun.detail&&miguRun.detail!==currentRun.reasonDetail&&miguRun.detail!==message(currentRun.reason)&&
        <p role="status">{message(miguRun.detail)}</p>}

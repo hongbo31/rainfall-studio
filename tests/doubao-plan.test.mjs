@@ -115,7 +115,14 @@ for (const provider of ["yourmusic", "suno_cn"]) {
     assert.equal(review.phase, "review");
     assert.ok(review.prompt.includes(initialLyrics));
     const reviewed = jobs.answer(jobId, JSON.stringify({ analysis: "改短收声", lyrics: finalLyrics, score: 78 }), review.turnId);
-    assert.deepEqual([reviewed.phase, reviewed.targetMet], ["review", undefined]);
+    assert.deepEqual([reviewed.phase, reviewed.targetMet], ["rewrite", undefined]);
+    f.tick();
+    assert.equal(f.store.get("stage", f.attemptId).reason, "DOUBAO_LYRIC_REWRITE");
+    const rewrite = jobs.next(jobId);
+    assert.equal(rewrite.phase, "rewrite");
+    assert.ok(rewrite.prompt.includes(initialLyrics));
+    assert.ok(rewrite.prompt.includes("改短收声"));
+    jobs.answer(jobId, finalLyrics, rewrite.turnId);
     const refine = jobs.next(jobId);
     assert.ok(refine.prompt.includes(finalLyrics));
     const passed = jobs.answer(jobId, JSON.stringify({ analysis: "保留段落与演唱记号", lyrics: finalLyrics, score: 94,
@@ -124,16 +131,16 @@ for (const provider of ["yourmusic", "suno_cn"]) {
     const naming = jobs.next(jobId);
     assert.equal(naming.phase, "title");
     assert.ok(naming.prompt.includes(finalLyrics));
-    jobs.answer(jobId, JSON.stringify({ title: "院中灯", alternateTitle: "檐下听风" }), naming.turnId);
+    jobs.answer(jobId, "院中灯｜轻柔，檐下听风｜国风", naming.turnId);
     f.tick();
     const stage = f.store.get("stage", f.attemptId);
     assert.equal(stage.state, "succeeded", JSON.stringify(stage));
     const material = f.store.get("item", f.itemId).material;
-    assert.deepEqual([material.title, material.alternateTitle, material.musicPrompt, material.lyrics], ["院中灯", "檐下听风", style, finalLyrics]);
+    assert.deepEqual([material.title, material.alternateTitle, material.musicPrompt, material.lyrics], ["院中灯｜轻柔", "檐下听风｜国风", style, finalLyrics]);
     const claimed = planPuleAction(f.studio, "claim", { runId: f.run.id, itemId: f.itemId, stage: "music_submit" });
     assert.equal(claimed.browser.provider, provider);
     assert.deepEqual([claimed.custom.title, claimed.custom.alternateTitle, claimed.custom.style, claimed.custom.lyrics],
-      ["院中灯", "檐下听风", style, finalLyrics]);
+      ["院中灯 轻柔", "檐下听风 国风", style, finalLyrics]);
   });
 }
 
@@ -187,7 +194,7 @@ test("stopping a plan discards outstanding replies and never dispatches music", 
 test("an unusable downstream lyric ends the stage with its input error and can be retried", t => {
   const f = fixture(t, "yourmusic");
   let turn = f.jobs.next(f.jobId);
-  f.jobs.answer(f.jobId, JSON.stringify({ kind: "vocal", style, lyrics: "词" }), turn.turnId);
+  f.jobs.answer(f.jobId, JSON.stringify({ kind: "vocal", style, lyrics: "风".repeat(5001) }), turn.turnId);
   turn = f.jobs.next(f.jobId);
   f.jobs.answer(f.jobId, JSON.stringify({ analysis: "超出下游长度", lyrics: "风".repeat(5001), score: 91 }), turn.turnId);
   turn = f.jobs.next(f.jobId);
@@ -250,7 +257,7 @@ test("the Qishui account supplies the frozen engine and its professional node re
   const [{ requestId }] = jobs.ready();
   let turn = jobs.next(requestId);
   assert.ok(turn.prompt.includes(engineContent));
-  jobs.answer(requestId, JSON.stringify({ kind: "vocal", style, lyrics: initialLyrics }), turn.turnId);
+  jobs.answer(requestId, JSON.stringify({ kind: "vocal", style, lyrics: finalLyrics }), turn.turnId);
   turn = jobs.next(requestId);
   jobs.answer(requestId, JSON.stringify({ lyrics: finalLyrics, score: 95, analysis: "符合主题" }), turn.turnId);
   turn = jobs.next(requestId);
@@ -327,7 +334,8 @@ for (const scenario of [
   const prompts = [];
   const responses = [
     { kind: "vocal", style, lyrics: initialLyrics },
-    ...scenario.scores.map((score, i) => ({ analysis: "修订尾句", lyrics: i === 0 ? initialLyrics : finalLyrics, score })),
+    ...scenario.scores.flatMap((score, i) => [{ analysis: "修订尾句", score },
+      ...(score >= scenario.targetScore ? [] : [{ lyrics: i === 0 && !scenario.targetMet ? initialLyrics : finalLyrics }])]),
     { title: "风过院落", alternateTitle: "一枚灯影" },
   ];
   const settled = Promise.withResolvers();
@@ -367,7 +375,7 @@ for (const scenario of [
     assert.equal(result.targetMet, scenario.targetMet);
     assert.deepEqual([result.round, result.result.lyrics, result.result.title, result.result.alternateTitle],
       [scenario.scores.length, finalLyrics, "风过院落", "一枚灯影"]);
-    assert.equal(prompts.length, 2 + scenario.scores.length);
+    assert.equal(prompts.length, 2 + scenario.scores.length + scenario.scores.filter(score => score < scenario.targetScore).length);
     assert.ok(prompts.at(-1).includes(finalLyrics));
   } finally {
     clearTimeout(timer);

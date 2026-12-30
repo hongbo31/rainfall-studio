@@ -34,12 +34,20 @@ test('native upload broker only promotes a fresh official ID after durable inten
  const done=await broker.ui('upload',{token:ready.token,consent:true});assert.equal(f.calls(),1);assert.equal(done.jobs[0].phase,'contract_pending');assert.equal(done.jobs[0].officialRecord.id,'9876543210987654321');
  assert(!JSON.stringify(done).includes('accountId'));await assert.rejects(broker.ui('upload',{token:ready.token,consent:true}),/AUTHORIZATION_REQUIRED/);
 });
-test('fresh duplicate and incomplete catalog block production writes even after preparation',async()=>{
+test('preflight separates a preexisting title from an incomplete catalog and verifies only a new ID',async()=>{
  for(const kind of ['duplicate','incomplete']){
   const f=uploadFixture(),broker=await readyUpload(f),ready=broker.status();
   if(kind==='duplicate')f.current.catalog={...f.current.catalog,total:1,rows:[{id:'1234567890123456',title:f.raw.title,stage:'contract_pending',officialStatus:'待授权'}]};
   else f.current.catalog={...f.current.catalog,total:2,complete:false};
-  const result=await broker.ui('upload',{token:ready.token,consent:true});assert.equal(f.calls(),0);assert.equal(result.result.allowed,false);assert.equal(result.jobs.length,0);
+  const result=await broker.ui('upload',{token:ready.token,consent:true});
+  if(kind==='duplicate'){
+   assert.equal(f.calls(),1);
+   assert.equal(result.jobs[0].officialRecord.id,'9876543210987654321');
+   await assert.rejects(broker.ui('upload',{token:ready.token,consent:true}),/AUTHORIZATION_REQUIRED/);
+   assert.equal(f.calls(),1);
+  }else{
+   assert.equal(f.calls(),0);assert.equal(result.result.allowed,false);assert.equal(result.jobs.length,0);
+  }
  }
 });
 test('upload rejects changed account, artist, generation and file verification before browser writes',async()=>{
@@ -133,7 +141,7 @@ test('only pre-editor opening failures may be explicitly recovered after a fresh
 });
 
 test('configured publication recovers a closed editor after a pre-confirmation timeout and verifies the original scope',async()=>{
- for(const condition of ['closed','account-timeout','open','duplicate','confirmation','different-lyrics']){
+ for(const condition of ['closed','account-timeout','open','duplicate','preexisting','confirmation','different-lyrics']){
   const f=uploadFixture(),workId='00000000-0000-4000-8000-000000000003';
   const bundle=loadFanqieBundle(f.manifest);
   const page={url:()=>catalogUrl+'/uploadProduct',isClosed:()=>false};
@@ -153,6 +161,10 @@ test('configured publication recovers a closed editor after a pre-confirmation t
    f.current.catalog.rows.push({id:'9876543210987654321',title:input.title,stage:'contract_pending',officialStatus:'待授权'});
    f.current.catalog.total=f.current.catalog.rows.length;
   };
+  if(condition==='preexisting'){
+   f.current.catalog.rows.push({id:'1234567890123456',title:f.raw.title,stage:'published',officialStatus:'已上架'});
+   f.current.catalog.total=1;
+  }
   const selected={workId,variant:'A'};
   const broker=new FanqieUploadBroker(f.options);
   await broker.ui('saveConfiguration',{version:1,authors:f.raw.authors,useWorkMaterials:true,publicationConsent:true});
@@ -164,7 +176,7 @@ test('configured publication recovers a closed editor after a pre-confirmation t
   }
   if(condition==='different-lyrics')f.options.materials=async()=>({...bundle.assets,lyrics:{...bundle.assets.lyrics,sha256:h('edited')}});
   const restarted=new FanqieUploadBroker(f.options);
-  if(condition==='closed'||condition==='account-timeout'){
+  if(condition==='closed'||condition==='account-timeout'||condition==='preexisting'){
    assert.equal((await restarted.ui('publishConfigured',selected)).result.officialRecord.id,'9876543210987654321');
    assert.equal(writes,2);
    assert.equal(fs.readdirSync(path.join(f.root,'production/fanqie/uploads/opening-history')).length,1);

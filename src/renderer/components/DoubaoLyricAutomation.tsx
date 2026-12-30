@@ -5,7 +5,7 @@ import type { PromptSummary } from "../../shared/prompt-library";
 import { useStudio, useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 import LyricBlueprintResult from "./LyricBlueprintResult";
-import { doubaoReviewOptions, DoubaoConfiguredReviewHistory, DoubaoOptionalReviewFields } from "./DoubaoOptionalReview";
+import { doubaoReviewOptions, DoubaoConfiguredReviewHistory, DoubaoReviewFields } from "./DoubaoOptionalReview";
 import PlatformAutomationPanel from "./PlatformAutomationPanel";
 import PlatformCardHeader, { usePlatformPage } from "./PlatformCardHeader";
 import { LyricStylePicker } from "./LyricStyleLibrary";
@@ -23,12 +23,12 @@ export function DoubaoLyricFields({ value, accounts, change }: {
     <label>模式<select aria-label="模式" value={value.mode} onChange={event => change({ ...value, mode: event.target.value === "expert" ? "expert" : "fast" })}>
       <option value="fast">快速</option><option value="expert">专家</option>
     </select></label>
-    <DoubaoOptionalReviewFields value={value} change={change} />
+    <DoubaoReviewFields value={value} change={change} />
   </div>;
 }
 
 const active = (run?: DoubaoLyricRun | null) => run?.state === "queued" || run?.state === "running";
-const singleReview = { maxRounds: 1, targetScore: defaultDoubaoLyricOptions.targetScore };
+const singleReview = doubaoReviewOptions();
 
 function reasonCode(error: unknown) {
   return (error as { code?: string } | null)?.code ?? (error instanceof Error ? error.message : "");
@@ -41,7 +41,7 @@ function reason(error: unknown) {
 function RunResult({ run }: { run: DoubaoLyricRun }) {
   const { result } = run;
   const review = run.reviews?.at(-1);
-  const phase = { generate: "正在生成初稿", review: "正在优化歌词并评分", title: "正在生成歌名" }[run.phase];
+  const phase = { generate: "正在生成初稿", review: "正在诊断歌词并评分", rewrite: "正在优化歌词", title: "正在生成歌名" }[run.phase];
   const status = { queued: "排队中", running: phase, stopped: "已停止", completed: "已完成",
     failed: doubaoReasonLabels[run.reason ?? ""] ?? run.reason ?? "豆包作词失败" }[run.state];
   return <>
@@ -76,18 +76,21 @@ export function DoubaoPlanRecord({ accountId, requestId }: { accountId: string; 
       : <p>暂无作词记录</p>)}</details>;
 }
 
-function DoubaoRunForm({ accounts, accountId, selectAccount }: {
-  accounts: PlatformAccount[]; accountId: string; selectAccount: (id: string) => void;
+type UnassignedDraft = { options: DoubaoLyricOptions; engine: string; promptText: string };
+
+function DoubaoRunForm({ accounts, accountId, selectAccount, draft }: {
+  accounts: PlatformAccount[]; accountId: string; selectAccount: (id: string, draft?: UnassignedDraft) => void; draft?: UnassignedDraft;
 }) {
   const { data, runtime, go } = useStudio();
   const call = useStudioRequest();
-  const [options, setOptions] = useState<DoubaoLyricOptions>({ accountId, mode: defaultDoubaoLyricOptions.mode, ...singleReview });
-  const [engine, setEngine] = useState("");
+  const [options, setOptions] = useState<DoubaoLyricOptions>(draft ? { ...draft.options, accountId } : { accountId, mode: defaultDoubaoLyricOptions.mode, ...singleReview });
+  const [engine, setEngine] = useState(draft?.engine ?? "");
+  const [promptText, setPromptText] = useState(draft?.promptText ?? "");
   const [styleGuidance, setStyleGuidance] = useState("");
   const [styleApplied, setStyleApplied] = useState(false);
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
-  const edited = useRef(false);
+  const edited = useRef(!!draft);
   const retryRequest = useRef<DoubaoLyricStart | undefined>(undefined);
   const [error, setError] = useState("");
   const [focus, setFocus] = useState<{ id?: string; seed?: DoubaoLyricRun; revision: number }>({ revision: 0 });
@@ -115,13 +118,15 @@ function DoubaoRunForm({ accounts, accountId, selectAccount }: {
       retryRequest.current = undefined; setError("");
     }
     if (!edited.current) {
-      setOptions({ accountId, mode: run.mode, ...doubaoReviewOptions(run.reviewSettings) });
-      setEngine(run.promptTemplateId);
+      setOptions({ accountId, mode: run.mode, ...doubaoReviewOptions(run.reviewSettings ?? run) });
+      setEngine(run.promptText ? "" : run.promptTemplateId);
+      setPromptText(run.promptText ?? "");
       setStyleGuidance(run.styleGuidance ?? "");
     }
   }, [running, run?.requestId, accountId, focus.id]);
   function change(value: DoubaoLyricOptions) {
-    if (value.accountId !== accountId) return selectAccount(value.accountId);
+    if (value.accountId !== accountId) return selectAccount(value.accountId,
+      !accountId && edited.current ? { options, engine, promptText } : undefined);
     edited.current = true; setOptions(value); setError("");
   }
   async function execute() {
@@ -135,11 +140,12 @@ function DoubaoRunForm({ accounts, accountId, selectAccount }: {
       else {
         const previous = retryRequest.current;
         const guidance = styleGuidance.trim() || undefined;
-        const same = previous?.accountId === accountId && previous.mode === options.mode && previous.promptTemplateId === engine &&
+        const same = previous?.accountId === accountId && previous.mode === options.mode && (promptText.trim() ? previous.promptText === promptText.trim() : previous.promptTemplateId === engine && !previous.promptText) &&
           previous.styleGuidance === guidance &&
           previous.reviewSettings?.maxRounds === options.reviewSettings?.maxRounds && previous.reviewSettings?.targetScore === options.reviewSettings?.targetScore;
         id = same ? previous.requestId : crypto.randomUUID();
-        const request: DoubaoLyricStart = { accountId, mode: options.mode, promptTemplateId: engine, requestId: id,
+        const request: DoubaoLyricStart = { accountId, mode: options.mode, promptTemplateId: engine || id, requestId: id,
+          ...(promptText.trim() ? { promptText: promptText.trim() } : {}),
           ...(guidance ? { styleGuidance: guidance } : {}),
           ...doubaoReviewOptions(options.reviewSettings) };
         retryRequest.current = request;
@@ -152,16 +158,20 @@ function DoubaoRunForm({ accounts, accountId, selectAccount }: {
       setFocus(old => ({ id, seed: running && run ? run : undefined, revision: old.revision + 1 }));
     } finally { inFlight.current = false; setBusy(false); }
   }
-  const chosen = engines.value?.some(entry => entry.id === engine);
+  const chosen = !!promptText.trim() || engines.value?.some(entry => entry.id === engine);
   return <>
     <fieldset disabled={busy || running || snapshot.loading && !run}>
-      <label>提示词引擎<select aria-label="提示词引擎" required value={engine} onChange={event => {
-        edited.current = true; setEngine(event.target.value); setError("");
+      <label>提示词引擎<select aria-label="提示词引擎" required={!promptText.trim()} value={engine} onChange={event => {
+        edited.current = true; setEngine(event.target.value); setPromptText(""); setError("");
       }}>
-        <option value="">选择提示词引擎</option>
+        <option value="">{promptText.trim() ? "使用下方输入的正文" : "选择提示词引擎"}</option>
         {engine && !chosen && <option disabled value={engine}>{engines.loading ? "正在读取引擎…" : "原提示词引擎不可用"}</option>}
         {(engines.value ?? []).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
       </select></label>
+      <label>提示词引擎正文<textarea aria-label="提示词引擎正文" rows={4} maxLength={50_000} placeholder="直接输入提示词，或从上方选择已保存的引擎"
+        value={promptText} onChange={event => {
+          edited.current = true; setPromptText(event.target.value); setEngine(""); setError("");
+        }}/></label>
       <DoubaoLyricFields value={options} accounts={accounts} change={change} />
       <LyricStylePicker disabled={busy || running} onApply={text => { edited.current = true; setStyleApplied(true); setStyleGuidance(text); }} />
       {(styleApplied || !!styleGuidance) && <label>作词风格补充<textarea value={styleGuidance} maxLength={lyricStyleGuidanceLimit} rows={4}
@@ -184,6 +194,7 @@ function DoubaoRunForm({ accounts, accountId, selectAccount }: {
 export function DoubaoLyricCard({ accounts }: { accounts: PlatformAccount[] }) {
   const [open, setOpen] = useState(false);
   const { go, data } = useStudio();
+  const [draft, setDraft] = useState<UnassignedDraft>();
   const [selectedId, setSelectedId] = useState<string>();
   const selected = accounts.find(row => row.id === selectedId) ?? (accounts.length === 1 ? accounts[0] : undefined);
   const page = usePlatformPage("doubao_web", selected, "请选择豆包账号");
@@ -195,9 +206,9 @@ export function DoubaoLyricCard({ accounts }: { accounts: PlatformAccount[] }) {
       <option value="">选择账号</option>{accounts.map(row => <option value={row.id} key={row.id}>{row.name}</option>)}
     </select></label>}
     <div className="row actions"><button type="button" onClick={() => go("platform-accounts", "doubao_web")}>管理账号</button></div>
-    {open && <PlatformAutomationPanel title="豆包网页版作词" onClose={() => setOpen(false)}>
+    {open && <PlatformAutomationPanel title="豆包网页版作词" onClose={() => { setOpen(false); setDraft(undefined); }}>
       <DoubaoRunForm key={data.mode + ":" + (selected?.id ?? "")} accounts={accounts}
-        accountId={selected?.id ?? ""} selectAccount={setSelectedId} />
+        accountId={selected?.id ?? ""} draft={draft} selectAccount={(id, input) => { setDraft(input); setSelectedId(id); }} />
     </PlatformAutomationPanel>}
   </article>;
 }
