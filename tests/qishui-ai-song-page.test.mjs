@@ -912,6 +912,126 @@ test("AI 写歌 3 次重试上限跨新回复累计", async t => {
   assert.equal(await page.locator("body").getAttribute("data-refreshes"), "3");
 });
 
+for (const covered of [false, true]) test(`AI 歌词右栏只点击本轮可命中的创作按钮（${covered ? "全遮挡" : "中心遮挡"}）`, { timeout: 25_000 }, async t => {
+  const page = await setup(t, `<div class="assistantMessageRow-test" data-agent-message-id="lyric">
+    <div class="assetCard-test lyricsCard-test"><div class="assetTitle-test">本轮词卡</div>
+    <div class="ql-editor">[Verse] 本次歌词</div></div></div>
+    <aside data-testid="agent-right-workspace" class="rightWorkspace-test" aria-hidden="false">
+      <div class="lyricsTitle-test">本轮词卡</div>
+      <div class="footer-test"><div class="generateAction-test" style="position:relative;width:240px;height:56px">
+        <button type="button" class="generateButton-test" style="width:100%;height:100%">去创作歌曲</button>
+        <div data-cover style="position:absolute;top:0;bottom:0;${covered ? "left:0;right:0" : "left:46%;right:46%"}"></div>
+      </div></div>
+    </aside>`);
+  await page.evaluate(() => {
+    document.querySelector("[data-cover]").onclick = () => document.body.dataset.wrong = "yes";
+    document.querySelector(".generateButton-test").onclick = event => {
+      if (!event.isTrusted) throw Error("untrusted");
+      document.body.dataset.builds = String(Number(document.body.dataset.builds ?? 0) + 1);
+      document.body.insertAdjacentHTML("beforeend", '<div class="assistantMessageRow-test" data-agent-message-id="pair">' +
+        '<div class="songCard-test songCompletedCard-test" aria-label="离线甲"></div>' +
+        '<div class="songCard-test songCompletedCard-test" aria-label="离线乙"></div></div>');
+    };
+  });
+  const now = Date.now.bind(Date);
+  let offset = 0;
+  t.mock.method(Date, "now", () => now() + offset);
+  const guard = setTimeout(() => { offset = 26_000; }, 5200);
+  try {
+    const work = waitForQishuiAiSongPair(page, new Set(["old"]), () => {});
+    if (covered) await assert.rejects(work, { message: "QISHUI_AI_REPLY_ACTION_UNAVAILABLE" });
+    else assert.deepEqual((await work).map(card => card.title), ["离线甲", "离线乙"]);
+    assert.equal(await page.locator("body").getAttribute("data-builds"), covered ? null : "1");
+    assert.equal(await page.locator("body").getAttribute("data-wrong"), null);
+    assert.equal(await page.locator("body").getAttribute("data-sent"), null);
+  } finally {
+    clearTimeout(guard);
+  }
+});
+
+for (const scenario of ["footer", "delayed-editor", "same-title", "changed-during-trial", "source-mismatch", "loading-body"]) {
+  test(`AI 写歌只从本次歌词编辑面板进入创作（${scenario}）`, { timeout: 15_000 }, async t => {
+    const page = await setup(t, `
+      <div data-agent-message-id="draft" data-agent-message-ids="draft,asset" class="messageRow-test assistantMessageRow-test">
+        <div class="textContent-test"><div class="markdownContent-test">歌词已完成，可以进入歌曲确认。</div></div>
+        <div class="assetCard-test lyricsCard-test">
+          <div class="lyricsHeader-test"><div class="assetTitle-test">样例</div>
+            <button aria-label="更多操作" onclick="window.more=true">…</button></div>
+          <div class="lyricsBody-test"><div class="ql-editor" aria-label="编辑歌词" contenteditable="true">
+            <p>[Verse]</p><p>测试正文甲</p><p>测试正文乙</p>
+          </div></div>
+        </div>
+      </div>
+      <button onclick="window.unrelated=true">去创作歌曲</button>
+      <aside data-testid="agent-right-workspace" aria-hidden="false">
+        <div class="workspace-new"><div class="headerTitle-new">歌词编辑</div>
+          <div class="lyricsTitle-new">样例</div>
+          <section class="editorSection-new"><div class="editorBox-new ql-container">
+            <div class="ql-editor" contenteditable="true"><div>[Verse]</div><div>测试正文甲</div><p>测试正文乙</p></div>
+          </div></section>
+          <div class="footer-new"><div class="generateAction-new">
+            <button type="button" class="generateButton-new">去创作歌曲</button>
+          </div></div>
+        </div>
+      </aside>`);
+    await page.evaluate(scenario => {
+      const panel = document.querySelector('aside[aria-hidden="false"]');
+      const button = panel.querySelector("button");
+      const editor = panel.querySelector(".ql-editor");
+      window.actions = [];
+      const render = () => {
+        editor.innerHTML = "<div>[Verse]</div><div>测试正文甲</div><p>测试正文乙</p>";
+        panel.dataset.agentMessageId = "asset";
+        button.disabled = false;
+        window.ready = true;
+      };
+      if (scenario === "footer") {
+        panel.insertAdjacentHTML("beforebegin", '<aside data-testid="agent-right-workspace" aria-hidden="true">' +
+          '<div class="lyricsTitle-old">样例</div><button onclick="window.unrelated=true">去创作歌曲</button></aside>');
+        panel.querySelector(".lyricsTitle-new").remove();
+        window.ready = true;
+      } else if (scenario === "changed-during-trial") {
+        button.addEventListener("pointerover", () => {
+          editor.innerHTML = "<p>已换到其他版本</p>";
+          setTimeout(render, 850);
+        }, { once: true });
+      } else {
+        if (scenario === "same-title") editor.innerHTML = "<p>[Verse]</p><p>另一版正文</p>";
+        if (scenario === "source-mismatch") panel.dataset.agentMessageId = "historical";
+        if (scenario === "delayed-editor") {
+          panel.removeAttribute("data-testid");
+          panel.className = "rightWorkspace-new";
+          button.textContent = "创作歌曲";
+          button.disabled = true;
+        }
+        if (scenario === "loading-body") {
+          editor.remove();
+          setTimeout(() => panel.querySelector(".ql-container").append(editor), 2600);
+        }
+        setTimeout(render, 2600);
+      }
+      button.onclick = () => {
+        window.actions.push(window.ready ? "current" : "stale");
+        document.body.insertAdjacentHTML("beforeend", '<div data-agent-message-id="params" class="assistantMessageRow-test">' +
+          '<button>生成歌曲</button></div>');
+        document.querySelector('[data-agent-message-id="params"] button').onclick = () => {
+          window.actions.push("confirm");
+          document.body.insertAdjacentHTML("beforeend", '<div data-agent-message-id="songs" class="assistantMessageRow-test">' +
+            '<div class="songCard-test songCompletedCard-test" aria-label="歌甲"></div>' +
+            '<div class="songCard-test songCompletedCard-test" aria-label="歌乙"></div></div>');
+        };
+      };
+    }, scenario);
+    const deadline = Date.now() + 10_000;
+    const pair = await waitForQishuiAiSongPair(page, new Set(["old"]), () => {
+      if (Date.now() >= deadline) throw Error("本轮歌词未进入创作");
+    });
+    assert.deepEqual(pair.map(song => song.title), ["歌甲", "歌乙"]);
+    assert.deepEqual(await page.evaluate(() => window.actions), ["current", "confirm"]);
+    assert.equal(await page.evaluate(() => Boolean(window.more || window.unrelated || document.body.dataset.sent)), false);
+  });
+}
+
 test("AI 写歌先收到歌词及确认时沿同一对话继续，不重复发送灵感", async t => {
   const page = await setup(t, `<div data-agent-message-id="lyric" class="assistantMessageRow-test">
     <div class="lyricsCard-test"><div class="ql-editor">[Verse]\n这是本次歌词</div>

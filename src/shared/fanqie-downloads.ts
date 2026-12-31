@@ -131,6 +131,7 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_CONTRACT_PREVIEW_UNVERIFIED: "未能核对番茄的合同预览或确认按钮，请查看执行日志。",
   FANQIE_CONTRACT_GENERATION_FAILED: "官网已回到合同预览，请查看番茄页面提示或执行日志。",
   FANQIE_CONTRACT_GENERATION_TIMEOUT: "15 分钟内未核对到签约验证页。请在番茄「成品发行 → 待授权」核对本批作品。",
+  FANQIE_CONTRACT_VERIFICATION_READ_FAILED: "签约页读取失败，已暂停跟踪。请核对原合同的签署状态和回执。",
   FANQIE_CONTRACT_VERIFICATION_REQUIRED: "新开的签约页缺少「数据安全验证」，请核对当前签约页面。",
   FANQIE_CONTRACT_VERIFICATION_AMBIGUOUS: "当前批次打开了多个验证页，请在番茄核对签约窗口。",
   FANQIE_CONTRACT_CODE_INVALID: "请输入正确的6位验证码。签约已暂停，请在官网完成验证后核对回执。",

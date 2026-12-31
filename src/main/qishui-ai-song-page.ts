@@ -551,7 +551,7 @@ export async function sendQishuiAiSongPrompt(page: Page, input: AiInput, guard: 
 }
 
 const lyricAction = /^(?:生成歌词|开始写词|开始写歌词|写歌词|先写歌词)$/u;
-const buildSongAction = /^去创作歌曲$/u;
+const buildSongAction = /^(?:去\s*)?创作歌曲$/u;
 const generateSongAction = /^(?:生成歌曲|开始生成歌曲|确认生成歌曲)$/u;
 const replyActionBlockedTimeout = 25_000;
 const actionControl = 'button, a[href], [role="button"], [role="link"], [role="menuitem"]';
@@ -597,21 +597,54 @@ async function parametersMatchReply(workspace: Locator, row: Locator, replyIds: 
   return longValues.length > 0 && longValues.every(value => card.includes(value));
 }
 
-async function openAiLyricsForSong(page: Page, row: Locator, guard: Guard,
-  stillCurrent: () => Promise<boolean | undefined>, menuOpened: () => void) {
+// The chat card and the lyrics editor render the same draft with different line wrappers.
+// Compare text only, without changing the editor or writing any lyrics to the step log.
+async function lyricsPanelMatchesCard(panel: Locator, card: Locator, replyIds: readonly string[]) {
+  return card.or(panel).evaluateAll((nodes, { titleSelector, cardSelector, ids }) => {
+    if (nodes.length !== 2) return false;
+    const source = nodes.find(node => node.matches(cardSelector));
+    const target = nodes.find(node => !node.matches(cardSelector));
+    if (!source || !target) return false;
+    const sourceId = target.getAttribute("data-agent-message-id");
+    if (sourceId && !ids.includes(sourceId)) return false;
+    const visibleText = (root: Element, selector: string) => [...root.querySelectorAll(selector)]
+      .filter(node => !node.closest('[aria-hidden="true"], [inert], [hidden]') && node.checkVisibility({ visibilityProperty: true }))
+      .map(node => (node.textContent ?? "").replace(/\s+/gu, "").normalize("NFC"));
+    const titles = visibleText(source, titleSelector);
+    const panelTitles = visibleText(target, titleSelector);
+    if (titles.length > 1 || panelTitles.length > 1) return false;
+    if (titles[0] && panelTitles[0] && titles[0] !== panelTitles[0]) return false;
+    if (target.querySelector('.ql-editor, [class*="editorSection-"]')) {
+      const original = visibleText(source, ".ql-editor");
+      const edited = visibleText(target, ".ql-editor");
+      return original.length === 1 && edited.length === 1 && !!edited[0] && original[0] === edited[0];
+    }
+    // Older panels display the title and button without a second editor.
+    return !!titles[0] && titles[0] === panelTitles[0];
+  }, { titleSelector: `${songCardTitle}, [class*="lyricsTitle-"]`, cardSelector: lyricsCards, ids: replyIds });
+}
+
+type AiLyricsEntry = { control: Locator; verifyPanel?: () => Promise<boolean> };
+
+async function openAiLyricsForSong(page: Page, row: Locator, replyIds: readonly string[], guard: Guard,
+  stillCurrent: () => Promise<boolean | undefined>, menuOpened?: () => void): Promise<AiLyricsEntry | "waiting" | undefined> {
   const card = row.locator(lyricsCards).filter({ visible: true });
   if (await card.count() > 1) throw Error("QISHUI_AI_LYRICS_AMBIGUOUS");
   if (await card.count() === 0) return;
-  const name = await card.locator(`${songCardTitle}, [class*="lyricsTitle-"]`).allTextContents();
-  const workspace = page.getByTestId("agent-right-workspace").filter({ visible: true });
-  const panelTitle = workspace.locator('[class*="lyricsTitle-"]').filter({ visible: true });
-  const sourceTitle = name.length === 1 ? name[0]?.trim() : undefined;
-  if (sourceTitle && await panelTitle.count() === 1 && (await panelTitle.innerText()).trim() === sourceTitle) {
-    const button = await activeAiAction(aiAction(workspace, buildSongAction));
-    if (button) return button;
+  const panel = page.locator(':is([data-testid="agent-right-workspace"], aside[class*="rightWorkspace-"]):not([aria-hidden="true"], [inert], [aria-hidden="true"] *, [inert] *)')
+    .filter({ visible: true });
+  const actions = aiAction(panel, buildSongAction);
+  const footer = actions.and(panel.locator('[class*="generateAction-"] button, [class*="footer-"] button[class*="generateButton-"]'));
+  if (await actions.count()) {
+    const control = await activeAiAction(await footer.count() ? footer : actions);
+    const verifyPanel = () => lyricsPanelMatchesCard(panel, card, replyIds);
+    if (control && await verifyPanel()) return { control, verifyPanel };
+    return "waiting";
   }
   const inline = await activeAiAction(aiAction(row, buildSongAction));
-  if (inline) return inline;
+  if (inline) return { control: inline };
+  if (await panel.locator('[class*="editorSection-"], [class*="generateAction-"]').filter({ visible: true }).count()) return "waiting";
+  if (!menuOpened) return;
   const more = await activeAiAction(aiAction(card, /^更多操作$/u));
   if (!more) return;
   // Take only the entry revealed by this card's menu.
@@ -629,7 +662,7 @@ async function openAiLyricsForSong(page: Page, row: Locator, guard: Guard,
   menuOpened();
   try {
     await waitUntil(guard, async () => await entry.count() === 1, 3_000, "QISHUI_AI_CREATE_FROM_LYRICS_UNAVAILABLE");
-    return entry;
+    return { control: entry };
   } catch (error) {
     if (!(error instanceof Error) || error.message !== "QISHUI_AI_CREATE_FROM_LYRICS_UNAVAILABLE") throw error;
     await page.keyboard.press("Escape");
@@ -689,7 +722,7 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
   const hasSongs = (message: Message) => !!(message.completed.length || message.pending || message.failedOrdinals.length);
   const handled = new Set<string>();
   const checkedMenus = new Set<string>();
-  let openedBuild: { replyId: string; control: Locator } | undefined;
+  let openedBuild: (AiLyricsEntry & { replyId: string }) | undefined;
   let lyricsMessageId: string | undefined;
   let generationButtonReplies: ReadonlySet<string> | undefined;
   let generationAcknowledged = false;
@@ -864,24 +897,35 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
           await activeAiAction(aiAction(row, lyricAction)) : undefined;
         const canBuild = !generationButtonReplies && !instrumental && latest.lyrics && !saw("build");
         let build = canBuild && openedBuild?.replyId === latest.id && await openedBuild.control.count() === 1
-          ? openedBuild.control : undefined;
-        if (canBuild && !generate && !build && !replyIds.some(id => checkedMenus.has(id)) && !await inlineGenerate.count()) {
-          build = await openAiLyricsForSong(page, row, guard, stillCurrent, () => replyIds.forEach(id => checkedMenus.add(id)));
-          if (build) openedBuild = { replyId: latest.id, control: build };
+          ? openedBuild : undefined;
+        let waitingForEditor = false;
+        if (canBuild && !generate && !build && !await inlineGenerate.count()) {
+          const menuOpened = replyIds.some(id => checkedMenus.has(id)) ? undefined : () => replyIds.forEach(id => checkedMenus.add(id));
+          const entry = await openAiLyricsForSong(page, row, replyIds, guard, stillCurrent, menuOpened);
+          if (entry === "waiting") waitingForEditor = true;
+          else if (entry) {
+            build = { replyId: latest.id, ...entry };
+            openedBuild = build;
+          }
         }
-        let control = lyricButton ?? generate ?? build;
+        let control = lyricButton ?? generate ?? build?.control;
         if (control && await stillCurrent()) {
           const action = lyricButton ? "lyrics" : generate ? "generate" : "build";
           let target = "current-" + action + "-button";
           let clickable = await canClickAiReplyAction(control, guard);
-          let point = !clickable && action === "generate" ? await verifiedQishuiActionPoint(page, control, stillCurrent) : undefined;
+          // The lyrics workspace footer can cover the center of its own action. Keep the same
+          // control and require a real hit, never dispatch to a hidden menu or through a modal.
+          const verifyPoint = action === "generate" || action === "build" &&
+            await control.and(workspace.locator("button[class*='generateButton-']")).count() === 1;
+          let point = !clickable && verifyPoint ? await verifiedQishuiActionPoint(page, control, stillCurrent) : undefined;
           if (!clickable && !point && control === inline && side && await parametersMatchReply(parameters, row, replyIds)) {
             control = side;
             target = "current-parameters-panel-generate-button";
             clickable = await canClickAiReplyAction(control, guard);
             if (!clickable) point = await verifiedQishuiActionPoint(page, control, stillCurrent);
           }
-          if ((!clickable && !point) || !await stillCurrent() || (point && !await qishuiActionPointHits(control, point)) ||
+          if ((!clickable && !point) || !await stillCurrent() || (build?.verifyPanel && !await build.verifyPanel()) ||
+            (point && !await qishuiActionPointHits(control, point)) ||
             (control === side && await inlineGenerate.count() > 0 && !await parametersMatchReply(parameters, row, replyIds))) {
             waitingForAction = true;
             actionBlockedSince ??= Date.now();
@@ -906,7 +950,7 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
                 throw Error("QISHUI_AI_REPLY_ACTION_UNCONFIRMED", { cause: error });
               throw error;
             }));
-        } else if (!control && !saw("reply") && !saw("build") && !saw("lyrics") &&
+        } else if (!control && !waitingForEditor && !saw("reply") && !saw("build") && !saw("lyrics") &&
             (!mayGenerate || !await inlineGenerate.count() && (!confirmingParameters || !await sideGenerate.count()))) {
           const reply = !instrumental && !lyricsReady && confirmingParameters ? requestAiLyrics :
             aiSongReply(latest.text, instrumental, lyricsReady);
@@ -918,7 +962,7 @@ export async function waitForQishuiAiSongPair(page: Page, baseline: ReadonlySet<
               () => sendAiComposerText(page, reply, guard));
           }
         }
-        if (!control && confirmingParameters && mayGenerate && (await inlineGenerate.count() || await sideGenerate.count())) {
+        if (waitingForEditor || (!control && confirmingParameters && mayGenerate && (await inlineGenerate.count() || await sideGenerate.count()))) {
           waitingForAction = true;
           actionBlockedSince ??= Date.now();
           if (Date.now() - actionBlockedSince >= replyActionBlockedTimeout) throw Error("QISHUI_AI_REPLY_ACTION_UNAVAILABLE");

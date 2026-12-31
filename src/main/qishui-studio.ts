@@ -288,7 +288,9 @@ export class QishuiStudio {
           task.stopped || !task.page || task.page.isClosed()) return;
       const previous = task.lastErrorPage;
       if (row.step !== "editor-export-failure-observed" && previous?.code === row.code && performance.now() - previous.at < 1_000) return;
-      const shot = await captureAutomationFailure(this.root, "qishui", row.step, task.page, row.code,
+      // The receipt wait uses its timeout code as a trace label, even for an explicit site rejection.
+      const step = row.step === "QISHUI_RELEASE_RECEIPT_UNKNOWN" ? task.view.step : row.step;
+      const shot = await captureAutomationFailure(this.root, "qishui", step, task.page, row.code,
         task.planRunId ?? task.view.requestId, undefined, task.attemptId,
         /authorization|submitting-release|waiting-review/u.test(task.view.step) ? "layout" : undefined);
       if (shot.screenshotId) task.lastErrorPage = { code: row.code, at: performance.now(), screenshotId: shot.screenshotId };

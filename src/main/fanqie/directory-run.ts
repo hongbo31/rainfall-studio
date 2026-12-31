@@ -28,6 +28,7 @@ import { FanqieCatalogSession, fanqieCatalogError } from "./catalog-session";
 import { fanqieHomeUrl, fanqiePublishWorksUrl, fanqieUploadFormUrl as formUrl, openFanqieDirectoryWindow } from "./directory-page";
 import { executeFanqieDirectoryForm, type FanqieDirectorySong } from "./directory-form";
 import { fanqieContractUrl, isFanqieAuthorizationPage, readFanqieSigningPage, verificationErrors, isVerificationError, type FanqieExistingSigningPage } from "./directory-signature";
+import { fanqieBrowserFailureCode } from "./browser-errors";
 import { ContractSigningMachine, signingFailureIssues } from "./contract-signing";
 import { FanqieDirectoryTrace, type FanqieDirectoryTracePort } from "./directory-trace";
 import { prepareFanqieWorkMaterials } from "./materials";
@@ -1738,6 +1739,7 @@ export class FanqieDirectoryRun {
     };
     const tick=async()=>{
       if(stopped||busy)return;
+      let failedProbe:Page|undefined;
       busy=true;
       try {
         this.options.guard(generation);
@@ -1754,7 +1756,10 @@ export class FanqieDirectoryRun {
           const candidates=await Promise.all([...popups].map(async ([popup,{owned,openedAt}])=>{
             if(!await owned||popup.isClosed())return {popup,url:"",stage:undefined,loading:false};
             const url=popup.url();
-            const stage=await readFanqieSigningPage(popup,followSigning&&(!signingOwner||signingOwner===popup));
+            const stage=await readFanqieSigningPage(popup,followSigning&&(!signingOwner||signingOwner===popup)).catch(error=>{
+              failedProbe=popup;
+              throw error;
+            });
             if(stage&&url===popup.url()&&!popup.isClosed())watchSigningDocument(popup,url);
             return {popup,url,stage:popup.url()===url?stage:undefined,loading:Date.now()-openedAt<signingPopupLoadGraceMs};
           }));
@@ -1882,7 +1887,14 @@ export class FanqieDirectoryRun {
         }
       }catch(error){
         try {
-          await trace.trace("contract:verification-window","error",page,undefined,error);
+          if(failedProbe){
+            // The trace only accepts a redacted layout for a verified, unchanged signing document.
+            const code=fanqieBrowserFailureCode(error);
+            await pause("contract:verification-window",code==="FANQIE_BROWSER_OPERATION_FAILED"
+              ?"FANQIE_CONTRACT_VERIFICATION_READ_FAILED":code,failedProbe);
+          }else{
+            await trace.trace("contract:verification-window","error",page,undefined,error);
+          }
         }catch{ /* The watcher also stops when diagnostics are unavailable. */ }
         finally{stop();}
       }

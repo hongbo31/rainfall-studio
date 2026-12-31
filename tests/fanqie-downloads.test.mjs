@@ -1955,6 +1955,34 @@ test("signing waits for a manual request and pauses if the countdown never start
   await wait(async () => (await status()).issue === "FANQIE_CONTRACT_CODE_NO_COUNTDOWN", "missing countdown surfaced");
 });
 
+test("signing verification probe failure records the verified popup and preserves the upload", async t => {
+  const {popup, status, wait, forms, trace, options} = await manualSigningFixture(t);
+  t.mock.method(popup, "getByText", () => {
+    throw Error("locator.count: private-signer-763288");
+  });
+  const errors = () => fs.readFileSync(trace, "utf8").trim().split("\n").map(JSON.parse)
+    .filter(row => row.step === "contract:verification-window" && row.event === "error");
+  await wait(() => errors().length > 0, "verification probe failure saved", 12000);
+  const [failure] = errors();
+  assert.equal(failure.page, "signing");
+  assert.equal(failure.screenshotMode, "redacted-signing-layout");
+  assert.equal(failure.code, "FANQIE_CONTRACT_VERIFICATION_READ_FAILED");
+  const dir = path.join(options.root, "diagnostics", "automation");
+  const files = fs.readdirSync(dir).filter(name => name.endsWith(".json"));
+  assert.equal(files.length, 1);
+  const id = path.basename(files[0], ".json");
+  const row = JSON.parse(fs.readFileSync(path.join(dir, files[0]), "utf8"));
+  assert.equal(row.id, id);
+  assert.equal(row.code, failure.code);
+  assert.equal((await status()).issue, failure.code);
+  assert.ok(fs.statSync(path.join(dir, id + ".png")).size > 0);
+  const html = fs.readFileSync(path.join(dir, id + ".html"), "utf8");
+  assert.doesNotMatch(html, /private-signer|763288|https:|验证码|<script/iu);
+  assert.doesNotMatch(fs.readFileSync(trace, "utf8"), /private-signer|763288/u);
+  assert.equal((await status()).state, "awaiting_signature");
+  assert.deepEqual(forms, [["甲"]]);
+});
+
 test("signing verification reports a safe reason and pauses the current batch", async t => {
   const {popup, status, wait, forms, trace} = await manualSigningFixture(t);
   await popup.setContent('<span>数据安全验证</span><div hidden>验证码已过期</div>' +

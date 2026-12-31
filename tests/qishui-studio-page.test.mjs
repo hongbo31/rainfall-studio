@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
@@ -10,15 +11,19 @@ import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
 const { outputFiles } = await build({
   stdin: { contents: 'export * from "./src/main/qishui-studio-page"; export { QishuiStudio } from "./src/main/qishui-studio"; export { clickQishuiSongDetailAction, retryQishuiDetailAction } from "./src/main/qishui-song-detail-action"; export { readBrowserStepLogs, withBrowserStepLog } from "./src/main/browser-step-log";', resolveDir: process.cwd() },
-  bundle: true, write: false, platform: "node", format: "esm",
+  bundle: true, packages: "external", write: false, platform: "node", format: "cjs",
 });
+// Load native dependencies with the desktop host's CommonJS resolution for redacted screenshots.
+const mod = { exports: {} };
+new Function("module", "exports", "require", "__dirname", outputFiles[0].text)(
+  mod, mod.exports, createRequire(import.meta.url), import.meta.dirname);
 const {
   prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
   findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, openQishuiClassicCandidateEditor, splitQishuiClassicTwoTracks,
   deleteQishuiUnlinkedProjects, releaseAudioReadiness, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction,
   readBrowserStepLogs, withBrowserStepLog,
-} = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+} = mod.exports;
 
 const origin = "https://music.douyin.com";
 
@@ -2911,10 +2916,10 @@ test("汽水已点发布后发现页面报错，为待对账步骤保存截图",
     .replace("document.querySelector('#review').hidden = false;",
       "document.body.insertAdjacentHTML('beforeend', '<div role=\"alert\">发布失败，请稍后查看</div>');"));
   const root = await studioLogRoot(t);
-  const checkpoints = [];
+  const checkpoints = [], runId = randomUUID();
   const runner = new QishuiStudio(root, async record => { checkpoints.push(record.phase); });
   await runner.releaseCandidate(input.accountId, input.requestId, { id: "301_302", title: "历史作品" },
-    settings, guard, async () => page, undefined, undefined, { runId: randomUUID(), check: async () => {} });
+    settings, guard, async () => page, undefined, undefined, { runId, check: async () => {} });
   await waitForRound(runner, input.accountId);
   const result = runner.status(input.accountId);
   assert.equal(result.state, "unknown");
@@ -2925,7 +2930,11 @@ test("汽水已点发布后发现页面报错，为待对账步骤保存截图",
   const evidence = JSON.parse(await readFile(path.join(root, "diagnostics", "automation", result.screenshotId + ".json"), "utf8"));
   assert.equal(evidence.hasScreenshot, true);
   assert.equal(evidence.step, "waiting-review");
-  assert.equal(evidence.runId, input.requestId);
+  assert.equal(evidence.runId, runId);
+  assert.equal(evidence.hasHtml, true);
+  assert.equal(evidence.code, result.reason);
+  const html = await readFile(path.join(root, "diagnostics", "automation", result.screenshotId + ".html"), "utf8");
+  assert.doesNotMatch(html, /历史作品|https:|<script|发布失败/u);
   assert.deepEqual(checkpoints, ["releasing", "submitting"]);
   assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
 });
