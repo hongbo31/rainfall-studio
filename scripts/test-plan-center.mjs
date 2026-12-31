@@ -11,7 +11,7 @@ for (const p of ['src/shared/plan-center.ts', 'src/core/plan-center/index.ts'])
 await build({ stdin: { contents: entries.join('\n'), resolveDir: process.cwd() }, outfile: file,
   bundle: true, platform: 'node', format: 'cjs', packages: 'external' });
 const tests = fs.readdirSync('tests').filter(p => /^plan-center.*\.test\.mjs$/.test(p)).map(p => path.resolve('tests', p));
-const result = spawnSync(process.execPath, ['--require', path.resolve('tests/fixtures/offline-only.cjs'), '--test', ...tests],
+const result = spawnSync(process.execPath, ['--require', path.resolve('tests/fixtures/plan-center-offline.cjs'), '--test', ...tests],
   { stdio: 'inherit', cwd: process.env.RAINFALL_PLAN_CENTER_TEST_CWD || process.cwd(),
     env: { ...process.env, NODE_PATH: [process.env.NODE_PATH, path.resolve('node_modules')].filter(Boolean).join(path.delimiter),
       RAINFALL_PLAN_CENTER_BUNDLE: file } });

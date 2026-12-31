@@ -1,9 +1,10 @@
 type Ticket = { requestId: string };
-type Turn = { requestId: string; turnId: string; accountId: string; writer: string; prompt: string };
+type Result = { title: string; lyrics: string };
+type Turn = { owner?: { runId: string; attemptId: string }; requestId: string; turnId: string; accountId: string; writer: string; prompt: string };
 type Dependencies = {
   available(): boolean;
   rpc(method: string, input?: unknown): Promise<{ ok: boolean; value?: any; error?: { code: string } }>;
-  generate(input: { requestId: string; accountId: string; writer: string; prompt: string }): Promise<{ title: string; lyrics: string }>;
+  generate(input: Omit<Turn, "turnId">, accept: (result: Result) => Promise<void>): Promise<void>;
 };
 
 /** 网易天音计划作词执行器：Core 排队 → 这里驱动受控浏览器完成 → 回报歌词。 */
@@ -42,13 +43,20 @@ export class TianyinLyricRunner {
   }
   private async execute(ticket: Ticket) {
     let turnId: string | undefined;
+    let answered = false;
     try {
       const turn = await this.call<Turn | null>("next", { requestId: ticket.requestId });
       if (!turn) return;
       turnId = turn.turnId;
-      const result = await this.deps.generate({ requestId: ticket.requestId, accountId: turn.accountId, writer: turn.writer, prompt: turn.prompt });
-      await this.call("answer", { requestId: ticket.requestId, turnId, ...result });
+      // Core can reject a returned title or lyric. Check it while the result tab is still available.
+      const { requestId, accountId, writer, prompt, owner } = turn;
+      await this.deps.generate({ requestId, accountId, writer, prompt, owner }, async result => {
+        const job = await this.call<{ state: string; reason?: string }>("answer", { requestId, turnId, ...result });
+        answered = true;
+        if (job?.state === "failed") throw Error(job.reason ?? "TIANYIN_BROWSER_ACTION_FAILED");
+      });
     } catch (error) {
+      if (answered) return;
       const code = error instanceof Error ? error.message : "";
       const reason = /^TIANYIN_[A-Z_]{1,80}$/u.test(code) || code === "MODULE_NOT_OPEN" ? code
         : turnId ? "TIANYIN_BROWSER_ACTION_FAILED" : "TIANYIN_BROWSER_UNAVAILABLE";

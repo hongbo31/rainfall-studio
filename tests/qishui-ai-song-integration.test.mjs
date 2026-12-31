@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { installSplitAudio } from "./fixtures/qishui-split-audio.mjs";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -65,6 +66,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
   <div class="agentComposer-test"><div contenteditable="true" data-testid="agent-composer-editor"></div>
   <button aria-label="发送">发送</button></div>
   <script>
+    (${installSplitAudio.toString()})();
     document.querySelector('[aria-label="发送"]').onclick = () => {
       document.body.dataset.sends = String(Number(document.body.dataset.sends || 0) + 1);
       history.replaceState({}, '', '/studio/agent?session_id=fixture-session');
@@ -142,7 +144,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
         function openEditor() {
           document.body.dataset.editors = String(Number(document.body.dataset.editors || 0) + 1);
           document.querySelector('[role="menuitem"]')?.remove();
-          document.querySelectorAll('[data-testid="track-volume-slider"], [data-testid="track-header"], canvas, .editor-publish')
+          document.querySelectorAll('[data-testid="track-volume-slider"], [data-testid="track-header"], [data-tracks-container], canvas, .editor-publish')
             .forEach(node => node.remove());
           const header = document.createElement('div');
           header.dataset.testid = 'track-header';
@@ -157,12 +159,21 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
           const canvas = document.createElement('canvas');
           canvas.width = 100;
           canvas.height = 100;
+          // A prior separation receipt and a mounted but inactive options panel survive the editor switch.
+          if (index === 1) {
+            document.body.insertAdjacentHTML('beforeend',
+              '<div data-testid="agent-message-list"><span class="separationTag-fixture">音轨分离</span></div>' +
+              '<div role="dialog" aria-hidden="false"><div aria-hidden="true" class="options-fixture">' +
+              '<div role="menu"><button role="menuitem" disabled><span>两轨</span><span>人声+伴奏</span></button>' +
+              '<button role="menuitem" disabled>全轨</button></div></div></div>');
+          }
           canvas.oncontextmenu = event => {
             event.preventDefault();
+            openedSplitMenu(index);
             const split = document.createElement('div');
             split.setAttribute('role', 'menuitem');
             split.textContent = '音轨分离';
-            split.onmouseover = () => {
+            const showOptions = () => {
               const two = document.createElement('div');
               two.setAttribute('role', 'menuitem');
               two.textContent = '2轨 (人声 + 伴奏)';
@@ -173,11 +184,14 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
                   stem.style.height = '12px';
                   document.body.append(stem);
                 }
+                window.renderSplitAudio();
                 split.remove();
                 two.remove();
               };
               document.body.append(two);
             };
+            if (index === 0) split.onmouseover = showOptions;
+            else split.onclick = showOptions;
             document.body.append(split);
           };
           document.body.append(canvas);
@@ -415,6 +429,7 @@ for (const [scenario, title] of [
   const releasePageRequests = [];
   const openedSongs = [];
   const savedEditors = [];
+  const splitMenus = [];
   const instrumental = scenario === "instrumental" || scenario === "instrumental-empty";
   const liveRelease = scenario === "publish-live";
   let conversationReopens = 0;
@@ -425,8 +440,9 @@ for (const [scenario, title] of [
   let projectsTabOpenedAt;
   let historyRestored = 0;
   await context.exposeFunction("openedFixtureProjects", () => { projectsTabOpenedAt = performance.now(); });
-  await page.exposeFunction("openedFixtureSong", title => { openedSongs.push(title); });
-  await page.exposeFunction("savedFixtureEditor", title => { savedEditors.push(title); });
+  await context.exposeFunction("openedFixtureSong", title => { openedSongs.push(title); });
+  await context.exposeFunction("savedFixtureEditor", title => { savedEditors.push(title); });
+  await context.exposeFunction("openedSplitMenu", index => { splitMenus.push(index); });
   await page.exposeFunction("restoredFixtureHistory", () => { historyRestored++; });
   await context.exposeFunction("deletedProject", id => {
     deleted.push(id);
@@ -461,10 +477,13 @@ for (const [scenario, title] of [
       body = body.replace("<script>", "<script>window.virtualizedConversation = true;")
         .replace("<button>发行全曲</button>", "<button disabled>发行全曲</button>");
     if (resumeDownload && pathname === "/studio")
-      body = body.replace("<script>", "<script>window.fixtureFailSecond=true;");
+      body = body.replace("<script>", "<script>window.fixtureFailSecond=true;")
+        .replace("'generated-pair'", "'local-assistant-message-7'");
     if (resumeDownload && pathname === "/studio/agent") {
       conversationReopens++;
-      body = body.replace("document.querySelector('[aria-label=发送]').click()", "showFixturePair()");
+      body = body.replace("document.querySelector('[aria-label=发送]').click()", "showFixturePair()")
+        .replace("'generated-pair'", "'server-saved-reply'")
+        .replace("<script>", "<script>window.virtualizedConversation=true;");
     }
     if (scenario === "instrumental" && pathname === "/studio/agent") {
       body = body.replace("'generated-pair'", "'reopened-reply'")
@@ -535,6 +554,7 @@ for (const [scenario, title] of [
     assert.equal(status?.reason, "QISHUI_AI_EXPORT_REVIEW_REQUIRED", JSON.stringify(status));
     const saved = readQishuiStudioRun(repo, accountId, requestId);
     assert.deepEqual(saved?.exportProgress, ["downloaded", "missing"]);
+    assert.equal(saved.aiExport[1].candidate.messageId, "local-assistant-message-7");
     assert.equal(saved?.exportCanResume, true);
     assert.deepEqual(archived, []);
     assert.deepEqual(exportConfirms, ["发布甲"]);
@@ -552,6 +572,9 @@ for (const [scenario, title] of [
     assert.equal(sends, 1);
     assert.deepEqual(exportConfirms, ["发布甲", "发布乙"]);
     assert.equal(conversationReopens, 1);
+    assert.deepEqual(openedSongs, ["生成乙"]);
+    assert.deepEqual(splitMenus, [0, 1]);
+    assert.equal(checkpoints.at(-1).aiExport[1].candidate.messageId, "local-assistant-message-7");
     assert.deepEqual(releasePageRequests, []);
     assert.equal(checkpoints.filter(checkpoint => checkpoint.phase === "generating").length, 1);
     assert.equal(checkpoints.at(-1).phase, "exported");
@@ -566,6 +589,7 @@ for (const [scenario, title] of [
   if (scenario === "download") {
     assert.deepEqual(archived.map(item => item.lyrics), ["甲歌独立歌词", "乙歌独立歌词"]);
     assert.deepEqual(openedSongs, ["生成甲", "生成乙"]);
+    assert.deepEqual(splitMenus, [0, 1]);
     assert.deepEqual(savedEditors, ["生成乙"]);
     assert.equal(historyRestored, 1);
   } else {

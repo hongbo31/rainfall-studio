@@ -1,3 +1,6 @@
+import {FanqieContractQueue} from './contract-queue';
+import {contractSmsRouter, contractSmsSnapshotSchema} from './contract-sms-router';
+import type {ContractSmsSnapshot} from '../../shared/fanqie-downloads';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
@@ -149,7 +152,9 @@ export class FanqieUploadBroker {
         const status=await this.runDirectory(()=>directory.reconcile({afterSignature:scope}),plan?.id);
         if(plan&&status.state==="complete")this.planDirectories.delete(plan.id);
         return status.id!==scope.id||status.round!==scope.round||status.state!=='awaiting_signature';
-      }});
+      },
+      readContractSms:()=>contractSmsRouter.latest(),
+    });
     return directory;
   }
   async publishPlanDirectory(plan:FanqieDirectoryPlan,action:FanqieDirectoryPlanAction,check:()=>Promise<void>) {
@@ -516,13 +521,75 @@ export class FanqieUploadBroker {
     try { return await task(); }
     finally { this.releaseDirectoryAudioClaims();this.directoryBusy--;this.batchBusy=false;this.releaseSettledPreparedLeases(); }
   }
+  private contracts?:FanqieContractQueue;
   async ui(action: unknown, input: unknown = {}):Promise<any> {
     if(action==='downloadStatus'){
       empty.parse(input);
       this.guard(this.options.generation());
       return this.directory.status(this.directoryBusy>0);
     }
+    if(action==='contractSms'){
+      const request=z.strictObject({
+        accountId:z.string().min(1).max(128),
+        snapshot:contractSmsSnapshotSchema,
+      }).parse(input);
+      const snapshot:ContractSmsSnapshot=request.snapshot;
+      contractSmsRouter.update(snapshot);
+      return {accepted:true};
+    }
     if((this.batchBusy||this.planDirectoryBusy.size)&&action!=='status'&&action!=='downloadStatus')throw Error('FANQIE_BROWSER_BUSY');
+    if(action==='contractQueue'){
+      const request=z.discriminatedUnion("operation",[
+        z.strictObject({operation:z.literal("scan")}),
+        z.strictObject({operation:z.literal("step"),id:z.uuid(),autoSign:z.boolean().optional()}),
+        z.strictObject({operation:z.literal("stop"),id:z.uuid()}),
+      ]).parse(input);
+      if(request.operation==="stop"){
+        if(this.contracts?.status().id!==request.id)throw Error("FANQIE_CATALOG_SCOPE_CHANGED");
+        await this.contracts.stopVerification();
+        return this.contracts.status();
+      }
+      if(this.isBusy())throw Error("FANQIE_BROWSER_BUSY");
+      const generation=this.options.generation();
+      this.guard(generation);
+      this.batchBusy=true;
+      try {
+        const session=this.options.session;
+        if(request.operation==="scan"){
+          await this.contracts?.stopVerification();
+          this.contracts=undefined;
+          await session.openContractWindow();
+        }
+        return await session.run(async(context,sessionGuard)=>{
+          const guard=()=>{this.guard(generation);sessionGuard();};
+          const verify=()=>session.contractAccountKey(context,guard);
+          if(request.operation==="scan"){
+            const runId=randomUUID();
+            const trace=new FanqieDirectoryTrace(this.diagnostics(runId),()=>{},{root:this.options.root,runId}).round(0);
+            this.contracts=await FanqieContractQueue.scan(context,await verify(),guard,async(page,error,signingUrl)=>{
+              try {
+                const detach=signingUrl?trace.watchSigningPage?.(page,signingUrl):undefined;
+                const code=error instanceof Error?error.message:"";
+                const step=signingUrl?'contract:verification-window'
+                  :code==='FANQIE_CONTRACT_LIST_CHANGED'?'contract:list-changed'
+                  :code==='FANQIE_CONTRACT_ROW_UNVERIFIED'?'contract:locate-row'
+                  :code==='FANQIE_CONTRACT_ACTION_UNVERIFIED'?'contract:locate-action':'contract:list';
+                try {await trace.trace(step,'error',page,undefined,error);}
+                finally {detach?.();}
+              }catch { /* Keep the original issue even when an already closing tab cannot be inspected. */ }
+            });
+            this.contracts.setSmsReader(()=>contractSmsRouter.latest());
+            return this.contracts.status();
+          }
+          if(!this.contracts||this.contracts.status().id!==request.id)throw Error("FANQIE_CATALOG_SCOPE_CHANGED");
+          this.contracts.setSmsReader(()=>contractSmsRouter.latest());
+          return this.contracts.step(context,guard,verify,request.autoSign===true).catch(async error=>{
+            await this.contracts?.stopVerification();
+            throw error;
+          });
+        });
+      }finally{this.batchBusy=false;}
+    }
     if(action==='previewDownloads'){
       empty.parse(input);
       return this.directory.preview();

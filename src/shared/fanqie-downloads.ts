@@ -133,8 +133,21 @@ export const fanqieDownloadIssues: Record<string, string> = {
   FANQIE_CONTRACT_GENERATION_TIMEOUT: "15 分钟内未核对到签约验证页。请在番茄「成品发行 → 待授权」核对本批作品。",
   FANQIE_CONTRACT_VERIFICATION_REQUIRED: "新开的签约页缺少「数据安全验证」，请核对当前签约页面。",
   FANQIE_CONTRACT_VERIFICATION_AMBIGUOUS: "当前批次打开了多个验证页，请在番茄核对签约窗口。",
-  FANQIE_CONTRACT_LINK_NOT_READY: "官网签约链接尚未生成。请稍后在番茄页面查看签约状态。",
+  FANQIE_CONTRACT_CODE_INVALID: "请输入正确的6位验证码。签约已暂停，请在官网完成验证后核对回执。",
+  FANQIE_CONTRACT_CODE_EXPIRED: "验证码已过期。签约已暂停，请在官网重新验证后核对回执。",
+  FANQIE_CONTRACT_CODE_NO_COUNTDOWN: "获取验证码后未开始倒计时，签约已暂停。请查看签约页顶部提示。",
+  FANQIE_CONTRACT_CODE_SEND_FAILED: "验证码发送失败。签约已暂停，请查看签约页顶部提示后继续。",
+  FANQIE_CONTRACT_SMS_TIMEOUT: "约 60 秒内未从远控短信同步到新的验证码，签约已暂停；请确认手机短信同步正常后重新扫描。",
+  FANQIE_CONTRACT_CODE_RETRY_EXHAUSTED: "验证码连续 3 次未通过，签约已暂停；请核对官网提示与远控短信后重新发起。",
+  FANQIE_CONTRACT_SIGN_CONTROL_TIMEOUT: "签约页加载或手写签名/签署控件等待超时，签约已暂停；请核对当前签约窗口。",
+  FANQIE_CONTRACT_SAVED_SIGNATURE_MISSING: "未找到可直接使用的「最近手写签名」卡片，签约已暂停；请在电子牵页面确认已保存签名后重新扫描。",
+  FANQIE_CONTRACT_RECEIPT_TIMEOUT: "签署后未在限定时间内出现「牵起理想合作」完成提示，请核对官网合同状态。",
+  FANQIE_CONTRACT_LINK_NOT_READY: "官网签约链接尚未生成。独立补签队列会自动跳过；上传签约流程已暂停，请稍后在番茄页面查看签约状态。",
   FANQIE_CONTRACT_PREVIEW_LEFT: "已离开合同预览。请到番茄「成品发行 → 待授权」找到本批作品继续签约。",
+  FANQIE_CONTRACT_LIST_AMBIGUOUS: "待签约列表中有重复编号或无法辨认的合同。请核对官网列表后重新扫描。",
+  FANQIE_CONTRACT_LIST_CHANGED: "这份合同已不在当前页的待签约列表中。请核对官网状态后重新扫描。",
+  FANQIE_CONTRACT_ROW_UNVERIFIED: "无法在官网唯一定位这份待签约合同。请核对编号后重新扫描。",
+  FANQIE_CONTRACT_ACTION_UNVERIFIED: "该行的签约入口缺失或不唯一。请核对官网后重新扫描。",
   FANQIE_EXISTING_CONTRACT_UNVERIFIED: "无法核对本批作品对应的合同，请查看执行日志。",
   FANQIE_EXISTING_CONTRACT_UNAVAILABLE: "官网暂未提供本批合同的签约入口，请查看番茄的授权合同页面。",
   FANQIE_DIAGNOSTICS_OPEN_FAILED: "无法打开执行日志目录。",
@@ -202,7 +215,25 @@ export function isFanqieDownloadItemSettled(item: FanqieDownloadBatchItem) {
   return item.state === "uploaded" || item.state === "skipped" || isFanqieRecycledRejection(item);
 }
 
-export type FanqieSignatureStage = "manual_confirmation" | "generating" | "open_signing_page" | "open_existing_contract" | "verify_generated_contract" | "complete_signing";
+// In-memory snapshot of the remote SMS sync table. Codes travel only over IPC and
+// are never written to queue status, journals, traces or diagnostics.
+export type ContractSmsCode = {code:string;receivedAt:number};
+export type ContractSmsSnapshot = {hasSms:boolean;codes:ContractSmsCode[];observedAt:number};
+
+export type ContractSignPhase = "first_code" | "sign_document" | "second_code" | "receipt";
+
+export type ContractQueueStatus = {
+  id: string;
+  entries: {number:string;state:"pending"|"skipped"|"confirmed"}[];
+  stage?: FanqieSignatureStage;
+  signPhase?: ContractSignPhase;
+  signAttempt?: number;
+  smsWaiting?: boolean;
+  issue?: string;
+};
+
+export type FanqieSignatureStage = "manual_confirmation" | "generating" | "open_signing_page" | "open_existing_contract" | "verify_generated_contract" | "complete_signing"
+  | "review_document" | "confirm_signature" | "checking_receipt";
 
 export type FanqieDownloadBatch = {
   id: string;

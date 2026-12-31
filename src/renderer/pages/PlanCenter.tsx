@@ -290,7 +290,8 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const currentBrowserMusic=workflowBrowserMusic(currentRun?.snapshot.workflow);
  const hasFailedStage=runDetail?.stageAttempts.some(failedAutomationStage)||runDetail?.publishAttempts.some(failedAutomationStage);
  const browserRunFailed=!!currentBrowserMusic&&!!currentRun&&['blocked','failed'].includes(currentRun.state);
- const automationFailures=useAutomationRunFailures(hasFailedStage||browserRunFailed?currentRun?.id:undefined,currentRun?.updatedAt);
+ const albumFailed=currentRun?.neteasePublication?.state==="failed";
+ const automationFailures=useAutomationRunFailures(hasFailedStage||browserRunFailed||albumFailed?currentRun?.id:undefined,currentRun?.updatedAt);
  const fanqieCleanup=runDetail?.fanqieCleanup;
  const cleanupNote=fanqieCleanup==='recycled'?'FANQIE_DOWNLOAD_CLEANUP_RECOVERED':
   fanqieCleanup==='queued'?'FANQIE_DOWNLOAD_CLEANUP_PENDING':undefined;
@@ -609,6 +610,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
      {currentRun.neteasePublication&&<section aria-label="网易云发布结果">
       <p>网易云音乐 · 已提交 {currentRun.neteasePublication.completed}/{currentRun.neteasePublication.total} 首
        {currentRun.neteasePublication.batches>0&&` · 第 ${currentRun.neteasePublication.batch}/${currentRun.neteasePublication.batches} 批`}</p>
+      {albumFailed&&<AutomationFailureScreenshot failure={automationFailures?.find(failure=>failure.platform==="netease")}/>}
       {currentRun.neteasePublication.detail!==currentRun.reasonDetail&&<p role="status">{currentRun.neteasePublication.detail}</p>}
      </section>}
      {miguRun&&<section className="migu-feedback" aria-label="咪咕发布结果">
@@ -760,6 +762,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
        return <React.Fragment key={a.id}>
         <div className="plan-stage-row">
          <span>{stageLabels[a.stage]??a.stage} · <span className={checkOutcome?'plan-stage-check':undefined}>{assetProgress||planStageStatus(a.state,a.reason)}</span>
+          {a.reason==="QISHUI_EXPORT_RECEIPT_UNKNOWN"&&a.result?.step==="exporting-second"&&" · 第二首"}
           {!assetProgress&&!creditsRequired&&a.reason&&!(a.state==='waiting'&&qishuiStudioProgressLabel(a.reason))&&` · ${assetFailure||message(a.reason)}`}
           {formatIssue&&isLyricFormatIssue(formatIssue.reason)&&<>
             {a.reason!==formatIssue.reason&&` · ${message(formatIssue.reason)}`}

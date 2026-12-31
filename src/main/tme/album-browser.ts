@@ -1,3 +1,4 @@
+import {withTmePage} from './page-failure';
 import {createHash} from 'node:crypto';
 import type {Locator,Page} from 'playwright-core';
 import {TmeAiPrepareBindingSchema,tmeAiSubjectHash} from '../../shared/tme-ai-prepare';
@@ -26,7 +27,7 @@ export type TmeAlbumCreateClaim={
  title:string;artistName:string;description?:string;subjectHash:string;binding:Binding;createdAt:string;
 };
 export type TmeAlbumBrowserOptions={
- page:Page;
+ page:Page;diagnosticsRoot?:string;
  /** Must perform Main's fresh authoritative account observation on every call, not read a cache. */
  account:()=>Promise<TmeAlbumBrowserAccount>;
  now?:()=>Date;isolatedFixture?:boolean;createContract?:TmeAlbumCreateContract|null;
@@ -189,5 +190,11 @@ export function createTmeAlbumBrowserTransport(o:TmeAlbumBrowserOptions){
    catch(error){if(error instanceof Error&&/ACCOUNT_CHANGED|WINDOW_BINDING_CHANGED|ALBUM_ACCOUNT_OBSERVATION_STALE/.test(error.message))throw error;return unknown('ALBUM_CREATE_OUTCOME_UNKNOWN');}
   }finally{busy=false;}
  }
- return{capability,catalog,select,create,reconcile};
+ return{
+  capability,
+  catalog:(input?:Parameters<typeof catalog>[0])=>withTmePage(o.diagnosticsRoot,'album-catalog',page,()=>catalog(input)),
+  select:(input:Parameters<typeof select>[0])=>withTmePage(o.diagnosticsRoot,'album-select',page,()=>select(input)),
+  create:(input:TmeAlbumCreateClaim)=>withTmePage(o.diagnosticsRoot,'album-create',page,()=>create(input)),
+  reconcile:(input:TmeAlbumCreateClaim)=>withTmePage(o.diagnosticsRoot,'album-reconcile',page,()=>reconcile(input)),
+ };
 }

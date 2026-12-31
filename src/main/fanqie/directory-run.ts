@@ -17,6 +17,7 @@ import {
   isFanqieDownloadActive, isFanqieDownloadItemSettled, isFanqieRecycledRejection,
   type FanqieDirectoryPreferences, type FanqieDownloadBatch, type FanqieDownloadBatchItem,
   type FanqieDownloadPreview, type FanqieDownloadSong, type FanqieSignatureStage,
+  type ContractSmsSnapshot,
 } from "../../shared/fanqie-downloads";
 import { isOfficialSignInRoute, scopedDirectory } from "../browser-accounts";
 import { navigatePlatformPage } from "../browser-navigation";
@@ -26,7 +27,8 @@ import { authorizeFanqieRecords } from "./authorize-records";
 import { FanqieCatalogSession, fanqieCatalogError } from "./catalog-session";
 import { fanqieHomeUrl, fanqiePublishWorksUrl, fanqieUploadFormUrl as formUrl, openFanqieDirectoryWindow } from "./directory-page";
 import { executeFanqieDirectoryForm, type FanqieDirectorySong } from "./directory-form";
-import { fanqieContractUrl, isFanqieAuthorizationPage, readFanqieSigningPage, type FanqieExistingSigningPage } from "./directory-signature";
+import { fanqieContractUrl, isFanqieAuthorizationPage, readFanqieSigningPage, verificationErrors, isVerificationError, type FanqieExistingSigningPage } from "./directory-signature";
+import { ContractSigningMachine, signingFailureIssues } from "./contract-signing";
 import { FanqieDirectoryTrace, type FanqieDirectoryTracePort } from "./directory-trace";
 import { prepareFanqieWorkMaterials } from "./materials";
 import { recycleFanqieFile } from "./recycle-file";
@@ -81,6 +83,7 @@ type Options = {
   executeDirectoryForm?:typeof executeFanqieDirectoryForm; authorize?:typeof authorizeFanqieRecords;
   trashDownload?:(file:string)=>Promise<void>; openDiagnostics?:(folder:string)=>Promise<void>;
   autoResume?:(scope:SignatureScope,generation:number)=>Promise<boolean>;
+  readContractSms?:()=>ContractSmsSnapshot|undefined;
   plan?:FanqieDirectoryPlan&{check:()=>Promise<void>};
 };
 type DirectoryAudioReservation={accountKey:string;audioSha256:string;batchId:string;itemId:string;token:string;owned:boolean};
@@ -226,7 +229,8 @@ export class FanqieDirectoryRun {
   }
   private scanLog(id:string) {
     this.latestScanId=id;
-    return new FanqieDirectoryTrace(this.runFolder(id),(label,error)=>this.options.session.mark(label,error)).round(0);
+    return new FanqieDirectoryTrace(this.runFolder(id),(label,error)=>this.options.session.mark(label,error),
+      {root:this.options.root,runId:id}).round(0);
   }
   private async recordScanStages(trace:FanqieDirectoryTracePort,diagnostics?:FanqieDownloadScanDiagnostics) {
     for(const stage of diagnostics?.stages??[]){
@@ -1665,7 +1669,21 @@ export class FanqieDirectoryRun {
     let verifiedPopup:{page:Page;url:string}|undefined;
     let observed=this.hasSignatureEvidence(journal,active),busy=false,stopped=false,nextCheck=0,nextPlanCheck=0,sawGeneration=false;
     if(observed&&journal.requireSecurityVerification)this.markArchiveObserved(journal,active.trackIds);
-    const verifiedStage=journal.prepareContracts&&active.signContract===false?"verify_generated_contract":"complete_signing";
+    const verifiedStage:FanqieSignatureStage=journal.prepareContracts&&active.signContract===false?"verify_generated_contract":"complete_signing";
+    const followSigning=verifiedStage==="complete_signing";
+    let signingOwner:Page|undefined;
+    let documentSeen=false;
+    let autoMachine:ContractSigningMachine|undefined;
+    let autoPopup:Page|undefined;
+    // "是，签署后继续" lets the machine complete identity codes, signature and
+    // the post-signature check. "否，合同生成后继续" never enters this path.
+    // The renderer only forwards SMS while the signing UI is mounted and opted into
+    // this batch; until the first snapshot arrives (and in headless/tests without
+    // the bridge) the legacy observation/pause flow remains in charge.
+    const autoSignActive=()=>{
+      if(!followSigning||active.signContract===false||!this.options.readContractSms)return false;
+      try{return this.options.readContractSms()!==undefined;}catch{return false;}
+    };
     const watchSigningDocument=(popup:Page,url:string)=>{
       if(signingTraces.get(popup)?.url===url)return;
       signingTraces.get(popup)?.detach();
@@ -1685,6 +1703,8 @@ export class FanqieDirectoryRun {
     };
     const stop=()=>{
       stopped=true;clearInterval(timer);page.off("popup",onPopup);stopTrace();
+      autoMachine?.stop();
+      autoMachine=undefined;
       for(const {detach} of signingTraces.values())detach();
       signingTraces.clear();
       if(this.signatureWatch===watch)this.signatureWatch=undefined;
@@ -1707,13 +1727,13 @@ export class FanqieDirectoryRun {
       watch.issue=code;
       await trace.trace(step,"error",source,undefined,Error(code));
     };
-    const pause=async (step:string,code:string)=>{
+    const pause=async (step:string,code:string,source=page)=>{
       const current=this.read();
       if(current?.id===journal.id&&current.active?.number===active.number&&current.state==="awaiting_signature"){
         current.issue=code;
         this.save(current);
       }
-      await error(step,code);
+      await error(step,code,source);
       stop();
     };
     const tick=async()=>{
@@ -1734,7 +1754,7 @@ export class FanqieDirectoryRun {
           const candidates=await Promise.all([...popups].map(async ([popup,{owned,openedAt}])=>{
             if(!await owned||popup.isClosed())return {popup,url:"",stage:undefined,loading:false};
             const url=popup.url();
-            const stage=await readFanqieSigningPage(popup);
+            const stage=await readFanqieSigningPage(popup,followSigning&&(!signingOwner||signingOwner===popup));
             if(stage&&url===popup.url()&&!popup.isClosed())watchSigningDocument(popup,url);
             return {popup,url,stage:popup.url()===url?stage:undefined,loading:Date.now()-openedAt<signingPopupLoadGraceMs};
           }));
@@ -1771,6 +1791,7 @@ export class FanqieDirectoryRun {
           if(!generating){
             const candidates=await inspectPopups();
             const signing=candidates.filter(candidate=>candidate.stage==="security_verification"||
+              isVerificationError(candidate.stage)||
               !journal.requireSecurityVerification&&candidate.stage==="signing");
             const candidate=signing.length===1?signing[0]:undefined;
             const openPages=page.context().pages();
@@ -1779,6 +1800,11 @@ export class FanqieDirectoryRun {
               this.options.guard(generation);
               if(stopped)return;
               const evidence=this.signatureFile(journal,active);
+              if(isVerificationError(candidate.stage)&&!autoSignActive()){
+                await pause("contract:verification-window",verificationErrors[candidate.stage],candidate.popup);
+                return;
+              }
+              signingOwner=candidate.popup;
               if(!this.hasSignatureEvidence(journal,active))
                 fs.writeFileSync(evidence,JSON.stringify({...binding,stage:candidate.stage,observedAt:new Date().toISOString()}),{flag:"wx"});
               if(candidate.stage==="security_verification")this.markArchiveObserved(journal,active.trackIds);
@@ -1805,12 +1831,50 @@ export class FanqieDirectoryRun {
         }
         else if(popups.size){
           const candidates=await inspectPopups();
-          const current=candidates.find(candidate=>(candidate.stage==="signing"||candidate.stage==="security_verification")&&
-            (!verifiedPopup||candidate.popup===verifiedPopup.page));
+          const owner=followSigning?signingOwner:verifiedPopup?.page;
+          const matching=candidates.filter(candidate=>(!owner||candidate.popup===owner) &&
+            (candidate.stage==="signing"||candidate.stage==="security_verification"||
+              followSigning&&owner&&(candidate.stage==="receipt_pending"||isVerificationError(candidate.stage))));
+          const current=matching.length===1?matching[0]:undefined;
           if(current&&!stopped){
+            signingOwner=current.popup;
+            if(followSigning){
+              const stage=current.stage;
+              if(isVerificationError(stage)&&!autoSignActive()){
+                await pause("contract:verification-window",verificationErrors[stage],current.popup);
+                return;
+              }
+              if(stage==="signing"){
+                documentSeen=true;
+                watch.stage="review_document";
+              }else if(stage==="security_verification"){
+                watch.stage=documentSeen?"confirm_signature":"complete_signing";
+              }else if(stage==="receipt_pending"&&watch.stage!=="checking_receipt"){
+                watch.stage="checking_receipt";
+                nextCheck=0;
+              }
+            }
             verifiedPopup={page:current.popup,url:current.url};
             this.workPages.set(current.popup,{id:journal.id,url:current.url,signing:true});
           }
+        }
+        const drivePage=verifiedPopup?.page??(autoPopup&&!autoPopup.isClosed()?autoPopup:undefined);
+        if(autoSignActive()&&observed&&drivePage&&!stopped){
+          if(!autoMachine||autoPopup!==drivePage){
+            autoMachine?.stop();
+            autoPopup=drivePage;
+            autoMachine=new ContractSigningMachine(drivePage,this.options.readContractSms!);
+          }
+          const machineState=await autoMachine.advance();
+          if(machineState.failure){
+            await pause("contract:auto-sign",signingFailureIssues[machineState.failure],drivePage);
+            return;
+          }
+          watch.stage=machineState.phase==="first_code"?"complete_signing"
+            :machineState.phase==="sign_document"?"review_document"
+            :machineState.phase==="second_code"?"confirm_signature"
+            :"checking_receipt";
+          if(machineState.phase==="done")nextCheck=0;
         }
         if(observed&&this.options.autoResume&&Date.now()>=nextCheck){
           nextCheck=Date.now()+12_000;

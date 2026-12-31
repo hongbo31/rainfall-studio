@@ -2,14 +2,16 @@ import type { DoubaoLyricOptions, DoubaoLyricRun } from "../shared/doubao-lyrics
 import type { DoubaoChat } from "./doubao-browser";
 import { markBrowserStage, recordBrowserStep, withBrowserStepLog } from "./browser-step-log";
 
-type Ticket = { requestId: string; accountId: string; mode: DoubaoLyricOptions["mode"] };
+type Ticket = { owner?: DoubaoLyricRun["owner"]; requestId: string; accountId: string; mode: DoubaoLyricOptions["mode"] };
 type Turn = { prompt: string; turnId: string };
 type Dependencies = {
   stepLogRoot?: string;
   available(): boolean; generation(): number;
   rpc(method: string, input?: unknown): Promise<{ ok: boolean; value?: any; error?: { code: string } }>;
   beforeSubmit?: (requestId: string) => Promise<void>;
-  withChat(accountId: string, mode: Ticket["mode"], signal: AbortSignal, run: (chat: DoubaoChat) => Promise<void>): Promise<void>;
+  withChat(accountId: string, mode: Ticket["mode"], signal: AbortSignal,
+    run: (chat: DoubaoChat, reportFailure?: (reason: string) => Promise<void>) => Promise<void>, requestId: string,
+    owner?: Ticket["owner"]): Promise<void>;
 };
 export class DoubaoLyricRunner {
   private readonly active = new Map<string, { ticket: Ticket; cancel: AbortController }>();
@@ -70,7 +72,7 @@ export class DoubaoLyricRunner {
     const { requestId } = ticket;
     try {
       markBrowserStage("doubao-chat-open");
-      await this.deps.withChat(ticket.accountId, ticket.mode, signal, async chat => {
+      await this.deps.withChat(ticket.accountId, ticket.mode, signal, async (chat, reportFailure) => {
         while (current()) {
           markBrowserStage("doubao-next-turn");
           const turn = await this.call<Turn | null>("next", { requestId });
@@ -83,9 +85,10 @@ export class DoubaoLyricRunner {
           const job = await this.call<DoubaoLyricRun>("answer", { requestId, turnId, reply });
           markBrowserStage("doubao-record-answer");
           turnId = undefined;
+          if (job.state === "failed") await reportFailure?.(job.reason ?? "DOUBAO_REPLY_INVALID");
           if (job.state !== "running" && job.state !== "queued") { settled = true; return; }
         }
-      });
+      }, requestId, ticket.owner);
     } catch (error) {
       if (!current()) return;
       const code = error instanceof Error ? error.message : "";

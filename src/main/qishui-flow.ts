@@ -7,6 +7,12 @@ import {scopedDirectory} from './browser-accounts';
 import {openBackgroundOfficialPage} from './background-page';
 import {qishuiFullSongReleaseName,waitForQishuiReleaseAction} from './qishui-song-detail-action';
 import type {AutomationBrowserMode} from '../shared/automation-browser';
+import {captureAutomationFailure} from './automation-diagnostics';
+
+const catalogFailures=new WeakSet<Error>();
+export function isQishuiCatalogFailure(error:unknown) {
+ return error instanceof Error && catalogFailures.has(error);
+}
 
 type Guard=()=>void|Promise<void>;
 type Job={accountId:string;workId:string;planRunId?:string;fingerprint:string;stage:QishuiJobStage;step:string;updatedAt:string;title:string;mode?:string};
@@ -50,22 +56,31 @@ export class QishuiFlow{
   if(this.busy.has(accountId))throw Error('QISHUI_BUSY');this.busy.add(accountId);
   try{return await run();}finally{this.busy.delete(accountId);}
  }
+ private async checkCatalog(page:Page,title:string,mode:AutomationBrowserMode,runId?:string){
+  // The catalog is a separate read-only tab. Capture its failure before closing it, never the unfinished form.
+  const catalog=await (mode==='background'?openBackgroundOfficialPage(page):page.context().newPage());
+  try{
+   await catalog.goto(qishuiOrigin+'/console/songs',{waitUntil:'domcontentloaded'});
+   await catalog.getByRole('heading',{name:'我的歌曲',exact:true}).waitFor({timeout:20_000});
+   if(await catalog.getByRole('link').filter({hasText:title}).count())throw Error('QISHUI_POSSIBLE_DUPLICATE');
+   const next=catalog.getByRole('button',{name:'Next',exact:true});
+   if(await next.count()&&await next.isEnabled())throw Error('QISHUI_CATALOG_REVIEW_REQUIRED');
+   await catalog.close();
+  }catch(error){
+   await captureAutomationFailure(this.root,'qishui','catalog',catalog,
+    error instanceof Error && /^QISHUI_[A-Z0-9_]+$/u.test(error.message) ? error.message : undefined,runId,error,undefined,'layout').catch(()=>undefined);
+   if(error instanceof Error)catalogFailures.add(error);
+   await catalog.close().catch(()=>{});
+   throw error;
+  }
+ }
  async fill(page:Page,input:QishuiFillInput,source:QishuiWorkSource,guard:Guard,mode:AutomationBrowserMode='visible'){
   return this.lock(input.accountId,async()=>{
    await this.assertPage(page,guard);
    const old=this.status(input.accountId,input.workId);
    if(old){if(old.fingerprint!==source.fingerprint)throw Error('QISHUI_MATERIAL_CHANGED');throw Error('QISHUI_EXISTING_JOB_REVIEW_REQUIRED');}
    verifyQishuiFile(source.audio);verifyQishuiFile(source.cover);
-   // A fresh, read-only catalog tab avoids destroying an unfinished form.
-   const catalog=await (mode==='background'?openBackgroundOfficialPage(page):page.context().newPage());
-   try{
-    await catalog.goto(qishuiOrigin+'/console/songs',{waitUntil:'domcontentloaded'});
-    await catalog.getByRole('heading',{name:'我的歌曲',exact:true}).waitFor({timeout:20000});
-    if(await catalog.getByRole('link').filter({hasText:source.title}).count())throw Error('QISHUI_POSSIBLE_DUPLICATE');
-    // Never claim pagination was checked if more pages remain.
-    const next=catalog.getByRole('button',{name:'Next',exact:true});
-    if(await next.count()&&await next.isEnabled())throw Error('QISHUI_CATALOG_REVIEW_REQUIRED');
-   }finally{await catalog.close();}
+   await this.checkCatalog(page,source.title,mode,input.planRunId);
    await this.assertPage(page,guard);
    if(new URL(page.url()).pathname==='/console/publish'){
     const release=page.getByRole('button',{name:qishuiFullSongReleaseName}).filter({visible:true});
@@ -144,15 +159,7 @@ export class QishuiFlow{
    const performer=await fieldGroup(page,'表演者*','combobox');
    if(await performer.getByRole('button',{name:input.performer+' close',exact:true}).count()!==1)
     throw Error('QISHUI_PERFORMER_MISMATCH');
-   // The agent link already supplies the audio. The catalog check is read-only.
-   const catalog=await (mode==='background'?openBackgroundOfficialPage(page):page.context().newPage());
-   try{
-    await catalog.goto(qishuiOrigin+'/console/songs',{waitUntil:'domcontentloaded'});
-    await catalog.getByRole('heading',{name:'我的歌曲',exact:true}).waitFor({timeout:20_000});
-    if(await catalog.getByRole('link').filter({hasText:title}).count())throw Error('QISHUI_POSSIBLE_DUPLICATE');
-    const next=catalog.getByRole('button',{name:'Next',exact:true});
-    if(await next.count()&&await next.isEnabled())throw Error('QISHUI_CATALOG_REVIEW_REQUIRED');
-   }finally{await catalog.close();}
+   await this.checkCatalog(page,title,mode,input.planRunId);
    await this.assertPage(page,guard);
    let job:Job={accountId:input.accountId,workId:input.workId,planRunId:input.planRunId,title,
     fingerprint:createHash('sha256').update(input.publishUrl+'\n'+title).digest('hex'),

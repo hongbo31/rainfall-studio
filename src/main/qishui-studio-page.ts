@@ -13,7 +13,7 @@ import { recordBrowserStep, traceBrowserOperation } from "./browser-step-log";
 import { clickQishuiSongDetailAction, dismissBookmarkReminder, qishuiFullSongReleaseName, qishuiSongDetailEditor,
   qishuiDetailRetryDelayMs, retryQishuiDetailAction, waitForQishuiReleaseAction } from "./qishui-song-detail-action";
 import { canRecoverQishuiSplitBeforeSubmit, confirmQishuiEditorSwitch, findQishuiSourceWaveform, hasNewQishuiExportFailure, qishuiCandidateEditorLoadTimeout,
-  readQishuiEditorProjectUrl, qishuiEditorExportFailureDialog, qishuiEditorExportProgress,
+  readQishuiEditorProjectUrl, currentQishuiExportProject, ensureQishuiSplitAudioReady, qishuiEditorExportFailureDialog, qishuiEditorExportProgress,
   qishuiEditorExportResult, qishuiEditorReplyIds, qishuiEmptyEditorHint,
   qishuiEditorTrackVolumes, sameQishuiAiSongTitle, saveQishuiEditorExportDownload, splitQishuiAiSongTwoTracks, waitForQishuiEditorExportReady,
   waitForQishuiEditorPublishButton } from "./qishui-ai-song-page";
@@ -1163,7 +1163,7 @@ async function confirmClassicCandidateEditor(page: Page, candidateTitle: string,
   }
 }
 export async function exportQishuiCandidate(page: Page, candidate: { id: string; title: string }, title: string,
-  input: QishuiStudioInput, guard: Guard, reportStep?: (step: string) => void, transferGuard?: Guard):
+  input: QishuiStudioInput, guard: Guard, reportStep?: (step: string) => void | Promise<void>, transferGuard?: Guard):
   Promise<{ file: string; lyrics: string; projectUrl?: never } | { projectUrl: string; file?: never }> {
   await selectQishuiClassicEditorCandidate(page, candidate, guard);
   let lyrics = input.lyrics.trim();
@@ -1239,18 +1239,22 @@ export async function exportQishuiCandidate(page: Page, candidate: { id: string;
   reportStep?.("export-filling-settings");
   await configureQishuiExportDialog(exportDialog, { title, exportMode: input.exportMode,
     masteringStyle: input.masteringStyle }, "classic", guard);
+  await ensureQishuiSplitAudioReady(page, guard);
   const { dialog, confirmExport } = exportDialog;
   reportStep?.("export-confirming");
   const beforeExport = await qishuiEditorReplyIds(page);
   const progress = qishuiEditorExportProgress(page);
   const result = qishuiEditorExportResult(page);
   const failure = qishuiEditorExportFailureDialog(page);
+  const projectId = await currentQishuiExportProject(page);
   const submittedAt = await clickQishuiExportWithReceipt(page, dialog, confirmExport, guard,
     async () => await progress.count() > 0 || await result.count() > 0 || await failure.count() > 0 ||
       await hasNewQishuiExportFailure(page, beforeExport));
   reportStep?.("export-waiting-result");
   await waitForQishuiEditorExportReady(page, title, guard,
-    { submittedAt, beforeExport, onRetry: count => reportStep?.(`export-retrying-${count}`),
+    { submittedAt, beforeExport, recovery: { projectId, mode: "classic",
+        settings: { title, exportMode: input.exportMode, masteringStyle: input.masteringStyle } },
+      onRetry: count => reportStep?.(`export-retrying-${count}`),
       onProgress: () => reportStep?.("export-in-progress") });
   if (input.publication.platform === "qishui") {
     reportStep?.("export-reading-project-link");

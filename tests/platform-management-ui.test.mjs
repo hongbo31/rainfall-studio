@@ -361,6 +361,9 @@ test("platform cards open their configured pages and execute through the matchin
           title: "目录歌曲乙", singer: "歌手乙", state: "uploaded", workId: "987654321012345678", officialStatus: "待授权" }] };
       return ok(secondDirectoryBatch);
     }
+    // SMS snapshot pushes are background telemetry from the auto-sign hook, not
+    // account connection checks; the panel may emit them while a batch awaits.
+    if (method === "contractSms") return ok({ accepted: true });
     checkedAccounts.push({ method, input });
     if (method === "configuration") return ok({ configurationHash });
     if (method === "open") return ok({ connected: true, report: null });

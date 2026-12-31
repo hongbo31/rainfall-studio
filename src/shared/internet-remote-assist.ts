@@ -92,7 +92,7 @@ export function remoteSmsCsv(records: readonly Pick<RemoteSmsRecord, "deviceName
   return `\uFEFF${[header, ...rows].join("\r\n")}`;
 }
 
-export type InternetRemoteAction = "inspectText" | "status" | "download" | "copySms" | keyof typeof internetRemoteInputs;
+export type InternetRemoteAction = "inspectText" | "status" | "download" | "copySms" | "contractSms" | keyof typeof internetRemoteInputs;
 export type InternetRemoteDevice = { id: string; number?: number; name: string; online: boolean; smsStatus?: string | null };
 
 export type PageLine = { left: number; top: number; width: number; height: number; text: string };

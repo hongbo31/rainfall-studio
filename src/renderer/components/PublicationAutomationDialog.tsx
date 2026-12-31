@@ -4,6 +4,7 @@ import type { PlatformTarget, PublicationPreview } from "../../shared/platform-c
 import { publicationWorkflowHandler, type WorkflowNodeDefinition } from "../../shared/platform-directory";
 import type { WorkVersion } from "../../shared/work-versions";
 import { useStudio } from "../context";
+import FanqieContracts from "./FanqieContracts";
 import FanqieDownloadUpload from "./FanqieDownloadUpload";
 import type { LocalArtist } from "./LocalArtistCreator";
 import MiguAutomation from "./MiguAutomation";
@@ -38,6 +39,7 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
 }) {
   const { data, runtime, go } = useStudio();
   const [accountId, setAccountId] = useState(() => defaultAccountId ?? (accounts.length === 1 ? accounts[0].id : ""));
+  const [contracts, setContracts] = useState(false);
   const [uploading, setUploading] = useState(false);
   const account = accounts.find(row => row.id === accountId);
   const accountArtists: LocalArtist[] = account && platform === "fanqie"
@@ -54,6 +56,10 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
       <option value="">{accounts.length ? "选择账号" : "暂无账号"}</option>
       {accounts.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
     </select></label>
+    {handler === "fanqie" && account && <div className="actions">
+      <button type="button" aria-pressed={!contracts} disabled={uploading} onClick={() => setContracts(false)}>目录上传</button>
+      <button type="button" aria-pressed={contracts} disabled={uploading} onClick={() => setContracts(true)}>授权合同</button>
+    </div>}
     {!account && handler && <p role="status">执行前请选择发布账号。</p>}
     {!accounts.length && <button type="button" onClick={() => go("platform-accounts", platform)}>管理账号</button>}
     {!handler && <p className="muted">{migu ? "请在真实本地库执行咪咕目录发布。"
@@ -66,8 +72,9 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
           onBusy={setUploading} />
         {account && <details className="qishui-existing-publication"><summary>发布已有作品</summary><QishuiPublisher accountId={account.id} /></details>}
       </>
-      : handler === "fanqie" ? account && <FanqieDownloadUpload key={account.id} accountId={account.id}
-        artistCredits={accountArtists.length === 1 ? accountArtists[0].profile : undefined} onBusy={setUploading} />
+      : handler === "fanqie" ? account && (contracts ? <FanqieContracts key={account.id} accountId={account.id} onBusy={setUploading} />
+        : <FanqieDownloadUpload key={account.id} accountId={account.id}
+        artistCredits={accountArtists.length === 1 ? accountArtists[0].profile : undefined} onBusy={setUploading} />)
       : !migu && <PublicationAutomationForm key={`${handler}:${account?.id}`} platform={platform} account={account} kind={handler === "tme" ? "tme" : "preview"} />}
   </PlatformAutomationPanel>;
 }

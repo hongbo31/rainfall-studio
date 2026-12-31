@@ -54,10 +54,10 @@ const editorTimeout = 5 * 60_000;
 const editorControlTimeout = 30_000;
 const songDetailTimeout = 60_000;
 const splitTimeout = 10 * 60_000;
+const splitReadyStableMs = 1_200;
 const splitRetryLimit = 3;
 const splitRetryResponseMs = 10_000;
 export const qishuiCandidateEditorLoadTimeout = 90_000;
-const postSplitLoadMs = 10_000;
 
 async function waitUntil(guard: Guard, check: () => Promise<boolean>, timeout: number, error: string) {
   const end = Date.now() + timeout;
@@ -1522,14 +1522,100 @@ export function canRecoverQishuiSplitBeforeSubmit(error: unknown) {
 
 const splitRetryName = /^(?:重试|重试分轨|重试音轨分离)$/u;
 const splitPendingName = /^(?:(?:正在)?音轨分离中|正在分离音轨|(?:音轨)?分轨中|正在生成(?:人声|伴奏))(?:[.…]+)?$/u;
+const splitProgressPattern = /分轨中|音轨分离中|正在(?:音轨分离|分离音轨|分轨|生成人声|生成伴奏)|预计需要\s*\d+\s*分钟/u;
 const hasQishuiSplitResults = async (page: Page, tracks: Locator) => {
   const count = await tracks.count();
   if (count === 3) return true;
   if (count !== 2) return false;
   const headers = page.getByTestId("track-header").filter({ visible: true });
-  return await headers.getByText(/^人声(?:\s*[-－:：]\s*.+)?$/u).count() === 1 &&
-    await headers.getByText(/^伴奏(?:\s*[-－:：]\s*.+)?$/u).count() === 1;
+  return await headers.getByText(/^人声(?:音轨)?(?:\s*[-－:：]\s*.+)?$/u).count() === 1 &&
+    await headers.getByText(/^伴奏(?:音轨)?(?:\s*[-－:：]\s*.+)?$/u).count() === 1;
 };
+
+function qishuiVisibleSplitProgress(page: Page) {
+  return page.getByText(splitProgressPattern).filter({ visible: true });
+}
+
+async function qishuiSplitAudioContentReady(tracks: Locator) {
+  return tracks.evaluateAll(sliders => {
+    if (sliders.length !== 2 && sliders.length !== 3) return false;
+    const visible = (node: Element) => node.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      node.getBoundingClientRect().width > 0 && node.getBoundingClientRect().height > 0;
+    const ids = sliders.map(slider => slider.closest("[data-track-id]")?.getAttribute("data-track-id"));
+    const timelines = [...document.querySelectorAll("[data-tracks-container], #tracks-direct-container")].filter(visible);
+    if (timelines.length > 1) return false;
+    const timeline = timelines[0] ?? document;
+    const lanes = [...timeline.querySelectorAll("[data-track-lane], [data-track-id]")].filter(visible);
+    const rows = ids.some(Boolean)
+      ? ids.map(id => lanes.filter(lane => id && lane.getAttribute("data-track-id") === id &&
+          !sliders.some(slider => lane.contains(slider))))
+      : lanes.filter(lane => lane.hasAttribute("data-track-lane")).map(lane => [lane]);
+    if (rows.length !== sliders.length || rows.some(row => row.length !== 1) ||
+        new Set(rows.map(row => row[0])).size !== rows.length) return false;
+
+    // The editor mounts a blank, full-sized canvas even while aria-busy is false.
+    // Sample a small copy locally. A flat centre line or solid placeholder has no varying peaks.
+    const sample = document.createElement("canvas");
+    sample.width = 192;
+    sample.height = 48;
+    const ctx = sample.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return false;
+    const drawn = (canvas: HTMLCanvasElement) => {
+      if (!canvas.width || !canvas.height || !visible(canvas)) return false;
+      try {
+        ctx.clearRect(0, 0, sample.width, sample.height);
+        ctx.drawImage(canvas, 0, 0, sample.width, sample.height);
+        const { data, width, height } = ctx.getImageData(0, 0, sample.width, sample.height);
+        let peaks = 0;
+        let shortest = height;
+        let tallest = 0;
+        for (let x = 0; x < width; x++) {
+          const base = x * 4;
+          let ink = 0;
+          for (let y = 1; y < height; y++) {
+            const offset = base + y * width * 4;
+            if (Math.abs(data[offset + 3] - data[base + 3]) > 4 ||
+                (data[offset + 3] > 4 && (Math.abs(data[offset] - data[base]) > 8 ||
+                  Math.abs(data[offset + 1] - data[base + 1]) > 8 || Math.abs(data[offset + 2] - data[base + 2]) > 8))) ink++;
+          }
+          if (ink >= 3) peaks++;
+          shortest = Math.min(shortest, ink);
+          tallest = Math.max(tallest, ink);
+        }
+        return peaks >= 3 && tallest - shortest >= 2;
+      } catch {
+        return false;
+      }
+    };
+    return rows.every(([lane]) => {
+      if (lane.closest('[aria-busy="true"], [data-offscreen="true"]')) return false;
+      const clips = [...lane.querySelectorAll("[data-clip-id]")].filter(clip =>
+        !clip.closest('[data-offscreen="true"]') && visible(clip));
+      if (lane.querySelector("[data-clip-id]") && !clips.length) return false;
+      return (clips.length ? clips : [lane]).every(clip => {
+        if (clip.closest('[aria-busy="true"]') ||
+            [...clip.querySelectorAll('[aria-busy="true"], [role="progressbar"], [class*="skeleton" i], [class*="loading" i]')].some(visible))
+          return false;
+        const waves = clip.querySelectorAll<HTMLCanvasElement>('canvas[class*="waveform" i], canvas[data-testid*="waveform" i]');
+        return [...waves].some(canvas => !canvas.closest('[data-offscreen="true"]') && drawn(canvas));
+      });
+    });
+  });
+}
+
+async function qishuiSplitTracksLoaded(page: Page, tracks: Locator) {
+  if (!await hasQishuiSplitResults(page, tracks)) return false;
+  if (await qishuiVisibleSplitProgress(page).count() > 0) return false;
+  return qishuiSplitAudioContentReady(tracks);
+}
+
+// An editor redraw can clear the audio after the export form has already opened.
+export async function ensureQishuiSplitAudioReady(page: Page, guard: Guard) {
+  const tracks = qishuiEditorTrackVolumes(page);
+  guard();
+  if (await qishuiSplitTracksLoaded(page, tracks)) return;
+  await waitForQishuiSplitTracks(page, tracks, undefined, guard, editorTimeout);
+}
 
 async function qishuiSourceSplitRetry(source: Locator) {
   const buttons = source.getByRole("button", { name: splitRetryName }).filter({ visible: true });
@@ -1540,12 +1626,12 @@ async function waitForQishuiSplitTracks(page: Page, tracks: Locator, source: Loc
   const deadline = Date.now() + timeout;
   let retries = 0;
   let readySince: number | undefined;
-  const splitReady = () => hasQishuiSplitResults(page, tracks);
-  await traceBrowserOperation("wait", "editor-await-two-tracks", "three-track-volume-sliders", timeout,
+  const splitReady = () => qishuiSplitTracksLoaded(page, tracks);
+  await traceBrowserOperation("wait", "editor-await-two-tracks", "loaded-vocal-accompaniment-tracks", timeout,
     () => waitUntil(guard, async () => {
       if (await splitReady()) {
         readySince ??= performance.now();
-        return performance.now() - readySince >= 400;
+        return performance.now() - readySince >= splitReadyStableMs;
       }
       readySince = undefined;
       if (!source || await tracks.count() !== 1 || await source.count() !== 1 || await visibleQishuiSplitModal(page)) return false;
@@ -1573,12 +1659,58 @@ async function waitForQishuiSplitTracks(page: Page, tracks: Locator, source: Loc
     }, timeout, "QISHUI_AI_SPLIT_RESULT_UNCONFIRMED"));
 }
 
-export function splitQishuiAiSongTwoTracks(page: Page, guard: Guard, timeout = splitTimeout) {
+const qishuiSplitMenuPattern = /^(?:音轨分离|音轨拆分|分离音轨)(?:\s*(?:✦\s*)?AI)?$/iu;
+const qishuiTwoTrackAccessiblePattern = /^(?:两轨|2\s*轨|双轨)\s+人声\s*[+＋、]\s*伴奏$/u;
+const qishuiTwoTrackTextPattern =
+  /^(?:两轨|2\s*轨|双轨)(?:\s*[（(]?\s*人声\s*[+＋、]\s*伴奏\s*[）)]?)?$/u;
+
+// The conversation keeps an “音轨分离” badge after each split. The editor also
+// keeps a hidden copy of its submenu mounted while a different popup is open.
+function qishuiSplitMenuControls(page: Page) {
+  const active = page.locator(':not([data-testid="agent-message-list"] *, [data-agent-message-id] *, ' +
+    '[class*="separationTag-"], [aria-hidden="true"], [aria-hidden="true"] *, [inert], [inert] *)');
+  const visible = (locator: Locator) => locator.and(active).filter({ visible: true });
+  const entry = visible(page.locator('[class*="trackSeparation-"]'));
+  const item = visible(page.getByRole("menuitem", { name: qishuiSplitMenuPattern }));
+  const legacy = visible(page.getByText(qishuiSplitMenuPattern));
+  const option = visible(page.getByRole("menuitem", { name: qishuiTwoTrackAccessiblePattern })
+    .or(page.getByRole("button", { name: qishuiTwoTrackAccessiblePattern })));
+  const legacyOption = visible(page.getByText(qishuiTwoTrackTextPattern));
+  return {
+    parent: async () => await entry.count() ? entry : await item.count() ? item : legacy,
+    twoTracks: async () => await option.count() ? option : legacyOption,
+  };
+}
+
+async function splitQishuiAiSongWithLocalRetries(page: Page, guard: Guard) {
+  let lastError: unknown;
+  const clipPointRatios = [0.38, 0.62] as const;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await splitQishuiAiSongTwoTracks(page, guard, undefined, {
+        clipPointRatio: clipPointRatios[attempt] ?? 0.5,
+      });
+      return;
+    } catch (error) {
+      lastError = error;
+      guard();
+      if (attempt === 1 || !canRecoverQishuiSplitBeforeSubmit(error)) throw error;
+      // The context/submenu can stay open across React redraws. Reset only local UI state;
+      // do not navigate back to the conversation and lose the already-open editor.
+      await page.keyboard.press("Escape").catch(() => undefined);
+      await delay(800);
+    }
+  }
+  throw lastError;
+}
+
+export function splitQishuiAiSongTwoTracks(page: Page, guard: Guard, timeout = splitTimeout,
+  options: { clipPointRatio?: number } = {}) {
   const projectUrl = page.url();
   const projectId = qishuiProjectIdFromUrl(projectUrl);
   return observeQishuiTrackRequests(page, "editor-split", async () => {
     try {
-      await splitQishuiSourceTrack(page, guard, timeout);
+      await splitQishuiSourceTrack(page, guard, timeout, options.clipPointRatio);
     } catch (error) {
       guard();
       if (!projectId || qishuiProjectIdFromUrl(page.url()) !== projectId || !(error instanceof Error) ||
@@ -1588,13 +1720,15 @@ export function splitQishuiAiSongTwoTracks(page: Page, guard: Guard, timeout = s
       await traceBrowserOperation("wait", "editor-reconcile-split-result", "original-music-project", reconciliationTimeout, async () => {
         await navigatePlatformPage(page, projectUrl, editorControlTimeout, { platform: "ACCOUNT", origin: qishuiOrigin, guard });
         const tracks = qishuiEditorTrackVolumes(page);
-        let stable = false;
+        let readySince: number | undefined;
         await waitUntil(guard, async () => {
           if (qishuiProjectIdFromUrl(page.url()) !== projectId) return false;
-          const ready = await hasQishuiSplitResults(page, tracks);
-          const settled = ready && stable;
-          stable = ready;
-          return settled;
+          if (await qishuiSplitTracksLoaded(page, tracks)) {
+            readySince ??= performance.now();
+            return performance.now() - readySince >= splitReadyStableMs;
+          }
+          readySince = undefined;
+          return false;
         }, reconciliationTimeout, error.message);
       }).catch(() => {
         guard();
@@ -1604,7 +1738,7 @@ export function splitQishuiAiSongTwoTracks(page: Page, guard: Guard, timeout = s
   });
 }
 
-async function splitQishuiSourceTrack(page: Page, guard: Guard, timeout: number) {
+async function splitQishuiSourceTrack(page: Page, guard: Guard, timeout: number, clipPointRatio = 0.5) {
   const tracks = qishuiEditorTrackVolumes(page);
   let originalCount = 0;
   await traceBrowserOperation("wait", "editor-wait-source-track", "track-volume-slider", editorControlTimeout,
@@ -1619,7 +1753,11 @@ async function splitQishuiSourceTrack(page: Page, guard: Guard, timeout: number)
         throw Error("QISHUI_AI_SOURCE_TRACK_UNAVAILABLE", { cause: error });
       throw error;
     }));
-  if (await hasQishuiSplitResults(page, tracks)) return;
+  if (await hasQishuiSplitResults(page, tracks)) {
+    // Always pass the loading/stability gate; headers and sliders can mount before audio.
+    await waitForQishuiSplitTracks(page, tracks, undefined, guard, timeout);
+    return;
+  }
   const sourceAlreadyWorking = async () => {
     const source = (await locateQishuiSourceClip(page, tracks))?.clip;
     if (!source || await source.count() !== 1) return;
@@ -1654,53 +1792,63 @@ async function splitQishuiSourceTrack(page: Page, guard: Guard, timeout: number)
   if (!waveform) throw Error("QISHUI_AI_TRACK_CANVAS_UNAVAILABLE");
   const target = waveform;
   const source = (await locateQishuiSourceClip(page, tracks))?.clip;
-  const separation = page.getByText(/^(?:音轨分离|音轨拆分|分离音轨)(?:\s*(?:✦\s*)?AI)?$/iu).filter({ visible: true });
+  const horizontalRatio = Number.isFinite(clipPointRatio)
+    ? Math.min(0.85, Math.max(0.15, clipPointRatio)) : 0.5;
+  const pointInClip = (box: { width: number; height: number }) => ({
+    x: Math.min(Math.max(4, box.width - 4), Math.max(4, box.width * horizontalRatio)),
+    y: Math.min(Math.max(4, box.height - 4), Math.max(4, box.height / 2)),
+  });
+  const initialBox = await target.boundingBox({ timeout: 1_500 }).catch(() => undefined);
+  const rightClickPosition = initialBox && initialBox.width >= 8 && initialBox.height >= 8
+    ? pointInClip(initialBox) : undefined;
+  const menu = qishuiSplitMenuControls(page);
   guard();
   await traceBrowserOperation("click", "editor-open-track-menu", "track-waveform-canvas", editorTimeout,
-    () => target.click({ button: "right", timeout: 3_000 }).catch(error => {
+    () => target.click({ button: "right", position: rightClickPosition, timeout: 3_000 }).catch(error => {
       guard();
       if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
     }));
-  if (!await separation.count()) {
-    await waitUntil(guard, async () => await separation.count() > 0, 1_200, "QISHUI_AI_SPLIT_MENU_UNAVAILABLE").catch(async error => {
-      guard();
-      if (!(error instanceof Error) || error.message !== "QISHUI_AI_SPLIT_MENU_UNAVAILABLE") throw error;
-      const rect = await target.boundingBox({ timeout: 1_500 });
-      if (!rect || await target.count() !== 1 || await visibleQishuiSplitModal(page)) return;
-      await traceBrowserOperation("click", "editor-open-track-menu-fallback", "track-waveform-canvas", 1_500,
-        () => target.dispatchEvent("contextmenu", { button: 2, bubbles: true, cancelable: true,
-          clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2 }, { timeout: 1_500 }));
-    });
-  }
+  const hasEntry = async () => await (await menu.parent()).count() > 0;
+  await waitUntil(guard, hasEntry, 1_200, "QISHUI_AI_SPLIT_MENU_UNAVAILABLE").catch(async error => {
+    guard();
+    if (!(error instanceof Error) || error.message !== "QISHUI_AI_SPLIT_MENU_UNAVAILABLE") throw error;
+    const rect = await target.boundingBox({ timeout: 1_500 });
+    if (!rect || await target.count() !== 1 || await visibleQishuiSplitModal(page)) return;
+    const point = rightClickPosition ?? pointInClip(rect);
+    await traceBrowserOperation("click", "editor-open-track-menu-fallback", "track-waveform-canvas", 1_500,
+      () => target.dispatchEvent("contextmenu", { button: 2, bubbles: true, cancelable: true,
+        clientX: rect.x + point.x, clientY: rect.y + point.y }, { timeout: 1_500 }));
+  });
   const menuTimeout = editorControlTimeout;
   await traceBrowserOperation("wait", "editor-find-split-menu", "split-tracks-menu", menuTimeout,
-    () => waitUntil(guard, async () => await separation.count() === 1, menuTimeout,
-      "QISHUI_AI_SPLIT_MENU_UNAVAILABLE"));
-  const twoTracks = page.getByText(/^(?:2\s*轨|双轨)(?:\s*[（(]?\s*人声\s*[+＋、]\s*伴奏\s*[）)]?)?$/u).filter({ visible: true });
+    () => waitUntil(guard, hasEntry, menuTimeout, "QISHUI_AI_SPLIT_MENU_UNAVAILABLE"));
+  const splitParent = await menu.parent();
   guard();
   await traceBrowserOperation("wait", "editor-open-split-options", "split-tracks-menu", menuTimeout,
-    () => separation.hover({ timeout: 2_000 }).catch(error => {
+    () => splitParent.hover({ timeout: 2_000 }).catch(error => {
       guard();
       if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
     }));
   // Give the hover submenu time to appear before trying the click-only menu.
-  const hoverDeadline = Date.now() + 3_000;
-  while (Date.now() < hoverDeadline && await twoTracks.count() === 0) {
+  const hasOption = async () => await (await menu.twoTracks()).count() > 0;
+  await waitUntil(guard, hasOption, 3_000, "QISHUI_AI_SPLIT_TWO_TRACKS_UNAVAILABLE").catch(async error => {
     guard();
-    await delay(300);
-  }
-  if (await twoTracks.count() === 0) {
-    guard();
+    if (!(error instanceof Error) || error.message !== "QISHUI_AI_SPLIT_TWO_TRACKS_UNAVAILABLE") throw error;
     await traceBrowserOperation("click", "editor-open-split-options-click", "split-tracks-menu", menuTimeout,
       async () => {
-        if (await visibleQishuiSplitModal(page) || await separation.count() !== 1 || !await separation.isEnabled())
+        const entry = await menu.parent();
+        if (await visibleQishuiSplitModal(page) || await entry.count() !== 1 || !await entry.isEnabled())
           throw Error("QISHUI_AI_SPLIT_TWO_TRACKS_UNAVAILABLE");
-        await separation.dispatchEvent("click", { bubbles: true, cancelable: true }, { timeout: 2_000 });
+        await entry.dispatchEvent("click", { bubbles: true, cancelable: true }, { timeout: 2_000 });
       });
-  }
+  });
   await traceBrowserOperation("wait", "editor-confirm-split-submenu", "two-track-option", menuTimeout,
-    () => waitUntil(guard, async () => await twoTracks.count() === 1 && await twoTracks.isEnabled(), menuTimeout,
+    () => waitUntil(guard, async () => {
+      const twoTracks = await menu.twoTracks();
+      return await twoTracks.count() === 1 && await twoTracks.isEnabled();
+    }, menuTimeout,
       "QISHUI_AI_SPLIT_TWO_TRACKS_UNAVAILABLE"));
+  const twoTracks = await menu.twoTracks();
   guard();
   if (await visibleQishuiSplitModal(page) || await tracks.count() !== 1 || !await target.count() ||
       await twoTracks.count() !== 1 || !await twoTracks.isEnabled()) throw Error("QISHUI_AI_SPLIT_TWO_TRACKS_UNAVAILABLE");
@@ -1720,30 +1868,22 @@ function visibleQishuiSplitModal(page: Page) {
 }
 
 export async function waitForQishuiEditorPublishButton(page: Page, guard: Guard, code: string) {
-  // The split controls can appear before the generated audio finishes loading.
-  await traceBrowserOperation("wait", "editor-wait-split-audio-load", "split-track-audio", postSplitLoadMs, async () => {
-    const readyAt = performance.now() + postSplitLoadMs;
-    let remaining = postSplitLoadMs;
-    while (remaining > 0) {
-      guard();
-      await delay(Math.min(remaining, 400));
-      remaining = readyAt - performance.now();
-    }
-    guard();
-  });
+  const tracks = qishuiEditorTrackVolumes(page);
   const exportButton = page.locator('button[data-audio-control-bar-button-type="export"]').filter({ visible: true });
   const legacy = page.getByRole("button", { name: "发布", exact: true }).filter({ visible: true });
   let readyButton: Locator | undefined;
-  await traceBrowserOperation("wait", "editor-wait-publish-button", "export-button", editorTimeout,
+  let readySince = 0;
+  await traceBrowserOperation("wait", "editor-wait-publish-button", "loaded-tracks-and-export-button", editorTimeout,
     () => waitUntil(guard, async () => {
       const button = await exportButton.count() ? exportButton : legacy;
-      if (await button.count() !== 1 || !await button.isEnabled()) {
+      const tracksLoaded = await qishuiSplitTracksLoaded(page, tracks).catch(() => false);
+      if (!tracksLoaded || await button.count() !== 1 || !await button.isEnabled()) {
         readyButton = undefined;
         return false;
       }
-      const stable = readyButton === button;
+      if (readyButton !== button) readySince = performance.now();
       readyButton = button;
-      return stable;
+      return performance.now() - readySince >= splitReadyStableMs;
     }, editorTimeout, code));
   if (!readyButton) throw Error(code);
   return readyButton;
@@ -1754,6 +1894,8 @@ export type QishuiAiSongExportSettings = {
   exportMode: "mixing-mastering" | "ai-mastering";
   masteringStyle: "standard" | "powerful" | "warm";
   destination: "download" | "qishui";
+  conversationUrl?: string;
+  originalTitles?: SavedSongPair;
 };
 export type QishuiAiSongExport = { file: string; lyrics: string; projectUrl?: never } |
   { projectUrl: string; file?: never; lyrics?: never };
@@ -1793,7 +1935,8 @@ async function activateQishuiExportRetry(retry: Locator) {
 function observeQishuiExportRetry(dialog: Locator, timeout: number) {
   return dialog.evaluateHandle(dialog => {
     const stageAttribute = "data-export-stage";
-    const stage = dialog.querySelector('[data-export-stage="failure"]');
+    const stage = dialog.matches('[data-export-stage="failure"]') ? dialog :
+      dialog.querySelector('[data-export-stage="failure"]');
     if (!stage) return null;
     let changed = false;
     // One render can return to failure before the next Playwright poll.
@@ -1827,11 +1970,13 @@ export function qishuiEditorExportFailureDialog(page: Page) {
     .or(page.getByText(/^(?:导出失败(?:\s*[，,]\s*请重试[。.]?)?|导出过程已中断(?:[，,。].*)?)$/u).filter({ visible: true }));
   const exportWithRetry = dialogs.filter({ has: page.getByText("导出", { exact: true }).filter({ visible: true }) })
     .filter({ has: qishuiExportRetryButton(page) });
-  return dialogs.filter({ has: failureState }).or(exportWithRetry);
+  return dialogs.and(page.locator('[data-export-stage="failure"]')).or(dialogs.filter({ has: failureState })).or(exportWithRetry);
 }
 
 export function qishuiEditorExportProgress(page: Page) {
-  return page.getByRole("dialog").getByText(/^(?:正在)?为你导出中(?:$|[\s，,])/u).filter({ visible: true });
+  return page.getByRole("dialog").getByText(/^(?:正在)?为你导出中(?:$|[\s，,。.…])/u)
+    .or(page.locator('[role="dialog"] [data-export-stage="progress"], [role="dialog"][data-export-stage="progress"]'))
+    .filter({ visible: true });
 }
 
 const exportFailureText = /导出失败\s*[，,]\s*请重试|导出过程已中断/u;
@@ -1853,9 +1998,90 @@ function cssAttribute(value: string) {
   return `"${value.replace(/[\\"\n\r\f]/gu, char => `\\${char.codePointAt(0)!.toString(16)} `)}"`;
 }
 
+function selectedProjectTabs(page: Page) {
+  return page.locator('[data-testid="studio-workspace-tabs"] [data-tab-key^="project:"]' +
+    ':is([aria-selected="true"], [class*="tabActive-"])').filter({ visible: true });
+}
+
+export async function currentQishuiExportProject(page: Page) {
+  const fromUrl = qishuiProjectIdFromUrl(page.url());
+  const keys = await selectedProjectTabs(page).evaluateAll(tabs => tabs.map(tab => tab.getAttribute("data-tab-key")));
+  if (!keys.length) return fromUrl;
+  if (keys.length !== 1) throw Error("QISHUI_EXPORT_RECOVERY_UNVERIFIED");
+  const match = /^project:([^:]+):([^:]+)$/u.exec(keys[0] ?? "");
+  if (!match) return;
+  const [, session, id] = match;
+  const urlSession = new URL(page.url()).searchParams.get("session_id");
+  if ((urlSession && session !== urlSession) || (fromUrl && id !== fromUrl)) throw Error("QISHUI_EXPORT_RECOVERY_UNVERIFIED");
+  return id;
+}
+
+type ExportWaitOptions = {
+  submittedAt?: number;
+  beforeExport?: ReadonlySet<string | null>;
+  onProgress?: () => void | Promise<void>;
+  timeoutMs?: number;
+  retryResponseTimeoutMs?: number;
+  onRetry?: (count: number) => void;
+  recovery?: {
+    projectId: string | undefined;
+    settings: Pick<QishuiAiSongExportSettings, "title" | "exportMode" | "masteringStyle">;
+    mode: "ai" | "classic";
+  };
+};
+
+async function reopenFailedExport(page: Page, guard: Guard, recovery: NonNullable<ExportWaitOptions["recovery"]>) {
+  const { projectId, settings, mode } = recovery;
+  const failure = qishuiEditorExportFailureDialog(page);
+  const namedClose = failure.getByRole("button", { name: "关闭导出弹窗", exact: true }).filter({ visible: true });
+  const close = await namedClose.count() ? namedClose :
+    failure.locator('[class*="dialogHeader"] button[class*="closeButton-"]').filter({ visible: true });
+  const tracks = qishuiEditorTrackVolumes(page);
+  const verify = async () => {
+    guard();
+    if (!projectId || await currentQishuiExportProject(page) !== projectId ||
+        await qishuiEditorExportResult(page).count() || await qishuiEditorExportProgress(page).count() ||
+        !await qishuiSplitTracksLoaded(page, tracks)) throw Error("QISHUI_EXPORT_RECOVERY_UNVERIFIED");
+  };
+  if (await failure.count() !== 1 || await close.count() !== 1 || !await close.isEnabled() ||
+      await qishuiExportRetryButton(failure).count() > 1) return;
+  await verify();
+  if (await failure.count() !== 1) return;
+  guard();
+  await traceBrowserOperation("click", "editor-close-failed-export", "close-export-dialog", 10_000,
+    () => close.click({ timeout: 10_000 }));
+  await waitUntil(guard, async () => await failure.count() === 0, 10_000, "QISHUI_EXPORT_RECOVERY_UNVERIFIED");
+  const open = await waitForQishuiEditorPublishButton(page, guard, "QISHUI_EXPORT_BUTTON_UNAVAILABLE");
+  await verify();
+  await open.click({ timeout: 10_000 });
+  const form = await findQishuiExportDialog(page, guard);
+  await configureQishuiExportDialog(form, settings, mode, guard);
+  const beforeExport = await qishuiEditorReplyIds(page);
+  await verify();
+  if (await failure.count()) throw Error("QISHUI_EXPORT_RECOVERY_UNVERIFIED");
+  guard();
+  const submittedAt = Date.now();
+  await traceBrowserOperation("click", "editor-resubmit-export", "confirm-export-button", exportFormTimeout,
+    () => form.confirmExport.click({ timeout: exportFormTimeout }));
+  return { submittedAt, beforeExport };
+}
+
 export async function waitForQishuiEditorExportReady(page: Page, title: string, guard: Guard,
-  options: { submittedAt?: number; beforeExport?: ReadonlySet<string | null>; onProgress?: () => void;
-    timeoutMs?: number; retryResponseTimeoutMs?: number; onRetry?: (count: number) => void } = {}) {
+  options: ExportWaitOptions = {}) {
+  try {
+    return await waitForExportAttempt(page, title, guard, options, qishuiEditorExportRetryLimit);
+  } catch (error) {
+    guard();
+    if (!options.recovery?.projectId || options.recovery.settings.title !== title || !(error instanceof Error) ||
+        !["QISHUI_EXPORT_RETRY_EXHAUSTED", "QISHUI_EXPORT_RETRY_BUTTON_UNAVAILABLE"].includes(error.message)) throw error;
+    const next = await reopenFailedExport(page, guard, options.recovery);
+    if (!next) throw error;
+    // The fresh submission gets no further clicks, even if it also fails immediately.
+    return waitForExportAttempt(page, title, guard, { ...options, ...next }, 0);
+  }
+}
+
+async function waitForExportAttempt(page: Page, title: string, guard: Guard, options: ExportWaitOptions, retryLimit: number) {
   const dialog = qishuiEditorExportResult(page);
   const download = dialog.getByRole("button", { name: "下载作品", exact: true }).filter({ visible: true });
   const titleInResult = dialog.getByTestId("agent-export-result-card").getByText(title.trim(), { exact: true })
@@ -1872,6 +2098,8 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
   await traceBrowserOperation("wait", "editor-await-export-download", "download-work-in-export-dialog", timeoutMs, async () => {
     try {
       await waitUntil(guard, async () => {
+        if (options.recovery?.projectId && await currentQishuiExportProject(page) !== options.recovery.projectId)
+          throw Error("QISHUI_EXPORT_RECOVERY_UNVERIFIED");
         if (await dialog.count() === 1 && await titleInResult.count() === 1 &&
           await download.count() === 1 && await download.isEnabled()) return true;
         const modalFailure = await failure.count() > 0;
@@ -1894,7 +2122,7 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
           if (!progressSeen) {
             progressSeen = true;
             await recordBrowserStep("wait", "ok", "editor-export-progress-observed", { target: "export-progress-dialog" });
-            options.onProgress?.();
+            await options.onProgress?.();
           }
           return false;
         }
@@ -1911,7 +2139,8 @@ export async function waitForQishuiEditorExportReady(page: Page, title: string, 
           .or(failed.locator('button[class*="songFailedButton-"]').filter({ hasText: exportFailureText }))
           .filter({ visible: true });
         if (count === 1 && await retry.count() === 1 && await retry.isEnabled()) {
-          if (retryCount >= qishuiEditorExportRetryLimit) throw Error("QISHUI_EXPORT_RETRY_EXHAUSTED");
+          if (retryCount >= retryLimit) throw Error("QISHUI_EXPORT_RETRY_EXHAUSTED");
+          if (options.recovery && !await qishuiSplitTracksLoaded(page, qishuiEditorTrackVolumes(page))) return false;
           if (retryCount === 0 && Date.now() - failureObservedAt < exportRetryButtonSettleMs) return false;
           const clickTimeout = Math.min(10_000, deadline - Date.now());
           if (clickTimeout <= 0) return false;
@@ -2227,33 +2456,118 @@ export async function readQishuiEditorProjectUrl(page: Page, guard: Guard) {
   });
 }
 
+function qishuiAiExportConversation(value: string) {
+  const parsed = QishuiAiConversationUrlSchema.safeParse(value);
+  if (!parsed.success) return;
+  const url = new URL(parsed.data);
+  const projectOverlay = url.searchParams.get("locate_type") === "music_project";
+  if (projectOverlay) {
+    url.searchParams.delete("locate_type");
+    url.searchParams.delete("locate_payload");
+  }
+  return { url, projectOverlay };
+}
+
+async function qishuiAiEmbeddedProjectOpen(page: Page) {
+  return await selectedProjectTabs(page).count() > 0;
+}
+
+// A live assistant reply can be assigned a different server id after reopening the project.
+// Rebind only inside the saved session. Never persist the new DOM id over the generation receipt.
+async function resolveDownloadReply(page: Page, saved: QishuiAiSongCandidate, settings: QishuiAiSongExportSettings, guard: Guard) {
+  const pair = settings.originalTitles;
+  const session = settings.conversationUrl && aiConversationId(new URL(settings.conversationUrl));
+  if (!pair || !session || !/^local-assistant-message-\d+$/u.test(saved.messageId)) return saved;
+  const { list, replies, scoped } = aiSongHistory(page);
+  const navigate = aiSongHistoryNavigation(list, guard);
+  const changed = "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED";
+  let resolved: QishuiAiSongCandidate | undefined;
+  let stableSince = 0;
+  await waitUntil(guard, async () => {
+    const current = qishuiAiExportConversation(page.url());
+    if (!current || aiConversationId(current.url) !== session) throw Error(changed);
+    const lists = await list.count();
+    if (lists > 1) throw Error(changed);
+    const rows = await readSongReplies(lists === 1 ? scoped : replies);
+    const original = rows.filter(row => replyKeys(row).includes(saved.messageId));
+    if (original.length > 1) throw Error(changed);
+    if (original.length === 1) {
+      resolved = saved;
+      return true;
+    }
+    const matching = rows.filter(row => row.id && matchesSavedSongPair(row, pair));
+    if (!matching.length || lists !== 1) {
+      resolved = undefined;
+      if (lists === 1) await navigate(true);
+      return false;
+    }
+    if (matching.length !== 1 || sameQishuiAiSongTitle(pair[0], pair[1]) ||
+        !sameQishuiAiSongTitle(pair[saved.ordinal], saved.title)) throw Error(changed);
+    const [reply] = matching;
+    if (reply.replyBusy || reply.id.startsWith("local-")) {
+      resolved = undefined;
+      return false;
+    }
+    if (resolved?.messageId !== reply.id) {
+      resolved = { ...saved, messageId: reply.id };
+      stableSince = performance.now();
+    }
+    return performance.now() - stableSince >= aiReplyStableMs;
+  }, editorControlTimeout, "QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE");
+  if (!resolved) throw Error(changed);
+  if (resolved.messageId !== saved.messageId)
+    await recordBrowserStep("wait", "ok", "ai-download-song-pair-reconciled", { target: "original-conversation-song-card" });
+  return resolved;
+}
+
 /** Export one identified agent song. The caller must persist `file` before deleting its temporary path. */
 export async function exportQishuiAiSong(page: Page, candidate: QishuiAiSongCandidate,
   settings: QishuiAiSongExportSettings, guard: Guard, beforeExportSubmit?: () => Promise<void>): Promise<QishuiAiSongExport> {
   if (!settings.title.trim()) throw Error("QISHUI_AI_EXPORT_TITLE_REQUIRED");
-  const conversation = QishuiAiConversationUrlSchema.safeParse(page.url());
-  const originalChat = conversation.success ? new URL(conversation.data) : undefined;
-  if (originalChat?.searchParams.get("locate_type") === "music_project") {
-    originalChat.searchParams.delete("locate_type");
-    originalChat.searchParams.delete("locate_payload");
+  const currentChat = qishuiAiExportConversation(page.url());
+  const requestedChat = settings.conversationUrl ? qishuiAiExportConversation(settings.conversationUrl) : undefined;
+  if (settings.conversationUrl && !requestedChat) throw Error("QISHUI_AI_CONVERSATION_URL_UNVERIFIED");
+  const embeddedProject = requestedChat ? await qishuiAiEmbeddedProjectOpen(page).catch(() => false) : false;
+  let originalChat = currentChat?.url ?? requestedChat?.url;
+  if (requestedChat && (!currentChat || currentChat.projectOverlay || embeddedProject ||
+      currentChat.url.href !== requestedChat.url.href)) {
+    guard();
+    await traceBrowserOperation("wait", "ai-return-to-generated-songs", "previous-song-conversation", editorControlTimeout,
+      async () => {
+        try {
+          await navigatePlatformPage(page, requestedChat.url.href, editorControlTimeout,
+            { platform: "ACCOUNT", origin: qishuiOrigin, guard, waitUntil: "domcontentloaded" });
+        } catch (error) {
+          if (error instanceof Error && /^[A-Z][A-Z0-9_]{1,80}$/u.test(error.message)) throw error;
+          throw Error("QISHUI_AI_RETURN_TO_SONG_LIST_FAILED", { cause: error });
+        }
+      });
+    originalChat = requestedChat.url;
   }
-  let fromDetail = settings.destination === "download" &&
-    await openQishuiAiSongDetail(page, candidate, guard);
+  const savedCandidate = candidate;
+  const openDownloadDetail = async () => {
+    if (settings.destination !== "download") return false;
+    candidate = await resolveDownloadReply(page, savedCandidate, settings, guard);
+    return openQishuiAiSongDetail(page, candidate, guard, true, settings.originalTitles);
+  };
+  let fromDetail = await openDownloadDetail();
   let lyrics = "";
   if (settings.destination === "download") {
     lyrics = fromDetail ? await readCurrentSongDetailLyrics(page, candidate, guard)
       : await readQishuiAiSongLyrics(page, candidate);
   }
+  // Split-menu/canvas failures are retried without leaving the live editor. Reopening the
+  // conversation can unmount an unsaved AI clip and then fail while locating the old card.
   const recoverable = ["QISHUI_EDITOR_SOURCE_EMPTY", "QISHUI_AI_EDITOR_LOAD_TIMEOUT", "QISHUI_AI_DETAIL_EDITOR_UNAVAILABLE",
-    "QISHUI_AI_EDITOR_ENTRY_UNAVAILABLE", ...splitPreSubmitErrors];
+    "QISHUI_AI_EDITOR_ENTRY_UNAVAILABLE"];
   await retryQishuiDetailAction(guard, "ai-restore-original-song-editor", originalChat ? recoverable : [], async retry => {
     if (retry && originalChat) {
       await navigatePlatformPage(page, originalChat.href, editorControlTimeout,
         { platform: "ACCOUNT", origin: qishuiOrigin, guard, waitUntil: "domcontentloaded" });
-      fromDetail = settings.destination === "download" && await openQishuiAiSongDetail(page, candidate, guard);
+      fromDetail = await openDownloadDetail();
     }
     await openQishuiAiSongEditor(page, candidate, guard, Boolean(fromDetail), songDetailTimeout, 12_000 + retry * 8_000);
-    await splitQishuiAiSongTwoTracks(page, guard);
+    await splitQishuiAiSongWithLocalRetries(page, guard);
   });
   const open = await waitForQishuiEditorPublishButton(page, guard, "QISHUI_AI_EXPORT_ENTRY_UNAVAILABLE");
   guard();
@@ -2261,14 +2575,17 @@ export async function exportQishuiAiSong(page: Page, candidate: QishuiAiSongCand
     () => open.click({ timeout: 30_000 }));
   const exportDialog = await findQishuiExportDialog(page, guard);
   await configureQishuiExportDialog(exportDialog, settings, "ai", guard);
+  await ensureQishuiSplitAudioReady(page, guard);
   const beforeExport = await qishuiEditorReplyIds(page);
+  guard();
+  const projectId = await currentQishuiExportProject(page);
   guard();
   await beforeExportSubmit?.();
   guard();
   const submittedAt = Date.now();
   await exportDialog.confirmExport.click({ timeout: exportFormTimeout });
   const { dialog: resultDialog } = await waitForQishuiEditorExportReady(page, settings.title, guard,
-    { submittedAt, beforeExport });
+    { submittedAt, beforeExport, recovery: { projectId, settings, mode: "ai" } });
   if (settings.destination === "qishui") {
     return { projectUrl: await readQishuiEditorProjectUrl(page, guard) };
   }

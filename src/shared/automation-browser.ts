@@ -7,6 +7,9 @@ export const automationPlatformNames = {
   suno_cn: "苏诺之音",
   qishui: "汽水音乐",
   tme: "腾讯音乐",
+  doubao_web: "豆包网页",
+  tianyin: "网易天音",
+  netease: "网易云音乐",
 } as const;
 
 export const automationPlatformSchema = z.enum(["fanqie", "migu", "yourmusic", "suno_cn"]);
@@ -18,7 +21,7 @@ export type AutomationBrowserMode = z.infer<typeof automationBrowserModeSchema>;
 export type AutomationBrowserPreference = z.infer<typeof automationBrowserUpdateSchema>;
 
 export const legacyAutomationBrowserModesSchema = z.partialRecord(automationPlatformSchema, automationBrowserModeSchema);
-const automationEvidencePlatformSchema = automationPlatformSchema.or(z.enum(["qishui", "tme"]));
+const automationEvidencePlatformSchema = automationPlatformSchema.or(z.enum(["qishui", "tme", "doubao_web", "tianyin", "netease"]));
 export type AutomationEvidencePlatform = z.infer<typeof automationEvidencePlatformSchema>;
 export const automationAttemptIdSchema = z.string().min(1).max(300).regex(/^[a-z0-9_.:-]+$/iu);
 
@@ -56,6 +59,8 @@ export const automationFailureSchema = z.object({
   runId: z.uuid().optional(),
   attemptId: automationAttemptIdSchema.optional(),
   hasScreenshot: z.boolean(),
+  hasHtml: z.boolean().optional(),
+  htmlReason: z.string().max(48).optional(),
   screenshotReason: z.string().max(48).optional(),
   sunoWav: sunoWavDiagnosticSchema.optional(),
 });

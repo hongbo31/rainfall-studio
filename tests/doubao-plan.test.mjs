@@ -97,6 +97,9 @@ function fixture(t, provider, options = {}) {
   tick();
   const [attempt] = store.stagesForRunItem(run.id, first.itemId);
   assert.equal(attempt.state, "waiting", JSON.stringify(attempt));
+  const ticket = jobs.ready().find(entry => entry.requestId === attempt.externalTaskId);
+  assert.equal(ticket.owner.runId, run.id);
+  assert.equal(ticket.owner.attemptId, attempt.id);
   assert.equal(jobs.status({ accountId: webAccount }), null);
   assert.equal(run.snapshot.routeSnapshot.text.capability, "text_browser");
   assert.equal(run.snapshot.routeSnapshot.text.profileId, null);

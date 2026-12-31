@@ -1904,6 +1904,69 @@ async function signingFixture(t, titles, signContract = true, generation) {
     generationAttempts: () => generationAttempts};
 }
 
+async function manualSigningFixture(t) {
+  const fixture = await signingFixture(t, ["甲"]);
+  const {broker, previews, verifyOrigin, wait} = fixture;
+  const preview = previews[0];
+  const [popup] = await Promise.all([
+    preview.waitForEvent("popup"),
+    preview.evaluate(origin => { window.open(origin + "/sms", "_blank"); }, verifyOrigin),
+  ]);
+  const status = () => broker.ui("downloadStatus");
+  await wait(async () => (await status()).signatureStage === "complete_signing", "verification window detected");
+  return {...fixture, popup, status};
+}
+
+test("manual signer stages wait for the official work receipt after both verification pages", async t => {
+  const {popup, status, rows, wait, forms} = await manualSigningFixture(t);
+  await popup.setContent('<div class="ds-signature-base" style="height:40px">手写签名</div><button>签署</button>');
+  await wait(async () => (await status()).signatureStage === "review_document", "manual signature required");
+  await popup.setContent('<span>数据安全验证</span><button>获取验证码</button>');
+  await wait(async () => (await status()).signatureStage === "confirm_signature", "second verification required");
+  const done = '<p>牵起理想合作</p>';
+  await popup.setContent(done);
+  await delay(750);
+  assert.equal((await status()).signatureStage, "confirm_signature");
+  await popup.setContent('<div><div><div><img alt="电子牵 | 签文件就用电子牵"></div></div>' + done + '</div>');
+  await wait(async () => (await status()).signatureStage === "checking_receipt", "receipt check started");
+  assert.equal((await status()).state, "awaiting_signature");
+  Object.assign(rows[0], {stage: "reviewing", officialStatus: "审核中"});
+  await wait(async () => (await status()).state === "complete", "official receipt confirmed", 18_000);
+  assert.deepEqual(forms, [["甲"]]);
+});
+
+test("signing accepts a countdown after the user requests verification", async t => {
+  const {popup, status} = await manualSigningFixture(t);
+  await popup.setContent('<span>数据安全验证</span><span><div onclick="this.textContent=&quot;59s&quot;">获取验证码</div></span>');
+  const request = popup.getByText("获取验证码", {exact: true});
+  await delay(750);
+  await request.click();
+  await delay(1650);
+  assert.equal((await status()).issue, undefined);
+  assert.equal((await status()).signatureStage, "complete_signing");
+});
+
+test("signing waits for a manual request and pauses if the countdown never starts", async t => {
+  const {popup, status, wait} = await manualSigningFixture(t);
+  await popup.setContent('<span>数据安全验证</span><span><div>获取验证码</div></span>');
+  await delay(1300);
+  assert.equal((await status()).issue, undefined);
+  await popup.getByText("获取验证码", {exact: true}).click();
+  await wait(async () => (await status()).issue === "FANQIE_CONTRACT_CODE_NO_COUNTDOWN", "missing countdown surfaced");
+});
+
+test("signing verification reports a safe reason and pauses the current batch", async t => {
+  const {popup, status, wait, forms, trace} = await manualSigningFixture(t);
+  await popup.setContent('<span>数据安全验证</span><div hidden>验证码已过期</div>' +
+    '<div role="alert">请输入正确的6位验证码</div><input value="654321"><p>private-signer</p>');
+  await wait(async () => (await status()).issue === "FANQIE_CONTRACT_CODE_INVALID", "invalid code reported");
+  await wait(() => fs.readFileSync(trace, "utf8").includes("FANQIE_CONTRACT_CODE_INVALID"), "safe issue logged");
+  assert.doesNotMatch(fs.readFileSync(trace, "utf8"), /654321|private-signer/u);
+  assert.equal((await status()).state, "awaiting_signature");
+  assert.equal(await popup.locator("input").inputValue(), "654321");
+  assert.deepEqual(forms, [["甲"]]);
+});
+
 test("waits for generation to finish even if the owned security page is already open, then continues without a repeat click", async t => {
   const {broker, rows, forms, previews, trace, wait, generationAttempts} = await signingFixture(t, ["甲", "乙"], false, "verification");
   const page = previews[0];

@@ -40,5 +40,5 @@ test("保留电脑停止、手机停止和解绑失效的明确清理入口", ()
   assert.match(projection, /"end"\.equals\(intent\.getAction\(\)\)/);
   assert.match(projection, /failure\.status == 401 \|\| failure\.status == 404/);
   assert.match(main, /if \(p === "remote-assist"\)/);
-  assert.match(manifest, /android:versionCode="16" android:versionName="1\.5\.0"/);
+  assert.match(manifest, /android:versionCode="21" android:versionName="1\.5\.5"/);
 });

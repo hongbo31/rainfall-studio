@@ -5,6 +5,7 @@ import { promises as fs, readFileSync, writeFileSync, renameSync } from "node:fs
 import type { NeteaseAlbumFailure, NeteaseAlbumStatus, NeteaseTemplate } from "../../shared/netease-album";
 import { neteaseLoginMessages } from "../../shared/netease-login";
 import { showBrowserPage } from "../browser-window";
+import { captureAutomationFailure } from "../automation-diagnostics";
 import { cleanupNeteaseBatch, type PlanAsset, albumFingerprint, assertNeteaseTracks, neteaseAudioDirectory, scanNeteaseTracks, type NeteaseTrack } from "./album-materials";
 import { prepareNeteaseAlbum, neteaseSubmitted, fillNeteaseCode, neteaseCodeReady } from "./album-page";
 import { officialStudio } from "./album-controls";
@@ -17,7 +18,7 @@ type Ports = {
   workspace: () => string;
   choose: () => Promise<string | undefined>;
   scope: (selection: Pick<Source,"accountId" | "artistId">) => Promise<Scope>;
-  preparePage: (accountId: string, guard: () => void) => Promise<Page>;
+  preparePage: (accountId: string, guard: () => void, onPage: (page: Page) => void) => Promise<Page>;
   generate: (scope: Scope, check: () => Promise<void>, guard: () => void) => Promise<Buffer>;
   history: (accountId: string) => string;
 };
@@ -132,6 +133,19 @@ export class NeteaseAlbumPublisher {
     if (job.page?.isClosed()) throw Error("NETEASE_ALBUM_WINDOW");
     if (job.status.deadline && Date.parse(job.status.deadline) <= Date.now()) throw Error("NETEASE_ALBUM_EXPIRED");
   }
+  private async captureFailure(job: Job, action: string, error: unknown) {
+    if (!job.page || !active(job) || this.ports.workspace() !== job.workspace) return;
+    const code = error instanceof Error && /^NETEASE_[A-Z_]{1,80}$/u.test(error.message)
+      ? error.message : "NETEASE_ALBUM_FAILED";
+    await captureAutomationFailure(this.ports.protectedRoot, "netease", action, job.page, code, job.runId);
+  }
+  private async fail(job: Job, error: unknown) {
+    if (!active(job)) return;
+    clearInterval(job.timer);
+    const step = job.status.state === "waiting" ? "netease-album-receipt" : "netease-album-batch";
+    await this.captureFailure(job, step, error).catch(() => undefined);
+    if (active(job)) this.end(job, "failed", reason(error));
+  }
   private end(job: Job, state: "stopped" | "failed" | "done", message: string) {
     clearInterval(job.timer);
     job.status = { ...job.status, state, message, deadline:undefined };
@@ -203,9 +217,14 @@ export class NeteaseAlbumPublisher {
     }
     if (method === "netease.album.show" || method === "netease.album.code" || method === "netease.album.check") {
       if (!current?.page || current.page.isClosed()) throw Error("NETEASE_ALBUM_WINDOW");
-      if (method === "netease.album.show") await showBrowserPage(current.page);
-      if (method === "netease.album.check") await this.check(current);
-      if (method === "netease.album.code") await this.fillCode(current, input.code, current.status.batch);
+      try {
+        if (method === "netease.album.show") await showBrowserPage(current.page);
+        if (method === "netease.album.check") await this.check(current);
+        if (method === "netease.album.code") await this.fillCode(current, input.code, current.status.batch);
+      } catch (error) {
+        await this.captureFailure(current, method.replaceAll(".", "-"), error).catch(() => undefined);
+        throw error;
+      }
       return current.status;
     }
     if (this.isBusy(accountId)) throw Error("NETEASE_ALBUM_BUSY");
@@ -283,9 +302,11 @@ export class NeteaseAlbumPublisher {
       await job.checkScope();
       await assertNeteaseTracks(batch);
       this.guard(job);
-      const page = await this.ports.preparePage(accountId, () => this.guard(job));
-      this.guard(job);
+      // Discard the previous batch's tab. Login can fail before preparePage returns.
+      job.page = undefined;
+      const page = await this.ports.preparePage(accountId, () => this.guard(job), tab => { job.page = tab; });
       job.page = page;
+      this.guard(job);
       await prepareNeteaseAlbum(page, scope.template, batch, cover, message => {
         this.guard(job);
         job.status.message = message;
@@ -305,7 +326,7 @@ export class NeteaseAlbumPublisher {
       job.timer = setInterval(() => { void this.check(job); }, 1500);
       job.timer.unref();
     };
-    void prepare().catch(error => { if (active(job)) this.end(job, "failed", reason(error)); });
+    void prepare().catch(error => this.fail(job, error));
     return job.status;
   }
 
@@ -346,10 +367,8 @@ export class NeteaseAlbumPublisher {
       job.status.cleanupSkipped = (job.status.cleanupSkipped ?? 0) + cleanup.skipped;
       if (job.status.completed < job.status.total) checkpoint(job, "上批已提交，后续歌曲等待继续。");
       if (job.status.completed === job.status.total) this.end(job, "done", "全部批次均已在官网提交成功。");
-      else void job.next().catch(error => { if (active(job)) this.end(job, "failed", reason(error)); });
-    })().catch(error => {
-      if (active(job)) this.end(job, "failed", reason(error));
-    }).finally(() => { job.polling = undefined; });
+      else void job.next().catch(error => this.fail(job, error));
+    })().catch(error => this.fail(job, error)).finally(() => { job.polling = undefined; });
     return job.polling;
   }
 

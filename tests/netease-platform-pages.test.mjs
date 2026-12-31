@@ -151,10 +151,10 @@ test("网易天音计划只提交一次并回传本轮歌名和歌词", { timeou
       replies.push({ method, input });
       return { ok: true };
     },
-    generate: input => writeTianyinLyrics(page, input, async () => {
+    generate: async (input, accept) => accept(await writeTianyinLyrics(page, input, async () => {
       assert.equal(await page.locator("body").getAttribute("data-submits"), null);
       guardChecked = true;
-    }),
+    })),
   });
   await runner.pump();
   assert.equal(guardChecked, true);
@@ -179,4 +179,27 @@ test("网易天音停止作词后不点击已出现的本轮重试", { timeout: 
     if (await page.locator("main span").count() === 2) throw Error("TIANYIN_RUN_STOPPED");
   }), { message: "TIANYIN_RUN_STOPPED" });
   assert.equal(await page.locator("body").getAttribute("data-retries"), null);
+});
+
+test("天音返回缺少标题时在本轮关页前发现，保留计划归属并且只回传一次", async () => {
+  const { TianyinLyricRunner } = await adapter("tianyin-lyric-runner");
+  const owner = { runId: "plan", attemptId: "plan:lyric:1", itemId: "row" };
+  const events = [];
+  const runner = new TianyinLyricRunner({
+    available: () => true,
+    rpc: async (method, input) => {
+      if (method.endsWith(".ready")) return { ok: true, value: [{ requestId: "lyrics" }] };
+      if (method.endsWith(".next")) return { ok:true, value: { requestId: "lyrics", turnId: "turn", owner } };
+      events.push(method);
+      return { ok: true, value: { state: "failed", reason: "TIANYIN_RESULT_TITLE_MISSING" } };
+    },
+    generate: async (input, accept) => {
+      assert.deepEqual(input.owner, owner);
+      try { await accept({ title: "", lyrics: "fixture text" }); }
+      catch (error) { events.push(error.message); throw error; }
+      finally { events.push("close"); }
+    },
+  });
+  await runner.pump();
+  assert.deepEqual(events, ["internal.tianyinLyrics.answer", "TIANYIN_RESULT_TITLE_MISSING", "close"]);
 });

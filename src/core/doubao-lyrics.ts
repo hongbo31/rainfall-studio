@@ -114,8 +114,11 @@ export class DoubaoLyrics {
     return publicRun(job);
   }
   ready() {
-    return this.repo.settingsByPrefix(activePrefix).map(row => ({ accountId: String(row.accountId), requestId: String(row.requestId),
-      mode: row.mode as DoubaoLyricStart["mode"] }));
+    return this.repo.settingsByPrefix(activePrefix).map(row => {
+      const requestId = String(row.requestId);
+      return { accountId: String(row.accountId), requestId, mode: row.mode as DoubaoLyricStart["mode"],
+        ...this.dispatchContext(requestId) };
+    });
   }
   dispatchContext(id: string) {
     const job = this.repo.maybe("settings", jobKey(id))?.job as Job | undefined;

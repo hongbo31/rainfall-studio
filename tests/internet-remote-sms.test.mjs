@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { compileFunction } from "node:vm";
 import { buildSync } from "esbuild";
@@ -82,6 +82,27 @@ test("desktop clipboard copy accepts the same complete SMS body", async () => {
   assert.deepEqual(copied, [body]);
 });
 
+test("remote SMS snapshots enter the account-independent contract inbox", async () => {
+  const snapshots = [];
+  const call = createInternetRemoteAssist({
+    url: "https://remote.example.test",
+    available: () => true,
+    tokenForOrigin: () => "test-token",
+    onContractSms: snapshot => snapshots.push(snapshot),
+  });
+  const snapshot = { hasSms: true, observedAt: 1_798_000_000_000, codes: [{ code: "136082", receivedAt: 1_798_000_000_000 }] };
+  assert.deepEqual(await call("contractSms", snapshot), { ok: true, value: { accepted: true } });
+  assert.deepEqual(snapshots, [snapshot]);
+
+  const rejecting = createInternetRemoteAssist({
+    url: "https://remote.example.test",
+    available: () => true,
+    tokenForOrigin: () => "test-token",
+    onContractSms: () => { throw new Error("INVALID_CONTRACT_SMS"); },
+  });
+  assert.equal((await rejecting("contractSms", { hasSms: true })).ok, false);
+});
+
 test("TXT export preserves every body and its order", () => {
   const bodies = ["第一条\n正文", "第二条：验证码 123456", "第三条\r\n正文"];
   assert.equal(remoteSmsTextFile(bodies), "第一条\r\n正文\r\n\r\n第二条：验证码 123456\r\n\r\n第三条\r\n正文");
@@ -112,6 +133,18 @@ test("workbench renders one cross-device SMS table and reconnect intent", () => 
   assert.match(renderer, /extractSmsCode\(text\)/);
   assert.match(renderer, /scheduleReconnect/);
   assert.match(renderer, /desired\.current/);
+  assert.match(renderer, /starting = useRef\(new Set/);
+  assert.match(renderer, /starting\.current\.has\(deviceId\)/);
+  assert.match(renderer, /starting\.current\.add\(deviceId\)/);
+  assert.match(renderer, /starting\.current\.delete\(deviceId\)/);
+  assert.match(renderer, /rememberContractSms\(session\.id, text, now, record\.code\)/);
+  assert.match(renderer, /pushContractSmsSnapshot\(\)/);
+  assert.match(renderer, /useRemoteControllerLeader\(\)/);
+  assert.match(renderer, /readDesiredRemoteDevices\(\)/);
+  assert.match(renderer, /remoteAssistBroadcast\.post\(\{type: "sms", record\}\)/);
+  assert.doesNotMatch(renderer, /accountId: "internet-remote-sms"/);
+  const closeSession = renderer.slice(renderer.indexOf("function closeSession"), renderer.indexOf("function disconnect"));
+  assert.ok(closeSession.indexOf("entries.delete") < closeSession.indexOf("scheduleReconnect"));
   assert.doesNotMatch(renderer, /disabled=\{!device\.online \|\| busy\}/);
 });
 
@@ -120,7 +153,7 @@ test("new SMS is queued within the live session and retried when its channel rec
   assert.match(receiver, /session\.acceptsIncomingSms\(\)/);
   assert.match(projection, /pendingSms\.size\(\) >= 20/);
   assert.match(projection, /pendingSms\.addLast\(text\)/);
-  assert.match(projection, /onStateChange\(\) \{ main\.post\(RemoteProjection\.this::drainIncomingSms\)/);
+  assert.match(projection, /onStateChange\(\) \{\s*main\.post\(\(\) -> \{\s*drainIncomingSms\(\)/);
   assert.match(projection, /lastProof = SystemClock\.elapsedRealtime\(\);\s*drainIncomingSms\(\)/);
   assert.match(projection, /pendingSms\.clear\(\)/);
 });
@@ -132,19 +165,57 @@ test("phone exposes content-free version and SMS channel diagnostics without ADB
   assert.match(activity, /Manifest\.permission\.READ_SMS/);
 });
 
-test("inbox observer uses an ID watermark with timestamp fallback and polls quickly", () => {
+test("inbox reads are event-driven with an ID watermark and bounded write retries", () => {
   assert.match(projection, /registerContentObserver\(Telephony\.Sms\.CONTENT_URI, true, this\)/);
   assert.match(projection, /sessionStartedAt = System\.currentTimeMillis\(\)/);
   assert.match(projection, /_id > \? OR date >= \? OR date_sent >= \?/);
   assert.match(projection, /Telephony\.Sms\.MESSAGE_TYPE_INBOX/);
-  assert.match(projection, /main\.postDelayed\(this, 1_000\)/);
-  assert.doesNotMatch(receiver, /hasSmsInboxObserver\(\)/);
+  assert.match(projection, /void scheduleEvent\(String source\)/);
+  assert.match(projection, /main\.postDelayed\(debouncedRead, EVENT_DEBOUNCE_MS\)/);
+  assert.match(projection, /scheduleRetry\(attempt\)/);
+  assert.doesNotMatch(projection, /postDelayed\(this, 1_000\)/);
+  assert.match(receiver, /requestInboxRead\("broadcast"\)/);
+  assert.match(notification, /requestInboxRead\("notification"\)/);
+  assert.match(projection, /requestInboxRead\("sms-channel-open"\)/);
   assert.match(projection, /inbox\.close\(\); inbox = null/);
+});
+
+test("lock-screen SMS delivery uses bounded wake and network locks plus battery exemption", () => {
+  assert.match(manifest, /android\.permission\.WAKE_LOCK/);
+  assert.match(manifest, /android\.permission\.CHANGE_WIFI_STATE/);
+  assert.match(manifest, /android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/);
+  assert.match(projection, /PowerManager\.PARTIAL_WAKE_LOCK/);
+  assert.match(projection, /smsWakeLock\.acquire\(20_000L\)/);
+  assert.match(projection, /WifiManager\.WIFI_MODE_FULL_HIGH_PERF/);
+  assert.match(projection, /acquireSmsNetworkLock\(\)/);
+  assert.match(projection, /releaseSmsNetworkLock\(\)/);
+  assert.match(activity, /requestBackgroundKeepAlive\(\)/);
+  assert.match(activity, /ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS/);
+});
+
+test("Jellyfish branding, generated artwork and persistent component identity are packaged", () => {
+  assert.match(manifest, /android:label="水母远控"/);
+  assert.match(manifest, /android:icon="@mipmap\/ic_launcher"/);
+  assert.match(activity, /水母远控/);
+  assert.match(activity, /getIdentifier\("ocean_bg", "drawable"/);
+  assert.match(activity, /Gravity\.FILL/);
+  assert.match(projection, /水母远控正在共享屏幕/);
+  for (const density of ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"]) {
+    assert.ok(existsSync(path.join(project, `android/internet-remote/res/mipmap-${density}/ic_launcher.png`)));
+  }
+  assert.ok(existsSync(path.join(project, "android/internet-remote/res/drawable-nodpi/ocean_bg.jpg")));
+  // Keeping package, service, receiver and accessibility component names stable lets Android preserve grants across same-signature updates.
+  assert.match(manifest, /package="com\.rainfallstudio\.remote"/);
+  assert.match(manifest, /android:name="\.RemoteProjection"/);
+  assert.match(manifest, /android:name="\.SmsReceiver"/);
+  assert.match(manifest, /android:name="\.SmsAlertListener"/);
+  assert.match(manifest, /android:name="\.RemoteGestures"/);
 });
 
 test("SMS ingress reports content-free source counters and rescans current notifications", () => {
   assert.match(projection, /App " \+ appVersion\(\)/);
   assert.match(projection, /new SmsTelemetry\(\)/);
+  assert.match(projection, /telemetry\.inboxEvent\.incrementAndGet\(\)/);
   assert.match(projection, /telemetry\.inboxPoll\.incrementAndGet\(\)/);
   assert.match(receiver, /telemetry\.broadcast\.incrementAndGet\(\)/);
   assert.match(notification, /notificationEvent\.incrementAndGet\(\)/);
@@ -213,9 +284,9 @@ test("desktop refreshes the shared public origin without restarting", async () =
   ]);
 });
 
-test("Android checks a signed release manifest, verifies the APK, and launches the system installer", () => {
-  assert.match(manifest, /android:versionCode="21"/);
-  assert.match(manifest, /android:versionName="1\.5\.5"/);
+test("Android checks a signed release manifest, verifies the APK, and completes the system install handoff", () => {
+  assert.match(manifest, /android:versionCode="27"/);
+  assert.match(manifest, /android:versionName="1\.6\.1"/);
   assert.match(manifest, /android\.permission\.REQUEST_INSTALL_PACKAGES/);
   assert.match(manifest, /PackageInstallReceiver/);
 
@@ -230,9 +301,30 @@ test("Android checks a signed release manifest, verifies the APK, and launches t
   assert.match(updater, /PackageInstaller\.SessionParams\.MODE_FULL_INSTALL/);
   assert.match(updater, /session\.commit\(/);
   assert.match(updater, /ACTION_MANAGE_UNKNOWN_APP_SOURCES/);
+  assert.match(updater, /markDownloaded\(/);
+  assert.match(updater, /expectedCode\(/);
+  assert.match(updater, /isExpectedInstalled\(/);
+  assert.match(updater, /STATUS_USER_ACTION/);
+  assert.match(updater, /STATUS_SUCCESS/);
+  assert.match(updater, /STATUS_FAILED/);
   assert.match(activity, /checkForUpdate\(false\)/);
   assert.match(activity, /checkForUpdate\(true\)/);
+  assert.match(activity, /AUTO_UPDATE_POLL_INTERVAL_MS/);
+  assert.match(activity, /periodicUpdateCheck/);
+  assert.match(activity, /becameSharing/);
+  assert.match(activity, /RemoteApi\.saved\(this\)/);
+  assert.match(activity, /正在自动下载/);
   assert.match(activity, /beginSystemInstall\(apk\)/);
+  assert.match(activity, /verifyInstalledUpdate\(\)/);
+  assert.match(activity, /showInstallGate\(apk, status\)/);
+  assert.match(activity, /仅下载不会替换当前页面/);
+  assert.match(activity, /更新已完成/);
+  assert.match(activity, /autoAcceptPaired/);
+  assert.match(activity, /connection-preferences/);
+  assert.match(activity, /自动接回：/);
+  assert.match(activity, /approve\(\)/);
+  assert.match(activity, /Android 系统弹窗点「立即开始」/);
   assert.match(installReceiver, /STATUS_PENDING_USER_ACTION/);
   assert.match(installReceiver, /Intent\.EXTRA_INTENT/);
+  assert.match(installReceiver, /STATUS_SUCCESS/);
 });

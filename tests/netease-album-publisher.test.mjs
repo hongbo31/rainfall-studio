@@ -11,9 +11,10 @@ import { createQaArtifactDirectory } from "../scripts/lib/qa-artifact-directory.
 
 const project = path.resolve(import.meta.dirname,"..");
 const result = await build({
-  platform:"node", format:"cjs", bundle:true, write:false, packages:"external",
+  platform:"node", format:"cjs", bundle: true, supported: { "dynamic-import": false }, write:false, packages:"external",
   stdin:{ resolveDir:project, contents:`
     export * from "./src/main/netease/album-publisher";
+    export { listAutomationFailures } from "./src/main/automation-diagnostics";
     export * from "./src/shared/netease-album";
     export { validate } from "./src/shared/schemas";
   ` },
@@ -34,11 +35,12 @@ const result = await build({
 const mod = { exports:{} };
 compileFunction(result.outputFiles[0].text, ["module","exports","require","__dirname"])(
   mod,mod.exports,createRequire(import.meta.url),import.meta.dirname);
-const { NeteaseAlbumPublisher, defaultNeteaseTemplate, neteaseTemplateSchema, validate } = mod.exports;
+const { listAutomationFailures, NeteaseAlbumPublisher, defaultNeteaseTemplate, neteaseTemplateSchema, validate } = mod.exports;
 
 async function fixture(t, n = 1) {
   const root = createQaArtifactDirectory("netease-album-");
-  const directory = path.join(root,"source"), ledger = path.join(root,"ledger");
+  const directory = path.join(root,"source"), protectedRoot = path.join(root,"workspace");
+  const ledger = path.join(protectedRoot,"ledger");
   await fs.mkdir(directory);
   for (let i=1; i<=n; i++) await fs.writeFile(path.join(directory,i+".MP3"),"fixture only");
   const scope = { template:{ ...defaultNeteaseTemplate, aName:"一组",bName:"二组",ai:"否",name:"隔离",album:"批次",language:"纯音乐",
@@ -46,7 +48,7 @@ async function fixture(t, n = 1) {
   const input = { accountId:randomUUID(),artistId:randomUUID(),directory };
   const pages = [];
   const ports = {
-    protectedRoot:ledger, workspace:() => "isolated", history:() => ledger,
+    protectedRoot, workspace:() => "isolated", history:() => ledger,
     scope:async () => structuredClone(scope), choose:async () => directory,
     generate:async () => { throw Error("unexpected image request"); },
     preparePage:async () => {
@@ -273,4 +275,36 @@ test("拒绝非法批量上限，双引号 Windows 路径自动规整",()=>{
   const input={accountId:randomUUID(),artistId:randomUUID(),directory:'"D:\\临时目录\\专辑"'};
   for(const batchLimit of [0,-1,51,1.5,"2"]) assert.throws(()=>validate("netease.album.preview",{...input,batchLimit}));
   assert.equal(validate("netease.album.preview",input).directory,"D:\\临时目录\\专辑");
+});
+
+test("网易云账号页提前失败和回执检查失败都在失败状态前留图，验证码不进入诊断", async t => {
+  for (const phase of ["open", "receipt"]) {
+    const {ports, run, wait} = await fixture(t);
+    const open = ports.preparePage;
+    ports.preparePage = async (_id, _guard, onPage) => {
+      const page = await open();
+      Object.assign(page, {
+        evaluate:async () => ({ width: 320, height: 180,
+          boxes:[{ x:4, y:8, width:120, height:25, alert:true, action:false }] }),
+        screenshot:async () => assert.fail("never capture an album page without redaction"),
+      });
+      onPage(page);
+      if (phase === "open") throw Error("NETEASE_ALBUM_COVER");
+      Object.defineProperty(page, "submitted", { get() { throw Error("fixture text 582316"); } });
+      return page;
+    };
+    await run("preview");
+    await run("start",{allowGenerateCover:false});
+    if (phase === "receipt") {
+      await wait("waiting");
+      assert.equal((await run("check")).state,"failed");
+    }
+    await wait("failed");
+    const rows = await listAutomationFailures(ports.protectedRoot);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].platform, "netease");
+    assert.equal(rows[0].step, phase === "open" ? "netease-album-batch" : "netease-album-receipt");
+    assert.ok(rows[0].hasScreenshot, rows[0].screenshotReason);
+    assert.doesNotMatch(JSON.stringify(rows), /582316/u);
+  }
 });

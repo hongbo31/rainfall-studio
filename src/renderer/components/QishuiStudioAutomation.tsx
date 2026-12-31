@@ -58,7 +58,7 @@ const errors: Record<string, string> = {
   QISHUI_EXPORT_DOWNLOAD_UNAVAILABLE: "没有找到导出作品的下载按钮。",
   QISHUI_EXPORT_CANDIDATE_TIMEOUT: "没有找到本次生成的候选歌曲。",
   QISHUI_EXPORT_LYRICS_UNAVAILABLE: "汽水资产中没有找到本首歌词，未继续导出；请检查歌曲详情后再重试。",
-  QISHUI_EXPORT_RECEIPT_UNKNOWN: "上次执行在等待导出回执时中断。请打开本次官网窗口核对当前导出结果。",
+  QISHUI_EXPORT_RECEIPT_UNKNOWN: "导出时执行中断，请在官网核对本次导出记录，避免重复提交。",
   QISHUI_EXPORT_DOWNLOAD_TIMEOUT: "候选歌曲下载超过 15 分钟，请检查汽水窗口。",
   QISHUI_EXPORT_RETURN_TO_CREATE_FAILED: "第一首已下载，但返回汽水创作页失败；第二首尚未开始导出。",
   QISHUI_EXPORT_SECOND_CANDIDATE_UNAVAILABLE: "已返回汽水创作页，但没有重新加载出第二首候选歌曲；第二首尚未导出。",

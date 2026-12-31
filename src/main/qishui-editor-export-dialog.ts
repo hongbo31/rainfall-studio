@@ -142,6 +142,8 @@ export async function configureQishuiExportDialog(
 
   await ensureTitle();
   const mode = dialog.locator(`button[value="${qishuiExportModeValues[exportMode]}"]`).filter({ visible: true });
+  const modes = dialog.locator('button[value="MixingAIMastering"], button[value="AIMastering"], button[value="BasicMixing"]');
+  const modeMatches = async () => !await hasSelectedChoice(modes) || await isSelected(mode);
   await wait(() => isReady(mode), classic ? "QISHUI_EXPORT_MODE_UNAVAILABLE" : "QISHUI_AI_EXPORT_MODE_UNAVAILABLE");
   guard();
   await traceBrowserOperation("click", "export-mode", "export-mode-option", timeout, () => mode.click({ timeout }));
@@ -161,10 +163,9 @@ export async function configureQishuiExportDialog(
   if (classic) {
     await wait(() => isReady(style), "QISHUI_EXPORT_STYLE_OPTION_UNAVAILABLE");
   } else {
-    const modes = dialog.locator('button[value="MixingAIMastering"], button[value="AIMastering"]');
     await waitStable(async () => {
       if (await style.count() > 1) throw Error("QISHUI_AI_EXPORT_STYLE_AMBIGUOUS");
-      return await isReady(style) && (!await hasSelectedChoice(modes) || await isSelected(mode));
+      return await isReady(style) && await modeMatches();
     }, "QISHUI_AI_EXPORT_STYLE_UNAVAILABLE");
     await ensureTitle();
     await wait(() => isReady(style), "QISHUI_AI_EXPORT_STYLE_UNAVAILABLE");
@@ -182,6 +183,7 @@ export async function configureQishuiExportDialog(
     // Older AI editor builds show no selected marker on any of the style radios.
     const styles = dialog.getByRole("radio");
     await waitStable(async () => await isReady(style) && await titleMatches() && await confirmReady() &&
+      await modeMatches() &&
       (!await hasSelectedChoice(styles, false) || await isSelected(style)), "QISHUI_AI_EXPORT_SETTINGS_UNVERIFIED");
   }
 }

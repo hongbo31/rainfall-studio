@@ -187,6 +187,7 @@ export function needsOutcomeCheck(state: string, reason?: string) {
  return state === 'unknown' || state === 'not_found' || !!reason && uncertainOutcome.has(reason);
 }
 export function planStageStatus(state: string, reason?: string, stage?: string) {
+ if (reason === "QISHUI_EXPORT_RECEIPT_UNKNOWN") return "导出期间执行中断，请先核对官网导出结果，避免重复提交";
  if (reason === "QISHUI_AI_EXPORT_REVIEW_REQUIRED" || reason === "QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE") return "已生成，导出待核对";
  if (reason === "QISHUI_AI_EXPORT_RESUME") return "正在接续原任务导出";
  const qishuiProgress=state==='waiting'&&qishuiStudioProgressLabel(reason);

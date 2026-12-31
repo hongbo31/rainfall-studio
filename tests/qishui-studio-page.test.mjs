@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { installSplitAudio } from "./fixtures/qishui-split-audio.mjs";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
@@ -428,6 +429,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
             two.onclick = () => {
               document.body.dataset.sourceSplit = String(Number(document.body.dataset.sourceSplit ?? "0") + 1);
               editor.insertAdjacentHTML("beforeend", '<div style="height:10px" data-testid="track-volume-slider"></div>'.repeat(2));
+              window.renderSplitAudio();
               document.body.dataset.splitTracksReadyAt = String(performance.now());
               two.remove();
               menu.remove();
@@ -444,6 +446,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
                 <span title="双击重命名">${kind}</span><div style="height:10px" data-testid="track-volume-slider"></div></div>`,
             }));
           }
+          window.renderSplitAudio();
           document.body.dataset.splitTracksReadyAt = String(performance.now());
         }
         trackTitle.ondblclick = () => {
@@ -593,6 +596,8 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
     if (platform === "fanqie") page.on("domcontentloaded", () => {
       void page.evaluate(installEditorFixture, fixture).catch(() => undefined);
     });
+    await page.addInitScript(installSplitAudio);
+    await page.evaluate(installSplitAudio);
     await page.evaluate(installEditorFixture, fixture);
     const operation = exportQishuiCandidate(page, candidate, title,
       { ...input, publication: { platform }, exportMode: "mixing-mastering", masteringStyle: "standard" }, guard,
@@ -618,7 +623,8 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
     assert.equal(state.historicalMore, undefined);
     assert.equal(state.wrongWaveform, undefined);
     assert.equal(state.sourceSplit, splitReady ? undefined : "1");
-    assert.ok(Number(state.editorPublishClickedAt) - Number(state.splitTracksReadyAt) >= 10_000);
+    // The editor now gates on stable loaded tracks rather than a fixed ten-second sleep.
+    assert.ok(Number(state.editorPublishClickedAt) - Number(state.splitTracksReadyAt) >= 1_200);
     if (platform === "qishui") {
       assert.equal(await page.getByTestId("track-header").getByText(title, { exact: true }).count(), 1);
       assert.deepEqual(result, { projectUrl });

@@ -439,6 +439,80 @@ class SunoWavFailure extends Error {
   }
 }
 
+// Watch for stacked and late 提示 overlays, including during generation and download waits.
+async function watchSunoPrompts(page: Page) {
+  const handle = await page.evaluateHandle(origin => {
+    const dialog = '[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog,.el-dialog,.el-message-box,.modal,.dialog';
+    const heading = 'h1,h2,h3,h4,[role="heading"],[class*="title" i],header,span,div';
+    const close = 'button,[role="button"],[aria-label],.el-dialog__headerbtn,[class*="close" i],[class*="icon-x" i]';
+    const visible = (node: Element) => node.getClientRects().length > 0 && getComputedStyle(node).visibility === "visible";
+    const clicked = new Set<Element>();
+    const scan = () => {
+      if (location.origin !== origin || !document.body) return;
+      for (const control of clicked) {
+        if (!control.isConnected || !visible(control)) clicked.delete(control);
+      }
+      const panels = new Set<Element>();
+      for (const panel of document.querySelectorAll(dialog)) {
+        if (panel.getAttribute("aria-label")?.trim() === "提示") panels.add(panel);
+      }
+      for (const title of document.querySelectorAll(heading)) {
+        if (title.childElementCount || title.textContent?.trim() !== "提示" || !visible(title)) continue;
+        const panel = title.closest(dialog);
+        if (panel) panels.add(panel);
+        else {
+          // Some versions render a plain header with its own X and no dialog role.
+          const header = title.closest('header,[class*="header" i]');
+          const overlay = title.parentElement?.closest('[class*="modal" i],[class*="popup" i],[class*="dialog" i]');
+          const container = overlay ?? header;
+          if (container && container !== document.body && container.querySelector(close)) panels.add(container);
+        }
+      }
+      for (const panel of [...panels].reverse()) {
+        if (!panel.isConnected || !visible(panel) ||
+          panel.querySelector('input,textarea,select,[contenteditable=true],.download-dialog-body,.lyrics-preflight-dialog') ||
+          /请勿频繁操作|内容可能涉及敏感主题|人声设定冲突|积分不足|获取\s*WAV\s*文件超时/u.test(panel.textContent ?? "")) continue;
+        const candidates = new Set<Element>();
+        for (const node of panel.querySelectorAll(close)) {
+          const button = node.closest<HTMLElement>('button,[role="button"]') ?? node;
+          const owner = button.closest(dialog);
+          if (!panel.contains(button) || (owner && owner !== panel) ||
+            !visible(button) || button.matches(':disabled,[aria-disabled=true]')) continue;
+          const label = (button.getAttribute("aria-label") || button.getAttribute("title") || button.textContent || "").trim();
+          const headerIcon = button.matches('button,[role="button"]') && button.closest('header,[class*="header" i]') &&
+            !label && button.querySelector("svg");
+          const icon = /^[×✕✖x]$/iu.test(button.textContent?.trim() || label) || (!button.textContent?.trim() &&
+            (/^(?:关闭此对话框|关闭弹窗|关闭|close)$/iu.test(label) || node.matches('.el-dialog__headerbtn,[class*="close" i],[class*="icon-x" i]')));
+          if (icon || headerIcon) candidates.add(button);
+        }
+        if (candidates.size !== 1) continue;
+        const [button] = candidates;
+        if (clicked.has(button)) continue;
+        clicked.add(button);
+        if (button instanceof HTMLElement) button.click();
+        else button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      }
+    };
+    // Audio progress and animated elements can update many times in the same frame.
+    let pending = 0;
+    const observer = new MutationObserver(() => {
+      if (pending) return;
+      pending = window.setTimeout(() => {
+        pending = 0;
+        scan();
+      }, 0);
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ["hidden", "aria-hidden", "aria-label", "class", "style", "open"] });
+    scan();
+    return () => { observer.disconnect(); clearTimeout(pending); };
+  }, sunoCnOrigin);
+  return { async [Symbol.asyncDispose]() {
+    await handle.evaluate(stop => stop()).catch(() => undefined);
+    await handle.dispose().catch(() => undefined);
+  } };
+}
+
 export async function runSunoCnBrowser(page: Page, input: PulePageInput, hooks: PulePageHooks,
   options: SunoBrowserOptions = {}) {
   const versions = sunoVersions.filter(version => !options.versions || options.versions.includes(version));
@@ -660,6 +734,7 @@ async function runSunoCnBrowserPass(page: Page, input: PulePageInput, hooks: Pul
     });
   }
   await guard();
+  await using prompts = await watchSunoPrompts(page);
   const model = page.locator(".create-model .current-model");
   await hooks.step("form");
   const form = page.locator(".c-suno");

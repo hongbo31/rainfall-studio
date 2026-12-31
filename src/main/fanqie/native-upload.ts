@@ -58,7 +58,9 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
     if (page.isClosed() || page.url() !== formUrl) throw Error('FANQIE_PAGE_SCOPE_CHANGED');
   };
   let accountProbe: Page | undefined;
+  let checkingAccount = false;
   const account = async () => {
+    checkingAccount = true;
     const read = async () => {
       callbacks.guard();
       const probe = accountProbe ??= await openBackgroundOfficialPage(page);
@@ -74,6 +76,7 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
     });
     callbacks.guard();
     if (current.accountId !== input.scope.accountId) throw Error('FANQIE_CATALOG_SCOPE_CHANGED');
+    checkingAccount = false;
   };
   let checkpoint='browser:home';
   const intent = async (step: string) => {checkpoint=step; await account(); await callbacks.intent(step); callbacks.guard();};
@@ -215,7 +218,11 @@ export async function executeFanqieNativeUpload(context: BrowserContext, input: 
       await page.close();
   }};
   } catch(error) {
-    await Promise.resolve(callbacks.trace?.trace(checkpoint,'error',page,undefined,error)).catch(()=>{});
+    // The detached identity probe may be the only tab that has finished navigating.
+    const probe = checkingAccount && accountProbe && !accountProbe.isClosed() ? accountProbe : undefined;
+    const failedStep = probe && checkpoint === 'browser:home' ? 'catalog:account' : checkpoint;
+    await Promise.resolve(callbacks.trace?.trace(failedStep,'error',probe ?? page,undefined,error))
+      .catch(()=>{});
     throw error;
   } finally {
     await accountProbe?.close().catch(() => {});

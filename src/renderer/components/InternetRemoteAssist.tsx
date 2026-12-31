@@ -1,3 +1,10 @@
+import { contractSmsConnection, pushContractSmsSnapshot, rememberContractSms } from "../fanqie-contract-sms";
+import {
+  readDesiredRemoteDevices,
+  remoteAssistBroadcast,
+  useRemoteControllerLeader,
+  writeDesiredRemoteDevices,
+} from "../remote-assist-coordinator";
 import { PhoneFlow, clearPhoneFlow } from "./PhoneFlow";
 import { PageCheck } from "./PageCheck";
 import React, { useEffect, useRef, useState } from "react";
@@ -178,10 +185,12 @@ export default function InternetRemoteAssist() {
   const [expanded, setExpanded] = useState("");
   const [smsRecords, setSmsRecords] = useState<RemoteSmsRecord[]>([]);
   const smsSeen = useRef(new Map<string, number>());
-  const desired = useRef(new Set<string>());
+  const isLeader = useRemoteControllerLeader();
+  const desired = useRef(new Set<string>(readDesiredRemoteDevices()));
   const paused = useRef(new Set<string>());
   const reconnectTimers = useRef(new Map<string, number>());
   const reconnectAttempts = useRef(new Map<string, number>());
+  const starting = useRef(new Set<string>());
   const current = entries.get(selected);
 
   useEffect(() => { devicesRef.current = devices; }, [devices]);
@@ -196,6 +205,20 @@ export default function InternetRemoteAssist() {
     return () => window.clearInterval(timer);
   }, [invite]);
 
+  useEffect(() => remoteAssistBroadcast.subscribe(message => {
+    if (message.type === "sms") {
+      setSmsRecords(records => records.some(record => record.id === message.record.id)
+        ? records
+        : [...records, message.record].slice(-500));
+    } else {
+      setSmsRecords([]);
+    }
+  }), []);
+
+  function persistDesiredDevices() {
+    writeDesiredRemoteDevices(desired.current);
+  }
+
   function clearReconnect(deviceId: string) {
     const timer = reconnectTimers.current.get(deviceId);
     if (timer !== undefined) window.clearTimeout(timer);
@@ -203,14 +226,16 @@ export default function InternetRemoteAssist() {
   }
 
   function scheduleReconnect(deviceId: string, label: string, delay?: number) {
-    if (!desired.current.has(deviceId) || paused.current.has(deviceId) || entries.has(deviceId)) return;
+    if (!desired.current.has(deviceId) || paused.current.has(deviceId) ||
+        entries.has(deviceId) || starting.current.has(deviceId)) return;
     clearReconnect(deviceId);
     const attempt = (reconnectAttempts.current.get(deviceId) ?? 0) + 1;
     reconnectAttempts.current.set(deviceId, attempt);
     const wait = delay ?? Math.min(15_000, 1_200 * 2 ** Math.min(attempt, 4));
     const timer = window.setTimeout(() => {
       reconnectTimers.current.delete(deviceId);
-      if (!desired.current.has(deviceId) || paused.current.has(deviceId) || entries.has(deviceId)) return;
+      if (!desired.current.has(deviceId) || paused.current.has(deviceId) ||
+          entries.has(deviceId) || starting.current.has(deviceId)) return;
       const online = devicesRef.current.some(device => device.id === deviceId && device.online);
       if (!online) {
         scheduleReconnect(deviceId, label, 3_000);
@@ -228,14 +253,19 @@ export default function InternetRemoteAssist() {
       paused.current.delete(deviceId);
       reconnectAttempts.current.delete(deviceId);
       clearReconnect(deviceId);
+      persistDesiredDevices();
       setExpanded(id => id === deviceId ? "" : id);
-    } else if (options.retry && options.label) {
+    }
+    // Remove the old entry before scheduling: the reconnect guard treats an
+    // existing session as busy and would otherwise drop the backoff timer.
+    if (session) entries.delete(deviceId);
+    if (!options.manual && options.retry && options.label) {
       scheduleReconnect(deviceId, options.label);
     }
     if (!session) return;
-    entries.delete(deviceId);
     session.flow.onopen = session.flow.onclose = null;
-    session.sms.onmessage = null;
+    contractSmsConnection(session.id, false);
+    session.sms.onopen = session.sms.onclose = session.sms.onmessage = null;
     try { session.flow.close(); } catch { /* already closed */ }
     try { session.sms.close(); } catch { /* already closed */ }
     session.peer.close();
@@ -267,8 +297,9 @@ export default function InternetRemoteAssist() {
         setDevices(list.devices);
         setConnectionError("");
         for (const device of list.devices) {
-          if (device.online && desired.current.has(device.id) && !entries.has(device.id) &&
-              !paused.current.has(device.id) && !reconnectTimers.current.has(device.id)) {
+          if (isLeader && device.online && desired.current.has(device.id) && !entries.has(device.id) &&
+              !starting.current.has(device.id) && !paused.current.has(device.id) &&
+              !reconnectTimers.current.has(device.id)) {
             scheduleReconnect(device.id, `${deviceLabel(device)} · ${device.name}`, 800);
           }
         }
@@ -296,16 +327,18 @@ export default function InternetRemoteAssist() {
     };
     // The maps and refs are stable; this effect owns the polling lifetime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entries]);
+  }, [entries, isLeader]);
 
   async function start(deviceId: string, label: string, automatic = false) {
-    if (entries.has(deviceId)) return;
+    if (!isLeader || entries.has(deviceId) || starting.current.has(deviceId)) return;
     const lifetime = controller.current;
     if (!lifetime || lifetime.signal.aborted) return;
+    starting.current.add(deviceId);
     select(deviceId);
     desired.current.add(deviceId);
     paused.current.delete(deviceId);
     clearReconnect(deviceId);
+    persistDesiredDevices();
     setError("");
     let peer: RTCPeerConnection | undefined;
     try {
@@ -357,6 +390,18 @@ export default function InternetRemoteAssist() {
       flow.onopen = flow.onclose = input.onopen = input.onclose = () => {
         if (entries.get(deviceId) === session) render(value => value + 1);
       };
+      const smsConnection = () => {
+        if (entries.get(deviceId) !== session) return;
+        const open = sms.readyState === "open";
+        contractSmsConnection(session.id, open);
+        // Arm the process-wide contract SMS router as soon as the phone link is
+        // up, even before the first message or a mounted Fanqie signing panel;
+        // otherwise the upload state machine waits for a snapshot that only an
+        // inbound SMS would otherwise create (chicken-and-egg around “获取验证码”).
+        if (open) pushContractSmsSnapshot();
+      };
+      sms.onopen = sms.onclose = smsConnection;
+      smsConnection();
       sms.onmessage = event => {
         if (entries.get(deviceId) !== session ||
           typeof event.data !== "string" || event.data.length > 16_000) return;
@@ -385,6 +430,9 @@ export default function InternetRemoteAssist() {
               receivedAt: now,
             };
             setSmsRecords(prev => [...prev, record].slice(-500));
+            rememberContractSms(session.id, text, now, record.code);
+            pushContractSmsSnapshot();
+            remoteAssistBroadcast.post({type: "sms", record});
           } else {
             if (session.smsAlerts.length >= 50) session.smsAlerts.shift();
             session.smsAlerts.push(value.data.category);
@@ -444,6 +492,7 @@ export default function InternetRemoteAssist() {
       else if (retryable) scheduleReconnect(deviceId, label, 2_000);
       if (!lifetime.signal.aborted) setError(label + " · " + (failure as Error).message);
     } finally {
+      starting.current.delete(deviceId);
       render(value => value + 1);
     }
   }
@@ -505,26 +554,27 @@ export default function InternetRemoteAssist() {
     <section className="panel remote-assist-setup" aria-label="互联网远控设备">
       <div className="remote-assist-panel-heading">
         <div>
-          <h2>安卓设备 {deviceList && !connectionError && <small>{devices.length} 台</small>}</h2>
+          <h2>水母远控设备 {deviceList && !connectionError && <small>{devices.length} 台</small>}</h2>
           <p className="remote-assist-subtitle">多台设备可同时在线；网络抖动后自动重连，手动断开、移除或退出工作坊后停止。</p>
         </div>
       </div>
       {configured === false && <p role="status">公网远控服务尚未配置。</p>}
+      {configured && !isLeader && <p role="status">另一个工作坊页面正在保持手机连接；短信会共享到当前页面，本页不会重复抢占设备。</p>}
       {configured && <>
         <div className="remote-assist-codes">
           {appQr && <section className="remote-assist-code" aria-label="安装安卓 App">
             <img className="remote-assist-qr" src={appQr} alt="安卓 App 下载二维码" />
             <div>
-              <h3>下载安卓 App</h3>
+              <h3>下载水母远控 App</h3>
               <p>用手机浏览器扫码，安装或更新至最新版。覆盖安装会保留同一台设备身份。</p>
-              <button type="button" onClick={() => void request("download").catch(failure => setError(failure.message))}>下载安卓 App</button>
+              <button type="button" onClick={() => void request("download").catch(failure => setError(failure.message))}>下载水母远控 App</button>
             </div>
           </section>}
           <section className="remote-assist-code" aria-label="手机配对">
             {qr && invite && <img className="remote-assist-qr" src={qr} alt="安卓配对二维码" />}
             <div>
               <h3>扫码配对</h3>
-              <p>在 Rainfall 远控里点「扫码配对」，扫此处的二维码。已配对手机升级后仍复用原设备编号。</p>
+              <p>在水母远控里点「扫码配对」，扫此处的二维码。已配对手机升级后仍复用原设备编号。</p>
               <button type="button" className="primary" disabled={pairing} onClick={() => void pair()}>
                 {pairing ? "生成中…" : qr ? "刷新配对码" : "配对手机"}
               </button>
@@ -582,7 +632,8 @@ export default function InternetRemoteAssist() {
                   }}>{expanded === device.id ? "缩小" : "放大"}</button>}
                   {session ? <button type="button" className="remote-assist-danger-button" onClick={() => disconnect(device.id)}>
                     {session.state === "connected" ? "断开" : "取消"}
-                  </button> : <button type="button" className="primary" disabled={!device.online}
+                  </button> : <button type="button" className="primary" disabled={!device.online || !isLeader}
+                    title={!isLeader ? "另一个工作坊页面正在保持连接" : undefined}
                     onClick={() => void start(device.id, label)}>
                     {desired.current.has(device.id) && device.online ? "立即重连" : "连接"}
                   </button>}
@@ -606,7 +657,10 @@ export default function InternetRemoteAssist() {
         <div className="remote-sms-actions">
           {copyNotice && <span role="status">{copyNotice}</span>}
           <button type="button" disabled={!smsRecords.length} onClick={exportCsv}>导出 CSV</button>
-          <button type="button" disabled={!smsRecords.length} onClick={() => setSmsRecords([])}>清空列表</button>
+          <button type="button" disabled={!smsRecords.length} onClick={() => {
+            setSmsRecords([]);
+            remoteAssistBroadcast.post({type: "sms-cleared"});
+          }}>清空列表</button>
         </div>
       </div>
       {smsRecords.length ? <div className="remote-sms-table-wrap">

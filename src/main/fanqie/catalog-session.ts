@@ -19,6 +19,7 @@ import type {AccountLoginState} from '../../shared/platform-accounts';
 import {fanqieCatalogPath,FanqieCatalogRowError,type FanqieCatalog,type FanqieCatalogQuery,type FanqieCatalogReport} from '../../shared/fanqie-catalog';
 import {fanqieDownloadIssues} from '../../shared/fanqie-downloads';
 import {platformImageFailure} from '../../shared/platform-image';
+import {captureAutomationFailure} from '../automation-diagnostics';
 import type {FanqieDirectoryTracePort} from './directory-trace';
 import {fanqieRosterNameKey, searchFanqieDirectorySinger, type FanqieArtistPage, type FanqieDirectorySinger} from './artist-creation';
 type AccountDocument = Page | Frame;
@@ -280,11 +281,28 @@ export class FanqieCatalogSession {
         guard();
         if (page.url() !== fanqieHomeUrl && !isOfficialSignInRoute(page.url(), fanqieOrigin)) throw Error('FANQIE_PAGE_SCOPE_CHANGED');
       } catch (error) {
+        await this.captureFailure('browser:login',page,error);
         await page.close().catch(() => {});
         throw error;
       }
     }, {independentDirectory: true});
   }
+  async contractAccountKey(context: BrowserContext, guard: () => void) {
+    const {accountKey} = await this.observeAccount(context,guard,async () => null);
+    const expected = this.profile()?.accountKey;
+    if (expected && accountKey !== expected) throw Error('FANQIE_ACCOUNT_IDENTITY_MISMATCH');
+    return accountKey;
+  }
+
+  private async captureFailure(step:string,page:Page,error:unknown,trace?:FanqieDirectoryTracePort) {
+    if (trace) await trace.trace(step,'error',page,undefined,error);
+    else if (this.options.available()) {
+      // One-off checks have no directory trace. Preserve the failing tab before it is closed.
+      await captureAutomationFailure(this.options.root, 'fanqie', step, page, fanqieCatalogError(error).code,
+        undefined, error, undefined, 'layout').catch(() => {});
+    }
+  }
+
   private async observeAccount<T>(
     context: BrowserContext,
     guard: () => void,
@@ -339,7 +357,7 @@ export class FanqieCatalogSession {
       if (verifyAfterRead) await trace?.trace('catalog:account','ok',page,undefined,undefined,{accountIdentityChecks:2});
       return { value, accountId, accountKey, maskedAccount: '***' + accountId.slice(-4) };
     } catch(error) {
-      await trace?.trace(checkpoint,'error',page,undefined,error);
+      await this.captureFailure(checkpoint,page,error,trace);
       throw error;
     } finally {releaseTrace?.();}
   }
@@ -452,6 +470,33 @@ export class FanqieCatalogSession {
     if (this.opening) await this.opening;
     return this.openWindow('visible', true);
   }
+  private releaseBrowser(context:BrowserContext) {
+    if(this.context!==context)return;
+    this.context=undefined;
+    this.browserMode=undefined;
+    this.verifiedAccountKey=undefined;
+    this.loginCheck=undefined;
+    this.report=undefined;
+  }
+  async openContractWindow() {
+    const generation=this.options.generation();
+    try {
+      return await this.ui("open");
+    } catch(error) {
+      // Recover a stale window only before the scan. Never replay a contract click or a request.
+      const code=fanqieCatalogError(error).code;
+      if(code!=="FANQIE_BROWSER_PAGE_CLOSED" && code!=="FANQIE_BROWSER_CONNECTION_REQUIRED")throw error;
+      this.assertCurrent(generation);
+      const stale=this.context;
+      if(this.busy || this.directoryOperations || stale?.pages().some(page=>!page.isClosed()))throw error;
+      if(stale){
+        await stale.close();
+        if(this.context===stale)this.releaseBrowser(stale);
+      }
+      this.assertCurrent(generation);
+      return this.ui("open");
+    }
+  }
   private async openWindow(requested:BrowserMode, foreground:boolean, trace?:FanqieDirectoryTracePort, onStartupPage?: (page:Page)=>void) {
     const generation = this.options.generation(); this.assertCurrent(generation);
     if (this.busy) throw Error('FANQIE_BROWSER_BUSY');
@@ -487,15 +532,7 @@ export class FanqieCatalogSession {
       this.browserMode = requested;
       this.mark('浏览器已连接，正在打开番茄');
       context.setDefaultTimeout(15000); context.setDefaultNavigationTimeout(20000);
-      context.on('close', () => {
-        if (this.context === context) {
-          this.context = undefined;
-          this.browserMode = undefined;
-          this.report = undefined;
-          this.verifiedAccountKey = undefined;
-          this.loginCheck = undefined;
-        }
-      });
+      context.on('close', () => this.releaseBrowser(context));
       this.assertCurrent(generation);
       const page = context.pages().find(p => !p.isClosed()) ?? await context.newPage();
       // A new session starts at Home. Never navigate an existing upload or contract editor.
@@ -507,7 +544,7 @@ export class FanqieCatalogSession {
         });
         await trace?.trace('browser:home','ok',page);
       } catch(error) {
-        await trace?.trace('browser:home','error',page,undefined,error);
+        await this.captureFailure('browser:home',page,error,trace);
         throw error;
       } finally {unwatch?.();}
       this.mark('工作窗口已连接');

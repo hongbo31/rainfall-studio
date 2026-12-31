@@ -454,6 +454,8 @@ for (const keys of [["description"], ["analysis"], ["description", "analysis"]])
     const task = writer.next(requestId);
     const [item] = new CenterStore(x.repo).all("item", { field: "runId", values: [run.id] });
     const [attempt] = new CenterStore(x.repo).stagesForRunItem(run.id, item.id);
+    assert.equal(task.owner.runId, run.id);
+    assert.equal(task.owner.attemptId, attempt.id);
     const referenceId = attempt.result.styleReferenceId;
     assert.ok(referenceId);
     const pair = compiled.exports.drawStyleContext(x.repo, category, { referenceId, description: true, analysis: true });

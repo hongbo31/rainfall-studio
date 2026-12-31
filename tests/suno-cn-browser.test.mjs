@@ -27,6 +27,50 @@ const { runSunoCnBrowser, puleStartSchema, createPuleBrowserJobs, PlatformBrowse
   captureAutomationFailure, listAutomationFailures, platformPageUrls, sunoCnOrigin, cleanPuleGeneratedText } = createRequire(import.meta.url)(bundle);
 const html = await fs.readFile(new URL("./fixtures/suno-cn-browser.html", import.meta.url), "utf8");
 
+test("苏诺连续关闭不同文案的提示 X，保留业务弹框并在退出时停止监听", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const body = html.replace("SCENARIO", "default").replace("</script>", `
+    window.closes = [];
+    window.notice = (id, title, icon) => {
+      const box = document.createElement("section");
+      box.setAttribute("role", "dialog");
+      box.style.cssText = "position:fixed;inset:0;z-index:3000;background:#0008";
+      box.innerHTML = '<header><span>' + title + '</span>' + icon + '</header><p>' + id +
+        '</p><button>前往续费</button><button>关闭</button>';
+      box.onclick = event => {
+        const button = event.target.closest("button");
+        window.closes.push(button?.parentNode.tagName === "HEADER" ? id : "wrong");
+        box.remove();
+      };
+      document.body.append(box);
+    };
+    document.body.insertAdjacentHTML("beforeend",
+      '<div class="custom-popup"><div class="popup-header"><span>提示</span><button>×</button></div></div>');
+    const plain = document.querySelector(".custom-popup");
+    plain.querySelector("button").onclick = () => { window.closes.push("无角色标题"); plain.remove(); };
+    notice("会员权益即将到期", "提示", '<button aria-label="关闭此对话框"><svg></svg></button>');
+    notice("不同的活动内容", "提示", '<button>×</button>');
+    byId("custom").addEventListener("click", () => setTimeout(() =>
+      notice("异步出现", "提示", '<button class="dialog-close"><svg></svg></button>'), 15));
+    document.body.insertAdjacentHTML("beforeend", '<aside role="dialog"><h2>下载 WAV</h2><button>×</button></aside>');
+  </script>`);
+  await page.route("**/*", route => route.request().url() === sunoCnOrigin + "/home/"
+    ? route.fulfill({ contentType: "text/html; charset=utf-8", body }) : route.abort());
+  await assert.rejects(runSunoCnBrowser(page, {
+    requestId: randomUUID(), accountId: randomUUID(), artistId: randomUUID(), mode: "custom",
+    title: "隔离表单", instrumental: true, style: "安静", lyrics: "",
+  }, {
+    guard: () => {}, step: () => {}, beforeGeneration: () => { throw Error("FORM_REACHED"); },
+    beforeCharge: () => assert.fail("unexpected submission"),
+  }, { prepareOnly: true, control: 2000, poll: 25 }), /FORM_REACHED/u);
+  assert.deepEqual(await page.evaluate(() => window.closes), ["不同的活动内容", "会员权益即将到期", "无角色标题", "异步出现"]);
+  assert.equal(await page.locator("aside button").count(), 1);
+  await page.evaluate(() => window.notice("手动页面", "提示", "<button>×</button>"));
+  assert.equal(await page.locator("section[role=dialog]").count(), 1);
+});
+
 test("苏诺等我的歌曲加载完成并排除重绘的历史歌曲，只下载本轮列表前两首", { timeout: 12_000 }, async t => {
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
@@ -392,6 +436,7 @@ for (const scenario of ["menu hydration", "network evidence", "retry", "reload r
       const [entry] = await listAutomationFailures(root);
       assert.equal(entry.id, capture.screenshotId);
       assert.equal(entry.hasScreenshot, true);
+      assert.equal(entry.hasHtml, true);
       assert.equal(entry.sunoWav.providerNotice, "timeout");
       assert.equal(entry.sunoWav.providerRetries, 3);
       assert.equal(entry.sunoWav.providerRefreshes, 3);

@@ -447,10 +447,11 @@ function taskService(s: Studio) {
         (qishuiStudio && state === "waiting");
       let items = readItems ? store.all("item", itemScope) : [];
       if (qishuiStudio && state === "waiting" && items.some(item => item.state === "unknown" &&
-          item.reason === "QISHUI_EXPORT_RETRY_UNCONFIRMED")) {
+          (item.reason === "QISHUI_EXPORT_RETRY_UNCONFIRMED" || item.reason === qishuiAiExportReview))) {
         const center = s.planCenterService();
         const next = center.next({ runId: id });
-        if (next?.stage === "music_submit" && next.state === "unknown" && next.reason === "QISHUI_EXPORT_RETRY_UNCONFIRMED") {
+        if (next?.stage === "music_submit" && next.state === "unknown" &&
+            (next.reason === "QISHUI_EXPORT_RETRY_UNCONFIRMED" || next.reason === qishuiAiExportReview)) {
           // Recompute older waiting summaries from the terminal browser attempt before dispatching another plan.
           center.refreshPublication(id);
           run = store.get("run", id) ?? run;
@@ -459,8 +460,15 @@ function taskService(s: Studio) {
         }
       }
       const activities = includeActivities ? planActivities(store, run, items) : undefined;
-      if (qishuiStudio && run.state === "blocked" && run.reason === qishuiAiExportReview)
+      if (qishuiStudio && state === "blocked" && run.reason === qishuiAiExportReview) {
+        // Settle the failed export for the parent only. Keep the original checkpoint for manual recovery.
+        const attempt = store.all("stage", itemScope).find(row => row.stage === "music_submit" &&
+          row.state === "unknown" && row.reason === qishuiAiExportReview &&
+          items.some(item => item.id === row.itemId && item.state === "unknown"));
+        const issue = attempt?.result?.exportIssue;
+        if (typeof issue === "string" && issue.trim()) return { state, failure: issue, activities };
         return { state: "action_required", detail: "已生成，导出待核对", activities };
+      }
       if (local) {
         const detail = local === "netease" ? run.neteasePublication?.detail ?? run.reason :
           local === "migu" ? miguRunDetail(run) : run.reason && (fanqieDownloadIssues[run.reason] ?? run.reason);

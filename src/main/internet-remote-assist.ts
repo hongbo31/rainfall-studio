@@ -8,7 +8,7 @@ const messages: Record<string, string> = {
   OCR_FAILED: "文字识别失败，请检查 Windows 识别语言包，或缩小选区后重试。",
   REMOTE_UNCONFIGURED: "此客户端尚未配置公网远控服务。",
   UNAUTHORIZED: "远控账号验证失败，请检查登录和服务配置。",
-  DEVICE_OFFLINE: "请在手机打开 Rainfall 远控 App，等待设备上线。",
+  DEVICE_OFFLINE: "请在手机打开水母远控 App，等待设备上线。",
   DEVICE_BUSY: "这台手机已有连接请求，请先结束该会话。",
   DEVICE_LIMIT: "设备数量已达上限，请先移除不用的设备。",
   SESSION_ENDED: "远控会话已结束。",
@@ -32,7 +32,7 @@ export function resolveInternetRemoteSettings(env = process.env): { url?: string
   return {};
 }
 
-export function createInternetRemoteAssist({ url, key, settings, tokenForOrigin, available, openExternal, writeClipboard, fetcher = fetch }: {
+export function createInternetRemoteAssist({ url, key, settings, tokenForOrigin, available, openExternal, writeClipboard, onContractSms, fetcher = fetch }: {
   url?: string;
   key?: string;
   settings?: () => { url?: string; key?: string };
@@ -40,6 +40,7 @@ export function createInternetRemoteAssist({ url, key, settings, tokenForOrigin,
   available: () => boolean;
   openExternal?: (url: string) => Promise<void>;
   writeClipboard?: (text: string) => Promise<void> | void;
+  onContractSms?: (snapshot: unknown) => void;
   fetcher?: typeof fetch;
 }) {
   function currentSettings() {
@@ -59,6 +60,15 @@ export function createInternetRemoteAssist({ url, key, settings, tokenForOrigin,
     if (action === "status") return { ok: true, value: { configured: Boolean(origin), downloadUrl } };
     if (!origin) return error("REMOTE_UNCONFIGURED");
     if (!available()) return error("MEMBERSHIP_REQUIRED");
+    if (action === "contractSms") {
+      if (!onContractSms) return { ok: false, error: { code: "SMS_INBOX_UNAVAILABLE", message: "签约短信收件箱不可用。" } };
+      try {
+        onContractSms(input);
+        return { ok: true, value: { accepted: true } };
+      } catch {
+        return { ok: false, error: { code: "INVALID_CONTRACT_SMS", message: "签约短信快照格式无效。" } };
+      }
+    }
     if (action === "inspectText") {
       try { return { ok: true, value: await readPageText(input) }; }
       catch { return error("OCR_FAILED"); }

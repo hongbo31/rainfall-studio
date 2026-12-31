@@ -187,7 +187,7 @@ export const methodSchemas: Record<string, z.ZodType> = {
   'automation.browser.configure':automationBrowserUpdateSchema,
   'automation.screenshot.list':z.strictObject({runId:z.uuid().optional()}),
   'automation.screenshot.history':automationFailureHistoryRequestSchema,
-  'automation.screenshot.open':z.strictObject({id}),
+  'automation.screenshot.open':z.strictObject({id,artifact:z.literal('html').optional()}),
   "artist.save": z.object({
     id: id.optional(),
     name: z.string().trim().min(1).max(artistNameLimit).optional(),
