@@ -58,8 +58,9 @@ export function createInternetRemoteAssist({ url, key, settings, tokenForOrigin,
   return async (action: unknown, input: unknown): Promise<RpcResult> => {
     const { origin, key: currentKey, downloadUrl } = currentSettings();
     if (action === "status") return { ok: true, value: { configured: Boolean(origin), downloadUrl } };
-    if (!origin) return error("REMOTE_UNCONFIGURED");
-    if (!available()) return error("MEMBERSHIP_REQUIRED");
+    // SMS mirroring is a local renderer-to-signing-inbox bridge. It must remain
+    // available before remote signaling configuration/membership checks, otherwise
+    // the first empty heartbeat cannot arm the contract verification machine.
     if (action === "contractSms") {
       if (!onContractSms) return { ok: false, error: { code: "SMS_INBOX_UNAVAILABLE", message: "签约短信收件箱不可用。" } };
       try {
@@ -69,6 +70,8 @@ export function createInternetRemoteAssist({ url, key, settings, tokenForOrigin,
         return { ok: false, error: { code: "INVALID_CONTRACT_SMS", message: "签约短信快照格式无效。" } };
       }
     }
+    if (!origin) return error("REMOTE_UNCONFIGURED");
+    if (!available()) return error("MEMBERSHIP_REQUIRED");
     if (action === "inspectText") {
       try { return { ok: true, value: await readPageText(input) }; }
       catch { return error("OCR_FAILED"); }

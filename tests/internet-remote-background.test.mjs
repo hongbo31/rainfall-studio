@@ -13,9 +13,14 @@ const manifest = read("android/internet-remote/AndroidManifest.xml");
 
 test("工作坊切页只隐藏已打开的远控页，不卸载活动会话", () => {
   assert.match(main, /if \(p === "remote-assist"\) setRemoteMounted\(true\)/);
-  assert.match(main, /remoteMounted &&/);
+  assert.match(main, /\(remoteMounted \|\| remoteSmsEnabled\) &&/);
   assert.match(main, /hidden=\{page !== "remote-assist"\}/);
   assert.doesNotMatch(main, /page === "remote-assist" && <MemoRemoteAssist/);
+});
+
+test("已配对设备刷新后恢复隐藏远控会话，并持续镜像签约短信快照", () => {
+  assert.match(main, /readDesiredRemoteDevices\(\)\.length > 0/);
+  assert.match(main, /useContractSmsPush\(remoteSmsEnabled\)/);
 });
 
 test("安卓离开页面、锁屏和短暂心跳超时不主动结束连接", () => {

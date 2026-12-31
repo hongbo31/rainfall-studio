@@ -9,3 +9,5 @@
 如更新源异常，暂停新版分发，核对上版清单、账号服务与数据根，必要时恢复 preview.60 公开入口。已升级用户先验证备份兼容性。重建时从发布标签独立检出，保留原工作树与原入口。
 
 首轮打包期间本地又同步了 contract-sms-router.ts 和相关用例。为避免首条短信抵达前卡住，初始化空收件箱，仍按请求时间核实新短信。随正式包重新验收。首轮为未交付的候选。
+
+正式候选锁定于本轮 16:00 的配套修复。以开发检出最终实现为准，替换首轮试用的空收件箱初值。src/renderer/main.tsx 在有历史连接设备时维持同步，src/main/internet-remote-assist.ts 接收本机短信快照，src/main/fanqie/contract-sms-router.ts 继续校验快照，保留请求时间检查。对应 contract-sms-router、internet-remote-background、internet-remote-sms 测试使用隔离目录和模拟输入。候选须按同一标签完整重验。

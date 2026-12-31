@@ -16,20 +16,8 @@ export const contractSmsSnapshotSchema = z.strictObject({
   codes: z.array(contractSmsCodeSchema).max(20),
 });
 
-function emptyContractSmsSnapshot() {
-  return {hasSms: false, observedAt: Date.now(), codes: []};
-}
-
 class ContractSmsRouter {
   private readonly inbox = new ContractSmsInbox();
-
-  constructor() {
-    // Arm the signing state machine before the renderer/remote SMS channel has
-    // pushed its first snapshot. The machine still waits for a fresh code and
-    // enforces request/countdown timing; this only removes the deadlock where
-    // an undefined router prevented the first “获取验证码” click.
-    this.inbox.update(emptyContractSmsSnapshot());
-  }
 
   update(input: unknown) {
     const snapshot = contractSmsSnapshotSchema.parse(input);

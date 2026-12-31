@@ -101,6 +101,18 @@ test("remote SMS snapshots enter the account-independent contract inbox", async 
     onContractSms: () => { throw new Error("INVALID_CONTRACT_SMS"); },
   });
   assert.equal((await rejecting("contractSms", { hasSms: true })).ok, false);
+
+  // The signing heartbeat is local IPC and must not be blocked by missing remote
+  // configuration or an expired membership/signaling entitlement.
+  const localOnly = [];
+  const unconfigured = createInternetRemoteAssist({
+    available: () => false,
+    tokenForOrigin: () => undefined,
+    onContractSms: snapshot => localOnly.push(snapshot),
+  });
+  const emptySnapshot = { hasSms: false, observedAt: 1_798_000_000_001, codes: [] };
+  assert.deepEqual(await unconfigured("contractSms", emptySnapshot), { ok: true, value: { accepted: true } });
+  assert.deepEqual(localOnly, [emptySnapshot]);
 });
 
 test("TXT export preserves every body and its order", () => {
