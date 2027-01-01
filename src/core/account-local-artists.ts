@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   artistNameFromSinger, artistNameLimit, artistProfileSchema, baseArtistDefaults,
-  secondSingerSchema, type ArtistMusicType, type ArtistProfile, type ArtistSongAttribute, type SecondSinger,
+  secondSingerSchema, type ArtistMusicType, type NeteaseArtistProfile, type ArtistSongAttribute, type SecondSinger,
 } from "../shared/local-artist";
 import type { ArtistDefaults } from "../shared/schemas";
 import type { Repository, Row } from "./database";
@@ -55,7 +55,7 @@ type SaveLocalArtist = {
   originalWorkId?: string | null;
   isAiWork?: boolean;
   hasCopyrightProof?: boolean;
-  profile: ArtistProfile;
+  profile: NeteaseArtistProfile;
   secondSinger?: SecondSinger | null;
   promptTemplateId: string | null;
   lyricStyleId?: string | null;
@@ -81,6 +81,7 @@ export function saveAccountLocalArtist(repo: Repository, input: SaveLocalArtist)
   return repo.transaction(() => {
     const previous = id ? repo.get("accountLocalArtists", id) : undefined;
     if (previous?.revision !== expected) throw Error("REVISION_CONFLICT");
+    if (defaults.neteaseAlbum && !accountId) throw Error("ARTIST_ACCOUNT_MISMATCH");
     if (accountId) {
       if (previous?.accountId && previous.accountId !== accountId) throw Error("ARTIST_ACCOUNT_MISMATCH");
       const owner = repo.get("accounts", accountId);

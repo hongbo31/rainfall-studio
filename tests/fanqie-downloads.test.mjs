@@ -1154,6 +1154,81 @@ test("converted duplicate audio remains a review item rather than an ordinary fa
   assert.equal(run.uploads.length, 1);
 });
 
+
+for (const receipt of ["late", "absent", "ambiguous"]) test("old unmapped rejection after new uploads: " + receipt, async t => {
+  const f = archiveFixture(t);
+  f.song(folderA, "旧批次甲");
+  f.song(folderA, "旧批次乙");
+  const run = uploadFixture(f);
+  const execute = run.options.executeDirectoryForm;
+  run.options.executeDirectoryForm = async (_context, _songs, callbacks) => {
+    await callbacks.intent("first-step:preflight");
+    await callbacks.intent("first-step:confirm-upload");
+    throw Error("FANQIE_SUBMISSION_REJECTION_UNMAPPED");
+  };
+  const original = new FanqieUploadBroker(run.options);
+  await run.configure({ limit: 12, signContract: false }, original);
+  const first = await run.preview(original);
+  const held = await original.ui("publishDownloads", { fingerprint: first.fingerprint, consent: true });
+  assert.equal(held.issue, "FANQIE_SUBMISSION_REJECTION_UNMAPPED");
+  f.song(folderA, "本轮新歌");
+  const inspect = run.options.session.inspect;
+  run.options.session.inspect = async (...args) => {
+    const result = await inspect(...args);
+    const checkingOldBatch = args[4].length > 0 && args[4].every(query => query.id || query.waitForReceipt);
+    const rows = result.catalog.rows.filter(row => args[4].some(query =>
+      query.title === row.title && (row.title === "本轮新歌" || checkingOldBatch)));
+    return {...result, catalog: {...result.catalog, rows, total: rows.length}};
+  };
+  run.options.executeDirectoryForm = async (...args) => {
+    const page = await execute(...args);
+    page.url = () => catalogUrl;
+    if (receipt !== "absent") run.addRow("旧批次甲");
+    if (receipt === "ambiguous") run.addRow("旧批次甲");
+    return page;
+  };
+  const broker = new FanqieUploadBroker(run.options);
+  const next = await run.preview(broker);
+  const waiting = await broker.ui("publishDownloads", {
+    fingerprint: next.fingerprint, consent: true, replaceBatchId: held.id, signContract: false,
+  });
+  assert.equal(waiting.state, "awaiting_signature");
+  Object.assign(run.rows[0], {stage: "reviewing", officialStatus: "审核中"});
+  observeVerification(f.root, waiting);
+  const batch = await broker.ui("reconcileDownloads");
+  assert.deepEqual(run.forms, [["本轮新歌"]]);
+  assert.equal(batch.state, "needs_review");
+  assert.equal(batch.items.find(item => item.title === "本轮新歌").state, "uploaded");
+  const a = batch.items.find(item => item.title === "旧批次甲");
+  const b = batch.items.find(item => item.title === "旧批次乙");
+  assert.equal(a.state, receipt === "late" ? "uploaded" : "needs_review");
+  assert.equal(a.workId, receipt === "late" ? run.rows[1].id : undefined);
+  assert.equal(b.issue, "FANQIE_AUDIO_JOB_PENDING");
+  assert.equal(b.pendingSubmissionIssue, "FANQIE_SUBMISSION_REJECTION_UNMAPPED");
+  assert.equal(b.pendingJobId, undefined);
+  assert.equal(run.contracts.flat().includes(run.rows[1]?.id), false);
+  const reopened = await run.preview(new FanqieUploadBroker(run.options));
+  assert.equal(reopened.batch.items.find(item => item.title === "旧批次乙").pendingSubmissionIssue,
+    "FANQIE_SUBMISSION_REJECTION_UNMAPPED");
+  const traceFile = path.join(f.root, "production", "fanqie", "download-runs", batch.id, "trace.jsonl");
+  const end = fs.readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line))
+    .findLast(row => row.step === "directory:complete");
+  assert.equal(end.event, "error");
+  assert.equal(end.code, "FANQIE_AUDIO_JOB_PENDING");
+  assert.equal(end.details.candidateCount, 3);
+  assert.equal(end.details.submittedCount, receipt === "late" ? 2 : 1);
+  assert.equal(end.details.unresolvedCount, receipt === "late" ? 1 : 2);
+  if (receipt === "absent") {
+    const later = run.addRow("旧批次乙", "reviewing", "审核中");
+    const reviewed = await new FanqieUploadBroker(run.options).ui("reconcileDownloads");
+    const recovered = reviewed.items.find(item => item.title === "旧批次乙");
+    assert.equal(recovered.workId, later.id);
+    assert.equal(recovered.pendingSubmissionIssue, undefined);
+    assert.equal(reviewed.items.find(item => item.title === "旧批次甲").state, "needs_review");
+  }
+  assert.equal(run.forms.length, 1);
+});
+
 test("a final upload intent without a receipt stays blocked across a new directory execution", async t => {
   const f = archiveFixture(t);
   f.song(folderA, "确认后回执未知");

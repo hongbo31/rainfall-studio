@@ -37,6 +37,8 @@ export type SigningTiming = {
   postSignatureDelayMs: number;
   resendClickIntervalMs: number;
   signatureMissingTimeoutMs?: number;
+  sendConfirmationTimeoutMs?: number;
+  maxSendClicks?: number;
   clockSkewMs: number;
 };
 
@@ -130,6 +132,22 @@ export function inspectSigningDom(): DomInspection {
   const codeInput = unique(codeInputs);
   if (codeInput) codeInput.setAttribute(TARGET_ATTRIBUTE, "code-input");
 
+  // Current letsign releases render the resend countdown as an input suffix
+  // (often a sibling text node such as “44s”) and hide the original request
+  // control. Search only the small input wrapper, never the whole contract.
+  let embeddedCountdownSeconds: number | undefined;
+  if (codeInput) {
+    let scope: Element | null = codeInput.parentElement;
+    for (let depth = 0; scope && depth < 3 && embeddedCountdownSeconds === undefined; depth += 1, scope = scope.parentElement) {
+      // innerText excludes <script> source and hidden countdown templates;
+      // textContent would otherwise match the fixture/bundle’s "59s" literal.
+      const renderedText = scope instanceof HTMLElement ? scope.innerText : text(scope);
+      const match = renderedText.replace(/\s+/gu, " ").trim()
+        .match(/(?<![\d:])(\d{1,3})\s*(?:s|秒)(?![a-zA-Z])/u);
+      if (match) embeddedCountdownSeconds = Number(match[1]);
+    }
+  }
+
   const interactive = "button,a,[role=button],span,div,div[class*='btn'],div[class*='button']";
   const requestPattern = /^(?:获取验证码|重新获取(?:验证码)?|重新发送(?:验证码)?|\d+\s*(?:s|秒)(?:后)?(?:重新获取|重新发送)?(?:验证码)?)$/u;
   const requestNodes = [...document.querySelectorAll<HTMLElement>(interactive)]
@@ -143,9 +161,11 @@ export function inspectSigningDom(): DomInspection {
   const requestDisabled = !!request && (request.matches(":disabled,[aria-disabled=true]") ||
     request.getAttribute("aria-disabled") === "true");
   const countdownMatch = requestLabel.match(/(\d{1,3})\s*(?:s|秒)/u);
-  const countdownRemainingSeconds = requestCounting && countdownMatch
+  const requestCountdownSeconds = requestCounting && countdownMatch
     ? Number(countdownMatch[1])
     : undefined;
+  const countdownRemainingSeconds = requestCountdownSeconds ?? embeddedCountdownSeconds;
+  const countdownVisible = countdownRemainingSeconds !== undefined || requestDisabled;
   if (request) request.setAttribute(TARGET_ATTRIBUTE, "request");
 
   const confirmPattern = /^(?:确定|确认|验证|提交|确认验证)$/u;
@@ -321,7 +341,7 @@ export function inspectSigningDom(): DomInspection {
     documentReady,
     linkNotReady,
     request: !!request,
-    requestCounting,
+    requestCounting: countdownVisible,
     requestDisabled,
     countdownRemainingSeconds,
     codeInput: !!codeInput,
@@ -361,6 +381,8 @@ export class ContractSigningMachine {
   private lastSignClickAt?: number;
   private signClicks = 0;
   private resendPending = false;
+  private sendClicks = 0;
+  private lastSendClickAt?: number;
   private stopped = false;
   private busy = false;
 
@@ -417,6 +439,8 @@ export class ContractSigningMachine {
     this.lastPollAt = 0;
     this.waitingSms = false;
     this.resendPending = false;
+    this.sendClicks = 0;
+    this.lastSendClickAt = undefined;
     this.captureBaseline();
   }
 
@@ -430,6 +454,8 @@ export class ContractSigningMachine {
     this.lastPollAt = 0;
     this.waitingSms = false;
     this.resendPending = true;
+    this.sendClicks = 0;
+    this.lastSendClickAt = undefined;
     this.phaseAt = now;
   }
 
@@ -640,6 +666,8 @@ export class ContractSigningMachine {
           return;
         }
         this.armedAt = now;
+        this.lastSendClickAt = now;
+        this.sendClicks = 1;
         this.attachedToActiveCountdown = false;
         this.countdownChecked = false;
         this.polls = 0;
@@ -655,25 +683,55 @@ export class ContractSigningMachine {
           ? 0
           : Math.max(0, 60 - remaining) * 1_000;
         this.armedAt = now - elapsedMs;
+        this.lastSendClickAt = now;
+        this.sendClicks = Math.max(1, this.sendClicks);
         this.attachedToActiveCountdown = true;
-        this.countdownChecked = false;
-      } else if (!info.request && now - this.phaseAt > timeout.controlTimeoutMs) {
+        this.countdownChecked = true;
+      } else if (!info.request && !info.requestCounting &&
+          now - this.phaseAt > timeout.controlTimeoutMs) {
         this.fail("sign_control_timeout");
       }
       return;
     }
 
     if (!this.countdownChecked) {
-      if (now - this.armedAt < timeout.countdownCheckMs) return;
       if (info.requestCounting || info.requestDisabled) {
         this.countdownChecked = true;
+      } else if (info.toast === "send" || info.toast === "frequency") {
+        this.fail("send_failed");
+        return;
       } else {
-        this.fail(info.toast === "send" || info.toast === "frequency"
-          ? "send_failed" : "no_countdown");
+        const confirmationTimeout = timeout.sendConfirmationTimeoutMs ?? 5_000;
+        const maxSendClicks = timeout.maxSendClicks ?? 3;
+        const canClickAgain = info.request && !info.requestDisabled && !info.requestCounting &&
+          this.sendClicks < maxSendClicks &&
+          (this.lastSendClickAt === undefined ||
+            now - this.lastSendClickAt >= timeout.resendClickIntervalMs);
+        if (now - this.armedAt >= confirmationTimeout && canClickAgain) {
+          this.captureRequestBaseline();
+          try {
+            await this.clickTarget("request");
+          } catch {
+            return;
+          }
+          this.armedAt = now;
+          this.lastSendClickAt = now;
+          this.sendClicks += 1;
+          this.polls = 0;
+          this.lastPollAt = 0;
+          return;
+        }
+        if (this.sendClicks >= maxSendClicks &&
+            now - this.armedAt >= timeout.resendClickIntervalMs &&
+            now - this.phaseAt >= timeout.controlTimeoutMs) {
+          this.fail("no_countdown");
+          return;
+        }
       }
-      return;
     }
 
+    // SMS polling is not gated on recognizing the visual countdown. A delayed
+    // renderer/DOM update must not discard a code that has already arrived.
     if (now - this.lastPollAt < timeout.smsPollIntervalMs) return;
     this.lastPollAt = now;
     this.polls += 1;

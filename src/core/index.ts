@@ -57,7 +57,7 @@ import {SimplePublishingSchemas} from '../shared/platform-config';
 import {QishuiReleaseSchema} from '../shared/qishui';
 import { accountSupportsTarget, AccountProviderSchema, AccountWorkWindowSchema } from "../shared/platform-accounts";
 import { puleScopeSchema, type PuleScope, type SunoCoverScope } from "../shared/pule-browser";
-import { artistRecordingSingers, artistSongType } from "../shared/local-artist";
+import { artistRecordingSingers, artistSongType, neteaseArtistProfileSchema } from "../shared/local-artist";
 import { coverResolutionSchema } from "../shared/cover-handoff";
 import { imageChoiceSchema } from "../shared/platform-image";
 import {isPlanFanqieFileAction,planFanqieAction,planFanqieFileActionAsync,recoverPlanFanqie} from './plan-fanqie';
@@ -617,10 +617,13 @@ if (!startFanqieDownloadWorker() && port) {
         throw Error("NETEASE_ALBUM_TEMPLATE_REQUIRED");
       const parsed = neteaseTemplateSchema.safeParse(artist.defaults?.neteaseAlbum);
       if (!parsed.success) throw Error("NETEASE_ALBUM_TEMPLATE_REQUIRED");
+      const { lyricist, composer, arranger, singer } = neteaseArtistProfileSchema
+        .pick({ lyricist:true, composer:true, arranger:true, singer:true }).strip().parse(artist.profile ?? {});
       const { coverAssetId, coverResolution, coverStyle } = artist.defaults;
       if (coverAssetId) verifyAlbumCoverAsset(studio.repo, coverAssetId, coverResolution);
       return {
         template: parsed.data, coverStyle, coverResolution, revision: artist.revision, coverAssetId,
+        credits: { lyricist, composer, arranger, singer, secondSinger: artist.secondSinger?.name },
         coverPath: coverAssetId ? studio.locate(coverAssetId).file : undefined,
       };
     }

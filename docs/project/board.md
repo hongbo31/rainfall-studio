@@ -1,5 +1,7 @@
 # Rainfall Studio 项目台账
 
+2027-01-01 [Windows preview.63 发行和验收](../../handoff/2027-01-01-preview63-release.md)。妙响双首恢复、汽水回执、网易云署名、番茄目录核对。保留登录及自动更新。
+
 2026-12-31，preview.61 安装版包含妙响工程恢复、任务调度与平台优化。[版本跟踪](../../handoff/2026-12-31-preview61-release.md)
 
 2026-12-25，Windows preview.59 已发布。妙响按账号和 ID 清理有歌名的未关联工程。58 项定向检查、公开差分升级、隔离完整包、后台切换及密码页通过。[验收、限制和回退](../../handoff/2026-12-25-preview59-release.md)

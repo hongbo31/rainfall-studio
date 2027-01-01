@@ -2,7 +2,7 @@ import {fanqieDownloadIssues} from '../shared/fanqie-downloads';
 import {doubaoReasonLabels} from '../shared/doubao-lyrics';
 import {tianyinReasonLabels} from '../shared/tianyin-lyrics';
 import {miguErrors} from '../shared/migu';
-import {qishuiStudioCreationErrors,qishuiStudioProgressPrefix,qishuiStudioStepLabels} from '../shared/qishui';
+import {qishuiClassicRenameResume,qishuiStudioCreationErrors,qishuiStudioProgressPrefix,qishuiStudioStepLabels} from '../shared/qishui';
 import {pulePageErrors} from '../shared/pule-browser';
 import {lyricFormatIssues} from '../shared/lyric-writing';
 
@@ -186,7 +186,23 @@ export function needsOutcomeCheck(state: string, reason?: string) {
  if (reason === textProviderCreditsRequired || confirmedUnsent(state, reason)) return false;
  return state === 'unknown' || state === 'not_found' || !!reason && uncertainOutcome.has(reason);
 }
+export const qishuiReceiptPending = (reason?: string) =>
+ reason === "QISHUI_RELEASE_RECEIPT_UNKNOWN" || reason === "QISHUI_RELEASE_REVIEW_LOGIN_REQUIRED" ||
+ reason === "QISHUI_RELEASE_REVIEW_PAGE_ERROR";
+
+export const resumeOriginalPairLabel = "从原候选继续导出";
+const originalPairStatuses: Record<string,string> = {
+ QISHUI_EXPORT_RENAME_UNVERIFIED:"已生成 · 音轨名待核对",
+ QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED:"原候选待核对",
+ [qishuiClassicRenameResume]:"正在核对原候选并继续导出",
+ QISHUI_CLASSIC_RENAME_CLAIMED:"正在核对原候选",
+};
+export const qishuiOriginalPairStatus = (reason?: string) =>
+ !!reason && Object.hasOwn(originalPairStatuses,reason);
+
 export function planStageStatus(state: string, reason?: string, stage?: string) {
+ if (reason && qishuiOriginalPairStatus(reason)) return originalPairStatuses[reason];
+ if (qishuiReceiptPending(reason)) return "已点击发布 · 审核回执待核对";
  if (reason === "QISHUI_EXPORT_RECEIPT_UNKNOWN") return "导出期间执行中断，请先核对官网导出结果，避免重复提交";
  if (reason === "QISHUI_AI_EXPORT_REVIEW_REQUIRED" || reason === "QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE") return "已生成，导出待核对";
  if (reason === "QISHUI_AI_EXPORT_RESUME") return "正在接续原任务导出";
@@ -381,6 +397,7 @@ Object.assign(reasons, {
  WORKFLOW_PUBLICATION_SUBMITTED:'平台已接收本次投稿',
  WORKFLOW_QISHUI_USER_REQUIRED:'汽水音乐待处理。请打开下方对应作品的发布步骤',
  WORKFLOW_QISHUI_USER_RECORDED:'汽水音乐提交已由用户记录',
+ ...originalPairStatuses,
  ...qishuiStudioCreationErrors,
  QISHUI_STUDIO_AUTHORIZATION_REQUIRED:'汽水音乐等待核对本首授权协议',
  QISHUI_PLAN_AUTO_AUTHORIZATION_REQUIRED:'此执行曾被旧版自动授权设置拦截',

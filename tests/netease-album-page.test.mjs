@@ -47,8 +47,9 @@ before(async () => {
   const { outputFiles } = await build({
     absWorkingDir:project, stdin:{ resolveDir:project, contents:`
       export * from "./src/main/netease/album-page.ts";
+      export { captureAutomationFailure, listAutomationFailures } from "./src/main/automation-diagnostics";
       export { neteaseTemplateSchema } from "./src/shared/netease-album.ts";` },
-    platform:"node", format:"cjs", bundle:true, write:false, packages:"external",
+    platform:"node", format:"cjs", bundle:true, write:false, packages:"external", supported:{"dynamic-import":false},
   });
   const module = { exports:{} };
   compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(
@@ -63,6 +64,54 @@ before(async () => {
   browser = await launchHeadlessChromium(chromium);
 });
 after(async () => browser?.close());
+
+test("逐首署名只操作有值的角色，A/B 歌手按目录匹配，候选要精确选中", {timeout:80000}, async t => {
+  const {run,audit}=await setup(t,{creditMode:"normal"});
+  await run([files[0],{...files[1],version:"B"}],{},()=>{},undefined,
+    {singer:"歌手甲",secondSinger:"歌手乙",composer:"作曲甲",arranger:"编曲甲",lyricist:"  "});
+  const {credits,forbidden}=await audit();
+  for(const [i,track] of files.entries()){
+    const expected=[];
+    for(const [role,name] of [["artist",i?"歌手乙":"歌手甲"],["composer","作曲甲"],["arranger","编曲甲"]])
+      expected.push([role,false],[role,"search",name],[role,"select",name]);
+    assert.deepEqual(credits[track.title],expected);
+  }
+  assert.deepEqual(forbidden,[]);
+});
+
+test("网易云四项署名全空时保留官网的本人勾选", {timeout:60000}, async t => {
+  const {run,audit}=await setup(t,{creditMode:"normal"});
+  await run(files.slice(0,1),{},()=>{},undefined,{singer:"",composer:"",lyricist:"",arranger:""});
+  assert.deepEqual((await audit()).credits[files[0].title],[]);
+});
+
+test("本人已经取消勾选时直接搜索词作者，其他署名保持原值", {timeout:60000}, async t => {
+  const {run,audit}=await setup(t,{creditMode:"manual"});
+  await run(files.slice(0,1),{},()=>{},undefined,{lyricist:"词甲"});
+  assert.deepEqual((await audit()).credits[files[0].title],[["lyricist","search","词甲"],["lyricist","select","词甲"]]);
+});
+
+test("网易云编曲选中后官网回显不一致时阻止下一步", {timeout:50000}, async t => {
+  const {run,audit}=await setup(t,{creditMode:"mismatch"});
+  await assert.rejects(run(files.slice(0,1),{},()=>{},undefined,{arranger:"编曲甲"}),/未能核对编曲署名/u);
+  const record=await audit();
+  assert.deepEqual(record.credits[files[0].title],[["arranger",false],["arranger","search","编曲甲"],["arranger","select","编曲甲"]]);
+  assert.deepEqual(record.next,[]);
+});
+
+test("网易云词作者同名候选不猜选，不切换到下一步", {timeout:50000}, async t => {
+  const {run,audit,page}=await setup(t,{creditMode:"duplicate"});
+  await assert.rejects(run(files.slice(0,1),{},()=>{},undefined,{lyricist:"词甲"}),/作词未匹配到唯一同名候选/u);
+  const record=await audit();
+  const directory=createQaArtifactDirectory("netease-credit-evidence-");
+  await api.captureAutomationFailure(directory,"netease","netease-album-batch",page,"NETEASE_ALBUM_FAILED");
+  const [failure]=await api.listAutomationFailures(directory);
+  assert.ok(failure.hasScreenshot && failure.hasHtml);
+  assert.doesNotMatch(JSON.stringify(failure),/词甲/u);
+  assert.deepEqual(record.credits[files[0].title],[["lyricist",false],["lyricist","search","词甲"]]);
+  assert.deepEqual(record.next,[]);
+});
+
 
 async function setup(t, options = {}) {
   const ctx = await browser.newContext({ serviceWorkers:"block", viewport:{width:1440,height:900} });
@@ -88,11 +137,11 @@ async function setup(t, options = {}) {
   });
   const progress = [];
   let coverReads = 0;
-  const run = (items = files, overrides = {}, guard = () => {}, beforeUpload) => api.prepareNeteaseAlbum(
+  const run = (items = files, overrides = {}, guard = () => {}, beforeUpload, credits) => api.prepareNeteaseAlbum(
     page, { ...template, ...overrides }, items, async () => { coverReads++; return cover; }, step => {
       progress.push(step);
       t.diagnostic(step);
-    }, guard, beforeUpload);
+    }, guard, beforeUpload, credits);
   return { page, run, progress, requests, coverReads: () => coverReads, audit: () => page.evaluate(() => window.audit) };
 }
 

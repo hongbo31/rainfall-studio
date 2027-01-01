@@ -124,7 +124,7 @@ import {QishuiFillSchema,QishuiJobSchema,QishuiAuthorizationSchema,QishuiAcceptS
 import {PlanWorkflowQishuiSubmittedSchema,type PlanWorkflowQishuiJob} from '../shared/plan-workflow-publication';
 import {QishuiFlow,isQishuiCatalogFailure} from './qishui-flow';
 import { QishuiStudio, type OpenQishuiStudioRelease, type QishuiPlanExecution } from "./qishui-studio";
-import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiAiExportResume, qishuiAiExportReview, qishuiStudioSchemas, resolveQishuiPlanStyle,
+import { canRetryQishuiAiRelease, qishuiAiOriginalReleaseRetry, qishuiAiExportResume, qishuiAiExportReview, qishuiClassicRenameResume, qishuiStudioSchemas, resolveQishuiPlanStyle,
   type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 import type { PlanCenterRun } from "../shared/plan-center";
 import { isQishuiStudioWorkflow } from "../shared/plan-workflow-graph";
@@ -720,7 +720,11 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
     return resumed;
   }
   const resumeOriginalExport = plan?.resumeOriginalExport && (!current || current.state === "unknown");
-  if (current?.requestId === requestId && !resumeOriginalExport) {
+  const resumeClassicRename = plan?.resumeClassicRename && (!current || current.state === "unknown");
+  const unverifiedPair = (): QishuiStudioRun => ({ requestId, state: "unknown", step: "exporting-first",
+    reason: "QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED" });
+  if (plan?.classicRenameOnly && !resumeClassicRename) return current ?? unverifiedPair();
+  if (current?.requestId === requestId && !resumeOriginalExport && !resumeClassicRename) {
     if (plan && current.state === "candidate_ready" && current.title && current.candidateId)
       return qishuiStudio.releaseCandidate(accountId, requestId, { id: current.candidateId, title: current.title },
         settings, guard, openStudio, browserMode, undefined, plan);
@@ -729,7 +733,10 @@ async function startQishuiStudio(input: QishuiStudioInput, settings: QishuiStudi
   const previous = await rpc("internal.qishui.studio.readRun", { accountId, requestId });
   guard();
   if (!previous.ok) throw Error(previous.error.code);
-  const resumedExport = resumeOriginalExport ? previous.value as QishuiStudioRun | null : undefined;
+  const resumedExport = resumeOriginalExport || resumeClassicRename ? previous.value as QishuiStudioRun | null : undefined;
+  if (resumeClassicRename && (!resumedExport || resumedExport.state !== "unknown" ||
+      resumedExport.step !== "exporting-first" || resumedExport.reason !== "QISHUI_EXPORT_RECEIPT_UNKNOWN"))
+    return unverifiedPair();
   if (resumeOriginalExport && (!resumedExport?.exportCanResume || resumedExport.reason !== qishuiAiExportReview))
     return resumedExport ?? { requestId, state: "unknown", step: "ai-export-review", reason: qishuiAiExportReview };
   if (previous.value && !resumedExport) {
@@ -1004,12 +1011,12 @@ async function pumpQishuiPlans() {
       attemptId: string; input: QishuiStudioInput; settings: QishuiStudioSettings; resume?: QishuiStudioRun;
     }> = jobs.value;
     const advance = async (job: typeof plans[number]) => {
-      const { runId, attemptId, input, settings, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease, resumeOriginalExport } = job;
+      const { runId, attemptId, input, settings, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease, resumeOriginalExport, resumeClassicRename, classicRenameOnly } = job;
       const recordWaiting = async () => {
         guard();
         await rpc("internal.planWorkflow.qishuiStudioRecord", { runId, status: {
           ...job.resume, requestId: input.requestId, state: "running", step: "waiting-account",
-          reason: resumeOriginalExport ? qishuiAiExportResume : retryOriginalRelease ? qishuiAiOriginalReleaseRetry : job.resume ? "QISHUI_RELEASE_WAITING_ACCOUNT" : "QISHUI_STUDIO_WAITING_ACCOUNT",
+          reason: resumeClassicRename ? qishuiClassicRenameResume : resumeOriginalExport ? qishuiAiExportResume : retryOriginalRelease ? qishuiAiOriginalReleaseRetry : job.resume ? "QISHUI_RELEASE_WAITING_ACCOUNT" : "QISHUI_STUDIO_WAITING_ACCOUNT",
         } });
       };
       const check = async () => {
@@ -1023,12 +1030,12 @@ async function pumpQishuiPlans() {
       await check();
       let status: QishuiStudioRun;
       try {
-        status = await startQishuiStudio(input, settings, guard, { runId, attemptId, check, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease, resumeOriginalExport });
+        status = await startQishuiStudio(input, settings, guard, { runId, attemptId, check, promptEngine, releaseSource, releaseLyrics, retryOriginalRelease, resumeOriginalExport, resumeClassicRename, classicRenameOnly });
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
         if (reason === "QISHUI_STUDIO_BUSY") return recordWaiting();
         if (["QISHUI_STUDIO_STOPPED", "WORKSPACE_CHANGED"].includes(reason)) return;
-        status = { requestId: input.requestId, state: "failed", step: "opening-studio",
+        status = { requestId: input.requestId, state: classicRenameOnly || resumeClassicRename ? "unknown" : "failed", step: "opening-studio",
           reason: /^QISHUI_[A-Z0-9_]{1,70}$/u.test(reason) ? reason : "QISHUI_STUDIO_CONTROL_CHANGED" };
       }
       await importPlanBrowserSteps(rpc, root, attemptId, "qishui", input.requestId).catch(() => undefined);

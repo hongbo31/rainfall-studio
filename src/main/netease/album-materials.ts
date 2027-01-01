@@ -4,7 +4,7 @@ import path from "node:path";
 import { publicationDirectoryPart } from "../../core/download-filenames";
 import { TextDecoder } from "node:util";
 
-export type NeteaseTrack = { title: string; path: string; lyrics: string; stamp: string; description?:string; companion?:{ file:string; stamp:string } };
+export type NeteaseTrack = { version?: "B"; title: string; path: string; lyrics: string; stamp: string; description?:string; companion?:{ file:string; stamp:string } };
 const key = (name: string) => name.normalize("NFC").trim().toLowerCase();
 const samePath = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 
@@ -110,7 +110,13 @@ export async function scanNeteaseTracks(directory: string, instrumental: boolean
     skipped = true;
     return true;
   };
-  for (const dir of dirs) tracks.push(...await scanFolder(dir, instrumental, expected, skip));
+  const bFolder = subfolders[1] && publicationDirectoryPart(subfolders[1]);
+  for (const dir of dirs) {
+    const group = await scanFolder(dir, instrumental, expected, skip);
+    if (dir !== directory && path.basename(dir) === bFolder)
+      for (const track of group) track.version = "B";
+    tracks.push(...group);
+  }
   if (expected) {
     const audio = [...expected.keys()].filter(file => /\.(?:mp3|wav)$/iu.test(file));
     const captured = new Set(tracks.flatMap(track => usedFiles(track).map(asset => pathKey(asset.file))));

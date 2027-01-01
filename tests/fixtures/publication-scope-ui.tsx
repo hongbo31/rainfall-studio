@@ -72,6 +72,13 @@ const onePage=<T,>(items: T[], input: {page?: number;pageSize?:number}, limit:nu
  return {items:items.slice((page-1)*pageSize,page*pageSize),page,total:items.length,pageSize};
 };
 const call=async(method:string,input:any={})=>{
+ if(method==='planCenter.retry'&&w.ui.renameReview){
+  w.ui.calls.push({method,input});
+  await new Promise(resolve=>w.ui.releaseResume=resolve);
+  if(w.ui.resumeRejected)throw Error('QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED');
+  w.ui.exportResumed=true;
+  return true;
+ }
  if(method==='planCenter.retry'&&w.ui.exportReview){
   w.ui.calls.push({method,input});
   w.ui.exportResumed=true;
@@ -80,7 +87,9 @@ const call=async(method:string,input:any={})=>{
  if(method==='publicationTasks.page'){
   if(w.ui.summaryFixture){
    w.ui.calls.push({method,input});
-   const progress=w.ui.replyActionFailure?summaryProgress.map((row,index)=>index===0?{
+   const progress=w.ui.reviewTimeout?summaryProgress.map((row,index)=>index===0?{
+    ...row,state:'failed',reason:'QISHUI_RELEASE_RECEIPT_UNKNOWN',
+   }:row):w.ui.replyActionFailure?summaryProgress.map((row,index)=>index===0?{
     ...row,state:'failed',reason:'QISHUI_AI_REPLY_ACTION_UNAVAILABLE',
    }:row):w.ui.exportReview?summaryProgress.map((row,index)=>index===0?{
     ...row,state:'blocked',reason:'QISHUI_AI_EXPORT_REVIEW_REQUIRED',
@@ -108,6 +117,25 @@ const call=async(method:string,input:any={})=>{
   w.ui.calls.push({method,input});
   const selected=summaryProgress.find(row=>row.planId===input.planId);
   if(!selected)throw Error('UNEXPECTED_UNSCOPED_TASK_PROGRESS');
+  if(w.ui.renameReview){
+   const reason=w.ui.exportResumed?'QISHUI_CLASSIC_RENAME_RESUME':'QISHUI_EXPORT_RENAME_UNVERIFIED';
+   const state=w.ui.exportResumed?'waiting':'unknown';
+   return [{...selected,state:w.ui.exportResumed?'running':'failed',reason,items:[{
+    id:'classic-item',ordinal:1,title:'原始候选',state,reason,stages:[
+     {id:'original-rename-attempt',stage:'music_submit',state,reason,exportCanResume:!w.ui.exportResumed},
+     {id:'no-verified-pair',stage:'music_submit',state:'unknown',reason:'QISHUI_EXPORT_RENAME_UNVERIFIED',exportCanResume:false},
+     {id:'other-stage',stage:'music_assets',state:'unknown',reason:'QISHUI_EXPORT_RENAME_UNVERIFIED',exportCanResume:true},
+    ],
+   }]}];
+  }
+  if(w.ui.reviewTimeout){
+   const reason='QISHUI_RELEASE_RECEIPT_UNKNOWN';
+   return [{...selected,state:'failed',reason,items:[{
+    id:'review-item',ordinal:1,title:'本次候选',state:'unknown',reason,stages:[{
+     id:'original-release',stage:'music_submit',platform:'qishui',state:'unknown',reason,
+    }],
+   }]}];
+  }
   if(w.ui.replyActionFailure){
    const reason='QISHUI_AI_REPLY_ACTION_UNAVAILABLE';
    return [{...selected,state:'failed',reason,items:[{

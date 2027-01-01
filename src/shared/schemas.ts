@@ -2,7 +2,7 @@ import {AccountIdentityPublicActions} from './account-identity';
 import {MaterialMethods} from './material-methods';
 import {GenerationConfigSchemas} from './generation-config';
 import { z } from "zod";
-import { artistMusicTypeSchema, artistNameLimit, artistProfileSchema, artistSongAttributeSchema, secondSingerSchema } from "./local-artist";
+import { artistMusicTypeSchema, artistNameLimit, artistProfileSchema, neteaseArtistProfileSchema, artistSongAttributeSchema, secondSingerSchema } from "./local-artist";
 import { fanqieOriginalSingerSchema, fanqieOriginalWorkIdSchema } from "./fanqie-downloads";
 import { FanqieArtistCreationSchema } from "./fanqie-artist";
 import { AccountWorkWindowSchema, PlatformAccountIdSchema, PlatformAccountSaveSchema } from "./platform-accounts";
@@ -210,11 +210,13 @@ export const methodSchemas: Record<string, z.ZodType> = {
     originalWorkId: fanqieOriginalWorkIdSchema.nullish(),
     isAiWork: z.boolean().optional(),
     hasCopyrightProof: z.boolean().optional(),
-    profile: artistProfileSchema,
+    profile: neteaseArtistProfileSchema,
     secondSinger: secondSingerSchema.nullable().optional(),
     promptTemplateId: id.nullable(),
     lyricStyleId: lyricStyleIdSchema.nullish(),
-  }),
+  }).refine(input => input.defaults.neteaseAlbum
+    ? !!input.accountId
+    : artistProfileSchema.safeParse(input.profile).success, { path: ["profile"] }),
   ...lyricStyleSchemas,
   "publicationCover.uploadChunk": PublicationCoverUploadChunkSchema,
   "accountLocalArtist.assign": z.strictObject({ id, expected: z.number().int().positive(), accountId: id }),

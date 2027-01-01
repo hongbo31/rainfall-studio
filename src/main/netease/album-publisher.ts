@@ -2,7 +2,7 @@ import type { Page } from "playwright-core";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promises as fs, readFileSync, writeFileSync, renameSync } from "node:fs";
-import type { NeteaseAlbumFailure, NeteaseAlbumStatus, NeteaseTemplate } from "../../shared/netease-album";
+import type { NeteaseAlbumFailure, NeteaseAlbumStatus, NeteaseCredits, NeteaseTemplate } from "../../shared/netease-album";
 import { neteaseLoginMessages } from "../../shared/netease-login";
 import { showBrowserPage } from "../browser-window";
 import { captureAutomationFailure } from "../automation-diagnostics";
@@ -11,7 +11,7 @@ import { prepareNeteaseAlbum, neteaseSubmitted, fillNeteaseCode, neteaseCodeRead
 import { officialStudio } from "./album-controls";
 
 type Scope = {
-  template: NeteaseTemplate; revision: number; coverStyle: string; coverResolution?: number; coverPath?: string; coverAssetId?: string;
+  template: NeteaseTemplate; credits?: NeteaseCredits; revision: number; coverStyle: string; coverResolution?: number; coverPath?: string; coverAssetId?: string;
 };
 type Ports = {
   protectedRoot: string;
@@ -316,7 +316,7 @@ export class NeteaseAlbumPublisher {
         this.guard(job);
         for (const track of batch) job.pending.add(albumFingerprint([scope.template.album,track.title]));
         checkpoint(job, "本批已进入上传步骤，请核对官网提交结果。");
-      });
+      }, scope.credits);
       this.guard(job);
       await job.checkScope();
       job.status = { ...job.status, state:"waiting", deadline:new Date(Date.now()+waitDuration).toISOString(),

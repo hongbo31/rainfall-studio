@@ -317,7 +317,9 @@ export default function FanqieDownloadUpload({ accountId, artistCredits, onBusy 
         {batch.items.map(item => <li key={item.id}>
           <strong>{item.title}</strong><span>{item.singer}</span>
           <small>{item.round ? `第 ${item.round} 批 · ` : ""}{isFanqieRecycledRejection(item) ? "番茄已拒绝 · 已回收" : item.officialStatus ?? itemStatus[item.state]}{item.workId ? ` · 作品 ID ${item.workId}` : ""}</small>
-          {item.issue && <small>{issueText(item.issue, item.title, item.state, item.singer)}</small>}
+          {item.pendingSubmissionIssue
+            ? <small>上次确认上传后，番茄提示提交失败，未能定位到具体歌曲。请先核对投稿回执。</small>
+            : item.issue && <small>{issueText(item.issue, item.title, item.state, item.singer)}</small>}
           {reconcileBatch && item.state === "needs_review" && item.issue === "FANQIE_AUDIO_JOB_PENDING" &&
             <button type="button" disabled={!consent || running} onClick={() => void run(item)}>官网确认未投稿并重试</button>}
         </li>)}

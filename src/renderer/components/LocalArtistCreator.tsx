@@ -356,9 +356,9 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
     }
     const parsed = readProfile(album ? {
       ...profile, contractMode: album.authorization === "非独家歌曲授权" ? "non_exclusive" : "exclusive",
-    } : profile);
+    } : profile, !!album);
     if (!parsed.success) {
-      setError(album ? "请填写词作者、曲作者和所配置的歌手。" : "请填写词作者、曲作者、所配置的歌手和签约模式。");
+      setError(album ? "请检查署名、音色和权重设置。" : "请填写词作者、曲作者、所配置的歌手和签约模式。");
       return;
     }
     const coverResolution = coverResolutionInputSchema.safeParse(coverResolutionText);
@@ -496,7 +496,8 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
             setDefaults(old => ({ ...old, generateCover: event.target.value === "true" }))}>
             <option value="true">是</option><option value="false">否</option>
           </select></label>}
-        <ArtistProfileFields value={profile} onChange={setProfile} required showContract={!album} />
+        <ArtistProfileFields value={profile} onChange={setProfile} required={!album} netease={!!album} showContract={!album} />
+        {album && <small className="muted">署名选填。留空时沿用官网当前设置。</small>}
         {!album && <label>版权证明<select value={hasCopyrightProof === undefined ? "" : String(hasCopyrightProof)}
           onChange={event => setHasCopyrightProof(event.target.value === "true")}>
           <option value="" disabled>请选择</option>

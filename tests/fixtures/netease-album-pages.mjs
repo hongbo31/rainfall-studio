@@ -1,7 +1,7 @@
 // Rebuilt from the three supplied upload / revenue / authorization DOMs.
 // No official scripts, artwork, identifiers, real tracks or remote resources.
 // The album picker, lyric dialog and conditional AI tools are synthetic.
-export function renderAlbumFixture({ albums, coverFailures, polishFailures, wrongReceipt, activityCount, toolSelect, earningsSize, inlineControls }) {
+export function renderAlbumFixture({ albums, coverFailures, polishFailures, wrongReceipt, activityCount, toolSelect, earningsSize, inlineControls, creditMode }) {
   const main = document.querySelector(".mcc-page-layout-content");
   const one = (css, root = document) => root.querySelector(css);
   const all = (css, root = document) => [...root.querySelectorAll(css)];
@@ -248,6 +248,38 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
         });
       };
     };
+    if (creditMode) {
+      audit.credits ??= {};
+      const log = audit.credits[title] = [];
+      for (const [key, label] of [["artist","歌手名"],["lyricist","作词"],["composer","作曲"],["arranger","编曲"]]) {
+        const item = el("div","ant-row",'<div>' + label + '</div><label class="ant-checkbox-wrapper">' +
+          '<input type="checkbox" checked>我是' + label + '</label><div class="ant-select"><input disabled></div>');
+        const input = one(".ant-select input",item);
+        const self = one("input[type=checkbox]",item);
+        if (creditMode==="manual") { self.checked=false; input.disabled=false; }
+        self.onchange = () => { log.push([key,self.checked]); input.disabled=self.checked; };
+        input.oninput = () => {
+          const name=input.value;
+          log.push([key,"search",name]);
+          const list=el("div","ant-select-dropdown","");
+          for(const option of [name+"同名",name,...(creditMode==="duplicate" ? [name] : [])]){
+            const choice=el("li","ant-select-dropdown-menu-item","<span></span><small>音乐人</small>");
+            one("span",choice).textContent=option;
+            choice.onclick=()=>{
+              log.push([key,"select",option]);
+              const token=el("span","ant-select-selection__choice__content","");
+              token.textContent=creditMode==="mismatch" ? "错误同名" : option;
+              input.before(token);
+              input.value="";
+              list.remove();
+            };
+            list.append(choice);
+          }
+          delayed(()=>document.body.append(list));
+        };
+        one("form",block).append(item);
+      }
+    }
     return block;
   }
   function promotion(title, placeholder) {

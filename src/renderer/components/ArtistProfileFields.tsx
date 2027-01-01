@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   artistProfileSchema,
+  neteaseArtistProfileSchema,
   artistWeightRange,
   secondSingerSchema,
   type ArtistProfile,
@@ -10,6 +11,7 @@ import type { PromptSummary } from "../../shared/prompt-library";
 import { useStudio } from "../context";
 
 export type ArtistProfileDraft = Pick<ArtistProfile, "lyricist" | "composer" | "singer"> & {
+  arranger?: string;
   gender: NonNullable<ArtistProfile["gender"]> | "";
   voicePersona: string;
   timbreWeight: string;
@@ -44,16 +46,17 @@ export function profileDraft(profile?: ArtistProfile, secondSinger?: SecondSinge
   };
 }
 
-export function readProfile(draft: ArtistProfileDraft) {
+export function readProfile(draft: ArtistProfileDraft, netease = false) {
   const { gender, voicePersona, timbreWeight, styleWeight, secondSinger, ...required } = draft;
   const timbre = voicePersona.trim();
-  return editorProfileSchema.safeParse({
+  const schema = netease ? neteaseArtistProfileSchema.extend({ secondSinger: secondSingerSchema.nullable() }) : editorProfileSchema;
+  return schema.safeParse({
     ...required,
     ...(gender ? { gender } : {}),
     ...(timbre ? { voicePersona: timbre } : {}),
     ...(timbreWeight !== "" ? { timbreWeight: Number(timbreWeight) } : {}),
     ...(styleWeight !== "" ? { styleWeight: Number(styleWeight) } : {}),
-    secondSinger,
+    secondSinger: netease && !secondSinger?.name.trim() ? null : secondSinger,
   });
 }
 
@@ -102,11 +105,13 @@ export default function ArtistProfileFields({
   onChange,
   required = false,
   showContract = true,
+  netease = false,
 }: {
   value: ArtistProfileDraft;
   onChange?: (profile: ArtistProfileDraft) => void;
   required?: boolean;
   showContract?: boolean;
+  netease?: boolean;
 }) {
   const readOnly = !onChange;
   return (
@@ -126,6 +131,11 @@ export default function ArtistProfileFields({
           />
         </label>
       ))}
+      {netease && <label>
+        默认编曲人
+        <input readOnly={readOnly} maxLength={500} value={value.arranger ?? ""}
+          onChange={event => onChange?.({ ...value, arranger: event.target.value })} />
+      </label>}
       {showContract && <label>
         签约模式
         <select

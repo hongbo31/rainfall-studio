@@ -49,7 +49,10 @@ function outcome(batch: FanqieDownloadBatch) {
     const more = missingCovers.length > names.length ? `等另外 ${missingCovers.length - names.length} 首` : "";
     return `缺少对应的 JPG 或 PNG 封面：${names.join("、")}${more}。`;
   })();
+  const unmapped = pendingReceipts.filter(item => item.pendingSubmissionIssue === "FANQIE_SUBMISSION_REJECTION_UNMAPPED");
   const pendingDetailText = [
+    pendingReceipts.length ? `已取得作品回执 ${batch.items.filter(item => item.state === "uploaded" && item.workId).length} 首，待核对 ${pendingReceipts.length} 首。` : "",
+    unmapped.length ? `其中 ${unmapped.length} 首来自提交失败提示未指明唯一歌曲的批次，请先核对番茄回执。` : "",
     pendingReceipts.length ? `可释放的未决回执：${titles(pendingReceipts)}。` : "",
     duplicateAudio.length ? `重复音频待核对：${titles(duplicateAudio)}；此类歌曲不会通过释放回执解除保护。` : "",
     missingCoverDetail ?? "",

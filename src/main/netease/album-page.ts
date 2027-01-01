@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Locator, Page } from "playwright-core";
-import type { NeteaseTemplate } from "../../shared/netease-album";
+import type { NeteaseCredits, NeteaseTemplate } from "../../shared/netease-album";
 import { navigatePlatformPage } from "../browser-navigation";
 import { AlbumControls, neteaseSongUpload, normalize, officialStudio, visible } from "./album-controls";
 import { selectedAlbum, selectNeteaseAlbum } from "./album-selection";
@@ -118,7 +118,7 @@ async function selectAuthorization(ui: AlbumControls, template: NeteaseTemplate,
 
 export async function prepareNeteaseAlbum(page: Page, template: NeteaseTemplate, tracks: NeteaseTrack[],
   cover: () => Promise<string>, progress: (message: string) => void, guard: () => void,
-  beforeUpload?: () => Promise<void>): Promise<void> {
+  beforeUpload?: () => Promise<void>, credits?: NeteaseCredits): Promise<void> {
   pendingReceipts.delete(page);
   const names = new Set(tracks.map(track => normalize(track.title)));
   if (!tracks.length || tracks.length > 50 || names.has("") || names.size !== tracks.length)
@@ -154,7 +154,7 @@ export async function prepareNeteaseAlbum(page: Page, template: NeteaseTemplate,
       await checkMusician();
       await beforeUpload?.();
       await checkMusician();
-    });
+    }, credits);
     await polishNeteaseNote(ui, template, tracks, progress);
     await ui.idle();
     if (!await selectedAlbum(ui, template.album)) throw Error("上传过程中专辑已变化，请在官网核对。");

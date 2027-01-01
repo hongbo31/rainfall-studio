@@ -17,7 +17,7 @@ const {ContractSigningMachine,signingFailureIssues,
 const official="https://www.letsign.com";
 const smsBody=code=>"【电子牵】验证码："+code+"，5分钟内有效。请勿将验证码泄露给他人！";
 
-function signingPage({firstValid="222222",secondValid="333333",countdown=true,initialStage="code",authTitle="数据安全验证",requestReadyDelayMs=0}={}) {
+function signingPage({firstValid="222222",secondValid="333333",countdown=true,initialStage="code",authTitle="数据安全验证",requestReadyDelayMs=0,embeddedCountdown=false}={}) {
   const initialCountdown = typeof countdown === "number" ? countdown : undefined;
   const initialRequestLabel = initialCountdown === undefined ? "获取验证码" : `${initialCountdown}s`;
   const initialRequestAttributes = initialCountdown === undefined ? "" : "disabled";
@@ -64,12 +64,20 @@ function signingPage({firstValid="222222",secondValid="333333",countdown=true,in
     const input=document.querySelector("input");
     if(input)input.value="";
     const req=document.getElementById("req");
-    if(req){req.removeAttribute("disabled");req.textContent="获取验证码";}
+    const embedded=document.getElementById("embeddedCountdown");
+    if(embedded){embedded.hidden=true;embedded.textContent="";}
+    if(req){req.style.display="";req.removeAttribute("disabled");req.textContent="获取验证码";}
   }
   function send(){
     window.sent++;
     const req=document.getElementById("req");
-    if(${countdown !== false}){req.textContent=${JSON.stringify(sendCountdownLabel)};req.setAttribute("disabled","");}
+    const embedded=document.getElementById("embeddedCountdown");
+    if(${countdown !== false}){
+      if(${embeddedCountdown}){
+        if(req){req.style.display="none";req.removeAttribute("disabled");}
+        if(embedded){embedded.hidden=false;embedded.textContent=${JSON.stringify(sendCountdownLabel)};}
+      }else if(req){req.textContent=${JSON.stringify(sendCountdownLabel)};req.setAttribute("disabled","");}
+    }
     else{const t=document.getElementById("toast");if(t)t.textContent="获取验证码失败，请稍后再试";}
   }
   function sign(){window.signClicks++;window.actions.push("sign");security(2);}
@@ -90,7 +98,8 @@ function signingPage({firstValid="222222",secondValid="333333",countdown=true,in
   function security(round){
     window.round=round;
     document.getElementById("app").innerHTML='<span>${authTitle}</span>'+
-      '<input maxlength="6" placeholder="数字验证码" oninput="window.filledCodes.push(this.value)">'+
+      '<div class="code-wrap"><input maxlength="6" placeholder="数字验证码" oninput="window.filledCodes.push(this.value)">'+
+      '<span id="embeddedCountdown" hidden></span></div>'+
       '<span id="requestSlot">'+(${requestReadyDelayMs} > 0 ? "" : requestControlHtml())+'</span>'+
       '<button id="ok" onclick="confirm()">确定</button><div id="toast"></div>';
     if(${requestReadyDelayMs} > 0){
@@ -238,6 +247,53 @@ test("attaching to an active countdown accepts the SMS that arrived before autom
 
   assert.equal(await page.evaluate(()=>window.checked),1);
   assert.equal(await page.locator("input").count(),0);
+});
+
+test("an input-suffix countdown keeps SMS polling and completes both signing rounds",async t=>{
+  const browser=await launchHeadlessChromium(chromium);
+  t.after(()=>browser.close());
+  const context=await browser.newContext();
+  await context.route(official+"/**",route=>route.fulfill({
+    contentType:"text/html; charset=utf-8",
+    body:signingPage({embeddedCountdown:true}),
+  }));
+  const page=await context.newPage();
+  await page.goto(official+"/sign");
+
+  let codes=[];
+  const machine=new ContractSigningMachine(page,()=>({hasSms:true,codes,observedAt:Date.now()}),fastTiming);
+  const result=await drive(machine,page,{codesForSent:n=>{
+    const code=n===1?"111111":n===2?"222222":"333333";
+    codes=[{code,receivedAt:Date.now()}];
+    return code;
+  }});
+
+  assert.equal(result.state.failure,undefined);
+  assert.equal(result.state.phase,"done");
+  assert.deepEqual(await page.evaluate(()=>[window.sent,window.checked,window.signClicks]),[3,3,1]);
+});
+
+test("a silent request control is retried before surfacing no countdown",async t=>{
+  const browser=await launchHeadlessChromium(chromium);
+  t.after(()=>browser.close());
+  const context=await browser.newContext();
+  await context.route(official+"/**",route=>route.fulfill({
+    contentType:"text/html; charset=utf-8",
+    // No toast and no countdown: the click handler intentionally does nothing.
+    body:signingPage({countdown:true}),
+  }));
+  const page=await context.newPage();
+  await page.goto(official+"/sign");
+  await page.evaluate(()=>{
+    window.send=()=>{window.sent=(window.sent||0)+1;};
+  });
+
+  const timing={...fastTiming,sendConfirmationTimeoutMs:0,controlTimeoutMs:0,resendClickIntervalMs:0};
+  const machine=new ContractSigningMachine(page,()=>({hasSms:false,codes:[],observedAt:Date.now()}),timing);
+  const result=await drive(machine,page);
+
+  assert.equal(result.state.failure,"no_countdown");
+  assert.equal(await page.evaluate(()=>window.sent),3);
 });
 
 test("missing a recent saved signature fails instead of drawing on the add card",async t=>{

@@ -47,6 +47,7 @@ export const neteaseTemplateSchema = z.strictObject({
     : !!value.aiTool && (value.aiTool === "其他" ? !!value.otherAiTool : value.otherAiTool === undefined),
     { path: ["aiTool"], message: "请选择 AI 工具，选择其他时需填写名称。" });
 export type NeteaseTemplate = z.infer<typeof neteaseTemplateSchema>;
+export type NeteaseCredits = Partial<Record<"lyricist" | "composer" | "arranger" | "singer" | "secondSinger", string>>;
 export const defaultNeteaseTemplate: NeteaseTemplate = {
   name: "", aName: "", bName: "", album: "", songType:"原创", songVersion:"录音室", language:"国语",
   genres:[], moods:[], scenes:[], albumType:"专辑", albumVersion:"录音室",

@@ -24,6 +24,16 @@ export const artistProfileSchema = z.strictObject({
 });
 
 export type ArtistProfile = z.infer<typeof artistProfileSchema>;
+
+// Only NetEase templates have a separate display name and can defer credits to the upload form.
+const optionalCredit = z.string().trim().max(500).default("");
+export const neteaseArtistProfileSchema = artistProfileSchema.extend({
+  lyricist: optionalCredit,
+  composer: optionalCredit,
+  singer: optionalCredit,
+  arranger: z.string().trim().max(500).optional(),
+});
+export type NeteaseArtistProfile = z.infer<typeof neteaseArtistProfileSchema>;
 export const artistMusicTypeSchema = z.enum(["original", "cover"]);
 export type ArtistMusicType = z.infer<typeof artistMusicTypeSchema>;
 export const artistSongAttributeSchema = z.enum(["original", "multi_version"]);

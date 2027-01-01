@@ -202,6 +202,7 @@ export type FanqieDownloadSong = {
 export type FanqieDownloadBatchItem = FanqieDownloadSong & {
   state: "queued" | "uploading" | "uploaded" | "skipped" | "needs_review" | "failed";
   pendingJobId?: string;
+  pendingSubmissionIssue?: "FANQIE_SUBMISSION_REJECTION_UNMAPPED";
   archiveObserved?: true;
   workId?: string;
   officialStatus?: string;

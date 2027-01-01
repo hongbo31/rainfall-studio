@@ -23,6 +23,8 @@ import {structuredLyricsFormat,sunoWavIdentityMissing} from '../../shared/pule-b
 import {readWorkflowPublication} from '../plan-workflow-publication';
 import {canRetryQishuiAiRelease,qishuiAiOriginalReleaseRetry,qishuiAiExportReview,qishuiAiExportResume,qishuiCanvasRetryReasons,qishuiGenerationRetryableRejection,qishuiGenerationRetryableTimeout} from '../../shared/qishui';
 import {readQishuiStudioRun,requeueQishuiArchiveSourceFailure} from '../qishui-studio';
+import {canResumeClassicRename} from '../plan-qishui-studio';
+import {qishuiClassicRenameResume} from '../../shared/qishui';
 import { MembershipPolicyError, membershipPolicyFailure, workflowNodePlatformKey, type MembershipPolicyFailure, type MembershipPolicySnapshot } from "../../shared/membership-policy";
 import { planPolicyPlatformKeys } from "../plan-membership-policy";
 export { isLegacyOwned } from './storage';
@@ -515,6 +517,7 @@ export class PlanCenterService {
     const qishuiStudio=isQishuiStudioWorkflow(run.snapshot.workflow?.graph);
     if(configurationIssue)return {state:'blocked',reason:qishuiStudio||run.snapshot.routing||configurationIssue.startsWith('DOWNLOAD_')?configurationIssue:'LEGACY_CONFIGURATION_REQUIRED'};
     if(qishuiStudio){
+      if(item.state==='stopped')return {state:'stopped',reason:'STOP_REQUESTED'};
       const plan=run.snapshot, issue=planWorkflowIssue(this.repo,plan,'run');
       if(issue)return {state:'blocked',reason:issue};
       if(!plan.authorization.music||!plan.music.consent)return {state:'blocked',reason:'MUSIC_GRANT_REQUIRED'};
@@ -631,7 +634,7 @@ export class PlanCenterService {
     const canRestart=(attempt:PlanCenterStageAttempt)=>attempt.reason===qishuiGenerationRetryableTimeout
       ? attempt.state==='unknown'
       : attempt.state==='failed'&&!!attempt.reason&&qishuiCanvasRetryReasons.has(attempt.reason);
-    if(!lastSubmission||!canRestart(lastSubmission)||submissions.filter(canRestart).length>3)return;
+    if(!lastSubmission||lastSubmission.result?.classicRenameOnly||!canRestart(lastSubmission)||submissions.filter(canRestart).length>3)return;
     if(!qishuiStudioUsesLyrics(run.snapshot.workflow?.graph))
       return lastSubmission.reason!==qishuiGenerationRetryableRejection
         ?{stage:'music_submit' as const,state:'ready'}:undefined;
@@ -730,7 +733,9 @@ export class PlanCenterService {
     const durationMs=Math.max(0,Date.parse(now)-Date.parse(p.status==='waiting'?lastStepAt:attempt.createdAt));
     const stepLogs=changed?withStepLog(attempt.stepLogs,{at:now,action,target:attempt.stage,durationMs,
       outcome:p.status, ...(p.reason?{reason:p.reason.slice(0,1000)}:{})}):attempt.stepLogs;
-    const updated=this.store.put('stage',{...attempt,state:p.status==='waiting'?'waiting':p.status,...(p.externalTaskId?{externalTaskId:p.externalTaskId}:{}),...(p.evidenceId?{evidenceId:p.evidenceId}:{}),result:p.result??attempt.result,reason:p.reason,stepLogs,updatedAt:now});
+    const result=attempt.result?.classicRenameOnly===true
+      ?{...(p.result??attempt.result),classicRenameOnly:true}:p.result??attempt.result;
+    const updated=this.store.put('stage',{...attempt,state:p.status==='waiting'?'waiting':p.status,...(p.externalTaskId?{externalTaskId:p.externalTaskId}:{}),...(p.evidenceId?{evidenceId:p.evidenceId}:{}),result,reason:p.reason,stepLogs,updatedAt:now});
     this.refresh(attempt.runId);return updated;
   }
   private validateDot(run:PlanCenterRun,item:PlanCenterItem,result?:Record<string,unknown>) {
@@ -837,6 +842,19 @@ export class PlanCenterService {
     return this.repo.transaction(()=>{
       const attempt=this.store.get('stage',p.attemptId);if(!attempt)throw Error('NOT_FOUND');
       if(attempt.state==='succeeded')return attempt;
+      if(attempt.stage==='music_submit'&&(attempt.reason==='QISHUI_EXPORT_RENAME_UNVERIFIED'||attempt.result?.classicRenameOnly)){
+        const run=this.store.get('run',attempt.runId),item=this.store.get('item',attempt.itemId);
+        if(!run||!item||!canResumeClassicRename(this.store,run,item,attempt))throw Error('QISHUI_EXPORT_RENAME_UNVERIFIED');
+        const gate=this.stageGate(run,item,attempt.stage);
+        if(gate.state!=='ready')throw Error(gate.reason??'STAGE_BLOCKED');
+        const now=this.now();
+        const resumed=this.store.put('stage',{...attempt,state:'dispatching',reason:qishuiClassicRenameResume,
+          result:{...attempt.result,classicRenameOnly:true},updatedAt:now});
+        this.store.put('run',{...run,state:'running',reason:undefined,updatedAt:now});
+        this.repo.audit('planCenter.classicRename.resumed',attempt.id,{runId:run.id,itemId:item.id});
+        this.refresh(run.id);
+        return resumed;
+      }
       const resumeExport=attempt.stage==='music_submit'&&attempt.state==='unknown'&&attempt.reason===qishuiAiExportReview;
       if(resumeExport){
         const run=this.store.get('run',attempt.runId),accountId=run?.snapshot.workflow?.accountId;
@@ -1044,7 +1062,11 @@ export class PlanCenterService {
     let complete=0,blocked=false,waiting=false,blockedReason:string|undefined;
     let missingSunoWav=false,hasOtherWork=false;
     let qishuiFailure:PlanCenterStageAttempt|undefined;
+    // This approval belongs only to the original candidate pair. Do not
+    // unstop the remaining songs when the failed child temporarily runs again.
+    const renameOnly=qishuiStudio&&stages.find(a=>a.stage==='music_submit'&&a.result?.classicRenameOnly===true);
     for(const item of items) {
+      if(renameOnly&&item.id!==renameOnly.itemId)continue;
       if(qishuiFailure){
         if(item.state!=='completed'&&item.state!=='stopped')
           this.store.put('item',{...item,state:'stopped',reason:undefined,updatedAt:now});
@@ -1092,7 +1114,7 @@ export class PlanCenterService {
       .sort((left,right)=>Date.parse(left.updatedAt)-Date.parse(right.updatedAt)).at(-1);
     const hasNewFailure=!!latestFailure&&(!run.lastFailureAt||Date.parse(latestFailure.updatedAt)>=Date.parse(run.lastFailureAt));
     if(missingSunoWav&&!hasOtherWork){blocked=true;blockedReason??=sunoWavIdentityMissing;}
-    this.store.put('run',{...run,state:qishuiFailure?'failed':complete===items.length?'completed':workflowPublication?.state==='failed'?'failed':blocked?'blocked':waiting?'waiting':'running',
+    this.store.put('run',{...run,state:qishuiFailure?'failed':complete===items.length?'completed':renameOnly&&complete===1?'stopped':workflowPublication?.state==='failed'?'failed':blocked?'blocked':waiting?'waiting':'running',
       ...(qishuiFailure||blockedReason||run.reason===sunoWavIdentityMissing?{reason:qishuiFailure?.reason??blockedReason}:{}),
       ...(hasNewFailure?{lastFailureReason:latestFailure!.reason,lastFailureAt:latestFailure!.updatedAt}:{}),updatedAt:now});
   }

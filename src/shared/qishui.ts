@@ -16,6 +16,7 @@ export const qishuiAiReleaseIdentityFailure = "QISHUI_AI_CANDIDATE_IDENTITY_CHAN
 export const qishuiAiOriginalReleaseRetry = "QISHUI_AI_ORIGINAL_RELEASE_RETRY";
 export const qishuiAiExportReview = "QISHUI_AI_EXPORT_REVIEW_REQUIRED";
 export const qishuiAiExportResume = "QISHUI_AI_EXPORT_RESUME";
+export const qishuiClassicRenameResume = "QISHUI_CLASSIC_RENAME_RESUME";
 export const qishuiStudioProgressPrefix = "QISHUI_STUDIO_PROGRESS:";
 export function canRetryQishuiAiRelease(reason: string | undefined, step: unknown) {
   if (step === "opening-release")
@@ -220,6 +221,7 @@ export type QishuiStudioRun = {
   step: string;
   title?: string;
   candidateId?: string;
+  alternateCandidateId?: string;
   reason?: string;
   warnings?: string[];
   terms?: string;
@@ -340,6 +342,8 @@ export const QishuiStudioCheckpointSchema = account.extend({
   exportScreenshotReason: z.string().max(48).optional(),
   title: z.string().trim().min(1).max(200).optional(),
   candidateId: z.string().regex(/^\d+_\d{1,30}$/u).optional(),
+  alternateCandidateId: z.string().regex(/^\d+_\d{1,30}$/u).optional(),
+  cutoffCandidateId: z.string().regex(/^\d+_\d{1,30}$/u).optional(),
   releaseUrl: QishuiAiPublishUrlSchema.optional(),
   projectUrl: QishuiProjectUrlSchema.optional(),
   conversationUrl: QishuiAiConversationUrlSchema.optional(),
@@ -354,6 +358,8 @@ export const QishuiStudioCheckpointSchema = account.extend({
 export type QishuiStudioCheckpoint = z.infer<typeof QishuiStudioCheckpointSchema>;
 
 export const qishuiStudioCreationErrors = {
+  QISHUI_EXPORT_RENAME_UNVERIFIED: "候选已生成，音轨完整名称待核对，请检查原任务，避免重复生成。",
+  QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED: "无法核对原批次的两首候选，请在原账号检查作品库。",
   QISHUI_AI_MODEL_CONTROL_UNAVAILABLE: "妙响写歌区未找到可用的「选择模型」按钮。",
   QISHUI_AI_MODEL_PANEL_UNAVAILABLE: "妙响模型面板暂未就绪，请查看官网窗口。",
   QISHUI_AI_MODEL_AUTO_CONTROL_UNAVAILABLE: "无法确认妙响是否已启用音乐自动选模，请检查「模型选择」中的音乐状态。创作请求未发送。",
@@ -421,6 +427,8 @@ export const qishuiStudioCreationErrors = {
   [qishuiGenerationRetryableRejection]: "妙响明确提示本次歌曲生成失败。系统会从画布作词节点重新生成，再提交妙响；最多自动重试 3 次。",
   [qishuiGenerationRetryableTimeout]: "妙响生成超时，复查后仍未确认候选歌曲。当前歌曲按画布规则最多补跑 3 次。",
   [qishuiReleaseRetryableCutoff]: "汽水拒绝发布，提示音频结尾有明显截断感。当前歌曲的画布最多自动重跑 3 次。",
+  QISHUI_RELEASE_SUBMITTED_AUDIO_CUTOFF: "汽水已拒绝这首歌，请调整音频结尾的淡出效果后再上传。",
+  QISHUI_RELEASE_ALTERNATE_CANDIDATE_UNAVAILABLE: "汽水提示结尾截断，未能核实同批第二首，请在妙响核对。",
   [qishuiReleaseWorkInfoFailed]: "汽水发布页提示作品信息获取失败。计划中的当前歌曲最多自动重跑 3 次。",
   QISHUI_GENERATION_DESCRIPTION_UNSUPPORTED: "汽水官网拒绝了本次创作描述：描述暂不支持生成。请调整风格描述或歌词后再执行。",
   QISHUI_GENERATION_REJECTED: "汽水官网提示歌曲生成失败；请查看失败截图中的官网提示，调整内容后再执行。",

@@ -967,6 +967,20 @@ test("Qishui manual project attempts preserve failure parameters and guard prior
     projectUrl: projectUrl.replace("session_id=fixture", "session_id=other") }), /QISHUI_PROJECT_ALREADY_SUBMITTED/u);
 });
 
+test("Qishui release receipt timeout is a publication check, never a new generation request", t => {
+  const x = fixture(t, { configure: false, archive: false });
+  const { run, action } = qishuiFixture(x, false, "instrumental", undefined, {}, undefined, true);
+  const [{ input }] = action("Jobs");
+  const reason = "QISHUI_RELEASE_RECEIPT_UNKNOWN";
+  action("Record", { runId: run.id, status: { requestId: input.requestId, state: "unknown",
+    step: "waiting-review", reason, title: "本次候选" } });
+  const attempt = x.rpc("runDetail", { runId: run.id }).stageAttempts[0];
+  assert.equal(attempt.state, "unknown");
+  assert.equal(attempt.reason, reason);
+  assert.equal(planStageStatus(attempt.state, attempt.reason), "已点击发布 · 审核回执待核对");
+  assert.deepEqual(action("Jobs"), []);
+});
+
 test("Qishui plan preserves the release failure alongside a cleanup warning", t => {
   const x = fixture(t, { configure: false, archive: false });
   const { run, action } = qishuiFixture(x, false, "instrumental", undefined, {}, undefined, true);
@@ -1012,6 +1026,149 @@ test("Qishui requests page cleanup only after the last review receipt is recorde
   const lastRecord = action("Record", { runId: run.id, status: { ...progress, requestId: last.input.requestId } });
   assert.equal(lastRecord.planCompleted, true);
   assert.equal(x.rpc("runDetail", { runId: run.id }).run.state, "completed");
+});
+
+function classicRenameFixture(t) {
+  const x = fixture(t, { configure: false, archive: false });
+  x.draft.count = 5;
+  const store = new CenterStore(x.repo);
+  const publication = { platform: "fanqie", accountId: randomUUID(), artistId: randomUUID() };
+  x.repo.save("accounts", { id: publication.accountId, provider: "fanqie", name: "隔离归档账号" });
+  x.repo.save("accountLocalArtists", { ...x.artist, id: publication.artistId, accountId: publication.accountId });
+  const { run, action } = qishuiFixture(x, false, "instrumental", undefined, {
+    writingMode: "classic", titleA: "旧街口的那一盏灯", titleB: "等车的人",
+  });
+  const ownerId = randomUUID();
+  const workflow = { ...run.snapshot.workflow, qishuiStudio: { ...run.snapshot.workflow.qishuiStudio, publication } };
+  store.put("run", { ...run, source: "publication_task", requestId: "publication:" + ownerId + ":" + run.planId,
+    snapshot: { ...run.snapshot, workflow } });
+  const [job] = action("Jobs");
+  const { requestId, accountId, titleA, titleB } = job.input;
+  const base = { requestId, accountId, publication, promptTemplateId: job.settings.promptTemplateId, at: x.now().toISOString() };
+  recordQishuiStudioCheckpoint(x.repo, { ...base, phase: "generating" });
+  const candidate = { ...base, phase: "exporting", exportVariant: "A", candidateId: "321_123", title: "旧街口", alternateTitle: titleB };
+  recordQishuiStudioCheckpoint(x.repo, candidate);
+  const failure = "QISHUI_EXPORT_RENAME_UNVERIFIED";
+  const receipt = { requestId, state: "unknown", step: "exporting-first", reason: failure,
+    title: titleA, alternateTitle: titleB, screenshotId: randomUUID() };
+  const attemptId = job.attemptId, runId = run.id;
+  x.center.appendStepLog({ attemptId, action: "等待", target: failure, outcome: "failed", durationMs: 25_042 });
+  action("Record", { runId, status: receipt });
+  const parent = { id: ownerId, state: "partial", linked: [{ id: run.id, planId: run.planId, owned: true }],
+    planFailures: [{ planId: run.planId, reason: failure }] };
+  const saveOwner = value => x.repo.save("settings", { id: "publication-task:run:" + ownerId, value });
+  saveOwner(parent);
+  const inspect = () => x.rpc("runDetail", { runId });
+  const retry = () => x.rpc("retry", { attemptId });
+  return { ...x, inspect, retry, store, runId, requestId, action, job, attemptId, receipt, failure, candidate, parent, saveOwner };
+}
+
+test("classic A rename needs manual approval and finishes just the original pair without reactivating stopped songs", t => {
+  const { inspect, retry, runId, requestId, action, job, attemptId, repo, candidate, receipt, store, center } = classicRenameFixture(t);
+  const before = inspect();
+  assert.equal(before.run.state, "failed");
+  assert.deepEqual(before.items.map(item => item.state), ["unknown", "stopped", "stopped", "stopped", "stopped"]);
+  assert.equal(before.stageAttempts[0].result.exportCanResume, true);
+  assert.deepEqual(action("Jobs"), []);
+  assert.equal(retry().id, attemptId);
+  const sibling = before.items[1];
+  assert.equal(center.next({ runId, itemId: sibling.id })?.state, "stopped");
+  assert.throws(retry, /QISHUI_EXPORT_RENAME_UNVERIFIED/);
+  const [continuation] = action("Jobs");
+  assert.deepEqual(continuation.input, job.input);
+  assert.equal(continuation.classicRenameOnly, true);
+  assert.equal(continuation.resumeClassicRename, true);
+  assert.equal(continuation.resumeOriginalExport, undefined);
+  assert.equal(continuation.attemptId, attemptId);
+  assert.deepEqual(action("Jobs"), []);
+  assert.ok(action("Check", { runId, requestId }));
+  action("Record", { runId, status: { requestId, state: "running", step: "waiting-account", reason: "QISHUI_CLASSIC_RENAME_RESUME" } });
+  assert.equal(action("Jobs")[0].resumeClassicRename, true);
+  action("Record", { runId, status: { requestId, state: "running", step: "opening-studio" } });
+  const [poll] = action("Jobs");
+  assert.equal(poll.resumeClassicRename, undefined);
+  assert.equal(poll.classicRenameOnly, true);
+  assert.equal(poll.input.requestId, requestId);
+  assert.throws(retry, /QISHUI_EXPORT_RENAME_UNVERIFIED/);
+  recordQishuiStudioCheckpoint(repo, { ...candidate, exportVariant: "B" });
+  recordQishuiStudioCheckpoint(repo, { ...candidate, phase: "exported" });
+  action("Record", { runId, status: { requestId, state: "completed", step: "export-complete", title: receipt.title } });
+  const after = inspect();
+  assert.equal(after.run.state, "stopped");
+  assert.deepEqual(after.items.map(item => item.state), ["completed", "stopped", "stopped", "stopped", "stopped"]);
+  assert.equal(after.stageAttempts.length, 1);
+  assert.equal(after.stageAttempts[0].state, "succeeded");
+  assert.equal(after.stageAttempts[0].externalTaskId, requestId);
+  assert.equal(after.stageAttempts[0].evidenceId, requestId);
+  assert.deepEqual(action("Jobs"), []);
+  assert.equal(store.all("publish").length, 0);
+});
+
+test("classic rename recovery refuses another account, B, a submission, stale ownership, missing editor proof or a stopped plan", t => {
+  const { retry, store, repo, runId, attemptId, action, candidate, parent, saveOwner, inspect } = classicRenameFixture(t);
+  const attempt = store.get("stage", attemptId), run = store.get("run", runId);
+  const checkpointId = "qishui-studio-run:" + candidate.accountId + ":" + candidate.requestId;
+  const invalid = () => {
+    assert.throws(retry, /QISHUI_EXPORT_RENAME_UNVERIFIED/);
+    assert.deepEqual(action("Jobs"), []);
+    assert.notEqual(inspect().stageAttempts[0].result.exportCanResume, true);
+  };
+  for (const data of [{ exportVariant: "B" }, { exportScreenshotId: randomUUID() }, { phase: "exported" },
+    { candidateId: undefined }, { accountId: randomUUID() }, { alternateTitle: candidate.title },
+    { publication: { ...candidate.publication, artistId: randomUUID() } }]) {
+    repo.save("settings", { id: checkpointId, value: { ...candidate, ...data } });
+    invalid();
+  }
+  repo.save("settings", { id: checkpointId, value: candidate });
+  for (const data of [{ evidenceId: "export" }, { stepLogs: [] }, { result: { ...attempt.result, step: "exporting-second" } },
+    { result: { ...attempt.result, title: "不同计划" } },
+    { stepLogs: [...attempt.stepLogs, { action: "点击", outcome: "started", target: "confirm-export-button", at: candidate.at }] }]) {
+    store.put("stage", { ...attempt, ...data });
+    invalid();
+  }
+  store.put("stage", attempt);
+  saveOwner({ ...parent, state: "stopped" });
+  invalid();
+  saveOwner(parent);
+  store.put("run", { ...run, stopRequested: true });
+  invalid();
+  store.put("run", { ...run, state: "stopped" });
+  invalid();
+});
+
+test("interrupted classic rename polls the existing request after restart and cannot resume twice", t => {
+  const { retry, runId, requestId, action, studio, repo, store, attemptId, receipt } = classicRenameFixture(t);
+  retry();
+  assert.equal(action("Jobs")[0].resumeClassicRename, true);
+  const recovered = new PlanCenterService(repo);
+  const [checked] = planQishuiStudioAction({ ...studio, planCenterService: () => recovered }, "qishuiStudioJobs", {});
+  assert.equal(checked.input.requestId, requestId);
+  assert.equal(checked.resumeClassicRename, undefined);
+  assert.equal(checked.classicRenameOnly, true);
+  action("Record", { runId, status: { ...receipt, state: "failed" } });
+  assert.equal(store.get("stage", attemptId).state, "unknown");
+  assert.throws(retry, /QISHUI_EXPORT_RENAME_UNVERIFIED/);
+  assert.deepEqual(action("Jobs"), []);
+});
+
+test("classic rename rechecks a changed receipt and honors stop before an account is available", t => {
+  const stale = classicRenameFixture(t);
+  stale.retry();
+  recordQishuiStudioCheckpoint(stale.repo, { ...stale.candidate, exportVariant: "B" });
+  assert.deepEqual(stale.action("Jobs"), []);
+  assert.equal(stale.store.get("stage", stale.attemptId).state, "unknown");
+  assert.throws(stale.retry, /QISHUI_EXPORT_RENAME_UNVERIFIED/);
+
+  const busy = classicRenameFixture(t);
+  assert.throws(() => busy.rpc("stop", { runId: busy.runId }), /PLAN_TASK_OWNED_RUN/);
+  busy.retry();
+  assert.equal(busy.action("Jobs")[0].resumeClassicRename, true);
+  busy.action("Record", { runId: busy.runId, status: { requestId: busy.requestId,
+    state: "running", step: "waiting-account", reason: "QISHUI_CLASSIC_RENAME_RESUME" } });
+  busy.rpc("stop", { runId: busy.runId });
+  assert.equal(busy.store.get("run", busy.runId).state, "stopped");
+  assert.deepEqual(busy.action("Jobs"), []);
+  assert.throws(busy.retry, /QISHUI_EXPORT_RENAME_UNVERIFIED/);
 });
 
 test("Qishui stops later songs on an authorization error and preserves the unknown result", t => {

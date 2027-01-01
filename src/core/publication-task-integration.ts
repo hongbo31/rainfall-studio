@@ -16,6 +16,7 @@ import { diagnosticRetentionMs, diagnosticRetentionSweepMs } from "../shared/dia
 import { fanqieDownloadIssues } from "../shared/fanqie-downloads";
 import { stopPlanExecution } from "./plan-center-integration";
 import { CenterStore } from "./plan-center/storage";
+import { canResumeClassicRename } from "./plan-qishui-studio";
 import { fanqieDirectoryCleanupStatus, isFanqieDirectoryCleanupOnlyFailure, isFanqieDirectoryDisconnectedBeforeUpload } from "./plan-fanqie-directory";
 import { refreshPlanArtist } from "./plan-workflow";
 import { readWorkflowPublication } from "./plan-workflow-publication";
@@ -139,6 +140,10 @@ function taskPlanOwnership(store: CenterStore, run: PlanCenterRun) {
 function releasePreviousTaskPlan(store: CenterStore, run: PlanCenterRun, root: string,
   owner: ReturnType<typeof taskPlanOwnership>): ReleasedPlan | undefined {
   if (run.source !== "publication_task") return;
+  // The parent failure is historical. A user-approved continuation still owns
+  // this plan until its existing pair has finished or stopped.
+  if (run.snapshot.workflow?.qishuiStudio && store.all("stage", { field: "runId", values: [run.id] })
+    .some(attempt => attempt.result?.classicRenameOnly === true)) return;
   if (owner) {
     if (!owner.settledAt) return;
     // Release scheduling ownership. The old attempt and publisher journals still guard the original works.
@@ -326,18 +331,21 @@ function planProgress(store: CenterStore, { task, run }: PublicationTaskList["ta
     if (child) {
       result.items = (itemsByRun.get(child.id) ?? []).map(item => {
         const stages = new Map<string, PublicationPlanStage>();
-        for (const { id, stage, state, reason, updatedAt, externalTaskId, result } of attemptsByItem.get(item.id) ?? [])
+        for (const attempt of attemptsByItem.get(item.id) ?? []) {
+          const { id, stage, state, reason, updatedAt, externalTaskId, result } = attempt;
           stages.set(stage, {
             id, stage, state, reason, updatedAt, externalIdHint: maskExternalId(externalTaskId),
             screenshotId: typeof result?.screenshotId === "string" ? result.screenshotId : undefined,
             screenshotReason: typeof result?.screenshotReason === "string" ? result.screenshotReason : undefined,
             exportProgress: QishuiAiExportProgressSchema.safeParse(result?.exportProgress).data,
-            exportCanResume: typeof result?.exportCanResume === "boolean" ? result.exportCanResume : undefined,
+            exportCanResume: reason === "QISHUI_EXPORT_RENAME_UNVERIFIED" ? canResumeClassicRename(store, child, item, attempt)
+              : typeof result?.exportCanResume === "boolean" ? result.exportCanResume : undefined,
             exportIssue: typeof result?.exportIssue === "string" ? result.exportIssue : undefined,
             conversationUrl: stage === "music_submit" && state === "unknown" &&
               (reason === "QISHUI_AI_REPLY_ACTION_UNAVAILABLE" || reason === "QISHUI_AI_REPLY_ACTION_UNCONFIRMED")
               ? QishuiAiConversationUrlSchema.safeParse(result?.conversationUrl).data : undefined,
           });
+        }
         for (const { id, platform, accountId, state, reason, updatedAt, externalId } of publicationsByItem.get(item.id) ?? [])
           stages.set(`publish:${platform}:${accountId}`, {
             id, stage: "publication", platform, state, reason, updatedAt, externalIdHint: maskExternalId(externalId),

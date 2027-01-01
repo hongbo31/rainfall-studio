@@ -48,6 +48,17 @@ test("records ordered stage, wait and click operations with durations", async t 
   assert.equal((await readBrowserStepLogs(root, { requestId, limit: 100 })).length, rows.length);
 });
 
+test("classic rename and recovery identify the failing check in the operation log", async t => {
+  const root = await fixture(t), requestId = randomUUID();
+  await withBrowserStepLog(root, "qishui", requestId, async () => {
+    for (const code of ["QISHUI_EXPORT_RENAME_UNVERIFIED", "QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED"])
+      await recordBrowserStep("wait", "error", code, { code });
+  });
+  const rows = await readBrowserStepLogs(root, { requestId, platform: "qishui", limit: 10 });
+  assert.equal(rows.find(row => row.code === "QISHUI_EXPORT_RENAME_UNVERIFIED").reason, "音轨完整名称未核对通过");
+  assert.equal(rows.find(row => row.code === "QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED").reason, "本轮歌曲身份未核对通过");
+});
+
 test("errors retain a safe cause category without storing private content", async t => {
   const root = await fixture(t), requestId = randomUUID(), secret = "C:\\private\\lyrics.txt 中文歌词";
   await assert.rejects(withBrowserStepLog(root, "qishui", requestId, async () => {

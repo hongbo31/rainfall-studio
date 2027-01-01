@@ -1,10 +1,11 @@
 import { randomInt } from "node:crypto";
 import path from "node:path";
 import type { Locator } from "playwright-core";
-import type { NeteaseTemplate } from "../../shared/netease-album";
+import { fillNeteaseCredits } from "./album-credits";
+import type { NeteaseCredits, NeteaseTemplate } from "../../shared/netease-album";
 import { AlbumControls, exact, field, normalize, visible } from "./album-controls";
 
-export type NeteaseTrack = { title: string; path: string; lyrics: string; description?: string };
+export type NeteaseTrack = { version?: "B"; title: string; path: string; lyrics: string; description?: string };
 const barSelector = '[class*="barMusicName--"]';
 const songForm = 'form[data-msform-id="uploadProcessSongForm"], form:has(input[placeholder*="输入歌曲名"])';
 const timecode = /\[\d{1,3}:\d{2}[.:]\d{1,3}\]/u;
@@ -100,7 +101,7 @@ async function declareAiTool(ui: AlbumControls, form: Locator, template: Netease
   }
 }
 
-async function songFields(ui: AlbumControls, form: Locator, track: NeteaseTrack, template: NeteaseTemplate) {
+async function songFields(ui: AlbumControls, form: Locator, track: NeteaseTrack, template: NeteaseTemplate, credits?: NeteaseCredits) {
   await ui.idle(form);
   const row = (key: string, label: string) => field(form, key, label);
   const title = form.locator('input[placeholder*="输入歌曲名"]:visible');
@@ -116,11 +117,12 @@ async function songFields(ui: AlbumControls, form: Locator, track: NeteaseTrack,
   await declareAiTool(ui, form, template);
   if (template.language !== "纯音乐") await fillLyric(ui, form, track.lyrics);
   await activities(ui, form);
+  if (credits) await fillNeteaseCredits(ui, form, credits, track.version);
   if (normalize(await title.inputValue()) !== normalize(track.title)) throw Error("歌曲表单发生变化，请核对当前歌曲。");
 }
 
 export async function uploadNeteaseSongs(ui: AlbumControls, template: NeteaseTemplate, tracks: NeteaseTrack[],
-  progress: (message: string) => void, beforeUpload?: () => Promise<void>) {
+  progress: (message: string) => void, beforeUpload?: () => Promise<void>, credits?: NeteaseCredits) {
   const { main } = ui;
   const bars = main.locator(barSelector);
   const upload = main.locator('input[type=file][accept*="audio"][multiple]');
@@ -161,7 +163,7 @@ export async function uploadNeteaseSongs(ui: AlbumControls, template: NeteaseTem
     }
     await ui.ready(form, "未能核对歌曲详情与音频的关联。");
     await ui.idle(container, 180_000);
-    await songFields(ui, form, track, template);
+    await songFields(ui, form, track, template, credits);
   }
 }
 

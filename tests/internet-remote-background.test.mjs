@@ -24,7 +24,7 @@ test("已配对设备刷新后恢复隐藏远控会话，并持续镜像签约�
 });
 
 test("安卓离开页面、锁屏和短暂心跳超时不主动结束连接", () => {
-  assert.match(activity, /onStop\(\) \{ visible = false; main\.removeCallbacks\(poll\); super\.onStop\(\); \}/);
+  assert.match(activity, /@Override protected void onStop\(\) \{\s*visible = false;\s*main\.removeCallbacks\(poll\);[\s\S]*?super\.onStop\(\);\s*\}/);
   assert.doesNotMatch(projection, /isKeyguardLocked\(\)\) \{ end\(\)/);
   assert.doesNotMatch(projection, /lastProof > 20_000/);
   assert.doesNotMatch(projection, /postDelayed\(checkProof/);
@@ -45,5 +45,5 @@ test("保留电脑停止、手机停止和解绑失效的明确清理入口", ()
   assert.match(projection, /"end"\.equals\(intent\.getAction\(\)\)/);
   assert.match(projection, /failure\.status == 401 \|\| failure\.status == 404/);
   assert.match(main, /if \(p === "remote-assist"\)/);
-  assert.match(manifest, /android:versionCode="21" android:versionName="1\.5\.5"/);
+  assert.match(manifest, /android:versionCode="27" android:versionName="1\.6\.1"/);
 });

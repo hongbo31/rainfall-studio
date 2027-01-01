@@ -90,6 +90,11 @@ test("网易云普通专辑 · 编辑与新增、双目录、失败回填、限�
   await expect(form.getByLabel("语种")).toHaveValue("国语");
   await form.getByLabel("语种").selectOption("纯音乐");
   await expect(form.getByLabel("创作类型")).toHaveValue("instrumental");
+  for (const label of ["默认词作者","默认曲作者","默认歌手","默认编曲人"]) {
+    const input = form.getByLabel(label, {exact:true});
+    await expect(input).toHaveJSProperty("required",false);
+    await input.fill("");
+  }
   await form.getByLabel("模板名称").fill("模板甲");
   await form.getByLabel("A名称").fill("歌手A");
   await form.getByLabel("B名称").fill("歌手a");
@@ -138,6 +143,7 @@ test("网易云普通专辑 · 编辑与新增、双目录、失败回填、限�
   assert.equal(saved.defaults.neteaseAlbum.aName, "歌手A");
   assert.equal(saved.defaults.neteaseAlbum.bName, "歌手B");
   assert.equal(saved.profile.contractMode, "exclusive");
+  for (const key of ["singer","lyricist","composer","arranger"]) assert.equal(saved.profile[key] ?? "","");
   assert.equal(saved.defaults.neteaseAlbum.albumVersion, "混音");
   assert.equal(saved.defaults.neteaseAlbum.aiTool, "网易天音AI写歌");
   assert.deepEqual(saved.defaults.neteaseAlbum.genres, ["民谣","放克"]);
@@ -151,14 +157,21 @@ test("网易云普通专辑 · 编辑与新增、双目录、失败回填、限�
   await expect(form.getByLabel("模板名称")).toHaveValue("");
   await expect(form.getByLabel("B名称")).toHaveValue("歌手B");
   await form.getByLabel("模板名称").fill("模板乙");
+  await form.getByLabel("默认编曲人").fill("  编曲甲  ");
   await form.getByLabel("语种").selectOption("英语");
   await form.getByLabel("是否为 AI 作品").selectOption("否");
   await button("保存风格模板").click();
   await expect(button("编辑 模板乙")).toBeVisible();
   const second = await page.evaluate(() => window.calls.filter(([name]) => name === "accountLocalArtist.save")[1][1]);
+  assert.equal(second.profile.arranger,"编曲甲");
+  assert.equal(second.profile.singer,"");
   assert.equal(second.defaults.neteaseAlbum.aiTool, undefined);
   assert.equal(second.defaults.neteaseAlbum.language, "英语");
   assert.notEqual(second.defaults.voice, "instrumental");
+  await button("编辑 模板乙").click();
+  await expect(form.getByLabel("默认编曲人")).toHaveValue("编曲甲");
+  await expect(form.getByLabel("默认歌手")).toHaveValue("");
+  await button("取消").click();
   await page.evaluate(() => window.show(true));
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("option", {name:/模板甲/})).toHaveCount(1);

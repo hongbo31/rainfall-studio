@@ -70,6 +70,19 @@ test("妙响任务详情显示已保存的编辑器错误，通用导出检查�
   await expect(page.getByText(/上次执行在等待导出回执时中断/u)).toHaveCount(0);
 });
 
+test("妙响原任务显示音轨名待核对，保留尚未导出的状态", async t => {
+  const requestScope = "00000000-0000-4000-8000-000000000001";
+  const { page, calls } = await setup(t, { requestScope,
+    checkpoint: { requestId: requestScope, state: "unknown", step: "exporting-first", reason: "QISHUI_EXPORT_RECEIPT_UNKNOWN" },
+    savedFailure: { step: "exporting-first", reason: "QISHUI_EXPORT_RENAME_UNVERIFIED" },
+  });
+  await expect.poll(() => calls.filter(call => call.method === "qishui.studio.status").length).toBeGreaterThan(0);
+  await expect(page.getByText(/候选已生成 · 本首尚未导出/u)).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "音轨完整名称待核对" })).toBeVisible();
+  await expect(page.getByText(/正在导出并下载|QISHUI_EXPORT|上次执行在等待导出回执时中断/u)).toHaveCount(0);
+  assert.ok(!calls.some(call => call.method === "qishui.studio.start"));
+});
+
 test("妙响写歌模式切换保留经典创作表单，并按类别显示 AI 模型和素材", async t => {
   const { page } = await setup(t);
   const writingMode = page.getByLabel("写歌模式");

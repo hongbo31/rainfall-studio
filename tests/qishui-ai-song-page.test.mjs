@@ -1682,11 +1682,39 @@ test("编辑器分批加载时等源轨、波形和 2 轨选项可用再分离",
   assert.equal(await qishuiEditorTrackVolumes(page).count(), 3);
 });
 
+test("慢分轨等本轮 AI 回执和两轨波形，历史预计时间不阻塞导出", async t => {
+  const page = await setup(t, `
+    <section data-testid="agent-message-list">
+      <div class="assistantMessageRow-test" data-agent-message-id="old-split">正在分轨，预计需要 1 分钟</div>
+    </section>
+    <div data-testid="track-volume-slider" style="height:12px"></div>
+    <canvas width="120" height="60"></canvas><div role="menuitem">音轨分离</div>
+    <div onclick="splitOnce()">2轨（人声+伴奏）</div>
+    <script>
+      function splitOnce() {
+        document.body.dataset.requests = String(Number(document.body.dataset.requests || 0) + 1);
+        setTimeout(() => {
+          document.querySelector("section").insertAdjacentHTML("beforeend",
+            '<div class="assistantMessageRow-test" data-agent-message-id="new-split" aria-busy="true">已开始把这个片段分成两轨了</div>');
+        }, 5400);
+        setTimeout(() => {
+          document.body.insertAdjacentHTML("beforeend", '<div data-testid="track-volume-slider" style="height:12px"></div>'.repeat(2));
+          window.renderSplitAudio();
+        }, 8600);
+        setTimeout(() => document.querySelector('[data-agent-message-id="new-split"]').removeAttribute("aria-busy"), 10800);
+      }
+    </script>`);
+  await splitQishuiAiSongTwoTracks(page, () => {}, 17_000);
+  assert.equal(await page.locator('[data-agent-message-id="new-split"]').getAttribute("aria-busy"), null);
+  assert.equal(await page.locator("body").getAttribute("data-requests"), "1");
+  assert.equal(await qishuiEditorTrackVolumes(page).count(), 3);
+});
+
 test("2 轨点击未被网页接受时及时报告而不空等十分钟", async t => {
   const page = await setup(t, '<div data-testid="track-volume-slider" style="width:100px;height:12px"></div>' +
     '<canvas width="120" height="60"></canvas><div role="menuitem">音轨分离</div>' +
     '<div>2轨（人声+伴奏）</div>');
-  await assert.rejects(splitQishuiAiSongTwoTracks(page, () => {}),
+  await assert.rejects(splitQishuiAiSongTwoTracks(page, () => {}, 1_500),
     /QISHUI_AI_SPLIT_TWO_TRACKS_NOT_ACCEPTED/);
 });
 
@@ -2640,7 +2668,7 @@ test("对话先显示导出中断时等待延迟挂载的重试导出按钮", as
   assert.equal(await page.evaluate(() => window.oldClicked), undefined);
 });
 
-test("点击当前失败卡的重试按钮，累计新回复的重试次数", async t => {
+test("AI 回复完成后才点本轮失败卡的重试，累计新回复的重试次数", async t => {
   const page = await setup(t);
   await page.evaluate(() => {
     const appendFailure = index => {
@@ -2648,7 +2676,12 @@ test("点击当前失败卡的重试按钮，累计新回复的重试次数", as
       reply.className = "assistantMessageRow-test";
       reply.dataset.agentMessageId = "failed-export-" + index;
       reply.innerHTML = '<div class="songFailedCard-test">导出失败，请重试<button>重试</button></div>';
+      if (index === 0) {
+        reply.setAttribute("aria-busy", "true");
+        setTimeout(() => reply.removeAttribute("aria-busy"), 2200);
+      }
       reply.querySelector("button").onclick = () => {
+        if (reply.hasAttribute("aria-busy")) document.body.dataset.earlyRetry = "1";
         document.body.dataset.retries = String(index + 1);
         appendFailure(index + 1);
       };
@@ -2657,7 +2690,8 @@ test("点击当前失败卡的重试按钮，累计新回复的重试次数", as
     appendFailure(0);
   });
   await assert.rejects(waitForQishuiEditorExportReady(page, "原歌曲", () => {}, {
-    beforeExport: new Set(["old"]), timeoutMs: 6_000,
+    beforeExport: new Set(["old"]), timeoutMs: 10_000,
   }), { message: "QISHUI_EXPORT_RETRY_EXHAUSTED" });
+  assert.equal(await page.locator("body").getAttribute("data-early-retry"), null);
   assert.equal(await page.locator("body").getAttribute("data-retries"), "3");
 });

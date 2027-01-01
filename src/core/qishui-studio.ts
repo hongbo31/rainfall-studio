@@ -202,6 +202,7 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
   if (phase === "generated") return { requestId: id, title, candidateId: row.candidateId,
     state: "candidate_ready", step: "candidate-ready" };
   if (phase === "classic-instrumental-ready") return { requestId: id, title, candidateId, alternateTitle,
+    ...(row.alternateCandidateId ? { alternateCandidateId: row.alternateCandidateId } : {}),
     state: "completed", step: "classic-instrumental-ready", sourcePromptTemplateId: promptTemplateId };
   const dispatched = phase === "releasing" || phase === "submitting";
   return { requestId: id, title, candidateId: row.candidateId, state: "unknown",
@@ -209,7 +210,7 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
     ...(projectUrl ? { projectUrl } : {}), ...(releaseUrl ? { releaseUrl } : {}),
     ...(conversationUrl ? { conversationUrl, sourcePromptTemplateId: promptTemplateId,
       ...(aiCandidateDurations ? { aiCandidateDurations } : {}),
-      ...(phase === "releasing" ? { releaseCanResume: true } : {}) } : {}),
+      ...(phase === "releasing" && !row.cutoffCandidateId ? { releaseCanResume: true } : {}) } : {}),
     reason: phase === "generating" ? "QISHUI_GENERATION_RECEIPT_UNKNOWN" : "QISHUI_RELEASE_RECEIPT_UNKNOWN" };
 }
 
@@ -262,6 +263,15 @@ export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
       (previous.exportVariant === "A" && next.exportVariant === "B" ||
         previous.exportVariant === next.exportVariant && !previous.exportScreenshotId &&
           !!(next.exportScreenshotId || next.exportScreenshotReason));
+    // Only a recorded refusal can advance the submitted song to its bound sibling once.
+    const switchAfterCutoff = previous?.phase === "submitting" && !previous.cutoffCandidateId &&
+      next.phase === "releasing" && !!previous.candidateId && next.cutoffCandidateId === previous.candidateId &&
+      !!previous.alternateCandidateId && next.candidateId === previous.alternateCandidateId &&
+      previous.candidateId !== next.candidateId && previous.alternateTitle === next.title &&
+      !previous.projectUrl && !next.projectUrl && !next.releaseUrl && !next.alternateCandidateId &&
+      previous.conversationUrl === next.conversationUrl &&
+      (previous.conversationUrl || previous.candidateId.split("_")[0] === next.candidateId.split("_")[0]) &&
+      JSON.stringify(previous.publication) === JSON.stringify(next.publication);
     const allowed = previous
       ? previous.phase === "generating" && ["generated", "classic-instrumental-ready", "exporting", "conversation-ready"].includes(next.phase) ||
         previous.phase === "exporting" && (next.phase === "exported" ||
@@ -287,7 +297,7 @@ export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
           !transitions[entry.state].includes(updated.state) ||
           entry.artifact && JSON.stringify(updated.artifact) !== JSON.stringify(entry.artifact);
       }) || next.phase === "exported" && next.aiExport.some(entry => entry.state !== "archived"));
-    if (!allowed || !sameCandidate || invalidExport || next.aiExport &&
+    if (!(switchAfterCutoff || allowed && sameCandidate && previous?.cutoffCandidateId === next.cutoffCandidateId) || invalidExport || next.aiExport &&
         (!next.conversationUrl || next.publication.platform !== "fanqie" || !["exporting", "exported"].includes(next.phase) ||
           !previous?.aiExport && (next.phase !== "exporting" || next.aiExport.some(entry => entry.state !== "missing"))) ||
         previous && (previous.promptTemplateId !== next.promptTemplateId ||

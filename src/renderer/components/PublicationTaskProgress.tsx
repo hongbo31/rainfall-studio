@@ -2,7 +2,7 @@ import React, { useCallback, useState } from "react";
 import type { PublicationPlanProgress, PublicationPlanStage } from "../../shared/publication-tasks";
 import { qishuiAiArchiveSourceFailed, qishuiAiExportReview } from "../../shared/qishui";
 import { names, useStudio } from "../context";
-import { musicAssetProgressLabel, needsOutcomeCheck, noStageReason, planExecutionMessage, planStageLabels, planStageStatus, qishuiStudioProgressLabel,
+import { musicAssetProgressLabel, needsOutcomeCheck, noStageReason, planExecutionMessage, planStageLabels, planStageStatus, qishuiReceiptPending, qishuiStudioProgressLabel, qishuiOriginalPairStatus, resumeOriginalPairLabel,
   showsStageDiagnostics, textProviderCreditsRequired } from "../plan-execution-labels";
 import { AutomationStageScreenshot, automationStageFailure, failedAutomationStage, useAutomationRunFailures } from "./AutomationScreenshotButton";
 import { useCenterQuery } from "../use-center-query";
@@ -12,7 +12,7 @@ const planStates: Record<PublicationPlanProgress["state"], string> = {
   pending: "未执行", queued: "排队中", running: "执行中", waiting: "等待中", blocked: "待处理",
   stopping: "停止中", stopped: "已停止", completed: "已完成", failed: "失败", skipped: "未执行",
 };
-const stageLabel = (stage: PublicationPlanStage) => stage.stage === "publication"
+const stageLabel = (stage: PublicationPlanStage) => qishuiReceiptPending(stage.reason) ? "汽水音乐发布" : stage.stage === "publication"
   ? (names[stage.platform] ?? stage.platform) + "发布" : planStageLabels[stage.stage] ?? stage.stage;
 const shortTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const stageTime = new Intl.DateTimeFormat("zh-CN", {
@@ -53,14 +53,15 @@ function PublicationTaskPlanCard({ plan: summary, formatIssue, openPlan, action,
   const stageQuery = useCenterQuery(stagesOpen && readPlanStages && runId ? load : null, {
     key: `task-stage-details:${runId ?? ""}:${revisionToken ?? ""}`, interval: 0,
   });
-  const resumeExport = async (attemptId: string) => {
+  const resumeExport = async (attemptId: string, issue: string) => {
+    if (resuming) return;
     setResuming(attemptId);
     setResumeError("");
     try {
       await call("planCenter.retry", { attemptId });
       await stageQuery.refresh();
     } catch (error) {
-      setResumeError(formatIssue(error instanceof Error ? error.message : qishuiAiExportReview));
+      setResumeError(formatIssue(error instanceof Error ? error.message : issue));
     } finally { setResuming(undefined); }
   };
   const plan = stageQuery.value ?? summary;
@@ -118,7 +119,8 @@ function PublicationTaskPlanCard({ plan: summary, formatIssue, openPlan, action,
           {stagesOpen && plan.items.map(item => <div className="publication-plan-item" key={item.id}>
             <div className="publication-plan-item-head">
               <strong>{item.title || `第 ${item.ordinal} 轮`}</strong>
-              <span>{item.reason === qishuiAiExportReview ? planStageStatus(item.state, item.reason) : (item.state === "waiting" && qishuiStudioProgressLabel(item.reason)) ||
+              <span>{item.reason === qishuiAiExportReview || qishuiReceiptPending(item.reason) || qishuiOriginalPairStatus(item.reason)
+                ? planStageStatus(item.state, item.reason) : (item.state === "waiting" && qishuiStudioProgressLabel(item.reason)) ||
                 (item.reason === textProviderCreditsRequired ? planStageStatus(item.state, item.reason) : planExecutionMessage(item.state))}</span>
             </div>
             {item.reason && item.reason !== plan.reason && !item.stages.some(step => step.reason === item.reason) &&
@@ -136,13 +138,18 @@ function PublicationTaskPlanCard({ plan: summary, formatIssue, openPlan, action,
                   {step.reason === qishuiAiExportReview && step.exportIssue && <small>
                     {retryArchive ? "本次归档未写入，已下载的音频可继续使用。" : formatIssue(step.exportIssue)}
                   </small>}
+                  {step.reason === "QISHUI_EXPORT_RENAME_UNVERIFIED" && step.exportCanResume === true &&
+                    step.state === "unknown" && step.stage === "music_submit" && plan.state === "failed" &&
+                    <button type="button" disabled={!!resuming} onClick={() => void resumeExport(step.id, "QISHUI_EXPORT_RENAME_UNVERIFIED")}>
+                      {resuming === step.id ? <LoadingIndicator label="正在接续原任务…" /> : resumeOriginalPairLabel}</button>}
                   {step.reason === qishuiAiExportReview && (step.exportCanResume || retryArchive) && plan.state === "blocked" &&
-                    <button type="button" disabled={!!resuming} onClick={() => void resumeExport(step.id)}>
+                    <button type="button" disabled={!!resuming} onClick={() => void resumeExport(step.id, qishuiAiExportReview)}>
                       {retryArchive ? "继续归档" : "从原任务补导"}</button>}
                   {step.conversationUrl && <label>妙响原对话地址
                     <input readOnly value={step.conversationUrl} onFocus={event => event.currentTarget.select()} />
                   </label>}
                   {!progress && step.reason && !(step.state === "waiting" && qishuiStudioProgressLabel(step.reason)) &&
+                    !qishuiOriginalPairStatus(step.reason) &&
                     (step.reason !== plan.reason || checkPlan || showStageStatus && !creditsRequired) &&
                     <small>{formatIssue(step.reason)}</small>}
                   {!step.reason && showsStageDiagnostics(step.state) && <small>{noStageReason}</small>}

@@ -1454,7 +1454,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
     };
 
     const confirmation = dialog(tab, '是否确认上传成品');
-    const rejectionNotice = visible(tab.locator('xpath=//span[contains(text(),"作品信息提交失败")]'));
+    const rejectionNotice = visible(tab.locator('span').filter({hasText: '作品信息提交失败'}));
     const waitForSubmissionRejection = async () => {
       const deadline = Date.now() + submissionRejectionWaitMs;
       for (;;) {
@@ -1463,13 +1463,18 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
         // Successful confirmation can navigate to the authorization step. The
         // rejection watch only applies while the upload form remains visible.
         if (tab.url() !== formUrl) return undefined;
-        const texts = (await rejectionNotice.allInnerTexts()).map(text => text.trim()).filter(Boolean);
+        // A toast may render the label and title as siblings. Never search outside its own error container.
+        const texts = await rejectionNotice.evaluateAll(nodes => [...new Set(nodes.map(node => {
+          const notice = node.closest('.arco-message-error,.arco-notification-error,.arco-alert-error') ?? node;
+          return (notice as HTMLElement).innerText.trim();
+        }))]);
         if (texts.length) {
-          const uniqueTexts = [...new Set(texts)];
-          const titles = [...new Set(uniqueTexts.map(text => /作品信息提交失败\s*[：:]\s*《([^》]+)》/u.exec(text)?.[1]?.trim())
-            .filter((title): title is string => Boolean(title)))];
-          return {texts: uniqueTexts, title: titles.length === 1 && uniqueTexts.every(text =>
-            /作品信息提交失败\s*[：:]\s*《([^》]+)》/u.test(text)) ? titles[0] : undefined};
+          const titles = texts.map(text => {
+            const match = /^作品信息提交失败\s*[：:]\s*《([^《》]+)》[^《》]*$/u.exec(text);
+            return match?.[1].trim();
+          });
+          const title = titles[0];
+          return {texts, title: title && titles.every(value => value === title) ? title : undefined};
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) return undefined;

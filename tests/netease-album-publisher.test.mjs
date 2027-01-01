@@ -16,13 +16,15 @@ const result = await build({
     export * from "./src/main/netease/album-publisher";
     export { listAutomationFailures } from "./src/main/automation-diagnostics";
     export * from "./src/shared/netease-album";
+    export { baseArtistDefaults } from "./src/shared/local-artist";
     export { validate } from "./src/shared/schemas";
   ` },
   plugins:[{ name:"local-form", setup(api) {
     api.onResolve({filter:/^\.\/album-page$/}, () => ({ path:"form", namespace:"local" }));
     api.onLoad({filter:/.*/, namespace:"local"}, () => ({ contents:`
-      export const prepareNeteaseAlbum = async (page,template,tracks,cover,progress,guard,beforeUpload) => {
+      export const prepareNeteaseAlbum = async (page,template,tracks,cover,progress,guard,beforeUpload,credits) => {
         if (page.failBefore) throw Error("NETEASE_ALBUM_COVER");
+        page.credits=credits;
         await page.prepare(template,tracks,cover);
         await beforeUpload();
       };
@@ -184,6 +186,12 @@ test("新建专辑封面优先模板，模型授权仅在缺图时使用，三�
 test("模板限额、去重及验证码输入约束在主进程再次校验", () => {
   const template = {...defaultNeteaseTemplate,aName:"甲组",bName:"乙组",name:"模板",album:"专辑",description:"测试",genres:["爵士"],aiTool:"Suno AI"};
   assert.ok(neteaseTemplateSchema.safeParse(template).success);
+  const input = { accountId:randomUUID(),defaults:{...mod.exports.baseArtistDefaults,neteaseAlbum:template},
+    profile:{ contractMode:"exclusive",composer:"  ",arranger:"  测试编曲  " },promptTemplateId:null };
+  const saved = validate("accountLocalArtist.save",input);
+  assert.deepEqual(saved.profile,{lyricist:"",composer:"",singer:"",arranger:"测试编曲",contractMode:"exclusive"});
+  assert.throws(()=>validate("accountLocalArtist.save",{...input,defaults:mod.exports.baseArtistDefaults}));
+  assert.throws(()=>validate("accountLocalArtist.save",{...input,profile:{ ...input.profile,arranger:"甲".repeat(501) }}));
   for (const changed of [{aiTool:undefined},{aiTool:"其他"},{aiTool:"其他",otherAiTool:" "},
     {aiTool:"虚构工具"},{ai:"否"},{otherAiTool:"隐藏名称"}])
     assert.equal(neteaseTemplateSchema.safeParse({...template,...changed}).success,false);
@@ -198,6 +206,7 @@ test("模板限额、去重及验证码输入约束在主进程再次校验", ()
 test("手填目录包含 A/B 两组，逐批可设上限，成功后只清理已提交且身份一致的音频和 TXT", async t => {
   const {run, wait, directory, pages, scope} = await fixture(t,2);
   scope.template.language="国语";
+  scope.credits={ singer:"歌手甲",secondSinger:"歌手乙",arranger:"编曲甲" };
   const a=path.join(directory,scope.template.aName), b=path.join(directory,scope.template.bName);
   await fs.mkdir(a);
   await fs.mkdir(b);
@@ -213,10 +222,13 @@ test("手填目录包含 A/B 两组，逐批可设上限，成功后只清理已
   await assert.rejects(run("start",{batchLimit:2,allowGenerateCover:false}),/NETEASE_ALBUM_CHANGED/u);
   await run("start",{...options,allowGenerateCover:false});
   await wait("waiting");
+  assert.deepEqual(pages[0].credits,scope.credits);
+  assert.equal(pages[0].tracks[0].version,undefined);
   assert.equal((await fs.readdir(a)).length,3);
   pages[0].submitted=true;
   await run("check");
   await wait("waiting");
+  assert.equal(pages[1].tracks[0].version,"B");
   assert.deepEqual(await fs.readdir(a),["1.jpg"]);
   assert.equal((await fs.readdir(b)).length,3);
   await fs.writeFile(path.join(b,"2.TXT"),"manually edited text");
@@ -284,7 +296,7 @@ test("网易云账号页提前失败和回执检查失败都在失败状态前�
     ports.preparePage = async (_id, _guard, onPage) => {
       const page = await open();
       Object.assign(page, {
-        evaluate:async () => ({ width: 320, height: 180,
+        evaluate:async (_fn, options) => options?.restricted ? "<!doctype html><html><body><input></body></html>" : ({ width: 320, height: 180,
           boxes:[{ x:4, y:8, width:120, height:25, alert:true, action:false }] }),
         screenshot:async () => assert.fail("never capture an album page without redaction"),
       });
@@ -305,6 +317,7 @@ test("网易云账号页提前失败和回执检查失败都在失败状态前�
     assert.equal(rows[0].platform, "netease");
     assert.equal(rows[0].step, phase === "open" ? "netease-album-batch" : "netease-album-receipt");
     assert.ok(rows[0].hasScreenshot, rows[0].screenshotReason);
+    assert.ok(rows[0].hasHtml, rows[0].htmlReason);
     assert.doesNotMatch(JSON.stringify(rows), /582316/u);
   }
 });

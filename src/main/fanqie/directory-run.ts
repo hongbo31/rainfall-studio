@@ -254,8 +254,14 @@ export class FanqieDirectoryRun {
   }
   private publicBatch(journal:Journal,running=false):FanqieDownloadBatch {
     const {id,state,issue,preferences,round,hasDiagnostics,prepareContracts}=journal;
+    const jobs=journal.items.some(item=>item.pendingJobId&&item.issue==="FANQIE_AUDIO_JOB_PENDING")
+      ?new Map(this.options.jobs().map(job=>[job.id,job])):undefined;
     const items=journal.items.map(item=>{
       const visible={...item};
+      const prior=item.pendingJobId&&jobs?.get(item.pendingJobId);
+      if(item.issue==="FANQIE_AUDIO_JOB_PENDING"&&prior&&prior.accountKey===journal.accountKey&&
+        prior.pending===finalIntent&&prior.reason==="FANQIE_SUBMISSION_REJECTION_UNMAPPED")
+        visible.pendingSubmissionIssue=prior.reason;
       delete visible.pendingJobId;
       return visible;
     });
@@ -505,13 +511,15 @@ export class FanqieDirectoryRun {
     this.workPages.clear();
     await trace.trace("directory:scan","ok",undefined,undefined,undefined,scan);
     if(journal.items.some(item=>item.state==="needs_review"&&item.issue==="FANQIE_AUDIO_JOB_PENDING"))
-      await this.autoReleasePendingReceipts(journal,generation,trace);
+      await this.checkPendingReceipts(journal,generation,trace);
     if(journal.items.some(item=>item.state==="queued"))await this.run(journal,config,generation);
     else await this.complete(journal,generation,trace);
     return this.publicBatch(journal);
   }
-  private async autoReleasePendingReceipts(journal:Journal,generation:number,trace:FanqieDirectoryTracePort) {
-    const pendingItems=journal.items.filter(item=>item.state==="needs_review"&&item.issue==="FANQIE_AUDIO_JOB_PENDING");
+  private async checkPendingReceipts(journal:Journal,generation:number,trace:FanqieDirectoryTracePort,
+    mode:"initial"|"receipts-only"="initial") {
+    const pendingItems=journal.items.filter(item=>item.state==="needs_review"&&item.issue==="FANQIE_AUDIO_JOB_PENDING"&&
+      (mode==="initial"||!!item.pendingJobId&&!item.round));
     if(!pendingItems.length)return;
     await trace.trace("directory:pending-receipt:auto-check","begin",undefined,undefined,undefined,
       {candidateCount:pendingItems.length});
@@ -543,6 +551,7 @@ export class FanqieDirectoryRun {
       await this.options.session.run(async(context,guard)=>{
         const page=this.options.plan?await this.runPage(journal,context,guard,trace):undefined;
         if(hasOpenUploadEditor(context,this.workPages)){
+          if(mode==="receipts-only")throw Error("FANQIE_UPLOAD_EDITOR_OPEN");
           for(const item of pendingItems)item.issue="FANQIE_UPLOAD_EDITOR_OPEN";
           journal.issue="FANQIE_UPLOAD_EDITOR_OPEN";
           this.save(journal);
@@ -595,6 +604,7 @@ export class FanqieDirectoryRun {
             continue;
           }
           const finalCandidates=candidates.filter(job=>job.pending===finalIntent);
+          if(mode==="receipts-only"&&!finalCandidates.length)continue;
           if(finalCandidates.length&&!account.catalog.complete){
             await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
               Error("FANQIE_CATALOG_INCOMPLETE"),{songTitle:item.title,automaticReleasePaused:true});
@@ -1212,6 +1222,14 @@ export class FanqieDirectoryRun {
           journalJobReferenceMatches,downloadItemIdMatches,accountKeyMatches,platformAccountMatches}});
       const titled=account.catalog.rows.filter(row=>row.title===job.title);
       const newRecords=job.pending===finalIntent?titled.filter(row=>!job.baselineIds.includes(row.id)):[];
+      // A later batch may already own the only visible same-title receipt.
+      if(newRecords.length&&journalJobReferenceMatches&&job.download?.batchId!==journal.id&&
+        journal.items.some(other=>other.id!==item.id&&(other.workId===newRecords[0].id||
+          fanqieTitleKey(other.title)===fanqieTitleKey(job.title)))){
+        item.state="needs_review";
+        item.issue="FANQIE_AUDIO_JOB_PENDING";
+        continue;
+      }
       const savedRecord=job.officialRecord&&titled.find(row=>row.id===job.officialRecord!.id);
       const records=newRecords.length?newRecords:savedRecord?[savedRecord]:[];
       if(records.length!==1){
@@ -1395,7 +1413,10 @@ export class FanqieDirectoryRun {
       const referencedJobIds=new Set(journal.items.flatMap(item=>item.pendingJobId?[item.pendingJobId]:[]));
       const queries:FanqieCatalogQuery[]=allJobs.filter(job=>referencedJobIds.has(job.id)||
         job.download?.batchId===journal.id&&(!activeIds||activeIds.has(job.download.id))).flatMap(job=>
-        job.officialRecord ? [{title:job.title,id:job.officialRecord.id}] : titleQueries(job.title,job.download?.originalTitle));
+        job.officialRecord ? [{title:job.title,id:job.officialRecord.id}] :
+          titleQueries(job.title,job.download?.originalTitle).map(query=>
+            !activeIds&&referencedJobIds.has(job.id)&&job.pending===finalIntent
+              ?{...query,waitForReceipt:true,receiptBaselineIds:job.baselineIds}:query));
       const account=await this.options.session.run(async(context,guard)=>{
         const page=this.options.plan?await this.runPage(journal,context,guard,trace):undefined;
         editorOpen=hasOpenUploadEditor(context,this.workPages);
@@ -1586,14 +1607,23 @@ export class FanqieDirectoryRun {
     return added.length;
   }
   private async complete(journal:Journal,generation:number,trace:FanqieDirectoryTracePort) {
-    const review=journal.items.find(item=>item.state==="needs_review");
+    // The initial scan can precede the last round by many minutes. Recheck only
+    // inherited final intents after processing new work, never queue a transfer here.
+    if(!journal.active&&journal.items.some(item=>item.round&&item.state==="uploaded")&&
+      journal.items.some(item=>item.pendingJobId&&item.issue==="FANQIE_AUDIO_JOB_PENDING"))
+      await this.checkPendingReceipts(journal,generation,trace,"receipts-only");
+    const unresolved=journal.items.filter(item=>item.state==="needs_review");
+    const review=unresolved[0];
     const settled=journal.items.every(isFanqieDownloadItemSettled);
     journal.state=review?"needs_review":"complete";
     if(review)journal.issue??=review.issue??"FANQIE_RECONCILIATION_REQUIRED";
     if(settled&&journal.items.some(isFanqieRecycledRejection)&&!journal.items.some(item=>item.state==="uploaded"))
       journal.issue??="FANQIE_ALL_SONGS_REJECTED";
     this.save(journal);
-    await trace.trace("directory:complete","ok");
+    await trace.trace("directory:complete",review?"error":"ok",undefined,undefined,review?Error(journal.issue):undefined,{
+      candidateCount:journal.items.length,submittedCount:journal.items.filter(item=>item.state==="uploaded").length,
+      unresolvedCount:unresolved.length,pendingSongs:unresolved.map(item=>item.title),uncertainSongsNotRetried:!!review,
+    });
     if(journal.active||journal.issue||!settled)return;
 
     const owned=new Map([...this.workPages].filter(([,owner])=>owner.id===journal.id));

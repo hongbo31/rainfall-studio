@@ -5,6 +5,7 @@ import {defaultPlanCenterListPreferences,PlanCenterListPreferencesSchema,PlanCen
 import { publicationPlatformOptions } from '../shared/platform-directory';
 import {PlanCenterService} from './plan-center';
 import {CenterStore} from './plan-center/storage';
+import {canStopClassicRename} from './plan-qishui-studio';
 import {preparePlanCoverWork,assertPlanCoverWork} from './plan-cover-work';
 import {planCatalog} from './plan-center-catalog';
 import {readPlanDashboard,readPlanDashboardPage,readPlanHistory,readPlanHistoryPage,readPlanRunDetail,readPlanRunDetailWithVerifiedAssets,readPlanExecutionStatus} from './plan-center-reads';
@@ -266,7 +267,8 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
   case 'planCenter.recordReconciliation':return service.recordManualObservation(raw);
   case 'planCenter.stop':{
    const {runId}=PlanCenterStopSchema.parse(raw);
-   if(new CenterStore(s.repo).get('run',runId)?.source==='publication_task')throw Error('PLAN_TASK_OWNED_RUN');
+   const store=new CenterStore(s.repo),run=store.get('run',runId);
+   if(run?.source==='publication_task'&&!canStopClassicRename(store,run))throw Error('PLAN_TASK_OWNED_RUN');
    return stopPlanExecution(s,runId);
   }
   case 'planCenter.retry':{

@@ -42,7 +42,6 @@ const errors: Record<string, string> = {
   QISHUI_AUTHORIZATION_UNVERIFIED: "未能核对官网协议勾选框或授权发布按钮，请查看官网窗口。",
   QISHUI_EXPORT_ARCHIVE_UNAVAILABLE: "没有可用的发布归档配置，请检查发布账号、模板和下载目录。",
   QISHUI_EXPORT_RENAME_UNAVAILABLE: "没有找到可重命名的音轨。",
-  QISHUI_EXPORT_RENAME_UNVERIFIED: "汽水没有确认新的歌曲名称。",
   QISHUI_EXPORT_BUTTON_UNAVAILABLE: "没有找到导出按钮。",
   QISHUI_EXPORT_DIALOG_UNAVAILABLE: "导出设置窗口没有打开。",
   QISHUI_EXPORT_MODE_UNAVAILABLE: "导出窗口中没有找到所选导出模式。",
@@ -714,6 +713,7 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
       <p role="status">{run.title && `《${run.title}》 · `}
         {run.state === "candidate_ready" ? "歌曲已生成 · 等待汽水发行模块继续"
           : run.reason === "QISHUI_CANDIDATE_UNAVAILABLE" ? "已生成 · 未打开全曲发行"
+          : run.reason === "QISHUI_EXPORT_RENAME_UNVERIFIED" ? "候选已生成 · 本首尚未导出"
           : run.state === "stopped" ? "已停止后续操作" : run.state === "failed" ? "执行失败"
           : run.state === "unknown" ? "结果待核对"
             : requestScope && run.state === "authorization" && !run.releaseUrl ? "本次执行停在旧版授权步骤" : steps[run.step]}</p>
@@ -722,7 +722,8 @@ export default function QishuiStudioAutomation({ accountId: fixedAccountId, mode
       {mode !== "release" && run.projectUrl && <label>汽水工程跳转链接<input readOnly value={run.projectUrl} onFocus={event => event.currentTarget.select()} /></label>}
       {run.conversationUrl && <label>汽水作曲对话地址<input readOnly value={run.conversationUrl}
         onFocus={event => event.currentTarget.select()} /></label>}
-      {run.reason && <p role="alert">{!["QISHUI_CANDIDATE_UNAVAILABLE", "QISHUI_EXPORT_EDITOR_TIMEOUT"].includes(run.reason) && `${steps[run.step]} · `}
+      {run.reason && <p role="alert">{!["QISHUI_CANDIDATE_UNAVAILABLE", "QISHUI_EXPORT_EDITOR_TIMEOUT",
+        "QISHUI_EXPORT_RENAME_UNVERIFIED", "QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED"].includes(run.reason) && `${steps[run.step]} · `}
         {errors[run.reason] ?? `官网操作失败（${run.reason}），请查看对应窗口。`}</p>}
       {coverState?.key === `${accountId}:${run.requestId}` && mode === "generate" && <p role="status">{coverState.label}</p>}
       {(!requestScope && mode === "release" || !!requestScope && !!(run.releaseUrl || run.conversationUrl)) &&
