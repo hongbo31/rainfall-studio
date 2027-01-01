@@ -4,6 +4,8 @@ import { useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 
 const screenshotReasons: Record<string, string> = {
+  "private-layout": "敏感页面仅保留脱敏布局",
+  "interrupted": "执行中断，未能保存中断前的页面",
   "no-page": "报错时没有可截图的页面",
   "private-page": "页面含登录或验证信息",
   "unapproved-page": "页面已离开平台官网",

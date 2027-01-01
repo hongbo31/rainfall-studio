@@ -101,7 +101,13 @@ test('catalog bridge serializes reads and requires explicit connection in produc
  f.close();assert.equal(session.status().connected,false);await assert.rejects(session.ui('read'),/CONNECTION_REQUIRED/);
 });
 const base={workId:'test-only-work',scope:{accountId:'official-id',artistId:'official-artist',sessionId:'session'},title:'测试作品',ai:true,musicType:'original',rightsConfirmed:true,authors:{lyricist:'词作者',composer:'曲作者',singer:'歌手'},lyricsMatchConfirmed:true,assets:Object.fromEntries(['audio','lyrics','cover'].map(r=>[r,{file:path.join(dir,r),sha256:h(r),bytes:3}]))};
-function memory(){const rows=new Map();return{all:()=>[...rows.values()].map(v=>structuredClone(v)),get:(_t,k)=>{if(!rows.has(k))throw Error('NOT_FOUND');return structuredClone(rows.get(k))},maybe:(_t,k)=>rows.has(k)?structuredClone(rows.get(k)):undefined,save:(_t,v)=>rows.set(v.id,structuredClone(v)),transaction:f=>f()};}
+function memory(){
+ const rows=new Map();
+ const settingsByPrefix=prefix=>[...rows.values()].filter(row=>row.id.startsWith(prefix)).map(row=>structuredClone(row));
+ return {
+  settingsByPrefix,
+  unifiedPublicationRowsPreparing:()=>settingsByPrefix('unified-publication:v1:').filter(row=>row.value.state==='preparing'),
+  all:()=>[...rows.values()].map(v=>structuredClone(v)),get:(_t,k)=>{if(!rows.has(k))throw Error('NOT_FOUND');return structuredClone(rows.get(k))},maybe:(_t,k)=>rows.has(k)?structuredClone(rows.get(k)):undefined,save:(_t,v)=>rows.set(v.id,structuredClone(v)),transaction:f=>f()};}
 function port(input=base){
  const o={origin:'https://www.novelfm.com',scope:{...input.scope},source:'fixture',formVerified:true,songCount:1,songKey:'observed-card-1',metadataFingerprint:null,uploads:{}};
  const p={source:'fixture',o,writes:[],reclaims:0,readCatalog:async()=>({source:'fixture',scope:{...input.scope},url:'https://www.novelfm.com/creator/music/finished/ugc',observedAt:new Date().toISOString(),total:0,complete:true,rows:[]}),observe:async()=>structuredClone(o),reclaim:async()=>{p.reclaims++},fill:async i=>{p.writes.push('metadata');o.metadataFingerprint=fanqieMetadataFingerprint(i)},chooseFile:async(role,a,key)=>{assert.equal(key,o.songKey);p.writes.push(role);o.uploads[role]={sha256:a.sha256,remoteId:'fixture-'+role}}};return p;
@@ -212,16 +218,16 @@ test('visible catalog retains the exact 64-bit ID and distinguishes pending auth
   const c=catalog(catalogRaw(text));assert.equal(c.rows[0].id,'9000000000000000001');assert.equal(c.rows[0].stage,stage);assert.equal(c.complete,true);
  }
 });
-test('same-title records block every status without claiming equal audio hashes',()=>{
+test('same-title records are advisory for every status and cannot prove audio identity',()=>{
  for(const status of ['待授权','审核中','已上架','未通过','已下架']){
-  const r=checkFanqieNewUpload(catalog(catalogRaw(status)),'测 试作品');assert.equal(r.allowed,false);assert.equal(r.reason,'FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS');assert.equal(r.matches.length,1);assert.equal(r.matches[0].sha256,undefined);
+  const r=checkFanqieNewUpload(catalog(catalogRaw(status)),'测 试作品');assert.equal(r.allowed,true);assert.equal(r.reason,null);assert.equal(r.matches.length,1);assert.equal(r.matches[0].sha256,undefined);
  }
 });
 test('a new official status preserves the work identity for duplicate checks',()=>{
  const c=catalog(catalogRaw('处理中'));
  assert.equal(c.complete,true);
  assert.deepEqual([c.rows[0].stage,c.rows[0].officialStatus],['unknown','处理中']);
- assert.equal(checkFanqieNewUpload(c,'测试作品').reason,'FANQIE_OFFICIAL_RECORD_ALREADY_EXISTS');
+ assert.equal(checkFanqieNewUpload(c,'测试作品').matches[0].id,'9000000000000000001');
  assert.equal(checkFanqieNewUpload(c,'从未发行的另一首').allowed,true);
 });
 test('filtered, incomplete, malformed and duplicate catalog data cannot clear the duplicate barrier',()=>{
@@ -270,7 +276,17 @@ test('an unreadable ID reports the affected page and row and retains no raw cell
  t.mock.method(Date,'now',()=>{now+=16000;return now;});
  await assert.rejects(readFanqieCatalog(page,4),{message:'FANQIE_CATALOG_WORK_ID_UNVERIFIED',page:4,row:2});
 });
-for(const failure of ['duplicate','incomplete','account','source'])test('catalog '+failure+' stops before metadata and file writes',async()=>{
+test('catalog title overlap still requires explicit authorization for a different recording',async()=>{
+ const {s,j,p,grant}=await setup();
+ p.readCatalog=async()=>({...catalog(),scope:{...base.scope}});
+ await assert.rejects(s.upload(j.id,p,{...grant,upload:false}),/AUTHORIZATION/);
+ assert.deepEqual(p.writes,[]);
+ assert.equal((await s.upload(j.id,p,grant)).stage,'contract_pending');
+ const writes=p.writes.length;
+ await assert.rejects(s.upload(j.id,p,grant));
+ assert.equal(p.writes.length,writes);
+});
+for(const failure of ['incomplete','account','source'])test('catalog '+failure+' stops before metadata and file writes',async()=>{
  const {s,j,p,grant}=await setup();
  p.readCatalog=async()=>{
   const c={...catalog(),scope:{...base.scope}};
@@ -279,7 +295,7 @@ for(const failure of ['duplicate','incomplete','account','source'])test('catalog
   if(failure==='source')c.source='browser';
   return c;
  };
- await assert.rejects(s.upload(j.id,p,grant),failure==='duplicate'?/OFFICIAL_RECORD_ALREADY_EXISTS/:failure==='incomplete'?/CATALOG_INCOMPLETE/:/CATALOG_SCOPE_CHANGED/);
+ await assert.rejects(s.upload(j.id,p,grant),failure==='incomplete'?/CATALOG_INCOMPLETE/:/CATALOG_SCOPE_CHANGED/);
  assert.deepEqual(p.writes,[]);assert.equal(s.list()[0].stage,'unknown');
 });
 

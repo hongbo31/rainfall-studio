@@ -1,5 +1,7 @@
 import type { ElementHandle, Locator, Page } from "playwright-core";
 import { platformPageUrls } from "../../shared/platform-directory";
+import { neteaseLoginUrl } from "../../shared/netease-login";
+import { inspectNeteaseSession } from "./session";
 import { clickBrowserControl } from "../browser-control";
 import { recoverPlatformLogin } from "../platform-login-recovery";
 
@@ -157,6 +159,11 @@ export async function tianyinStatus(page?: Page): Promise<TianyinState> {
 }
 
 export async function openTianyin(page: Page) {
+  if (!(await inspectNeteaseSession(page.context())).loggedIn) {
+    await page.goto(neteaseLoginUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+    await page.bringToFront().catch(() => undefined);
+    return { url: page.url(), needsLogin: true };
+  }
   await gotoHome(page);
   await page.bringToFront().catch(() => undefined);
   return { url: page.url(), needsLogin: await loginVisible(page) };

@@ -461,9 +461,13 @@ function renderEditor({artistNames, changeTitle, extraCard, mismatchedAudio, spl
       const confirmation = dialog('是否确认上传成品', '<button type="button">确认上传</button>');
       confirmation.querySelector('button').onclick = async () => {
         await events({kind: 'confirm'});
-        if (${confirmError}) {
+        if (${JSON.stringify(confirmError)}) {
           confirmation.remove();
-          document.body.insertAdjacentHTML('beforeend', '<div class="arco-message-error">作品信息提交失败</div>');
+          document.body.insertAdjacentHTML('beforeend', ${JSON.stringify(confirmError === "split"
+            ? '<div class="arco-message-error"><span>作品信息提交失败</span><strong>：《目录翻唱》</strong></div>'
+            : confirmError === "ambiguous"
+              ? '<div class="arco-message-error"><span>作品信息提交失败：《目录翻唱》《目录原创》</span></div>'
+              : '<div class="arco-message-error">作品信息提交失败</div>')});
           return;
         }
         const titles = cards.map(card => card.querySelector('[data-title]').value);

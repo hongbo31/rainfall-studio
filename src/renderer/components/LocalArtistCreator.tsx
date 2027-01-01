@@ -10,6 +10,8 @@ import type { AccountProvider, PlatformAccount } from "../../shared/platform-acc
 import { imageApiProviders, platformImageFailure, type ImageSelection } from "../../shared/platform-image";
 import type { PromptSummary } from "../../shared/prompt-library";
 import type { ArtistDefaults } from "../../shared/schemas";
+import { defaultNeteaseTemplate, neteaseCoverMinEdge, neteaseCoverHint, neteaseOptions, neteaseTemplateSchema, type NeteaseTemplate } from "../../shared/netease-album";
+import NeteaseTemplates from "./NeteaseTemplates";
 import { useStudio } from "../context";
 import { useCenterQuery } from "../use-center-query";
 import { useImageCredential } from "../image-credential";
@@ -146,6 +148,7 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
       const code = (error as { code?: string } | null)?.code;
       setError(code === "REVISION_CONFLICT" ? configuration + "已有更新，请核对后重试。"
         : code === "ARTIST_ACCOUNT_MISMATCH" ? `该${entity}已关联其他账号。`
+        : code === "NETEASE_TEMPLATE_NAME_DUPLICATE" ? "该账号已有同名风格模板，请先修改模板名称。"
         : reportError && error instanceof Error ? error.message : fallback);
     } finally {
       inFlight.current = false;
@@ -213,6 +216,7 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
           {artists.map(artist => (
             <li className="row" key={artist.id}>
               <PublicationCoverName name={displayName(artist)} assetId={artist.defaults?.coverAssetId}>
+                {account.provider === "netease" && <small>{artist.defaults?.neteaseAlbum?.album ?? "请编辑并补全专辑信息"}</small>}
                 {artist.secondSinger && <small>A 版 {artist.profile?.singer} · B 版 {artist.secondSinger.name}</small>}
               </PublicationCoverName>
               {pendingDelete?.id === artist.id ? (
@@ -274,6 +278,21 @@ export default function LocalArtistCreator({ account, artists, unassigned }: {
   );
 }
 
+function albumDraft(artist?: LocalArtist): NeteaseTemplate {
+  if (artist?.defaults?.neteaseAlbum) return { ...defaultNeteaseTemplate, ...artist.defaults.neteaseAlbum };
+  const tags = artist?.defaults?.genre?.split(/[、,，]/u).map(tag => tag.trim());
+  return {
+    ...defaultNeteaseTemplate,
+    name: artist?.name ?? "",
+    description: artist?.defaults?.genre ?? "",
+    language: artistSongType(artist?.defaults) === "instrumental" ? "纯音乐" : defaultNeteaseTemplate.language,
+    genres: neteaseOptions.genres.filter(tag => tags?.includes(tag)).slice(0, 2),
+    songType: artist?.musicType === "cover" ? "翻唱" : "原创",
+    ai: artist?.isAiWork === false ? "否" : "是",
+    authorization: artist?.profile?.contractMode === "exclusive" ? "独家授权3年" : defaultNeteaseTemplate.authorization,
+  };
+}
+
 export function LocalArtistForm({ provider, accountId, accountName, artist, previous, onClose }: {
   provider: AccountProvider; accountId?: string; accountName?: string; artist?: LocalArtist; previous?: LocalArtist; onClose: () => void;
 }) {
@@ -284,6 +303,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
   const configuration = styleTemplates ? entity : "艺人信息";
   const inFlight = useRef(false);
   const [defaults, setDefaults] = useState<ArtistDefaults>(() => ({ ...baseArtistDefaults, genre: "", ...artist?.defaults }));
+  const [album, setAlbum] = useState(() => provider === "netease" ? albumDraft(artist) : undefined);
   const [coverResolutionText, setCoverResolutionText] = useState(() => formatCoverResolution(
     artist ? artist.defaults?.coverResolution : provider === "fanqie" ? fanqieCoverResolution : undefined,
   ));
@@ -302,6 +322,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
   const copyPrevious = () => {
     if (!previous) return;
     setDefaults({ ...baseArtistDefaults, genre: "", ...previous.defaults });
+    if (album) setAlbum({ ...albumDraft(previous), name: "" });
     setCoverResolutionText(formatCoverResolution(previous.defaults?.coverResolution));
     setCoverFile(null);
     setSongType(artistSongType(previous.defaults));
@@ -318,14 +339,39 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     if (inFlight.current) return;
-    const parsed = readProfile(profile);
+    const template = album && neteaseTemplateSchema.safeParse(album);
+    if (template && !template.success) {
+      const issue = template.error.issues[0];
+      const key = String(issue.path[0]);
+      const messages: Record<string, string> = {
+        name: "模板名称须为可用的目录名，最多 30 字。",
+        aName: "A名称须为可用的目录名，最多 55 字。",
+        bName: neteaseTemplateSchema.shape.bName.safeParse(album?.bName).success ? issue.message : "B名称须为可用的目录名，最多 55 字。",
+        aiTool: "请选择 AI 工具，选择其他时需填写名称。",
+        otherAiTool: "请填写其他 AI 工具名称。",
+        genres: "请选择 1–2 个曲风标签。",
+      };
+      setError(messages[key] ?? "请检查专辑信息和风格描述。");
+      return;
+    }
+    const parsed = readProfile(album ? {
+      ...profile, contractMode: album.authorization === "非独家歌曲授权" ? "non_exclusive" : "exclusive",
+    } : profile, !!album);
     if (!parsed.success) {
-      setError("请填写词作者、曲作者、所配置的歌手和签约模式。");
+      setError(album ? "请检查署名、音色和权重设置。" : "请填写词作者、曲作者、所配置的歌手和签约模式。");
       return;
     }
     const coverResolution = coverResolutionInputSchema.safeParse(coverResolutionText);
+    if (album && (!coverResolution.success || coverResolution.data !== undefined && coverResolution.data < neteaseCoverMinEdge)) {
+      setError(neteaseCoverHint + `支持的最大边长为 ${COVER_RESOLUTION_MAX} 像素。`);
+      return;
+    }
     if (!coverResolution.success) {
       setError(`请输入方形封面的分辨率，边长须为 ${COVER_RESOLUTION_MIN}–${COVER_RESOLUTION_MAX} 像素。`);
+      return;
+    }
+    if (album && coverFile && !coverResolutionText) {
+      setError("无法确认封面尺寸，请等待预览加载或重新选择有效的静态图片。");
       return;
     }
     if ((coverFile || provider === "fanqie" && defaults.generateCover === false) && coverResolution.data === undefined) {
@@ -339,7 +385,8 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
     inFlight.current = true;
     setSaving(true);
     setError("");
-    const voice = songType === "instrumental" ? "instrumental" : defaults.voice === "instrumental"
+    const instrumental = album ? album.language === "纯音乐" : songType === "instrumental";
+    const voice = instrumental ? "instrumental" : defaults.voice === "instrumental"
       ? (parsed.data.gender === "male" ? "male" : baseArtistDefaults.voice) : defaults.voice;
     const { secondSinger, ...credits } = parsed.data;
     try {
@@ -349,14 +396,15 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         ...(artist ? { id: artist.id, expected: artist.revision } : {}),
         ...(accountId ? { accountId } : {}),
         defaults: { ...defaults, genre: defaults.genre.trim(), voice, coverResolution: coverResolution.data, coverAssetId,
+          ...(template && { neteaseAlbum: template.data, genre: template.data.genres.join("、") }),
           ...(provider === "fanqie" ? { generateCover: defaults.generateCover ?? true } : {}) },
-        musicType,
+        musicType: album ? (album.songType === "翻唱" ? "cover" : "original") : musicType,
         songAttribute: songAttribute || undefined,
         ...(provider === "fanqie" ? {
           originalSinger: musicType === "cover" ? originalSinger.trim() || null : null,
           originalWorkId: songAttribute === "multi_version" ? originalWorkId.trim() || null : null,
         } : {}),
-        isAiWork,
+        isAiWork: album ? album.ai === "是" : isAiWork,
         hasCopyrightProof,
         profile: credits, secondSinger,
         promptTemplateId: source.promptTemplateId,
@@ -369,6 +417,8 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
       const messages: Record<string, string> = {
         ARTIST_PROMPT_NOT_FOUND: "所选提示词已删除，请重新选择或取消关联。",
         ARTIST_ACCOUNT_MISMATCH: `该${entity}已关联其他账号。`,
+        NETEASE_ALBUM_COVER_RESOLUTION: neteaseCoverHint,
+        NETEASE_TEMPLATE_NAME_DUPLICATE: "该账号已有同名风格模板，请修改模板名称。",
         REVISION_CONFLICT: configuration + "已有更新，请重新打开后再编辑。",
         PUBLICATION_COVER_REQUIRED: "请选择静态封面后再保存。",
         PUBLICATION_COVER_RESOLUTION: "静态封面的尺寸须与封面分辨率一致。",
@@ -394,19 +444,36 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         <button type="button" disabled={saving} onClick={onClose}>关闭</button>
       </div>
       <PublicationCoverPicker file={coverFile} assetId={defaults.coverAssetId} disabled={saving}
-        onChange={file => { setCoverFile(file); setError(""); }}
+        hint={album ? neteaseCoverHint : undefined}
+        onChange={file => {
+          setCoverFile(file);
+          if (album) setCoverResolutionText("");
+          setError("");
+        }}
+        onSize={album ? (width, height) => {
+          setCoverResolutionText(`${width} × ${height}`);
+          if (width !== height || width < neteaseCoverMinEdge) setError(neteaseCoverHint);
+          else if (width > COVER_RESOLUTION_MAX) setError(`封面边长不能超过 ${COVER_RESOLUTION_MAX} 像素。`);
+        } : undefined}
         onRemove={() => {
           setCoverFile(null);
+          if (album) setCoverResolutionText("");
           setDefaults(old => ({ ...old, coverAssetId: undefined, ...(fanqie && { generateCover: true }) }));
           setError("");
         }} />
       {previous && <button type="button" disabled={saving} onClick={copyPrevious}>{styleTemplates ? "复制上一个风格模板" : "复制上一位艺人"}</button>}
       <fieldset disabled={saving} className="form-grid artist-profile-fields">
         <div className="artist-prompt-field"><LyricStyleSourceSelect value={source} onChange={setSource} /></div>
-        <label>创作类型<select value={songType} onChange={event => setSongType(event.target.value as SongType)}>
+        <label>创作类型<select value={album ? album.language === "纯音乐" ? "instrumental" : "vocal" : songType}
+          onChange={event => {
+            const type = event.target.value as SongType;
+            if (album) setAlbum({ ...album, language: type === "instrumental" ? "纯音乐" : defaultNeteaseTemplate.language });
+            else setSongType(type);
+          }}>
           <option value="vocal">带歌词</option>
           <option value="instrumental">纯音乐</option>
         </select></label>
+        {album ? <NeteaseTemplates value={album} onChange={setAlbum} /> : <>
         <label>音乐类型<select value={musicType} onChange={event => setMusicType(event.target.value as ArtistMusicType)}>
           <option value="original">原创</option>
           <option value="cover">翻唱</option>
@@ -436,9 +503,10 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
             setDefaults((old) => ({ ...old, genre }));
           }} />
         </label>
+        </>}
         <label>
           封面分辨率
-          <input placeholder={provider === "fanqie" ? `例如 ${formatCoverResolution(fanqieCoverResolution)}` : "例如 2048 × 2048"}
+          <input readOnly={!!album && !!(coverFile || defaults.coverAssetId)} placeholder={provider === "fanqie" ? `例如 ${formatCoverResolution(fanqieCoverResolution)}` : album ? `至少 ${neteaseCoverMinEdge} × ${neteaseCoverMinEdge}` : "例如 2048 × 2048"}
             value={coverResolutionText} onChange={event => {
               setCoverResolutionText(event.target.value);
               setDefaults(old => ({ ...old, coverAssetId: undefined }));
@@ -448,13 +516,14 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
             setDefaults(old => ({ ...old, generateCover: event.target.value === "true" }))}>
             <option value="true">是</option><option value="false">否</option>
           </select></label>}
-        <ArtistProfileFields value={profile} onChange={setProfile} required />
-        <label>版权证明<select value={hasCopyrightProof === undefined ? "" : String(hasCopyrightProof)}
+        <ArtistProfileFields value={profile} onChange={setProfile} required={!album} netease={!!album} showContract={!album} />
+        {album && <small className="muted">署名选填。留空时沿用官网当前设置。</small>}
+        {!album && <label>版权证明<select value={hasCopyrightProof === undefined ? "" : String(hasCopyrightProof)}
           onChange={event => setHasCopyrightProof(event.target.value === "true")}>
           <option value="" disabled>请选择</option>
           <option value="true">是</option>
           <option value="false">否</option>
-        </select></label>
+        </select></label>}
       </fieldset>
       <div className="button-row">
         <button type="submit" className="primary" disabled={saving}>{saving ? "正在保存…" : "保存" + configuration}</button>

@@ -23,6 +23,7 @@ import { capturePuleTaskLogin, openIsolatedPuleTaskWindow, reportMusicWindowFail
 import { defaultAutomationBrowserMode, type AutomationBrowserMode } from "../shared/automation-browser";
 import { repairPuleEntryDisplay } from "./pule-page-recovery";
 import { navigatePlatformPage } from "./browser-navigation";
+import { captureAutomationFailure } from "./automation-diagnostics";
 import { browserMaximizeArgs, browserViewport, observeVisibleBrowserWindows, showBrowserPage } from "./browser-window";
 import { automationBrowserLaunchOptions, launchAutomationBrowser, type AutomationStorageState } from "./automation-browser-launch";
 import { miguOrigin } from "../shared/migu";
@@ -31,7 +32,11 @@ import { miguPortalLoginMarker } from "./migu/portal-page";
 import { doubaoLoginState, doubaoOrigin, prepareDoubaoChat, type DoubaoChat } from "./doubao-browser";
 import type { DoubaoLyricOptions } from "../shared/doubao-lyrics";
 import { inspectNeteaseSession, neteaseUploadUrl, openNeteaseUploadPage } from "./netease/session";
+import type { NeteaseLogin } from "./netease/password-login";
+import { neteaseLoginUrl } from "../shared/netease-login";
 import { readPlatformLogin, registerPlatformLoginRecovery, restorePlatformLogin, waitForVerifiedPlatformLogin } from "./platform-login-recovery";
+
+type LyricOwner = { runId: string; attemptId: string };
 
 export function scopedDirectory(root: string, ...parts: string[]) {
   let directory = root;
@@ -143,7 +148,8 @@ export class PlatformBrowserSessions {
   constructor(private readonly root: string, private readonly launch = launchAccountBrowser,
     private readonly launchTask: LaunchAccountTaskWindow = launchTaskMusicWindow,
     private readonly automationMode: () => AutomationBrowserMode | undefined = () => undefined,
-    private readonly canRecoverLogin: () => boolean = () => false) {
+    private readonly canRecoverLogin: () => boolean = () => false,
+    private readonly neteaseLogin?: NeteaseLogin) {
     this.taskWindows = new TaskMusicWindows(async (scope, signal) => {
       const mode = this.automationMode();
       if (scope.provider === "suno_cn") return this.openSunoTaskWindow(scope.accountId, signal, mode);
@@ -463,12 +469,16 @@ export class PlatformBrowserSessions {
   }
 
   async neteaseStatus(accountId: string) {
-    const state = await inspectNeteaseSession(await this.contexts.get(accountId));
+    const context = await this.contexts.get(accountId);
+    const state = await inspectNeteaseSession(context);
+    const loginIssue = context && await this.neteaseLogin?.reason(context);
+    const loggedIn = state.loggedIn && !loginIssue;
     return {
       ...this.status(accountId), ...state,
-      loginState: state.loggedIn ? "valid" as const : "unknown" as const,
-      profileVerified: state.loggedIn,
-      profile: state.loginName ? { accountKey: state.loginName, maskedAccount: state.loginName, artists: [] } : null,
+      loggedIn, loginIssue,
+      loginState: loggedIn ? "valid" as const : "unknown" as const,
+      profileVerified: loggedIn,
+      profile: loggedIn && state.loginName ? { accountKey: state.loginName, maskedAccount: state.loginName, artists: [] } : null,
     };
   }
 
@@ -479,20 +489,23 @@ export class PlatformBrowserSessions {
   }
 
   async withTianyinPage<T>(account: Pick<PlatformAccount, "id" | "provider">, guard: () => void,
-    action: (page: Page) => Promise<T>, options?: { closeAfterSuccess?: boolean }) {
+    action: (page: Page) => Promise<T>, options?: { closeAfterSuccess?: boolean; requestId?: string; owner?: LyricOwner }) {
     const accountId = account.id;
     guard();
     if (account.provider !== "netease_tianyin" && account.provider !== "netease") throw Error("TIANYIN_ACCOUNT_REQUIRED");
     if (this.tianyinTasks.has(accountId)) throw Error("TIANYIN_ACCOUNT_BUSY");
     this.tianyinTasks.add(accountId);
+    let page: Page | undefined;
     try {
       const context = await this.openContext(accountId, account.provider);
       guard();
       const current = this.tianyinPages.get(context);
-      const page = current && !current.isClosed() ? current :
+      page = current && !current.isClosed() ? current :
         context.pages().find(tab => !tab.isClosed() && tab.url() === "about:blank") ?? await context.newPage();
       this.tianyinPages.set(context, page);
       this.enableLoginRecovery(page, accountId, account.provider, platformAccountLoginUrl("netease_tianyin"));
+      guard();
+      await this.prepareNeteaseLogin(page, account, guard);
       guard();
       const result = await action(page);
       guard();
@@ -504,6 +517,15 @@ export class PlatformBrowserSessions {
         this.tianyinPages.delete(context);
       }
       return result;
+    } catch (error) {
+      guard();
+      if (page && !(error instanceof Error && error.message === "TIANYIN_RUN_STOPPED")) {
+        const code = error instanceof Error && /^TIANYIN_[A-Z_]{1,80}$/u.test(error.message)
+          ? error.message : "TIANYIN_BROWSER_ACTION_FAILED";
+        await captureAutomationFailure(this.root, "tianyin", "tianyin-lyrics", page, code,
+          options?.owner?.runId ?? options?.requestId, undefined, options?.owner?.attemptId).catch(() => undefined);
+      }
+      throw error;
     } finally {
       this.tianyinTasks.delete(accountId);
     }
@@ -516,7 +538,8 @@ export class PlatformBrowserSessions {
   }
 
   async withDoubaoChat<T>(accountId: string, mode: DoubaoLyricOptions["mode"], signal: AbortSignal,
-    run: (chat: DoubaoChat) => Promise<T>) {
+    run: (chat: DoubaoChat, reportFailure: (reason: string) => Promise<void>) => Promise<T>,
+    requestId?: string, owner?: LyricOwner) {
     signal.throwIfAborted();
     const headless = (this.automationMode() ?? defaultAutomationBrowserMode) === "background";
     const existing = this.contexts.get(accountId);
@@ -548,7 +571,21 @@ export class PlatformBrowserSessions {
       this.enableLoginRecovery(page, accountId, "doubao_web", platformAccountLoginUrl("doubao_web"));
       if (!headless) await showBrowserPage(page);
       signal.throwIfAborted();
-      return await run(await prepareDoubaoChat(page, mode, signal));
+      const chat = await prepareDoubaoChat(page, mode, signal);
+      return await run(chat, async reason => {
+        if (!signal.aborted) await captureAutomationFailure(this.root, "doubao_web", "doubao-record-answer", page,
+          /^DOUBAO_[A-Z_]{1,80}$/u.test(reason) ? reason : "DOUBAO_REPLY_INVALID",
+          owner?.runId ?? requestId, undefined, owner?.attemptId).catch(() => undefined);
+      });
+    } catch (error) {
+      // The task owns the tab only until the finally block closes it.
+      if (!signal.aborted && page) {
+        const code = error instanceof Error && /^DOUBAO_[A-Z_]{1,80}$/u.test(error.message)
+          ? error.message : "DOUBAO_BROWSER_ACTION_FAILED";
+        await captureAutomationFailure(this.root, "doubao_web", "doubao-chat", page, code,
+          owner?.runId ?? requestId, undefined, owner?.attemptId).catch(() => undefined);
+      }
+      throw error;
     } finally {
       signal.removeEventListener("abort", abort);
       await close().catch(() => undefined);
@@ -844,6 +881,30 @@ export class PlatformBrowserSessions {
     return this.openContext(accountId, provider, headless);
   }
 
+  private async prepareNeteaseLogin(page: Page, account: Pick<PlatformAccount, "id" | "provider">, guard: () => void) {
+    if (!this.neteaseLogin) return;
+    try {
+      await this.neteaseLogin.ensure(page, account, guard);
+    } catch (error) {
+      guard();
+      const pending = this.neteaseLogin.pending(page.context());
+      if (pending) await showBrowserPage(pending.page).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async openNeteaseAlbum(accountId: string, guard: () => void, onPage?: (page: Page) => void) {
+    guard();
+    if (this.tianyinTasks.has(accountId)) throw Error("TIANYIN_ACCOUNT_BUSY");
+    const context = await this.openContext(accountId, "netease");
+    guard();
+    const page = await context.newPage();
+    onPage?.(page);
+    await this.prepareNeteaseLogin(page, { id: accountId, provider: "netease" }, guard);
+    guard();
+    return page;
+  }
+
   async open(account: PlatformAccount, url: string, guard: () => void, artistId?: string,
     qishuiMode?: AutomationBrowserMode, qishuiPlanRunId?: string) {
     guard();
@@ -899,7 +960,16 @@ export class PlatformBrowserSessions {
     const page = existing ?? (sunoTask ? await openSunoProfileWindow(context) : await context.newPage());
     guard();
     const neteaseUpload = account.provider === "netease" && url === neteaseUploadUrl;
-    const reuse = !!existing && page.url() !== "about:blank";
+    let reuse = !!existing && page.url() !== "about:blank";
+    if (account.provider === "netease" && this.neteaseLogin) {
+      if (this.tianyinTasks.has(account.id)) throw Error("TIANYIN_ACCOUNT_BUSY");
+      const prior = page.url();
+      await this.prepareNeteaseLogin(page, account, guard);
+      guard();
+      if (prior !== page.url()) reuse = false;
+      if (!neteaseUpload && !reuse && !(await inspectNeteaseSession(context)).loggedIn)
+        url = neteaseLoginUrl;
+    }
     const uploadFallback = neteaseUpload ? await openNeteaseUploadPage(page, reuse, guard) : false;
     if (!neteaseUpload && !reuse)
       await navigatePlatformPage(page, url, 20_000, {

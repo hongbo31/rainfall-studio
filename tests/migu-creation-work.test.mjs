@@ -138,8 +138,14 @@ test(`Migu ${instrumental ? "instrumental" : "vocal"} plan archives both Suno ve
     } });
   };
   const title = "海风", alternateTitle = "海边的风", style = "轻缓古典", vocal = "晚风吹过的山丘";
-  const lyric = record({ title, alternateTitle, style, ...(instrumental ? {} : { language: "中文", lyrics: vocal }) });
-  if (!instrumental) record({ revisionId: lyric.versions[0].id, score: 98, languageMatches: true, findings: ["语句自然"] });
+  const draftResult = record({ style, ...(instrumental ? {} : { language: "中文", lyrics: vocal }) });
+  assert.equal(draftResult.phase, instrumental ? "title" : "score");
+  if (!instrumental) {
+    const review = record({ analysis: "语句自然", lyrics: vocal, score: 98 });
+    assert.equal(review.phase, "title");
+  }
+  const named = record({ title, alternateTitle });
+  assert.equal(named.state, "complete");
   tickPlanCenter(s);
   const submitScope = { runId: run.id, itemId: item.id, stage: "music_submit" };
   const submission = planPuleAction(s, "claim", submitScope);

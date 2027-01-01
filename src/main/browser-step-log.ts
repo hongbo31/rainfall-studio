@@ -14,10 +14,11 @@ const rowSchema = z.strictObject({
   step: label, phase: z.enum(["begin", "ok", "error"]), operation: z.enum(["stage", "click", "wait", "fill"]),
   target: label.optional(), timeoutMs: z.number().int().min(0).max(3_600_000).optional(),
   elapsedMs: z.number().int().min(0).max(86_400_000).optional(), code: label.optional(),
-  reason: z.enum(["等待超时", "目标元素不存在或未就绪", "目标元素不可点击", "页面已改变或加载失败", "本轮歌曲身份未核对通过", "平台拒绝或返回错误", "操作已停止", "凭据未配置或失效", "模型或参数不支持", "额度不足或请求受限", "请求结果未确认", "原因未知"]).optional(),
+  reason: z.enum(["等待超时", "目标元素不存在或未就绪", "目标元素不可点击", "页面已改变或加载失败", "本轮歌曲身份未核对通过", "平台拒绝或返回错误", "操作已停止", "凭据未配置或失效", "模型或参数不支持", "额度不足或请求受限", "请求结果未确认", "音轨完整名称未核对通过", "原因未知"]).optional(),
 });
 export type BrowserStepRow = z.infer<typeof rowSchema>;
-type Context = { root: string; platform: BrowserStepRow["platform"]; requestId: string;
+type ErrorObserver = (row: BrowserStepRow) => Promise<void>;
+type Context = { observeError?: ErrorObserver; root: string; platform: BrowserStepRow["platform"]; requestId: string;
   stage?: string; stageStarted?: number; events: number; failed?: boolean; pending: Promise<void> };
 const scope = new AsyncLocalStorage<Context>();
 const writes = new Map<string, Promise<void>>();
@@ -27,7 +28,8 @@ const errorCode = (value: string | undefined) => safe(value) ?? "ERROR_UNCLASSIF
 const errorName = (error: unknown) => error instanceof Error && error.name === "TimeoutError"
   ? "ERROR_TIMEOUT" : error instanceof Error ? error.message : undefined;
 function reasonFor(code: string) {
-  if (code === "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED" || code === "QISHUI_AI_SONG_DETAIL_MISMATCH") return "本轮歌曲身份未核对通过";
+  if (code === "QISHUI_EXPORT_RENAME_UNVERIFIED") return "音轨完整名称未核对通过";
+  if (code === "QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED" || code === "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED" || code === "QISHUI_AI_SONG_DETAIL_MISMATCH") return "本轮歌曲身份未核对通过";
   if (/TIMEOUT|TIMED_OUT/iu.test(code)) return "等待超时";
   if (/CREDENTIAL|SECURE_STORAGE|HTTP_401|API_KEY/iu.test(code)) return "凭据未配置或失效";
   if (/MODEL|PROFILE|CONFIGURATION|HTTP_400/iu.test(code)) return "模型或参数不支持";
@@ -84,6 +86,10 @@ export async function recordBrowserStep(operation: BrowserStepRow["operation"], 
     const pending = context.pending.then(() => write(row.data, context.root));
     context.pending = pending.then(() => undefined, () => undefined);
     await context.pending;
+    // Capture recoverable failures before the next click, refresh or tab teardown.
+    if (phase === "error" && context.observeError) {
+      try { await context.observeError(row.data); } catch { /* Keep the original operation error. */ }
+    }
   }
 }
 
@@ -113,9 +119,9 @@ export async function traceBrowserOperation<T>(operation: "click" | "wait" | "fi
 }
 
 export async function withBrowserStepLog<T>(root: string, platform: BrowserStepRow["platform"], requestId: string,
-  action: () => Promise<T>): Promise<T> {
+  action: () => Promise<T>, observeError?: ErrorObserver): Promise<T> {
   if (!z.uuid().safeParse(requestId).success) return action();
-  return scope.run({ root, platform, requestId, events: 0, pending: Promise.resolve() }, async () => {
+  return scope.run({ root, platform, requestId, observeError, events: 0, pending: Promise.resolve() }, async () => {
     try {
       const result = await action();
       const context = scope.getStore();

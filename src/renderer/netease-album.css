@@ -1,0 +1,53 @@
+.netease-tags {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0 0 var(--space-4);
+  border: none;
+  padding: 0;
+}
+.netease-tags legend { margin-bottom: 8px; padding: 0; }
+.netease-tags small { margin-left: 8px; }
+.netease-tags > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 118px), 1fr));
+  gap: 5px;
+}
+.netease-tags label.check {
+  cursor: pointer;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.netease-tags label.check input { margin: 0; }
+.netease-tags label:has(:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.netease-tags label:has(:disabled) { color: var(--disabled-text); cursor: default; }
+.netease-tags label:focus-within { outline: 2px solid var(--accent); }
+.netease-tags label:hover:not(:has(:disabled)) { border-color: var(--accent); }
+
+.netease-album, .netease-progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.netease-album :is(label, p, input, select) { margin-bottom: 0; }
+.netease-album .button-row { margin: 0; }
+.netease-album select { max-width: 100%; }
+.netease-album ol {
+  max-height: min(32vh, 240px);
+  overflow: auto;
+  padding-left: 40px;
+  overscroll-behavior: contain;
+}
+.netease-progress {
+  padding: var(--space-3);
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.netease-progress form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.netease-progress form small { flex-basis: 100%; }
+.netease-progress form label { flex: 1 1 160px; min-width: 0; }

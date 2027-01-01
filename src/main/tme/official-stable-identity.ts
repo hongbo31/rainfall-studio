@@ -1,3 +1,4 @@
+import { captureTmePageFailure } from "./page-failure";
 import { createHash } from "node:crypto";
 import type { Page, Response } from "playwright-core";
 import { openBackgroundOfficialPage } from "./official-catalog-pagination";
@@ -342,6 +343,9 @@ export async function readFreshOfficialStableIdentity(
     )
       throw Error("ACCOUNT_CHANGED");
     return parsed;
+  } catch (error) {
+    await captureTmePageFailure(temporary, "stable-profile", error);
+    throw error;
   } finally {
     if (temporary) await temporary.close();
     const finalPages = primary.context().pages();

@@ -26,6 +26,8 @@ import { installPerformanceObserver, recordPageCommit, recordRendererQuery } fro
 import { isRendererQueryDispatch, isRendererReadMethod, rendererQueryRpcKey, scheduleRendererQuery } from "./query-scheduler";
 import { useCenterQuery } from "./use-center-query";
 import { membershipPolicyIssue, pendingMembershipPolicy, readMembershipPolicy } from "./membership-policy-view";
+import { useContractSmsPush } from "./use-contract-sms-push";
+import { readDesiredRemoteDevices } from "./remote-assist-coordinator";
 initializeTheme();
 const MemoRemoteAssist = React.memo(RemoteAssist);
 const MemoPlanCenter = React.memo(React.lazy(() => import("./pages/PlanCenter")));
@@ -62,6 +64,8 @@ function App() {
   const [data, setData] = useState<any>(null),
     [runtime, setRuntime] = useState<any>({}),
     [page, setPage] = useState("overview"),
+    [remoteMounted, setRemoteMounted] = useState(false),
+    [remoteSmsEnabled] = useState(() => readDesiredRemoteDevices().length > 0),
     [id, setId] = useState(""),
     [creationEditors, setCreationEditors] = useState<Record<string, CreationEditor>>({}),
     [publishSelection, setSelectionState] = useState<PublishSelection>({
@@ -164,6 +168,10 @@ function App() {
       document.removeEventListener("visibilitychange", poll);
     };
   }, [page]);
+  // Keep the main-process contract SMS router armed even after a refresh lands
+  // directly on a Fanqie route. Actual codes still arrive over the shared remote
+  // session; this heartbeat only removes the renderer-panel mount dependency.
+  useContractSmsPush(remoteSmsEnabled);
   const call = useCallback(async (method: string, input: any = {}, {
     refreshSnapshot = "background", queryPriority = "interactive",
   }: { refreshSnapshot?: boolean | "background"; queryPriority?: "interactive" | "automatic" } = {}) => {
@@ -210,6 +218,7 @@ function App() {
   const go = useCallback((p: string, workId?: string) => {
     const issue = membershipPolicyIssue(membershipPolicy, "modules", policyPage(p));
     if (issue) { notify(issue); return; }
+    if (p === "remote-assist") setRemoteMounted(true);
     if (p !== pageRef.current) pageChangeStartedAt.current = { page: p, startedAt: performance.now() };
     setPage(p);
     if (p === "accounts") {
@@ -368,8 +377,10 @@ function App() {
           </div>
         </header>
         <div id="content">
-          {!membershipPolicyIssue(membershipPolicy, "modules", "remote-assist") &&
-            page === "remote-assist" && <MemoRemoteAssist key={data.mode} />}
+          {!membershipPolicyIssue(membershipPolicy, "modules", "remote-assist") && (remoteMounted || remoteSmsEnabled) &&
+            <div className="remote-assist-route" hidden={page !== "remote-assist"}>
+              <MemoRemoteAssist key={data.mode} />
+            </div>}
           <Suspense fallback={<div className="route-loading" role="status" aria-busy="true">页面加载中…</div>}>
             <RouteCommit
               page={page}

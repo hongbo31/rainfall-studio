@@ -127,12 +127,13 @@ $configuredBuildCache = if ($env:RAINFALL_WEB_BUILD_CACHE) {
 $buildCache = Join-Path $configuredBuildCache $buildFingerprint
 $buildCacheMarker = Join-Path $buildCache '.build-ready'
 $requiredBuildFiles = @(
-    'build/main.cjs','build/preload.cjs','build/core.cjs','build/dot-inbox-host.cjs',
+    'build/main.cjs','build/page-text.exe','build/preload.cjs','build/core.cjs','build/dot-inbox-host.cjs',
     'build/vault.cjs','build/api-credentials.cjs','build/live-music.cjs','build/quality.cjs',
     'build/tme-browser.cjs','build/ui/index.html',
     'build/build-cache-retention/Build-CacheRetention.ps1','build/build-cache-retention/Build-ArtifactRetention.ps1',
     'build/build-cache-retention/Build-QaArtifactRetention.ps1','build/build-cache-retention/Build-OutputRetention.ps1',
-    'build/build-cache-retention/Browser-ArtifactRetention.ps1'
+    'build/build-cache-retention/Build-UpdateTrialRetention.ps1',
+    'build/build-cache-retention/Build-FixtureRetention.ps1', 'build/build-cache-retention/Browser-ArtifactRetention.ps1'
 )
 $cacheLock = $null
 Assert-RainfallPhysicalPath $buildRoot
@@ -251,14 +252,12 @@ if (!$env:RAINFALL_MEMBERSHIP_URL -and !$env:RAINFALL_MEMBERSHIP_RELEASE_URL) {
 }
 Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 Write-Host "Rainfall data: $env:RAINFALL_DATA_ROOT"
-Write-Host 'Keep this window open while using Rainfall Studio.'
-$process = Start-Process -FilePath $electron -ArgumentList @(('"{0}"' -f $snapshot), '--rainfall-browser', '--rainfall-browser-fresh',
-    "--rainfall-browser-build-fingerprint=$buildFingerprint") `
-    -WorkingDirectory $snapshot -WindowStyle Hidden -PassThru
-$process.WaitForExit()
-if ($process.ExitCode -eq 73) {
-    throw '作品库正在被另一个 Rainfall Studio 实例使用。请从客户端或右下角托盘选择「退出应用」，然后再双击此 BAT。'
+Write-Host '正在启动浏览器预览，工作台就绪后启动窗口会自动关闭。'
+& $node (Join-Path $snapshot 'scripts/launch-browser.mjs') $electron $snapshot $buildFingerprint
+if ($LASTEXITCODE -eq 73) {
+    throw '作品库已在使用中。请从右下角托盘选择「打开工作台」。如需切换版本，请等任务完成后选择「退出应用」，再双击此 BAT。'
 }
-if ($process.ExitCode -ne 0) {
+if ($LASTEXITCODE -ne 0) {
     throw 'Rainfall Studio failed to start. If the desktop app is using the same library, close it normally before trying again.'
 }
+Write-Host '工作台已在后台运行。要停止后台服务，请在右下角托盘选择「退出应用」。'

@@ -2,7 +2,7 @@ import {fanqieDownloadIssues} from '../shared/fanqie-downloads';
 import {doubaoReasonLabels} from '../shared/doubao-lyrics';
 import {tianyinReasonLabels} from '../shared/tianyin-lyrics';
 import {miguErrors} from '../shared/migu';
-import {qishuiStudioCreationErrors,qishuiStudioProgressPrefix,qishuiStudioStepLabels} from '../shared/qishui';
+import {qishuiClassicRenameResume,qishuiStudioCreationErrors,qishuiStudioProgressPrefix,qishuiStudioStepLabels} from '../shared/qishui';
 import {pulePageErrors} from '../shared/pule-browser';
 import {lyricFormatIssues} from '../shared/lyric-writing';
 
@@ -33,6 +33,8 @@ Object.assign(reasons,{
  LYRIC_TITLE_REPAIRING:'正在重新取名',
  LYRIC_TITLE_REPAIRED:'歌名已补齐',
  LYRIC_CREATING_DRAFT:'正在生成风格和创作内容',
+ DOUBAO_LYRIC_REVIEW:'正在诊断歌词并评分',
+ DOUBAO_LYRIC_REWRITE:'正在优化歌词',
  LYRIC_OPTIMIZING_AND_SCORING:'正在优化歌词并评分',
  LYRIC_GENERATING_TITLES:'正在生成两个歌名',
  LYRIC_BLUEPRINT_DUPLICATE:'借鉴曲目与近期记录重复',
@@ -184,7 +186,24 @@ export function needsOutcomeCheck(state: string, reason?: string) {
  if (reason === textProviderCreditsRequired || confirmedUnsent(state, reason)) return false;
  return state === 'unknown' || state === 'not_found' || !!reason && uncertainOutcome.has(reason);
 }
+export const qishuiReceiptPending = (reason?: string) =>
+ reason === "QISHUI_RELEASE_RECEIPT_UNKNOWN" || reason === "QISHUI_RELEASE_REVIEW_LOGIN_REQUIRED" ||
+ reason === "QISHUI_RELEASE_REVIEW_PAGE_ERROR";
+
+export const resumeOriginalPairLabel = "从原候选继续导出";
+const originalPairStatuses: Record<string,string> = {
+ QISHUI_EXPORT_RENAME_UNVERIFIED:"已生成 · 音轨名待核对",
+ QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED:"原候选待核对",
+ [qishuiClassicRenameResume]:"正在核对原候选并继续导出",
+ QISHUI_CLASSIC_RENAME_CLAIMED:"正在核对原候选",
+};
+export const qishuiOriginalPairStatus = (reason?: string) =>
+ !!reason && Object.hasOwn(originalPairStatuses,reason);
+
 export function planStageStatus(state: string, reason?: string, stage?: string) {
+ if (reason && qishuiOriginalPairStatus(reason)) return originalPairStatuses[reason];
+ if (qishuiReceiptPending(reason)) return "已点击发布 · 审核回执待核对";
+ if (reason === "QISHUI_EXPORT_RECEIPT_UNKNOWN") return "导出期间执行中断，请先核对官网导出结果，避免重复提交";
  if (reason === "QISHUI_AI_EXPORT_REVIEW_REQUIRED" || reason === "QISHUI_AI_CANDIDATE_MESSAGE_UNAVAILABLE") return "已生成，导出待核对";
  if (reason === "QISHUI_AI_EXPORT_RESUME") return "正在接续原任务导出";
  const qishuiProgress=state==='waiting'&&qishuiStudioProgressLabel(reason);
@@ -354,6 +373,10 @@ Object.assign(reasons, {
  WORKFLOW_FANQIE_ACCOUNT_CONNECTING:'正在读取所选番茄账号的发布配置',
  FANQIE_LOGIN_REQUIRED:'请在账号管理登录所选番茄账号',
  FANQIE_ACCOUNT_ID_UNVERIFIED:'暂时无法读取所选番茄账号的登录信息',
+ NETEASE_ALBUM_COVER_RESOLUTION:"请在网易云风格模板中使用至少 1024 × 1024 像素的正方形封面",
+ NETEASE_ALBUM_TEMPLATE_REQUIRED:'请在发布节点选择已保存的网易云音乐风格模板',
+ NETEASE_ALBUM_CHANGED:'网易云音乐模板或文件已修改，请核对模板并重新保存计划',
+ NETEASE_ALBUM_ARCHIVE_CONFLICT:'网易云音乐在官网确认成功后清理本批歌曲，请为其他平台另建发布计划',
  WORKFLOW_PUBLICATION_COVER_REQUIRED:'发布前需要生成或导入封面',
  WORKFLOW_PUBLICATION_CONFIRMATION_REQUIRED:'请确认本次按连线准备平台发布',
  WORKFLOW_PUBLICATION_PENDING:'等待本批作品生成与归档，随后准备发布',
@@ -375,6 +398,7 @@ Object.assign(reasons, {
  WORKFLOW_PUBLICATION_SUBMITTED:'平台已接收本次投稿',
  WORKFLOW_QISHUI_USER_REQUIRED:'汽水音乐待处理。请打开下方对应作品的发布步骤',
  WORKFLOW_QISHUI_USER_RECORDED:'汽水音乐提交已由用户记录',
+ ...originalPairStatuses,
  ...qishuiStudioCreationErrors,
  QISHUI_STUDIO_AUTHORIZATION_REQUIRED:'汽水音乐等待核对本首授权协议',
  QISHUI_PLAN_AUTO_AUTHORIZATION_REQUIRED:'此执行曾被旧版自动授权设置拦截',

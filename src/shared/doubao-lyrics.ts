@@ -6,12 +6,12 @@ export const DoubaoLyricOptionsSchema = z.strictObject({
   accountId: z.uuid(),
   mode: z.enum(["fast", "expert"]),
   maxRounds: z.number().int().min(1).max(10),
-  targetScore: z.number().int().min(1).max(100),
+  targetScore: z.number().int().min(0).max(100),
   // Some saved plan configurations contain this marker.
   reviewPolicy: z.literal("configured").optional(),
   reviewSettings: DoubaoReviewSettingsSchema.optional(),
 });
-const start = DoubaoLyricOptionsSchema.extend({ requestId: z.uuid(), promptTemplateId: z.uuid(),
+const start = DoubaoLyricOptionsSchema.extend({ requestId: z.uuid(), promptTemplateId: z.uuid(), promptText: z.string().trim().min(1).max(50_000).optional(),
   styleGuidance: z.string().trim().min(1).max(lyricStyleGuidanceLimit).optional() });
 export const doubaoLyricSchemas = {
   "doubaoLyrics.start": start,
@@ -48,7 +48,7 @@ export const doubaoReasonLabels: Record<string, string> = {
 };
 export type DoubaoLyricStart = z.infer<(typeof doubaoLyricSchemas)["doubaoLyrics.start"]>;
 export type DoubaoKind = "vocal" | "instrumental" | "inspiration";
-export type DoubaoPhase = "generate" | "review" | "title";
+export type DoubaoPhase = "generate" | "review" | "rewrite" | "title";
 export type DoubaoReview = { round: number; score: number; analysis: string; lyrics: string; styleMatches?: boolean; themeMatches?: boolean };
 export type DoubaoLyricResult = {
   title: string; alternateTitle: string; style: string; lyrics?: string; blueprints?: string[];

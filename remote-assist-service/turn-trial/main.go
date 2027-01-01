@@ -78,8 +78,20 @@ func main() {
 		log.Fatal(err)
 	}
 	defer listener.Close()
+	server, err := newRelayServer(listener, secret, ip)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer server.Close()
+	log.Print("Rainfall trial TURN listening on 127.0.0.1:8348")
+	stopped := make(chan os.Signal, 1)
+	signal.Notify(stopped, os.Interrupt)
+	<-stopped
+}
+
+func newRelayServer(listener net.Listener, secret string, ip net.IP) (*turn.Server, error) {
 	logger := logging.NewDefaultLoggerFactory()
-	server, err := turn.NewServer(turn.ServerConfig{
+	return turn.NewServer(turn.ServerConfig{
 		Realm: "rainfall-remote-trial", LoggerFactory: logger,
 		AuthHandler: turn.LongTermTURNRESTAuthHandler(secret, logger.NewLogger("turn")),
 		ListenerConfigs: []turn.ListenerConfig{{
@@ -90,12 +102,4 @@ func main() {
 			PermissionHandler: func(_ net.Addr, peer net.IP) bool { return ip.Equal(peer) },
 		}},
 	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer server.Close()
-	log.Print("Rainfall trial TURN listening on 127.0.0.1:8348")
-	stopped := make(chan os.Signal, 1)
-	signal.Notify(stopped, os.Interrupt)
-	<-stopped
 }

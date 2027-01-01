@@ -78,10 +78,10 @@ test("failure history starts today and filters Beijing dates with counts, refres
   const groups = {
     [today]: [
       { id: "a90e2330-171c-42d1-bb3a-f6ef27b97403", platform: "suno_cn", step: "login",
-        at: "2026-12-04T16:30:00Z", hasScreenshot: false, screenshotReason: "no-page" },
+        at: "2026-12-04T16:30:00Z", hasScreenshot: false, hasHtml: true, screenshotReason: "no-page" },
     ],
     "2026-12-04": [
-      { id, platform: "migu", step: "uploading-audio", at: "2026-12-04T15:59:59Z", hasScreenshot: true },
+      { id, platform: "migu", step: "uploading-audio", at: "2026-12-04T15:59:59Z", hasScreenshot: true, hasHtml: true },
       { id: "c90e2330-171c-42d1-bb3a-f6ef27b97404", platform: "migu", step: "waiting-for-result",
         at: "2026-12-04T15:00:00Z", hasScreenshot: false, screenshotReason: "no-page" },
     ],
@@ -112,7 +112,13 @@ test("failure history starts today and filters Beijing dates with counts, refres
   await expect(failures.locator("time")).toContainText("00:30:00");
   await expect(failures.getByRole("button", { name: /^查看截图/u })).toHaveCount(0);
 
+  await failures.getByRole("button", { name: "定位 HTML" }).click();
+  await expect.poll(() => images).toEqual([{ id: groups[today][0].id, artifact: "html" }]);
+  images.length = 0;
   await dates.selectOption("2026-12-04");
+  await failures.getByRole("button", { name: "定位 HTML" }).click();
+  await expect.poll(() => images).toEqual([{ id, artifact: "html" }]);
+  images.length = 0;
   await expect(failures.getByRole("listitem")).toHaveCount(2);
   await expect(failures.locator("time").first()).toContainText("23:59:59");
   const screenshot = failures.getByRole("button", { name: "查看截图 · 咪咕音乐 · uploading-audio", exact: true });

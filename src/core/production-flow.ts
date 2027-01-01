@@ -85,6 +85,7 @@ type Options = {
     reason?: string;
   } | null;
   publicationMaterials?: (input: Row) => { ready: boolean; reasons: string[] };
+  onStoppedMusicReceipt?: (ownerKey: string, childRunId: string) => void;
   managedPermission?: (run: Row) => MembershipPolicyFailure | undefined;
 };
 export class ProductionFlowService {
@@ -1574,7 +1575,7 @@ export class ProductionFlowService {
   }
   record(raw: unknown) {
     const i = FlowRecordSchema.parse(raw);
-    return this.repo.transaction(() => {
+    const recorded = this.repo.transaction(() => {
       let run = this.get("run", i.id);
       const op = this.repo.get("operations", i.operationId);
       if (
@@ -1897,6 +1898,17 @@ export class ProductionFlowService {
       }
       return this.patch(run, { ...change, state, reasons });
     });
+    // Stopped parents leave the scheduler. Persist the original receipt
+    // before projecting it back to the owning plan.
+    if (recorded.managedStopped && recorded.managedMusic &&
+        (i.result.type === "music_submit" || i.result.type === "music_assets")) {
+      try {
+        this.options.onStoppedMusicReceipt?.(recorded.plan.managedOwnerKey, recorded.id);
+      } catch {
+        console.warn("STOPPED_MUSIC_RECEIPT_SYNC_FAILED");
+      }
+    }
+    return recorded;
   }
   retry(raw: unknown) {
     const i = FlowRetrySchema.parse(raw);

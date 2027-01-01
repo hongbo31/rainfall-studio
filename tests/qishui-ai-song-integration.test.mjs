@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { installSplitAudio } from "./fixtures/qishui-split-audio.mjs";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -65,6 +66,7 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
   <div class="agentComposer-test"><div contenteditable="true" data-testid="agent-composer-editor"></div>
   <button aria-label="发送">发送</button></div>
   <script>
+    (${installSplitAudio.toString()})();
     document.querySelector('[aria-label="发送"]').onclick = () => {
       document.body.dataset.sends = String(Number(document.body.dataset.sends || 0) + 1);
       history.replaceState({}, '', '/studio/agent?session_id=fixture-session');
@@ -78,6 +80,16 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
         '<span class="assetTitle-test">生成甲</span><button aria-label="更多操作">更多</button></div>' +
         '<div class="songCard-test songCompletedCard-test" role="button" aria-label="生成乙">' +
         '<span class="assetTitle-test">生成乙</span><button aria-label="更多操作">更多</button></div>';
+      if (window.sameTitle) {
+        [...row.children].forEach((card, index) => {
+          card.setAttribute('aria-label', '生成甲');
+          card.querySelector('.assetTitle-test').textContent = '生成甲';
+          const duration = document.createElement('span');
+          duration.className = 'songDuration-test';
+          duration.textContent = index ? '2:59' : '2:57';
+          card.append(duration);
+        });
+      }
       const list = window.virtualizedConversation ? document.createElement('div') : null;
       if (list) {
         list.dataset.testid = 'agent-message-list';
@@ -94,7 +106,13 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
           const detail = document.createElement('section');
           detail.dataset.testid = 'agent-song-workspace-body';
           detail.innerHTML = '<div class="songTitle-test"></div><div class="detailLyricsSection-test"><div class="lyricsPreview-test"></div></div>';
-          detail.querySelector('.songTitle-test').textContent = index ? '生成乙' : '生成甲';
+          detail.querySelector('.songTitle-test').textContent = card.querySelector('.assetTitle-test').textContent;
+          if (window.sameTitle) {
+            const meta = document.createElement('div');
+            meta.className = 'sourceMeta-test';
+            meta.textContent = index ? '02:59 · 12-31' : '02:57 · 12-31';
+            detail.append(meta);
+          }
           detail.querySelector('.lyricsPreview-test').textContent = index ? '乙歌独立歌词' : '甲歌独立歌词';
           const footer = document.createElement('footer');
           footer.dataset.testid = 'agent-song-workspace-footer';
@@ -142,12 +160,12 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
         function openEditor() {
           document.body.dataset.editors = String(Number(document.body.dataset.editors || 0) + 1);
           document.querySelector('[role="menuitem"]')?.remove();
-          document.querySelectorAll('[data-testid="track-volume-slider"], [data-testid="track-header"], canvas, .editor-publish')
+          document.querySelectorAll('[data-testid="track-volume-slider"], [data-testid="track-header"], [data-tracks-container], canvas, .editor-publish')
             .forEach(node => node.remove());
           const header = document.createElement('div');
           header.dataset.testid = 'track-header';
           const trackTitle = document.createElement('span');
-          trackTitle.textContent = index ? '生成乙' : '生成甲';
+          trackTitle.textContent = card.getAttribute('aria-label');
           header.append(trackTitle);
           document.body.append(header);
           const slider = document.createElement('div');
@@ -157,12 +175,21 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
           const canvas = document.createElement('canvas');
           canvas.width = 100;
           canvas.height = 100;
+          // A prior separation receipt and a mounted but inactive options panel survive the editor switch.
+          if (index === 1) {
+            document.body.insertAdjacentHTML('beforeend',
+              '<div data-testid="agent-message-list"><span class="separationTag-fixture">音轨分离</span></div>' +
+              '<div role="dialog" aria-hidden="false"><div aria-hidden="true" class="options-fixture">' +
+              '<div role="menu"><button role="menuitem" disabled><span>两轨</span><span>人声+伴奏</span></button>' +
+              '<button role="menuitem" disabled>全轨</button></div></div></div>');
+          }
           canvas.oncontextmenu = event => {
             event.preventDefault();
+            openedSplitMenu(index);
             const split = document.createElement('div');
             split.setAttribute('role', 'menuitem');
             split.textContent = '音轨分离';
-            split.onmouseover = () => {
+            const showOptions = () => {
               const two = document.createElement('div');
               two.setAttribute('role', 'menuitem');
               two.textContent = '2轨 (人声 + 伴奏)';
@@ -173,11 +200,14 @@ const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
                   stem.style.height = '12px';
                   document.body.append(stem);
                 }
+                window.renderSplitAudio();
                 split.remove();
                 two.remove();
               };
               document.body.append(two);
             };
+            if (index === 0) split.onmouseover = showOptions;
+            else split.onclick = showOptions;
             document.body.append(split);
           };
           document.body.append(canvas);
@@ -393,9 +423,11 @@ for (const stopFirst of [false, true]) test(`同账号 AI 写歌并行隔离${st
 for (const [scenario, title] of [
   ["download", "AI 写歌非汽水目标在第一首下载后向上找回本轮第二首并归档两首"],
   ["download-resume", "番茄妙响 A 已下载 B 失败后重开原任务只补 B，两版齐后归档"],
+  ["download-same-title", "同名双卡延迟加载且临时回复号已变化时按原时长只补 B"],
   ["link", "AI 写歌汽水目标完成两首后返回对话地址，不进入编辑器"],
   ["plan", "AI 写歌计划将当前对话地址写入 conversation-ready 检查点"],
   ["publish", "AI 写歌以妙响润色后的歌名和歌词在所选发布账号完成模拟发行"],
+  ["cutoff", "AI 写歌汽水确认截断后回原对话向独立发行账号交接第二首"],
   ["publish-live", "AI 带歌词计划在后台清理后从原生成页直接完成模拟发行"],
   ["instrumental", "AI 纯音乐返回原对话并关闭生成窗口，汽水从原对话发行第一首"],
   ["instrumental-empty", "AI 纯音乐的工程列表无匹配项时正常关闭生成窗口"],
@@ -409,24 +441,33 @@ for (const [scenario, title] of [
   page.on("pageerror", error => { pageErrors.push(error.message); });
   const archived = [];
   const exportConfirms = [];
-  const resumeDownload = scenario === "download-resume";
+  const sameTitle = scenario === "download-same-title";
+  const resumeDownload = scenario === "download-resume" || sameTitle;
   const deleted = [];
   const checkpoints = [];
   const releasePageRequests = [];
   const openedSongs = [];
   const savedEditors = [];
+  const splitMenus = [];
   const instrumental = scenario === "instrumental" || scenario === "instrumental-empty";
+  const cutoff = scenario === "cutoff";
   const liveRelease = scenario === "publish-live";
   let conversationReopens = 0;
   const polishedTitle = "妙响润色后的歌名";
   const polishedLyrics = "妙响润色后的歌词";
+  const cutoffForm = url => new URL(url).searchParams.get("issuedId") === "8100"
+    ? releaseForm.replace("location.href='/console/review'",
+      "this.closest('[role=dialog]').hidden=true;document.querySelector('#cutoff').hidden=false") +
+      '<div hidden id="cutoff">音频结尾有明显截断感，请调整淡出效果后重新上传</div>'
+    : releaseForm.replace("生成甲", "生成乙");
   const publisherForm = scenario === "publish" ? releaseForm.replace("生成甲", polishedTitle) +
     `<div data-field="songs.0.lyricText"><textarea>${polishedLyrics}</textarea></div>` : releaseForm;
   let projectsTabOpenedAt;
   let historyRestored = 0;
   await context.exposeFunction("openedFixtureProjects", () => { projectsTabOpenedAt = performance.now(); });
-  await page.exposeFunction("openedFixtureSong", title => { openedSongs.push(title); });
-  await page.exposeFunction("savedFixtureEditor", title => { savedEditors.push(title); });
+  await context.exposeFunction("openedFixtureSong", title => { openedSongs.push(title); });
+  await context.exposeFunction("savedFixtureEditor", title => { savedEditors.push(title); });
+  await context.exposeFunction("openedSplitMenu", index => { splitMenus.push(index); });
   await page.exposeFunction("restoredFixtureHistory", () => { historyRestored++; });
   await context.exposeFunction("deletedProject", id => {
     deleted.push(id);
@@ -451,7 +492,7 @@ for (const [scenario, title] of [
       ? scenario === "instrumental-empty"
         ? '<div onclick="openedFixtureProjects()">工程文件</div><article aria-label="新项目"></article>'
         : (scenario === "publish" ? '<script>window.fixtureUnidentifiedProject = true;</script>' : "") + projects
-      : pathname === "/console/complete-publish" ? publisherForm
+      : pathname === "/console/complete-publish" ? cutoff ? cutoffForm(route.request().url()) : publisherForm
       : new URL(route.request().url()).searchParams.get("session_id") === "fixture-session"
         ? html.replace("history.replaceState({}, '', '/studio/agent?session_id=fixture-session');", "")
           .replace("</body>", "<script>document.querySelector('[aria-label=发送]').click()</script></body>")
@@ -461,10 +502,31 @@ for (const [scenario, title] of [
       body = body.replace("<script>", "<script>window.virtualizedConversation = true;")
         .replace("<button>发行全曲</button>", "<button disabled>发行全曲</button>");
     if (resumeDownload && pathname === "/studio")
-      body = body.replace("<script>", "<script>window.fixtureFailSecond=true;");
+      body = body.replace("<script>", "<script>window.fixtureFailSecond=true;")
+        .replace("'generated-pair'", "'local-assistant-message-7'");
     if (resumeDownload && pathname === "/studio/agent") {
       conversationReopens++;
-      body = body.replace("document.querySelector('[aria-label=发送]').click()", "showFixturePair()");
+      body = body.replace("document.querySelector('[aria-label=发送]').click()", "showFixturePair()")
+        .replace("'generated-pair'", "'server-saved-reply'")
+        .replace("<script>", "<script>window.virtualizedConversation=true;");
+    }
+    if (sameTitle && pathname.startsWith("/studio")) {
+      body = body.replace("<script>", "<script>window.sameTitle = true;");
+      if (pathname === "/studio/agent")
+        body = body.replace("showFixturePair()</script>", `setTimeout(() => {
+          showFixturePair();
+          const row = document.querySelector('[data-agent-message-id="server-saved-reply"]');
+          row.setAttribute('data-streaming', 'true');
+          setTimeout(() => {
+            row.prepend(row.lastElementChild);
+            row.removeAttribute('data-streaming');
+          }, 1800);
+        }, 3500)</script>`);
+    }
+    if (cutoff && pathname === "/studio/agent") {
+      body = body.replace("if (list) openedFixtureSong", "openedFixtureSong")
+        .replace("location.href = '/console/complete-publish?issuedId=8100'",
+          "location.href = '/console/complete-publish?issuedId=' + (index ? '8101' : '8100')");
     }
     if (scenario === "instrumental" && pathname === "/studio/agent") {
       body = body.replace("'generated-pair'", "'reopened-reply'")
@@ -505,9 +567,10 @@ for (const [scenario, title] of [
     transaction: action => action(),
     maybe: (table, id) => table === "accounts" ? { id, provider: "miaoxiang" } : persisted.get(id),
     save: (_table, row) => persisted.set(row.id, structuredClone(row)),
+    invalidatePublicationHistory: () => {},
   };
   const record = async checkpoint => {
-    if (resumeDownload) recordQishuiStudioCheckpoint(repo, checkpoint);
+    if (resumeDownload || cutoff) recordQishuiStudioCheckpoint(repo, checkpoint);
     checkpoints.push(structuredClone(checkpoint));
   };
   const linkedProjectIds = async () => scenario === "publish" ? ["old", "keep"] : ["keep"];
@@ -515,7 +578,8 @@ for (const [scenario, title] of [
     async (_accountId, _context, runId) => {
       closedPlanIds.push({ runId, pageClosed: page.isClosed(), phase: checkpoints.at(-1).phase });
     });
-  const plan = scenario === "plan" || instrumental || liveRelease ? { runId: "fixture-plan", check: async () => {},
+  const plan = cutoff ? { runId: requestId, check: async () => {}, releaseSource: { field: "conversationUrl" } }
+    : scenario === "plan" || instrumental || liveRelease ? { runId: "fixture-plan", check: async () => {},
     ...(liveRelease ? { releaseSource: { field: "conversationUrl" } } : {}) } : undefined;
   const archive = async (file, variant, title, lyrics) => {
     assert.ok((await fs.stat(file)).size > 0);
@@ -535,6 +599,8 @@ for (const [scenario, title] of [
     assert.equal(status?.reason, "QISHUI_AI_EXPORT_REVIEW_REQUIRED", JSON.stringify(status));
     const saved = readQishuiStudioRun(repo, accountId, requestId);
     assert.deepEqual(saved?.exportProgress, ["downloaded", "missing"]);
+    assert.equal(saved.aiExport[1].candidate.messageId, "local-assistant-message-7");
+    if (sameTitle) assert.deepEqual(saved.aiExport.map(item => item.candidate.duration), ["2:57", "2:59"]);
     assert.equal(saved?.exportCanResume, true);
     assert.deepEqual(archived, []);
     assert.deepEqual(exportConfirms, ["发布甲"]);
@@ -552,6 +618,9 @@ for (const [scenario, title] of [
     assert.equal(sends, 1);
     assert.deepEqual(exportConfirms, ["发布甲", "发布乙"]);
     assert.equal(conversationReopens, 1);
+    assert.deepEqual(openedSongs, [sameTitle ? "生成甲" : "生成乙"]);
+    assert.deepEqual(splitMenus, [0, 1]);
+    assert.equal(checkpoints.at(-1).aiExport[1].candidate.messageId, "local-assistant-message-7");
     assert.deepEqual(releasePageRequests, []);
     assert.equal(checkpoints.filter(checkpoint => checkpoint.phase === "generating").length, 1);
     assert.equal(checkpoints.at(-1).phase, "exported");
@@ -566,6 +635,7 @@ for (const [scenario, title] of [
   if (scenario === "download") {
     assert.deepEqual(archived.map(item => item.lyrics), ["甲歌独立歌词", "乙歌独立歌词"]);
     assert.deepEqual(openedSongs, ["生成甲", "生成乙"]);
+    assert.deepEqual(splitMenus, [0, 1]);
     assert.deepEqual(savedEditors, ["生成乙"]);
     assert.equal(historyRestored, 1);
   } else {
@@ -580,13 +650,14 @@ for (const [scenario, title] of [
   }
   assert.deepEqual(releasePageRequests, []);
   if (instrumental) assert.deepEqual(closedPlanIds, [{ runId: plan.runId, pageClosed: true, phase: "conversation-ready" }]);
-  if (scenario === "publish" || scenario === "instrumental" || liveRelease) {
+  if (scenario === "publish" || scenario === "instrumental" || liveRelease || cutoff) {
     if (scenario === "publish") assert.ok(status.warnings.includes("QISHUI_PROJECT_CLEANUP_UNVERIFIED"));
     const studioPage = liveRelease ? page : await context.newPage();
     const publisherContext = await browser.newContext();
     await publisherContext.route("https://music.douyin.com/**", route => route.fulfill({ contentType: "text/html; charset=utf-8",
-      body: new URL(route.request().url()).pathname === "/console/review" ? "已完成作品上传，审核中" : publisherForm }));
-    const publisherPage = await publisherContext.newPage();
+      body: new URL(route.request().url()).pathname === "/console/review" ? "已完成作品上传，审核中"
+        : cutoff ? cutoffForm(route.request().url()) : publisherForm }));
+    let publisherPage = await publisherContext.newPage();
     const release = studio.releaseConversation(status, status.conversationUrl, settings, () => {}, async () => {
       assert.equal(liveRelease, false, "计划必须使用本次生成的原页面");
       return studioPage;
@@ -594,16 +665,29 @@ for (const [scenario, title] of [
       async (url, guard) => {
         guard();
         if (liveRelease) assert.equal(conversationReopens, 0);
+        if (publisherPage.isClosed()) publisherPage = await publisherContext.newPage();
         await publisherPage.goto(url);
         return publisherPage;
       }, plan);
     assert.equal(release.step, "opening-release");
-    const deadline = Date.now() + (liveRelease ? 35_000 : 15_000);
+    const deadline = Date.now() + (liveRelease || cutoff ? 40_000 : 15_000);
     let pending;
     while (Date.now() < deadline) {
       pending = studio.status(accountId);
       if (pending?.state !== "running") break;
       await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (cutoff) {
+      assert.equal(pending?.step, "in-review", JSON.stringify({pending, openedSongs, pageErrors}));
+      assert.equal(pending.title, "生成乙");
+      assert.deepEqual(openedSongs, ["生成乙"]);
+      assert.deepEqual(checkpoints.filter(row => row.phase === "submitting").map(row => row.title), ["生成甲", "生成乙"]);
+      assert.equal(sends, 1);
+      assert.deepEqual(checkpoints.map(row => row.phase), ["generating", "conversation-ready",
+        "releasing", "submitting", "releasing", "submitting", "reviewing"]);
+      assert.equal(checkpoints.at(-1).cutoffCandidateId, status.candidateId);
+      await studio.closePlanPages(requestId);
+      return;
     }
     if (liveRelease) {
       assert.equal(pending?.step, "in-review", JSON.stringify(pending));

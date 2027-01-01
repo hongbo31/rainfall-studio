@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -8,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
+import { createQaArtifactDirectory } from "../scripts/lib/qa-artifact-directory.mjs";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
 const project = path.resolve(import.meta.dirname, "..");
@@ -15,11 +17,13 @@ const { outputFiles } = await build({
   stdin: { resolveDir: project, contents: [
     "export * from './src/main/doubao-browser';", "export * from './src/main/doubao-lyric-runner';",
     "export { PlatformBrowserSessions, accountBrowserDirectory } from './src/main/browser-accounts';",
-  ].join("\n") }, write: false, bundle: true, platform: "node", packages: "external", format: "cjs",
+    "export { listAutomationFailures, automationScreenshotFile } from './src/main/automation-diagnostics';",
+  ].join("\n") }, write: false, bundle: true, supported: { "dynamic-import": false }, platform: "node", packages: "external", format: "cjs",
 });
 const compiled = { exports: {} };
 compileFunction(outputFiles[0].text, ["module", "exports", "require", "__dirname"])(compiled, compiled.exports, createRequire(import.meta.url), project);
 const { prepareDoubaoChat, doubaoOrigin, doubaoLoginState, DoubaoLyricRunner, PlatformBrowserSessions, accountBrowserDirectory } = compiled.exports;
+const { listAutomationFailures, automationScreenshotFile } = compiled.exports;
 const timing = { controlMs: 600, replyMs: 1500, pollMs: 15, settleMs: 40 };
 let browser;
 before(async () => { browser = await launchHeadlessChromium(chromium); });
@@ -125,13 +129,15 @@ test("guest and unhydrated anonymous chat shells cannot send, a challenge is rep
 
 test("both requested modes are verified and each turn returns only its complete answer with punctuation", async t => {
   for (const [mode, expected] of [["fast","快速"], ["expert","专家"]]) {
-    const page = await withPage(t);
+    const page = await withPage(t, "window.beforeMode=[]; document.querySelector('[data-testid=chat_input_action_mode]').addEventListener('click', () => beforeMode.push(editor.value));");
     const chat = await prepareDoubaoChat(page, mode, new AbortController().signal, timing);
+    assert.equal(await page.evaluate(() => new URL(performance.getEntriesByType("navigation")[0].name).searchParams.get("channel")), "YR6cn");
     for (const turn of ["1", "2"]) {
       const result = JSON.parse(await chat.send("相同提示\n专家 · 快速"));
       assert.deepEqual(result, { lyrics: "[Verse 1 | 中阮]\n红~‿", turn });
     }
     assert.deepEqual(await page.evaluate(() => sent.map(x => x.mode)), [expected, expected]);
+    assert.ok(await page.evaluate(() => beforeMode.length > 0 && beforeMode.every(value => value.includes("相同提示"))));
   }
 });
 
@@ -165,7 +171,8 @@ test("a delayed desktop promotion can redraw before closing and does not block a
 
 test("an option click without actual mode change sends nothing", async t => {
   const page = await withPage(t, "scenario='wrong-mode'; document.querySelector('#messages').textContent='专家';");
-  await assert.rejects(prepareDoubaoChat(page, "expert", new AbortController().signal, timing), /DOUBAO_MODE_UNAVAILABLE/);
+  const chat = await prepareDoubaoChat(page, "expert", new AbortController().signal, timing);
+  await assert.rejects(chat.send("模式校验"), /DOUBAO_MODE_UNAVAILABLE/);
   assert.equal(await page.evaluate(() => sent.length), 0);
 });
 
@@ -303,5 +310,55 @@ test("a claimed turn or a broken worker transport waits for the next heartbeat w
     await runner.pump(); await sleep(30);
     assert.equal(opens, 1); assert.equal(reads, 1);
     runner.close();
+  }
+});
+
+test("豆包在专用页面关闭前保存异常和作答失败，天音按执行 ID 记录页面", async t => {
+  const root = createQaArtifactDirectory("lyric-browser-evidence-");
+  const sessions = new PlatformBrowserSessions(root, async () => {
+    const context = await browser.newContext({ serviceWorkers: "block" });
+    await context.route("**/*", route => route.fulfill({ contentType: "text/html; charset=utf-8", body: html }));
+    return context;
+  }, undefined, () => "background");
+  t.after(() => sessions.close());
+  const account = randomUUID(), signal = new AbortController().signal;
+  const [chat, reply, writer] = [randomUUID(), randomUUID(), randomUUID()];
+  const owner = { runId: randomUUID(), attemptId: "plan:lyric:1" };
+  await assert.rejects(sessions.withDoubaoChat(account, "fast", signal, async () => {
+    throw Error("DOUBAO_REPLY_TIMEOUT");
+  }, chat), /DOUBAO_REPLY_TIMEOUT/u);
+  assert.equal((await sessions.doubaoStatus(account)).opened, false);
+  await sessions.withDoubaoChat(account, "fast", signal, async (_chat, reportFailure) => {
+    await reportFailure("DOUBAO_REPLY_INVALID");
+  }, reply, owner);
+  await assert.rejects(sessions.withTianyinPage({ id: randomUUID(), provider: "netease_tianyin" }, () => {}, async page => {
+    await page.goto("https://music.163.com/st/tianyin/ai-lyric");
+    await page.evaluate(() => {
+      const form = document.createElement("main");
+      form.style.cssText = "position:fixed;inset:0;background:red";
+      form.innerHTML = '<textarea>private fixture prompt</textarea><div role="alert">fixture error 582316</div>';
+      document.body.append(form);
+    });
+    throw Error("TIANYIN_RETRY_EXHAUSTED");
+  }, { requestId: writer, owner, closeAfterSuccess: true }), /TIANYIN_RETRY_EXHAUSTED/u);
+  assert.equal((await listAutomationFailures(root, owner.runId)).length, 2);
+  for (const [runId, platform, code] of [[chat, "doubao_web", "DOUBAO_REPLY_TIMEOUT"],
+    [owner.runId, "doubao_web", "DOUBAO_REPLY_INVALID"], [owner.runId, "tianyin", "TIANYIN_RETRY_EXHAUSTED"]]) {
+    const rows = await listAutomationFailures(root, runId, Date.now(), platform);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].attemptId, runId === chat ? undefined : owner.attemptId);
+    assert.equal(rows[0].platform, platform);
+    assert.equal(rows[0].code, code);
+    assert.ok(rows[0].hasScreenshot, rows[0].screenshotReason);
+    const file = await automationScreenshotFile(root, rows[0].id);
+    assert.match(file, /\.png$/u);
+    const bytes = await readFile(file);
+    assert.deepEqual([...bytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+    assert.doesNotMatch(JSON.stringify(rows), /582316|private fixture/u);
+    if (platform === "tianyin") {
+      const image = createRequire(import.meta.url)("sharp")(bytes);
+      const center = await image.extract({ left: 400, top: 400, width: 1, height: 1 }).removeAlpha().raw().toBuffer();
+      assert.notDeepEqual([...center], [255, 0, 0], "redacted layout must not include raw studio pixels");
+    }
   }
 });

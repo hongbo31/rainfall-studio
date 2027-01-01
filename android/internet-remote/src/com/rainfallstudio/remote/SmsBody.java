@@ -14,6 +14,10 @@ final class SmsBody {
 
     static boolean valid(String value) {
         return value != null && !value.trim().isEmpty() && value.length() <= MAX_LENGTH
-                && !CONTROL.matcher(value).find() && !CREDENTIAL.matcher(value).find();
+                && !CONTROL.matcher(value).find();
+    }
+
+    static boolean alertEligible(String value) {
+        return valid(value) && !CREDENTIAL.matcher(value).find();
     }
 }

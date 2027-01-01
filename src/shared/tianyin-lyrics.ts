@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { neteaseLoginMessages } from "./netease-login";
 
 /** 网易天音 AI作词 的全部作词人（含站点展示的风格，以及计划中心用的曲风描述）。 */
 export const tianyinWriters = [
@@ -41,6 +42,7 @@ export type TianyinPromptSource = z.infer<typeof TianyinPromptSourceSchema>;
 export const defaultTianyinLyricOptions: TianyinLyricOptions = { writer: "叶峰", prompt: "" };
 
 export const tianyinReasonLabels: Record<string, string> = {
+  ...neteaseLoginMessages,
   TIANYIN_NODE_CONFIG_REQUIRED: "请为网易天音节点选择作词人和有效的作词文案来源",
   TIANYIN_STYLE_REQUIRED: "请为发布账号关联风格模块",
   TIANYIN_ENGINE_REQUIRED: "请为关联的发布平台风格模板配置提示词引擎",

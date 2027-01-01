@@ -6,6 +6,8 @@
 
 从源码在浏览器打开正式工作台，请双击 [Start-Rainfall-Browser.bat](Start-Rainfall-Browser.bat)。Windows 上的 `npm start` 也调用同一个入口。
 
+预览就绪后，双击打开的启动窗口会自动关闭。关闭启动窗口或浏览器标签页后，后台任务会继续运行。在 Windows 右下角托盘选择「打开工作台」可重新进入，选择「退出应用」可停止后台服务。
+
 浏览器预览默认在源码的同级目录 `../<源码目录名>-browser-dev` 准备依赖和运行快照。`RAINFALL_WEB_WORKSPACE`、`RAINFALL_NODE_DIR`、`RAINFALL_MEDIA_TOOLS` 和 `RAINFALL_WEB_DATA_ROOT` 都接受相对于项目根目录的路径，也可显式指定绝对路径。正式桌面库继续以当前用户的已验收指针为准。
 
 SOURCE_WINDOWS_HOST 当前源码 `0.7.0-preview.1` 新增持久生产流水线：本机每日候选、DeepSeek评分及有界改写、逐版本确认、作品/音乐/素材/待发布/回执与独立预算。沿用原桌面入口和数据根，验收后更新，不上传远端。缺Key、未核验音乐价格及真实投稿权限均具体阻塞；离线整链路不冒充真实服务联调。启动、能力矩阵和证据见 [0.7生产流程](docs/release/production-flow-0.7.md)。下文0.5.1安装包及远端Release为历史版本。

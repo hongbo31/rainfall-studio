@@ -37,8 +37,13 @@ final class RemoteApi {
     }
 
     static RemoteApi invitation(String value) {
+        if (value == null || value.length() > 512) throw new IllegalArgumentException();
         Uri link = Uri.parse(value.trim());
-        if (!"rainfall-remote".equals(link.getScheme()) || !"pair".equals(link.getAuthority())) throw new IllegalArgumentException();
+        if (!"rainfall-remote".equals(link.getScheme()) || !"pair".equals(link.getAuthority())
+                || !"".equals(link.getPath()) || link.getFragment() != null || link.getQueryParameterNames().size() != 2
+                || link.getQueryParameters("server").size() != 1 || link.getQueryParameters("code").size() != 1) {
+            throw new IllegalArgumentException();
+        }
         return new RemoteApi(link.getQueryParameter("server"), link.getQueryParameter("code"));
     }
 

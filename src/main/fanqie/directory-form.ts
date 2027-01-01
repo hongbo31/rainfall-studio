@@ -223,6 +223,22 @@ function artistNames(region: Locator) {
   return visible(region.locator('.arco-tag-content .name')).allInnerTexts().then(names => names.map(name => name.trim()));
 }
 
+// Some selected tags retain a numeric artist key. It can veto a conflicting
+// selection, but never substitutes for the verified details response.
+async function rejectConflictingSingerTag(region: Locator, expectedId: string) {
+  const conflict = await visible(region.locator('.arco-tag-content .name')).evaluateAll((names, expected) =>
+    names.some(name => {
+      const tag = name.closest('.arco-tag');
+      if (!tag) return false;
+      const property = Object.keys(tag).find(key => key.startsWith('__reactFiber$'));
+      if (!property) return false;
+      const fiber = Reflect.get(tag, property);
+      const id = /^([1-9]\d{4,24})-tag$/u.exec(fiber?.return?.key ?? '')?.[1];
+      return id !== undefined && id !== expected;
+    }), expectedId);
+  if (conflict) throw Error(singerIdError);
+}
+
 async function waitForArtistSelection(region: Locator, role: keyof typeof authors, artist: string) {
   const startedAt = performance.now(), deadline = startedAt + artistSearchResultTimeoutMs;
   let selected: string[] = [];
@@ -847,6 +863,7 @@ async function selectCredit(page: Page, card: Locator, index: number, role: keyo
     }
     try {
       await waitForArtistSelection(region, role, artist);
+      if (artistId) await rejectConflictingSingerTag(region, artistId);
       currentDiagnostics = {...currentDiagnostics, stage: 'selection-readback', selectedNames: [artist],
         elapsedMs: performance.now() - confirmStartedAt};
       await trace(`credit:${role}:selection-readback`, async () => {
@@ -1067,6 +1084,8 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
         const [field, name] = authors[role];
         const region = await fieldRegion(tab, card, index, field, name);
         credit[role] = await artistNames(region);
+        if (role === 'singer' && song.singerArtistId)
+          await rejectConflictingSingerTag(region, song.singerArtistId);
         if (!credit[role].length) fields.add(role);
         else if (role === 'singer' && song.singerArtistId &&
           (!entry.singerIdConfirmed || credit.singer.length !== 1 || credit.singer[0] !== song.authors.singer))
@@ -1435,7 +1454,7 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
     };
 
     const confirmation = dialog(tab, '是否确认上传成品');
-    const rejectionNotice = visible(tab.locator('xpath=//span[contains(text(),"作品信息提交失败")]'));
+    const rejectionNotice = visible(tab.locator('span').filter({hasText: '作品信息提交失败'}));
     const waitForSubmissionRejection = async () => {
       const deadline = Date.now() + submissionRejectionWaitMs;
       for (;;) {
@@ -1444,13 +1463,18 @@ export async function executeFanqieDirectoryForm(context: BrowserContext, songs:
         // Successful confirmation can navigate to the authorization step. The
         // rejection watch only applies while the upload form remains visible.
         if (tab.url() !== formUrl) return undefined;
-        const texts = (await rejectionNotice.allInnerTexts()).map(text => text.trim()).filter(Boolean);
+        // A toast may render the label and title as siblings. Never search outside its own error container.
+        const texts = await rejectionNotice.evaluateAll(nodes => [...new Set(nodes.map(node => {
+          const notice = node.closest('.arco-message-error,.arco-notification-error,.arco-alert-error') ?? node;
+          return (notice as HTMLElement).innerText.trim();
+        }))]);
         if (texts.length) {
-          const uniqueTexts = [...new Set(texts)];
-          const titles = [...new Set(uniqueTexts.map(text => /作品信息提交失败\s*[：:]\s*《([^》]+)》/u.exec(text)?.[1]?.trim())
-            .filter((title): title is string => Boolean(title)))];
-          return {texts: uniqueTexts, title: titles.length === 1 && uniqueTexts.every(text =>
-            /作品信息提交失败\s*[：:]\s*《([^》]+)》/u.test(text)) ? titles[0] : undefined};
+          const titles = texts.map(text => {
+            const match = /^作品信息提交失败\s*[：:]\s*《([^《》]+)》[^《》]*$/u.exec(text);
+            return match?.[1].trim();
+          });
+          const title = titles[0];
+          return {texts, title: title && titles.every(value => value === title) ? title : undefined};
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) return undefined;

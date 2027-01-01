@@ -47,7 +47,7 @@ function PublicationPlatformCard({ node, platform, accounts, configuration }: {
   const accountProvider = defaultAccount?.provider ?? accounts[0]?.provider ?? platform;
   const title = node.label;
   const titleId = "platform-management-" + platform;
-  const supportedStatus = platform === "migu" ? "支持目录发布" : platform === "netease" ? "支持内部上传"
+  const supportedStatus = platform === "migu" ? "支持目录发布" : platform === "netease" ? "支持普通专辑发布"
     : publicationWorkflowHandler(platform) === "qishui" ? "支持歌曲发行" : "支持工作流发布";
 
   const saveDefault = async (next: string) => {

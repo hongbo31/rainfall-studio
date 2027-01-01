@@ -187,7 +187,7 @@ test("a deleted legacy archive account falls back to the sole default publicatio
   ]);
 });
 
-test("a plan creates and reuses its directory and a publication and late certificate keep the archived material together", t => {
+test("a plan reserves its directory and creates it on first export and a publication and late certificate keep the archived material together", t => {
   const { Repository, PlanCenterService, setDownloadAccount, setDownloadDirectory, preparePlanDownloads, archiveWorkDownloads, archivePublicationDownloads, archiveImportedCertificate } = module.exports;
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
@@ -211,14 +211,17 @@ test("a plan creates and reuses its directory and a publication and late certifi
   assert.deepEqual(center.list().runs, []);
   setDownloadAccount(repo, { expectedRevision: 1, accountId });
   const run = center.run(runInput);
-  const folder = path.join(originalRoot, "素素_陈白狐_国风苦情");
-  assert.equal(filesystem.fs.existsSync(folder), true);
+  const [folder, alternateFolder] = run.downloadFolders.map(entry => path.join(originalRoot, entry.name));
+  assert.equal(path.basename(folder), "素素_陈白狐_国风苦情");
+  assert.equal(alternateFolder, folder + "_B");
+  assert.equal(filesystem.fs.existsSync(folder), false);
   assert.deepEqual(preparePlanDownloads(repo, plan), run.downloadFolders);
   const workflowAccountId = randomUUID();
   repo.save("accounts", { id: workflowAccountId, name: "计划所选账号" });
   assert.deepEqual(preparePlanDownloads(repo, { ...plan, workflow: { accountId: workflowAccountId } })
     .map(({ accountId, name }) => ({ accountId, name })),
-  [{ accountId: workflowAccountId, name: "计划所选账号_陈白狐_国风苦情" }]);
+  [{ accountId: workflowAccountId, name: "计划所选账号_陈白狐_国风苦情" },
+   { accountId: workflowAccountId, name: "计划所选账号_陈白狐_国风苦情" + "_B" }]);
 
   const studio = { repo, mode: "production", get: (table, id) => repo.get(table, id),
     locate: id => ({ file: repo.get("assets", id).file }) };
@@ -233,7 +236,13 @@ test("a plan creates and reuses its directory and a publication and late certifi
   const work = repo.save("works", { id: workId, artistId, title: "等灯", lyrics: "歌词一\n歌词二", assets: { audio_A: audio.id, audio_B: alternate.id, cover: cover.id } });
   const archived = archiveWorkDownloads(studio, workId, run.downloadFolders);
   assert.equal(archived.length, 6);
-  assert.ok(archived.every(file => file.startsWith(folder + path.sep)));
+  assert.equal(filesystem.fs.existsSync(folder), true);
+  assert.deepEqual(contentsIn(folder, ".mp3"), ["a recording"]);
+  assert.deepEqual(contentsIn(alternateFolder, ".mp3"), ["another recording"]);
+  for (const directory of [folder, alternateFolder]) {
+    assert.deepEqual(contentsIn(directory, ".png"), ["a cover"]);
+    assert.deepEqual(contentsIn(directory, ".txt"), ["\uFEFF歌词一\r\n歌词二"]);
+  }
   assert.deepEqual(archiveWorkDownloads(studio, workId, run.downloadFolders), archived);
 
   const certificate = asset(randomUUID(), "pdf", "%PDF- fixture");
@@ -241,9 +250,11 @@ test("a plan creates and reuses its directory and a publication and late certifi
   const withCertificate = archiveImportedCertificate(studio, workId);
   const pdf = path.join(folder, "原创证书", "等灯.pdf");
   assert.ok(withCertificate.includes(pdf));
+  assert.ok(withCertificate.includes(path.join(alternateFolder, path.relative(folder, pdf))));
   assert.equal(filesystem.entries.get(pdf).bytes.toString(), "%PDF- fixture");
   archivePublicationDownloads(studio, [{ workId, accountId }]);
-  assert.equal(filesystem.copies.filter(file => file.startsWith(folder + path.sep)).length, 6);
+  assert.equal(filesystem.copies.filter(file => file.startsWith(folder + path.sep)).length, 3);
+  assert.equal(filesystem.copies.filter(file => file.startsWith(alternateFolder + path.sep)).length, 3);
 
   setDownloadDirectory(repo, { expectedRevision: 2, root: nextRoot });
   filesystem.entries.delete(originalRoot);
@@ -252,7 +263,8 @@ test("a plan creates and reuses its directory and a publication and late certifi
   assert.equal(filesystem.fs.existsSync(path.join(newFolder, "原创证书", "等灯.pdf")), true);
   const resumed = archiveWorkDownloads(studio, workId, run.downloadFolders);
   assert.equal(resumed.length, 8);
-  assert.ok(resumed.every(file => file.startsWith(newFolder + path.sep)));
+  for (const directory of [newFolder, newFolder + "_B"])
+    assert.equal(resumed.filter(file => file.startsWith(directory + path.sep)).length, 4);
   assert.equal(filesystem.entries.get(audio.file).bytes.toString(), "a recording");
 });
 
@@ -390,7 +402,7 @@ test("Migu plan downloads split the recording versions under their own account t
   assert.equal(publicationDirectoryPart("NUL.txt"), "_NUL.txt");
 });
 
-test("same-title recordings keep title-only files and their own companions in separate folders", t => {
+test("same-title recordings share a directory with matching suffixes on all companions", t => {
   const { preparePlanDownloads, archiveWorkDownloads } = module.exports;
   const { plan, repo, root, studio, configure, asset } = graphArchiveFixture(t);
   configure();
@@ -399,15 +411,16 @@ test("same-title recordings keep title-only files and their own companions in se
       cover: asset("png", "cover A").id, cover_B: asset("png", "cover B").id } });
   const folders = preparePlanDownloads(repo, plan);
   const directory = path.join(root, folders[0].name);
-  const second = path.join(directory, "信纸_写了一半 (2)");
   const firstExport = archiveWorkDownloads(studio, work.id, folders);
-  assert.deepEqual(firstExport.map(file => path.relative(directory, file)).sort(), [
-    ...["wav", "png", "txt"].map(ext => "信纸_写了一半." + ext),
-    ...["wav", "png", "txt"].map(ext => path.join(path.basename(second), "信纸_写了一半." + ext)),
-  ].sort());
-  assert.deepEqual(contentsIn(directory, ".png"), ["cover A"]);
-  assert.deepEqual(contentsIn(second, ".wav"), ["recording B"]);
-  assert.deepEqual(contentsIn(second, ".png"), ["cover B"]);
+  const expected = ["wav", "png", "txt"].flatMap(ext => [work.title + "." + ext, work.title + " (2)." + ext]);
+  assert.deepEqual(firstExport.map(file => path.relative(directory, file)).sort(), expected.sort());
+  for (const version of ["A", "B"]) {
+    const stem = version === "A" ? work.title : work.title + " (2)";
+    const read = ext => filesystem.entries.get(path.join(directory, stem + "." + ext)).bytes.toString();
+    assert.equal(read("wav"), "recording " + version);
+    assert.equal(read("png"), "cover " + version);
+    assert.equal(read("txt"), "\uFEFF歌词");
+  }
   assert.deepEqual(archiveWorkDownloads(studio, work.id, folders, true), firstExport);
 });
 
@@ -419,6 +432,7 @@ test("an existing archive keeps its recorded paths when verified or given a late
   const work = repo.save("works", { id: randomUUID(), artistId: plan.artistId, title: plan.title, assets: { audio_A: audio.id } });
   const folders = preparePlanDownloads(repo, plan);
   const directory = path.join(root, folders[0].name);
+  filesystem.directory(directory);
   const oldPath = path.join(directory, `${work.title}_A_${audio.sha256.slice(0, 12)}.wav`);
   filesystem.write(oldPath, "previous recording");
   repo.save("settings", { id: "download-archive:work:" + work.id, value: { folders, fingerprint: "old", files: [oldPath] } });
@@ -444,6 +458,8 @@ test("restoring a missing legacy B download uses the B song's title for the reco
   const [a, b] = folders.map(folder => path.join(root, folder.name));
   const oldA = path.join(a, `${work.title}_A_${audioA.sha256.slice(0, 12)}.wav`);
   const oldB = path.join(b, `${work.title}_B_${audioB.sha256.slice(0, 12)}.wav`);
+  filesystem.directory(a);
+  assert.equal(filesystem.fs.existsSync(b), false);
   filesystem.write(oldA, "first recording");
   repo.save("settings", { id: "download-archive:work:" + work.id, value: { folders, fingerprint: "old", files: [oldA, oldB] } });
 
@@ -470,7 +486,7 @@ test("same-title certificate archives are kept separately even before recordings
   const first = archive("first certificate");
   const second = archive("second certificate");
   assert.equal(first, path.join(account, "原创证书", "等灯.pdf"));
-  assert.equal(second, path.join(account, "等灯 (2)", "原创证书", "等灯.pdf"));
+  assert.equal(second, path.join(account, "原创证书", "等灯 (2).pdf"));
   assert.equal(filesystem.entries.get(first).bytes.toString(), "first certificate");
   assert.equal(filesystem.entries.get(second).bytes.toString(), "second certificate");
 });

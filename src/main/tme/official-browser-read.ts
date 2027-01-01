@@ -1,3 +1,4 @@
+import {captureTmePageFailure} from './page-failure';
 import type {Page, Response} from 'playwright-core';
 import {readOfficialProfileIdentity} from './browser-identity';
 import {tmeAiSubjectHash} from '../../shared/tme-ai-prepare';
@@ -72,6 +73,9 @@ export async function readFreshOfficialAccount(page:Page,options:{expectedSubjec
   if(identity.artistName!==artist||options.expectedSubjectHash!==undefined&&tmeAiSubjectHash(identity)!==options.expectedSubjectHash)throw Error('ACCOUNT_CHANGED');
   await assertPrimary(page,primaryUrl,artist);
   return identity;
+ }catch(error){
+  await captureTmePageFailure(temporary,'account-profile',error);
+  throw error;
  }finally{await temporary.close();}
 }
 
@@ -175,6 +179,9 @@ export async function readOfficialPendingSongs(page:Page,options:{expectedSubjec
   // Same visible artist can represent another account; re-read the full binding at completion.
   const finalProfile=await readLoadedProfile(temporary);if(tmeAiSubjectHash(finalProfile)!==subject)throw Error('ACCOUNT_CHANGED');await assertPrimary(page,primaryUrl,artist);
   return{rows,observedAt:rows.at(-1)?.observedAt??new Date().toISOString(),url:pendingUrl,coverage:{source:'official-pending-song-reference',pagesRead,rowCount:rows.length,complete,reasons}};
+ }catch(error){
+  await captureTmePageFailure(temporary,'pending-songs',error);
+  throw error;
  }finally{await temporary.close();}
 }
 
@@ -248,6 +255,9 @@ export async function readOfficialAlbumDirectory(page:Page,options:{expectedSubj
   const finalProfile=await readLoadedProfile(temporary);if(tmeAiSubjectHash(finalProfile)!==subject)throw Error('ACCOUNT_CHANGED');await assertPrimary(page,primaryUrl,artist);
   const coverage:OfficialSourceCoverage={source:'official-album-directory',pagesRead:sourceCoverage.reduce((n,s)=>n+s.pagesRead,0),rowCount:rows.length,complete:sourceCoverage.every(s=>s.complete),reasons:[...new Set(sourceCoverage.flatMap(s=>s.reasons))]};
   return{rows,observedAt:new Date().toISOString(),url:`${origin}/#/user/manage/albumlist`,coverage,sourceCoverage};
+ }catch(error){
+  await captureTmePageFailure(temporary,'album-directory',error);
+  throw error;
  }finally{await temporary.close();}
 }
 
@@ -279,6 +289,9 @@ export async function readOfficialReleasedSong(page:Page,expected:{id:string;nam
   if(visibleMatches!==1||contradictory||!(await temporary.locator('body').innerText()).split('\n').some(line=>line.trim()===expected.albumName)||await liveArtist(temporary)!==artist)throw Error('BROWSER_RELEASED_ROW_UNVERIFIED');
   await assertPrimary(page,primaryUrl,artist);
   const observedAt=new Date().toISOString();return{row:{id:expected.id,name:expected.name,albumId:expected.albumId,albumName:expected.albumName,artistName:expected.artistName,status:'published',officialStatusText:'审核通过',platformStatusText:record.platformPublishStatusStr.replace(/<br\s*\/?>/gi,'；'),officialPublishedAtText:String(record.publishTimeStr??''),observedAt},url};
+ }catch(error){
+  await captureTmePageFailure(temporary,'released-song',error);
+  throw error;
  }finally{await temporary.close()}
 }
 

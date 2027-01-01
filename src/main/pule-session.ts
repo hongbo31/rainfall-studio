@@ -169,7 +169,7 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
     element.click();
     return true;
   }, allowAriaHidden).catch(() => false);
-  const protectedContent = /(?:用户协议|隐私政策|服务条款|授权|同意|确认支付|立即支付|购买|续费|开通会员|生成歌曲|提交生成|发布歌曲|删除作品|永久删除|退出登录|下载\s*WAV|下载文件|sign\s*in|log\s*in|terms|privacy|payment|purchase|subscribe|publish|delete)/iu;
+  const protectedContent = /(?:用户协议|隐私政策|服务条款|授权|同意|确认支付|立即支付|购买|续费|开通会员|生成歌曲|提交生成|发布歌曲|删除作品|永久删除|退出登录|下载\s*WAV|下载文件|音频处理失败|重试|sign\s*in|log\s*in|terms|privacy|payment|purchase|subscribe|publish|delete)/iu;
   const knownPopup = (dialog: Locator) => dialog.filter({
     has: page.getByText(/(?:HappyWan 上线|谱乐\s*AI\s*上线\s*Nano Banana 3|你真的要离开吗|登录领取积分|新用户登录即送积分|氛围 MV 大升级)/u),
   });
@@ -178,10 +178,21 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
     .filter({ has: page.getByText(/^(?:圣诞邀请函|圣诞音乐盲盒)$/u, { exact: true }) })
     .filter({ has: page.getByText(/^(?:看看怎么玩|活动规则)$/u) })
     .filter({ has: page.getByText("去创作", { exact: true }) });
+  // On /create the invitation label shares its element with the event dates.
+  const createInvite = (dialog: Locator) => dialog
+    .and(page.locator('[role="dialog"]'))
+    .filter({ has: page.locator("header").filter({ hasText: /^圣诞邀请函/u })
+      .filter({ has: page.locator("h2").and(page.getByText("写首歌，拆个盲盒", { exact: true })) }) })
+    .filter({ has: page.getByText("看看怎么玩", { exact: true }) })
+    .filter({ has: page.getByText("继续创作", { exact: true }) })
+    .filter({ hasNotText: protectedContent })
+    .filter({ hasNotText: /(?:登录|签约|支付|充值|下载|提交|发布)/u })
+    .filter({ hasNot: page.locator('input, textarea, select, [contenteditable="true"], [role="checkbox"]') });
   const isActivityCarousel = (dialog: Locator) => dialog.evaluateAll(elements =>
     elements.some(element => element.matches('section[aria-label="创作指南与活动"]')));
   const isKnownPopup = async (dialog: Locator) =>
     await isActivityCarousel(dialog) || await knownPopup(dialog).count() > 0 || await holidayPopup(dialog).count() > 0 ||
+    await createInvite(dialog).count() > 0 ||
     await dialog.locator('img[alt="新用户登录即送积分"]').count() > 0;
   type PopupKind = "sign_in" | "leave_prompt" | "announcement" | "generic";
   type PopupVisibility = "visible" | "display_none" | "visibility_hidden" | "transparent" | "zero_size" | "inert";
@@ -440,6 +451,12 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
         throw Error("PULE_POPUP_PAGE_ACTIVATION_FAILED", { cause: error });
       }
       await guard();
+      // A retry can turn into a WAV download while we are activating the page.
+      // Revalidate the current layer before touching its persistent close control.
+      if (!selected.knownPopup && selected.popupKind === "generic" && !await passivePopup(popup)) {
+        await closeHandle.dispose();
+        continue scan;
+      }
       const pointerTarget = await preparePointerClose(closeHandle, selected.knownPopup);
       if (!pointerTarget) {
         interaction = "dom_click";

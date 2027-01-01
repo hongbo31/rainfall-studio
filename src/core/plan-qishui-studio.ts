@@ -13,7 +13,9 @@ import type { Studio } from "./studio";
 import { QishuiStudioPlanSnapshotSchema, type PlanCenterItem, type PlanCenterPlan, type PlanCenterRun, type PlanCenterStageAttempt } from "../shared/plan-center";
 import { defaultWorkflowQishuiAiInputs, defaultWorkflowQishuiInputs, qishuiDefaultReleaseLink, resolveQishuiAiSongInputs,
   workflowOutputText, workflowQishuiInputsComplete, type WorkflowQishuiInputs } from "../shared/plan-workflow-fields";
-import { isQishuiStudioWorkflow, qishuiStudioNode, qishuiStudioUsesLyrics } from "../shared/plan-workflow-graph";
+import { isQishuiStudioWorkflow, qishuiStudioNode, qishuiStudioUsesLyrics, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
+import { publicationRunKey, type PublicationTaskRun } from "../shared/publication-tasks";
+import { qishuiClassicRenameResume, QishuiStudioCheckpointSchema } from "../shared/qishui";
 import { qishuiReleaseSources } from "../shared/platform-directory";
 import { QishuiAiConversationUrlSchema, QishuiProjectUrlSchema, QishuiAiExportProgressSchema, qishuiAiOriginalReleaseRetry, qishuiAiExportResume, qishuiInstrumentalStyleSuffix, qishuiPromptLimit, qishuiStudioProgressPrefix, qishuiStudioSchemas, qishuiStudioStepLabels, qishuiStudioWarningMessage, resolveQishuiPlanStyle, type QishuiStudioInput, type QishuiStudioRun, type QishuiStudioSettings } from "../shared/qishui";
 
@@ -41,10 +43,10 @@ export function freezeQishuiStudioPlan(repo: Repository, plan: PlanCenterPlan): 
     settings = { accountId: generator.id, promptTemplateId: template.promptTemplateId, lyricStyleId: template.lyricStyleId,
       songType: template.instrumental ? "instrumental" : "vocal", region: "global", artistLink: "none", voice: template.gender };
     styleName = template.name;
-  } else if (target.platform === "fanqie") {
+  } else if (target.platform === "fanqie" || target.platform === "netease") {
     const account = repo.maybe("accounts", target.accountId);
     const artist = repo.maybe("accountLocalArtists", target.artistId);
-    if (!account || account.deleted || !accountSupportsTarget(account.provider, "fanqie") ||
+    if (!account || account.deleted || !accountSupportsTarget(account.provider, target.platform) ||
       !artist || artist.accountId !== account.id) throw Error("QISHUI_PUBLICATION_ARTIST_REQUIRED");
     const songType = artistSongType(artist.defaults) === "instrumental" ? "instrumental" : "vocal";
     const voice = artist.defaults?.voice === "male" || artist.defaults?.voice === "female"
@@ -221,6 +223,66 @@ function dispatchable(run: PlanCenterRun) {
     !run.stopRequested && run.snapshot.authorization.music && run.snapshot.music.consent;
 }
 
+const renameFailure = "QISHUI_EXPORT_RENAME_UNVERIFIED";
+const renameClaimed = "QISHUI_CLASSIC_RENAME_CLAIMED";
+
+function settledRenameOwner(store: CenterStore, run: PlanCenterRun) {
+  const taskId = run.requestId.split(":")[1];
+  if (run.source !== "publication_task" || !taskId || run.requestId !== `publication:${taskId}:${run.planId}`) return false;
+  const owner = store.repo.maybe("settings", publicationRunKey + taskId)?.value as PublicationTaskRun | undefined;
+  return !!owner && ["partial", "failed"].includes(owner.state) &&
+    !!owner.linked?.some(link => link.id === run.id && link.planId === run.planId && link.owned) &&
+    !!owner.planFailures?.some(failure => failure.planId === run.planId && failure.reason === renameFailure);
+}
+
+export function canStopClassicRename(store: CenterStore, run: PlanCenterRun) {
+  return (live.has(run.state) || run.state === "blocked") && settledRenameOwner(store, run) &&
+    store.all("stage", { field: "runId", values: [run.id] })
+      .some(attempt => attempt.stage === "music_submit" && attempt.result?.classicRenameOnly === true);
+}
+
+// Old classic checkpoints say only "exporting". An A checkpoint alone is not
+// proof we stopped before the export click. Require the original editor trace.
+export function canResumeClassicRename(store: CenterStore, run: PlanCenterRun, item: PlanCenterItem,
+  attempt: PlanCenterStageAttempt, queued = false): boolean {
+  if (attempt.stage !== "music_submit" || attempt.result?.step !== "exporting-first" || !attempt.externalTaskId ||
+      attempt.evidenceId || attempt.observations?.length || attempt.supersededByRunId || attempt.result.exportProgress ||
+      attempt.result.releaseUrl || attempt.result.projectUrl || attempt.result.conversationUrl || attempt.result.exportIssue ||
+      run.stopRequested || run.snapshot.authorization.publish || !run.snapshot.authorization.music || !run.snapshot.music.consent ||
+      !studioRun(run) || workflowPublicationPlatforms(run.snapshot.workflow?.graph).length ||
+      run.id !== attempt.runId || item.id !== attempt.itemId || item.runId !== run.id || item.planId !== run.planId ||
+      item.workId || item.versions.length || item.materials || item.ordinal !== 1) return false;
+  if (queued ? !dispatchable(run) || attempt.state !== "dispatching" || attempt.reason !== qishuiClassicRenameResume
+    : run.state !== "failed" || run.reason !== renameFailure || attempt.state !== "unknown" || attempt.reason !== renameFailure ||
+      item.state !== "unknown" || item.reason !== renameFailure || attempt.result.classicRenameOnly) return false;
+  const workflow = run.snapshot.workflow!, settings = workflow.qishuiStudioSnapshot, selection = workflow.qishuiStudio;
+  if (!settings || settings.accountId !== workflow.accountId || selection?.writingMode !== "classic" ||
+      selection.publication?.platform !== "fanqie" || selection.styleFields?.length && !item.qishuiStyleReference ||
+      !attempt.stepLogs?.some(log => log.target === renameFailure && log.outcome === "failed") ||
+      attempt.stepLogs.some(log => /^(?:export-|exporting-second|editor-split|confirm-export|archiving-)/u.test(log.target ?? ""))) return false;
+  if (run.source === "publication_task" && !settledRenameOwner(store, run)) return false;
+  const ownerScope = { field: "runId" as const, values: [run.id] };
+  if (store.all("item", ownerScope).some(row => row.id !== item.id && row.state !== "stopped") ||
+      store.all("publish", ownerScope).length || store.activeRunsForPlan(run.planId).some(row => row.id !== run.id)) return false;
+  const submits = store.all("stage", ownerScope).filter(row => row.stage === "music_submit");
+  if (submits.length !== 1 || submits[0].id !== attempt.id) return false;
+  const key = `qishui-studio-run:${workflow.accountId}:${attempt.externalTaskId}`;
+  const checkpoint = QishuiStudioCheckpointSchema.safeParse(store.repo.maybe("settings", key)?.value).data;
+  if (!checkpoint || checkpoint.accountId !== workflow.accountId || checkpoint.requestId !== attempt.externalTaskId ||
+      checkpoint.phase !== "exporting" || checkpoint.exportVariant !== "A" || checkpoint.exportScreenshotId ||
+      checkpoint.exportScreenshotReason || checkpoint.aiExport || checkpoint.conversationUrl || checkpoint.manualProject ||
+      checkpoint.projectUrl || checkpoint.releaseUrl || !checkpoint.candidateId ||
+      !checkpoint.title?.trim() || !checkpoint.alternateTitle?.trim() || checkpoint.title.trim() === checkpoint.alternateTitle.trim() ||
+      checkpoint.promptTemplateId !== settings.promptTemplateId ||
+      checkpoint.publication.platform !== "fanqie" || checkpoint.publication.accountId !== selection.publication.accountId ||
+      checkpoint.publication.artistId !== selection.publication.artistId) return false;
+  try {
+    const original = planInput(run.snapshot, attempt.externalTaskId, item, item.qishuiStyleReference?.content);
+    return !!original.titleA && !!original.titleB && original.titleA.trim() !== original.titleB.trim() &&
+      original.titleA === attempt.result.title && original.titleB === attempt.result.alternateTitle;
+  } catch { return false; }
+}
+
 function listJobs(studio: Studio, store: CenterStore) {
   const service = studio.planCenterService();
   return store.activeRunsInInsertionOrder().flatMap(run => {
@@ -235,6 +297,13 @@ function listJobs(studio: Studio, store: CenterStore) {
         service.claim({ runId: run.id, itemId: item.id, stage: "music_submit" })) as PlanCenterStageAttempt | undefined;
       if (!attempt?.id || !tracked(attempt.state, attempt.reason) ||
         attempt.state === "unknown" && !attempt.externalTaskId) return [];
+      const classicRenameOnly = attempt.result?.classicRenameOnly === true;
+      const resumeClassicRename = classicRenameOnly && attempt.reason === qishuiClassicRenameResume;
+      if (classicRenameOnly && (!attempt.externalTaskId || attempt.reason === renameClaimed)) return [];
+      if (resumeClassicRename && !canResumeClassicRename(store, run, item, attempt, true)) {
+        service.record({ attemptId: attempt.id, status: "unknown", reason: "QISHUI_EXPORT_RECEIPT_UNKNOWN" });
+        return [];
+      }
       // A request ID is persisted before Main can click Generate. Restart and polling reuse it.
       const requestId = attempt.externalTaskId ?? randomUUID();
       let input: QishuiStudioInput;
@@ -243,7 +312,7 @@ function listJobs(studio: Studio, store: CenterStore) {
       } catch (error) {
         const reason = error instanceof Error && /^(QISHUI_STYLE_REFERENCE_(REQUIRED|TOO_LONG)|LYRIC_STYLE_(NOT_FOUND|PROMPT_TOO_LONG))$/.test(error.message)
           ? error.message : "QISHUI_STUDIO_PLAN_INPUT_INVALID";
-        service.record({ attemptId: attempt.id, status: "failed", reason });
+        service.record({ attemptId: attempt.id, status: classicRenameOnly ? "unknown" : "failed", reason });
         return [];
       }
       if (!attempt.externalTaskId) service.record({ attemptId: attempt.id, externalTaskId: requestId, status: "waiting" });
@@ -266,7 +335,12 @@ function listJobs(studio: Studio, store: CenterStore) {
           if (saved?.state === "completed" || saved?.state === "candidate_ready") resume = saved;
         } catch { /* Main handles an invalid checkpoint in this job's own execution. */ }
       }
+      // Consume the user's one-shot permission before handing the job to Main.
+      // A crash after this point may only poll the same external request.
+      if (resumeClassicRename) store.put("stage", { ...attempt, reason: renameClaimed, updatedAt: studio.now().toISOString() });
       return [{ runId: run.id, attemptId: attempt.id, input, settings, releaseSource, releaseLyrics, resume,
+        ...(classicRenameOnly ? { classicRenameOnly: true as const } : {}),
+        ...(resumeClassicRename ? { resumeClassicRename: true as const } : {}),
         ...(attempt.reason === qishuiAiOriginalReleaseRetry ? { retryOriginalRelease: true as const } : {}),
         ...(attempt.reason === qishuiAiExportResume ? { resumeOriginalExport: true as const } : {}),
         ...(prompt?.name ? { promptEngine: prompt.name } : {}) }];
@@ -303,7 +377,14 @@ export function planQishuiStudioAction(studio: Studio, action: string, raw: unkn
 }
 
 function recordStatus(studio: Studio, store: CenterStore, run: PlanCenterRun, attempt: PlanCenterStageAttempt, status: QishuiStudioRun) {
-  const state = status.state === "completed" ? "succeeded" : status.state === "unknown" ? "unknown"
+  const renameOnly = attempt.result?.classicRenameOnly === true;
+  if (renameOnly && status.reason === qishuiClassicRenameResume) {
+    // A busy account has not reached any editor action. Preserve the original
+    // request and evidence while the same live worker waits for its turn.
+    if (attempt.reason !== renameClaimed || status.state !== "running" || status.step !== "waiting-account") return null;
+    return store.put("stage", { ...attempt, reason: qishuiClassicRenameResume, updatedAt: studio.now().toISOString() });
+  }
+  const state = status.state === "completed" ? "succeeded" : status.state === "unknown" || renameOnly && ["failed", "stopped"].includes(status.state) ? "unknown"
     : status.state === "failed" || status.state === "stopped" ? "failed" : "waiting";
   const warning = status.warnings?.length ? qishuiStudioWarningMessage(status.warnings) : undefined;
   const conversationUrl = status.conversationUrl ?? QishuiAiConversationUrlSchema.safeParse(attempt.result?.conversationUrl).data;

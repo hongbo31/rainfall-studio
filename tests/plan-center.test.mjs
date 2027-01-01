@@ -56,17 +56,29 @@ test('plan dashboard serves bounded searchable pages and clamps the requested pa
   assert.equal(clamped.page, 2);
   assert.equal(clamped.rows.length, 13);
 });
-test('an independent scheduled occurrence can start while a task owns another run of the same plan', t => {
+test('a due schedule waits for the publication task to release the plan and then starts once', t => {
   const x = setup(t), plan = x.save({ outputs: { lyrics: true, music: true, cover: false } });
   const { summaryHash } = x.service.preview({ id: plan.id });
   const taskRun = x.service.runForPublication({ id: plan.id, expectedRevision: plan.revision, summaryHash, requestId: randomUUID() }, true);
   x.now('2026-10-18T01:00:01Z');
   x.service.tick();
+  const busy = x.service.list();
+  assert.deepEqual(busy.runs, [taskRun]);
+  assert.equal(busy.occurrences.length, 0);
+  assert.throws(() => trigger(x, plan), error =>
+    error.message === 'ACTIVE_RUN' && error.activeRunId === taskRun.id);
+
+  const stopped = x.service.stop({ runId: taskRun.id });
+  assert.equal(stopped.state, 'stopped');
+  x.service.tick();
+  x.service.tick();
   const rows = x.service.list();
+  assert.equal(rows.runs.length, 2);
+  assert.equal(rows.occurrences.length, 1);
   const scheduled = rows.runs.find(run => run.source === 'scheduled');
   assert.equal(scheduled?.planId, plan.id);
   assert.equal(rows.occurrences[0]?.runId, scheduled.id);
-  assert.deepEqual(rows.runs.find(run => run.id === taskRun.id), taskRun);
+  assert.deepEqual(rows.runs.find(run => run.id === taskRun.id), stopped);
 });
 test('checking and recording a stage do not load rows from other plan runs', t => {
   const x = setup(t, { capabilities: full });
@@ -234,13 +246,28 @@ test('stopped run refuses new stages but receives in-flight result; versions rem
   assert.equal(x.service.list().stageAttempts[0].state,'succeeded');assert.equal(x.service.list().runs[0].state,'stopped');
   assert.equal(x.service.list().items.length,2);
 });
-test('restart makes dispatching unknown and requires evidenced reconciliation before retry',t=>{
+test('restart keeps an unknown dispatch locked after a missing lookup until a failure receipt arrives', t => {
   const x=setup(t,{capabilities:full}),p=x.save(),r=trigger(x,p),i=x.service.list().items[0];
   const a=x.service.claim({runId:r.id,itemId:i.id,stage:'dot'});
   const restarted=new w.PlanCenterService(x.repo,x.opts);assert.equal(restarted.list().stageAttempts[0].state,'unknown');
   assert.throws(()=>restarted.retry({attemptId:a.id}),/RECONCILE_REQUIRED/);
-  restarted.reconcile({attemptId:a.id,status:'not_found',evidenceId:'trusted-query'});
-  assert.equal(restarted.retry({attemptId:a.id}).ordinal,2);
+  const missing = restarted.reconcile({ attemptId: a.id, status: 'not_found', evidenceId: 'trusted-query' });
+  assert.equal(missing.state, 'unknown');
+  assert.throws(() => restarted.retry({ attemptId: a.id }), /RECONCILE_REQUIRED/);
+  assert.equal(restarted.list().stageAttempts.length, 1);
+
+  const recovered = new w.PlanCenterService(x.repo, x.opts);
+  assert.throws(() => recovered.retry({ attemptId: a.id }), /RECONCILE_REQUIRED/);
+  const failed = recovered.reconcile({ attemptId: a.id, status: 'failed', source: 'provider', evidenceId: 'failed-receipt' });
+  assert.equal(failed.state, 'failed');
+  assert.deepEqual(failed.observations.map(row => [row.status, row.evidenceId]), [
+    ['not_found', 'trusted-query'], ['failed', 'failed-receipt'],
+  ]);
+  const retry = recovered.retry({ attemptId: a.id });
+  assert.equal(retry.ordinal, 2);
+  assert.equal(retry.itemId, i.id);
+  assert.throws(() => recovered.retry({ attemptId: a.id }), /ATTEMPT_IN_PROGRESS/);
+  assert.equal(recovered.list().stageAttempts.length, 2);
 });
 test('stage success is immutable and exact dot identity protects item material',t=>{
   const x=setup(t,{capabilities:full}),p=x.save(),r=trigger(x,p),i=x.service.list().items[0],a=x.service.claim({runId:r.id,itemId:i.id,stage:'dot'});

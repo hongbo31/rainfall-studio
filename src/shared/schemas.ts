@@ -2,7 +2,7 @@ import {AccountIdentityPublicActions} from './account-identity';
 import {MaterialMethods} from './material-methods';
 import {GenerationConfigSchemas} from './generation-config';
 import { z } from "zod";
-import { artistMusicTypeSchema, artistNameLimit, artistProfileSchema, artistSongAttributeSchema, secondSingerSchema } from "./local-artist";
+import { artistMusicTypeSchema, artistNameLimit, artistProfileSchema, neteaseArtistProfileSchema, artistSongAttributeSchema, secondSingerSchema } from "./local-artist";
 import { fanqieOriginalSingerSchema, fanqieOriginalWorkIdSchema } from "./fanqie-downloads";
 import { FanqieArtistCreationSchema } from "./fanqie-artist";
 import { AccountWorkWindowSchema, PlatformAccountIdSchema, PlatformAccountSaveSchema } from "./platform-accounts";
@@ -10,6 +10,8 @@ import { QishuiReleaseSchema,QishuiFillSchema,QishuiJobSchema,QishuiAuthorizatio
 import {DirectoryTaskSchemas} from './directory-tasks';
 import { DownloadArchiveSchemas } from './download-archive';
 import { miguSchemas } from './migu';
+import { neteaseCredentials } from "./netease-login";
+import { neteaseAlbumSchemas, neteaseTemplateSchema } from "./netease-album";
 import { automationBrowserUpdateSchema, automationFailureHistoryRequestSchema } from './automation-browser';
 import { platformImageSchemas } from './platform-image';
 import {PlanCenterListPreferencesPatchSchema,PlanCenterPrepareCoverWorkSchema} from './plan-center';
@@ -47,6 +49,7 @@ export const defaultsSchema = z
     coverResolution: coverResolutionSchema.optional(),
     generateCover: z.boolean().optional(),
     coverAssetId: id.optional(),
+    neteaseAlbum: neteaseTemplateSchema.optional(),
     instruments: z.string().max(1000).optional(),
     seriesStory: z.string().max(4000).optional(),
     language: z.string().max(100),
@@ -109,6 +112,10 @@ export const methodSchemas: Record<string, z.ZodType> = {
   ...DirectoryTaskSchemas,
   ...DownloadArchiveSchemas,
   ...miguSchemas,
+  ...neteaseAlbumSchemas,
+  "netease.credentials.status": PlatformAccountIdSchema,
+  "netease.credentials.save": neteaseCredentials,
+  "netease.credentials.clear": PlatformAccountIdSchema,
   ...qishuiStudioSchemas,
   ...platformImageSchemas,
   ...SimplePublishingSchemas,
@@ -180,7 +187,7 @@ export const methodSchemas: Record<string, z.ZodType> = {
   'automation.browser.configure':automationBrowserUpdateSchema,
   'automation.screenshot.list':z.strictObject({runId:z.uuid().optional()}),
   'automation.screenshot.history':automationFailureHistoryRequestSchema,
-  'automation.screenshot.open':z.strictObject({id}),
+  'automation.screenshot.open':z.strictObject({id,artifact:z.literal('html').optional()}),
   "artist.save": z.object({
     id: id.optional(),
     name: z.string().trim().min(1).max(artistNameLimit).optional(),
@@ -203,11 +210,13 @@ export const methodSchemas: Record<string, z.ZodType> = {
     originalWorkId: fanqieOriginalWorkIdSchema.nullish(),
     isAiWork: z.boolean().optional(),
     hasCopyrightProof: z.boolean().optional(),
-    profile: artistProfileSchema,
+    profile: neteaseArtistProfileSchema,
     secondSinger: secondSingerSchema.nullable().optional(),
     promptTemplateId: id.nullable(),
     lyricStyleId: lyricStyleIdSchema.nullish(),
-  }),
+  }).refine(input => input.defaults.neteaseAlbum
+    ? !!input.accountId
+    : artistProfileSchema.safeParse(input.profile).success, { path: ["profile"] }),
   ...lyricStyleSchemas,
   "publicationCover.uploadChunk": PublicationCoverUploadChunkSchema,
   "accountLocalArtist.assign": z.strictObject({ id, expected: z.number().int().positive(), accountId: id }),

@@ -62,9 +62,14 @@ test("人声稿完成一次优化评分后进入命名，结果保留完整歌�
   let run = f.core.answer(requested.requestId, JSON.stringify(draft()), first.turnId);
   assert.equal(run.phase, "review");
   const review = f.core.next(run.requestId);
-  assert.ok(review.prompt.includes("[歌词]\n" + rawLyrics));
+  assert.ok(review.prompt.includes("歌词：\n" + rawLyrics));
   const finalLyrics = rawLyrics + "窗外雪深∧ …\n";
   run = f.core.answer(run.requestId, JSON.stringify({ analysis: "补足尾段", lyrics: finalLyrics, score: 65 }), review.turnId);
+  assert.equal(run.phase, "rewrite");
+  const rewrite = f.core.next(run.requestId);
+  assert.ok(rewrite.prompt.includes(rawLyrics));
+  assert.equal(rewrite.prompt.includes(finalLyrics), false);
+  run = f.core.answer(run.requestId, finalLyrics, rewrite.turnId);
   assert.equal(run.phase, "title");
   const titleTurn = f.core.next(run.requestId);
   assert.ok(titleTurn.prompt.includes(finalLyrics));
@@ -88,40 +93,30 @@ test("评分格式不合规时留在评审，取得有效结果才生成歌名",
   assert.equal(run.phase, "title");
   run = send(f.core, run, { title: "青石", alternateTitle: "远村" });
   assert.equal(run.score, 75);
-  assert.equal(run.result.lyrics, "有效原文~\n");
+  assert.equal(run.result.lyrics, rawLyrics);
   assert.deepEqual(run.reviews.map(x => x.score), [75]);
 });
 
-test("豆包按本首资料评审，兼容返回旧匹配标记的优化稿", t => {
-  const template = "参照一首真实歌曲，写节庆国风。";
-  const f = setup(t, template);
-  new LyricReferenceHistory(f.repo).accept(f.promptTemplateId, randomUUID(), ["历史旧蓝本"]);
-  const theme = "团圆贺岁";
-  let run = send(f.core, f.start(), draft({ referenceTitles: ["当前蓝本"], referenceTheme: theme }));
+test("评分只用于诊断，达标保留本轮原稿、忽略夹带改稿和风格判定", t => {
+  const f = setup(t);
+  const run = send(f.core, f.start(), draft());
   const review = f.core.next(run.requestId);
-  for (const text of [template, "当前蓝本", theme, rawLyrics]) assert.ok(review.prompt.includes(text), text);
-  assert.doesNotMatch(review.prompt, /历史旧蓝本|styleMatches|themeMatches/u);
-  const revised = "[Outro]\n灯火照着另一条路\n";
-  run = f.core.answer(run.requestId, JSON.stringify({ analysis: "换了题材", lyrics: revised, score: 100,
-    styleMatches: "未知", themeMatches: false }), review.turnId);
-  assert.equal(run.phase, "title");
-  assert.deepEqual(run.reviews, [{ round: 1, score: 100, analysis: "换了题材", lyrics: revised }]);
-  run = send(f.core, run, { title: "另一条路", alternateTitle: "灯火未远" });
-  assert.equal(run.state, "completed");
-  assert.equal(run.result.lyrics, revised);
-  assert.equal(run.result.style, draft().style);
+  for (const item of [draft().style, rawLyrics, "意境契合度", "段落逻辑", "只做问题诊断打分"]) assert.ok(review.prompt.includes(item));
+  const passed = f.core.answer(run.requestId, JSON.stringify({ analysis: "通过", score: 100, lyrics: "评分中夹带的改稿",
+    styleMatches: false, themeMatches: false }), review.turnId);
+  assert.equal(passed.phase, "title");
+  assert.equal(passed.reviews[0].lyrics, rawLyrics);
+  const final = send(f.core, passed, { title: "山风", alternateTitle: "雨后" });
+  assert.equal(final.result.lyrics, rawLyrics);
 });
 
-test("旧配置里不同的评审轮数和目标分不会让新流程重复评分", t => {
+test("配置的目标分控制低分改写与提前命名", t => {
   const f = setup(t);
   for (const [maxRounds, targetScore, score] of [[4, 99, 94], [2, 60, 70]]) {
     let run = send(f.core, f.start({ reviewPolicy: "configured", maxRounds, targetScore }), draft());
-    const finalLyrics = "[Outro | 骨笛]\n终稿~\n";
-    run = send(f.core, run, { analysis: "补全尾声", lyrics: finalLyrics, score });
-    assert.equal(run.phase, "title");
-    assert.deepEqual(run.reviews.map(r => [r.round,r.score]), [[1, score]]);
-    run = send(f.core, run, { title: "东渡" + score, alternateTitle: "林间" + score });
-    assert.equal(run.result.lyrics, finalLyrics);
+    run = send(f.core, run, { analysis: "核查尾声", score });
+    assert.equal(run.phase, score >= targetScore ? "title" : "rewrite");
+    assert.deepEqual(run.reviews.map(r => [r.round, r.score]), [[1, score]]);
   }
 });
 
@@ -304,4 +299,66 @@ test("文本 API 和豆包共享近期蓝本，并兼容旧使用记录", t => {
   legacyReceipt(2, "旧版并发曲");
   assert.equal(shared.accept(f.promptTemplateId, randomUUID(), ["第三首"]), true);
   assert.deepEqual(exclusions(f.core.next(f.start().requestId).prompt, duplicateReferences), ["旧曲", "新曲", "旧版并发曲", "第三首"]);
+});
+
+test("网页分轮诊断、改写、命名始终使用最近一稿，达到上限后使用最后改稿", t => {
+  const f = setup(t);
+  const start = f.start({ promptText: "只用这段手动引擎", maxRounds: 2, targetScore: 95 });
+  function answer(phase, raw) {
+    const turn = f.core.next(start.requestId);
+    assert.equal(turn.phase, phase);
+    return { run: f.core.answer(start.requestId, raw, turn.turnId), prompt: turn.prompt };
+  }
+  const initial = answer("generate", "【风格描述】\n国风，木管\n【歌词】\n[主歌]\n第一稿\n\n[副歌]\n原副歌");
+  assert.ok(initial.prompt.includes("只用这段手动引擎"));
+  assert.ok(!initial.prompt.includes("根据灵感写歌"));
+  const { run: scored } = answer("review", "【需要优化内容】\n1. 首段不押韵\n[评分]：72");
+  assert.equal(scored.phase, "rewrite");
+  const revision = answer("rewrite", "[主歌]\n第二稿\n\n[副歌]\n第二版副歌");
+  for(const fragment of ["首段不押韵", "国风，木管", "第一稿", "半角方括号", "赛道专属禁词"]) assert.ok(revision.prompt.includes(fragment));
+  const latest = answer("review", "【需要优化内容】\n副歌略松\n[89]");
+  assert.ok(latest.prompt.includes("第二稿") && !latest.prompt.includes("第一稿"));
+  const finalLyrics = "[主歌]\n第三稿\n\n[副歌]\n最终副歌";
+  const capped = answer("rewrite", finalLyrics);
+  assert.ok(capped.prompt.includes("副歌略松") && capped.prompt.includes("第二稿") && !capped.prompt.includes("首段不押韵"));
+  assert.equal(capped.run.targetMet, false);
+  const named = answer("title", "晚风｜国风，山影｜木管");
+  assert.ok(named.prompt.includes(finalLyrics) && !named.prompt.includes("第二稿"));
+  assert.deepEqual(named.run.result, { title: "晚风｜国风", alternateTitle: "山影｜木管", style: "国风，木管", lyrics: finalLyrics });
+  assert.equal(f.core.next(start.requestId), null);
+});
+
+test("仅风格的灵感创作直接命名，评分和改写均不派发", t => {
+  const f = setup(t);
+  const job = f.start({ promptText: "灵感创作，只需要风格描述", targetScore: 100, maxRounds: 10 });
+  const first = f.core.next(job.requestId);
+  const named = f.core.answer(job.requestId, "安静的弦乐", first.turnId);
+  assert.equal(named.phase, "title");
+  const naming = f.core.next(job.requestId);
+  assert.ok(naming.prompt.includes("安静的弦乐"));
+  assert.doesNotMatch(naming.prompt, /歌词：|需要优化的内容/u);
+  const complete = f.core.answer(job.requestId, "晚云｜弦乐，山月｜静夜", naming.turnId);
+  assert.equal(complete.state, "completed");
+  assert.equal(complete.round, 0);
+  assert.equal(complete.result.lyrics, undefined);
+});
+
+test("超范围评分及空改写只纠正当前步骤，达到目标分直接使用本轮原稿", t => {
+  const f = setup(t);
+  let run = send(f.core, f.start({targetScore:90,maxRounds:2}), draft());
+  run = send(f.core, run, {score:101,analysis:"不要采纳"});
+  assert.equal(run.round, 0);
+  run = send(f.core, run, {score:0,analysis:"尾句别扭"});
+  assert.equal(run.phase, "rewrite");
+  run = send(f.core, run, {lyrics:""});
+  assert.equal(run.phase, "rewrite");
+  assert.equal(run.round, 1);
+  const latest = "[Verse]\n合格新稿";
+  run = send(f.core, run, {lyrics:latest});
+  run = send(f.core, run, {score:90,analysis:"无"});
+  assert.equal(run.phase, "title");
+  assert.equal(run.targetMet, true);
+  run = send(f.core, run, {title:"银杏｜秋天", alternateTitle:"归来｜故园"});
+  assert.equal(run.result.lyrics,latest);
+  assert.deepEqual(run.reviews.map(row=>row.lyrics),[rawLyrics,latest]);
 });

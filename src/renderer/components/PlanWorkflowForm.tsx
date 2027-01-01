@@ -33,6 +33,7 @@ import { musicUpstreamOutputs, publicationWorkflowHandler, qishuiReleaseSources,
 import type { PromptSummary, SavedPrompt } from "../../shared/prompt-library";
 import { fanqieScope } from "../fanqie-accounts";
 import { names, useStudio, useStudioRequest } from "../context";
+import { neteaseAlbumSchemas, neteaseTemplateSchema } from "../../shared/netease-album";
 import { usePlanWorkflowArtists } from "../use-plan-workflow-artists";
 import { fanqieStyleName } from "../fanqie-style-name";
 import { useCenterQuery } from "../use-center-query";
@@ -134,10 +135,10 @@ function canonicalBrowserMusic(config: WorkflowBrowserMusic): WorkflowBrowserMus
 
 const lyricOutputs = (instrumental: boolean) => Object.entries(workflowLyricFields).filter(([key]) => !instrumental || key !== "lyrics");
 
-function MusicNodeSettings({ config, accounts, instrumental, upstream, sourceOutputs, inherited, inheritedLabel, hasImageProfile, onChange }: {
+function MusicNodeSettings({ config, accounts, instrumental, upstream, sourceOutputs, inherited, inheritedLabel, hasImageProfile, skipImage, onChange }: {
   config: WorkflowBrowserMusic; accounts: PlatformAccount[]; instrumental: boolean; upstream: string;
   sourceOutputs: WorkflowNodeOutput[];
-  inherited?: Record<string, string | undefined | null>; inheritedLabel: string; hasImageProfile: boolean;
+  inherited?: Record<string, string | undefined | null>; inheritedLabel: string; hasImageProfile: boolean; skipImage?: boolean;
   onChange: (value: WorkflowBrowserMusic) => void;
 }) {
   const outputs = sourceOutputs.filter(option => !instrumental || !workflowSourceIsLyrics(option.key));
@@ -155,7 +156,7 @@ function MusicNodeSettings({ config, accounts, instrumental, upstream, sourceOut
         <option value={config.accountId} disabled>原账号不可用</option>}
       {accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
     </select></label>
-    <label>提供商 / 渠道<select aria-label="提供商 / 渠道" value={image?.providerId ?? ""} onChange={event => {
+    {!skipImage && <><label>提供商 / 渠道<select aria-label="提供商 / 渠道" value={image?.providerId ?? ""} onChange={event => {
       const provider = imageApiProviders.find(item => item.id === event.target.value);
       onChange({ ...config, coverImage: provider && { providerId: provider.id } });
     }}>
@@ -167,9 +168,9 @@ function MusicNodeSettings({ config, accounts, instrumental, upstream, sourceOut
     }}>
       <option value="">选择图像模型</option>
       {imageApiModels(image?.providerId ?? null).map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
-    </select></label>
+    </select></label></>}
     </div>
-    {image && !hasImageProfile && <p className="muted" role="status">请在配置中心保存所选图像渠道的 API Key。</p>}
+    {!skipImage && image && !hasImageProfile && <p className="muted" role="status">请在配置中心保存所选图像渠道的 API Key。</p>}
     <p className="muted">{upstream ? `上游节点 · ${upstream}` : "请先连接上游节点。"}</p>
     {config.provider === "suno_cn" && <label>苏诺创作模式<select aria-label="苏诺创作模式" value={config.creationMode}
       onChange={event => onChange({ ...config, creationMode: event.target.value === "text" ? "text" : "custom" })}>
@@ -228,7 +229,7 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
     return <ReadonlyFields values={{
       发布平台: names[localPlatform],
       发布账号: (data.accounts as PlatformAccount[] | undefined)?.find(account => account.id === plan.workflow?.accountId)?.name,
-      ...(localPlatform === "migu" ? {
+      ...(localPlatform === "netease" ? { 歌曲上传地址:localTarget?.neteaseUploadDirectory, 验证签约:"本人在官网确认" } : localPlatform === "migu" ? {
         风格模板: template?.name ?? (templates.loading ? "正在读取风格模板…" : "风格模板不可用"),
         上传目录: localTarget?.miguUploadDirectory ?? "模板默认目录（配置中心）",
         每批上传上限: miguLimit === undefined && templates.loading ? "正在读取…" : String(miguLimit ?? miguBatchLimit),
@@ -269,10 +270,8 @@ export function PlanWorkflowSummary({ plan, profiles, artistName }: {
         ...(plan.workflow.doubaoLyrics ? {
           豆包账号: data.accounts?.find((a: PlatformAccount) => a.id === plan.workflow?.doubaoLyrics?.accountId)?.name,
           豆包模式: plan.workflow.doubaoLyrics.mode === "fast" ? "快速" : "专家",
-          ...(plan.workflow.doubaoLyrics.reviewSettings && {
-            最多评审轮数: String(plan.workflow.doubaoLyrics.reviewSettings.maxRounds),
-            目标评分: String(plan.workflow.doubaoLyrics.reviewSettings.targetScore),
-          }),
+          自定义评分: String(plan.workflow.doubaoLyrics.reviewSettings?.targetScore ?? plan.workflow.doubaoLyrics.targetScore),
+          循环次数: String(plan.workflow.doubaoLyrics.reviewSettings?.maxRounds ?? plan.workflow.doubaoLyrics.maxRounds),
         } : { 文本API: configured("text") }),
         封面图片配置: plan.outputs.cover ? configured("image") : "关闭",
         ...(browser ? {
@@ -314,7 +313,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     ...defaultDoubaoLyricOptions,
     accountId: initial?.workflow?.doubaoLyrics?.accountId ?? defaultDoubaoLyricOptions.accountId,
     mode: initial?.workflow?.doubaoLyrics?.mode ?? defaultDoubaoLyricOptions.mode,
-    ...doubaoReviewOptions(initial?.workflow?.doubaoLyrics?.reviewSettings),
+    ...doubaoReviewOptions(initial?.workflow?.doubaoLyrics?.reviewSettings ?? initial?.workflow?.doubaoLyrics),
   }));
   const [platform, setPlatform] = useState<PlatformTarget | "">(initial?.workflow?.platform ?? "");
   const tianyinAccounts: PlatformAccount[] = (data.accounts ?? []).filter((account: PlatformAccount) => account.provider === "netease_tianyin");
@@ -486,11 +485,11 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     ? qishuiPublicationAccountId : undefined);
   const qishuiMiguTemplate = qishuiMiguTemplates.value?.find(row => row.accountId === qishuiPublicationAccountId &&
     row.id === (qishuiDraft.publication.platform === "migu" ? qishuiDraft.publication.templateId : undefined));
-  const qishuiFanqieArtists = usePlanWorkflowArtists(qishuiSetup && qishuiPublicationPlatform === "fanqie" && !!qishuiPublicationAccountId,
-    qishuiPublicationAccountId, qishuiDraft.publication.platform === "fanqie" ? qishuiDraft.publication.artistId : "");
+  const qishuiFanqieArtists = usePlanWorkflowArtists(qishuiSetup && ["fanqie","netease"].includes(qishuiPublicationPlatform) && !!qishuiPublicationAccountId,
+    qishuiPublicationAccountId, "artistId" in qishuiDraft.publication ? qishuiDraft.publication.artistId : "");
   const studioArtists = qishuiFanqieArtists.choices.filter(row => !!qishuiPublicationAccountId && row.accountId === qishuiPublicationAccountId);
   const qishuiFanqieArtist = studioArtists.find(row => row.id ===
-    (qishuiDraft.publication.platform === "fanqie" ? qishuiDraft.publication.artistId : undefined));
+    ("artistId" in qishuiDraft.publication ? qishuiDraft.publication.artistId : undefined));
   const qishuiFanqieCover = qishuiFanqieArtist?.defaults as { generateCover?: boolean; coverAssetId?: string } | undefined;
   const qishuiGeneratesCover = qishuiPublicationPlatform === "migu" ? qishuiMiguTemplate?.generateCover !== false
     : qishuiPublicationPlatform === "fanqie" ? qishuiFanqieCover?.generateCover !== false : false;
@@ -516,7 +515,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       ? qishuiFanqieArtist.defaults.voice : qishuiFanqieArtist?.profile?.gender === "male" || qishuiFanqieArtist?.profile?.gender === "female"
         ? qishuiFanqieArtist.profile.gender : undefined) ?? qishuiTargetStyle?.settings.voice;
   const qishuiEngine = qishuiDraft.publication.platform === "migu" ? qishuiMiguTemplate
-    : qishuiDraft.publication.platform === "fanqie" ? qishuiFanqieArtist : qishuiTargetStyle?.settings;
+    : "artistId" in qishuiDraft.publication ? qishuiFanqieArtist : qishuiTargetStyle?.settings;
   const qishuiPromptId = qishuiEngine?.promptTemplateId;
   const readQishuiPrompt = useCallback((): Promise<SavedPrompt | null> => qishuiPromptId
     ? call("promptLibrary.get", { id: qishuiPromptId }) : Promise.resolve(null), [call, qishuiPromptId]);
@@ -628,7 +627,22 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     const accountId = scopedAccount?.id ?? "";
     return choice?.accountId === accountId ? choice : { platform: target, accountId };
   };
-  const publications = publicationNodeTargets.map(publicationTarget);
+  const publications = publicationNodeTargets.map(target => ({ ...publicationTarget(target) }));
+  const neteaseLinked = workflow.nodes.includes("publish:netease");
+  const skipsSongCover = neteaseLinked || platform === "netease" && !publications.length;
+  const neteaseTarget = publications.find(row=>row.platform === "netease");
+  const neteaseAccountId = qishuiSetup && qishuiPublicationPlatform === "netease" ? qishuiPublicationAccountId : neteaseTarget?.accountId;
+  const selectedNeteaseId = qishuiSetup && qishuiDraft.publication.platform === "netease"
+    ? qishuiDraft.publication.artistId : neteaseTarget?.neteaseTemplateId ?? (artist?.accountId === neteaseAccountId ? artist?.id : undefined);
+  const neteaseTemplates = usePlanWorkflowArtists(!qishuiSetup && neteaseLinked && !!neteaseAccountId, neteaseAccountId, selectedNeteaseId ?? "");
+  const neteaseStyles = (qishuiSetup ? studioArtists : neteaseTemplates.choices)
+    .filter(row=>!!neteaseAccountId && row.accountId === neteaseAccountId && neteaseTemplateSchema.safeParse(row.defaults?.neteaseAlbum).success);
+  const neteaseStyle = neteaseStyles.find(row=>row.id === selectedNeteaseId) ?? (!selectedNeteaseId && neteaseStyles.length === 1 ? neteaseStyles[0] : undefined);
+  if (neteaseTarget && neteaseStyle) {
+    neteaseTarget.neteaseTemplateId = neteaseStyle.id;
+    neteaseTarget.neteaseTemplateRevision = neteaseStyle.revision;
+  }
+  const neteaseDirectory = neteaseAlbumSchemas["netease.album.preview"].shape.directory.safeParse(neteaseTarget?.neteaseUploadDirectory ?? "");
   const fanqieTarget = publications.find(target => target.platform === "fanqie");
   const localTarget = localPlatform ? publications.find(target => target.platform === localPlatform) : undefined;
   const fanqieAccountId = fanqieTarget?.accountId ?? "";
@@ -690,8 +704,8 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   const imageChoice = browser?.coverImage;
   const coverProfile = imageChoice && imageCredentialProfiles(profiles, imageChoice.providerId, defaults.image).find(profile =>
     !imageChoice.profileId || profile.id === imageChoice.profileId);
-  const coverRequired = publishes || !!miguTemplate;
-  const coverEnabled = !!browser || cover || coverRequired;
+  const coverRequired = !skipsSongCover && (publishes || !!miguTemplate);
+  const coverEnabled = !skipsSongCover && (!!browser || cover || coverRequired);
   const inherited = artist && {
     ...musicianFields(artist.profile, artist.defaults?.genre, template?.name),
     创作类型: instrumental ? "纯音乐" : "带歌词",
@@ -751,6 +765,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     (!useTianyin || validTianyin);
   const completeLocalPublication = localTarget && (localTarget.platform === "migu"
     ? !!downloadAccount && !!miguTemplate && miguDirectory.success && miguLimit !== undefined
+    : localTarget.platform === "netease" ? !!neteaseStyle && neteaseDirectory.success
     : publicationAccounts("fanqie").some(row => row.id === localTarget.accountId));
   const qishuiUpstreamOutputs = musicUpstreamOutputs(workflow, qishuiStudioNode, catalog, namingActive)
     .filter(output => qishuiWritingMode === "ai" || !instrumental || !workflowSourceIsLyrics(output.key));
@@ -792,6 +807,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         !!qishuiDraft.titleA?.trim() && !!qishuiDraft.titleB?.trim() && (instrumental || !!qishuiDraft.lyrics.trim())
       : !!qishuiDraft.inspiration.trim() && !!qishuiDraft.titleA?.trim() && !!qishuiDraft.titleB?.trim();
   const qishuiPublicationReady = qishuiPublicationPlatform === "migu" ? !!qishuiMiguTemplate
+    : qishuiPublicationPlatform === "netease" ? !!neteaseStyle && qishuiFanqieArtists.verified
     : qishuiPublicationPlatform === "fanqie" ? !!qishuiFanqieArtist && qishuiFanqieArtists.verified
       : qishuiPublicationPlatform === "qishui" ? !!qishuiTargetStyle : false;
   const qishuiCoverReady = !["migu", "fanqie"].includes(qishuiPublicationPlatform) ||
@@ -803,7 +819,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
      qishuiInputReady && validCount && (qishuiDraft.publication.platform !== "qishui" || !!qishuiTargetStyle) &&
     (!studioWithLyrics || qishuiPrompt && (useTianyin ? validTianyin : useDoubao ? validDoubao : selected("text", textProfiles)));
   const missingWriter = !!titleOnly && !useTianyin && composition === "vocal";
-  const valid = !missingWriter && (qishuiStudio ? !!validQishui : !!(title.trim() && completeGraph && !incompatiblePublication && !refreshingMiguSource &&
+  const valid = (!neteaseLinked || !!neteaseStyle && publications.length === 1) && !missingWriter && (qishuiStudio ? !!validQishui : !!(title.trim() && completeGraph && !incompatiblePublication && !refreshingMiguSource &&
     fanqieBatch.success && (!fanqieAccountId || savedFanqieBatch || accountBatch) &&
     (localPublication ? completeLocalPublication : completeGeneration && completeBrowserInputs &&
       (!miguLinked || !!miguTemplate && miguLimit !== undefined))));
@@ -859,7 +875,10 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     }
     if (isQishuiStudioWorkflow(next) && !qishuiStudio) {
       // Keep the template selected in the plan header when adding the studio node.
-      if (platform === "fanqie") setQishuiDraft(previous => ({ ...previous,
+      if (platform === "netease") setQishuiDraft(previous => ({...previous,
+        publication: {platform:"netease",accountId:fallbackAccountId,artistId},
+      }));
+      else if (platform === "fanqie") setQishuiDraft(previous => ({ ...previous,
         publication: { platform: "fanqie", accountId: fallbackAccountId, artistId },
       }));
       else if (platform === "migu") setQishuiDraft(previous => ({ ...previous,
@@ -907,6 +926,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         songType: qishuiTargetSongType, workflow: { accountId: qishuiAccountId, platform: "qishui", graph: workflow,
           ...(qishuiGraphPublications.length && qishuiPublicationGraphMatches ? { publications: qishuiGraphPublications.map(platform =>
             platform === "migu" ? { platform, accountId: qishuiPublicationAccountId, miguTemplateId: qishuiMiguTemplate?.id ?? "" }
+              : platform === "netease" ? { platform, accountId:qishuiPublicationAccountId, neteaseTemplateId:neteaseStyle?.id, neteaseGenerateCover:neteaseTarget?.neteaseGenerateCover }
               : platform === "fanqie" ? { platform, accountId: qishuiPublicationAccountId, ...(fanqieBatch.success ? { fanqieBatch: fanqieBatch.data } : {}) }
                 : { platform, accountId: qishuiPublicationAccountId }) } : {}),
           ...(useDoubao && { doubaoLyrics: doubaoOptions }),
@@ -954,7 +974,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         platform: localTarget.platform, accountId: localTarget.accountId, miguTemplateId: localTarget.miguTemplateId,
         miguBatchLimit: miguLimit,
         ...(miguDirectory.data && { miguUploadDirectory: miguDirectory.data }),
-      } : { ...localTarget, fanqieBatch: fanqieBatch.data };
+      } : localTarget.platform === "netease" ? { ...localTarget, neteaseUploadDirectory:neteaseDirectory.data } : { ...localTarget, fanqieBatch: fanqieBatch.data };
       onSave({
         id: initial?.id ?? crypto.randomUUID(), title: title.trim(), artistId: "", origin: initial?.origin ?? "plan",
         enabled: false, schedule: initial?.schedule ?? defaultSchedule, catchUp: initial?.catchUp,
@@ -982,7 +1002,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         ...(useTianyin && { tianyinLyrics: tianyinConfig }),
         ...(browser ? { browserMusic: { ...browser,
           ...(miguTemplate?.instrumental && { inputs: withoutWorkflowLyrics(browser.inputs) }),
-          ...(imageChoice && { coverImage: { ...imageChoice, profileId: coverProfile?.id ?? imageChoice.profileId } }) } } : {}),
+          ...(skipsSongCover ? {coverImage:undefined} : imageChoice && { coverImage: { ...imageChoice, profileId: coverProfile?.id ?? imageChoice.profileId } }) } } : {}),
         ...(publishes ? { publications: publications.filter(target => target.accountId).map(target =>
           target.platform === "fanqie" ? { ...target, fanqieBatch: fanqieBatch.data } : target.platform === "migu" ? {
             platform: target.platform, accountId: target.accountId, miguTemplateId: target.miguTemplateId, miguBatchLimit: miguLimit,
@@ -993,7 +1013,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         }),
         ...lyricSettings, maxRewrites: 0 },
       material: { source: "workflow" }, outputs: { lyrics: !instrumental, cover: coverEnabled, music: true },
-      routing: { text: useDoubao || useTianyin && !tianyinUsesText ? { source: "default" } : selection("text", textProfiles), image: browser ? route(coverProfile?.id ?? "") : selection("image", imageProfiles),
+      routing: { text: useDoubao || useTianyin && !tianyinUsesText ? { source: "default" } : selection("text", textProfiles), image: skipsSongCover ? route("") : browser ? route(coverProfile?.id ?? "") : selection("image", imageProfiles),
         music: browser ? { source: "default" } : selection("music", musicProfiles) },
       text: { ...initial?.text, consent: false },
       music: { ...initial?.music, route: browser ? browserMusicProviders[browser.provider].route : "pule",
@@ -1027,23 +1047,25 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
     onChange={event => {
       const target = event.target.value as PlatformTarget | "";
       if (qishuiSetup) {
-        if (target === "qishui" || target === "migu" || target === "fanqie") {
+        if (target === "qishui" || target === "migu" || target === "fanqie" || target === "netease") {
           const accountId = defaultAccount(target);
           setQishuiDraft(previous => ({ ...previous, styleTemplateId: undefined, promptTemplateId: undefined, publication: target === "migu"
             ? { platform: "migu", accountId: accountId as any, templateId: "" as any }
+            : target === "netease" ? { platform: "netease", accountId:accountId as any, artistId: "" as any }
             : target === "fanqie" ? { platform: "fanqie", accountId: accountId as any, artistId: "" as any }
               : { platform: "qishui", accountId: accountId || undefined } }));
         }
       } else changePlatform(target);
     }}>
     <option value="">未指定</option>
-    {publicationPlatforms.filter(({ id }) => !qishuiSetup || ["qishui", "migu", "fanqie"].includes(id))
+    {publicationPlatforms.filter(({ id }) => !qishuiSetup || ["qishui", "migu", "fanqie", "netease"].includes(id))
       .map(({ id, label }) => <option key={id} value={id} disabled={platformBlocked(id)}>{label}</option>)}
   </select></label>;
   const qishuiPublicationAccountField = <label>发布账号<select aria-label="妙响发布账号" required value={qishuiPublicationAccountId} onChange={event => {
     const accountId = event.target.value;
     setQishuiDraft(previous => ({ ...previous, styleTemplateId: undefined, promptTemplateId: undefined, publication: previous.publication.platform === "migu"
       ? { platform: "migu", accountId: accountId as any, templateId: "" as any }
+      : previous.publication.platform === "netease" ? { platform: "netease", accountId:accountId as any, artistId:"" as any }
       : previous.publication.platform === "fanqie" ? { platform: "fanqie", accountId: accountId as any, artistId: "" as any }
         : { platform: "qishui", accountId } }));
   }}>
@@ -1052,10 +1074,10 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
   </select></label>;
   const publication = qishuiDraft.publication;
   const studioTemplateId = publication.platform === "migu" ? publication.templateId
-    : publication.platform === "fanqie" ? publication.artistId : qishuiTargetStyle?.id ?? "";
+    : "artistId" in publication ? publication.artistId : qishuiTargetStyle?.id ?? "";
   const templateQuery = publication.platform === "migu" ? qishuiMiguTemplates
     : publication.platform === "qishui" ? qishuiTargetStyles : undefined;
-  const studioTemplates = publication.platform === "fanqie" ? studioArtists
+  const studioTemplates = publication.platform === "netease" ? neteaseStyles : publication.platform === "fanqie" ? studioArtists
     : templateQuery?.value?.filter(row => ("settings" in row ? row.settings.accountId : row.accountId) === qishuiPublicationAccountId) ?? [];
   const studioTemplateLabel = publication.platform === "fanqie" ? templateLabel : (row: { name: string }) => row.name;
   const currentTemplate = studioTemplates.find(row => row.id === studioTemplateId);
@@ -1069,7 +1091,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
         const target = previous.publication;
         return { ...previous, styleTemplateId: undefined, promptTemplateId: undefined,
           publication: target.platform === "migu" ? { ...target, templateId: id }
-            : target.platform === "fanqie" ? { ...target, artistId: id }
+            : "artistId" in target ? { ...target, artistId: id }
               : { ...target, styleTemplateId: id || undefined } };
       });
     }}>
@@ -1098,12 +1120,12 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
       <form className="scroll-panel-body" onSubmit={submit}>
         <div className={`plan-workflow-basics${qishuiSetup ? " has-studio-template" : miguScope ? " has-migu-template" : scopedPlatform ? " has-platform" : ""}`}>
           <label>名称<input autoFocus required maxLength={200} value={title} onChange={event => setTitle(event.target.value)} /></label>
-          {localPlatform !== "fanqie" && platformField}
+          {localPlatform !== "fanqie" && localPlatform !== "netease" && platformField}
           {qishuiSetup ? <>
             {qishuiPublicationAccountField}
             {qishuiTemplateField}
             {countField}
-          </> : localPlatform !== "fanqie" && <>
+          </> : localPlatform !== "fanqie" && localPlatform !== "netease" && <>
           {(scopedPlatform || miguScope) && <label>发布账号<select aria-label="发布账号" required value={primaryAccountId} onChange={event => {
             const accountId = event.target.value;
             if (miguScope) setPublicationChoices(previous => ({ ...previous, migu: { platform: "migu", accountId } }));
@@ -1278,7 +1300,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
             <MusicNodeSettings config={browser} accounts={browserAccounts} instrumental={instrumental} sourceOutputs={browserOutputs}
               upstream={browserUpstream ? titleOf(browserUpstream) : ""} inherited={miguCreation ? miguFields : inherited}
               inheritedLabel={miguCreation || scopedPlatform === "fanqie" ? "风格模板" : "艺人资料"}
-              hasImageProfile={!!coverProfile} onChange={setBrowserDraft} />
+              skipImage={skipsSongCover} hasImageProfile={!!coverProfile} onChange={setBrowserDraft} />
             {!browserAccounts.length && <button type="button" onClick={() => go("platform-accounts", browser.provider)}>添加账号</button>}
           </>}
           {selectedNode.planSettings === "qishuiStudio" && <>
@@ -1427,7 +1449,7 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
               ...qishuiDraft, masteringStyle: event.target.value as QishuiStudioInput["masteringStyle"] })}>
               <option value="standard">标准</option><option value="powerful">强劲</option><option value="warm">温暖</option>
             </select></label>
-            {qishuiPublicationPlatform !== "qishui" && !qishuiGeneratesCover && !!qishuiPublicationReady &&
+            {["migu","fanqie"].includes(qishuiPublicationPlatform) && !qishuiGeneratesCover && !!qishuiPublicationReady &&
               (qishuiStaticCoverAssetId ? <p role="status">使用风格模板中的封面</p>
                 : <p role="alert">请先在风格模板中上传封面。</p>)}
             {qishuiPublicationPlatform !== "qishui" && qishuiGeneratesCover && <>
@@ -1502,8 +1524,8 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
             renderProfile("music", `${selectedNode.label} 音乐 API`, musicProfiles)}
           {selectedNode.kind === "creation" && !musicProvider && <>
             {renderProfile("music", "音乐生成配置", musicProfiles)}
-            <label className="check"><input type="checkbox" checked={coverEnabled} disabled={coverRequired}
-              onChange={event => setCover(event.target.checked)} />{coverRequired ? "生成封面（发布所需）" : "生成封面"}</label>
+            {!skipsSongCover && <label className="check"><input type="checkbox" checked={coverEnabled} disabled={coverRequired}
+              onChange={event => setCover(event.target.checked)} />{coverRequired ? "生成封面（发布所需）" : "生成封面"}</label>}
             {coverEnabled && renderProfile("image", "封面图片配置", imageProfiles)}
           </>}
           {selectedPublication?.platform === "migu" && <>
@@ -1576,6 +1598,31 @@ export default function PlanWorkflowForm({ initial, busy, error, onClose, onSave
                 <option value={selectedPublication.accountId}>原账号不可用</option>}
               {publicationAccounts(selectedPublication.platform).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
             </select></label>}
+            {selectedPublication.platform === "netease" && <>
+              {!qishuiSetup && <label>风格模板<select aria-label="网易云音乐风格模板" required value={neteaseStyle?.id ?? ""}
+                onChange={event => {
+                  const value = event.target.value;
+                  setPublicationChoices(previous => ({ ...previous, netease: { ...selectedPublication, neteaseTemplateId:value } }));
+                }}>
+                <option value="">选择风格模板</option>
+                {neteaseStyles.map(row=><option key={row.id} value={row.id}>{row.name}</option>)}
+              </select></label>}
+              {neteaseStyle && <p className="muted">专辑 · {neteaseStyle.defaults?.neteaseAlbum?.album}　A/B · {neteaseStyle.defaults?.neteaseAlbum?.aName} / {neteaseStyle.defaults?.neteaseAlbum?.bName}</p>}
+              {!neteaseStyles.length && neteaseAccountId && <button type="button" onClick={()=>go("platform-accounts","netease")}>管理网易云风格模板</button>}
+              {localPublication ? <><label>歌曲上传地址<input required aria-label="歌曲上传地址" placeholder="本机歌曲目录" maxLength={32767}
+                value={selectedPublication.neteaseUploadDirectory ?? ""} onChange={event=>{
+                  const value=event.target.value;
+                  setPublicationChoices(previous=>({...previous,netease:{...selectedPublication,neteaseUploadDirectory:value}}));
+                }} /></label>
+                {selectedPublication.neteaseUploadDirectory && !neteaseDirectory.success && <p role="alert">请填写完整的本机目录路径。</p>}</>
+                : <p className="muted">仅上传本轮 A/B 目录中的歌曲。生成音乐时跳过单曲封面。</p>}
+              {neteaseStyle && !neteaseStyle.defaults?.coverAssetId && <label className="check"><input type="checkbox"
+                checked={!!selectedPublication.neteaseGenerateCover} onChange={event=>{
+                  const allowed=event.target.checked;
+                  setPublicationChoices(previous=>({...previous,netease:{...selectedPublication,neteaseGenerateCover:allowed}}));
+                }}/>仅在官网需要新建专辑时允许调用图片模型生成专辑封面（可能计费）</label>}
+              <p className="muted">官网协议及签约需本人逐批确认。确认提交成功后清理本批上传文件。</p>
+            </>}
             {publicationWorkflowHandler(selectedPublication.platform) === "fanqie" && <>
               {localPublication && <p className="muted">作品来源 · 配置中心的下载目录</p>}
               <FanqieBatchFields value={fanqieBatchDraft} valid={fanqieBatch.success}

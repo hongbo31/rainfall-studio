@@ -242,7 +242,12 @@ async function openQishuiPlanEditor(t) {
       import PlanWorkflowForm from './src/renderer/components/PlanWorkflowForm';
       import { workflowNodesCatalog } from './src/shared/platform-directory';
       const root = createRoot(document.body);
-      const accounts = [{ id: 'first', name: '汽水首选账号', provider: 'qishui' },
+      import { defaultNeteaseTemplate } from './src/shared/netease-album';
+      const cloudId = '12345678-1234-4123-8123-123456789012';
+      const cloudStyle = { id:'12345678-1234-4123-8123-123456789013', accountId:cloudId, name:'网易 A/B 测试', revision:2,
+        defaults:{ voice:'instrumental', neteaseAlbum:{...defaultNeteaseTemplate, name:'网易双版本模板', aName:'甲', bName:'乙',
+          album:'测试专辑', description:'测试描述', genres:['民谣'], ai:'否' } } };
+      const accounts = [{ id:cloudId, name:'本地验证网易', provider:'netease' }, { id: 'first', name: '汽水首选账号', provider: 'qishui' },
         { id: 'second', name: '汽水备用账号', provider: 'qishui' },
         { id: 'third', name: '妙响生成账号', provider: 'miaoxiang' },
         { id: 'publish', name: '素素', provider: 'fanqie' }];
@@ -259,6 +264,8 @@ async function openQishuiPlanEditor(t) {
           profiles: [{ id: 'qishui-text', kind: 'text', providerId: 'deepseek', label: '计划文本 API', modelId: 'deepseek-test', textPricing: {} }],
           defaults: { text: 'qishui-text' } } };
       const call = async (method, input) => {
+        if (method === 'accountLocalArtist.list' && input.accountId === cloudId) return [cloudStyle];
+        if (method === 'accountLocalArtist.read' && input.id === cloudStyle.id) return cloudStyle;
         if (method === 'accountLocalArtist.list') return input.accountId === 'publish' ? window.fanqieRoster : [];
         if (method === 'accountLocalArtist.read') return window.fanqieRoster.find(row => row.id === input.id) ?? null;
         if (method === 'promptLibrary.list') return prompts.map(row => row.id === 'override' && window.currentPromptName
@@ -315,6 +322,51 @@ test("Fanqie plan template names follow the published account across midnight an
   await page.evaluate(() => { window.currentPromptName = "当日更新"; });
   await styles.focus();
   await expect(styles.locator("option:checked")).toHaveText("当日更新");
+});
+
+test("妙响联动网易云只用本轮素材，隐藏单曲图像和手填目录", async t=>{
+  const page = await openQishuiPlanEditor(t);
+  const palette = page.getByRole("group",{name:"流程模块"});
+  await page.getByRole("combobox",{name:"发布平台",exact:true}).selectOption("netease");
+  await palette.getByRole("button",{name:"妙响 · 生成歌曲", exact:true}).click();
+  await page.getByLabel("网易云音乐风格模板").selectOption({label:"网易 A/B 测试"});
+  await page.getByLabel("名称",{exact:true}).fill("网易双版本联动");
+  await page.getByLabel("灵感",{exact:true}).fill("测试");
+  await page.getByLabel("歌名一",{exact:true}).fill("甲");
+  await page.getByLabel("歌名二",{exact:true}).fill("乙");
+  await expect(page.getByLabel("妙响封面图像服务")).toHaveCount(0);
+  await palette.getByRole("button",{name:"网易云音乐",exact:true}).click();
+  await page.getByRole("button",{name:"妙响 · 生成歌曲输出",exact:true}).click({timeout:1800});
+  await page.getByRole("button",{name:"网易云音乐输入",exact:true}).click({timeout:1800});
+  await expect(page.getByLabel("歌曲上传地址")).toHaveCount(0);
+  await page.getByRole("button",{name:"保存计划",exact:true}).click({timeout:3200});
+  const plan=await page.evaluate(()=>window.savedPlan);
+  assert.equal(plan.workflow.qishuiStudio.coverImage,undefined);
+  assert.equal(plan.workflow.qishuiStudio.publication.platform,"netease");
+  assert.equal(plan.workflow.publications[0].neteaseTemplateId,plan.workflow.qishuiStudio.publication.artistId);
+  assert.equal(plan.outputs.cover,false);
+});
+
+test("网易云独立节点选择账号范围内模板，粘贴目录后保存重开", async t=>{
+  const page = await openQishuiPlanEditor(t);
+  const palette = page.getByRole("group",{ name:"流程模块" });
+  await page.getByLabel("名称",{ exact:true }).fill("网易云计划");
+  await palette.getByRole("button",{ name:"网易云音乐", exact:true }).click();
+  const templates = page.getByLabel("网易云音乐风格模板");
+  await expect(templates.locator("option:checked")).toHaveText("网易 A/B 测试");
+  const directory = page.getByLabel("歌曲上传地址");
+  const save = page.getByRole("button",{ name:"保存计划",exact:true });
+  await expect(save).toBeDisabled();
+  await directory.fill(project);
+  await expect(save).toBeEnabled();
+  await save.click();
+  const plan = await page.evaluate(()=>window.savedPlan);
+  assert.equal(plan.workflow.publications[0].neteaseUploadDirectory,project);
+  assert.equal(plan.outputs.cover,false);
+  await page.evaluate(plan=>window.renderQishuiPlan(plan),plan);
+  await page.getByRole("button",{name:"配置网易云音乐",exact:true}).click();
+  await expect(directory).toHaveValue(project);
+  await expect(templates.locator("option:checked")).toHaveText("网易 A/B 测试");
 });
 
 test("妙响计划把发布账号和风格模板相邻展示，切换节点时保持选择", async t => {

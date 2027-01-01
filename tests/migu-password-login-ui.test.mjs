@@ -35,7 +35,7 @@ const bundle = build({
       const context = { data: { mode, accounts, accountLocalArtists: [] }, runtime: { offlineAcceptance }, call,
         go: (...args) => { window.fixtureNavigation = args; } };
       root.render(<Context.Provider value={context}>
-        {view === "accounts" ? <PlatformAccounts initialProvider="migu" />
+        {view === "accounts" ? <PlatformAccounts initialProvider={accounts[0].provider} />
           : <MiguAutomation accountId={accounts.at(-1).id} onBusy={() => {}} />}
       </Context.Provider>);
     };
@@ -45,7 +45,7 @@ const bundle = build({
 
 const ok = value => ({ ok: true, value });
 const fail = (code, message = code) => ({ ok: false, error: { code, message } });
-async function start(t, view, handler) {
+async function start(t, view, handler, accounts = [accountA, accountB]) {
   const { outputFiles } = await bundle;
   const browser = await launchHeadlessChromium(chromium, { args: ["--disable-background-networking", "--disable-sync"] });
   const page = await browser.newPage({ viewport: { width: 340, height: 490 } });
@@ -69,9 +69,38 @@ async function start(t, view, handler) {
   await page.goto(origin);
   await page.addStyleTag({ content: outputFiles.find(file => file.path.endsWith(".css")).text });
   await page.addScriptTag({ content: outputFiles.find(file => file.path.endsWith(".js")).text });
-  await page.evaluate(({ view, accounts }) => window.showFixture(view, accounts, "production"), { view, accounts: [accountA, accountB] });
+  await page.evaluate(({ view, accounts }) => window.showFixture(view, accounts, "production"), { view, accounts });
   return { page, calls };
 }
+
+for (const provider of ["netease", "netease_tianyin"]) test(provider + " 账号管理仅在明确授权后保存，重开只显示脱敏号码", async t => {
+  const account = { ...accountA, provider, name:"网易测试账号" };
+  let configured = false;
+  const { page, calls } = await start(t, "accounts", (method, input) => {
+    if (!method.startsWith("netease.credentials.")) return fail("UNEXPECTED");
+    assert.equal(input.accountId, account.id);
+    if (method.endsWith(".save")) configured = true;
+    if (method.endsWith(".clear")) configured = false;
+    return ok({ configured, available:true, maskedPhone:configured ? "130****0001" : undefined });
+  }, [account]);
+  const open = page.getByRole("button", {name:"账号密码", exact:true});
+  await open.click();
+  const dialog = page.getByRole("dialog", {name:"网易账号密码"});
+  await dialog.getByLabel("手机号", {exact:true}).fill("13000000001");
+  await dialog.getByLabel("密码", {exact:true}).fill("fixture-password");
+  const save = dialog.getByRole("button", {name:"保存",exact:true});
+  await expect(save).toBeDisabled();
+  await dialog.getByRole("checkbox").check();
+  await save.click();
+  await expect(dialog.getByRole("status")).toHaveText("已配置 130****0001");
+  await expect(dialog.getByLabel("密码", {exact:true})).toHaveValue("");
+  await dialog.getByRole("button", {name:"关闭"}).click();
+  await open.click();
+  await expect(dialog.getByLabel("密码", {exact:true})).toHaveValue("");
+  await dialog.getByRole("button",{name:"清除配置"}).click();
+  await expect(dialog.getByRole("status")).toHaveText("未配置");
+  assert.deepEqual(calls.filter(row=>row.input?.password).map(row=>row.method),["netease.credentials.save"]);
+});
 
 test("Migu credentials stay account-specific and send the reentered password only once on Save", async t => {
   const statuses = new Map();
@@ -83,6 +112,9 @@ test("Migu credentials stay account-specific and send the reentered password onl
     if (method === "migu.credentials.status") {
       if (failStatus) { failStatus = false; return fail("UNEXPECTED", password); }
       return ok({ configured: statuses.has(input.accountId), available: true, ...statuses.get(input.accountId) });
+    }
+    if (method === "migu.credentials.read" && statuses.has(input.accountId)) {
+      return ok({ username, password });
     }
     if (method === "migu.credentials.save") {
       statuses.set(input.accountId, { maskedUsername });
@@ -114,8 +146,8 @@ test("Migu credentials stay account-specific and send the reentered password onl
   await dialog.getByRole("checkbox", { name: /授权/ }).check();
   await save.press("Enter");
   await expect(dialog.getByText(maskedUsername, { exact: false })).toBeVisible();
-  await expect(secret).toHaveValue("");
-  await expect(user).toHaveValue("");
+  await expect(secret).toHaveValue(password);
+  await expect(user).toHaveValue(username);
   await page.setViewportSize({ width: 340, height: 310 });
   assert.equal(await dialog.evaluate(element => element.scrollHeight > element.clientHeight), true);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 340);
@@ -131,7 +163,13 @@ test("Migu credentials stay account-specific and send the reentered password onl
   await page.getByRole("button", { name: accountA.name, exact: true }).click();
   await settings.click();
   await expect(dialog.getByText(maskedUsername, { exact: false })).toBeVisible();
+  await expect(secret).toHaveValue(password);
+  await expect(user).toHaveValue(username);
+  assert.deepEqual(calls.filter(row => row.method === "migu.credentials.read").map(row => row.input), [{ accountId: accountA.id }]);
   await dialog.getByRole("button", { name: "清除配置" }).click();
+  await expect(secret).toHaveValue("");
+  await expect(user).toHaveValue("");
+  await expect(dialog.getByRole("checkbox", { name: /授权/ })).not.toBeChecked();
   await expect(dialog.getByText("未配置", { exact: true })).toBeVisible();
   assert.deepEqual(calls.filter(row => JSON.stringify(row.input ?? {}).includes(password)).map(({ method, input }) => ({ method, input })),
     [{ method: "migu.credentials.save", input: { accountId: accountA.id, username, password, consent: true } }]);

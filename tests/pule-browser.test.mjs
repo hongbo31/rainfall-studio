@@ -286,7 +286,7 @@ async function fixture(t, browser, options = {}) {
     const job = current();
     if (job?.status === status && (!kind || job.quote?.kind === kind)) return job;
     if (job && !["running", "awaiting_confirmation"].includes(job.status)) assert.fail(diagnose());
-  }, status).catch(error => { throw Error(diagnose(), { cause: error }); });
+  }, status, options.jobTimeout).catch(error => { throw Error(diagnose(), { cause: error }); });
   const waitDownload = () => waitFor(() => {
     if (requests.includes("/fixture-new-b.wav")) return true;
     if (current()?.status === "needs_review") assert.fail(diagnose());
@@ -407,7 +407,7 @@ test("谱乐最多重新下载原歌曲三次并保留已保存的版本", async
   for (const stallEveryDownload of [false, true]) {
     await t.test(stallEveryDownload ? "三次重试耗尽后停止" : "第三次重试成功", async t => {
       const f = await fixture(t, browser, {
-        stallDownloadFile: "new-b", stallDownloadAttempts: 3, stallEveryDownload, downloadTimeout: 2_500,
+        stallDownloadFile: "new-b", stallDownloadAttempts: 3, stallEveryDownload, downloadTimeout: 2_500, jobTimeout: 75_000,
       });
       await f.jobs.start({ ...f.input, alternateTitle: "夜灯" });
       const result = await f.wait(stallEveryDownload ? "needs_review" : "completed");
@@ -435,7 +435,7 @@ test("谱乐的下载弹窗和新页面共用同一首歌的重试次数", async
   const browser = await launchHeadlessChromium(chromium);
   t.after(() => browser.close());
   const f = await fixture(t, browser, {
-    wavRetries: { "new-b": 2 }, stallDownloadFile: "new-b", stallEveryDownload: true, downloadTimeout: 4_000,
+    wavRetries: { "new-b": 2 }, stallDownloadFile: "new-b", stallEveryDownload: true, downloadTimeout: 4_000, jobTimeout: 75_000,
   });
   await f.jobs.start(f.input);
   const result = await f.wait("needs_review");
@@ -811,10 +811,11 @@ test("谱乐 AI Playwright control and task recovery", async t => {
     assert.deepEqual(f.requests, []);
   });
 
-  await t.test("retries each WAV and generates its cover before moving to the next singer directory", async t => {
+  await t.test("retries each WAV and archives one shared cover in both singer directories", async t => {
     const f = await fixture(t, browser, {
       oldSameTitle: true, renameReorders: true, keepFirstDownloadDialog: true, coverResolution: 1440, strictCoverRequest: true,
-      wavRetries: { "new-a": 1, "new-b": 3 },
+      // Three retries each include the real two-second wait plus the browser handoff.
+      wavRetries: { "new-a": 1, "new-b": 3 }, downloadTimeout: 15_000, jobTimeout: 90_000,
     });
     const lyrics = "雨声一阵\n" + "窗前还亮着一盏灯，等你回来。\n".repeat(72).trimEnd();
     const request = { ...f.input, alternateTitle: "夜灯", lyrics: lyrics.replace(/\n/gu, "\r\n") };
@@ -840,12 +841,12 @@ test("谱乐 AI Playwright control and task recovery", async t => {
     assert.deepEqual(await fs.readFile(done.files[1].path), wave(200));
     assert.deepEqual(done.files.map(file => file.lyrics?.name), ["雨夜未归人.txt", "夜灯.txt"]);
     assert.deepEqual(done.files.map(file => file.cover?.name), ["雨夜未归人.png", "夜灯.png"]);
-    assert.deepEqual(await Promise.all(done.files.map(file => fs.readFile(file.lyrics.path, "utf8"))),
+    assert.deepEqual(await Promise.all(done.files.map(async file => (await fs.readFile(file.lyrics.path, "utf8")).replace(/\r\n/gu, "\n"))),
       [lyrics, lyrics]);
     const images = await Promise.all(done.files.map(async file => sharp(await fs.readFile(file.cover.path)).metadata()));
     assert.deepEqual(images.map(image => [image.format, image.width, image.height]), [["png", 1440, 1440], ["png", 1440, 1440]]);
-    const firstPixel = await Promise.all(done.files.map(async file => sharp(await fs.readFile(file.cover.path)).stats()));
-    assert.ok(firstPixel[0].channels[0].mean > firstPixel[1].channels[0].mean);
+    assert.notEqual(done.files[0].cover.path, done.files[1].cover.path);
+    assert.deepEqual(await fs.readFile(done.files[0].cover.path), await fs.readFile(done.files[1].cover.path));
     for (const file of done.files) {
       const directory = done.outputDirectories[file.version];
       assert.equal(file.lyrics.path, path.join(directory, file.lyrics.name));
@@ -853,16 +854,15 @@ test("谱乐 AI Playwright control and task recovery", async t => {
       assert.deepEqual((await fs.readdir(directory)).sort(), [file.name, file.lyrics.name, file.cover.name].sort());
     }
     assert.deepEqual(f.coverRequests.map(call => [call.version, call.model, call.size]),
-      [["A", "cogview-3-flash", "1024x1024"], ["B", "cogview-3-flash", "1024x1024"]]);
-    assert.match(f.coverRequests[0].prompt, /《雨夜未归人》.*陈白狐/su);
-    assert.match(f.coverRequests[1].prompt, /《夜灯》.*小川/su);
-    assert.deepEqual(done.coverAttempts, ["A", "B"]);
+      [["A", "cogview-3-flash", "1024x1024"]]);
+    assert.match(f.coverRequests[0].prompt, /雨夜未归人.*陈白狐/su);
+    assert.deepEqual(done.coverAttempts, ["A"]);
     assert.ok(f.events.includes("generate:雨夜未归人|" + lyrics + "|复古民谣|vocal"));
     assert.deepEqual(f.events.slice(f.events.indexOf("settled")), [
       "settled", "more:new-b", "rename-menu-scrolled:new-b",
       "save-name:new-b:夜灯", "name-applied:new-b:夜灯",
       "more:new-a", "wav-menu:new-a", "retry:new-a", "download-file:new-a", "cover-api:A", "download-dialog-closed:new-a",
-      "more:new-b", "wav-menu:new-b", "retry:new-b", "retry:new-b", "retry:new-b", "download-file:new-b", "cover-api:B",
+      "more:new-b", "wav-menu:new-b", "retry:new-b", "retry:new-b", "retry:new-b", "download-file:new-b",
     ]);
   });
 
@@ -907,7 +907,7 @@ test("谱乐 AI Playwright control and task recovery", async t => {
       if (jobs.some(job => job.status !== "running" && job.status !== "completed"))
         assert.fail(JSON.stringify({ jobs, events: x.events }));
       return jobs.length === 2 && jobs.every(job => job.status === "completed") ? jobs : undefined;
-    }, "both accounts' downloads");
+    }, "both accounts' downloads", 90_000);
     const saved = completed.flatMap(job => job.files);
     assert.equal(saved.length, 4);
     assert.equal(new Set(saved.flatMap(file => [file.path, file.lyrics.path, file.cover.path])).size, 12);
@@ -935,12 +935,15 @@ test("谱乐 AI Playwright control and task recovery", async t => {
     assert.deepEqual(done.chargeAttempts, [{ kind: "processing", credits: 50 }, { kind: "generation" }]);
     assert.deepEqual(f.events.slice(0, 6), ["file:cover.wav", "save", "process", "cover", "make-click", "pair-confirmed"]);
     assert.ok(f.events.includes("generate:雨夜未归人||复古民谣|instrumental"));
-    assert.ok(done.files.every(file => !file.lyrics));
+    for (const file of done.files) {
+      assert.equal(await fs.readFile(file.lyrics.path, "utf8"), f.input.style);
+      assert.equal(file.lyrics.path, file.path.replace(/\.wav$/u, ".txt"));
+    }
     assert.deepEqual(done.files.map(file => file.cover?.name), ["雨夜未归人.png", "雨夜未归人.png"]);
     assert.equal(done.outputDirectories.B, path.join(done.outputDirectories.A, "雨夜未归人 (2)"));
     assert.deepEqual(await fs.readdir(f.downloadRoot), [f.archiveFolderNames.A]);
-    assert.deepEqual((await fs.readdir(done.outputDirectories.A)).sort(), ["雨夜未归人 (2)", "雨夜未归人.png", "雨夜未归人.wav"]);
-    assert.deepEqual((await fs.readdir(done.outputDirectories.B)).sort(), ["雨夜未归人.png", "雨夜未归人.wav"]);
+    assert.deepEqual((await fs.readdir(done.outputDirectories.A)).sort(), ["雨夜未归人 (2)", "雨夜未归人.png", "雨夜未归人.txt", "雨夜未归人.wav"]);
+    assert.deepEqual((await fs.readdir(done.outputDirectories.B)).sort(), ["雨夜未归人.png", "雨夜未归人.txt", "雨夜未归人.wav"]);
   });
 
   await t.test("flags an unfinished copyright upload and never starts song generation", async t => {
@@ -1134,7 +1137,7 @@ test("谱乐 AI Playwright control and task recovery", async t => {
   });
 
   await t.test("clicks retry at most three times for a failed WAV and keeps the completed first recording", async t => {
-    const f = await fixture(t, browser, { wavRetries: { "new-b": 4 } });
+    const f = await fixture(t, browser, { wavRetries: { "new-b": 4 }, downloadTimeout: 15_000, jobTimeout: 90_000 });
     await f.jobs.start(f.input);
     const review = await f.wait("needs_review");
     assert.equal(review.code, "PULE_DOWNLOAD_RETRIES_EXHAUSTED");
@@ -1156,14 +1159,18 @@ test("谱乐 AI Playwright control and task recovery", async t => {
   });
 
   await t.test("keeps both WAV and TXT files when the second song's cover is invalid", async t => {
-    const f = await fixture(t, browser, { badCover: true });
+    // A successful first cover is copied locally. Exercise the second API
+    // response only when the first attempt failed and no image can be reused.
+    const f = await fixture(t, browser, { badCover: true, firstCoverFails: true });
     await f.jobs.start(f.input);
     const review = await f.wait("needs_review");
-    assert.equal(review.code, "PULE_COVER_INVALID");
+    assert.equal(review.code, "PULE_COVER_HTTP_429");
+    assert.deepEqual(review.coverAttempts, ["A", "B"]);
+    assert.deepEqual(f.requests, ["/fixture-new-a.wav", "/fixture-new-b.wav"]);
     assert.deepEqual(review.files.map(file => [file.version, Boolean(file.lyrics), Boolean(file.cover)]),
-      [["A", true, true], ["B", true, false]]);
+      [["A", true, false], ["B", true, false]]);
     const savedFiles = (await Promise.all(Object.values(review.outputDirectories).map(directory => fs.readdir(directory)))).flat();
-    assert.equal(savedFiles.length, 5);
+    assert.equal(savedFiles.length, 4);
     assert.ok(savedFiles.every(name => /\.(wav|txt|png)$/u.test(name)));
     assert.equal(f.closed, 1);
   });

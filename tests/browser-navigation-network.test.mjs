@@ -87,11 +87,11 @@ test("Netease accounts keep separate cookies, Tianyin tabs, upload pages, and pe
   assert.ok(context(first).pages().every(page => page.url() !== neteaseUploadUrl));
   assert.equal(await sessions.readTianyinPage(first.id), undefined);
   await Promise.all([[first, "fixture-first"], [second, "fixture-second"]].map(([row, token]) =>
-    sessions.withTianyinPage(row.id, guard, async page => {
+    sessions.withTianyinPage(row, guard, async page => {
       assert.equal(page.context(), context(row));
       await page.goto(new URL("/st/tianyin", officialUrl).href);
       assert.equal(await page.evaluate(() => localStorage.getItem("account")), token);
-      await assert.rejects(sessions.withTianyinPage(row.id, guard, async () => assert.fail("reused a busy tab")), /TIANYIN_ACCOUNT_BUSY/);
+      await assert.rejects(sessions.withTianyinPage(row, guard, async () => assert.fail("reused a busy tab")), /TIANYIN_ACCOUNT_BUSY/);
     })));
   assert.notEqual(await sessions.readTianyinPage(first.id), await sessions.readTianyinPage(second.id));
   await sessions.closeAccount(first.id);

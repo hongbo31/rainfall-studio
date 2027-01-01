@@ -6,6 +6,7 @@ import FanqieBatchFields, { type FanqieBatchDraft } from "./FanqieBatchFields";
 import FanqieUploadAuthorization from "./FanqieUploadAuthorization";
 import type { LocalArtist } from "./LocalArtistCreator";
 import { rendererQueryRpcKey, scheduleRendererQuery } from "../query-scheduler";
+import { useContractSmsPush } from "../use-contract-sms-push";
 
 const batchStatus = {
   uploading: "正在上传",
@@ -19,7 +20,10 @@ const signatureStatus: Record<FanqieSignatureStage, { title: string; hint?: stri
   open_signing_page: { title: "等待打开签约页", hint: "若新标签页未打开，点番茄页面的「跳转授权」。" },
   open_existing_contract: { title: "正在打开本批合同" },
   verify_generated_contract: { title: "正在核对已生成的合同", hint: "核对本批作品后，自动处理下一批。" },
-  complete_signing: { title: "等待完成签署", hint: "请在签约页完成短信验证和签署，Rainfall 会核对官网回执。" },
+  complete_signing: { title: "正在自动验证签署", hint: "正在读取远控同步的新短信并填写验证码。" },
+  review_document: { title: "正在自动签署文件", hint: "正在完成手写签名并点击签署。" },
+  confirm_signature: { title: "正在完成签署后验证", hint: "正在读取远控短信并完成第二次验证。" },
+  checking_receipt: { title: "正在核对签署回执", hint: "签约页已显示完成，等待番茄更新本批作品状态。" },
 };
 const itemStatus: Record<FanqieDownloadBatchItem["state"], string> = {
   queued: "未执行",
@@ -118,6 +122,7 @@ export default function FanqieDownloadUpload({ accountId, artistCredits, onBusy 
   const savedSignContract = savedBatchSettings?.signContract ?? preview?.signContract ?? defaultFanqieDirectoryPreferences.signContract;
   const limit = draft.limit ?? String(savedLimit);
   const signContract = draft.signContract ?? savedSignContract;
+  useContractSmsPush(batch?.state === "awaiting_signature" && signContract === true, accountId);
   const settings = fanqieDirectoryPreferencesSchema.safeParse({ limit: Number(limit), signContract });
   const ready = preview?.items.filter(item => !item.issue).length ?? 0;
   const blockedSummary = preview?.items.reduce<Record<string, number>>((counts, item) => {
@@ -312,7 +317,9 @@ export default function FanqieDownloadUpload({ accountId, artistCredits, onBusy 
         {batch.items.map(item => <li key={item.id}>
           <strong>{item.title}</strong><span>{item.singer}</span>
           <small>{item.round ? `第 ${item.round} 批 · ` : ""}{isFanqieRecycledRejection(item) ? "番茄已拒绝 · 已回收" : item.officialStatus ?? itemStatus[item.state]}{item.workId ? ` · 作品 ID ${item.workId}` : ""}</small>
-          {item.issue && <small>{issueText(item.issue, item.title, item.state, item.singer)}</small>}
+          {item.pendingSubmissionIssue
+            ? <small>上次确认上传后，番茄提示提交失败，未能定位到具体歌曲。请先核对投稿回执。</small>
+            : item.issue && <small>{issueText(item.issue, item.title, item.state, item.singer)}</small>}
           {reconcileBatch && item.state === "needs_review" && item.issue === "FANQIE_AUDIO_JOB_PENDING" &&
             <button type="button" disabled={!consent || running} onClick={() => void run(item)}>官网确认未投稿并重试</button>}
         </li>)}

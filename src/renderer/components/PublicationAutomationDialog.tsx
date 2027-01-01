@@ -4,6 +4,7 @@ import type { PlatformTarget, PublicationPreview } from "../../shared/platform-c
 import { publicationWorkflowHandler, type WorkflowNodeDefinition } from "../../shared/platform-directory";
 import type { WorkVersion } from "../../shared/work-versions";
 import { useStudio } from "../context";
+import FanqieContracts from "./FanqieContracts";
 import FanqieDownloadUpload from "./FanqieDownloadUpload";
 import type { LocalArtist } from "./LocalArtistCreator";
 import MiguAutomation from "./MiguAutomation";
@@ -38,6 +39,7 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
 }) {
   const { data, runtime, go } = useStudio();
   const [accountId, setAccountId] = useState(() => defaultAccountId ?? (accounts.length === 1 ? accounts[0].id : ""));
+  const [contracts, setContracts] = useState(false);
   const [uploading, setUploading] = useState(false);
   const account = accounts.find(row => row.id === accountId);
   const accountArtists: LocalArtist[] = account && platform === "fanqie"
@@ -47,27 +49,32 @@ export default function PublicationAutomationDialog({ node, platform, accounts, 
   const handler = data.mode === "production" && !runtime.offlineAcceptance && (migu || netease || node.available)
     ? migu ? "migu" : netease ? "netease" : publicationWorkflowHandler(platform) : undefined;
   return <PlatformAutomationPanel title={`${node.label} · ${migu ? "目录发布" : handler === "fanqie" ? "目录上传"
-    : handler === "qishui" ? "发行歌曲" : handler === "netease" ? "内部上传" : "自动化调试"}`}
+    : handler === "qishui" ? "发行歌曲" : handler === "netease" ? "普通专辑发布" : "自动化调试"}`}
     onClose={onClose} closeDisabled={uploading}>
     <label>发布账号<select aria-label="发布账号" value={account?.id ?? ""} disabled={!accounts.length || uploading}
       onChange={event => setAccountId(event.target.value)}>
       <option value="">{accounts.length ? "选择账号" : "暂无账号"}</option>
       {accounts.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
     </select></label>
+    {handler === "fanqie" && account && <div className="actions">
+      <button type="button" aria-pressed={!contracts} disabled={uploading} onClick={() => setContracts(false)}>目录上传</button>
+      <button type="button" aria-pressed={contracts} disabled={uploading} onClick={() => setContracts(true)}>授权合同</button>
+    </div>}
     {!account && handler && <p role="status">执行前请选择发布账号。</p>}
     {!accounts.length && <button type="button" onClick={() => go("platform-accounts", platform)}>管理账号</button>}
     {!handler && <p className="muted">{migu ? "请在真实本地库执行咪咕目录发布。"
       : node.available ? "当前工作区支持本地材料预检" : "自动上传待接入 · 可执行本地材料预检"}</p>}
     {handler === "migu" ? account && <MiguAutomation key={account.id} accountId={account.id} onBusy={setUploading} />
-      : handler === "netease" ? account && <NeteaseInternalPublisher key={account.id} accountId={account.id} />
+      : handler === "netease" ? account && <NeteaseInternalPublisher key={account.id} accountId={account.id} onBusy={setUploading} />
       : handler === "qishui" ? <>
         <QishuiStudioAutomation mode="release" releaseAccountId={account?.id}
           onReleaseAccountChange={id => setAccountId(accounts.some(account => account.id === id) ? id : "")}
           onBusy={setUploading} />
         {account && <details className="qishui-existing-publication"><summary>发布已有作品</summary><QishuiPublisher accountId={account.id} /></details>}
       </>
-      : handler === "fanqie" ? account && <FanqieDownloadUpload key={account.id} accountId={account.id}
-        artistCredits={accountArtists.length === 1 ? accountArtists[0].profile : undefined} onBusy={setUploading} />
+      : handler === "fanqie" ? account && (contracts ? <FanqieContracts key={account.id} accountId={account.id} onBusy={setUploading} />
+        : <FanqieDownloadUpload key={account.id} accountId={account.id}
+        artistCredits={accountArtists.length === 1 ? accountArtists[0].profile : undefined} onBusy={setUploading} />)
       : !migu && <PublicationAutomationForm key={`${handler}:${account?.id}`} platform={platform} account={account} kind={handler === "tme" ? "tme" : "preview"} />}
   </PlatformAutomationPanel>;
 }

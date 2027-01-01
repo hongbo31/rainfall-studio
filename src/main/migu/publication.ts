@@ -26,7 +26,7 @@ type MiguPortalJob = {
   onStep: (step: string, detail?: string) => Promise<void>;
   onFailure: (page: Page, error: Error) => Promise<void>;
   passwordLogin?: MiguPasswordLogin;
-  verifyLogin: (marker: string, checkPage?: () => Promise<void>, maskedAccount?: string) => void | Promise<void>;
+  verifyLogin: (marker: string, checkPage?: () => Promise<void>, maskedAccount?: string, creatorId?: string) => void | Promise<void>;
   beforeFileUpload: (paths: readonly string[]) => void;
   onAudioHandoff: () => void;
 };
@@ -495,7 +495,13 @@ export class MiguPublication {
     let guarded = batch.guarded;
     let activeAccount: string | undefined;
     const guardFile = this.accountGuardFile(selection.accountId);
-    const guards = () => writeState(guardFile, [...guarded]);
+    let creatorKey: string | undefined;
+    let creatorGuard: Map<string, number> | undefined;
+    const guards = () => {
+      writeState(guardFile, [...guarded]);
+      if (creatorKey && creatorGuard)
+        writeState(this.guardFile(selection.accountId, creatorKey), [...creatorGuard]);
+    };
     const batchHashes = new Map<MiguMaterial, string>();
     let committing = false;
     const capture = async (code: string, page?: Page) => {
@@ -537,13 +543,23 @@ export class MiguPublication {
         if (guarded.has(hash)) throw Error("MIGU_BATCH_CHANGED");
         batchHashes.set(song, hash);
       }
-      const claimAccount = () => {
+      const claimAccount = (marker: string) => {
         if (activeAccount) return;
         if (this.activeAccounts.has(scope.accountId)) throw Error("MIGU_RUN_BUSY");
         activeAccount = scope.accountId;
         this.activeAccounts.add(scope.accountId);
         guarded = this.readGuarded(scope.accountId);
-        if ([...batchHashes.values()].some(hash => guarded.has(hash))) throw Error("MIGU_ALREADY_SUBMITTED");
+        // Display names can collide. Only a verified creator marker can
+        // extend the local submission barrier to another account profile.
+        if (/^creator:[1-9]\d{0,31}$/u.test(marker)) {
+          const { identity } = this.identityBinding(scope.accountId, marker);
+          if (this.activeAccounts.has(identity)) throw Error("MIGU_RUN_BUSY");
+          creatorKey = identity;
+          this.activeAccounts.add(identity);
+          creatorGuard = new Map(readState(this.guardFile(scope.accountId, identity), guardSchema) ?? []);
+        }
+        if ([...batchHashes.values()].some(hash => guarded.has(hash) || creatorGuard?.has(hash)))
+          throw Error("MIGU_ALREADY_SUBMITTED");
       };
       const result = await this.options.openPortal({
         accountId: scope.accountId, accountName: scope.accountName, signal,
@@ -551,13 +567,13 @@ export class MiguPublication {
         songs: songs.map(song => ({ title: song.title, audioPath: song.audio.file, coverPath: song.cover.file,
           lyricsPath: song.lyrics.file })),
         ...(portalPasswordLogin && { passwordLogin: portalPasswordLogin }),
-        verifyLogin: passwordLogin ? async (_marker, checkPage) => {
+        verifyLogin: passwordLogin ? async (marker, checkPage, _masked, creatorId) => {
           if (!checkPage) throw Error("MIGU_LOGIN_UNVERIFIED");
           await assertUnchanged();
           await checkPage();
           await checkPlanActive();
-          claimAccount();
-        } : claimAccount,
+          claimAccount(creatorId ? "creator:" + creatorId : marker);
+        } : (marker, _check, _masked, creatorId) => claimAccount(creatorId ? "creator:" + creatorId : marker),
         beforeFileUpload: verifyFiles,
         onAudioHandoff: () => { this.loginRuns.delete(scope.accountId); },
         onFailure: (page, error) => capture(miguPublicationFailure(error).code, page),
@@ -577,7 +593,10 @@ export class MiguPublication {
             await checkPlanActive();
           }
           if (step === "submitting" && !committing) {
-            for (const [song, hash] of batchHashes) guarded.set(hash, song.audio.bytes);
+            for (const [song, hash] of batchHashes) {
+              guarded.set(hash, song.audio.bytes);
+              creatorGuard?.set(hash, song.audio.bytes);
+            }
             guards();
             committing = true;
             if (plan) persist();
@@ -604,7 +623,10 @@ export class MiguPublication {
         for (const song of songs) {
           if (!clean.has(song.title)) continue;
           const hash = batchHashes.get(song);
-          if (this.removeSong(song, status) && hash && !retainGuard.has(hash)) guarded.delete(hash);
+          if (this.removeSong(song, status) && hash && !retainGuard.has(hash)) {
+            guarded.delete(hash);
+            creatorGuard?.delete(hash);
+          }
         }
         try { guards(); }
         catch { (status.cleanupErrors ??= []).push(miguErrors.MIGU_STATE_UNAVAILABLE); }
@@ -642,6 +664,7 @@ export class MiguPublication {
         submitting: committing });
     } finally {
       if (activeAccount) this.activeAccounts.delete(activeAccount);
+      if (creatorKey) this.activeAccounts.delete(creatorKey);
       if (status.state === "completed" || status.state === "partial_failed") status.step = "finished";
       status.finishedAt = new Date().toISOString();
       this.trace(status, { published: status.publishedTitles.length, failed: status.failedTitles.length, removed: status.removedFiles });

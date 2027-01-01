@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
   artistNameFromSinger, artistNameLimit, artistProfileSchema, baseArtistDefaults,
-  secondSingerSchema, type ArtistMusicType, type ArtistProfile, type ArtistSongAttribute, type SecondSinger,
+  secondSingerSchema, type ArtistMusicType, type NeteaseArtistProfile, type ArtistSongAttribute, type SecondSinger,
 } from "../shared/local-artist";
 import type { ArtistDefaults } from "../shared/schemas";
 import type { Repository, Row } from "./database";
 import { assertLyricStyleSource } from "./lyric-styles";
+import { publicationDirectoryPart } from "./download-filenames";
+import { neteaseCoverMinEdge, neteaseTemplateNameLimit } from "../shared/netease-album";
 
 const importMarker = "account-local-artists:imported-v1";
 
@@ -53,13 +55,21 @@ type SaveLocalArtist = {
   originalWorkId?: string | null;
   isAiWork?: boolean;
   hasCopyrightProof?: boolean;
-  profile: ArtistProfile;
+  profile: NeteaseArtistProfile;
   secondSinger?: SecondSinger | null;
   promptTemplateId: string | null;
   lyricStyleId?: string | null;
 };
 
+const folderKey = (name: string) => publicationDirectoryPart(name).toLowerCase();
+
 function saveArtist(repo: Repository, artist: Row) {
+  if (artist.accountId && artist.defaults?.neteaseAlbum) {
+    const current = folderKey(artist.name);
+    if (repo.accountLocalArtistsByAccount(artist.accountId).some(other =>
+      other.id !== artist.id && other.defaults?.neteaseAlbum && folderKey(other.name) === current))
+      throw Error("NETEASE_TEMPLATE_NAME_DUPLICATE");
+  }
   const saved = repo.save("accountLocalArtists", artist);
   saveArtistReference(repo, saved);
   return saved;
@@ -71,9 +81,13 @@ export function saveAccountLocalArtist(repo: Repository, input: SaveLocalArtist)
   return repo.transaction(() => {
     const previous = id ? repo.get("accountLocalArtists", id) : undefined;
     if (previous?.revision !== expected) throw Error("REVISION_CONFLICT");
+    if (defaults.neteaseAlbum && defaults.coverResolution !== undefined && defaults.coverResolution < neteaseCoverMinEdge)
+      throw Error("NETEASE_ALBUM_COVER_RESOLUTION");
+    if (defaults.neteaseAlbum && !accountId) throw Error("ARTIST_ACCOUNT_MISMATCH");
     if (accountId) {
       if (previous?.accountId && previous.accountId !== accountId) throw Error("ARTIST_ACCOUNT_MISMATCH");
-      repo.get("accounts", accountId);
+      const owner = repo.get("accounts", accountId);
+      if (defaults.neteaseAlbum && owner.provider !== "netease") throw Error("ARTIST_ACCOUNT_MISMATCH");
     }
     if (promptTemplateId && !repo.maybe("promptTemplates", promptTemplateId)) throw Error("ARTIST_PROMPT_NOT_FOUND");
     const lyricStyleId = input.lyricStyleId === undefined && !promptTemplateId ? previous?.lyricStyleId : input.lyricStyleId;
@@ -85,7 +99,7 @@ export function saveAccountLocalArtist(repo: Repository, input: SaveLocalArtist)
       ...current,
       id: id ?? randomUUID(),
       revision: (previous?.revision ?? 0) + 1,
-      name: singerChanged ? artistNameFromSinger(profile.singer) : previous.name,
+      name: defaults.neteaseAlbum?.name ?? (singerChanged ? artistNameFromSinger(profile.singer) : previous.name),
       ...(accountId ? { accountId } : {}),
       defaults,
       ...(musicType ? { musicType } : {}),
@@ -106,8 +120,9 @@ type ScopedArtist = { id: string; expected: number; accountId: string };
 
 export function assignAccountLocalArtist(repo: Repository, { id, expected, accountId }: ScopedArtist) {
   return repo.transaction(() => {
-    repo.get("accounts", accountId);
     const artist = repo.get("accountLocalArtists", id);
+    const owner = repo.get("accounts", accountId);
+    if (artist.defaults?.neteaseAlbum && owner.provider !== "netease") throw Error("ARTIST_ACCOUNT_MISMATCH");
     if (artist.accountId === accountId) return artist;
     if (artist.accountId) throw Error("ARTIST_ACCOUNT_MISMATCH");
     if (artist.revision !== expected) throw Error("REVISION_CONFLICT");
@@ -121,11 +136,14 @@ export function detachAccountLocalArtists(repo: Repository, accountId: string) {
 }
 
 function copyName(artist: Row, roster: Row[]) {
-  const names = new Set(roster.map(row => row.name));
+  const netease = !!artist.defaults?.neteaseAlbum;
+  const key = netease ? folderKey : (name: string) => name;
+  const names = new Set(roster.map(row => key(row.name)));
+  const limit = netease ? neteaseTemplateNameLimit : artistNameLimit;
   for (let index = 1; ; index++) {
     const suffix = index === 1 ? "（副本）" : `（副本 ${index}）`;
-    const name = artistNameFromSinger(artist.name, artistNameLimit - suffix.length) + suffix;
-    if (!names.has(name)) return name;
+    const name = artistNameFromSinger(artist.name, limit - suffix.length) + suffix;
+    if (!names.has(key(name))) return name;
   }
 }
 
@@ -145,7 +163,9 @@ export function copyAccountLocalArtist(repo: Repository, { id, expected, account
     const secondSinger = secondSingerSchema.nullish().parse(source.secondSinger);
     return saveArtist(repo, {
       id: requestId, revision: 1, accountId, name, copiedFrom: id, copiedFromRevision: expected,
-      defaults: source.defaults, profile: source.profile, promptTemplateId: source.promptTemplateId,
+      defaults: source.defaults?.neteaseAlbum
+        ? { ...source.defaults, neteaseAlbum: { ...source.defaults.neteaseAlbum, name } } : source.defaults,
+      profile: source.profile, promptTemplateId: source.promptTemplateId,
       ...(source.lyricStyleId ? { lyricStyleId: source.lyricStyleId } : {}),
       ...(source.musicType ? { musicType: source.musicType } : {}),
       ...(source.songAttribute ? { songAttribute: source.songAttribute } : {}),

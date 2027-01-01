@@ -183,6 +183,7 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
   const row = repo.maybe("settings", runKey(accountId, id))?.value;
   if (!row) return null;
   const { phase, title, releaseUrl, projectUrl, alternateTitle, conversationUrl, candidateId, aiCandidateDurations, aiExport,
+    exportVariant, exportScreenshotId, exportScreenshotReason,
     promptTemplateId } = QishuiStudioCheckpointSchema.parse(row);
   if (phase === "conversation-ready" && conversationUrl) return { requestId: id, title, state: "completed",
     step: "ai-conversation-ready", conversationUrl, candidateId, sourcePromptTemplateId: promptTemplateId,
@@ -191,14 +192,17 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
     step: phase === "reviewing" ? "in-review" : projectUrl ? "project-link-ready" : releaseUrl ? "ai-release-link-ready" : "export-complete",
     ...(projectUrl ? { projectUrl, candidateId, sourcePromptTemplateId: promptTemplateId } : {}), ...(releaseUrl ? { releaseUrl } : {}),
     ...(alternateTitle ? { alternateTitle } : {}), ...(aiExport ? { exportProgress: [aiExport[0].state, aiExport[1].state] } : {}) };
-  if (phase === "exporting") return { requestId: id, title, candidateId: row.candidateId, state: "unknown",
-    step: aiExport ? "ai-export-review" : "exporting-first", reason: aiExport ? qishuiAiExportReview : "QISHUI_EXPORT_RECEIPT_UNKNOWN",
+  if (phase === "exporting") return { requestId: id, title: exportVariant === "B" ? alternateTitle ?? title : title,
+    candidateId: row.candidateId, state: "unknown",
+    ...(exportScreenshotId ? { screenshotId: exportScreenshotId } : { screenshotReason: exportScreenshotReason ?? "interrupted" }),
+    step: aiExport ? "ai-export-review" : exportVariant === "B" ? "exporting-second" : "exporting-first", reason: aiExport ? qishuiAiExportReview : "QISHUI_EXPORT_RECEIPT_UNKNOWN",
     conversationUrl, alternateTitle, aiExport,
     ...(aiExport ? { exportProgress: [aiExport[0].state, aiExport[1].state],
       exportCanResume: qishuiAiExportCanResume(aiExport) } : {}) };
   if (phase === "generated") return { requestId: id, title, candidateId: row.candidateId,
     state: "candidate_ready", step: "candidate-ready" };
   if (phase === "classic-instrumental-ready") return { requestId: id, title, candidateId, alternateTitle,
+    ...(row.alternateCandidateId ? { alternateCandidateId: row.alternateCandidateId } : {}),
     state: "completed", step: "classic-instrumental-ready", sourcePromptTemplateId: promptTemplateId };
   const dispatched = phase === "releasing" || phase === "submitting";
   return { requestId: id, title, candidateId: row.candidateId, state: "unknown",
@@ -206,7 +210,7 @@ export function readQishuiStudioRun(repo: Repository, accountId: string, request
     ...(projectUrl ? { projectUrl } : {}), ...(releaseUrl ? { releaseUrl } : {}),
     ...(conversationUrl ? { conversationUrl, sourcePromptTemplateId: promptTemplateId,
       ...(aiCandidateDurations ? { aiCandidateDurations } : {}),
-      ...(phase === "releasing" ? { releaseCanResume: true } : {}) } : {}),
+      ...(phase === "releasing" && !row.cutoffCandidateId ? { releaseCanResume: true } : {}) } : {}),
     reason: phase === "generating" ? "QISHUI_GENERATION_RECEIPT_UNKNOWN" : "QISHUI_RELEASE_RECEIPT_UNKNOWN" };
 }
 
@@ -251,10 +255,27 @@ export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
     }
     if (previous?.phase === "reviewing" && next.phase === "reviewing" &&
       previous.title === next.title && previous.promptTemplateId === next.promptTemplateId) return true;
+    // Classic exports may advance A -> B and attach one in-progress page to the same candidate.
+    const exportUpdate = previous?.phase === "exporting" && next.phase === "exporting" &&
+      !previous.aiExport && !next.aiExport && !!next.exportVariant &&
+      JSON.stringify(previous.publication) === JSON.stringify(next.publication) &&
+      previous.alternateTitle === next.alternateTitle &&
+      (previous.exportVariant === "A" && next.exportVariant === "B" ||
+        previous.exportVariant === next.exportVariant && !previous.exportScreenshotId &&
+          !!(next.exportScreenshotId || next.exportScreenshotReason));
+    // Only a recorded refusal can advance the submitted song to its bound sibling once.
+    const switchAfterCutoff = previous?.phase === "submitting" && !previous.cutoffCandidateId &&
+      next.phase === "releasing" && !!previous.candidateId && next.cutoffCandidateId === previous.candidateId &&
+      !!previous.alternateCandidateId && next.candidateId === previous.alternateCandidateId &&
+      previous.candidateId !== next.candidateId && previous.alternateTitle === next.title &&
+      !previous.projectUrl && !next.projectUrl && !next.releaseUrl && !next.alternateCandidateId &&
+      previous.conversationUrl === next.conversationUrl &&
+      (previous.conversationUrl || previous.candidateId.split("_")[0] === next.candidateId.split("_")[0]) &&
+      JSON.stringify(previous.publication) === JSON.stringify(next.publication);
     const allowed = previous
       ? previous.phase === "generating" && ["generated", "classic-instrumental-ready", "exporting", "conversation-ready"].includes(next.phase) ||
         previous.phase === "exporting" && (next.phase === "exported" ||
-          next.phase === "exporting" && !!previous.aiExport && !!next.aiExport) ||
+          exportUpdate || next.phase === "exporting" && !!previous.aiExport && !!next.aiExport) ||
         (["generated", "classic-instrumental-ready", "conversation-ready"].includes(previous.phase) ||
           previous.phase === "exported" && !!previous.projectUrl && previous.projectUrl === next.projectUrl) && next.phase === "releasing" ||
         previous.phase === "releasing" && next.phase === "releasing" && !!previous.projectUrl &&
@@ -276,7 +297,7 @@ export function recordQishuiStudioCheckpoint(repo: Repository, raw: unknown) {
           !transitions[entry.state].includes(updated.state) ||
           entry.artifact && JSON.stringify(updated.artifact) !== JSON.stringify(entry.artifact);
       }) || next.phase === "exported" && next.aiExport.some(entry => entry.state !== "archived"));
-    if (!allowed || !sameCandidate || invalidExport || next.aiExport &&
+    if (!(switchAfterCutoff || allowed && sameCandidate && previous?.cutoffCandidateId === next.cutoffCandidateId) || invalidExport || next.aiExport &&
         (!next.conversationUrl || next.publication.platform !== "fanqie" || !["exporting", "exported"].includes(next.phase) ||
           !previous?.aiExport && (next.phase !== "exporting" || next.aiExport.some(entry => entry.state !== "missing"))) ||
         previous && (previous.promptTemplateId !== next.promptTemplateId ||

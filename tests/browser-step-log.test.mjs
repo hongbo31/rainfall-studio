@@ -11,7 +11,7 @@ const { outputFiles: [bundle] } = await build({
   stdin: { resolveDir: project, contents: "export * from './src/main/browser-step-log';" },
   bundle: true, write: false, platform: "node", format: "esm",
 });
-const { withBrowserStepLog, markBrowserStage, traceBrowserOperation, readBrowserStepLogs } =
+const { withBrowserStepLog, recordBrowserStep, markBrowserStage, traceBrowserOperation, readBrowserStepLogs } =
   await import("data:text/javascript;base64," + Buffer.from(bundle.contents).toString("base64"));
 
 async function fixture(t) {
@@ -48,6 +48,17 @@ test("records ordered stage, wait and click operations with durations", async t 
   assert.equal((await readBrowserStepLogs(root, { requestId, limit: 100 })).length, rows.length);
 });
 
+test("classic rename and recovery identify the failing check in the operation log", async t => {
+  const root = await fixture(t), requestId = randomUUID();
+  await withBrowserStepLog(root, "qishui", requestId, async () => {
+    for (const code of ["QISHUI_EXPORT_RENAME_UNVERIFIED", "QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED"])
+      await recordBrowserStep("wait", "error", code, { code });
+  });
+  const rows = await readBrowserStepLogs(root, { requestId, platform: "qishui", limit: 10 });
+  assert.equal(rows.find(row => row.code === "QISHUI_EXPORT_RENAME_UNVERIFIED").reason, "音轨完整名称未核对通过");
+  assert.equal(rows.find(row => row.code === "QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED").reason, "本轮歌曲身份未核对通过");
+});
+
 test("errors retain a safe cause category without storing private content", async t => {
   const root = await fixture(t), requestId = randomUUID(), secret = "C:\\private\\lyrics.txt 中文歌词";
   await assert.rejects(withBrowserStepLog(root, "qishui", requestId, async () => {
@@ -71,4 +82,25 @@ test("Qishui candidate identity failure records the reason before opening the ac
     })), /QISHUI_AI_CANDIDATE_IDENTITY_CHANGED/u);
   const rows = await readBrowserStepLogs(root, { requestId, platform: "qishui" });
   assert.equal(rows.find(row => row.phase === "error").reason, "本轮歌曲身份未核对通过");
+});
+
+test("retryable page diagnostics finish before retry and cannot replace the original exception", async t => {
+  const root = await fixture(t), requestId = randomUUID();
+  const seen = [];
+  const observe = async row => {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    seen.push([row.requestId, row.step, row.code]);
+    throw Error("diagnostics unavailable");
+  };
+  await withBrowserStepLog(root, "qishui", requestId, async () => {
+    await recordBrowserStep("wait", "error", "editor-export-failure-observed", { code: "QISHUI_EXPORT_FAILED_CARD" });
+    assert.deepEqual(seen, [[requestId, "editor-export-failure-observed", "QISHUI_EXPORT_FAILED_CARD"]]);
+    const original = Error("QISHUI_EXPORT_RETRY_UNCONFIRMED");
+    await assert.rejects(traceBrowserOperation("click", "submit", "button", 100, async () => { throw original; }),
+      error => error === original);
+    assert.equal(seen.length, 2);
+  }, observe);
+  await withBrowserStepLog(root, "qishui", randomUUID(), () =>
+    recordBrowserStep("wait", "error", "independent", { code: "OTHER" }));
+  assert.equal(seen.length, 2);
 });

@@ -103,6 +103,23 @@ test("automatic artist work uses the background mode and keeps an existing task 
   assert.equal(task.pages()[0].closed, false);
 });
 
+test("visible contract scan reconnects a stale window once and preserves an active editor",async t=>{
+  const { catalog, launches }=await fixture(t);
+  await catalog.ensureOpen();
+  await catalog.openContractWindow();
+  assert.deepEqual(launches.map(row=>row.headless),[true,false]);
+  const closed=launches[1].context;
+  await closed.pages()[0].close();
+  await catalog.openContractWindow();
+  assert.equal(closed.closed,true);
+  assert.deepEqual(launches.map(row=>row.headless),[true,false,false]);
+  const current=launches[2].context.pages()[0];
+  current.currentUrl="https://www.letsign.com/fixture";
+  await catalog.openContractWindow();
+  assert.equal(current.closed,false);
+  assert.equal(launches.length,3);
+});
+
 test("manual open can replace a background context and automation preserves a visible upload editor", async t => {
   const { catalog, launches } = await fixture(t);
   await catalog.ensureOpen();

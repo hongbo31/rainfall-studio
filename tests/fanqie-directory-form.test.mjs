@@ -335,6 +335,20 @@ test('directory upload bounds repair of a persistent error in a single-song form
   assert.ok(timeline.some(event => event.phase === 'error' && event.error?.message === 'FANQIE_DIRECTORY_REPAIR_LIMIT' && event.songIndex === 0));
 });
 
+for (const variant of ['split', 'ambiguous']) test('submission notice mapping: ' + variant, {timeout: 60_000}, async t => {
+  const {context, first, site, callbacks} = await setup(t, {confirmError: variant});
+  const verified = [];
+  callbacks.verifyUnsubmitted = async index => {
+    verified.push(index);
+    throw Error('STOP_AT_RECEIPT_GUARD');
+  };
+  await assert.rejects(execute(context, [first], callbacks), {
+    message: variant === 'split' ? 'STOP_AT_RECEIPT_GUARD' : 'FANQIE_SUBMISSION_REJECTION_UNMAPPED',
+  });
+  assert.deepEqual(verified, variant === 'split' ? [0] : []);
+  assert.deepEqual(site.events.filter(event => ['confirm','delete'].includes(event.kind)).map(event => event.kind), ['confirm']);
+});
+
 test('directory upload records a frontend error after final confirmation without clicking again', {timeout: 60_000}, async t => {
   const {context, first, site, timeline, callbacks} = await setup(t, {confirmError: true});
   await assert.rejects(execute(context, [first], callbacks), /FANQIE_UPLOAD_PAGE_ERROR/);

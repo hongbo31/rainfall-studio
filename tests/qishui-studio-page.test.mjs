@@ -1,23 +1,29 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { installSplitAudio } from "./fixtures/qishui-split-audio.mjs";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { launchHeadlessChromium } from "../scripts/lib/headless-chromium.mjs";
 
 const { outputFiles } = await build({
-  stdin: { contents: 'export * from "./src/main/qishui-studio-page"; export { QishuiStudio } from "./src/main/qishui-studio"; export { clickQishuiSongDetailAction, retryQishuiDetailAction } from "./src/main/qishui-song-detail-action"; export { readBrowserStepLogs, withBrowserStepLog } from "./src/main/browser-step-log";', resolveDir: process.cwd() },
-  bundle: true, write: false, platform: "node", format: "esm",
+  stdin: { contents: 'export { recordQishuiStudioCheckpoint } from "./src/core/qishui-studio"; export * from "./src/main/qishui-studio-page"; export { QishuiStudio } from "./src/main/qishui-studio"; export { clickQishuiSongDetailAction, retryQishuiDetailAction } from "./src/main/qishui-song-detail-action"; export { readBrowserStepLogs, withBrowserStepLog } from "./src/main/browser-step-log";', resolveDir: process.cwd() },
+  bundle: true, packages: "external", write: false, platform: "node", format: "cjs",
 });
+// Load native dependencies with the desktop host's CommonJS resolution for redacted screenshots.
+const mod = { exports: {} };
+new Function("module", "exports", "require", "__dirname", outputFiles[0].text)(
+  mod, mod.exports, createRequire(import.meta.url), import.meta.dirname);
 const {
-  prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
+  recordQishuiStudioCheckpoint, prepareQishuiCreation, generateQishuiCandidate, openQishuiCandidateRelease,
   prepareQishuiAuthorization, authorizeQishuiRelease, waitForQishuiExportDialogReady,
-  findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, openQishuiClassicCandidateEditor, splitQishuiClassicTwoTracks,
+  findQishuiExportDialog, clickQishuiExportWithReceipt, exportQishuiCandidate, renameQishuiClassicSource, openQishuiClassicCandidateEditor, splitQishuiClassicTwoTracks,
   deleteQishuiUnlinkedProjects, releaseAudioReadiness, QishuiStudio, clickQishuiSongDetailAction, retryQishuiDetailAction,
   readBrowserStepLogs, withBrowserStepLog,
-} = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+} = mod.exports;
 
 const origin = "https://music.douyin.com";
 
@@ -322,6 +328,75 @@ test("导出两次点击均无请求和页面变化时明确停止", async t => 
   assert.equal(await page.locator("body").getAttribute("data-export-clicks"), "2");
 });
 
+test("经典编辑器按同一条原音轨核对完整改名，覆盖遮罩、失焦和同前缀错误", async t => {
+  const { page, guard } = await setup(t);
+const goal = "凌晨街角那盏没有熄灭的灯";
+  async function mount(mode) {
+    await page.evaluate(({ mode, goal }) => {
+      document.body.innerHTML = '<section data-track-id="12-first"><div data-testid="track-header">' +
+        '<div class="trackNameInputWrapper-replay"></div></div></section>' +
+        '<div data-testid="track-header" data-track-id="another"><span title="双击重命名">伴奏</span></div>';
+      const box = document.querySelector(".trackNameInputWrapper-replay");
+      let stored = "旧名称";
+      const render = () => {
+        const control = document.createElement("div");
+        if (stored === "旧名称") control.title = "双击重命名";
+        else control.className = "trackNameDisabledOverlay-replay";
+        control.textContent = mode.startsWith("ellipsis") && stored !== "旧名称" ? stored.slice(0, 6) + "…" : stored;
+        if (mode === "ellipsis-tooltip" && stored !== "旧名称") control.title = stored;
+        if (mode === "ellipsis-stored" && stored !== "旧名称") {
+          const previous = document.createElement("input");
+          previous.value = stored;
+          previous.readOnly = true;
+          box.replaceChildren(previous, control);
+          return;
+        }
+        control.ondblclick = () => {
+          if (mode === "ellipsis-tooltip" && stored !== "旧名称") throw Error("must use tooltip");
+          const field = document.createElement("input");
+          field.value = stored;
+          field.onkeydown = event => {
+            if (event.key === "Escape") return render();
+            if (event.key !== "Enter" || mode === "blur" || mode === "draft") return;
+            stored = mode === "ellipsis-wrong" ? goal.slice(0, 6) + "错误后缀" : field.value;
+            if (mode === "replacement") box.closest("section").dataset.trackId = "different";
+            if (mode === "other") {
+              document.querySelector('[data-track-id="another"] span').textContent = goal;
+              stored = "旧名称";
+            }
+            render();
+          };
+          field.onblur = () => {
+            if (mode !== "blur") return;
+            stored = field.value;
+            render();
+          };
+          box.replaceChildren(field);
+          field.focus();
+        };
+        box.replaceChildren(control);
+      };
+      render();
+    }, { mode, goal });
+  }
+  for (const mode of ["full", "ellipsis", "ellipsis-tooltip", "ellipsis-stored", "blur"]) {
+    await mount(mode);
+    await renameQishuiClassicSource(page, "旧名称", goal, guard, 3300);
+    assert.equal(await page.locator("input:enabled:not([readonly])").count(), 0, mode);
+    assert.equal(await page.getByTestId("track-header").last().innerText(), "伴奏");
+  }
+  await mount("full");
+  await page.evaluate(() => {
+    const header = document.querySelector('[data-testid="track-header"]');
+    header.after(header.cloneNode(true));
+  });
+  await assert.rejects(renameQishuiClassicSource(page, "旧名称", goal, guard, 1200), /QISHUI_EXPORT_RENAME_UNVERIFIED/u);
+  for (const mode of ["ellipsis-wrong", "other", "replacement", "draft"]) {
+    await mount(mode);
+    await assert.rejects(renameQishuiClassicSource(page, "旧名称", goal, guard, 1700), /QISHUI_EXPORT_RENAME_UNVERIFIED/u, mode);
+  }
+});
+
 for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
   const platform = scenario === "fanqie" ? "fanqie" : "qishui";
   const unrelated = scenario === "unrelated-split";
@@ -428,6 +503,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
             two.onclick = () => {
               document.body.dataset.sourceSplit = String(Number(document.body.dataset.sourceSplit ?? "0") + 1);
               editor.insertAdjacentHTML("beforeend", '<div style="height:10px" data-testid="track-volume-slider"></div>'.repeat(2));
+              window.renderSplitAudio();
               document.body.dataset.splitTracksReadyAt = String(performance.now());
               two.remove();
               menu.remove();
@@ -444,6 +520,7 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
                 <span title="双击重命名">${kind}</span><div style="height:10px" data-testid="track-volume-slider"></div></div>`,
             }));
           }
+          window.renderSplitAudio();
           document.body.dataset.splitTracksReadyAt = String(performance.now());
         }
         trackTitle.ondblclick = () => {
@@ -451,6 +528,9 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
           field.onkeydown = event => {
             if (event.key === "Enter") {
               trackTitle.textContent = field.value;
+              // Same track, changed DOM after Enter, as seen on the failed first export.
+              trackTitle.removeAttribute("title");
+              trackTitle.className = "trackNameDisabledOverlay-current";
               field.remove();
             }
           };
@@ -593,6 +673,8 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
     if (platform === "fanqie") page.on("domcontentloaded", () => {
       void page.evaluate(installEditorFixture, fixture).catch(() => undefined);
     });
+    await page.addInitScript(installSplitAudio);
+    await page.evaluate(installSplitAudio);
     await page.evaluate(installEditorFixture, fixture);
     const operation = exportQishuiCandidate(page, candidate, title,
       { ...input, publication: { platform }, exportMode: "mixing-mastering", masteringStyle: "standard" }, guard,
@@ -618,7 +700,8 @@ for (const scenario of ["qishui", "fanqie", "split-ready", "unrelated-split"]) {
     assert.equal(state.historicalMore, undefined);
     assert.equal(state.wrongWaveform, undefined);
     assert.equal(state.sourceSplit, splitReady ? undefined : "1");
-    assert.ok(Number(state.editorPublishClickedAt) - Number(state.splitTracksReadyAt) >= 10_000);
+    // The editor now gates on stable loaded tracks rather than a fixed ten-second sleep.
+    assert.ok(Number(state.editorPublishClickedAt) - Number(state.splitTracksReadyAt) >= 1_200);
     if (platform === "qishui") {
       assert.equal(await page.getByTestId("track-header").getByText(title, { exact: true }).count(), 1);
       assert.deepEqual(result, { projectUrl });
@@ -2708,6 +2791,74 @@ const inlineAstraRelease = title => astraRelease(title).split('<button data-acti
     }
   </script>`;
 
+for (const outcome of ["通过", "再次截断", "手动", "回执冲突", "缺失"]) test(
+  `汽水确认授权并发布后截断只换本批第二首（${outcome}）`, { timeout: 55_000 }, async t => {
+    const warning = "音频结尾有明显截断感，请调整淡出效果后重新上传";
+    const library = studio.replace("/console/complete-publish?title=", "/console/complete-publish-astra?title=") +
+      "<script>addCard('401_403','原曲甲',180000);" +
+      (outcome === "缺失" ? "" : "addCard('401_402','原曲乙',180000);") +
+      "addCard('501_502','原曲乙',180000)</script>";
+    const { page, input, settings, guard } = await setup(t, library, title => {
+      const rejected = title === "原曲甲" || outcome === "再次截断";
+      return inlineAstraRelease(title).replace('<div id="review"', '<div id="cutoff" hidden>' + warning + '</div><div id="review"')
+        .replace("document.querySelector('#review').hidden = false;", `
+          console.log("submitted:" + ${JSON.stringify(title)});
+          setTimeout(() => {
+            document.querySelector('#cutoff').hidden = ${!rejected};
+            document.querySelector('#review').hidden = ${rejected && outcome !== "回执冲突"};
+          }, 180);`);
+    });
+    const submitted = [];
+    page.context().on("console", msg => {
+      if (msg.text().startsWith("submitted:")) submitted.push(msg.text().slice(10));
+    });
+    const root = await studioLogRoot(t);
+    const records = [], rows = new Map();
+    const repo = {
+      transaction: action => action(),
+      maybe: (table, id) => table === "accounts" ? { id, provider: "miaoxiang" } : rows.get(id),
+      save: (_, row) => rows.set(row.id, row),
+      invalidatePublicationHistory: () => {},
+    };
+    const source = { requestId: input.requestId, state: "completed", step: "classic-instrumental-ready",
+      candidateId: "401_403", title: "原曲甲", alternateTitle: "原曲乙" };
+    const base = { accountId: input.accountId, requestId: input.requestId, promptTemplateId: null, at: new Date().toISOString() };
+    recordQishuiStudioCheckpoint(repo, { ...base, phase: "generating" });
+    recordQishuiStudioCheckpoint(repo, { ...base, candidateId: source.candidateId, title: source.title,
+      alternateTitle: source.alternateTitle, phase: source.step });
+    const runner = new QishuiStudio(root, async row => {
+      recordQishuiStudioCheckpoint(repo, row);
+      records.push(row);
+    });
+    const runId = randomUUID();
+    runner.releaseClassicInstrumental(source, settings, guard, async () => page, undefined,
+      outcome === "手动" ? { confirmAuthorization: true } : { plan: { runId, check: async () => {}, releaseSource: { field: "candidateId" } } });
+    await waitForRound(runner, input.accountId);
+    const result = runner.status(input.accountId);
+    const switched = !["回执冲突", "缺失"].includes(outcome);
+    assert.equal(result.candidateId, switched ? "401_402" : "401_403", JSON.stringify(result));
+    assert.deepEqual(submitted, switched && outcome !== "手动" ? ["原曲甲", "原曲乙"] : ["原曲甲"]);
+    assert.equal(result.state, { 通过: "completed", 再次截断: "failed", 手动: "authorization",
+      回执冲突: "unknown", 缺失: "failed" }[outcome], JSON.stringify(result));
+    if (switched) {
+      assert.equal(records[2].cutoffCandidateId, source.candidateId);
+      assert.throws(() => recordQishuiStudioCheckpoint(repo, records[0]), /CHECKPOINT_CHANGED/u);
+    }
+    if (outcome === "通过") {
+      assert.deepEqual(records.map(row => row.phase), ["releasing", "submitting", "releasing", "submitting", "reviewing"]);
+      const folder = path.join(root, "diagnostics", "automation");
+      const files = await readdir(folder);
+      const json = files.find(file => file.endsWith(".json"));
+      const evidence = JSON.parse(await readFile(path.join(folder, json), "utf8"));
+      assert.equal(evidence.code, "QISHUI_RELEASE_SUBMITTED_AUDIO_CUTOFF");
+      assert.equal(evidence.runId, runId);
+      assert.ok(files.includes(json.replace(".json", ".png")));
+      assert.doesNotMatch(await readFile(path.join(folder, json.replace(".json", ".html")), "utf8"), /原曲甲|<script/u);
+    }
+    await runner.closePlanPages(runId);
+  });
+
+
 test("汽水确认授权并发布前重新等待完整版和高光片段上传", async t => {
   const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
   const title = "暖罄鸣弦";
@@ -2900,15 +3051,83 @@ test("汽水页内授权勾选被官网重置后阻止提交", async t => {
   assert.equal(await page.locator("#review").isVisible(), false);
 });
 
+test("汽水发布后原表单仍在，分行的上传回执只确认一次", async t => {
+  const { page, settings, guard } = await setup(t, studio, title => inlineAstraRelease(title)
+    .replace('<div id="review" hidden>已完成作品上传，审核中...</div>',
+      '<section id="review" hidden><div><div><h2>已完成作品上传</h2><p>审核中...</p></div>' +
+      '<div><button><span>查看作品</span></button></div></div><img></section>'));
+  const title = "本次候选";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  let submittedAt, dispatches = 0;
+  await authorizeQishuiRelease(page, title, terms, settings, () => {
+    if (submittedAt && Date.now() - submittedAt > 4500) throw Error("fixture missing split review receipt");
+  }, () => { submittedAt = Date.now(); dispatches++; });
+  assert.equal(dispatches, 1);
+  assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+  assert.equal(await page.locator("#review").isVisible(), true);
+});
+
+test("汽水忽略隐藏分行回执、其他作品状态和仅上传成功的提示，超时不重发", async t => {
+  const { page, settings, guard } = await setup(t, studio, title => inlineAstraRelease(title)
+    .replace("document.querySelector('#review').hidden = false;", `
+      document.body.insertAdjacentHTML('beforeend',
+        '<section hidden><h2>已完成作品上传</h2><p>审核中...</p><button>查看</button></section>' +
+        '<section><h2>作品上传成功</h2><p>请等待上传完成</p><button>返回</button></section>' +
+        '<section><h2>其他作品</h2><p>审核中</p><button>查看</button></section>' +
+        '<section><h2>发布成功</h2><p>审核中，提交失败</p><button>查看</button></section>');
+    `));
+  const title = "本次候选";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  let dispatches = 0;
+  await assert.rejects(authorizeQishuiRelease(page, title, terms, settings, guard, () => {
+    dispatches++;
+    setTimeout(() => t.mock.timers.setTime(Date.now() + 90_001), 1200);
+  }), /QISHUI_RELEASE_RECEIPT_UNKNOWN/u);
+  assert.equal(dispatches, 1);
+  assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+});
+
+test("汽水已有审核回执时阻止再次点击发布", async t => {
+  const { page, settings, guard } = await setup(t, studio, inlineAstraRelease);
+  const title = "本次候选";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  await page.locator("#review").evaluate(node => { node.hidden = false; });
+  let dispatches = 0;
+  await assert.rejects(authorizeQishuiRelease(page, title, terms, settings, guard, () => {
+    dispatches++;
+  }), /QISHUI_RELEASE_PAGE_UNVERIFIED/u);
+  assert.equal(dispatches, 0);
+  assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox"]);
+});
+
+test("汽水分行结果显示发布失败时优先报告页面错误，避免用同时出现的回执冲掉错误", async t => {
+  const { page, settings, guard } = await setup(t, studio, title => inlineAstraRelease(title)
+    .replace("document.querySelector('#review').hidden = false;", `
+      document.querySelector('#review').hidden = false;
+      document.body.insertAdjacentHTML('beforeend',
+        '<section><h2>作品发布失败</h2><p>请核对发布状态</p><button>返回</button></section>');
+    `));
+  const title = "本次候选";
+  await page.goto(origin + "/console/complete-publish-astra?title=" + encodeURIComponent(title));
+  const terms = await prepareQishuiAuthorization(page, title, settings, guard);
+  await assert.rejects(authorizeQishuiRelease(page, title, terms, settings, guard, () => {}),
+    /QISHUI_RELEASE_REVIEW_PAGE_ERROR/u);
+  assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
+});
+
 test("汽水已点发布后发现页面报错，为待对账步骤保存截图", { timeout: 35_000 }, async t => {
   const { page, input, settings, guard } = await setup(t, studio, title => inlineAstraRelease(title)
     .replace("document.querySelector('#review').hidden = false;",
       "document.body.insertAdjacentHTML('beforeend', '<div role=\"alert\">发布失败，请稍后查看</div>');"));
   const root = await studioLogRoot(t);
-  const checkpoints = [];
+  const checkpoints = [], runId = randomUUID();
   const runner = new QishuiStudio(root, async record => { checkpoints.push(record.phase); });
   await runner.releaseCandidate(input.accountId, input.requestId, { id: "301_302", title: "历史作品" },
-    settings, guard, async () => page, undefined, undefined, { runId: randomUUID(), check: async () => {} });
+    settings, guard, async () => page, undefined, undefined, { runId, check: async () => {} });
   await waitForRound(runner, input.accountId);
   const result = runner.status(input.accountId);
   assert.equal(result.state, "unknown");
@@ -2919,7 +3138,11 @@ test("汽水已点发布后发现页面报错，为待对账步骤保存截图",
   const evidence = JSON.parse(await readFile(path.join(root, "diagnostics", "automation", result.screenshotId + ".json"), "utf8"));
   assert.equal(evidence.hasScreenshot, true);
   assert.equal(evidence.step, "waiting-review");
-  assert.equal(evidence.runId, input.requestId);
+  assert.equal(evidence.runId, runId);
+  assert.equal(evidence.hasHtml, true);
+  assert.equal(evidence.code, result.reason);
+  const html = await readFile(path.join(root, "diagnostics", "automation", result.screenshotId + ".html"), "utf8");
+  assert.doesNotMatch(html, /历史作品|https:|<script|发布失败/u);
   assert.deepEqual(checkpoints, ["releasing", "submitting"]);
   assert.deepEqual(JSON.parse(await page.locator("body").getAttribute("data-events")), ["checkbox", "submit"]);
 });

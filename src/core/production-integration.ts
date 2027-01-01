@@ -3,11 +3,21 @@ import { z } from "zod";
 import type { Studio } from "./studio";
 import { ProductionFlowService } from "./production-flow";
 import type { FlowAsset } from "../shared/production-flow";
+import { CenterStore } from "./plan-center/storage";
+import { tickPlanMusic } from "./plan-center-music-stages";
 import { publicationPayload } from "./publication-payload";
 
 export function createProductionFlowService(s: Studio) {
   return new ProductionFlowService(s.repo, {
     now: s.now,
+    onStoppedMusicReceipt(ownerKey, childRunId) {
+      const store = new CenterStore(s.repo);
+      const attempt = store.get("stage", ownerKey);
+      if (attempt?.stage !== "music_submit" || attempt.result?.childRunId !== childRunId) return;
+      const run = store.get("run", attempt.runId);
+      const item = store.get("item", attempt.itemId);
+      if (run?.stopRequested && item?.runId === run.id) tickPlanMusic(s, run, item);
+    },
     managedPermission: run => run.plan?.managedByPlanCenter && !["assets", "receipt"].includes(run.stage)
       ? s.planCenterService().policyFailureForOwner({runId:run.managedProviderText?.parentRunId,attemptId:run.plan.managedOwnerKey})
       : undefined,

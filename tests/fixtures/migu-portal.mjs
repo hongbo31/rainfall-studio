@@ -212,6 +212,7 @@ function install(options) {
       audioDialog.hidden = false;
       if (options.audioRetryFailures) {
         const attempts = window.miguAudioRetries = [];
+        let showLateFailure;
         const pending = new Set(names);
         const body = audioDialog.querySelector("tbody");
         fillTable(body, names.map(name => [name, "正在保存，等待接口结果...", ""]));
@@ -229,6 +230,7 @@ function install(options) {
             }
             retry.onclick = () => {
               attempts.push(name);
+              if (attempts.length === 1) showLateFailure?.();
               row.cells[2].replaceChildren();
               row.cells[1].textContent = "正在保存，等待接口结果...";
               setTimeout(() => {
@@ -243,8 +245,8 @@ function install(options) {
               }, options.audioRetryResultDelays?.[index] ?? 150);
             };
           };
-          const initialDelay = options.audioRetryInitialDelays?.[index] ?? 0;
-          if (initialDelay) setTimeout(renderRetry, initialDelay);
+          // Reveal the second failure only after the first round has started.
+          if (index === options.audioRetryLateRow) showLateFailure = renderRetry;
           else renderRetry();
         });
         return;

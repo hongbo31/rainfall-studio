@@ -101,7 +101,7 @@ export class TianyinLyrics {
       const accountId = this.requireAccount(job.accountId, true);
       const turnId = randomUUID();
       this.save({ ...job, state: "running", turnId });
-      return { requestId, turnId, accountId, writer: job.writer, prompt: job.prompt };
+      return { requestId, turnId, accountId, writer: job.writer, prompt: job.prompt, owner: job.owner };
     });
   }
   answer(requestId: string, rawLyrics: string, turnId: string, rawTitle: string) {

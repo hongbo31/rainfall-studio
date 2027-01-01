@@ -1,3 +1,4 @@
+import {withTmePage} from './page-failure';
 import {createTmeAiBrowserPreparePort} from './ai-prepare-browser';
 import {createTmeAiBrowserSubmissionExecutor} from './ai-submission-browser';
 import {createTmeExistingAlbumPreparePort,createTmeExistingAlbumSubmissionExecutor} from './ai-existing-album-browser';
@@ -111,6 +112,7 @@ export function createUnifiedPublishBroker(o:Options){
 
 /** Main-only session seam. No renderer RPC can bind a Page, calibrate a contract, or enable writes. */
 export function createTmeAiTransportProvider(o:{
+ diagnosticsRoot?:string;
  platform:NodeJS.Platform;
  native:{request(action:string,input:any):Promise<any>};
  nativeObserve:(context:any)=>Promise<any>;
@@ -132,15 +134,21 @@ export function createTmeAiTransportProvider(o:{
  let prepSession:Parameters<typeof createTmeAiBrowserPreparePort>[0]|undefined,prepBrowser:ReturnType<typeof createTmeAiBrowserPreparePort>|undefined;
  const resolvePrepare=()=>{const current=o.cloudPreparationSession?.();if(current!==prepSession){prepSession=current;prepBrowser=current?createTmeAiBrowserPreparePort(current):undefined}return prepBrowser};
  const required=()=>{const port=resolveExisting().submit??resolve();if(!port)throw Error('CLOUD_BROWSER_SESSION_REQUIRED');return port};
+ const withSubmission=<T>(step:string,run:(port:ReturnType<typeof required>)=>Promise<T>)=>{
+  const port=required();
+  return withTmePage(o.diagnosticsRoot,step,existingSession?.page??session?.page,()=>run(port));
+ };
  const preparationCapability=()=>{if(o.cloudExistingAlbumSession){const port=resolveExisting().prepare;if(!port)return{available:false,reason:'CLOUD_BROWSER_SESSION_REQUIRED'};const c=port.capability();return{available:c.available,reason:c.reasons[0]}}const browser=resolvePrepare();if(browser){const c=browser.capability();return{available:c.available,reason:c.reasons[0]}}return o.cloudPrepare?.capability()??(o.platform==='win32'?{available:true}:{available:false,reason:'CLOUD_PREPARE_CONTRACT_UNVERIFIED'});};
  return{
   preparationCapability,
   prepare:{async request(action:string,input:any){
    const cap=preparationCapability();if(!cap.available)throw Error(cap.reason??'PREPARATION_EXECUTOR_UNAVAILABLE');
-   return(resolveExisting().prepare??resolvePrepare()??o.cloudPrepare??o.native).request(action,input);
+   const port=resolveExisting().prepare??resolvePrepare();
+   if(port)return withTmePage(o.diagnosticsRoot,'prepare-'+action,existingSession?.page??prepSession?.page,()=>port.request(action,input));
+   return(o.cloudPrepare??o.native).request(action,input);
   }},
   observe:async(context:any)=>{
-   const port=resolveExisting().submit??resolve();if(port)return port.observe(context);
+   const port=resolveExisting().submit??resolve();if(port)return withTmePage(o.diagnosticsRoot,'observe',existingSession?.page??session?.page,()=>port.observe(context));
    if(o.platform==='win32')return o.nativeObserve(context);
    throw Error('CLOUD_BROWSER_SESSION_REQUIRED');
   },
@@ -149,10 +157,10 @@ export function createTmeAiTransportProvider(o:{
     available:false,transport:o.platform==='win32'?'windows-uia':'cloud-playwright',
     reasons:o.platform==='win32'?['NATIVE_AI_SUBMIT_CONTRACT_UNVERIFIED','OFFICIAL_RECEIPT_CONTRACT_UNVERIFIED']:['CLOUD_BROWSER_SESSION_REQUIRED','BROWSER_AI_SUBMIT_CONTRACT_UNVERIFIED','OFFICIAL_RECEIPT_CONTRACT_UNVERIFIED'],
    }),readOnlyReceiptAvailable:!!o.readExternalReceipt&&!!o.cloudExistingAlbumSession?.()}),
-   readExternalReceipt:async(context:any)=>{if(!o.readExternalReceipt)throw Error('OFFICIAL_RECEIPT_CONTRACT_UNVERIFIED');return o.readExternalReceipt(context)},
-   accept:async(context:any)=>required().accept(context),
-   submit:async(context:any)=>required().submit(context),
-   readReceipt:async(context:any)=>required().readReceipt(context),
+   readExternalReceipt:async(context:any)=>{if(!o.readExternalReceipt)throw Error('OFFICIAL_RECEIPT_CONTRACT_UNVERIFIED');return withTmePage(o.diagnosticsRoot,'read-external-receipt',o.cloudExistingAlbumSession?.()?.page,()=>o.readExternalReceipt!(context))},
+   accept:async(context:any)=>withSubmission('accept',port=>port.accept(context)),
+   submit:async(context:any)=>withSubmission('submit',port=>port.submit(context)),
+   readReceipt:async(context:any)=>withSubmission('read-receipt',port=>port.readReceipt(context)),
   },
  };
 }

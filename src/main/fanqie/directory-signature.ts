@@ -4,6 +4,7 @@ import {fanqieOrigin} from "../../shared/fanqie";
 import {traceBrowserOperation} from "../browser-step-log";
 import type {FanqieCatalogRow} from "../../shared/fanqie-catalog";
 import {assertFanqieAuthorizationLocation} from "./authorization";
+import {inspectSigningDom} from "./contract-signing";
 
 type ContractWork = Pick<FanqieCatalogRow, "id" | "title">;
 export type FanqieExistingSigningPage = {contractId:string; popup:Page};
@@ -82,10 +83,36 @@ export function isFanqieAuthorizationPage(page: Page) {
   }
 }
 
-const linkNotReady = /未进入签约阶段[，,]\s*签约链接未生成/u;
+export const verificationErrors = {
+  invalid_code: "FANQIE_CONTRACT_CODE_INVALID",
+  expired_code: "FANQIE_CONTRACT_CODE_EXPIRED",
+  send_failed: "FANQIE_CONTRACT_CODE_SEND_FAILED",
+  no_countdown: "FANQIE_CONTRACT_CODE_NO_COUNTDOWN",
+} as const;
+export function isVerificationError(stage: string | undefined): stage is keyof typeof verificationErrors {
+  return !!stage && Object.hasOwn(verificationErrors, stage);
+}
+
+const linkNotReady = /未(?:进入|到达)签约阶段[，,]\s*签约链接未生成[。.]?/u;
+
+// Observe the user's request button only. A re-rendered page gets a fresh timer.
+async function requestDidNotStart(page: Page) {
+  const request = page.locator("span > div:visible, button:visible").and(page.getByText("获取验证码", {exact: true}));
+  return request.evaluateAll(buttons => {
+    if (buttons.length !== 1) return false;
+    const button = buttons[0] as HTMLElement & { rainfallRequestTime?: number };
+    if (button.rainfallRequestTime === undefined) {
+      button.rainfallRequestTime = 0;
+      button.addEventListener("click", event => {
+        if (event.isTrusted) button.rainfallRequestTime = performance.now();
+      }, {capture: true, passive: true});
+    }
+    return button.rainfallRequestTime > 0 && performance.now() - button.rainfallRequestTime >= 1000;
+  });
+}
 
 /** Read only the signing page's public status labels. The caller checks its opener. */
-export async function readFanqieSigningPage(page: Page) {
+export async function readFanqieSigningPage(page: Page, followSigning = false) {
   if (page.isClosed()) return;
   const raw = page.url();
   const url = URL.canParse(raw) ? new URL(raw) : undefined;
@@ -97,8 +124,49 @@ export async function readFanqieSigningPage(page: Page) {
     const security = page.locator("span").and(page.getByText("数据安全验证", {exact: true})).filter({visible: true});
     const documentTitle = page.getByRole("heading", {name: "文件签署", exact: true, level: 2}).filter({visible: true});
     const signControl = page.locator(".ds-signature-base").or(page.getByRole("button", {name: "签署", exact: true})).filter({visible: true});
-    const stage = await security.count() === 1 ? "security_verification" :
-      await documentTitle.count() === 1 && await signControl.count() > 0 ? "signing" : undefined;
+    const verifying = await security.count() === 1;
+    let stage: "security_verification" | "signing" | "receipt_pending" | "invalid_code" | "expired_code" | "send_failed" | "no_countdown" | undefined;
+    if (verifying) {
+      stage = "security_verification";
+      if (followSigning) {
+        // Only classify known public messages. Keep page text and form values out of diagnostics.
+        const visible = (text: RegExp) => page.getByText(text).filter({visible: true}).count();
+        if (await visible(/^(?:请输入正确的\s*[6六]\s*位验证码|验证码错误|验证码无效)[。！!]?$/u)) stage = "invalid_code";
+        else if (await visible(/^验证码已过期[。！!]?$/u)) stage = "expired_code";
+        else if (await visible(/^(?:获取|发送)验证码失败|^验证码发送失败/u)) stage = "send_failed";
+        else if (await requestDidNotStart(page)) stage = "no_countdown";
+      }
+    } else if (await documentTitle.count() === 1 && await signControl.count() > 0) stage = "signing";
+    else if (followSigning) {
+      if (await page.locator("div.ds-signature-base:visible").count() === 1 &&
+          await page.getByRole("button", {name: "签署", exact: true}).count() === 1) stage = "signing";
+      const receipt = page.locator('img[alt="电子牵 | 签文件就用电子牵"]:visible').locator("../../..")
+        .locator("p:visible").and(page.getByText("牵起理想合作", {exact: true}));
+      if (!stage && await receipt.count() === 1) stage = "receipt_pending";
+    }
+    // Tolerant fallback shared with ContractSigningMachine. Current signer
+    // releases render the verification title as div/p (or only expose the code
+    // controls), so the strict span/heading selectors above can miss the popup
+    // and leave the automatic signing machine unattached at “数据安全验证”.
+    if (!stage) {
+      const info = await page.evaluate(inspectSigningDom).catch(() => undefined);
+      if (info && !page.isClosed() && page.url() === raw) {
+        if (info.receipt) stage = "receipt_pending";
+        else if (info.verificationActive) {
+          stage = "security_verification";
+          if (followSigning) {
+            if (info.toast === "invalid") stage = "invalid_code";
+            else if (info.toast === "expired") stage = "expired_code";
+            else if (info.toast === "send" || info.toast === "frequency") stage = "send_failed";
+            else if (await requestDidNotStart(page)) stage = "no_countdown";
+          }
+        } else if (info.savedSignature || info.signButton) {
+          // Require an actionable control: a bare “文件签署” heading also appears
+          // on help/loading pages that must not be adopted as the signer.
+          stage = "signing";
+        }
+      }
+    }
     if (stage && !page.isClosed() && page.url() === raw) return stage;
   } catch (error) {
     if (!page.isClosed() && page.url() === raw) throw error;

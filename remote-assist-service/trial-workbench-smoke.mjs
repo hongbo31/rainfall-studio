@@ -13,6 +13,7 @@ const browserBuild = process.env.RAINFALL_REMOTE_TRIAL_BROWSER_BUILD;
 const nativeBuild = process.env.RAINFALL_REMOTE_TRIAL_NATIVE_BUILD || browserBuild;
 const handheld = process.env.RAINFALL_REMOTE_TRIAL_HANDSET;
 const smsTest = Boolean(handheld) || process.env.RAINFALL_REMOTE_TRIAL_SMS === "1";
+const direct = process.env.RAINFALL_REMOTE_TRIAL_DIRECT === "1";
 if (!origin || !controllerKey) throw Error("The isolated trial configuration is required");
 
 async function remote(route, body, credential = controllerKey) {
@@ -77,7 +78,12 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
     const renderer = await build({ entryPoints: ["src/renderer/main.tsx"], bundle: true, write: false, outdir: "build" });
     const client = await build({ entryPoints: ["src/main/internet-remote-assist.ts"], bundle: true, write: false, format: "esm", platform: "node" });
     const { createInternetRemoteAssist } = await import(`data:text/javascript;base64,${Buffer.from(client.outputFiles[0].contents).toString("base64")}`);
-    const dispatch = createInternetRemoteAssist({ url: origin, key: controllerKey, tokenForOrigin: () => undefined, available: () => true });
+    const dispatch = createInternetRemoteAssist({ url: direct ? "https://remote.isolated.test" : origin,
+      key: controllerKey, tokenForOrigin: () => undefined, available: () => true,
+      fetcher: direct ? (target, init) => {
+        const requested = new URL(target);
+        return fetch(new URL(requested.pathname + requested.search, origin), init);
+      } : undefined });
     const candidate = "http://127.0.0.1";
     const access = randomBytes(32).toString("hex");
     await page.route(`${candidate}/**`, async route => {
@@ -100,13 +106,12 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
   }
   await page.getByRole("navigation").getByRole("button", { name: "远控", exact: true }).click({ timeout: 10_000 });
   await expect(page.getByRole("button", { name: "配对手机" })).toBeVisible({ timeout: 15_000 });
-  const install = page.getByText("安装安卓 App", { exact: true });
+  const deviceCard = name => page.getByRole("listitem", { name: new RegExp(`· ${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) });
+  const deviceButton = name => deviceCard(name).locator("button.remote-assist-device-name");
   const installQr = page.getByAltText("安卓 App 下载二维码");
-  await expect(installQr).toBeHidden();
-  await install.click();
+  await expect(page.getByAltText("安卓配对二维码")).toHaveCount(0);
   await expect(installQr).toBeVisible();
-  await expect(page.getByRole("button", { name: "下载安卓 App" })).toBeVisible();
-  await install.click();
+  await expect(page.getByRole("button", { name: "下载水母远控 App" })).toBeVisible();
   for (const label of ["本地远控", "启动连接", "连接测试设备"]) {
     await expect(page.getByRole("button", { name: label, exact: true })).toHaveCount(0);
   }
@@ -145,20 +150,20 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
   }
 
   if (handheld) {
-    const phone = page.getByRole("button", { name: handheld, exact: true });
+    const phone = deviceButton(handheld);
     if (!await phone.count()) {
       await page.getByRole("button", { name: "配对手机" }).click();
       const field = page.getByLabel("一次性配对链接");
       await expect(field).toHaveValue(/^rainfall-remote:\/\/pair/u);
       console.log(`HANDSET_INVITE=${await field.inputValue()}`);
     }
-    const controls = phone.locator("..");
+    const controls = deviceCard(handheld);
     const connect = controls.getByRole("button", { name: "连接", exact: true });
     await expect(connect).toBeEnabled({ timeout: 190_000 });
     await connect.click();
     console.log("HANDSET_WAITING_FOR_CONSENT");
     await expect(controls.getByText("已连接", { exact: true })).toBeVisible({ timeout: 90_000 });
-    await expect.poll(() => page.locator("video").evaluate(video => video.videoWidth > 0), { timeout: 15_000 }).toBe(true);
+    await expect.poll(() => controls.locator("video").evaluate(video => video.videoWidth > 0), { timeout: 15_000 }).toBe(true);
     console.log("HANDSET_WAITING_FOR_TWO_ORDINARY_MESSAGES");
     await page.locator("summary").filter({ hasText: /^短信正文/u }).click();
     const inbox = page.getByRole("region", { name: "短信正文" });
@@ -177,6 +182,10 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
       await expect(field).toHaveValue(/^rainfall-remote:\/\/pair/u);
       await expect(field).not.toHaveValue(previousInvite);
       previousInvite = await field.inputValue();
+      await page.getByRole("button", { name: "刷新配对码" }).click();
+      await expect(field).not.toHaveValue(previousInvite);
+      await expect(field).toHaveValue(/^rainfall-remote:\/\/pair/u);
+      previousInvite = await field.inputValue();
       const invitation = new URL(previousInvite);
       const phone = await remote("phone/pair", { name }, invitation.searchParams.get("code"));
       const device = await browser.newPage();
@@ -188,7 +197,7 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
             const { session } = await remote("phone/poll", {}, data.key);
             if (session && !data.answer) {
               data.answer = session.id;
-              const answer = await device.evaluate(async ({ session, red }) => {
+              const answer = await device.evaluate(async ({ session, red, direct }) => {
                 const canvas = document.createElement("canvas");
                 canvas.width = 240;
                 canvas.height = 480;
@@ -196,7 +205,7 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
                 const paint = canvas.getContext("2d");
                 paint.fillStyle = red ? "red" : "lime";
                 paint.fillRect(0, 0, 240, 480);
-                const rtc = new RTCPeerConnection({ iceServers: session.iceServers, iceTransportPolicy: "relay" });
+                const rtc = new RTCPeerConnection({ iceServers: session.iceServers, iceTransportPolicy: direct ? "all" : "relay" });
                 const errors = [];
                 rtc.onicecandidateerror = event => errors.push(`${event.errorCode} ${event.errorText}`);
                 window.received = [];
@@ -211,23 +220,30 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
                 await rtc.setRemoteDescription(session.offer);
                 await rtc.setLocalDescription(await rtc.createAnswer());
                 for (let i = 0; i < 160 && rtc.iceGatheringState !== "complete"; i++) await new Promise(resolve => setTimeout(resolve, 100));
-                if (!rtc.localDescription.sdp.includes(" typ relay")) throw Error(`No relay candidate (${errors.join("; ")})`);
+                if (!direct && !rtc.localDescription.sdp.includes(" typ relay")) throw Error(`No relay candidate (${errors.join("; ")})`);
                 return rtc.localDescription.sdp;
-              }, { session, red: data.red });
+              }, { session, red: data.red, direct });
               await remote("phone/answer", { id: data.answer, sdp: answer }, data.key);
             }
           } catch (failure) { data.failure = failure; break; }
           await new Promise(resolve => setTimeout(resolve, 500));
         }
       })();
-      const row = page.getByRole("button", { name, exact: true }).locator("..");
+      const row = deviceCard(name);
       await row.getByRole("button", { name: "连接", exact: true }).click({ timeout: 15_000 });
       await expect(row.getByText("已连接", { exact: true })).toBeVisible({ timeout: 40_000 });
     }
 
-    const view = page.locator("video");
+    await page.getByRole("navigation").getByRole("button", { name: "创作中心", exact: true }).click();
+    await expect(page.locator("#content").getByRole("heading", { name: "创作中心", exact: true })).toBeVisible();
+    await page.getByRole("navigation").getByRole("button", { name: "远控", exact: true }).click();
+    await expect(deviceCard("回归模拟机乙").getByText("已连接", { exact: true })).toBeVisible();
+    console.log("PASS: switching away from Remote Assist preserves the active sessions");
+
+    let view;
     async function select(phone) {
-      await page.getByRole("button", { name: phone.name, exact: true }).click();
+      view = deviceCard(phone.name).locator("video");
+      await deviceButton(phone.name).click();
       await expect.poll(() => view.evaluate(video => {
         if (!video.videoWidth) return null;
         const canvas = document.createElement("canvas");
@@ -279,7 +295,7 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
     await gesture(second, "swipe", 1);
     assert.equal(await first.device.evaluate(() => window.received.length), 2);
     if (smsTest) {
-      const firstBodies = ["周六图书馆开放提醒\n取书窗口是二楼。", "您好，预约的社区读书会将在明天下午举行。"];
+      const firstBodies = ["周六图书馆开放提醒\n取书窗口是二楼。", "您好，预约的社区读书会将在明天下午举行。", "测试验证码 123456"];
       const secondBody = "第二台设备的测试通知。";
       async function deliver(phone, texts, alerts) {
         await expect.poll(() => phone.device.evaluate(() => window.smsChannel?.readyState)).toBe("open");
@@ -288,7 +304,7 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
           for (const alert of alerts) window.smsChannel.send(JSON.stringify({ type: "sms-alert", ...alert }));
         }, { texts, alerts });
       }
-      await deliver(first, [...firstBodies, "测试验证码 123456"], [{ category: "parcel" }]);
+      await deliver(first, firstBodies, [{ category: "parcel" }]);
       await deliver(second, [secondBody], [{ category: "device" }, { category: "other", text: "此字段必须拒绝" }]);
       await page.locator("summary").filter({ hasText: /^短信正文/u }).click();
       await page.locator("summary").filter({ hasText: /^短信提醒/u }).click();
@@ -301,14 +317,14 @@ require(${JSON.stringify(path.join(nativeBuild, "main.cjs"))});\n`);
       await expect(alerts.locator("li")).toHaveText(["快递取件"]);
       await checkSmsCopyAndFile(firstBodies);
     }
-    await page.getByRole("button", { name: first.name, exact: true }).locator("..").getByRole("button", { name: "断开" }).click();
+    await deviceCard(first.name).getByRole("button", { name: "断开" }).click();
     await expect.poll(async () => (await remote("phone/poll", {}, first.key)).session, { timeout: 8_000 }).toBeNull();
     await select(second);
     await gesture(second, "tap", 2);
     if (smsTest) {
       const inbox = page.getByRole("region", { name: "短信正文" });
       await expect(inbox.locator("pre")).toHaveText(["第二台设备的测试通知。"]);
-      await page.getByRole("button", { name: second.name, exact: true }).locator("..").getByRole("button", { name: "断开" }).click();
+      await deviceCard(second.name).getByRole("button", { name: "断开" }).click();
       await expect(inbox.locator("pre")).toHaveCount(0);
       await expect(page.getByRole("region", { name: "短信提醒" }).locator("li")).toHaveCount(0);
       await expect(inbox.getByRole("button", { name: "批量导出 TXT" })).toBeDisabled();

@@ -26,7 +26,7 @@ import {useWorkCatalog} from '../use-works';
 import type {PlanWorkflowPublicationStatus} from '../../shared/plan-workflow-publication';
 import {canRetryQishuiAiRelease,QishuiAiConversationUrlSchema,QishuiAiPublishUrlSchema,QishuiProjectUrlSchema} from '../../shared/qishui';
 import {musicAssetProgressLabel,needsOutcomeCheck,noStageReason,planExecutionMessage as message,planStageLabels as stageLabels,
- planStageStatus,qishuiStudioProgressLabel,showsStageDiagnostics,sunoWavFailureMessage,textProviderCreditsRequired} from '../plan-execution-labels';
+ planStageStatus,qishuiReceiptPending,qishuiStudioProgressLabel,qishuiOriginalPairStatus,resumeOriginalPairLabel,showsStageDiagnostics,sunoWavFailureMessage,textProviderCreditsRequired} from '../plan-execution-labels';
 import {isLocalPublicationWorkflow,isQishuiStudioWorkflow,localPublicationPlatform,workflowPublicationPlatforms} from '../../shared/plan-workflow-graph';
 import {browserMusicProviders,workflowBrowserMusic} from '../../shared/plan-workflow-fields';
 import {planDashboardPageSizes,planGenerationCountLimit,planHistoryPageSize,planRunActive} from '../../shared/plan-center';
@@ -154,7 +154,7 @@ const miguAccountIssues = ['MIGU_ACCOUNT_REQUIRED','MIGU_ACCOUNT_CHANGED','MIGU_
 const modelSetupIssues = ['TEXT_ROUTE_REQUIRED','IMAGE_ROUTE_REQUIRED','MUSIC_ROUTE_REQUIRED','TEXT_PROFILE_OR_PRICE_REQUIRED','WORKFLOW_TEXT_PROVIDER_REQUIRED','WORKFLOW_MUSIC_PROVIDER_REQUIRED'];
 type RetryConfirmation = {plan:PlanCenterPlan; run:PlanCenterRun; attempt:PlanCenterStageAttempt};
 type SunoRegenerationConfirmation = {plan:PlanCenterPlan; runId:string; reason:string};
-type PendingAction = {kind:'edit'; id:string} | {kind:'save'|'command'|'retry-cleanup'|'release-pending'};
+type PendingAction = {kind:'edit'|'resume-original-pair'; id:string} | {kind:'save'|'command'|'retry-cleanup'|'release-pending'};
 const errorCode=(error:unknown)=>error instanceof Error?(error as Error & {code?:string}).code??error.message:'';
 const providerTextNeedsNewRun=(run:PlanCenterRun,attempt:PlanCenterStageAttempt)=>
  run.snapshot.material.source==='provider'&&['text_generate','text_score'].includes(attempt.stage);
@@ -179,8 +179,8 @@ function retryStageLabel(run:PlanCenterRun,attempt:PlanCenterStageAttempt){
  if(run.snapshot.workflow?.graph&&['lyric_write','music_submit'].includes(attempt.stage))return '重试（按服务计费）';
  return '重试此阶段';
 }
-function isLatestFailedStage(attempt:PlanCenterStageAttempt,attempts:PlanCenterStageAttempt[]){
- return attempt.state==='failed'&&!attempts.some(other=>
+function isLatestAttempt(attempt:PlanCenterStageAttempt,attempts:PlanCenterStageAttempt[]){
+ return !attempts.some(other=>
   other.itemId===attempt.itemId&&other.stage===attempt.stage&&(other.ordinal>attempt.ordinal||other.state==='succeeded'));
 }
 function coverRecoveryRequestId(attempt?:PlanCenterStageAttempt){
@@ -290,12 +290,15 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
  const currentBrowserMusic=workflowBrowserMusic(currentRun?.snapshot.workflow);
  const hasFailedStage=runDetail?.stageAttempts.some(failedAutomationStage)||runDetail?.publishAttempts.some(failedAutomationStage);
  const browserRunFailed=!!currentBrowserMusic&&!!currentRun&&['blocked','failed'].includes(currentRun.state);
- const automationFailures=useAutomationRunFailures(hasFailedStage||browserRunFailed?currentRun?.id:undefined,currentRun?.updatedAt);
+ const albumFailed=currentRun?.neteasePublication?.state==="failed";
+ const automationFailures=useAutomationRunFailures(hasFailedStage||browserRunFailed||albumFailed?currentRun?.id:undefined,currentRun?.updatedAt);
  const fanqieCleanup=runDetail?.fanqieCleanup;
  const cleanupNote=fanqieCleanup==='recycled'?'FANQIE_DOWNLOAD_CLEANUP_RECOVERED':
   fanqieCleanup==='queued'?'FANQIE_DOWNLOAD_CLEANUP_PENDING':undefined;
  const execution=runDetail?.execution;
  const taskExecution=currentRun?.source==='publication_task';
+ const resumingOriginalPair=runDetail?.stageAttempts.some(a=>
+  a.stage==='music_submit'&&a.result?.classicRenameOnly===true&&!a.supersededByRunId);
  const localPlatform=localPublicationPlatform(currentRun?.snapshot.workflow?.graph);
  const localRun=!!localPlatform;
  const miguRun=currentRun?.miguPublication;
@@ -595,7 +598,7 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
     {currentRun&&<section className="plan-run-detail" aria-label="执行结果" key={currentRun.id}>
      <div className="section-title">
       <h3>{taskExecution?'任务执行记录':runDetail?.executionNumber===undefined?'执行记录':`第 ${runDetail.executionNumber} 次执行`}</h3>
-      {!taskExecution&&planRunActive(currentRun)&&stopButton(currentRun)}
+      {(!taskExecution||resumingOriginalPair)&&planRunActive(currentRun)&&stopButton(currentRun)}
      </div>
      <p className="plan-detail-meta">
       {Number.isFinite(Date.parse(currentRun.createdAt))&&<time dateTime={currentRun.createdAt}>{formatTime(currentRun.createdAt)}</time>}
@@ -606,6 +609,12 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
      {currentRun.reasonDetail&&<p role="status">{currentRun.reasonDetail}</p>}
      {!hasFailedStage&&browserRunFailed&&<AutomationFailureScreenshot
       failure={automationFailures?.find(failure=>failure.platform===currentBrowserMusic?.provider)}/>}
+     {currentRun.neteasePublication&&<section aria-label="网易云发布结果">
+      <p>网易云音乐 · 已提交 {currentRun.neteasePublication.completed}/{currentRun.neteasePublication.total} 首
+       {currentRun.neteasePublication.batches>0&&` · 第 ${currentRun.neteasePublication.batch}/${currentRun.neteasePublication.batches} 批`}</p>
+      {albumFailed&&<AutomationFailureScreenshot failure={automationFailures?.find(failure=>failure.platform==="netease")}/>}
+      {currentRun.neteasePublication.detail!==currentRun.reasonDetail&&<p role="status">{currentRun.neteasePublication.detail}</p>}
+     </section>}
      {miguRun&&<section className="migu-feedback" aria-label="咪咕发布结果">
       {miguRun.detail&&miguRun.detail!==currentRun.reasonDetail&&miguRun.detail!==message(currentRun.reason)&&
        <p role="status">{message(miguRun.detail)}</p>}
@@ -662,7 +671,9 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
      {!currentRun.stopRequested&&resumableBatches.map(runId=><p key={runId} role="status">番茄批次待核对 · {message(fanqieBatch.find((job:any)=>job.runId===runId)?.reason)}
       <button disabled={busy} onClick={()=>void act(()=>call('planCenter.retryFanqie',{runId}))}>继续番茄批次</button>
      </p>)}
-     {runItems.map(item=><div className="plan-item-detail" key={item.id}><h3>{currentRun.snapshot.creationDraft?.title??(typeof item.material?.title==='string'?item.material.title:(qishuiStudioRun?'歌曲 ':'独立主题 ')+item.ordinal)}</h3><p>{[message(item.state),item.reason?message(item.reason):['blocked','failed','unknown','not_found'].includes(item.state)?noStageReason:''].filter(Boolean).join(' · ')}</p>
+     {runItems.map(item=><div className="plan-item-detail" key={item.id}><h3>{currentRun.snapshot.creationDraft?.title??(typeof item.material?.title==='string'?item.material.title:(qishuiStudioRun?'歌曲 ':'独立主题 ')+item.ordinal)}</h3>
+      <p>{qishuiOriginalPairStatus(item.reason)?planStageStatus(item.state,item.reason):
+        [message(item.state),item.reason?message(item.reason):['blocked','failed','unknown','not_found'].includes(item.state)?noStageReason:''].filter(Boolean).join(' · ')}</p>
       {!currentRun.stopRequested&&qishuiStudioRun&&runDetail?.stageAttempts
        .filter(stage=>stage.itemId===item.id&&stage.stage==='music_submit'&&stage.externalTaskId&&['waiting','unknown','dispatching'].includes(stage.state))
        .map(stage=><QishuiStudioAutomation key={stage.externalTaskId} accountId={currentRun.snapshot.workflow!.accountId}
@@ -712,7 +723,12 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
        (blueprintAvailable||!!lyricSimilarity||a.state==='unknown'||currentRun.snapshot.songType!=='instrumental'&&
        (reviewFailure||a.state==='succeeded'||a.reason==='TEXT_CONTENT_FILTERED'));
        const coverRecovery=coverRecoveryRequestId(a);
-       const mayRetry=!coverRecovery&&!currentRun.stopRequested&&isLatestFailedStage(a,runDetail.stageAttempts)&&
+       const studio=currentRun.snapshot.workflow?.qishuiStudio;
+       const resumePair=qishuiStudioRun&&studio?.writingMode==='classic'&&studio.publication?.platform==='fanqie'&&
+        currentRun.state==='failed'&&!currentRun.stopRequested&&a.stage==='music_submit'&&a.state==='unknown'&&
+        a.reason==='QISHUI_EXPORT_RENAME_UNVERIFIED'&&a.result?.step==='exporting-first'&&a.result?.exportCanResume===true&&!!a.externalTaskId&&
+        !a.supersededByRunId&&isLatestAttempt(a,runDetail.stageAttempts);
+       const mayRetry=!coverRecovery&&!currentRun.stopRequested&&!qishuiOriginalPairStatus(a.reason)&&a.state==='failed'&&isLatestAttempt(a,runDetail.stageAttempts)&&
         !(qishuiStudioRun&&currentRun.state==='failed'&&currentRun.source==='publication_task');
        const mayImportSunoWav=mayRetry&&a.stage==='music_assets'&&a.reason===sunoWavIdentityMissing;
        const originalSunoSubmit=a.stage==='music_assets'&&a.reason===sunoWavIdentityMissing
@@ -754,8 +770,11 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
         ? QishuiAiConversationUrlSchema.safeParse(a.result?.conversationUrl) : undefined;
        return <React.Fragment key={a.id}>
         <div className="plan-stage-row">
-         <span>{stageLabels[a.stage]??a.stage} · <span className={checkOutcome?'plan-stage-check':undefined}>{assetProgress||planStageStatus(a.state,a.reason)}</span>
-          {!assetProgress&&!creditsRequired&&a.reason&&!(a.state==='waiting'&&qishuiStudioProgressLabel(a.reason))&&` · ${assetFailure||message(a.reason)}`}
+         <span>{qishuiReceiptPending(a.reason)?"汽水音乐发布":stageLabels[a.stage]??a.stage} · <span className={checkOutcome?'plan-stage-check':undefined}>{assetProgress||planStageStatus(a.state,a.reason)}</span>
+          {a.reason==="QISHUI_EXPORT_RECEIPT_UNKNOWN"&&a.result?.step==="exporting-second"&&" · 第二首"}
+          {a.reason==='QISHUI_EXPORT_RENAME_UNVERIFIED'&&(a.result?.step==='exporting-first'||a.result?.step==='exporting-second')&&
+           (a.result?.step==='exporting-first'?' · 第一首尚未导出':' · 第二首尚未导出')}
+          {!assetProgress&&!creditsRequired&&a.reason&&!qishuiOriginalPairStatus(a.reason)&&!(a.state==='waiting'&&qishuiStudioProgressLabel(a.reason))&&` · ${assetFailure||message(a.reason)}`}
           {formatIssue&&isLyricFormatIssue(formatIssue.reason)&&<>
             {a.reason!==formatIssue.reason&&` · ${message(formatIssue.reason)}`}
             {typeof formatIssue.retries==='number'&&` · 已重试 ${formatIssue.retries} 次`}
@@ -769,6 +788,12 @@ export default function PlanCenter({initialRunId=""}:{initialRunId?:string}){
          </div>}
          <AutomationStageScreenshot stage={a} result={a.result}
           failure={automationStageFailure(automationFailures,{...a,browserError})??originalDownloadFailure}/>
+         {resumePair&&<button type="button" disabled={busy} onClick={()=>void act(async()=>{
+          await call('planCenter.retry',{attemptId:a.id});
+          notify('已接续原任务，将核对原候选并继续导出');
+         },{pending:{kind:'resume-original-pair',id:a.id}})}>
+          {pending?.kind==='resume-original-pair'&&pending.id===a.id?<LoadingIndicator label="正在接续原任务…" />:resumeOriginalPairLabel}
+         </button>}
          {mayImportSunoWav&&<button disabled={busy} onClick={()=>void act(()=>call('planCenter.importSunoWav',{attemptId:a.id}))}>
           补录原 WAV</button>}
          {mayRetry&&!mayImportSunoWav&&(providerTextNeedsNewRun(currentRun,a)

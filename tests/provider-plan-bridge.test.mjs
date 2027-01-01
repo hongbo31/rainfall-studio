@@ -79,6 +79,7 @@ test('provider proof starts one managed music child and preserves stop and unkno
  await x.s.call('planCenter.stop',{runId:x.run.id});
  assert.throws(()=>flow.claim({id:child.id,expectedRevision:flow.context(child.id).run.revision}),/FLOW_TASK_BUSY|MANAGED_MUSIC_STOPPED/);
  flow.record({id:child.id,operationId:c.operation.id,result:{type:'music_submit',status:'unknown',reason:'OFFLINE_UNKNOWN',confirmedUnsent:false}});
+ assert.equal(x.center.list().stageAttempts.find(a=>a.stage==='music_submit').state,'unknown');
  w.tickPlanCenter(x.s);assert.equal(flow.context(child.id).run.state,'unknown');
  assert.equal(x.center.list().stageAttempts.find(a=>a.stage==='music_submit').state,'unknown');
  assert.equal(x.s.all('operations').filter(o=>o.taskType==='music_submit').length,1);

@@ -5,13 +5,14 @@ import {defaultPlanCenterListPreferences,PlanCenterListPreferencesSchema,PlanCen
 import { publicationPlatformOptions } from '../shared/platform-directory';
 import {PlanCenterService} from './plan-center';
 import {CenterStore} from './plan-center/storage';
+import {canStopClassicRename} from './plan-qishui-studio';
 import {preparePlanCoverWork,assertPlanCoverWork} from './plan-cover-work';
 import {planCatalog} from './plan-center-catalog';
 import {readPlanDashboard,readPlanDashboardPage,readPlanHistory,readPlanHistoryPage,readPlanRunDetail,readPlanRunDetailWithVerifiedAssets,readPlanExecutionStatus} from './plan-center-reads';
 import {syncPlanDot,planDotStatus,exportPlanDotRequests,exportPlanDotBridge} from './plan-center-dot';
 import {syncPlanPublications,planPublicationStatus,planPublicationCapabilities} from './plan-center-publication';
 import {bindPlanWork,selectPlanVersion,confirmPlanMaterials,planMaterialPreview,syncPlanMaterials,adoptPlanIncomingCover} from './plan-center-assets';
-import {syncPlanMusic,stopPlanMusic,planMusicExternalOutcome} from './plan-center-music';
+import {syncPlanMusic,planMusicExternalOutcome} from './plan-center-music';
 import {tickPlanMusic} from './plan-center-music-stages';
 import {syncPlanFanqie,planFanqieJobs,retryPlanFanqieBatch} from './plan-fanqie';
 import {planFanqieDirectoryAction} from './plan-fanqie-directory';
@@ -157,7 +158,7 @@ function stopPlanWork(s:Studio,run:PlanCenterRun){
   const attempt=lyricsByItem.get(item.id);
   if(attempt)tickPlanLyrics(s,run,item,{state:attempt.state,attemptId:attempt.id});
  }
- for(const item of store.all('item',scope))stopPlanMusic(s,run,item);
+ for(const item of store.all('item',scope))tickPlanMusic(s,run,item);
  for(const attempt of store.all('stage',scope))
   if(attempt.stage==='text_score')s.productionFlowService().stopManagedInboxEvaluation(attempt.id);
 }
@@ -266,7 +267,8 @@ export function executePlanCenter(s:Studio,method:string,raw:unknown){
   case 'planCenter.recordReconciliation':return service.recordManualObservation(raw);
   case 'planCenter.stop':{
    const {runId}=PlanCenterStopSchema.parse(raw);
-   if(new CenterStore(s.repo).get('run',runId)?.source==='publication_task')throw Error('PLAN_TASK_OWNED_RUN');
+   const store=new CenterStore(s.repo),run=store.get('run',runId);
+   if(run?.source==='publication_task'&&!canStopClassicRename(store,run))throw Error('PLAN_TASK_OWNED_RUN');
    return stopPlanExecution(s,runId);
   }
   case 'planCenter.retry':{

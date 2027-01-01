@@ -168,6 +168,20 @@ test('expanding a task shows ten real states and fetches stages only for the ope
  }
  assert.deepEqual(network,[]);
 });
+test('task center identifies the Qishui publication receipt timeout on desktop and browser',async t=>{
+ for(const kind of ['center','center-browser']){
+  const {page,network}=await fixture(t);
+  await page.evaluate(value=>{window.ui.summaryFixture=true;window.ui.reviewTimeout=true;window.ui.setKind(value);},kind);
+  await page.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const card=page.locator('.publication-plan-card[data-state=failed]');
+  await card.getByText(/审核回执待核对/).waitFor({timeout:5000});
+  await card.getByText('阶段明细',{exact:true}).click();
+  await card.getByText('汽水音乐发布',{exact:true}).waitFor({timeout:5000});
+  assert.doesNotMatch(await card.innerText(),/提交音乐生成|核对原供应商任务/u);
+  assert.equal((await page.evaluate(()=>window.ui.calls)).some(row=>row.method==='planCenter.retry'),false);
+  assert.deepEqual(network,[]);
+ }
+});
 test('task center exposes the original Qishui conversation without retrying generation',async t=>{
  for(const kind of ['center','center-browser']){
   const {page,network}=await fixture(t);
@@ -183,6 +197,47 @@ test('task center exposes the original Qishui conversation without retrying gene
   assert.equal((await page.evaluate(()=>window.ui.calls)).some(row=>row.method==='planCenter.retry'),false);
   assert.deepEqual(network,[]);
  }
+});
+test('task center only resumes the verified classic candidates on both desktop and browser',async t=>{
+ for(const kind of ['center','center-browser']){
+  const {page,network}=await fixture(t);
+  await page.setViewportSize({width:kind==='center'?1280:420,height:725});
+  await page.evaluate(value=>{window.ui.summaryFixture=true;window.ui.renameReview=true;window.ui.setKind(value);},kind);
+  await page.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+  const card=page.locator('.publication-plan-card').first();
+  await card.getByText('阶段明细',{exact:true}).click();
+  const resume=card.getByRole('button',{name:'从原候选继续导出',exact:true});
+  await resume.waitFor({timeout:5000});
+  assert.equal(await resume.count(),1);
+  assert.doesNotMatch(await card.innerText(),/结果未知|QISHUI_EXPORT|按服务计费/u);
+  await resume.scrollIntoViewIfNeeded();
+  const box=await resume.boundingBox();
+  assert.ok(box && box.x>=0 && box.x+box.width<=page.viewportSize().width);
+  await resume.focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(()=>!!window.ui.releaseResume);
+  assert.equal(await card.getByRole('button',{name:/正在接续原任务/u}).isDisabled(),true);
+  await page.evaluate(()=>window.ui.releaseResume());
+  await card.getByText(/正在核对原候选并继续导出/u).first().waitFor({timeout:5000});
+  assert.equal(await resume.count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(row=>row.method==='planCenter.retry')),
+   [{method:'planCenter.retry',input:{attemptId:'original-rename-attempt'}}]);
+  assert.deepEqual(network,[]);
+ }
+});
+test('task center keeps the original attempt and shows a readable rejection on pair mismatch',async t=>{
+ const {page,network}=await fixture(t);
+ await page.evaluate(()=>{window.ui.summaryFixture=true;window.ui.renameReview=true;window.ui.resumeRejected=true;window.ui.setKind('center');});
+ await page.getByRole('button',{name:'已保存的发布任务',exact:true}).click();
+ const card=page.locator('.publication-plan-card').first();
+ await card.getByText('阶段明细',{exact:true}).click();
+ const resume=card.getByRole('button',{name:'从原候选继续导出',exact:true});
+ await resume.click({timeout:5000});
+ await page.evaluate(()=>window.ui.releaseResume());
+ await card.getByRole('alert').filter({hasText:'原批次'}).waitFor({timeout:5000});
+ assert.deepEqual(await page.evaluate(()=>window.ui.calls.filter(row=>row.method==='planCenter.retry')),
+  [{method:'planCenter.retry',input:{attemptId:'original-rename-attempt'}}]);
+ assert.deepEqual(network,[]);
 });
 test('task center shows the two export states and resumes the original export attempt in both views',async t=>{
  for(const kind of ['center','center-browser']){

@@ -16,6 +16,7 @@ import { listWorkflowPublications, readWorkflowPublication } from './plan-workfl
 import { providerTextService } from './provider-plan-text';
 import { preparePublicationFileVerification } from './publication-file-verification';
 import { savedQishuiStudioConversationUrls } from './qishui-studio';
+import { canResumeClassicRename } from './plan-qishui-studio';
 import type { PlanArchiveCheckpoint } from './download-archive';
 import type { Studio } from './studio';
 
@@ -151,7 +152,9 @@ export function readPlanRunDetail(s: Studio, store: CenterStore, runId: string):
   const stageAttempts = attempts.map(attempt => {
     const conversationUrl = conversationUrls && attempt.stage === 'music_submit' && attempt.externalTaskId
       ? conversationUrls.get(attempt.externalTaskId) : undefined;
+    const item = attempt.reason === "QISHUI_EXPORT_RENAME_UNVERIFIED" && items.find(item => item.id === attempt.itemId);
     return { ...attempt,
+      ...(item ? { result: { ...attempt.result, exportCanResume: canResumeClassicRename(store, run, item, attempt) } } : {}),
       ...(conversationUrl ? { result: { ...attempt.result, conversationUrl } } : {}),
       observations: attempt.observations?.map(observation => ({
         ...observation, evidenceId: redactPlanEvidenceId(observation.evidenceId),

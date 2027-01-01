@@ -40,6 +40,7 @@ try {
     (Join-Path $root 'backup/library.sqlite')
     (Join-Path $root 'managed-qa/run.log')
     (Join-Path $root 'cache/downloads/personal.zip')
+    (Join-Path $root 'cache/downloads/personal.zip.sample')
     (Join-Path $root 'cache/electron/rollback.exe')
     (Join-Path $preview "$containsBackup/build/backup/library.sqlite")
   )
@@ -49,6 +50,9 @@ try {
     $download
     (Join-Path $root 'cache/downloads/chrome-win64.zip')
     (Join-Path $root 'cache/downloads/7z2601-x64.exe')
+    (Join-Path $root 'cache/downloads/PowerShell-7.6.6-win-x64.zip.curl')
+    (Join-Path $root 'cache/downloads/PowerShell-7.6.6-win-x64.zip.sample')
+    (Join-Path $root 'cache/downloads/PowerShell-7.6.6-win-x64.zip.fresh')
     (Join-Path $root 'cache/downloads/PowerShell-7.6.6-win-x64.zip')
     (Join-Path $root 'cache/npm/_cacache/index')
     (Join-Path $root 'cache/npm/_logs/install.log')
@@ -72,6 +76,53 @@ try {
   }
   $options = @{ SourceRoot = $source; ActiveDataRoot = $data; LauncherRoot = $launcher
     CurrentFingerprint = $current; Protection = $protection }
+
+  $oversize = Join-Path $root 'rainfall-fanqie-download-A1b2C3/downloads/素素_陈白_狐_国语苦情/压缩版权材料_版权证明.zip'
+  Add-FixtureFile $oversize
+  $stream = [IO.File]::Open($oversize, 'Create', 'Write', 'None')
+  try {
+    $stream.Write([Text.Encoding]::UTF8.GetBytes('synthetic ZIP'))
+    $stream.SetLength(200MB + 1)
+  } finally { $stream.Dispose() }
+  $time = [datetime]::UtcNow.AddMinutes(1)
+  $young = Invoke-RainfallFixtureRetention $root $protection $time.AddDays(-7)
+  Assert-That ($young.removed -eq 0 -and (Test-Path -LiteralPath $oversize)) 'Fresh fixture lost.'
+  $held = @{ Paths = @($oversize); Processes = @() }
+  $guarded = Invoke-RainfallFixtureRetention $root $held $time
+  Assert-That ($guarded.removed -eq 0 -and (Test-Path -LiteralPath $oversize)) 'Protected fixture lost.'
+  $wrong = Join-Path $root 'rainfall-fanqie-download-A1b2C4/downloads/素素_陈白_狐_国语苦情/压缩版权材料_版权证明.zip'
+  Add-FixtureFile $wrong
+  $stream = [IO.File]::OpenWrite($wrong)
+  try { $stream.SetLength(200MB + 1) } finally { $stream.Dispose() }
+  $probe = Join-Path $root 'performance-governance-test/media-range-probe-q4Q4q4/media/sha256/ab/probe.wav'
+  Add-FixtureFile $probe
+  $pcm = [byte[]]::new(44MB + 44)
+  [Convert]::FromHexString('524946462400C00257415645666D7420100000000100010044AC00008858010002001000646174610000C002').CopyTo($pcm, 0)
+  $pcm[-1] = 3
+  [IO.File]::WriteAllBytes($probe, $pcm)
+  $other = Join-Path (Split-Path -Parent $probe) 'unknown.wav'
+  $pcm[-1] = 7
+  [IO.File]::WriteAllBytes($other, $pcm)
+  $pcm = $null
+  $aged = Invoke-RainfallBuildCacheRetention @options -Now $time.AddDays(8) -OnlyAgedArtifacts
+  Assert-That ($aged.fixtures.removed -eq 2 -and !(Test-Path -LiteralPath $oversize) -and
+    !(Test-Path -LiteralPath $probe) -and (Test-Path -LiteralPath $other)) 'Synthetic fixture selection changed.'
+  Assert-That ((Test-Path -LiteralPath $wrong) -and (Test-Path -LiteralPath $download)) 'Unverified content or download was removed.'
+  $cacheFixture = Join-Path $root 'cache/downloads/chrome-win64.zip'
+  # The receipt validator has its own installer, archive and feed tampering suite.
+  $idle = & {
+    function Get-RainfallCompletedUpdateRelease { [pscustomobject]@{ Preview = 20 } }
+    Invoke-RainfallBuildCacheRetention @options -Now $time.AddDays(8) -OnlyAgedArtifacts
+  }
+  Assert-That ($idle.cacheBytes -gt 0 -and !(Test-Path -LiteralPath $cacheFixture)) 'Idle scheduled pass missed old shared downloads.'
+  foreach ($path in $disposableFiles) { Add-FixtureFile $path }
+  $cacheRoot = Join-Path $root cache
+  $null = Remove-RainfallBuildCaches $cacheRoot (Join-Path $root out) $protection -Cutoff $time.AddDays(-7)
+  Assert-That (Test-Path -LiteralPath $cacheFixture) 'Recent download expired.'
+  $null = Remove-RainfallBuildCaches $cacheRoot (Join-Path $root out) $protection -Cutoff $time
+  Assert-That (!(Test-Path -LiteralPath $cacheFixture)) 'Old managed download persisted.'
+  # Re-create only the files expired by the idle pass for the startup test.
+  foreach ($path in $disposableFiles) { Add-FixtureFile $path }
 
   $lock = Open-RainfallBuildLock $root
   try {

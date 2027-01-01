@@ -1,13 +1,10 @@
 package com.rainfallstudio.remote;
 
 import android.app.Activity;
-import android.app.NotificationManager;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
-import android.os.Build;
 import android.provider.Settings;
 import android.text.InputFilter;
 import android.view.View;
@@ -46,7 +43,7 @@ public final class SmsAlertSettings extends Activity {
         content.addView(permission);
 
         TextView hint = new TextView(this);
-        hint.setText("按正文关键词匹配。每行一个关键词，也可用逗号分隔。工作坊只收到提醒类型。");
+        hint.setText("通知权限用于连接期间自动同步新短信正文；下方关键词提醒可独立关闭。不会读取历史通知。");
         content.addView(hint);
         SharedPreferences saved = rules(this);
         CheckBox enabled = new CheckBox(this);
@@ -80,10 +77,7 @@ public final class SmsAlertSettings extends Activity {
         super.onStart();
         session = RemoteProjection.current();
         if (session != null) session.beginSmsReview(this);
-        ComponentName component = new ComponentName(this, SmsAlertListener.class);
-        boolean granted = Build.VERSION.SDK_INT >= 27
-                ? getSystemService(NotificationManager.class).isNotificationListenerAccessGranted(component)
-                : SmsAlertListener.connected;
+        boolean granted = SmsAlertListener.hasAccess(this);
         status.setText(granted ? "短信通知读取已授权" : "短信提醒需要手机授予通知使用权限");
     }
 

@@ -4,12 +4,14 @@ import { useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 
 const missingScreenshot: Record<string, string> = {
+  "interrupted": "任务中断前未留下页面截图",
   "no-page": "报错时没有可截图的页面",
   "private-page": "页面含登录或验证信息",
   "unapproved-page": "页面已离开平台官网",
   "page-navigated": "截图期间页面切换",
   "capture-timeout": "截图超时",
   "capture-unreadable": "页面截图不可读取",
+  "diagnostics-unavailable": "诊断文件写入失败",
 };
 
 const beijingTime = new Intl.DateTimeFormat("zh-CN", {
@@ -52,9 +54,9 @@ export default function AutomationBrowserSettings() {
     finally { setSaving(false); }
   };
 
-  const open = async (id: string) => {
+  const open = async (id: string, artifact?: 'html') => {
     setOpenErrorDate(undefined);
-    try { await request("automation.screenshot.open", { id }); }
+    try { await request("automation.screenshot.open", artifact ? { id, artifact } : { id }); }
     catch { setOpenErrorDate(selectedDate); }
   };
 
@@ -96,7 +98,7 @@ export default function AutomationBrowserSettings() {
           </select>
         </label>
       </div>}
-      {openErrorDate === selectedDate && <p className="notice" role="alert">无法打开截图，文件可能已过期。</p>}
+      {openErrorDate === selectedDate && <p className="notice" role="alert">无法打开诊断文件，文件可能已过期。</p>}
       {!!history.error && <p role="alert">无法读取失败记录。</p>}
       {history.loading && <p className="muted" role="status">正在读取失败记录…</p>}
       {history.value?.failures.length === 0 && <p className="muted">当天暂无失败记录</p>}
@@ -104,9 +106,12 @@ export default function AutomationBrowserSettings() {
         {history.value.failures.map(failure => <li key={failure.id}>
           <time dateTime={failure.at}>{beijingTime.format(new Date(failure.at))}</time>
           {` · ${automationPlatformNames[failure.platform]} · ${failure.step}`}
-          {failure.code && ` · ${failure.code}`} {failure.hasScreenshot
+          {failure.code === "QISHUI_EXPORT_RECEIPT_UNKNOWN" ? " · 导出中断前" : failure.code && ` · ${failure.code}`} {failure.hasScreenshot
             ? <button type="button" aria-label={`查看截图 · ${automationPlatformNames[failure.platform]} · ${failure.step}`} onClick={() => void open(failure.id)}>查看截图</button>
             : <span className="muted">{missingScreenshot[failure.screenshotReason ?? ""] ?? "截图不可用"}</span>}
+          {failure.hasHtml && <button type="button" onClick={() => void open(failure.id, "html")}>定位 HTML</button>}
+          {failure.htmlReason && <span className="muted">{failure.htmlReason === "diagnostics-unavailable"
+            ? " · HTML 写入失败" : " · HTML 不可读取"}</span>}
           {failure.runId && <details><summary>执行 ID</summary><code>{failure.runId}</code></details>}
         </li>)}
       </ul>}

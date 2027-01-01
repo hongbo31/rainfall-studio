@@ -78,7 +78,8 @@ test('actual adapter history recovery requires exact explicit model and never pr
 test('plan music helper binds the scored item to the same original child work and asset versions',async t=>{
   const x=setup(t),run={id:'plan-run-fixture',planId:'plan-fixture',stopRequested:false,snapshot:{material:{source:'dot'},artistId:x.input.artistId,authorization:{music:true},music:{...x.input.music,route:'yourmusic'}}};
   const item={id:'plan-item-fixture',runId:run.id,material:{candidateId:x.candidateId}},attempt={id:'plan-music-attempt-fixture',runId:run.id,itemId:item.id,stage:'music_submit'};
-  x.s.planCenterService=()=>({list:()=>({stageAttempts:[{runId:run.id,itemId:item.id,stage:'text_score',state:'succeeded',result:{evaluationRunId:x.evaluationId}}]})});
+  const center=x.s.planCenterService();
+  x.s.planCenterService=()=>({policyFailureForOwner:input=>center.policyFailureForOwner(input),list:()=>({stageAttempts:[{runId:run.id,itemId:item.id,stage:'text_score',state:'succeeded',result:{evaluationRunId:x.evaluationId}}]})});
   const first=w.startPlanMusic(x.s,run,item,attempt),again=w.startPlanMusic(x.s,run,item,attempt);
   assert.equal(again.childRunId,first.childRunId);assert.equal(again.workId,first.workId);assert.equal(first.versions.length,0);
   assert.throws(()=>w.startPlanMusic(x.s,run,{...item,material:{candidateId:randomUUID()}},attempt),/MANAGED_MUSIC_ITEM_SCOPE/);
@@ -109,7 +110,8 @@ test('adapter timeout remains unknown under repeated original broker pumps and r
 function planChild(x){
   const run={id:'stop-run',planId:'stop-plan',stopRequested:false,snapshot:{material:{source:'dot'},artistId:x.input.artistId,authorization:{music:true},music:{...x.input.music,route:'yourmusic'}}};
   const item={id:'stop-item',runId:run.id,material:{candidateId:x.candidateId}},attempt={id:'stop-attempt',runId:run.id,itemId:item.id,stage:'music_submit'};
-  x.s.planCenterService=()=>({list:()=>({stageAttempts:[{runId:run.id,itemId:item.id,stage:'text_score',state:'succeeded',result:{evaluationRunId:x.evaluationId}}]})});
+  const center=x.s.planCenterService();
+  x.s.planCenterService=()=>({policyFailureForOwner:input=>center.policyFailureForOwner(input),list:()=>({stageAttempts:[{runId:run.id,itemId:item.id,stage:'text_score',state:'succeeded',result:{evaluationRunId:x.evaluationId}}]})});
   return{run,item,child:w.startPlanMusic(x.s,run,item,attempt)};
 }
 

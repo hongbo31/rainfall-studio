@@ -17,6 +17,7 @@ import {
   isFanqieDownloadActive, isFanqieDownloadItemSettled, isFanqieRecycledRejection,
   type FanqieDirectoryPreferences, type FanqieDownloadBatch, type FanqieDownloadBatchItem,
   type FanqieDownloadPreview, type FanqieDownloadSong, type FanqieSignatureStage,
+  type ContractSmsSnapshot,
 } from "../../shared/fanqie-downloads";
 import { isOfficialSignInRoute, scopedDirectory } from "../browser-accounts";
 import { navigatePlatformPage } from "../browser-navigation";
@@ -26,7 +27,9 @@ import { authorizeFanqieRecords } from "./authorize-records";
 import { FanqieCatalogSession, fanqieCatalogError } from "./catalog-session";
 import { fanqieHomeUrl, fanqiePublishWorksUrl, fanqieUploadFormUrl as formUrl, openFanqieDirectoryWindow } from "./directory-page";
 import { executeFanqieDirectoryForm, type FanqieDirectorySong } from "./directory-form";
-import { fanqieContractUrl, isFanqieAuthorizationPage, readFanqieSigningPage, type FanqieExistingSigningPage } from "./directory-signature";
+import { fanqieContractUrl, isFanqieAuthorizationPage, readFanqieSigningPage, verificationErrors, isVerificationError, type FanqieExistingSigningPage } from "./directory-signature";
+import { fanqieBrowserFailureCode } from "./browser-errors";
+import { ContractSigningMachine, signingFailureIssues } from "./contract-signing";
 import { FanqieDirectoryTrace, type FanqieDirectoryTracePort } from "./directory-trace";
 import { prepareFanqieWorkMaterials } from "./materials";
 import { recycleFanqieFile } from "./recycle-file";
@@ -81,6 +84,7 @@ type Options = {
   executeDirectoryForm?:typeof executeFanqieDirectoryForm; authorize?:typeof authorizeFanqieRecords;
   trashDownload?:(file:string)=>Promise<void>; openDiagnostics?:(folder:string)=>Promise<void>;
   autoResume?:(scope:SignatureScope,generation:number)=>Promise<boolean>;
+  readContractSms?:()=>ContractSmsSnapshot|undefined;
   plan?:FanqieDirectoryPlan&{check:()=>Promise<void>};
 };
 type DirectoryAudioReservation={accountKey:string;audioSha256:string;batchId:string;itemId:string;token:string;owned:boolean};
@@ -167,7 +171,7 @@ function canRetryDownload(job:FanqieUploadJob,track:FanqieDownloadTrack) {
   return job.phase!=="uploading"&&!job.archiveObservedAt&&!job.preparedExpiredAt&&
     // A missing receipt after final confirmation is an unknown submission,
     // not an interrupted draft transfer. Preserve the original job for reconciliation.
-    (!!job.officialRecord||!!job.pending&&job.pending!==finalIntent)&&
+    !job.officialRecord&&!!job.pending&&job.pending!==finalIntent&&
     job.title===track.title&&job.download?.id===track.id&&job.download.originalTitle===track.originalTitle&&
     job.download.sourceIdentity===fanqieDirectoryAudio(track)?.identity;
 }
@@ -185,8 +189,8 @@ export function canRecoverExpiredPreFinal(job:FanqieUploadJob,catalog:FanqieCata
 }
 
 function hasOpenUploadEditor(context:BrowserContext, ownedPages?:Map<Page,WorkPage>) {
-  const pages=ownedPages?[...ownedPages.keys()]:context.pages();
-  return pages.some(page=>!page.isClosed()&&page.url().startsWith(formUrl));
+  const pages = new Set([...context.pages(), ...(ownedPages?.keys() ?? [])]);
+  return [...pages].some(page=>!page.isClosed()&&page.url().startsWith(formUrl));
 }
 
 export class FanqieDirectoryRun {
@@ -226,7 +230,8 @@ export class FanqieDirectoryRun {
   }
   private scanLog(id:string) {
     this.latestScanId=id;
-    return new FanqieDirectoryTrace(this.runFolder(id),(label,error)=>this.options.session.mark(label,error)).round(0);
+    return new FanqieDirectoryTrace(this.runFolder(id),(label,error)=>this.options.session.mark(label,error),
+      {root:this.options.root,runId:id}).round(0);
   }
   private async recordScanStages(trace:FanqieDirectoryTracePort,diagnostics?:FanqieDownloadScanDiagnostics) {
     for(const stage of diagnostics?.stages??[]){
@@ -249,8 +254,14 @@ export class FanqieDirectoryRun {
   }
   private publicBatch(journal:Journal,running=false):FanqieDownloadBatch {
     const {id,state,issue,preferences,round,hasDiagnostics,prepareContracts}=journal;
+    const jobs=journal.items.some(item=>item.pendingJobId&&item.issue==="FANQIE_AUDIO_JOB_PENDING")
+      ?new Map(this.options.jobs().map(job=>[job.id,job])):undefined;
     const items=journal.items.map(item=>{
       const visible={...item};
+      const prior=item.pendingJobId&&jobs?.get(item.pendingJobId);
+      if(item.issue==="FANQIE_AUDIO_JOB_PENDING"&&prior&&prior.accountKey===journal.accountKey&&
+        prior.pending===finalIntent&&prior.reason==="FANQIE_SUBMISSION_REJECTION_UNMAPPED")
+        visible.pendingSubmissionIssue=prior.reason;
       delete visible.pendingJobId;
       return visible;
     });
@@ -500,13 +511,15 @@ export class FanqieDirectoryRun {
     this.workPages.clear();
     await trace.trace("directory:scan","ok",undefined,undefined,undefined,scan);
     if(journal.items.some(item=>item.state==="needs_review"&&item.issue==="FANQIE_AUDIO_JOB_PENDING"))
-      await this.autoReleasePendingReceipts(journal,generation,trace);
+      await this.checkPendingReceipts(journal,generation,trace);
     if(journal.items.some(item=>item.state==="queued"))await this.run(journal,config,generation);
     else await this.complete(journal,generation,trace);
     return this.publicBatch(journal);
   }
-  private async autoReleasePendingReceipts(journal:Journal,generation:number,trace:FanqieDirectoryTracePort) {
-    const pendingItems=journal.items.filter(item=>item.state==="needs_review"&&item.issue==="FANQIE_AUDIO_JOB_PENDING");
+  private async checkPendingReceipts(journal:Journal,generation:number,trace:FanqieDirectoryTracePort,
+    mode:"initial"|"receipts-only"="initial") {
+    const pendingItems=journal.items.filter(item=>item.state==="needs_review"&&item.issue==="FANQIE_AUDIO_JOB_PENDING"&&
+      (mode==="initial"||!!item.pendingJobId&&!item.round));
     if(!pendingItems.length)return;
     await trace.trace("directory:pending-receipt:auto-check","begin",undefined,undefined,undefined,
       {candidateCount:pendingItems.length});
@@ -538,6 +551,10 @@ export class FanqieDirectoryRun {
       await this.options.session.run(async(context,guard)=>{
         const page=this.options.plan?await this.runPage(journal,context,guard,trace):undefined;
         if(hasOpenUploadEditor(context,this.workPages)){
+          if(mode==="receipts-only")throw Error("FANQIE_UPLOAD_EDITOR_OPEN");
+          for(const item of pendingItems)item.issue="FANQIE_UPLOAD_EDITOR_OPEN";
+          journal.issue="FANQIE_UPLOAD_EDITOR_OPEN";
+          this.save(journal);
           await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
             Error("FANQIE_UPLOAD_EDITOR_OPEN"),{candidateCount:pendingItems.length,automaticReleasePaused:true});
           return;
@@ -569,19 +586,15 @@ export class FanqieDirectoryRun {
                 eligibleJobCount:candidates.length,automaticReleasePaused:true});
             continue;
           }
-          if(!candidates.length){
-            const remaining=this.options.jobs().some(sameAudio);
-            if(remaining){
-              await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
-                Error("FANQIE_RELEASE_SCOPE_CHANGED"),{songTitle:item.title,matchingJobCount:audioJobs.length,
-                  eligibleJobCount:0,automaticReleasePaused:true});
-              continue;
-            }
-            item.state="queued";item.issue=undefined;item.pendingJobId=undefined;item.workId=undefined;item.officialStatus=undefined;
-            this.save(journal);
-            await trace.trace("directory:pending-receipt:auto-release","ok",undefined,undefined,undefined,
-              {songTitle:item.title,localPendingJobFound:false,catalogQueryComplete:false,
-                releaseReason:"local-job-missing",uploadContinuesInThisRun:true});
+          // A journal without its matching job cannot prove that an earlier upload was rejected.
+          if(!candidates.length||(item.pendingJobId&&!referenced)){
+            await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
+              Error("FANQIE_RELEASE_SCOPE_CHANGED"),{songTitle:item.title,automaticReleasePaused:true});
+            continue;
+          }
+          if(candidates.some(job=>job.pending!==finalIntent&&job.download?.id!==item.id)){
+            await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
+              Error("FANQIE_AUDIO_JOB_PENDING"),{songTitle:item.title,automaticReleasePaused:true});
             continue;
           }
           if(candidates.some(job=>job.phase!=="unknown"||!job.pending||job.officialRecord||job.archiveObservedAt)){
@@ -591,6 +604,7 @@ export class FanqieDirectoryRun {
             continue;
           }
           const finalCandidates=candidates.filter(job=>job.pending===finalIntent);
+          if(mode==="receipts-only"&&!finalCandidates.length)continue;
           if(finalCandidates.length&&!account.catalog.complete){
             await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
               Error("FANQIE_CATALOG_INCOMPLETE"),{songTitle:item.title,automaticReleasePaused:true});
@@ -637,6 +651,11 @@ export class FanqieDirectoryRun {
                   alreadySubmitted:true,reuploadPrevented:true});
               continue;
             }
+            // Catalog visibility can lag confirmation. Keep the original job for a later receipt check.
+            await trace.trace("directory:pending-receipt:auto-check","error",undefined,undefined,
+              Error("FANQIE_AUDIO_JOB_PENDING"),{songTitle:item.title,newRecordCount:0,
+                automaticReleasePaused:true});
+            continue;
           }
           this.options.guard(generation);
           if(this.options.plan)await this.checkPlan(generation);
@@ -651,8 +670,7 @@ export class FanqieDirectoryRun {
           this.save(journal);
           await trace.trace("directory:pending-receipt:auto-release","ok",undefined,undefined,undefined,
             {songTitle:item.title,matchingJobCount:audioJobs.length,archivedJobCount:candidates.length,
-              catalogQueryComplete:finalCandidates.length>0,
-              releaseReason:finalCandidates.length?"complete-catalog-no-new-receipt":"before-final-confirmation",
+              catalogQueryComplete:false,releaseReason:"before-final-confirmation",
               uploadContinuesInThisRun:true});
         }
       },{independentDirectory:!!this.options.plan});
@@ -1099,6 +1117,8 @@ export class FanqieDirectoryRun {
     }
     let prior:FanqieUploadJob|undefined=priorMatches[0];
     let releasedPreFinalJobCount=0;
+    const differentSource=priorMatches.find(job=>job.download?.id!==track.id&&canRetryBeforeFinalConfirmation(job));
+    if(differentSource)throw reconciliationError('existing-audio-job',differentSource.id,priorMatches.length);
     if(priorMatches.length&&(expiredPreFinal||priorMatches.every(canRetryBeforeFinalConfirmation))){
       if(hasOpenUploadEditor(context,this.workPages))throw reconciliationError('upload-editor-open',priorMatches[0].id,priorMatches.length);
       for(const job of priorMatches){
@@ -1167,8 +1187,7 @@ export class FanqieDirectoryRun {
     }
     return {input,audioSha256,previousRecord:prior?.officialRecord,releasedPreFinalJobCount};
   }
-  private observeReceipts(journal:Journal,account:CatalogAccount,reconcile:boolean,editorOpen=false):Set<string> {
-    const queuedWithoutLocalJob=new Set<string>();
+  private observeReceipts(journal:Journal,account:CatalogAccount,reconcile:boolean,editorOpen=false) {
     const ids=journal.active?new Set(journal.active.trackIds):undefined;
     const allJobs=this.options.jobs();
     const jobs=new Map(allJobs.filter(job=>job.download?.batchId===journal.id).map(job=>[job.download!.id,job]));
@@ -1179,13 +1198,10 @@ export class FanqieDirectoryRun {
       if(ids&&!ids.has(item.id)&&!item.pendingJobId&&!pendingWithoutActive)continue;
       const job=item.pendingJobId?jobsById.get(item.pendingJobId):jobs.get(item.id);
       if(!job){
-        if(reconcile&&!editorOpen&&item.state==="needs_review"&&
-          (item.issue==="FANQIE_AUDIO_JOB_PENDING"||item.issue==="FANQIE_PENDING_RECEIPT_RELEASED_FOR_RETRY")){
-          // No active local receipt exists for this item. After the caller has
-          // verified the account and complete catalog, allow a fresh upload attempt.
-          // Same-title catalog rows cannot establish identity for missing audio bytes.
-          item.state="queued";item.issue=undefined;item.workId=undefined;item.officialStatus=undefined;
-          item.pendingJobId=undefined;queuedWithoutLocalJob.add(item.id);
+        // Missing local evidence does not establish that an earlier upload was rejected.
+        if(pendingWithoutActive||item.pendingJobId){
+          item.state="needs_review";
+          item.issue="FANQIE_AUDIO_JOB_PENDING";
           continue;
         }
         if(item.state==="uploading"||item.state==="needs_review"){
@@ -1206,14 +1222,24 @@ export class FanqieDirectoryRun {
           journalJobReferenceMatches,downloadItemIdMatches,accountKeyMatches,platformAccountMatches}});
       const titled=account.catalog.rows.filter(row=>row.title===job.title);
       const newRecords=job.pending===finalIntent?titled.filter(row=>!job.baselineIds.includes(row.id)):[];
+      // A later batch may already own the only visible same-title receipt.
+      if(newRecords.length&&journalJobReferenceMatches&&job.download?.batchId!==journal.id&&
+        journal.items.some(other=>other.id!==item.id&&(other.workId===newRecords[0].id||
+          fanqieTitleKey(other.title)===fanqieTitleKey(job.title)))){
+        item.state="needs_review";
+        item.issue="FANQIE_AUDIO_JOB_PENDING";
+        continue;
+      }
       const savedRecord=job.officialRecord&&titled.find(row=>row.id===job.officialRecord!.id);
       const records=newRecords.length?newRecords:savedRecord?[savedRecord]:[];
       if(records.length!==1){
         if(reconcile&&!job.officialRecord&&job.pending&&job.pending!==finalIntent&&!editorOpen&&
           (job.preparedExpiredAt?canRecoverExpiredPreFinal(job,account.catalog):
             checkFanqieUploadTitle(account.catalog,job.title,job.download?.originalTitle).allowed)){
+          // A status check can clear an interrupted draft, but cannot authorize another transfer.
           this.options.archive(job);
-          item.state="queued";item.issue=undefined;item.workId=undefined;item.officialStatus=undefined;item.pendingJobId=undefined;
+          item.state="failed";item.issue="FANQIE_DOWNLOAD_UPLOAD_NOT_CONFIRMED";
+          item.workId=undefined;item.officialStatus=undefined;item.pendingJobId=undefined;
         }else{
           item.state="needs_review";
           item.issue=job.pending===finalIntent&&!job.officialRecord
@@ -1231,7 +1257,6 @@ export class FanqieDirectoryRun {
         officialRecord:record,pending:null,reason:undefined});
       item.state="uploaded";item.issue=undefined;item.pendingJobId=undefined;
     }
-    return queuedWithoutLocalJob;
   }
   private async prepareContract(journal:Journal,config:Configuration|null,generation:number,trace:FanqieDirectoryTracePort,
     {editor,catalog}:{editor?:Page;catalog?:FanqieCatalog}={}) {
@@ -1388,7 +1413,10 @@ export class FanqieDirectoryRun {
       const referencedJobIds=new Set(journal.items.flatMap(item=>item.pendingJobId?[item.pendingJobId]:[]));
       const queries:FanqieCatalogQuery[]=allJobs.filter(job=>referencedJobIds.has(job.id)||
         job.download?.batchId===journal.id&&(!activeIds||activeIds.has(job.download.id))).flatMap(job=>
-        job.officialRecord ? [{title:job.title,id:job.officialRecord.id}] : titleQueries(job.title,job.download?.originalTitle));
+        job.officialRecord ? [{title:job.title,id:job.officialRecord.id}] :
+          titleQueries(job.title,job.download?.originalTitle).map(query=>
+            !activeIds&&referencedJobIds.has(job.id)&&job.pending===finalIntent
+              ?{...query,waitForReceipt:true,receiptBaselineIds:job.baselineIds}:query));
       const account=await this.options.session.run(async(context,guard)=>{
         const page=this.options.plan?await this.runPage(journal,context,guard,trace):undefined;
         editorOpen=hasOpenUploadEditor(context,this.workPages);
@@ -1397,16 +1425,12 @@ export class FanqieDirectoryRun {
         if(afterSignature&&!roundReceipts(journal,current.catalog,!!journal.prepareContracts))return null;
         journal.accountKey=current.report.accountKey;
         if(showSigning)return current;
-        const priorStates=new Map(journal.items.map(item=>[item.id,item.state]));
-        const queuedWithoutLocalJob=this.observeReceipts(journal,current,true,editorOpen);
-        for(const item of journal.items)if(priorStates.get(item.id)!=="queued"&&item.state==="queued"){
-          if(queuedWithoutLocalJob.has(item.id))
-            await trace.trace("directory:reconcile:retry-missing-local-job","ok",undefined,undefined,undefined,
-              {songTitle:item.title,localPendingJobFound:false,catalogQueryComplete:current.catalog.complete,
-                uploadContinuesInThisRun:true});
-          else
-            await trace.trace("directory:reconcile:retry-unsent","ok",undefined,undefined,undefined,
-              {songTitle:item.title,finalConfirmationNotSent:true});
+        const previousStates=new Map(journal.items.map(item=>[item.id,item.state]));
+        this.observeReceipts(journal,current,true,editorOpen);
+        for(const item of journal.items)if(previousStates.get(item.id)!=="failed"&&item.state==="failed"&&
+          item.issue==="FANQIE_DOWNLOAD_UPLOAD_NOT_CONFIRMED"){
+          await trace.trace("directory:reconcile:retry-unsent","ok",undefined,undefined,undefined,
+            {songTitle:item.title,finalConfirmationNotSent:true});
         }
         return current;
       },{independentDirectory:!!this.options.plan});
@@ -1583,14 +1607,23 @@ export class FanqieDirectoryRun {
     return added.length;
   }
   private async complete(journal:Journal,generation:number,trace:FanqieDirectoryTracePort) {
-    const review=journal.items.find(item=>item.state==="needs_review");
+    // The initial scan can precede the last round by many minutes. Recheck only
+    // inherited final intents after processing new work, never queue a transfer here.
+    if(!journal.active&&journal.items.some(item=>item.round&&item.state==="uploaded")&&
+      journal.items.some(item=>item.pendingJobId&&item.issue==="FANQIE_AUDIO_JOB_PENDING"))
+      await this.checkPendingReceipts(journal,generation,trace,"receipts-only");
+    const unresolved=journal.items.filter(item=>item.state==="needs_review");
+    const review=unresolved[0];
     const settled=journal.items.every(isFanqieDownloadItemSettled);
     journal.state=review?"needs_review":"complete";
     if(review)journal.issue??=review.issue??"FANQIE_RECONCILIATION_REQUIRED";
     if(settled&&journal.items.some(isFanqieRecycledRejection)&&!journal.items.some(item=>item.state==="uploaded"))
       journal.issue??="FANQIE_ALL_SONGS_REJECTED";
     this.save(journal);
-    await trace.trace("directory:complete","ok");
+    await trace.trace("directory:complete",review?"error":"ok",undefined,undefined,review?Error(journal.issue):undefined,{
+      candidateCount:journal.items.length,submittedCount:journal.items.filter(item=>item.state==="uploaded").length,
+      unresolvedCount:unresolved.length,pendingSongs:unresolved.map(item=>item.title),uncertainSongsNotRetried:!!review,
+    });
     if(journal.active||journal.issue||!settled)return;
 
     const owned=new Map([...this.workPages].filter(([,owner])=>owner.id===journal.id));
@@ -1667,7 +1700,21 @@ export class FanqieDirectoryRun {
     let verifiedPopup:{page:Page;url:string}|undefined;
     let observed=this.hasSignatureEvidence(journal,active),busy=false,stopped=false,nextCheck=0,nextPlanCheck=0,sawGeneration=false;
     if(observed&&journal.requireSecurityVerification)this.markArchiveObserved(journal,active.trackIds);
-    const verifiedStage=journal.prepareContracts&&active.signContract===false?"verify_generated_contract":"complete_signing";
+    const verifiedStage:FanqieSignatureStage=journal.prepareContracts&&active.signContract===false?"verify_generated_contract":"complete_signing";
+    const followSigning=verifiedStage==="complete_signing";
+    let signingOwner:Page|undefined;
+    let documentSeen=false;
+    let autoMachine:ContractSigningMachine|undefined;
+    let autoPopup:Page|undefined;
+    // "是，签署后继续" lets the machine complete identity codes, signature and
+    // the post-signature check. "否，合同生成后继续" never enters this path.
+    // The renderer only forwards SMS while the signing UI is mounted and opted into
+    // this batch; until the first snapshot arrives (and in headless/tests without
+    // the bridge) the legacy observation/pause flow remains in charge.
+    const autoSignActive=()=>{
+      if(!followSigning||active.signContract===false||!this.options.readContractSms)return false;
+      try{return this.options.readContractSms()!==undefined;}catch{return false;}
+    };
     const watchSigningDocument=(popup:Page,url:string)=>{
       if(signingTraces.get(popup)?.url===url)return;
       signingTraces.get(popup)?.detach();
@@ -1687,6 +1734,8 @@ export class FanqieDirectoryRun {
     };
     const stop=()=>{
       stopped=true;clearInterval(timer);page.off("popup",onPopup);stopTrace();
+      autoMachine?.stop();
+      autoMachine=undefined;
       for(const {detach} of signingTraces.values())detach();
       signingTraces.clear();
       if(this.signatureWatch===watch)this.signatureWatch=undefined;
@@ -1709,17 +1758,18 @@ export class FanqieDirectoryRun {
       watch.issue=code;
       await trace.trace(step,"error",source,undefined,Error(code));
     };
-    const pause=async (step:string,code:string)=>{
+    const pause=async (step:string,code:string,source=page)=>{
       const current=this.read();
       if(current?.id===journal.id&&current.active?.number===active.number&&current.state==="awaiting_signature"){
         current.issue=code;
         this.save(current);
       }
-      await error(step,code);
+      await error(step,code,source);
       stop();
     };
     const tick=async()=>{
       if(stopped||busy)return;
+      let failedProbe:Page|undefined;
       busy=true;
       try {
         this.options.guard(generation);
@@ -1736,7 +1786,10 @@ export class FanqieDirectoryRun {
           const candidates=await Promise.all([...popups].map(async ([popup,{owned,openedAt}])=>{
             if(!await owned||popup.isClosed())return {popup,url:"",stage:undefined,loading:false};
             const url=popup.url();
-            const stage=await readFanqieSigningPage(popup);
+            const stage=await readFanqieSigningPage(popup,followSigning&&(!signingOwner||signingOwner===popup)).catch(error=>{
+              failedProbe=popup;
+              throw error;
+            });
             if(stage&&url===popup.url()&&!popup.isClosed())watchSigningDocument(popup,url);
             return {popup,url,stage:popup.url()===url?stage:undefined,loading:Date.now()-openedAt<signingPopupLoadGraceMs};
           }));
@@ -1773,6 +1826,7 @@ export class FanqieDirectoryRun {
           if(!generating){
             const candidates=await inspectPopups();
             const signing=candidates.filter(candidate=>candidate.stage==="security_verification"||
+              isVerificationError(candidate.stage)||
               !journal.requireSecurityVerification&&candidate.stage==="signing");
             const candidate=signing.length===1?signing[0]:undefined;
             const openPages=page.context().pages();
@@ -1781,6 +1835,11 @@ export class FanqieDirectoryRun {
               this.options.guard(generation);
               if(stopped)return;
               const evidence=this.signatureFile(journal,active);
+              if(isVerificationError(candidate.stage)&&!autoSignActive()){
+                await pause("contract:verification-window",verificationErrors[candidate.stage],candidate.popup);
+                return;
+              }
+              signingOwner=candidate.popup;
               if(!this.hasSignatureEvidence(journal,active))
                 fs.writeFileSync(evidence,JSON.stringify({...binding,stage:candidate.stage,observedAt:new Date().toISOString()}),{flag:"wx"});
               if(candidate.stage==="security_verification")this.markArchiveObserved(journal,active.trackIds);
@@ -1807,12 +1866,50 @@ export class FanqieDirectoryRun {
         }
         else if(popups.size){
           const candidates=await inspectPopups();
-          const current=candidates.find(candidate=>(candidate.stage==="signing"||candidate.stage==="security_verification")&&
-            (!verifiedPopup||candidate.popup===verifiedPopup.page));
+          const owner=followSigning?signingOwner:verifiedPopup?.page;
+          const matching=candidates.filter(candidate=>(!owner||candidate.popup===owner) &&
+            (candidate.stage==="signing"||candidate.stage==="security_verification"||
+              followSigning&&owner&&(candidate.stage==="receipt_pending"||isVerificationError(candidate.stage))));
+          const current=matching.length===1?matching[0]:undefined;
           if(current&&!stopped){
+            signingOwner=current.popup;
+            if(followSigning){
+              const stage=current.stage;
+              if(isVerificationError(stage)&&!autoSignActive()){
+                await pause("contract:verification-window",verificationErrors[stage],current.popup);
+                return;
+              }
+              if(stage==="signing"){
+                documentSeen=true;
+                watch.stage="review_document";
+              }else if(stage==="security_verification"){
+                watch.stage=documentSeen?"confirm_signature":"complete_signing";
+              }else if(stage==="receipt_pending"&&watch.stage!=="checking_receipt"){
+                watch.stage="checking_receipt";
+                nextCheck=0;
+              }
+            }
             verifiedPopup={page:current.popup,url:current.url};
             this.workPages.set(current.popup,{id:journal.id,url:current.url,signing:true});
           }
+        }
+        const drivePage=verifiedPopup?.page??(autoPopup&&!autoPopup.isClosed()?autoPopup:undefined);
+        if(autoSignActive()&&observed&&drivePage&&!stopped){
+          if(!autoMachine||autoPopup!==drivePage){
+            autoMachine?.stop();
+            autoPopup=drivePage;
+            autoMachine=new ContractSigningMachine(drivePage,this.options.readContractSms!);
+          }
+          const machineState=await autoMachine.advance();
+          if(machineState.failure){
+            await pause("contract:auto-sign",signingFailureIssues[machineState.failure],drivePage);
+            return;
+          }
+          watch.stage=machineState.phase==="first_code"?"complete_signing"
+            :machineState.phase==="sign_document"?"review_document"
+            :machineState.phase==="second_code"?"confirm_signature"
+            :"checking_receipt";
+          if(machineState.phase==="done")nextCheck=0;
         }
         if(observed&&this.options.autoResume&&Date.now()>=nextCheck){
           nextCheck=Date.now()+12_000;
@@ -1820,7 +1917,14 @@ export class FanqieDirectoryRun {
         }
       }catch(error){
         try {
-          await trace.trace("contract:verification-window","error",page,undefined,error);
+          if(failedProbe){
+            // The trace only accepts a redacted layout for a verified, unchanged signing document.
+            const code=fanqieBrowserFailureCode(error);
+            await pause("contract:verification-window",code==="FANQIE_BROWSER_OPERATION_FAILED"
+              ?"FANQIE_CONTRACT_VERIFICATION_READ_FAILED":code,failedProbe);
+          }else{
+            await trace.trace("contract:verification-window","error",page,undefined,error);
+          }
         }catch{ /* The watcher also stops when diagnostics are unavailable. */ }
         finally{stop();}
       }

@@ -47,6 +47,24 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
         }
         if (method === 'planCenter.runDetail') {
           const run = runs.find(entry => entry.id === input.runId);
+          if (run.executionNumber === 5 || run.executionNumber === 6) {
+            const reason = window.resumed ? 'QISHUI_CLASSIC_RENAME_RESUME' : 'QISHUI_EXPORT_RENAME_UNVERIFIED';
+            const state = window.resumed ? 'waiting' : 'unknown';
+            const snapshot = { ...plan, count: 2, workflow: { accountId: 'qishui-account', platform: 'qishui',
+              graph: { nodes: ['music:qishui_studio'], edges: [] },
+              qishuiStudio: { writingMode: 'classic', publication: {platform: 'fanqie'} } } };
+            const items = [{ id:'original-item', ordinal:1, state, reason, versions:[] },
+              { id:'stopped-item', ordinal:2, state:'stopped', versions:[] }];
+            const first = { id:'rename-first', itemId:items[0].id, stage:'music_submit', state, reason,
+              ordinal:1, externalTaskId:'original-classic', result:{ step:'exporting-first', exportCanResume:!window.resumed,
+                classicRenameOnly:window.resumed },
+              createdAt, updatedAt:createdAt };
+            return { run:{ ...run, source:'publication_task', stopRequested:!!window.stopRequested, state:window.resumed?'running':'failed',
+              snapshot, reason, lastFailureReason:'QISHUI_EXPORT_RENAME_UNVERIFIED' }, executionNumber:run.executionNumber,
+              items, stageAttempts:run.executionNumber===5 ? [first] : [
+                first, { ...first, id:'rename-second', ordinal:2, result:{step:'exporting-second',exportCanResume:true} },
+              ], publishAttempts:[], execution:{} };
+          }
           if (run.executionNumber === 1 || run.executionNumber === 4) {
             const preSubmitFailure = run.executionNumber === 4;
             const stageState = preSubmitFailure ? 'failed' : 'unknown';
@@ -80,6 +98,8 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
           }
           return { run, executionNumber: run.executionNumber, items: [], stageAttempts: [], publishAttempts: [], execution: {} };
         }
+        if (method === 'qishui.studio.status' && input.requestId === 'original-classic')
+          return { requestId: 'original-classic', state:'unknown', reason:'QISHUI_EXPORT_RECEIPT_UNKNOWN', step:'exporting-first' };
         if (method === 'qishui.studio.status') return { requestId: 'qishui-request', state: 'authorization',
           step: 'reviewing-authorization', title: '已生成的汽水歌曲', terms: '历史执行的授权条款' };
         if (method === 'automation.screenshot.list') return input.runId === 'run-2' ? [{
@@ -90,13 +110,19 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
           platform: 'suno_cn', step: 'download', code: 'SUNO_CN_WAV_MENU_UNAVAILABLE', at: createdAt, hasScreenshot: true,
         }] : [];
         if (method === 'automation.screenshot.open') { window.historyReads.push({ method, input }); return null; }
+        if (method === 'planCenter.stop') {
+          window.historyReads.push({ method, input });
+          window.stopRequested=true;
+          return {};
+        }
         if (method === 'planCenter.retry') {
           window.historyReads.push({ method, input });
+          if(input.attemptId==='rename-first')window.resumed=true;
           return {};
         }
         throw Error('UNEXPECTED_METHOD:' + method);
       }
-      const context = { data: { mode: 'simulation', artists: [] }, runtime: {}, call };
+      const context = { data: { mode: 'simulation', artists: [] }, runtime: {}, call, notify:()=>{} };
       function Fixture() {
         const [selected, select] = useState('');
         window.openOldRun = (id = 'run-2') => select(id);
@@ -183,4 +209,26 @@ test("Plan Center pages execution history, opens old runs, and loads migration h
   await inspirationFailure.getByRole("button", { name: "查看失败截图" }).click();
   assert.deepEqual((await reads()).at(-1),
     { method: "automation.screenshot.open", input: { id: "06313785-c0be-4de0-b9ef-f25581c8ab64" } });
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => window.openOldRun("run-6"));
+  await expect(dialog.getByText(/第二首尚未导出/u)).toBeVisible();
+  const resume = dialog.getByRole("button", { name: "从原候选继续导出", exact: true });
+  await expect(resume).toHaveCount(0);
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => window.openOldRun("run-5"));
+  await expect(dialog.getByText(/第一首尚未导出/u)).toBeVisible();
+  await expect(dialog).not.toContainText(/QISHUI_EXPORT_RENAME_UNVERIFIED|请求可能已发送|结果未知，待对账/u);
+  await expect(resume).toHaveCount(1);
+  await expect(dialog.getByRole("button", { name: /重试（按服务计费）|重新生成/u })).toHaveCount(0);
+  await resume.focus();
+  await resume.press("Enter");
+  await expect(dialog.locator(".plan-stage-row")).toContainText("正在核对原候选并继续导出");
+  await expect(resume).toHaveCount(0);
+  assert.deepEqual((await reads()).filter(read => read.method === "planCenter.retry").at(-1),
+    { method:"planCenter.retry", input:{ attemptId:"rename-first" } });
+  const stop = dialog.getByRole("button", { name: "停止后续步骤", exact: true });
+  await stop.click({timeout:5000});
+  await expect(stop).toBeDisabled();
+  assert.deepEqual((await reads()).filter(read => read.method === "planCenter.stop"),
+    [{ method:"planCenter.stop", input:{ runId:"run-5" } }]);
 });

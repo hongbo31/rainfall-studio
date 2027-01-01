@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import sharp from 'sharp';
 import type {Frame,Page} from 'playwright-core';
 import {fanqieOrigin} from '../../shared/fanqie';
-import {recordAutomationFailure} from '../automation-diagnostics';
+import {captureAutomationFailure,captureFanqieTraceHtml,recordAutomationFailure} from '../automation-diagnostics';
 import {recordBrowserStep} from '../browser-step-log';
 import {isOfficialSignInRoute} from '../browser-accounts';
 import {directoryInlineError, directoryPageError} from './directory-validation';
@@ -182,7 +182,8 @@ const signingErrorCodes=[
 ] as const;
 const signingOperationCodes=new Set([
   'FANQIE_CONTRACT_LINK_NOT_READY','FANQIE_CONTRACT_GENERATION_FAILED','FANQIE_CONTRACT_GENERATION_TIMEOUT',
-  'FANQIE_CONTRACT_VERIFICATION_REQUIRED','FANQIE_CONTRACT_VERIFICATION_AMBIGUOUS',
+  'FANQIE_CONTRACT_VERIFICATION_REQUIRED','FANQIE_CONTRACT_VERIFICATION_AMBIGUOUS','FANQIE_CONTRACT_VERIFICATION_READ_FAILED',
+  'FANQIE_CONTRACT_CODE_INVALID','FANQIE_CONTRACT_CODE_EXPIRED','FANQIE_CONTRACT_CODE_SEND_FAILED','FANQIE_CONTRACT_CODE_NO_COUNTDOWN',
   'FANQIE_CONTRACT_PREVIEW_LEFT','FANQIE_EXISTING_CONTRACT_UNAVAILABLE','FANQIE_EXISTING_CONTRACT_UNVERIFIED',
   'FANQIE_AUTHORIZATION_SCOPE_CHANGED','FANQIE_AUTHORIZATION_WORK_MISMATCH','FANQIE_AUTHORIZATION_PAGE_LOADING_TIMEOUT',
 ]);
@@ -646,12 +647,20 @@ export class FanqieDirectoryTrace {
     const write=(activeWrites.get(key)??Promise.resolve()).then(async()=>{
       await fs.promises.mkdir(this.folder,{recursive:true});
       const sequence=await lastSequence(this.file)+1;
+      const report=reportFailure&&entry.event==='error'&&page&&this.automation;
+      const dom=report&&page&&observedUrl===page.url()&&!screenshotBlock(page,evidence?.signing?.scope)
+        ?captureFanqieTraceHtml(page,entry.step.startsWith('contract:'),evidence?.signing?.scope.url):undefined;
       const captured:CapturedPage=entry.event==='error'?await this.capture(page,sequence,observedUrl,evidence):{};
       const {bytes,...image}=captured;
       await fs.promises.appendFile(this.file,JSON.stringify({at,sequence,round,...entry,...(evidence?.signing?{page:'signing'}:{}),...image})+'\n',
         {encoding:'utf8',flush:true});
-      if(reportFailure&&entry.event==='error'&&page&&this.automation){
-        await recordAutomationFailure(this.automation.root,'fanqie',entry.step,{bytes,reason:image.screenshotReason},entry.code,this.automation.runId);
+      if(report){
+        if(page&&image.screenshotReason==='sign-in-page'&&observedUrl===page.url()){
+          await captureAutomationFailure(report.root,'fanqie',entry.step,page,entry.code,report.runId,undefined,undefined,'layout');
+        }else{
+          await recordAutomationFailure(report.root,'fanqie',entry.step,{bytes,reason:image.screenshotReason,
+            html:image.screenshotReason==='page-navigated'?undefined:await dom},entry.code,report.runId);
+        }
       }
     });
     const settled=write.catch(()=>{

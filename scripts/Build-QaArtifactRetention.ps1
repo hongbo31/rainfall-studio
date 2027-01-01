@@ -7,7 +7,7 @@ $script:RainfallQaRetention = [timespan]::FromDays(7)
 
 function Test-RainfallQaReservedName([string]$Name) {
   $Name -match '^(?i:out|runs|records|cache|verification|browser-preview-builds|performance-fixtures|data|runtime|tools|temp|source|backup|backups|installed|install|packages)$' -or
-    $Name -match '^(?i:release-|2026-10-15)'
+    $Name -match '^(?i:release-|RainfallTrialQA-|2026-10-15)'
 }
 
 function Get-RainfallQaChild([string]$BuildRoot, [string]$Directory) {

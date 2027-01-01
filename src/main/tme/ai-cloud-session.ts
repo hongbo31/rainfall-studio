@@ -1,3 +1,4 @@
+import {withTmePage} from './page-failure';
 import {randomUUID} from 'node:crypto';
 import http from 'node:http';
 import {chromium,type Browser,type Page,type ConnectOverCDPTransport} from 'playwright-core';
@@ -38,7 +39,7 @@ async function connectExisting(port:number):Promise<Browser>{
  socket.addEventListener('close',()=>transport.onclose?.());
  try{return await chromium.connectOverCDP(transport,{timeout:10000,noDefaults:true})}catch(e){socket.close();throw e}
 }
-type Options={enableExistingAlbum?:boolean;connectCDP?:(port:number)=>Promise<Browser>;now?:()=>Date;available?:()=>boolean;prepareContract?:TmeAiBrowserPrepareContract;submissionContract?:TmeAiBrowserSubmissionContract};
+type Options={diagnosticsRoot?:string;enableExistingAlbum?:boolean;connectCDP?:(port:number)=>Promise<Browser>;now?:()=>Date;available?:()=>boolean;prepareContract?:TmeAiBrowserPrepareContract;submissionContract?:TmeAiBrowserSubmissionContract};
 type PreparationSession=Parameters<typeof createTmeAiBrowserPreparePort>[0];
 type SubmissionSession=Parameters<typeof createTmeAiBrowserSubmissionExecutor>[0];
 /** Main-only owner of an explicitly connected existing CDP session; no cookies or renderer contracts. */
@@ -46,7 +47,7 @@ export class TmeAiCloudSessionManager{
  private readonly prepareContract:TmeAiBrowserPrepareContract;
  private readonly submissionContract:TmeAiBrowserSubmissionContract;
  private browser?:Browser;private page?:Page;private bindingValue?:ReturnType<typeof TmeAiPrepareBindingSchema.parse>;
- private preparation?:PreparationSession;private submission?:SubmissionSession;private existingSession?:{page:Page;account:()=>Promise<any>;now?:()=>Date};private fingerprint?:string;
+ private preparation?:PreparationSession;private submission?:SubmissionSession;private existingSession?:{page:Page;diagnosticsRoot?:string;account:()=>Promise<any>;now?:()=>Date};private fingerprint?:string;
  private epoch=0;private connecting=false;
  private readonly identityInvalidated=new Set<()=>void>();
  private stableIdentity?:{sessionRef:string;accountId:string;artistId:string;artistName:string};
@@ -88,7 +89,7 @@ export class TmeAiCloudSessionManager{
    this.browser=browser;this.page=page;this.fingerprint=undefined;
    this.preparation={page,contract:this.prepareContract,account:()=>this.account(page,epoch),now:this.options.now};
    this.submission={page,contract:this.submissionContract,binding:()=>{this.assertCurrent(page,epoch);return this.bindingValue!},now:this.options.now};
-   if(this.options.enableExistingAlbum)this.existingSession={page,account:()=>this.account(page,epoch),now:this.options.now};
+   if(this.options.enableExistingAlbum)this.existingSession={page,diagnosticsRoot:this.options.diagnosticsRoot,account:()=>this.account(page,epoch),now:this.options.now};
    browser.on('disconnected',()=>{if(this.browser===browser)this.clear()});
     page.on?.('close',()=>{if(this.page===page)void this.disconnect().catch(()=>{})});
     page.on?.('framenavigated',frame=>{if(this.page===page&&!frame.parentFrame()){this.stableIdentity=undefined;this.invalidateIdentity()}});
@@ -99,22 +100,36 @@ export class TmeAiCloudSessionManager{
  /** Main-only stable read. Connecting alone never reads identities or creates a binding. */
  async readStableIdentity(){
   this.available();const page=this.page,epoch=this.epoch;if(!page)throw Error('CLOUD_BROWSER_SESSION_REQUIRED');this.assertCurrent(page,epoch);
-  try{const identity=await readFreshOfficialStableIdentity(page);this.assertCurrent(page,epoch);const sessionRef=this.stableSessionRef();this.stableIdentity={sessionRef,accountId:identity.remoteAccountId,artistId:identity.remoteArtistId,artistName:identity.artistDisplayName};return{...identity,sessionRef}}catch(error){this.stableIdentity=undefined;this.invalidateIdentity();throw error}
+  try{
+   return await withTmePage(this.options.diagnosticsRoot,'stable-identity',page,async()=>{
+    const identity=await readFreshOfficialStableIdentity(page);
+    this.assertCurrent(page,epoch);
+    const sessionRef=this.stableSessionRef();
+    this.stableIdentity={sessionRef,accountId:identity.remoteAccountId,artistId:identity.remoteArtistId,artistName:identity.artistDisplayName};
+    return{...identity,sessionRef};
+   });
+  }catch(error){this.stableIdentity=undefined;this.invalidateIdentity();throw error}
  }
  private stableSessionRef(){const binding=this.bindingValue;if(!binding||!('sessionId'in binding))throw Error('CLOUD_BROWSER_SESSION_REQUIRED');return'tme-cloud:'+binding.sessionId+':'+this.epoch}
  async stableIdentitySessionValid(ref:string){
   try{const page=this.page,epoch=this.epoch,cached=this.stableIdentity;if(!page||!cached||cached.sessionRef!==ref)return false;this.assertCurrent(page,epoch);
-   if(ref!==this.stableSessionRef())return false;const loaded=await readLoadedOfficialStableIdentity(page);this.assertCurrent(page,epoch);
-   if(this.stableIdentity!==cached||loaded.accountId!==cached.accountId||loaded.artistId!==cached.artistId||loaded.artistName!==cached.artistName)throw Error('ACCOUNT_CHANGED');return true;
+   if(ref!==this.stableSessionRef())return false;
+   return await withTmePage(this.options.diagnosticsRoot,'identity-recheck',page,async()=>{
+    const loaded=await readLoadedOfficialStableIdentity(page);this.assertCurrent(page,epoch);
+    if(this.stableIdentity!==cached||loaded.accountId!==cached.accountId||loaded.artistId!==cached.artistId||loaded.artistName!==cached.artistName)throw Error('ACCOUNT_CHANGED');
+    return true;
+   });
   }catch{this.stableIdentity=undefined;this.invalidateIdentity();return false}
  }
  async inspectAccount(input:unknown={}){
   z.strictObject({}).parse(input);this.available();const page=this.page,epoch=this.epoch;
   if(!page)throw Error('CLOUD_BROWSER_SESSION_REQUIRED');this.assertCurrent(page,epoch);
-  const identity=this.options.enableExistingAlbum?await readFreshOfficialAccount(page,{expectedSubjectHash:this.fingerprint}):await readOfficialProfileIdentity(page);this.assertCurrent(page,epoch);
-  const subjectHash=tmeAiSubjectHash(identity);if(this.fingerprint&&this.fingerprint!==subjectHash)throw Error('ACCOUNT_CHANGED');
-  this.fingerprint=subjectHash;
-  return{artistName:identity.artistName,qqDisplayName:identity.qqDisplayName,maskedKugouId:'***'+identity.kugouId.slice(-4),subjectType:'official_visible_binding_fingerprint' as const,subjectHash,observedAt:(this.options.now?.()??new Date()).toISOString(),evidenceHash:TME_READONLY_IDENTITY_EVIDENCE_HASH,binding:this.bindingValue,readOnly:true as const};
+  return withTmePage(this.options.diagnosticsRoot,'inspect-account',page,async()=>{
+   const identity=this.options.enableExistingAlbum?await readFreshOfficialAccount(page,{expectedSubjectHash:this.fingerprint}):await readOfficialProfileIdentity(page);this.assertCurrent(page,epoch);
+   const subjectHash=tmeAiSubjectHash(identity);if(this.fingerprint&&this.fingerprint!==subjectHash)throw Error('ACCOUNT_CHANGED');
+   this.fingerprint=subjectHash;
+   return{artistName:identity.artistName,qqDisplayName:identity.qqDisplayName,maskedKugouId:'***'+identity.kugouId.slice(-4),subjectType:'official_visible_binding_fingerprint' as const,subjectHash,observedAt:(this.options.now?.()??new Date()).toISOString(),evidenceHash:TME_READONLY_IDENTITY_EVIDENCE_HASH,binding:this.bindingValue,readOnly:true as const};
+  });
  }
  /** Closing a connectOverCDP client disconnects it; it does not close the user's tabs/browser. */
  async disconnect(){const browser=this.browser;this.clear();if(browser)await browser.close();return this.status()}
@@ -130,7 +145,9 @@ export class TmeAiCloudSessionManager{
  existingAlbumSession(){return this.existingSession}
  async readExternalReceipt(context:unknown){
   this.available();const page=this.page,epoch=this.epoch;if(!page||!this.options.enableExistingAlbum)throw Error('CLOUD_BROWSER_SESSION_REQUIRED');this.assertCurrent(page,epoch);
-  const result=await createExternalTmeReceiptReader({page})(context);this.assertCurrent(page,epoch);return result;
+  return withTmePage(this.options.diagnosticsRoot,'read-external-receipt',page,async()=>{
+   const result=await createExternalTmeReceiptReader({page})(context);this.assertCurrent(page,epoch);return result;
+  });
  }
  submissionSession(){return this.submission}
 }

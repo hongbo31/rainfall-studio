@@ -38,6 +38,7 @@ try {
     }
     $aaptJar = Get-VerifiedTool 'https://dl.google.com/dl/android/maven2/com/android/tools/build/aapt2/8.13.2-14304508/aapt2-8.13.2-14304508-windows.jar' '5DC730C3DC454B76D779A46036C06FD9C874039A31E22214434ECDBE64C3300A'
     $signer = Get-VerifiedTool 'https://dl.google.com/dl/android/maven2/com/android/tools/build/apksig/8.13.2/apksig-8.13.2.jar' 'C070ED1394629D74641AA0906F60B2FFA1EE77E6366A1F93437F59717B1AEB89'
+    $qrCore = Get-VerifiedTool 'https://repo.maven.apache.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar' '8D8064C1636FDAEF7189DD9055C7D59950A8940A12F2293956446EC3C109FD82'
     $android = Get-VerifiedTool 'https://repo.maven.apache.org/maven2/org/robolectric/android-all/15-robolectric-14663667-2/android-all-15-robolectric-14663667-2.jar' '34FFC4B2AB328BB255D5E4752A20D50F815A739DBE4340B6819057B2F56CC132'
     $rtc = Get-VerifiedTool 'https://repo.maven.apache.org/maven2/io/github/webrtc-sdk/android/150.7871.10/android-150.7871.10.aar' 'A7FCE0BD117E52E7DCF5F89A8A706FF4B7C03FB54F496FB404A03F87B215E343'
     $aaptDir = Join-Path $run 'aapt'
@@ -56,9 +57,9 @@ try {
     & $aapt compile --dir (Join-Path $PSScriptRoot 'res') -o $resources
     & $aapt link -I $android --manifest (Join-Path $PSScriptRoot 'AndroidManifest.xml') -0 arsc -o $unsigned $resources
     $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Recurse -File -Filter '*.java' | Select-Object -ExpandProperty FullName)
-    & $javac --release 8 -Xlint:-options -encoding UTF-8 -cp "$android;$rtcClasses" -d $classes @sources
+    & $javac --release 8 -Xlint:-options -encoding UTF-8 -cp "$android;$rtcClasses;$qrCore" -d $classes @sources
     & $jar --create --file $bytecode -C $classes .
-    & $java $temp -cp $D8Jar com.android.tools.r8.D8 --release --min-api 26 --lib $android --lib $JavaHome --output $dex $rtcClasses $bytecode
+    & $java $temp -cp $D8Jar com.android.tools.r8.D8 --release --min-api 26 --lib $android --lib $JavaHome --output $dex $rtcClasses $qrCore $bytecode
     $archive = [IO.Compression.ZipFile]::Open($unsigned, [IO.Compression.ZipArchiveMode]::Update)
     try {
         foreach ($file in (Get-ChildItem $dex -Filter 'classes*.dex')) {
@@ -92,6 +93,18 @@ try {
     & $aapt dump badging $apk
     $hash = (Get-FileHash -LiteralPath $apk).Hash.ToLowerInvariant()
     Set-Content -LiteralPath ($apk + '.sha256') -Value "$hash  Rainfall-Remote.apk" -Encoding utf8NoBOM
+    $manifestText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'AndroidManifest.xml') -Raw
+    $versionName = [regex]::Match($manifestText, 'android:versionName="([^"]+)"').Groups[1].Value
+    $versionCode = [int][regex]::Match($manifestText, 'android:versionCode="(\d+)"').Groups[1].Value
+    $latest = [ordered]@{
+        versionCode = $versionCode
+        versionName = $versionName
+        sha256 = $hash
+        size = (Get-Item -LiteralPath $apk).Length
+        apkUrl = '/Rainfall-Remote.apk'
+        publishedAt = (Get-Date).ToString('o')
+    }
+    Set-Content -LiteralPath ($apk + '.latest.json') -Value ($latest | ConvertTo-Json -Compress) -Encoding utf8NoBOM
     Write-Output "RAINFALL_REMOTE_ANDROID_APK=$apk"
 } finally {
     [Environment]::SetEnvironmentVariable('RAINFALL_REMOTE_SIGNING_PASSWORD', $null)

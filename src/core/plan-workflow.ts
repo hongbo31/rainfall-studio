@@ -6,6 +6,7 @@ import { CreationTaskDraftSchema } from "../shared/generation-config";
 import { artistProfileSchema, artistSongType, secondSingerSchema } from "../shared/local-artist";
 import { bestLyricVersion, canResumeLyricResponse, lyricFormatDetail, lyricCurrentVersion, lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
 import { accountSupportsTarget } from "../shared/platform-accounts";
+import { neteaseCoverMinEdge, neteaseTemplateSchema } from "../shared/netease-album";
 import type { MiguCreationSnapshot, MiguTemplate } from "../shared/migu";
 import { publicationWorkflowHandler, workflowNodesCatalog } from "../shared/platform-directory";
 import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPlatform, qishuiStudioUsesLyrics, workflowProvider, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
@@ -142,6 +143,20 @@ function workflowAccountMatches({ platform, downloadTarget }: NonNullable<PlanCe
 export function freezePlanWorkflow(repo: Repository, plan: PlanCenterPlan): PlanCenterPlan {
   const workflow = plan.workflow;
   if (!workflow) return plan;
+  if (workflow.platform === "netease" && !workflowPublicationPlatforms(workflow.graph).length && !isLocalPublicationWorkflow(workflow.graph))
+    plan = { ...plan, outputs:{ ...plan.outputs, cover:false } };
+  if (workflow.graph?.nodes.includes("publish:netease")) {
+    if (workflowPublicationPlatforms(workflow.graph).length > 1) throw Error("NETEASE_ALBUM_ARCHIVE_CONFLICT");
+    const target = workflow.publications?.find(row => row.platform === "netease");
+    const template = target?.neteaseTemplateId && repo.maybe("accountLocalArtists", target.neteaseTemplateId);
+    if (!template || template.accountId !== target?.accountId || !neteaseTemplateSchema.safeParse(template.defaults?.neteaseAlbum).success)
+      throw Error("NETEASE_ALBUM_TEMPLATE_REQUIRED");
+    plan = { ...plan, outputs: { ...plan.outputs, cover: false }, workflow: { ...workflow,
+      publications: workflow.publications?.map(row => row === target ? { ...row, neteaseTemplateRevision:template.revision } : row) } };
+    const issue = planWorkflowPublicationIssue(repo, plan);
+    if (issue) throw Error(issue);
+    if (isLocalPublicationWorkflow(workflow.graph)) return plan;
+  }
   if (isQishuiStudioWorkflow(workflow.graph)) return freezeQishuiStudioPlan(repo, plan);
   if (workflow.graph?.nodes.includes("publish:migu")) {
     const issue = planWorkflowPublicationIssue(repo, plan);
@@ -238,7 +253,7 @@ export function withWorkflowMusicInputs(plan: PlanCenterPlan): PlanCenterPlan {
 }
 
 export function workflowKeepsBothRecordings(plan: Pick<PlanCenterPlan, "workflow" | "workflowSnapshot">) {
-  return !!plan.workflow?.graph && (plan.workflow.downloadTarget?.platform === "migu" || !!plan.workflowSnapshot?.secondSinger);
+  return !!plan.workflow?.graph && (plan.workflow.graph.nodes.includes("publish:netease") || plan.workflow.downloadTarget?.platform === "migu" || !!plan.workflowSnapshot?.secondSinger);
 }
 
 export function planWorkflowMusicIssue(repo: Repository, plan: PlanCenterPlan) {
@@ -287,7 +302,8 @@ export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source
     const issue = tianyinPlanIssue(repo, plan);
     if (issue) return issue;
   }
-  if (isQishuiStudioWorkflow(plan.workflow.graph)) return qishuiStudioPlanIssue(repo, plan);
+  if (isQishuiStudioWorkflow(plan.workflow.graph)) return qishuiStudioPlanIssue(repo, plan) ??
+    (plan.workflow.graph?.nodes.includes("publish:netease") ? planWorkflowPublicationIssue(repo, plan) : undefined);
   if (isLocalPublicationWorkflow(plan.workflow.graph)) return planWorkflowPublicationIssue(repo, plan);
   if (source === "definition") {
     const issue = downloadTargetIssue(repo, plan);
@@ -333,6 +349,23 @@ export function planWorkflowIssue(repo: Repository, plan: PlanCenterPlan, source
 export function planWorkflowPublicationIssue(repo: Repository, plan: PlanCenterPlan) {
   const platforms = workflowPublicationPlatforms(plan.workflow?.graph);
   if (!platforms.length) return;
+  if (platforms.includes("netease")) {
+    if (platforms.length > 1) return "NETEASE_ALBUM_ARCHIVE_CONFLICT";
+    const target = plan.workflow?.publications?.find(row => row.platform === "netease");
+    const owner = target && repo.maybe("accounts", target.accountId);
+    if (!owner || owner.deleted || owner.provider !== "netease" ||
+        isLocalPublicationWorkflow(plan.workflow?.graph) && plan.workflow?.accountId !== target?.accountId) return "WORKFLOW_PUBLICATION_ACCOUNT_REQUIRED";
+    const template = target?.neteaseTemplateId && repo.maybe("accountLocalArtists", target.neteaseTemplateId);
+    if (!template || template.accountId !== target?.accountId || !neteaseTemplateSchema.safeParse(template.defaults?.neteaseAlbum).success)
+      return "NETEASE_ALBUM_TEMPLATE_REQUIRED";
+    if (template.defaults.coverResolution !== undefined && template.defaults.coverResolution < neteaseCoverMinEdge)
+      return "NETEASE_ALBUM_COVER_RESOLUTION";
+    if (target?.neteaseTemplateRevision !== template.revision) return "NETEASE_ALBUM_CHANGED";
+    const studioTarget = plan.workflow?.qishuiStudio?.publication;
+    if (studioTarget && (studioTarget.platform !== "netease" || studioTarget.artistId !== template.id ||
+        studioTarget.accountId !== owner.id)) return "WORKFLOW_PUBLICATION_ACCOUNT_MISMATCH";
+    return;
+  }
   if (!plan.outputs.cover && !isLocalPublicationWorkflow(plan.workflow?.graph)) return "WORKFLOW_PUBLICATION_COVER_REQUIRED";
   for (const platform of platforms) {
     const handler = publicationWorkflowHandler(platform);

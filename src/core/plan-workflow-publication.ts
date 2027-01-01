@@ -139,8 +139,20 @@ function observe(s: Studio, queued: PlanWorkflowPublicationStatus, run: PlanCent
     return { ...queued, state, detail: migu?.detail ?? "正在等待咪咕发布回执" };
   }
   const dispatch = queued.dispatch;
-  if (run.snapshot.workflow?.publications?.some(target => target.platform === "netease"))
-    return { ...queued, state: "action_required", detail: "网易云音乐自动发布正在接入：请先在网易云音乐窗口手动发布，接入完成后自动执行" };
+  if (run.snapshot.workflow?.publications?.some(target => target.platform === "netease")) {
+    const result = run.neteasePublication;
+    if (result?.state !== "completed") return { ...queued, state: result?.state === "failed" ? "failed" :
+      result?.state === "blocked" || result?.state === "stopped" ? "action_required" : "running",
+      detail: result?.detail ?? "正在等待网易云音乐本批提交回执" };
+    if (!dispatch && !queued.qishui.length && !publishesMigu && result.completed > 0 && result.completed === result.total)
+      return { ...queued, state: "completed", detail:result.detail };
+  }
+  // Linked Migu batches are delivered by Main outside the shared dispatch queue.
+  if (!dispatch && !queued.qishui.length && migu?.state === "completed" && !migu.reason &&
+      run.snapshot.workflow?.publications?.every(target => target.platform === "migu") &&
+      (migu.publishedCount ?? 0) > 0 && migu.failedCount === 0) {
+    return { ...queued, state: "completed", detail: migu.detail ?? "咪咕发布已完成" };
+  }
   if (!dispatch) return { ...queued, state: "action_required", detail: "发布投递队列尚未建立" };
   let uploadedOnly = "";
   if (dispatch.tmeIds.length || dispatch.fanqieIds.length) {
@@ -255,6 +267,20 @@ export function syncWorkflowPublications(s: Studio, snapshot?: Pick<PlanCenterLi
       !run.snapshot.authorization.publish || run.stopRequested ||
       terminalRuns.has(run.state)) continue;
     const items = itemsByRun.get(run.id) ?? [];
+    if (isQishuiStudioWorkflow(run.snapshot.workflow.graph) && run.snapshot.workflow.graph.nodes.includes("publish:netease")) {
+      if (run.neteasePublication) {
+        const result = run.neteasePublication;
+        const previous = readWorkflowPublication(s.repo, run.id);
+        if (!previous || previous.detail !== result.detail || previous.state !== (["blocked","stopped"].includes(result.state)
+          ? "action_required" : result.state === "waiting" ? "running" : result.state)) {
+          savePublication(s.repo, { runId:run.id, state:result.state === "completed" ? "completed" :
+            result.state === "failed" ? "failed" : result.state === "blocked" || result.state === "stopped" ? "action_required" : "running",
+            detail:result.detail, qishui:[] });
+          center.refreshPublication(run.id);
+        }
+      }
+      continue;
+    }
     if (items.length !== run.snapshot.count || !items.every(item => item.workId && ready.has(item.id))) continue;
     s.repo.transaction(() => {
       if (store.get("run", run.id)?.stopRequested) return;

@@ -271,7 +271,11 @@ async function verifyOutcomeAction(page: Page, signal: AbortSignal | undefined) 
 }
 
 async function waitForInitialCreatorState(page: Page, signal: AbortSignal | undefined) {
-  await waitMiguPortalReady(page, signal);
+  await waitMiguPortalReady(page, signal).catch(error => {
+    if (error instanceof Error && error.message === "MIGU_IDENTITY_LOADING_TIMEOUT")
+      throw failure("MIGU_LOGIN_UNVERIFIED");
+    throw error;
+  });
   const stable = stableState();
   const candidate = await pollMigu(signal, readyTimeout, async () => {
     const state = await creatorState(page);
@@ -287,8 +291,10 @@ export async function resolveMiguPasswordLogin(
 ): Promise<{ marker: string; check?: () => Promise<void> }> {
   const initial = await waitForInitialCreatorState(page, signal);
   if (!initial) throw failure("MIGU_LOGIN_UNVERIFIED");
-  await stage("checking-login", initial.state === "authenticated" ? "already-authenticated" : "login-required");
-  if (initial.state === "authenticated") return { marker: initial.marker, check: () => verifyMiguAuthenticated(page, initial.marker, signal) };
+  if (initial.state === "authenticated") {
+    await stage("checking-login", "already-authenticated");
+    return { marker: initial.marker, check: () => verifyMiguAuthenticated(page, initial.marker, signal) };
+  }
 
   await stage("logging-in");
   signal?.throwIfAborted();

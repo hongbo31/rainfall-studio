@@ -300,7 +300,7 @@ test('optional synchronization requires a matching Fanqie Audio setting and prom
 
 test('Fanqie trace skips screenshots on the official login route',async t=>{
  const page=await fixture(t),root=fs.mkdtempSync(path.join(os.tmpdir(),'rainfall-fanqie-login-trace-'));
- const trace=new FanqieDirectoryTrace(root,()=>{}).round(1);
+ const trace=new FanqieDirectoryTrace(root,()=>{},{root}).round(1);
  await page.goto('https://www.novelfm.com/creator/login');
  await trace.trace('browser:home','error',page,undefined,Error('FANQIE_LOGIN_REQUIRED'));
  await page.goto('https://www.novelfm.com/creator/music/home');
@@ -309,6 +309,8 @@ test('Fanqie trace skips screenshots on the official login route',async t=>{
  const entries=fs.readFileSync(path.join(root,'trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
  assert.equal(entries.length,2);
  assert.ok(entries.every(record=>record.screenshotReason==='sign-in-page'&&record.screenshot===undefined));
+ const dir=path.join(root,'diagnostics','automation');
+ for(const ext of ['.png','.html'])assert.equal(fs.readdirSync(dir).filter(file=>file.endsWith(ext)).length,2);
 });
 
 test('directory trace persists redacted browser and form errors, then detaches',async t=>{
@@ -402,6 +404,11 @@ test('Fanqie credit confirmation toast stays in the trace while an actual readba
  assert.deepEqual(failures.map(({code,step})=>code+' '+step).sort(),[
   'FANQIE_ARCO_TOAST_ERROR upload:materials','FANQIE_AUTHOR_READBACK_REQUIRED '+composer,
  ]);
+ for(const item of failures){
+  assert.ok(item.hasScreenshot);
+  assert.ok(item.hasHtml,item.htmlReason);
+  assert.match(fs.readFileSync(path.join(directory,item.id+'.html'),'utf8'),/<!doctype html>/iu);
+ }
 });
 
 test('a verified signing page records its visible errors with a redacted image',async t=>{
@@ -423,7 +430,7 @@ test('a verified signing page records its visible errors with a redacted image',
   host.attachShadow({mode:'closed'}).innerHTML='<div style="background:#5c17ed;height:50px">private-shadow-806451</div>';
  });
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'rainfall-signing-trace-'));
- const file=path.join(root,'trace.jsonl'),trace=new FanqieDirectoryTrace(root,()=>{}).round(3);
+ const file=path.join(root,'trace.jsonl'),trace=new FanqieDirectoryTrace(root,()=>{},{root}).round(3);
  const detach=trace.watchSigningPage(signer,url);
  t.after(detach);
  await trace.trace('contract:verification-window','begin',signer);
@@ -450,6 +457,14 @@ test('a verified signing page records its visible errors with a redacted image',
  ]);
  assert.ok(errors.every(record=>record.round===3&&record.step==='contract:verification-window'));
  assert.doesNotMatch(log,/private|806451|https:/);
+ const diagnostics=path.join(root,'diagnostics','automation');
+ const pages=fs.readdirSync(diagnostics).filter(name=>name.endsWith('.html'));
+ assert.equal(pages.length,errors.length);
+ for(const name of pages){
+  const html=fs.readFileSync(path.join(diagnostics,name),'utf8');
+  assert.match(html,/<button/u);
+  assert.doesNotMatch(html,/private|806451|签署|https:|src=|value=|验证码/iu);
+ }
  for(const record of errors)assert.match(record.screenshot,/^screenshots\/event-.*\.png$/u);
  const image=path.join(root,errors.find(record=>record.code==='FANQIE_SIGNING_TOAST_ERROR').screenshot);
  const {data,info}=await sharp(image).removeAlpha().raw().toBuffer({resolveWithObject:true});

@@ -96,6 +96,18 @@ function Invoke-ScheduledArtifactSweep {
       $dataRoot = $delivery.dataRoot
     }
     $sweep = Invoke-RainfallBuildCacheRetention -SourceRoot $source -ActiveDataRoot $dataRoot -LauncherRoot $launcher -OnlyAgedArtifacts
+    if ($sweep.status -eq 'done' -and $delivery.browserDataRoot) {
+      $workspace = Split-Path -Parent (Get-RainfallBrowserDataRoot $source)
+      $node = Join-Path $workspace 'tools/node/node.exe'
+      $helper = Join-Path $source 'scripts/retain-fanqie-prepared.mjs'
+      Assert-RainfallPhysicalPath $node
+      Assert-RainfallPhysicalPath $helper
+      if (Test-Path -LiteralPath $node -PathType Leaf) {
+        $output = & $node --disable-warning=ExperimentalWarning $helper --clean
+        if ($LASTEXITCODE -ne 0) { throw 'Fanqie prepared material cleanup incomplete.' }
+        $sweep | Add-Member -NotePropertyName fanqiePrepared -NotePropertyValue ($output | ConvertFrom-Json)
+      }
+    }
     $report.details = $sweep
     $report.status = if ($sweep.errors) { 'incomplete' } else { $sweep.status }
   } catch {
@@ -133,7 +145,7 @@ try {
   if ($DeferUntilNextDay -and (Test-Path -LiteralPath $startupFile -PathType Leaf)) {
     $lastDay = Get-RainfallBeijingRetentionDay ([DateTimeOffset]::UtcNow)
     $loadedScripts = [ordered]@{}
-    foreach ($name in 'Build-CacheRetention.ps1', 'Build-ArtifactRetention.ps1', 'Build-OutputRetention.ps1', 'Build-QaArtifactRetention.ps1') {
+    foreach ($name in 'Build-CacheRetention.ps1', 'Build-ArtifactRetention.ps1', 'Build-OutputRetention.ps1', 'Build-QaArtifactRetention.ps1', 'Build-UpdateTrialRetention.ps1', 'Build-FixtureRetention.ps1') {
       $loadedScripts[$name] = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $name)).Hash
     }
     [pscustomobject]@{ status = 'waiting-for-next-beijing-day'; pid = $PID; deferredDay = $lastDay;

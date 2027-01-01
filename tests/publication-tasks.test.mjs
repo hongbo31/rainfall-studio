@@ -2171,9 +2171,14 @@ for (const hasReceipt of [true, false]) test(`Suno CN ${hasReceipt ? "with missi
   assert.equal(f.store.all("stage", { field: "runId", values: [run.id] }).length, 1);
 });
 
-for (const preserveWaitingSummary of [false, true]) test(preserveWaitingSummary
-  ? "Qishui Studio task advances after an unknown export retry even with an old waiting summary"
-  : "Qishui Studio task waits for release consent and advances after an unknown receipt", t => {
+for (const [scenario, name] of [
+  ["receipt", "Qishui Studio task waits for release consent and advances after an unknown receipt"],
+  ["retry", "Qishui Studio task advances after an unknown export retry even with an old waiting summary"],
+  ["export", "a failed AI export releases the next plan while retaining the original review checkpoint"],
+  ["stale-export", "a failed AI export releases the next plan even with a stale waiting summary"],
+  ["review", "an interrupted AI export awaiting a receipt without a failure still requires review"],
+]) test(name, t => {
+  const preserveWaitingSummary = scenario === "retry" || scenario === "stale-export";
   const f = planLinkFixture(t);
   const accountId = randomUUID();
   f.repo.save("accounts", { id: accountId, provider: "qishui", name: "汽水账号" });
@@ -2198,18 +2203,42 @@ for (const preserveWaitingSummary of [false, true]) test(preserveWaitingSummary
   const current = () => f.send("history", { id: task.id })[0];
   assert.equal(current().state, "action_required");
   assert.deepEqual(current().linked.map(link => link.planId), [music.id]);
-  const reason = preserveWaitingSummary ? "QISHUI_EXPORT_RETRY_UNCONFIRMED" : "QISHUI_RELEASE_RECEIPT_UNKNOWN";
+  const review = scenario.endsWith("export") || scenario === "review";
+  const reason = review ? "QISHUI_AI_EXPORT_REVIEW_REQUIRED" :
+    preserveWaitingSummary ? "QISHUI_EXPORT_RETRY_UNCONFIRMED" : "QISHUI_RELEASE_RECEIPT_UNKNOWN";
+  const issue = "QISHUI_EXPORT_RETRY_EXHAUSTED";
   const screenshotId = randomUUID();
   action("Record", { runId: job.runId, status: {
-    ...status, step: preserveWaitingSummary ? "export-retrying-1" : "waiting-review", state: "unknown", reason, screenshotId,
+    ...status, step: review ? "ai-export-review" : preserveWaitingSummary ? "export-retrying-1" : "waiting-review",
+    state: "unknown", reason, screenshotId,
+    ...(review ? { exportProgress: ["downloaded", "missing"], exportCanResume: true } : {}),
+    ...(scenario.endsWith("export") ? { exportIssue: issue } : {}),
   } });
   const attempt = f.store.get("stage", job.attemptId);
   if (preserveWaitingSummary) f.store.put("run", { ...f.store.get("run", job.runId), state: "waiting" });
   assert.deepEqual(action("Jobs"), []);
   f.tick();
+  if (scenario === "review") {
+    assert.equal(current().state, "action_required");
+    assert.deepEqual(current().linked.map(link => link.planId), [music.id]);
+    assert.equal(current().planFailures, undefined);
+    return;
+  }
   assert.deepEqual(current().linked.map(link => link.planId), [music.id, next.id]);
-  assert.deepEqual(current().planFailures, [{ planId: music.id, reason }]);
-  assert.equal(f.store.get("run", job.runId).state, "failed");
+  assert.deepEqual(current().planFailures, [{ planId: music.id, reason: review ? issue : reason }]);
+  assert.equal(f.store.get("run", job.runId).state, review ? "blocked" : "failed");
+  if (review) {
+    assert.equal(attempt.result.exportCanResume, true);
+    assert.deepEqual(attempt.result.exportProgress, ["downloaded", "missing"]);
+    const second = f.store.get("run", current().linked[1].id);
+    f.store.put("run", { ...second, state: "completed" });
+    f.tick();
+    f.tick();
+    assert.equal(current().state, "partial");
+    assert.equal(current().planFailures.length, 1);
+    assert.equal(current().linked.length, 2);
+    assert.deepEqual(action("Jobs"), []);
+  }
   assert.equal(attempt.externalTaskId, job.input.requestId);
   assert.equal(attempt.result.screenshotId, screenshotId);
   assert.deepEqual(f.store.get("stage", job.attemptId), attempt);

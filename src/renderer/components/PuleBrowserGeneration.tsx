@@ -596,11 +596,20 @@ function PuleExecutionHistory({ jobs, platform, api, busy, actionError, onClose,
     }
   }
 
-  const liveJobs = new Map(jobs.map(job => [job.id, job]));
-  const archivedIds = new Set(Array.isArray(archive) ? archive.map(job => job.id) : []);
-  const records = Array.isArray(archive)
-    ? [...jobs.filter(job => isActive(job) && !archivedIds.has(job.id)),
-      ...archive.map(job => liveJobs.get(job.id) ?? job)] : jobs;
+  const historyReady = Array.isArray(archive);
+  // The live window drops a finished task when the same account starts
+  // another one. Preserve its last receipt until this dialog closes.
+  useEffect(() => {
+    if (!historyReady) return;
+    setArchive(previous => {
+      if (!Array.isArray(previous)) return previous;
+      const live = new Map(jobs.map(job => [job.id, job]));
+      const known = new Set(previous.map(job => job.id));
+      return [...jobs.filter(job => !known.has(job.id)), ...previous.map(job => live.get(job.id) ?? job)];
+    });
+  }, [jobs, historyReady]);
+
+  const records = Array.isArray(archive) ? archive : jobs;
   const reviewMessage = (job: PuleJob) => {
     if (job.code === "PULE_COVER_HTTP_400" && job.coverErrorCode) {
       return zhipuCoverRejections[job.coverErrorCode] ?? `封面请求被智谱拒绝（错误码 ${job.coverErrorCode}）。`;
@@ -622,7 +631,7 @@ function PuleExecutionHistory({ jobs, platform, api, busy, actionError, onClose,
     </div>}
     {records.length === 0 && Array.isArray(archive) && <p className="muted">暂无执行记录</p>}
     {Array.isArray(archive) && total > 0 && <div className="row actions">
-      <small>已加载 {archive.length} / {total}</small>
+      <small>已加载 {archive.length} / {Math.max(total, archive.length)}</small>
       <button type="button" onClick={() => setAttempt(value => value + 1)}>刷新记录</button>
     </div>}
     {records.length > 0 && <ul className="pule-browser-jobs" aria-label={platform + " 制作任务"}>

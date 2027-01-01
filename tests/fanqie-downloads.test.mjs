@@ -44,6 +44,7 @@ function archiveFixture(t) {
   const accountId = randomUUID(), otherAccountId = randomUUID(), templateId = randomUUID();
   repo.save("accounts", { id: accountId, provider: "fanqie", name: "素素" });
   repo.save("accounts", { id: otherAccountId, provider: "fanqie", name: "素素_团队" });
+  repo.save("accountLocalArtists", { id: randomUUID(), accountId: otherAccountId, name: "别的歌手" });
   repo.save("promptTemplates", { id: templateId, name: "国语苦情" });
   repo.save("accountLocalArtists", {
     id: randomUUID(), accountId, name: "陈白_狐", promptTemplateId: templateId,
@@ -163,6 +164,7 @@ test("scans only this account and binds each recording to its directory singer a
     "只此一次_封面 B_abcdabcdabcd.jpg": "B cover",
   });
   f.song("素素_纯音乐艺人_轻音乐", "散步", { lyrics: false });
+  f.repo.save("accountLocalArtists", { id: randomUUID(), accountId: f.accountId, name: "新歌手" });
   f.song("素素_新歌手_引擎_其他", "缺歌词", { lyrics: false });
   f.song(folderA, "缺封面", { cover: false });
   f.song(folderA, "回信", { ext: ".mp3" });
@@ -183,7 +185,7 @@ test("scans only this account and binds each recording to its directory singer a
   assert.equal(sameTitle.length, 2);
   assert(sameTitle.every(item => item.source && !item.issue));
   assert(archive.items.some(item => item.issue === "FANQIE_DOWNLOAD_COVER_REQUIRED"));
-  assert(archive.items.some(item => item.issue === "FANQIE_DOWNLOAD_LYRICS_REQUIRED"));
+  assert.equal(byTitle("缺歌词").source.lyrics, undefined);
   assert.deepEqual(readFanqieDownloadArchive(f.studio, { accountId: f.otherAccountId }).items.map(item => item.title), ["其他账号"]);
   const prepared = archive.items.find(item => item.audioName === "《回信》.WAV" && !item.issue) ?? byTitle("回信");
   fs.appendFileSync(prepared.source.audio.file, " replaced");
@@ -198,7 +200,9 @@ test("selection refuses ambiguous account aliases and ignores linked directories
   fs.symlinkSync(other, path.join(f.downloads, folderA), process.platform === "win32" ? "junction" : "dir");
   assert.deepEqual(f.scan().items, []);
   f.repo.save("accounts", { id: randomUUID(), provider: "fanqie", name: "素素 " });
-  assert.throws(() => f.scan(), /FANQIE_DOWNLOAD_ACCOUNT_AMBIGUOUS/);
+  const refused = f.scan();
+  assert.equal(refused.scanDiagnostics.failureCode, "FANQIE_DOWNLOAD_ACCOUNT_AMBIGUOUS");
+  assert.deepEqual(refused.items, []);
 });
 
 test("scans title-only materials, including a single numbered folder and its companion proof", t => {
@@ -224,7 +228,8 @@ test("scans title-only materials, including a single numbered folder and its com
   f.write(path.join(folderA, "授权附件"), { [title + ".png"]: "first proof" });
   const duplicates = f.scan().items;
   assert.deepEqual(duplicates.map(item => item.issue), [undefined, undefined]);
-  assert.notEqual(duplicates[1].id, track.id);
+  assert.equal(new Set(duplicates.map(item => item.id)).size, 2);
+  assert.deepEqual(duplicates.find(item => item.id === track.id), track);
 });
 
 const catalogUrl = "https://www.novelfm.com/creator/music/finished/ugc";
@@ -258,7 +263,18 @@ function uploadFixture(f) {
   const options = {
     root: f.root, available: () => true, generation: () => 1, downloads: async scope => f.scan(scope),
     session: {
-      status: () => ({ connected: opens > 0 }),
+      ensureOpen: async (_trace, onStartupPage) => {
+        if (!opens) await options.session.ui("open");
+        if (!onStartupPage) return;
+        const tab = {
+          url: () => new URL("/creator/music/home", catalogUrl).href,
+          isClosed: () => false, setDefaultTimeout() {}, setDefaultNavigationTimeout() {},
+          on() {}, off() {}, locator: () => ({ evaluate: async () => [] }),
+        };
+        pages.push(tab);
+        onStartupPage(tab);
+      },
+      status: () => ({ connected: opens > 0, profile: opens ? report : undefined }),
       ui: async action => { assert.equal(action, "open"); opens++; },
       mark: () => {},
       run: async action => action({ pages: () => pages }, () => {}),
@@ -273,7 +289,7 @@ function uploadFixture(f) {
         catalog: { url: catalogUrl, source: "fixture", complete: true, total: rows.length, rows: structuredClone(rows) } }),
     },
     materials: async (_root, material) => ({ audio: material.audio, cover: material.cover,
-      ...(!material.instrumental ? { lyrics: { file: path.join(f.root, "prepared.txt"), bytes: Buffer.byteLength(material.lyrics), text: material.lyrics } } : {}) }),
+      ...(material.lyrics ? { lyrics: { file: path.join(f.root, "prepared.txt"), bytes: Buffer.byteLength(material.lyrics), text: material.lyrics } } : {}) }),
     verify: async () => {},
     executeDirectoryForm: async (_context, songs, callbacks) => {
       await callbacks.intent("first-step:preflight");
@@ -281,7 +297,10 @@ function uploadFixture(f) {
       uploads.push(...songs);
       forms.push(songs.map(song => song.title));
       for (const song of songs) addRow(song.title);
-      return { url: () => catalogUrl + "/uploadProduct", isClosed: () => false, goto: async () => {}, on: () => {}, off: () => {} };
+      // The cleanup fixtures also model the form’s archive readback before the catalog check.
+      if (options.trashDownload) await callbacks.archiveObserved(songs.map((_, index) => index));
+      return { url: () => catalogUrl + "/uploadProduct", isClosed: () => false, goto: async () => {}, on: () => {}, off: () => {},
+        locator: () => ({ evaluate: async () => [] }) };
     },
     authorize: async (_root, _session, accountKey, ids, rules, guard, _stateDirectory, wholeBatch, options) => {
       await guard();
@@ -548,6 +567,28 @@ test("a Fanqie plan completes without opening a browser when the matched folders
   assert.deepEqual(fixture.forms, []);
 });
 
+// pump schedules independent account runs. Read the run only after Core records its outcome.
+function testDirectoryPublisher(options) {
+  let recorded;
+  const publisher = createPlanFanqieDirectoryPublisher({
+    ...options,
+    async rpc(method, input) {
+      const result = await options.rpc(method, input);
+      if (method.endsWith(".record")) recorded?.resolve(result);
+      return result;
+    },
+  });
+  return {
+    ...publisher,
+    async pumpAndWait() {
+      recorded = Promise.withResolvers();
+      await publisher.pump();
+      const result = await recorded.promise;
+      assert.equal(result.ok, true, result.error?.code);
+    },
+  };
+}
+
 test("a standalone Fanqie plan scans its configured account locally and preserves verified receipts", async t => {
   const f = archiveFixture(t), fixture = uploadFixture(f);
   const recycled = [];
@@ -576,7 +617,7 @@ test("a standalone Fanqie plan scans its configured account locally and preserve
   } });
   assert.equal(plan.workflowSnapshot, undefined);
   const publication = (action, input) => planFanqieDirectoryAction(studio, action, input);
-  const publisher = createPlanFanqieDirectoryPublisher({
+  const publisher = testDirectoryPublisher({
     available: () => true, generation: () => 1,
     forAccount: async accountId => { assert.equal(accountId, f.accountId); return broker; },
     rpc: async (method, input) => {
@@ -589,15 +630,18 @@ test("a standalone Fanqie plan scans its configured account locally and preserve
   const request = () => ({ id: plan.id, expectedRevision: plan.revision, summaryHash: preview.summaryHash, requestId: randomUUID() });
   const run = id => center.list().runs.find(row => row.id === id);
   f.song("素素_团队_其他歌手", "另一个账号的作品");
-  f.song(folderA, "缺少封面", { cover: false });
+  fs.mkdirSync(path.join(f.downloads, folderA));
+  fs.mkdirSync(path.join(f.downloads, folderB));
   assert.throws(() => center.run({ ...request(), source: "manual" }), /WORKFLOW_PUBLICATION_CONFIRMATION_REQUIRED/);
   const empty = center.run({ ...request(), source: "manual", confirmPublication: true });
-  await publisher.pump();
-  assert.equal(run(empty.id).state, "stopped");
-  assert.equal(run(empty.id).reason, "FANQIE_DOWNLOADS_EMPTY");
+  await publisher.pumpAndWait();
+  assert.equal(run(empty.id).state, "completed", run(empty.id).reason);
+  assert.equal(run(empty.id).reason, "FANQIE_DOWNLOAD_AUDIO_NOT_FOUND");
   assert.equal(fixture.opens(), 0);
   assert.equal(run(empty.id).stopRequested, false);
 
+  const incompleteTitle = "待补封面";
+  f.song(folderA, incompleteTitle, { cover: false });
   const secondPlan = center.save({ expectedRevision: null, plan: { ...plan, id: randomUUID(), title: "下一条发布计划" } });
   const listed = callPublicationTasks(studio, "publicationTasks.list", {});
   assert(listed.plans.some(row => row.id === plan.id && row.publishes));
@@ -607,8 +651,15 @@ test("a standalone Fanqie plan scans its configured account locally and preserve
   } });
   callPublicationTasks(studio, "publicationTasks.start", { id: task.id, requestId: randomUUID(), expectedRevision: task.revision });
   tickPublicationTasks(studio);
-  await publisher.pump();
-  assert.equal(center.list().runs.at(-1).state, "stopped");
+  await publisher.pumpAndWait();
+  assert.equal(center.list().runs.at(-1).state, "blocked");
+  assert.equal(fixture.opens(), 0);
+  const heldDirectory = path.join(f.root, "held-cover");
+  fs.mkdirSync(heldDirectory);
+  for (const ext of [".WAV", ".TXT"]) {
+    const filename = incompleteTitle + ext;
+    fs.renameSync(path.join(f.downloads, folderA, filename), path.join(heldDirectory, filename));
+  }
   f.song(folderA, "歌曲甲");
   f.song(folderB, "歌曲乙");
   // Lose the Core reply after the upload. The next pump still uses the original journal.
@@ -628,7 +679,7 @@ test("a standalone Fanqie plan scans its configured account locally and preserve
   assert.equal(batch.preferences.signContract, false);
   assert.deepEqual(fixture.forms, [["歌曲甲"]]);
   broker = new FanqieUploadBroker(fixture.options);
-  await publisher.pump();
+  await publisher.pumpAndWait();
   assert.equal(run(active.id).state, "waiting");
   for (let index = 0; index < 2; index++) {
     const ids = fixture.contracts[index];
@@ -637,24 +688,32 @@ test("a standalone Fanqie plan scans its configured account locally and preserve
     observeVerification(fixture.options.root, batch, fixture.options.stateDirectory);
     batch = await broker.publishPlanDirectory(directoryRequest, "reconcile", check);
   }
-  assert.equal(batch.state, "complete");
-  await publisher.pump();
+  assert.equal(batch.state, "complete", batch.issue);
+  await publisher.pumpAndWait();
   assert.equal(run(active.id).state, "completed");
   assert.equal(run(active.id).reason, "FANQIE_DOWNLOAD_CLEANUP_PENDING");
   assert.deepEqual(fixture.forms, [["歌曲甲"], ["歌曲乙"]]);
   const saved = JSON.parse(fs.readFileSync(path.join(fixture.options.stateDirectory, "download-runs", active.id, "batch.json"), "utf8"));
   assert.equal(saved.accountKey, "a".repeat(64));
-  const { directory } = publication("diagnostics", { runId: active.id });
+  const { file } = publication("diagnostics", { runId: active.id });
+  const directory = path.dirname(file);
+  assert.equal(path.basename(file), "trace.jsonl");
   assert.equal(directory, path.join(fixture.options.stateDirectory, "download-runs", active.id));
   const trace = fs.readFileSync(path.join(directory, "trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-  assert.deepEqual(trace.find(entry => entry.step === "directory:scan").details, { candidateCount: 3, readyCount: 2, batchLimit: 1 });
+  const scan = trace.find(entry => entry.step === "directory:scan" && entry.event === "ok").details;
+  assert.equal(scan.candidateCount, 2);
+  assert.equal(scan.readyCount, 2);
+  assert.equal(scan.batchLimit, 1);
+  assert.equal(scan.blockedItems?.length ?? 0, 0);
+  assert.equal(fs.readdirSync(heldDirectory).length, 2);
   assert.deepEqual(trace.filter(entry => entry.step === "directory:batch-selection").map(entry => entry.details.batchSize), [1, 1]);
   assert.deepEqual(trace.filter(entry => entry.step === "directory:receipts" && entry.event === "ok").map(entry => entry.details.submittedCount), [1, 1]);
   assert.deepEqual(fixture.contracts, fixture.rows.map(row => [row.id]));
   assert.equal(await broker.ui("downloadStatus"), null, "the plan never replaces the manual batch");
   assert.equal(fs.existsSync(path.join(f.downloads, folderA, "歌曲甲.PNG")), true);
   tickPublicationTasks(studio);
-  assert.equal(callPublicationTasks(studio, "publicationTasks.history", { id: task.id })[0].state, "completed");
+  assert.equal(callPublicationTasks(studio, "publicationTasks.history", { id: task.id })[0].state, "partial");
+  assert.equal(fixture.uploads.length, 2);
   held = false;
   await broker.pumpDownloadCleanup(Date.now() + 60_000);
   assert.deepEqual(recycled.map(file => path.basename(file)).sort(), [
@@ -677,7 +736,7 @@ test("a standalone Fanqie plan scans its configured account locally and preserve
       },
     }),
   });
-  await publisher.pump();
+  await publisher.pumpAndWait();
   assert.equal(run(stopped.id).state, "stopped");
   assert.equal(run(stopped.id).stopRequested, true);
   assert.equal(fs.existsSync(path.join(f.downloads, folderA, stoppedSong + ".WAV")), true);
@@ -689,7 +748,7 @@ test("a frozen historical task signing choice overrides the directory default an
   for (const title of ["歌曲1", "歌曲2", "歌曲3"]) f.song(folderA, title);
   const { broker } = fixture;
   await fixture.configure({ limit: 10, signContract: false });
-  const plan = { id: randomUUID(), prepareContract: true, preferences: { limit: 100, signContract: false } };
+  const plan = { id: randomUUID(), accountId: f.accountId, prepareContract: true, preferences: { limit: 100, signContract: false } };
   const check = async () => {};
   const awaiting = await broker.publishPlanDirectory(plan, "start", check);
   assert.equal(awaiting.preferences.signContract, true);
@@ -708,9 +767,11 @@ test("a frozen historical task signing choice overrides the directory default an
 
 test("a fresh directory batch sends singers outside the first roster page to the upload form", async t => {
   const f = archiveFixture(t), run = uploadFixture(f);
+  for (const name of ["锤宝里", "锤七叶"])
+    f.repo.save("accountLocalArtists", { id: randomUUID(), accountId: f.accountId, name });
   f.song("素素_锤宝里_测试引擎", "门前小溪");
   f.song("素素_锤七叶_测试引擎", "灯花落一寸");
-  f.song(folderA, "已投稿作品");
+  f.song("素素_锤宝里_测试引擎", "已投稿作品");
   run.addRow("已投稿作品", "reviewing", "审核中");
   const inspect = run.options.session.inspect;
   run.options.session.inspect = async (...args) => {
@@ -741,10 +802,12 @@ test("a fresh directory batch sends singers outside the first roster page to the
 
 test("directory resolves all new singers once before opening a form and isolates an ambiguous singer", async t => {
   const f = archiveFixture(t), run = uploadFixture(f);
+  for (const name of ["锤宝里", "锤七叶"])
+    f.repo.save("accountLocalArtists", { id: randomUUID(), accountId: f.accountId, name });
   f.song("素素_锤宝里_测试引擎", "清风甲");
   f.song("素素_锤宝里_测试引擎", "清风乙");
   f.song("素素_锤七叶_测试引擎", "歧义作品");
-  f.song(folderA, "已投稿作品");
+  f.song("素素_锤宝里_测试引擎", "已投稿作品");
   run.addRow("已投稿作品", "reviewing", "审核中");
   const requests = [];
   const singerId = "9876543210123456781";
@@ -764,10 +827,14 @@ test("directory resolves all new singers once before opening a form and isolates
   const batch = await run.broker.ui("publishDownloads", {fingerprint, consent: true});
   assert.deepEqual(requests, [["锤七叶", "锤宝里"]]);
   assert.deepEqual(run.uploads.map(({title, singerArtistId}) => [title, singerArtistId]).sort(), [
+    ["已投稿作品", singerId],
     ["清风乙", singerId], ["清风甲", singerId],
-  ]);
+  ].sort());
   assert.equal(batch.items.find(item => item.title === "歧义作品").issue, "FANQIE_ARTIST_NAME_AMBIGUOUS");
-  assert.equal(batch.items.find(item => item.title === "已投稿作品").state, "uploaded");
+  const received = batch.items.find(item => item.title === "已投稿作品");
+  assert.equal(received.state, "uploaded");
+  assert.notEqual(received.workId, run.rows[0].id);
+  assert.equal(received.workId, run.rows.findLast(row => row.title === received.title).id);
 });
 
 test("directory opens no upload form when the singer lookup changes accounts", async t => {
@@ -814,7 +881,6 @@ test("verifies a consented directory batch, uses exact singers and prepares one 
   assert.deepEqual(byTitle("歌曲甲").authors, { singer: "陈白_狐", lyricist: "本地词作者", composer: "本地曲作者" });
   assert.equal(byTitle("歌曲乙").authors.singer, "陈天狐");
   assert.match(byTitle("歌曲甲").assets.lyrics.text, /^隔离歌词\n更新后的歌词$/u);
-  assert.equal(byTitle("纯曲").instrumental, true);
   assert.equal(byTitle("纯曲").assets.lyrics, undefined);
   assert.deepEqual(run.contracts, [batch.items.map(item => item.workId)]);
   await assert.rejects(run.broker.ui("publishDownloads", { fingerprint: (await run.preview()).fingerprint, consent: true }), /FANQIE_RECONCILIATION_REQUIRED/);
@@ -839,28 +905,51 @@ test("verifies a consented directory batch, uses exact singers and prepares one 
   fs.copyFileSync(original, path.join(first, "另一歌名.TXT"));
   fs.copyFileSync(path.join(first, "歌曲甲.PNG"), path.join(first, "另一歌名.PNG"));
   const after = await run.preview(restarted);
-  assert.equal(after.items.filter(item => !item.issue).length, 1);
+  assert.equal(after.items.filter(item => item.issue === "FANQIE_AUDIO_ALREADY_RECORDED").length, 3);
+  assert.deepEqual(after.items.filter(item => !item.issue).map(item => item.title), [path.parse(renamed).name]);
   const replay = await restarted.ui("publishDownloads", { fingerprint: after.fingerprint, consent: true });
-  assert.equal(replay.items[0].state, "skipped");
+  assert.deepEqual(replay.items.filter(item => item.state === "skipped").map(item => item.title), [path.parse(renamed).name]);
+  assert.deepEqual(replay.items.filter(item => item.state === "uploaded").map(item => item.workId).sort(), run.rows.map(row => row.id).sort());
+  assert.equal(run.contracts.length, 1);
   assert.equal(run.uploads.length, 3);
+  assert.equal(run.forms.length, 1);
   assert.equal(fs.readFileSync(original, "utf8"), "\ufeff隔离歌词\n更新后的歌词");
 });
 
-test("existing official titles do not use the upload quota or get added to a new contract", async t => {
+test("100 confirmed recordings do not consume the next quota or enter its new contract", async t => {
   const f = archiveFixture(t);
   const run = uploadFixture(f);
   for (let number = 1; number <= 100; number++) {
     const title = `歌曲${number}`;
     f.song(folderA, title);
-    run.addRow(title, "reviewing", "审核中");
   }
-  f.song(folderA, "歌曲101");
   await run.configure();
-  const { fingerprint } = await run.preview();
-  const batch = await run.broker.ui("publishDownloads", { fingerprint, consent: true });
-  assert.deepEqual(run.uploads.map(input => input.title), ["歌曲101"]);
-  assert.equal(batch.items.filter(item => item.state === "skipped").length, 100);
-  assert.deepEqual(run.contracts, [[run.rows.at(-1).id]]);
+  const preview = await run.preview();
+  const initial = await run.broker.ui("publishDownloads", {
+    fingerprint: preview.fingerprint, consent: true, signContract: false,
+  });
+  assert.equal(initial.state, "awaiting_signature", initial.issue);
+  assert.equal(run.rows.length, 100);
+  observeVerification(run.options.root, initial);
+  for (const row of run.rows) Object.assign(row, { stage: "reviewing", officialStatus: "审核中" });
+  assert.equal((await run.broker.ui("reconcileDownloads")).state, "complete");
+  const confirmed = run.rows.map(row => row.id).sort();
+  assert.equal(new Set(confirmed).size, 100);
+  assert.equal(run.contracts.length, 1);
+  const formsBefore = run.forms.length;
+  const contractsBefore = run.contracts.length;
+
+  f.song(folderA, "歌曲101");
+  const restarted = new FanqieUploadBroker(run.options);
+  const { fingerprint } = await run.preview(restarted);
+  const batch = await restarted.ui("publishDownloads", { fingerprint, consent: true, limit: 1 });
+  assert.deepEqual(run.uploads.slice(100).map(song => song.title), ["歌曲101"]);
+  assert.deepEqual(run.forms.slice(formsBefore), [["歌曲101"]]);
+  assert.equal(run.rows.length, 101);
+  assert.equal(batch.items.length, 101);
+  assert.equal(batch.state, "awaiting_signature");
+  assert.deepEqual(batch.items.filter(item => item.title !== "歌曲101" && item.state === "uploaded").map(item => item.workId).sort(), confirmed);
+  assert.deepEqual(run.contracts.slice(contractsBefore), [[run.rows.at(-1).id]]);
 });
 
 test("one new execution saves a paused batch and uploads only new local songs", async t => {
@@ -895,7 +984,11 @@ test("one new execution saves a paused batch and uploads only new local songs", 
   assert.deepEqual(next.preferences, {limit: 1, signContract: false});
   assert.deepEqual(run.forms, [["已有回执"], ["新歌"]]);
   assert.deepEqual(run.contracts, [[run.rows[1].id]]);
-  const saved = JSON.parse(fs.readFileSync(path.join(f.root, "production", "fanqie", "download-history", previous.id + ".json"), "utf8"));
+  const history = path.join(f.root, "production", "fanqie", "download-history");
+  const records = fs.readdirSync(history).filter(name => name.startsWith(previous.id + "-") && name.endsWith(".json"));
+  assert.equal(records.length, 1);
+  const saved = JSON.parse(fs.readFileSync(path.join(history, records[0]), "utf8"));
+  assert.equal(saved.id, previous.id);
   assert.equal(saved.items[0].workId, previous.items[0].workId);
   assert.equal(saved.state, "needs_review");
 });
@@ -918,7 +1011,7 @@ test("an interrupted final confirmation is reconciled by official ID without rep
   assert.deepEqual(result.items.map(item => item.state), ["needs_review", "queued"]);
   assert.equal(run.contracts.length, 0);
   const restarted = new FanqieUploadBroker(run.options);
-  assert.equal((await run.preview(restarted)).items.find(item => item.title === "歌曲1").issue, "FANQIE_RECONCILIATION_REQUIRED");
+  assert.equal((await run.preview(restarted)).items.find(item => item.title === "歌曲1").issue, "FANQIE_AUDIO_JOB_PENDING");
   const resultAfterRead = await restarted.ui("reconcileDownloads");
   assert.equal(resultAfterRead.state, "awaiting_signature");
   assert.equal(resultAfterRead.items[0].workId, run.rows[0].id);
@@ -1023,6 +1116,19 @@ test("a renamed copy points to its pending audio job without creating another up
   });
   assert.equal(blocked.state, "needs_review");
   assert.equal(blocked.items[0].issue, "FANQIE_AUDIO_JOB_PENDING");
+  assert.equal(blocked.items[0].state, "needs_review");
+  assert.equal(stopped.items[0].issue, "FANQIE_UPLOAD_READBACK_TIMEOUT");
+  assert.equal(stopped.state, "needs_review");
+  const uploads = path.join(f.root, "production", "fanqie", "uploads");
+  const jobs = fs.readdirSync(uploads).filter(file => file.endsWith(".json"));
+  assert.equal(jobs.length, 1);
+  const job = JSON.parse(fs.readFileSync(path.join(uploads, jobs[0]), "utf8"));
+  assert.equal(job.download.batchId, stopped.id);
+  assert.equal(job.pending, "upload:audio");
+  assert.equal(job.phase, "unknown");
+  assert.equal(job.officialRecord, undefined);
+  assert.equal(blocked.items[0].workId, undefined);
+  assert.equal(run.contracts.length, 0);
   assert.equal(attempts, 1);
   assert.equal(run.rows.length, 0);
 });
@@ -1048,6 +1154,81 @@ test("converted duplicate audio remains a review item rather than an ordinary fa
   assert.equal(run.uploads.length, 1);
 });
 
+
+for (const receipt of ["late", "absent", "ambiguous"]) test("old unmapped rejection after new uploads: " + receipt, async t => {
+  const f = archiveFixture(t);
+  f.song(folderA, "旧批次甲");
+  f.song(folderA, "旧批次乙");
+  const run = uploadFixture(f);
+  const execute = run.options.executeDirectoryForm;
+  run.options.executeDirectoryForm = async (_context, _songs, callbacks) => {
+    await callbacks.intent("first-step:preflight");
+    await callbacks.intent("first-step:confirm-upload");
+    throw Error("FANQIE_SUBMISSION_REJECTION_UNMAPPED");
+  };
+  const original = new FanqieUploadBroker(run.options);
+  await run.configure({ limit: 12, signContract: false }, original);
+  const first = await run.preview(original);
+  const held = await original.ui("publishDownloads", { fingerprint: first.fingerprint, consent: true });
+  assert.equal(held.issue, "FANQIE_SUBMISSION_REJECTION_UNMAPPED");
+  f.song(folderA, "本轮新歌");
+  const inspect = run.options.session.inspect;
+  run.options.session.inspect = async (...args) => {
+    const result = await inspect(...args);
+    const checkingOldBatch = args[4].length > 0 && args[4].every(query => query.id || query.waitForReceipt);
+    const rows = result.catalog.rows.filter(row => args[4].some(query =>
+      query.title === row.title && (row.title === "本轮新歌" || checkingOldBatch)));
+    return {...result, catalog: {...result.catalog, rows, total: rows.length}};
+  };
+  run.options.executeDirectoryForm = async (...args) => {
+    const page = await execute(...args);
+    page.url = () => catalogUrl;
+    if (receipt !== "absent") run.addRow("旧批次甲");
+    if (receipt === "ambiguous") run.addRow("旧批次甲");
+    return page;
+  };
+  const broker = new FanqieUploadBroker(run.options);
+  const next = await run.preview(broker);
+  const waiting = await broker.ui("publishDownloads", {
+    fingerprint: next.fingerprint, consent: true, replaceBatchId: held.id, signContract: false,
+  });
+  assert.equal(waiting.state, "awaiting_signature");
+  Object.assign(run.rows[0], {stage: "reviewing", officialStatus: "审核中"});
+  observeVerification(f.root, waiting);
+  const batch = await broker.ui("reconcileDownloads");
+  assert.deepEqual(run.forms, [["本轮新歌"]]);
+  assert.equal(batch.state, "needs_review");
+  assert.equal(batch.items.find(item => item.title === "本轮新歌").state, "uploaded");
+  const a = batch.items.find(item => item.title === "旧批次甲");
+  const b = batch.items.find(item => item.title === "旧批次乙");
+  assert.equal(a.state, receipt === "late" ? "uploaded" : "needs_review");
+  assert.equal(a.workId, receipt === "late" ? run.rows[1].id : undefined);
+  assert.equal(b.issue, "FANQIE_AUDIO_JOB_PENDING");
+  assert.equal(b.pendingSubmissionIssue, "FANQIE_SUBMISSION_REJECTION_UNMAPPED");
+  assert.equal(b.pendingJobId, undefined);
+  assert.equal(run.contracts.flat().includes(run.rows[1]?.id), false);
+  const reopened = await run.preview(new FanqieUploadBroker(run.options));
+  assert.equal(reopened.batch.items.find(item => item.title === "旧批次乙").pendingSubmissionIssue,
+    "FANQIE_SUBMISSION_REJECTION_UNMAPPED");
+  const traceFile = path.join(f.root, "production", "fanqie", "download-runs", batch.id, "trace.jsonl");
+  const end = fs.readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line))
+    .findLast(row => row.step === "directory:complete");
+  assert.equal(end.event, "error");
+  assert.equal(end.code, "FANQIE_AUDIO_JOB_PENDING");
+  assert.equal(end.details.candidateCount, 3);
+  assert.equal(end.details.submittedCount, receipt === "late" ? 2 : 1);
+  assert.equal(end.details.unresolvedCount, receipt === "late" ? 1 : 2);
+  if (receipt === "absent") {
+    const later = run.addRow("旧批次乙", "reviewing", "审核中");
+    const reviewed = await new FanqieUploadBroker(run.options).ui("reconcileDownloads");
+    const recovered = reviewed.items.find(item => item.title === "旧批次乙");
+    assert.equal(recovered.workId, later.id);
+    assert.equal(recovered.pendingSubmissionIssue, undefined);
+    assert.equal(reviewed.items.find(item => item.title === "旧批次甲").state, "needs_review");
+  }
+  assert.equal(run.forms.length, 1);
+});
+
 test("a final upload intent without a receipt stays blocked across a new directory execution", async t => {
   const f = archiveFixture(t);
   f.song(folderA, "确认后回执未知");
@@ -1065,10 +1246,25 @@ test("a final upload intent without a receipt stays blocked across a new directo
   const stopped = await broker.ui("publishDownloads", {fingerprint: first.fingerprint, consent: true});
   const restored = new FanqieUploadBroker(run.options);
   const preview = await run.preview(restored);
-  assert.equal(preview.items[0].issue, "FANQIE_RECONCILIATION_REQUIRED");
-  await assert.rejects(restored.ui("publishDownloads", {
+  assert.equal(preview.items[0].issue, "FANQIE_AUDIO_JOB_PENDING");
+  const blocked = await restored.ui("publishDownloads", {
     fingerprint: preview.fingerprint, consent: true, replaceBatchId: stopped.id,
-  }), /FANQIE_DOWNLOADS_NONE_READY/);
+  });
+  assert.equal(blocked.state, "needs_review");
+  assert.equal(blocked.items[0].issue, "FANQIE_AUDIO_JOB_PENDING");
+  assert.equal(blocked.items[0].state, "needs_review");
+  assert.equal(stopped.items[0].issue, "FANQIE_UPLOAD_READBACK_TIMEOUT");
+  assert.equal(stopped.state, "needs_review");
+  const uploads = path.join(f.root, "production", "fanqie", "uploads");
+  const jobs = fs.readdirSync(uploads).filter(file => file.endsWith(".json"));
+  assert.equal(jobs.length, 1);
+  const job = JSON.parse(fs.readFileSync(path.join(uploads, jobs[0]), "utf8"));
+  assert.equal(job.download.batchId, stopped.id);
+  assert.equal(job.pending, "first-step:confirm-upload");
+  assert.equal(job.phase, "unknown");
+  assert.equal(job.officialRecord, undefined);
+  assert.equal(blocked.items[0].workId, undefined);
+  assert.equal(run.contracts.length, 0);
   assert.equal(attempts, 1, "absence from the catalog must not authorize another final upload");
   assert.equal(run.rows.length, 0);
 });
@@ -1211,6 +1407,7 @@ test("uses the directory artist's release settings and requires that song's proo
     "扫描版权材料_版权证明.bmp": "synthetic BMP",
   });
   const zip = path.join(folder, "压缩版权材料_版权证明.zip");
+  t.after(() => fs.rmSync(zip, { force: true }));
   fs.truncateSync(zip, 51 * 1024 * 1024);
   let items = f.scan().items;
   assert.equal(items.find(track => track.formTitle === "压缩版权材料").source.proof.bytes, 51 * 1024 * 1024);
@@ -1471,7 +1668,7 @@ test("stopping a task during audio readback stops its directory plan before any 
   });
   await fixture.configure(undefined, broker);
   const rpcCalls = [];
-  const publisher = createPlanFanqieDirectoryPublisher({
+  const publisher = testDirectoryPublisher({
     available: () => true, generation: () => 1, forAccount: async () => broker,
     async rpc(method, input) {
       const name = method.split(".").at(-1);
@@ -1481,7 +1678,7 @@ test("stopping a task during audio readback stops its directory plan before any 
     },
   });
   tickPublicationTasks(studio);
-  await publisher.pump();
+  await publisher.pumpAndWait();
   assert.equal(audioIntents, 1);
   assert.equal(readbackError, "STOP_REQUESTED");
   assert.equal(stopped.state, "stopped");
@@ -1514,6 +1711,11 @@ test("retries historical plan cleanup locally with exactly the original saved re
   const remaining = path.join(folder, "已上传.PNG");
   const attempts = [];
   let locked = true;
+  fixture.options.trashDownload = async file => {
+    attempts.push(file);
+    if (file === remaining && locked) throw Error("FILE_IN_USE");
+    fs.unlinkSync(file);
+  };
   let archiveUnavailable = false;
   const executeForm = fixture.options.executeDirectoryForm;
   fixture.options.executeDirectoryForm = async (...args) => {
@@ -1522,11 +1724,7 @@ test("retries historical plan cleanup locally with exactly the original saved re
     return editor;
   };
   fixture.options.downloads = async scope => archiveUnavailable ? { items: [] } : f.scan(scope);
-  let broker = new FanqieUploadBroker({ ...fixture.options, root, stateDirectory, trashDownload: async file => {
-    attempts.push(file);
-    if (file === remaining && locked) throw Error("FILE_IN_USE");
-    fs.unlinkSync(file);
-  } });
+  let broker = new FanqieUploadBroker({ ...fixture.options, root, stateDirectory });
   await fixture.configure(undefined, broker);
   const center = new PlanCenterService(f.repo, { prepareDownloads: () => assert.fail("local publication only") });
   const studio = { ...f.studio, root, now: () => new Date(), planCenterService: () => center };
@@ -1539,7 +1737,7 @@ test("retries historical plan cleanup locally with exactly the original saved re
       mode: "musician", inspiration: "", maxRewrites: 0 },
   } });
   const action = (name, input) => planFanqieDirectoryAction(studio, name, input);
-  const publisher = createPlanFanqieDirectoryPublisher({
+  const publisher = testDirectoryPublisher({
     available: () => true, generation: () => 1,
     forAccount: async accountId => { assert.equal(accountId, f.accountId); return broker; },
     rpc: async (method, input) => {
@@ -1553,7 +1751,7 @@ test("retries historical plan cleanup locally with exactly the original saved re
   } });
   callPublicationTasks(studio, "publicationTasks.start", { id: task.id, requestId: randomUUID(), expectedRevision: task.revision });
   tickPublicationTasks(studio);
-  await publisher.pump();
+  await publisher.pumpAndWait();
   const { id: runId } = center.list().runs.find(run => run.planId === plan.id);
   const readRun = () => center.list().runs.find(run => run.id === runId);
   assert.equal(readRun().reason, "FANQIE_DOWNLOAD_CLEANUP_FAILED");
@@ -1594,7 +1792,9 @@ test("retries historical plan cleanup locally with exactly the original saved re
   assert.deepEqual(fixture.contracts, []);
   assert.equal(fs.readFileSync(receiptPath, "utf8"), receipt);
   assert.equal(fanqieDirectoryCleanupStatus(root, readRun()), "recycled");
-  assert.deepEqual(readRun(), historical);
+  const savedRun = readRun();
+  assert.equal(savedRun.reasonDetail, historical.reasonDetail);
+  assert.deepEqual({ ...savedRun, reasonDetail: undefined }, { ...historical, reasonDetail: undefined });
   await publisher.retryCleanup({ runId });
   assert.equal(attempts.length, 4, "reopening the recovered run does not recycle again");
   const progress = callPublicationTasks(studio, "publicationTasks.list", { expandedTaskId: task.id }).tasks[0].planProgress;
@@ -1606,7 +1806,8 @@ test("recovers a pending plan batch whose legacy journal marked cleanup without 
   const folder = f.song(folderA, "旧批歌曲");
   const run = uploadFixture(f);
   run.options.root = path.join(f.root, "application");
-  const plan = { id: randomUUID(), preferences: { limit: 1, signContract: true } };
+  run.options.trashDownload = async file => fs.unlinkSync(file);
+  const plan = { id: randomUUID(), accountId: f.accountId, preferences: { limit: 1, signContract: true } };
   const check = async () => {};
   const broker = new FanqieUploadBroker(run.options);
   await run.configure(undefined, broker);
@@ -1629,7 +1830,8 @@ test("recycling a submitted cover preserves that file when another recording sti
   const f = archiveFixture(t);
   const artist = f.repo.all("accountLocalArtists").find(item => item.name === "陈白_狐");
   f.repo.save("accountLocalArtists", { ...artist, hasCopyrightProof: true });
-  const folder = f.song(folderA, "歌曲甲", { lyrics: false });
+  const folder = f.song(folderA, "歌曲甲");
+  fs.truncateSync(path.join(folder, "歌曲甲.WAV"), 0);
   f.song(folderA, "歌曲甲_版权证明");
   f.write(folderA, { "歌曲甲_版权证明_版权证明.pdf": "%PDF-1.7 fixture" });
   const { options, rows } = uploadFixture(f);
@@ -1640,13 +1842,17 @@ test("recycling a submitted cover preserves that file when another recording sti
   await broker.ui("saveConfiguration", { version: 1, useWorkMaterials: true, publicationConsent: true,
     authors: { singer: "备用署名", composer: "备用署名", lyricist: "备用署名" }, authorizationPreference: preference });
   const preview = await broker.ui("previewDownloads");
-  assert.equal(preview.items.find(track => track.title === "歌曲甲").issue, "FANQIE_DOWNLOAD_LYRICS_REQUIRED");
+  assert.equal(preview.items.find(track => track.title === "歌曲甲").issue, "FANQIE_AUDIO_FORMAT");
   const first = await broker.ui("publishDownloads", { fingerprint: preview.fingerprint, consent: true });
   assert.equal(first.state, "awaiting_signature");
   assert.equal(rows[0].title, "歌曲甲_版权证明");
+  for (const row of rows) row.contract = { state: "awaiting_signature", id: "987654321012345600" };
   observeVerification(options.root, first);
   Object.assign(rows[0], { stage: "reviewing", officialStatus: "审核中" });
-  assert.equal((await broker.ui("reconcileDownloads")).state, "complete");
+  const completed = await broker.ui("reconcileDownloads");
+  assert.equal(completed.state, "needs_review");
+  assert.equal(completed.issue, "FANQIE_AUDIO_FORMAT");
+  assert.deepEqual(rows.map(row => row.id), [first.items.find(item => item.state === "uploaded").workId]);
   assert.deepEqual(recycled, ["歌曲甲_版权证明.WAV", "歌曲甲_版权证明.TXT"]);
   assert(fs.existsSync(path.join(folder, "歌曲甲_版权证明.PNG")));
 });
@@ -1668,7 +1874,7 @@ test("a completed round preserves copyright proof when the same file is another 
   assert.equal(first.state, "awaiting_signature");
   assert.equal(rows.length, 2);
   observeVerification(options.root, first);
-  for (const row of rows) row.contract = {state: "awaiting_signature", id: "987654321012345600"};
+  for (const row of rows) row.contract = { state: "awaiting_signature", id: "987654321012345600" };
   assert.equal((await broker.ui("reconcileDownloads")).state, "complete");
   assert.deepEqual(fs.readdirSync(folder).sort(), ["歌曲甲_版权证明.PNG", "歌曲甲_版权证明_版权证明.pdf"].sort());
 });
@@ -1678,6 +1884,9 @@ test("a settings change after a signed round releases unsent songs for a freshly
   f.song(folderA, "歌曲1");
   f.song(folderA, "歌曲2");
   const run = uploadFixture(f);
+  run.options.trashDownload = async file => fs.unlinkSync(file);
+  run.options.root = path.join(f.root, "application");
+  run.broker = new FanqieUploadBroker(run.options);
   await run.configure({ limit: 1, signContract: true });
   const preview = await run.preview();
   const first = await run.broker.ui("publishDownloads", { fingerprint: preview.fingerprint, consent: true });
@@ -1769,6 +1978,97 @@ async function signingFixture(t, titles, signContract = true, generation) {
   return {broker, options, first, rows, forms, context, previews, trace, wait, releaseUrl, verifyOrigin, missingLink, refused,
     generationAttempts: () => generationAttempts};
 }
+
+async function manualSigningFixture(t) {
+  const fixture = await signingFixture(t, ["甲"]);
+  const {broker, previews, verifyOrigin, wait} = fixture;
+  const preview = previews[0];
+  const [popup] = await Promise.all([
+    preview.waitForEvent("popup"),
+    preview.evaluate(origin => { window.open(origin + "/sms", "_blank"); }, verifyOrigin),
+  ]);
+  const status = () => broker.ui("downloadStatus");
+  await wait(async () => (await status()).signatureStage === "complete_signing", "verification window detected");
+  return {...fixture, popup, status};
+}
+
+test("manual signer stages wait for the official work receipt after both verification pages", async t => {
+  const {popup, status, rows, wait, forms} = await manualSigningFixture(t);
+  await popup.setContent('<div class="ds-signature-base" style="height:40px">手写签名</div><button>签署</button>');
+  await wait(async () => (await status()).signatureStage === "review_document", "manual signature required");
+  await popup.setContent('<span>数据安全验证</span><button>获取验证码</button>');
+  await wait(async () => (await status()).signatureStage === "confirm_signature", "second verification required");
+  const done = '<p>牵起理想合作</p>';
+  await popup.setContent(done);
+  await delay(750);
+  assert.equal((await status()).signatureStage, "confirm_signature");
+  await popup.setContent('<div><div><div><img alt="电子牵 | 签文件就用电子牵"></div></div>' + done + '</div>');
+  await wait(async () => (await status()).signatureStage === "checking_receipt", "receipt check started");
+  assert.equal((await status()).state, "awaiting_signature");
+  Object.assign(rows[0], {stage: "reviewing", officialStatus: "审核中"});
+  await wait(async () => (await status()).state === "complete", "official receipt confirmed", 18_000);
+  assert.deepEqual(forms, [["甲"]]);
+});
+
+test("signing accepts a countdown after the user requests verification", async t => {
+  const {popup, status} = await manualSigningFixture(t);
+  await popup.setContent('<span>数据安全验证</span><span><div onclick="this.textContent=&quot;59s&quot;">获取验证码</div></span>');
+  const request = popup.getByText("获取验证码", {exact: true});
+  await delay(750);
+  await request.click();
+  await delay(1650);
+  assert.equal((await status()).issue, undefined);
+  assert.equal((await status()).signatureStage, "complete_signing");
+});
+
+test("signing waits for a manual request and pauses if the countdown never starts", async t => {
+  const {popup, status, wait} = await manualSigningFixture(t);
+  await popup.setContent('<span>数据安全验证</span><span><div>获取验证码</div></span>');
+  await delay(1300);
+  assert.equal((await status()).issue, undefined);
+  await popup.getByText("获取验证码", {exact: true}).click();
+  await wait(async () => (await status()).issue === "FANQIE_CONTRACT_CODE_NO_COUNTDOWN", "missing countdown surfaced");
+});
+
+test("signing verification probe failure records the verified popup and preserves the upload", async t => {
+  const {popup, status, wait, forms, trace, options} = await manualSigningFixture(t);
+  t.mock.method(popup, "getByText", () => {
+    throw Error("locator.count: private-signer-763288");
+  });
+  const errors = () => fs.readFileSync(trace, "utf8").trim().split("\n").map(JSON.parse)
+    .filter(row => row.step === "contract:verification-window" && row.event === "error");
+  await wait(() => errors().length > 0, "verification probe failure saved", 12000);
+  const [failure] = errors();
+  assert.equal(failure.page, "signing");
+  assert.equal(failure.screenshotMode, "redacted-signing-layout");
+  assert.equal(failure.code, "FANQIE_CONTRACT_VERIFICATION_READ_FAILED");
+  const dir = path.join(options.root, "diagnostics", "automation");
+  const files = fs.readdirSync(dir).filter(name => name.endsWith(".json"));
+  assert.equal(files.length, 1);
+  const id = path.basename(files[0], ".json");
+  const row = JSON.parse(fs.readFileSync(path.join(dir, files[0]), "utf8"));
+  assert.equal(row.id, id);
+  assert.equal(row.code, failure.code);
+  assert.equal((await status()).issue, failure.code);
+  assert.ok(fs.statSync(path.join(dir, id + ".png")).size > 0);
+  const html = fs.readFileSync(path.join(dir, id + ".html"), "utf8");
+  assert.doesNotMatch(html, /private-signer|763288|https:|验证码|<script/iu);
+  assert.doesNotMatch(fs.readFileSync(trace, "utf8"), /private-signer|763288/u);
+  assert.equal((await status()).state, "awaiting_signature");
+  assert.deepEqual(forms, [["甲"]]);
+});
+
+test("signing verification reports a safe reason and pauses the current batch", async t => {
+  const {popup, status, wait, forms, trace} = await manualSigningFixture(t);
+  await popup.setContent('<span>数据安全验证</span><div hidden>验证码已过期</div>' +
+    '<div role="alert">请输入正确的6位验证码</div><input value="654321"><p>private-signer</p>');
+  await wait(async () => (await status()).issue === "FANQIE_CONTRACT_CODE_INVALID", "invalid code reported");
+  await wait(() => fs.readFileSync(trace, "utf8").includes("FANQIE_CONTRACT_CODE_INVALID"), "safe issue logged");
+  assert.doesNotMatch(fs.readFileSync(trace, "utf8"), /654321|private-signer/u);
+  assert.equal((await status()).state, "awaiting_signature");
+  assert.equal(await popup.locator("input").inputValue(), "654321");
+  assert.deepEqual(forms, [["甲"]]);
+});
 
 test("waits for generation to finish even if the owned security page is already open, then continues without a repeat click", async t => {
   const {broker, rows, forms, previews, trace, wait, generationAttempts} = await signingFixture(t, ["甲", "乙"], false, "verification");

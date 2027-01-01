@@ -310,7 +310,7 @@ test("stops after three batch retry rounds and captures the failure before relea
 test("waits for the whole retry round and gives a late failure only the remaining batch rounds", { timeout: 20_000 }, async t => {
   const { runMiguPortal, page, input, report } = await fixture(t, {
     audioRetryFailures: [4, 3],
-    audioRetryInitialDelays: [0, 600],
+    audioRetryLateRow: 1,
     audioRetryResultDelays: [1_400, 150],
   });
   await assert.rejects(() => runMiguPortal(page, input), /整批已重试 3 轮/u);

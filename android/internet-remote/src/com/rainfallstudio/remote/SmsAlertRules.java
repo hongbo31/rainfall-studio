@@ -14,7 +14,7 @@ final class SmsAlertRules {
     private SmsAlertRules() {}
 
     static Category match(String body, String[] fields) {
-        if (!SmsBody.valid(body)) return null;
+        if (!SmsBody.alertEligible(body)) return null;
         String normalized = body.toLowerCase(Locale.ROOT);
         Category[] categories = Category.values();
         for (int index = 0; index < categories.length; index++) {

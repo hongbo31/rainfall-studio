@@ -145,6 +145,10 @@ if ($CleanupInstalled) {
       } |
       Select-Object -First 1
     if (!$record) { throw '未找到已安装版本对应的构建记录和压缩包。' }
+    try {
+      $trials = Invoke-RainfallUpdateTrialRetention -BuildRoot $buildRoot -Protection (Get-RainfallArtifactProtection) -InstalledRecord $record
+      Write-Host "热更新测试已清理 $($trials.removed) 项，保留 $($trials.skipped) 个目录，错误 $($trials.errors)。"
+    } catch { Write-Warning "热更新测试清理暂缓。$($_.Exception.Message)" }
     Remove-RainfallSupersededBuilds $recordsRoot $runsRoot $record (Get-RainfallArtifactProtection) -CacheRoot $buildCache
     return
   } finally {

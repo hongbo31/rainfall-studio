@@ -66,7 +66,7 @@ public final class SmsShareActivity extends Activity {
         send.setOnClickListener(view -> {
             String text = body.getText().toString();
             if (!SmsBody.valid(text)) {
-                status.setText("请提供普通短信正文。验证码及密码类内容无法导入。");
+                status.setText("请提供非空、不超过 2400 字且不含控制字符的短信正文。");
                 return;
             }
             if (session == null || !session.sendSmsBody(this, text)) {
