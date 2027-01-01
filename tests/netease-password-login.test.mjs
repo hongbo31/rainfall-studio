@@ -14,7 +14,7 @@ const result = buildSync({
   stdin: { resolveDir: process.cwd(), contents: `
     export { NeteaseLogin } from "./src/main/netease/password-login";
     export { NeteaseLoginCredentials } from "./src/main/netease/login-credentials";
-    export { neteaseTerms, neteaseLoginUrl } from "./src/shared/netease-login";
+    export { neteaseTerms, neteaseLoginUrl, neteaseLoginMessages } from "./src/shared/netease-login";
     export { PlatformBrowserSessions } from "./src/main/browser-accounts";
   ` }, bundle: true, packages: "external", platform: "node", format: "cjs", write: false,
 });
@@ -25,6 +25,40 @@ const { NeteaseLogin, NeteaseLoginCredentials, neteaseTerms, neteaseLoginUrl, Pl
 const account = { id: randomUUID(), provider: "netease", name: "fixture", dailyLimit: 1 };
 const input = { accountId: account.id, phone: "13000000001", password: "test-only-private", consent: true };
 const guard = () => {};
+
+test("网易云区分账号目录占用、启动失败和打开后关页，重试复用同一账号会话", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const ctx = await browser.newContext();
+  await ctx.route("**/*", route => route.fulfill({ body: "<p>fixture</p>" }));
+  const profiles = [];
+  const sessions = new PlatformBrowserSessions(createQaArtifactDirectory("netease-window-"), async profile => {
+    profiles.push(profile);
+    if (profiles.length === 1) throw Error("Opening in existing browser session. Target page, context or browser has been closed");
+    if (profiles.length === 2) throw Error("Target closed\n<process did exit: exitCode=21, signal=null>");
+    if (profiles.length === 3) throw Error("launchPersistentContext: Target page, context or browser has been closed");
+    return ctx;
+  });
+  const open = () => sessions.open(account, neteaseLoginUrl, guard);
+  for (const code of ["NETEASE_PROFILE_IN_USE", "NETEASE_PROFILE_IN_USE", "NETEASE_BROWSER_START_FAILED"]) {
+    await assert.rejects(open(), { message: code });
+    assert.match(mod.exports.neteaseLoginMessages[code], /^网易云音乐/);
+    assert.equal(sessions.status(account.id).opened, false);
+  }
+  await open();
+  const first = ctx.pages()[0];
+  const other = await sessions.openNeteaseAlbum(account.id, guard);
+  assert.notEqual(other, first);
+  await open();
+  assert.equal(ctx.pages().length, 2);
+  assert.equal(new Set(profiles).size, 1);
+  assert.equal(profiles.length, 4);
+  first.bringToFront = async () => { throw Error("page.bringToFront: Target closed"); };
+  await assert.rejects(open(), { message: "NETEASE_WINDOW_CLOSED" });
+  assert.equal(other.isClosed(), false);
+  await sessions.close();
+});
+
 const html = `<a class="link" onclick="this.hidden=true; modes.hidden=false">登录</a>
   <a id="modes" hidden onclick="this.hidden=true; variants.hidden=false">选择其他登录模式</a>
   <div id="variants" hidden>

@@ -1,15 +1,10 @@
-import { browserConnectionFailure, chromiumNetError } from '../browser-navigation';
+import { browserConnectionFailure, chromiumNetError, isBrowserPageClosed } from '../browser-navigation';
 
-/** Playwright emits this when a tab or browser closes while an operation is pending. */
-export function isFanqieBrowserPageClosed(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error ?? '');
-  return /(?:target page, context or browser|page|context|browser)\s+(?:has been\s+|was\s+)?closed/i.test(message)
-    || /target closed/i.test(message);
-}
+export { isBrowserPageClosed as isFanqieBrowserPageClosed };
 
 /** Turn Chromium/Playwright navigation failures into stable, actionable codes. */
 export function fanqieBrowserFailureCode(error: unknown): string {
-  if (isFanqieBrowserPageClosed(error)) return 'FANQIE_BROWSER_PAGE_CLOSED';
+  if (isBrowserPageClosed(error)) return 'FANQIE_BROWSER_PAGE_CLOSED';
   if (!(error instanceof Error)) return 'FANQIE_BROWSER_OPERATION_FAILED';
   if (error.name === 'TimeoutError') {
     const message=error.cause instanceof Error?`${error.message}; ${error.cause.message}`:error.message;

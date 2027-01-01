@@ -14,6 +14,9 @@ export const neteaseCredentials = PlatformAccountIdSchema.extend({
 });
 export type NeteaseCredentialStatus = { configured: boolean; available: boolean; maskedPhone?: string };
 export const neteaseLoginMessages: Record<string, string> = {
+  NETEASE_PROFILE_IN_USE: "网易云音乐账号目录被其他浏览器进程占用。请在原窗口继续，或等占用结束后重试。",
+  NETEASE_BROWSER_START_FAILED: "网易云音乐专属浏览器启动失败。请检查浏览器安装和账号目录占用情况后重试。",
+  NETEASE_WINDOW_CLOSED: "网易云音乐专属窗口已关闭，请重新打开。",
   TIANYIN_PHONE_INVALID: "登录配置不可用，请在账号管理重新保存手机号和密码。",
   TIANYIN_LOGIN_SLIDER: "网易要求滑块验证，已暂停登录。请在专属窗口手动完成拼图。",
   TIANYIN_LOGIN_DEVICE: "网易要求原登录设备扫码，已暂停登录。请用原设备扫码确认。",

@@ -10,7 +10,7 @@ import type { AccountProvider, PlatformAccount } from "../../shared/platform-acc
 import { imageApiProviders, platformImageFailure, type ImageSelection } from "../../shared/platform-image";
 import type { PromptSummary } from "../../shared/prompt-library";
 import type { ArtistDefaults } from "../../shared/schemas";
-import { defaultNeteaseTemplate, neteaseOptions, neteaseTemplateSchema, type NeteaseTemplate } from "../../shared/netease-album";
+import { defaultNeteaseTemplate, neteaseCoverMinEdge, neteaseCoverHint, neteaseOptions, neteaseTemplateSchema, type NeteaseTemplate } from "../../shared/netease-album";
 import NeteaseTemplates from "./NeteaseTemplates";
 import { useStudio } from "../context";
 import { useCenterQuery } from "../use-center-query";
@@ -362,8 +362,16 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
       return;
     }
     const coverResolution = coverResolutionInputSchema.safeParse(coverResolutionText);
+    if (album && (!coverResolution.success || coverResolution.data !== undefined && coverResolution.data < neteaseCoverMinEdge)) {
+      setError(neteaseCoverHint + `支持的最大边长为 ${COVER_RESOLUTION_MAX} 像素。`);
+      return;
+    }
     if (!coverResolution.success) {
       setError(`请输入方形封面的分辨率，边长须为 ${COVER_RESOLUTION_MIN}–${COVER_RESOLUTION_MAX} 像素。`);
+      return;
+    }
+    if (album && coverFile && !coverResolutionText) {
+      setError("无法确认封面尺寸，请等待预览加载或重新选择有效的静态图片。");
       return;
     }
     if ((coverFile || provider === "fanqie" && defaults.generateCover === false) && coverResolution.data === undefined) {
@@ -409,6 +417,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
       const messages: Record<string, string> = {
         ARTIST_PROMPT_NOT_FOUND: "所选提示词已删除，请重新选择或取消关联。",
         ARTIST_ACCOUNT_MISMATCH: `该${entity}已关联其他账号。`,
+        NETEASE_ALBUM_COVER_RESOLUTION: neteaseCoverHint,
         NETEASE_TEMPLATE_NAME_DUPLICATE: "该账号已有同名风格模板，请修改模板名称。",
         REVISION_CONFLICT: configuration + "已有更新，请重新打开后再编辑。",
         PUBLICATION_COVER_REQUIRED: "请选择静态封面后再保存。",
@@ -435,9 +444,20 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         <button type="button" disabled={saving} onClick={onClose}>关闭</button>
       </div>
       <PublicationCoverPicker file={coverFile} assetId={defaults.coverAssetId} disabled={saving}
-        onChange={file => { setCoverFile(file); setError(""); }}
+        hint={album ? neteaseCoverHint : undefined}
+        onChange={file => {
+          setCoverFile(file);
+          if (album) setCoverResolutionText("");
+          setError("");
+        }}
+        onSize={album ? (width, height) => {
+          setCoverResolutionText(`${width} × ${height}`);
+          if (width !== height || width < neteaseCoverMinEdge) setError(neteaseCoverHint);
+          else if (width > COVER_RESOLUTION_MAX) setError(`封面边长不能超过 ${COVER_RESOLUTION_MAX} 像素。`);
+        } : undefined}
         onRemove={() => {
           setCoverFile(null);
+          if (album) setCoverResolutionText("");
           setDefaults(old => ({ ...old, coverAssetId: undefined, ...(fanqie && { generateCover: true }) }));
           setError("");
         }} />
@@ -486,7 +506,7 @@ export function LocalArtistForm({ provider, accountId, accountName, artist, prev
         </>}
         <label>
           封面分辨率
-          <input placeholder={provider === "fanqie" ? `例如 ${formatCoverResolution(fanqieCoverResolution)}` : "例如 2048 × 2048"}
+          <input readOnly={!!album && !!(coverFile || defaults.coverAssetId)} placeholder={provider === "fanqie" ? `例如 ${formatCoverResolution(fanqieCoverResolution)}` : album ? `至少 ${neteaseCoverMinEdge} × ${neteaseCoverMinEdge}` : "例如 2048 × 2048"}
             value={coverResolutionText} onChange={event => {
               setCoverResolutionText(event.target.value);
               setDefaults(old => ({ ...old, coverAssetId: undefined }));

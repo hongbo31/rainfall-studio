@@ -99,7 +99,7 @@ export class DoubaoLyricRunner {
         : turnId ? error instanceof Error && error.name === "TimeoutError"
           ? "DOUBAO_BROWSER_ACTION_TIMEOUT" : "DOUBAO_BROWSER_ACTION_FAILED"
           : "DOUBAO_BROWSER_UNAVAILABLE";
-      await recordBrowserStep("stage", "error", "doubao-send-prompt", { code: reason });
+      await recordBrowserStep("stage", "error", turnId ? "doubao-send-prompt" : "doubao-chat-open", { code: reason });
       await this.call("fail", { requestId, reason, turnId });
       settled = true;
     }

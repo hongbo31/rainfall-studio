@@ -20,6 +20,8 @@ export const neteaseOptions = {
   verification: yesNo,
 } as const;
 const distinct = (tags: string[]) => new Set(tags).size === tags.length;
+export const neteaseCoverMinEdge = 1024;
+export const neteaseCoverHint = `封面须为正方形，至少 ${neteaseCoverMinEdge} × ${neteaseCoverMinEdge} 像素。`;
 export const neteaseTemplateNameLimit = 30;
 export const neteaseTemplateSchema = z.strictObject({
   name: MiguTemplateSchema.shape.name,

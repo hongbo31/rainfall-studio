@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promises as fs, readFileSync, writeFileSync, renameSync } from "node:fs";
 import type { NeteaseAlbumFailure, NeteaseAlbumStatus, NeteaseCredits, NeteaseTemplate } from "../../shared/netease-album";
+import { neteaseCoverHint } from "../../shared/netease-album";
 import { neteaseLoginMessages } from "../../shared/netease-login";
 import { showBrowserPage } from "../browser-window";
 import { captureAutomationFailure } from "../automation-diagnostics";
@@ -43,6 +44,7 @@ export const albumErrors: Record<string,string> = {
   NETEASE_ALBUM_REVIEW: "请在官网核对待确认歌曲，确认尚未提交后再从平台管理预检。",
   NETEASE_ALBUM_BUSY: "当前账号有进行中的上传，请先核对该批次。",
   NETEASE_ALBUM_WAIT: "请先在官网核对本批协议、验证方式和授权页面。",
+  NETEASE_ALBUM_COVER_RESOLUTION: neteaseCoverHint,
   NETEASE_ALBUM_COVER: "请在风格模板上传封面，或允许使用已配置的图片模型。",
   NETEASE_ALBUM_IMAGE: "生成专辑封面失败，请核对图片模型或配置模板封面。",
   NETEASE_ALBUM_RECEIPT: "目录中的歌曲在本账号该专辑下均有提交成功记录。",

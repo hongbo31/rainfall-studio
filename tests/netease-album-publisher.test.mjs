@@ -321,3 +321,16 @@ test("网易云账号页提前失败和回执检查失败都在失败状态前�
     assert.doesNotMatch(JSON.stringify(rows), /582316/u);
   }
 });
+
+test("录制稿只提取正文，保留普通文本括号及带时间的歌词行", async t => {
+  const {run,wait,directory,scope,pages}=await fixture(t);
+  scope.template.language="国语";
+  const companion=path.join(directory,"1.txt");
+  const original="（最终录制版）\r\n[前奏]\r\n（示例指令）\r\n[主歌1]\r\n测试行（保留）\r\n[00:03.000]第二行";
+  await fs.writeFile(companion,original);
+  await run("preview");
+  await run("start",{allowGenerateCover:false});
+  await wait("waiting");
+  assert.equal(pages[0].tracks[0].lyrics,"测试行（保留）\n[00:03.000]第二行");
+  assert.equal(await fs.readFile(companion,"utf8"),original);
+});

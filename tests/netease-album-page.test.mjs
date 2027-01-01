@@ -300,8 +300,9 @@ test("网易填表停止后仍保持停止原因，已进入普通专辑页面�
 });
 
 test("网易笔记润色连续失败只尝试十次，未进入收益页", {timeout:70_000}, async t=>{
-  const { run, audit } = await setup(t,{polishFailures:10,activityCount:0});
-  await assert.rejects(run([files[0]],instrumental),/10/u);
+  const { page, run, audit } = await setup(t,{polishFailures:10,activityCount:0});
+  await assert.rejects(run([files[0]],instrumental),/10.*恢复风格描述/u);
+  assert.equal(await page.locator('textarea[placeholder*="用笔记"]').inputValue(),template.description);
   const result = await audit();
   assert.equal(result.polish.length,10);
   assert.equal(result.polish[0],template.description);
@@ -324,6 +325,19 @@ test("网易有多个完全同名的专辑时停止，避免上传至错误专�
   assert.equal(coverReads(),0);
   assert.deepEqual(result.albums,[]);
   assert.deepEqual(result.uploadSets,[]);
+});
+
+test("新建入口收起后重新加载出同名专辑，复用已有记录且不取封面", { timeout: 30_000 }, async t => {
+  const { run, audit, coverReads } = await setup(t, {
+    albums: [], inlineControls: true, inlineAlbum: true, dismissFirstAdd: template.album,
+  });
+  const stop = Error("同名专辑已核对，停在音频上传前");
+  await assert.rejects(run([files[0]], {}, () => {}, async () => { throw stop; }), /同名专辑已核对/u);
+  const result = await audit();
+  assert.equal(result.dismissed, true);
+  assert.equal(result.selectedAlbum, template.album);
+  assert.equal(coverReads(), 0);
+  assert.deepEqual(result.uploadSets, []);
 });
 
 test("网易离开音乐人后台后忽略相同的成功提示，拒绝回填验证码", async t=>{
@@ -349,5 +363,23 @@ test("官网内嵌专辑列表、AI 行内工具、双歌词入口与已加入�
   assert.equal(result.fields[0].aiTool,"Suno AI");
   assert.deepEqual(result.saved,[files[0].title]);
   assert.deepEqual(result.next,["上传作品","收益设置"]);
+  assert.deepEqual(result.forbidden,[]);
+});
+
+test("官网行内新建专辑：封面裁剪完成后只回读占位名称，AI 工具名位于下拉框旁", {timeout:65_000}, async t => {
+  const {run, audit, coverReads} = await setup(t, {albums:[template.album + "（现场）"], inlineControls:true,
+    inlineAlbum:true, dismissFirstAdd:true, siblingTool:true, activityCount:0});
+  await run([files[0]]);
+  const result = await audit();
+  assert.equal(result.dismissed,true);
+  assert.equal(result.cropSaves,1);
+  assert.equal(coverReads(),1);
+  assert.equal(result.description,template.description);
+  assert.equal(result.droppedMood,true);
+  assert.deepEqual(result.fields[0].moods.sort(),[...template.moods].sort());
+  assert.deepEqual(result.albums,[]);
+  assert.deepEqual(result.covers,[path.basename(cover)]);
+  assert.equal(result.fields[0].otherAiTool, template.otherAiTool);
+  assert.deepEqual(result.uploadSets,[[path.basename(files[0].path)]]);
   assert.deepEqual(result.forbidden,[]);
 });

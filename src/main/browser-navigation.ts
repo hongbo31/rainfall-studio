@@ -1,6 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Page } from "playwright-core";
 
+/** Playwright emits this when a tab or browser closes while an operation is pending. */
+export function isBrowserPageClosed(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /(?:target page, context or browser|page|context|browser)\s+(?:has been\s+|was\s+)?closed/i.test(message)
+    || /target closed/i.test(message);
+}
+
 const dnsErrors = new Set([
   "ERR_NAME_NOT_RESOLVED", "ERR_NAME_RESOLUTION_FAILED", "ERR_DNS_TIMED_OUT", "ERR_DNS_SERVER_FAILED",
 ]);

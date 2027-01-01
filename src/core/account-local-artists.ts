@@ -7,7 +7,7 @@ import type { ArtistDefaults } from "../shared/schemas";
 import type { Repository, Row } from "./database";
 import { assertLyricStyleSource } from "./lyric-styles";
 import { publicationDirectoryPart } from "./download-filenames";
-import { neteaseTemplateNameLimit } from "../shared/netease-album";
+import { neteaseCoverMinEdge, neteaseTemplateNameLimit } from "../shared/netease-album";
 
 const importMarker = "account-local-artists:imported-v1";
 
@@ -81,6 +81,8 @@ export function saveAccountLocalArtist(repo: Repository, input: SaveLocalArtist)
   return repo.transaction(() => {
     const previous = id ? repo.get("accountLocalArtists", id) : undefined;
     if (previous?.revision !== expected) throw Error("REVISION_CONFLICT");
+    if (defaults.neteaseAlbum && defaults.coverResolution !== undefined && defaults.coverResolution < neteaseCoverMinEdge)
+      throw Error("NETEASE_ALBUM_COVER_RESOLUTION");
     if (defaults.neteaseAlbum && !accountId) throw Error("ARTIST_ACCOUNT_MISMATCH");
     if (accountId) {
       if (previous?.accountId && previous.accountId !== accountId) throw Error("ARTIST_ACCOUNT_MISMATCH");

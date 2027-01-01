@@ -126,12 +126,23 @@ export async function deleteQishuiUnlinkedProjects(page: Page, check: Guard, pro
   const projectsTab = page.getByRole("tab", { name: "工程文件", exact: true })
     .or(page.getByRole("button", { name: "工程文件", exact: true })).filter({ visible: true });
   const projectsTabText = page.locator('xpath=//div[text()="工程文件"] | //span[text()="工程文件"]').filter({ visible: true });
+  const productsTab = page.locator('[class*="tabNavigation-"] button').filter({ visible: true, hasText: /^生成产物$/u });
+  const unavailable = "QISHUI_PROJECT_TAB_UNAVAILABLE";
+  let openedProducts = false;
   const tab = await waitFor(guard, async () => {
     const tabs = await projectsTab.count();
     if (tabs === 1) return projectsTab;
-    if (tabs === 0 && await projectsTabText.count() === 1) return projectsTabText;
-  }, readyTimeout, "QISHUI_PROJECT_TAB_UNAVAILABLE");
-  await click(tab, guard, "QISHUI_PROJECT_TAB_UNAVAILABLE", readyTimeout, "project-files-tab");
+    if (tabs > 1) return;
+    const labels = await projectsTabText.count();
+    if (labels === 1) return projectsTabText;
+    // Some accounts put the project tab under generated assets. Let the secondary tabs redraw.
+    if (!openedProducts && labels === 0 && await productsTab.count() === 1 &&
+        !await productsTab.and(page.locator('[class*="tabButtonActive-"]')).count()) {
+      await click(productsTab, guard, unavailable, readyTimeout, "generated-assets-tab");
+      openedProducts = true;
+    }
+  }, readyTimeout, unavailable);
+  await click(tab, guard, unavailable, readyTimeout, "project-files-tab");
 
   // Song titles are editable and can be shared by multiple IDs. Only linked IDs protect a project.
   const protectedIds = new Set(protectedProjectIds);

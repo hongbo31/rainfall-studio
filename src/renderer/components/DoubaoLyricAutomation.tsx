@@ -158,29 +158,33 @@ function DoubaoRunForm({ accounts, accountId, selectAccount, draft }: {
       setFocus(old => ({ id, seed: running && run ? run : undefined, revision: old.revision + 1 }));
     } finally { inFlight.current = false; setBusy(false); }
   }
-  const chosen = !!promptText.trim() || engines.value?.some(entry => entry.id === engine);
+  const savedEngine = engines.value?.find(entry => entry.id === engine);
+  const chosen = !!promptText.trim() || !!savedEngine;
   return <>
     <fieldset disabled={busy || running || snapshot.loading && !run}>
-      <label>提示词引擎<select aria-label="提示词引擎" required={!promptText.trim()} value={engine} onChange={event => {
-        edited.current = true; setEngine(event.target.value); setPromptText(""); setError("");
-      }}>
-        <option value="">{promptText.trim() ? "使用下方输入的正文" : "选择提示词引擎"}</option>
-        {engine && !chosen && <option disabled value={engine}>{engines.loading ? "正在读取引擎…" : "原提示词引擎不可用"}</option>}
-        {(engines.value ?? []).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
-      </select></label>
-      <label>提示词引擎正文<textarea aria-label="提示词引擎正文" rows={4} maxLength={50_000} placeholder="直接输入提示词，或从上方选择已保存的引擎"
+      <label>提示词引擎<textarea aria-label="提示词引擎" required={!engine} rows={5} maxLength={50_000} placeholder={savedEngine ? "已选用“" + savedEngine.name + "”，输入正文可替换" : "输入提示词"}
         value={promptText} onChange={event => {
           edited.current = true; setPromptText(event.target.value); setEngine(""); setError("");
         }}/></label>
+      <details>
+        <summary>从提示词库选择{savedEngine && " · " + savedEngine.name}</summary>
+        <label>已保存的引擎<select aria-label="已保存的引擎" value={engine} onChange={event => {
+          edited.current = true; setEngine(event.target.value); if (event.target.value) setPromptText(""); setError("");
+        }}>
+          <option value="">使用手填提示词</option>
+          {engine && !chosen && <option disabled value={engine}>{engines.loading ? "正在读取引擎…" : "原提示词引擎不可用"}</option>}
+          {(engines.value ?? []).map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+        </select></label>
+        {engines.loading && <p role="status">正在读取提示词引擎…</p>}
+        {!!engines.error && <p role="alert">读取提示词引擎失败。 <button type="button" onClick={engines.refresh}>重新读取提示词引擎</button></p>}
+        {engines.value?.length === 0 && <button type="button" onClick={() => go("accounts", "prompts")}>配置提示词引擎</button>}
+      </details>
       <DoubaoLyricFields value={options} accounts={accounts} change={change} />
       <LyricStylePicker disabled={busy || running} onApply={text => { edited.current = true; setStyleApplied(true); setStyleGuidance(text); }} />
       {(styleApplied || !!styleGuidance) && <label>作词风格补充<textarea value={styleGuidance} maxLength={lyricStyleGuidanceLimit} rows={4}
         onChange={event => { edited.current = true; setStyleGuidance(event.target.value); }} /></label>}
     </fieldset>
     {!accounts.length && <button type="button" onClick={() => go("platform-accounts", "doubao_web")}>添加豆包账号</button>}
-    {engines.loading && <p role="status">正在读取提示词引擎…</p>}
-    {!!engines.error && <p role="alert">读取提示词引擎失败。 <button type="button" onClick={engines.refresh}>重新读取提示词引擎</button></p>}
-    {engines.value?.length === 0 && <button type="button" onClick={() => go("accounts", "prompts")}>配置提示词引擎</button>}
     <button type="button" className="primary" disabled={busy || !production || (!running && (!chosen || !DoubaoLyricOptionsSchema.safeParse(options).success || snapshot.loading || !!snapshot.error))}
       onClick={() => void execute()}>{running ? "停止作词" : "开始作词"}</button>
     {!production && <p role="status">请在真实本地库执行网页作词。</p>}

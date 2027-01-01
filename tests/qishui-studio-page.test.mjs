@@ -1998,8 +1998,24 @@ async function projectAssets(t, scenario = "") {
   const linked = "7718520900253223720";
   const unused = "7718520900253223721";
   await page.context().route("**/studio/assets", route => route.fulfill({ contentType: "text/html; charset=utf-8", body: `
-    <button onclick="load()">工程文件</button>
-    <div data-assets-page-v2-scroll-root style="overflow:auto;height:95px">
+    ${scenario === "nested" ? `<div class="tabNavigation-fixture">
+      <button class="tabButton-fixture tabButtonActive-fixture">历史项目</button>
+      <button class="tabButton-fixture" type="button" onclick="showProducts(this)"><span class="tabLabel-fixture">生成产物</span></button>
+      <button class="tabButton-fixture">我的素材</button>
+    </div>
+    <div class="secondaryTabs-fixture"></div>
+    <script>
+      function showProducts(button) {
+        window.productClicks = (window.productClicks || 0) + 1;
+        button.classList.add("tabButtonActive-fixture");
+        setTimeout(() => {
+          const nav = document.querySelector(".secondaryTabs-fixture");
+          nav.innerHTML = '<button role="tab">歌曲</button><button role="tab" onclick="load()">工程文件</button>';
+          setTimeout(() => { nav.innerHTML = nav.innerHTML; }, 50);
+        }, 250);
+      }
+    </script>
+    ` : '<button onclick="load()">工程文件</button>'}<div data-assets-page-v2-scroll-root style="overflow:auto;height:95px">
       <div role="list" aria-label="工程文件列表"></div>
     </div>
     <script>
@@ -2067,6 +2083,14 @@ async function projectAssets(t, scenario = "") {
     </script>` }));
   return { page, linked, unused };
 }
+
+test("生成产物二级工程文件延迟重绘后只切换一次，保留全部关联工程", async t => {
+  const { page, unused } = await projectAssets(t, "nested");
+  await deleteQishuiUnlinkedProjects(page, () => {}, new Set([unused]));
+  assert.equal(await page.evaluate(() => window.productClicks), 1);
+  assert.equal(await page.locator("[data-asset-id]").count(), 1);
+  assert.deepEqual(await page.evaluate(() => window.removed), []);
+});
 
 test("工程文件按完整字符串 ID 跨页清理，保护已关联的同名歌曲和默认名工程", async t => {
   const { page, linked, unused } = await projectAssets(t);

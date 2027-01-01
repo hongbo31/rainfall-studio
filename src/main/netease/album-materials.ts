@@ -37,6 +37,13 @@ function decodeLyrics(bytes: Buffer) {
   const section = /^(?:【歌词】|\[歌词\]|歌词[：:])[ \t]*/mu.exec(text);
   const lyrics = (section ? text.slice(section.index + section[0].length).split(/\n(?:【(?:风格描述|歌曲风格|创作说明)】|(?:风格描述|歌曲风格|创作说明)[：:])/u)[0] : text).trim();
   if (!lyrics || lyrics.includes("\0")) throw Error("NETEASE_ALBUM_LYRICS");
+  // Strip standalone production cues only from recording scripts. Preserve ordinary TXT and LRC.
+  if (!section && /^（最终录[^\n）]*）[ \t]*$/mu.test(text) && /^\[(?:主歌|副歌)\s*\d*\][ \t]*$/mu.test(text)) {
+    const body = lyrics.split("\n").map(line => line.trim())
+      .filter(line => line && !/^(?:（[^（）]*）|\[[^\]]*\])$/u.test(line)).join("\n");
+    if (!body) throw Error("NETEASE_ALBUM_LYRICS");
+    return body;
+  }
   return lyrics;
 }
 

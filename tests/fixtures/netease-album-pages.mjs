@@ -1,7 +1,7 @@
 // Rebuilt from the three supplied upload / revenue / authorization DOMs.
 // No official scripts, artwork, identifiers, real tracks or remote resources.
 // The album picker, lyric dialog and conditional AI tools are synthetic.
-export function renderAlbumFixture({ albums, coverFailures, polishFailures, wrongReceipt, activityCount, toolSelect, earningsSize, inlineControls, creditMode }) {
+export function renderAlbumFixture({ albums, coverFailures, polishFailures, wrongReceipt, activityCount, toolSelect, earningsSize, inlineControls, creditMode, inlineAlbum, siblingTool, dismissFirstAdd }) {
   const main = document.querySelector(".mcc-page-layout-content");
   const one = (css, root = document) => root.querySelector(css);
   const all = (css, root = document) => [...root.querySelectorAll(css)];
@@ -41,13 +41,19 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
   }
   document.addEventListener("change", event => {
     const group = event.target.closest(".ant-radio-group");
+    if (siblingTool && event.target.name === "aiTool" && event.target.value === "其他") {
+      delayed(() => event.target.parentElement.insertAdjacentHTML("afterend",'<input type="text" placeholder="请输入其他AI工具名称">'));
+    }
     if (!group) return;
     if (event.target.name === "aiTag" && event.target.checked && event.target.closest("label").innerText.trim() === "是") {
       const aiRow = group.closest("[data-schemaform-field]");
       const tools = toolSelect
         ? row("aiTool", "AI工具", '<select name="aiTool"><option>请选择</option><option>Suno AI</option></select>')
         : radio("aiTool", "AI工具", ["Suno AI","其他"], "Suno AI");
-      if (inlineControls) {
+      if (siblingTool) {
+        delayed(() => aiRow.insertAdjacentHTML("beforeend",
+          '<div class="aiSongSwitch--mock"><div class="ant-select"><select name="aiTool"><option>请选择AI生成工具</option><option>其他</option></select></div></div>'));
+      } else if (inlineControls) {
         delayed(() => aiRow.insertAdjacentHTML("beforeend",
           '<div class="ant-select"><select name="aiTool"><option>请选择AI生成工具</option><option>Suno AI</option></select></div>'));
       } else delayed(() => aiRow.insertAdjacentHTML("afterend", tools));
@@ -93,8 +99,19 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
         choices.append(item);
       }
       if (!albums.length) choices.textContent = "暂无专辑";
-      const add = el("button", "ant-btn", "添加专辑");
-      add.onclick = () => { popup.remove(); delayed(newAlbum); };
+      const add = inlineAlbum ? el("div", "albumselector-option-item", "<p>创建新专辑</p>") : el("button", "ant-btn", "添加专辑");
+      add.onclick = () => {
+        popup.remove();
+        if (dismissFirstAdd && !audit.dismissed) {
+          audit.dismissed = true;
+          if (typeof dismissFirstAdd === "string") albums.push(dismissFirstAdd);
+          const picker = one(".albuminfobar-input");
+          picker.disabled = false;
+          picker.placeholder = "选择专辑";
+          return;
+        }
+        delayed(newAlbum);
+      };
       (inlineControls ? popup : one(".ant-modal-body", popup)).append(choices, add);
     });
   }
@@ -105,6 +122,36 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
       radio("albumType", "专辑类型", ["专辑", "EP", "Single", "精选集", "合集", "DEMO"]) +
       radio("version", "专辑版本", ["录音室版", "混音版", "伴奏版", "现场版", "Demo版"]) +
       '<button class="ant-btn ant-btn-primary" disabled>保存</button>');
+    if (inlineAlbum) {
+      const picker = one(".albuminfobar-input");
+      const form = el("form", "", "");
+      form.setAttribute("data-msform-id","albumform");
+      form.append(...all(".ant-row", popup));
+      form.append(el("div","ant-row",'<textarea placeholder="输入专辑描述，内容控制在10-2000字之间"></textarea>'));
+      popup.remove();
+      picker.disabled = true;
+      picker.placeholder = "填写专辑信息";
+      picker.closest('[class*="albumselector--"]').append(form);
+      const input = one('input[placeholder*="专辑名"]', form);
+      input.placeholder = "输入专辑名称，50字以内";
+      input.oninput = () => { picker.placeholder = input.value; };
+      const file = one("input[type=file]",form);
+      file.onchange = () => {
+        audit.covers.push(file.files[0].name);
+        const crop = modal('<h3>编辑封面</h3><button disabled><span style="pointer-events:none">保 存</span></button>');
+        delayed(() => { one("button", crop).disabled = false; });
+        one('button',crop).onclick = () => {
+          audit.cropSaves = (audit.cropSaves ?? 0) + 1;
+          crop.remove();
+          delayed(() => {
+            const image = new Image(22,22);
+            image.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='22'%3E%3Crect width='22' height='22' fill='gray'/%3E%3C/svg%3E";
+            file.parentElement.append(image);
+          });
+        };
+      };
+      return;
+    }
     const file = one('input[type=file]', popup);
     const save = one("button", popup);
     file.onchange = () => {
@@ -179,6 +226,11 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
         const remove = el("span", "ant-select-selection__choice__remove", "×");
         remove.onclick = event => { event.stopPropagation(); chosen.remove(); close(); };
         chosen.append(remove);
+        if (inlineAlbum && field === "tagInfoEmotion" && !audit.droppedMood) {
+          audit.droppedMood = true;
+          close();
+          return;
+        }
         ul.prepend(chosen);
         option.className = language ? "ant-select-dropdown-menu-item ant-select-dropdown-menu-item-selected" : "panel-item selected";
         if (language) close();
@@ -381,6 +433,7 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
     const field = event.target;
     if (field.type !== "file") return;
     if (field.closest(".ant-modal") && field.accept === "image/*") return;
+    if (inlineAlbum && field.closest('form[data-msform-id="albumform"]')) return;
     if (!field.closest(".uploadTriggerArea--2o1q7")) { audit.forbidden.push("错误上传入口"); return; }
     const names = Array.from(field.files, f => f.name);
     audit.uploadSets.push(names);
@@ -388,12 +441,19 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
   });
   one(".footer--11F-b button", page).onclick = () => {
     audit.next.push("上传作品");
-    audit.fields = all("form", page).map(form => {
+    if (inlineAlbum) {
+      audit.description = one('textarea[placeholder*="专辑描述"]',page).value;
+      if (audit.description.length < 10 || audit.description.length > 2000) {
+        audit.forbidden.push("介绍不能为空");
+        return;
+      }
+    }
+    audit.fields = all('form:not([data-msform-id="albumform"])', page).map(form => {
       const tags = key => all('[data-schemaform-field=' + key + '] .ant-select-selection__choice__content', form).map(el => el.textContent);
       return { title: one('[data-schemaform-field=name] input', form).value,
         songType: radioValue(form, "songTag"), songVersion: radioValue(form, "songVersion"), ai: radioValue(form, "aiTag"),
         aiTool: one('select[name=aiTool]',form)?.value ?? (one('[name=aiTool]:checked',form) ? radioValue(form,"aiTool") : undefined),
-        otherAiTool: one('input[placeholder="请输入工具名称"]',form)?.value,
+        otherAiTool: one('input[placeholder="请输入工具名称"],input[placeholder="请输入其他AI工具名称"]',form)?.value,
         language: tags("language"), genres: tags("genre"), moods: tags("tagInfoEmotion"), scenes: tags("tagInfoScene"),
         activities: all(".ant-tag-checkable-checked", form).map(el => el.textContent),
         rolling: one(".ql-editor", form).innerText };

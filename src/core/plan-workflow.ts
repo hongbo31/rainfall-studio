@@ -6,7 +6,7 @@ import { CreationTaskDraftSchema } from "../shared/generation-config";
 import { artistProfileSchema, artistSongType, secondSingerSchema } from "../shared/local-artist";
 import { bestLyricVersion, canResumeLyricResponse, lyricFormatDetail, lyricCurrentVersion, lyricResultVersion, type LyricJob } from "../shared/lyric-writing";
 import { accountSupportsTarget } from "../shared/platform-accounts";
-import { neteaseTemplateSchema } from "../shared/netease-album";
+import { neteaseCoverMinEdge, neteaseTemplateSchema } from "../shared/netease-album";
 import type { MiguCreationSnapshot, MiguTemplate } from "../shared/migu";
 import { publicationWorkflowHandler, workflowNodesCatalog } from "../shared/platform-directory";
 import { isLocalPublicationWorkflow, isQishuiStudioWorkflow, localPublicationPlatform, qishuiStudioUsesLyrics, workflowProvider, workflowPublicationPlatforms } from "../shared/plan-workflow-graph";
@@ -358,6 +358,8 @@ export function planWorkflowPublicationIssue(repo: Repository, plan: PlanCenterP
     const template = target?.neteaseTemplateId && repo.maybe("accountLocalArtists", target.neteaseTemplateId);
     if (!template || template.accountId !== target?.accountId || !neteaseTemplateSchema.safeParse(template.defaults?.neteaseAlbum).success)
       return "NETEASE_ALBUM_TEMPLATE_REQUIRED";
+    if (template.defaults.coverResolution !== undefined && template.defaults.coverResolution < neteaseCoverMinEdge)
+      return "NETEASE_ALBUM_COVER_RESOLUTION";
     if (target?.neteaseTemplateRevision !== template.revision) return "NETEASE_ALBUM_CHANGED";
     const studioTarget = plan.workflow?.qishuiStudio?.publication;
     if (studioTarget && (studioTarget.platform !== "netease" || studioTarget.artistId !== template.id ||

@@ -221,8 +221,10 @@ export class DoubaoLyrics {
         if (review) {
           const round = job.round + 1;
           const targetMet = review.score >= job.targetScore;
-          return this.save({ ...job, round, score: review.score, targetMet: targetMet || undefined,
-            phase: targetMet ? "title" : "rewrite",
+          // The first assessment is for the original. Each subsequent assessment follows one rewrite.
+          const finish = targetMet || job.round >= job.maxRounds;
+          return this.save({ ...job, round, score: review.score, targetMet: finish ? targetMet : undefined,
+            phase: finish ? "title" : "rewrite",
             reviews: [...(job.reviews ?? []), { round, ...review, lyrics: job.draft!.lyrics! }],
             turnId: undefined, corrections: 0, correction: undefined });
         }
@@ -230,9 +232,8 @@ export class DoubaoLyrics {
       } else if (job.phase === "rewrite") {
         const lyrics = readDoubaoRewrite(raw);
         if (lyrics) {
-          const capped = job.round >= job.maxRounds;
           return this.save({ ...job, draft: { ...job.draft!, lyrics },
-            phase: capped ? "title" : "review", targetMet: capped ? false : undefined,
+            phase: "review", targetMet: undefined,
             turnId: undefined, corrections: 0, correction: undefined });
         }
         correction = "请仅返回完整的成品歌词，不要附加评分、诊断或改动说明。";

@@ -28,6 +28,9 @@ const errorCode = (value: string | undefined) => safe(value) ?? "ERROR_UNCLASSIF
 const errorName = (error: unknown) => error instanceof Error && error.name === "TimeoutError"
   ? "ERROR_TIMEOUT" : error instanceof Error ? error.message : undefined;
 function reasonFor(code: string) {
+  if (code === "DOUBAO_NEW_CHAT_FAILED") return "新对话未就绪，尚未发送";
+  if (code === "DOUBAO_NEW_CHAT_NOT_EMPTY") return "当前对话仍有历史消息，尚未发送";
+  if (code === "DOUBAO_ACTIVE_GENERATION") return "上一轮仍在生成，尚未发送";
   if (code === "QISHUI_EXPORT_RENAME_UNVERIFIED") return "音轨完整名称未核对通过";
   if (code === "QISHUI_CLASSIC_ORIGINAL_PAIR_UNVERIFIED" || code === "QISHUI_AI_CANDIDATE_IDENTITY_CHANGED" || code === "QISHUI_AI_SONG_DETAIL_MISMATCH") return "本轮歌曲身份未核对通过";
   if (/TIMEOUT|TIMED_OUT/iu.test(code)) return "等待超时";

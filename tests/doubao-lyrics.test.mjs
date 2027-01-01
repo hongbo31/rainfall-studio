@@ -70,12 +70,15 @@ test("人声稿完成一次优化评分后进入命名，结果保留完整歌�
   assert.ok(rewrite.prompt.includes(rawLyrics));
   assert.equal(rewrite.prompt.includes(finalLyrics), false);
   run = f.core.answer(run.requestId, finalLyrics, rewrite.turnId);
+  assert.equal(run.phase, "review");
+  run = send(f.core, run, { score: 90, analysis: "达标" });
+  assert.equal(run.targetMet, true);
   assert.equal(run.phase, "title");
   const titleTurn = f.core.next(run.requestId);
   assert.ok(titleTurn.prompt.includes(finalLyrics));
   run = f.core.answer(run.requestId, JSON.stringify({ title: "青·苔", alternateTitle: "窗 外 雪 深" }), titleTurn.turnId);
   assert.equal(run.state, "completed");
-  assert.deepEqual(run.reviews.map(x => [x.round, x.analysis, x.score]), [[1, "补足尾段", 65]]);
+  assert.deepEqual(run.reviews.map(x => [x.round, x.analysis, x.score]), [[1, "补足尾段", 65], [2, "达标", 90]]);
   assert.deepEqual({ ...run.result, blueprints: run.result.blueprints ?? [] },
     { title: "青苔", alternateTitle: "窗外雪深", style: draft().style, lyrics: finalLyrics, blueprints: [] });
   assert.equal(f.core.ready().length, 0);
@@ -321,7 +324,12 @@ test("网页分轮诊断、改写、命名始终使用最近一稿，达到上�
   const finalLyrics = "[主歌]\n第三稿\n\n[副歌]\n最终副歌";
   const capped = answer("rewrite", finalLyrics);
   assert.ok(capped.prompt.includes("副歌略松") && capped.prompt.includes("第二稿") && !capped.prompt.includes("首段不押韵"));
-  assert.equal(capped.run.targetMet, false);
+  assert.equal(capped.run.phase, "review");
+  const last = answer("review", "【需要优化内容】\n仍可改进\n[评分]：82");
+  assert.ok(last.prompt.includes(finalLyrics));
+  assert.equal(last.run.targetMet, false);
+  assert.equal(last.run.score, 82);
+  assert.equal(last.run.reviews.at(-1).lyrics, finalLyrics);
   const named = answer("title", "晚风｜国风，山影｜木管");
   assert.ok(named.prompt.includes(finalLyrics) && !named.prompt.includes("第二稿"));
   assert.deepEqual(named.run.result, { title: "晚风｜国风", alternateTitle: "山影｜木管", style: "国风，木管", lyrics: finalLyrics });
@@ -361,4 +369,34 @@ test("超范围评分及空改写只纠正当前步骤，达到目标分直接�
   run = send(f.core, run, {title:"银杏｜秋天", alternateTitle:"归来｜故园"});
   assert.equal(run.result.lyrics,latest);
   assert.deepEqual(run.reviews.map(row=>row.lyrics),[rawLyrics,latest]);
+});
+
+test("纯文本风格由引擎决定，明确要求歌词时不接受缺词结果", t => {
+  const f = setup(t, "只需要输出风格描述");
+  const owner = { runId: randomUUID(), itemId: randomUUID(), attemptId: randomUUID() };
+  const inspiration = f.start({}, { ...owner, kind: "auto" });
+  const turn = f.core.next(inspiration.requestId);
+  const named = f.core.answer(inspiration.requestId, "缓慢，弦乐", turn.turnId);
+  assert.equal(named.phase, "title");
+  const naming = f.core.next(inspiration.requestId);
+  const done = f.core.answer(inspiration.requestId, "浮云｜安静，\n云影｜安宁。", naming.turnId);
+  assert.deepEqual(done.result, { title: "浮云｜安静", alternateTitle: "云影｜安宁", style: "缓慢，弦乐" });
+  const vocal = f.start({}, { ...owner, attemptId: randomUUID(), kind: "vocal" });
+  assert.equal(send(f.core, vocal, { style: "缓慢，弦乐" }).phase, "generate");
+});
+
+test("风格回复带无歌词标记直接命名，标签不合规只补齐缺失歌名", t => {
+  const f = setup(t);
+  const job = f.start({ promptText: "仅生成风格描述" });
+  const names = send(f.core, job, { 风格描述: "器乐，低音", 歌词: "无" });
+  assert.equal(names.phase, "title");
+  const first = f.core.next(job.requestId);
+  assert.ok(first.prompt.includes("歌名1｜标签，歌名2｜标签"));
+  const partial = f.core.answer(job.requestId, "远光｜山谷，薄雾｜有 空格", first.turnId);
+  assert.equal(partial.phase, "title");
+  const retry = f.core.next(job.requestId);
+  assert.ok(retry.prompt.includes("远光｜山谷"));
+  const done = f.core.answer(job.requestId, "新题｜变动，薄雾｜清晨", retry.turnId);
+  assert.deepEqual(done.result, { title: "远光｜山谷", alternateTitle: "薄雾｜清晨", style: "器乐，低音" });
+  assert.equal(done.reviews.length, 0);
 });

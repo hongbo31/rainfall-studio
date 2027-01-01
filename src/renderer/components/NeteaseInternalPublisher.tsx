@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { neteaseLoginMessages } from "../../shared/netease-login";
-import { neteaseAlbumSchemas, neteaseTemplateSchema, type NeteaseAlbumStatus } from "../../shared/netease-album";
+import { neteaseAlbumSchemas, neteaseCoverHint, neteaseTemplateSchema, type NeteaseAlbumStatus } from "../../shared/netease-album";
 import { date, useStudio, useStudioRequest } from "../context";
 import { useCenterQuery } from "../use-center-query";
 import type { LocalArtist } from "./LocalArtistCreator";
@@ -92,6 +92,7 @@ export default function NeteaseInternalPublisher({ accountId, onBusy }: { accoun
     } catch (cause) {
       const reason = (cause as { code?: string })?.code ?? "";
       setError(action === "code" ? "回填失败，请核对官网页面后重新输入。"
+        : reason === "NETEASE_ALBUM_COVER_RESOLUTION" ? neteaseCoverHint
         : neteaseLoginMessages[reason] ?? (cause instanceof Error ? cause.message : "操作未完成，请重试。"));
     } finally {
       flight.current = false;

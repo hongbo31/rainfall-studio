@@ -326,7 +326,7 @@ test("the Qishui account supplies the frozen engine and its professional node re
 
 for (const scenario of [
   { label: "stops as soon as the score reaches its target", maxRounds: 5, targetScore: 90, scores: [78, 94], targetMet: true },
-  { label: "uses the last revision at the cap even when its score falls", maxRounds: 2, targetScore: 95, scores: [90, 81], targetMet: false },
+  { label: "uses the last revision at the cap even when its score falls", maxRounds: 2, targetScore: 95, scores: [90, 81, 76], targetMet: false },
 ]) test("a manual browser run " + scenario.label, async t => {
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
@@ -338,7 +338,7 @@ for (const scenario of [
   const responses = [
     { kind: "vocal", style, lyrics: initialLyrics },
     ...scenario.scores.flatMap((score, i) => [{ analysis: "修订尾句", score },
-      ...(score >= scenario.targetScore ? [] : [{ lyrics: i === 0 && !scenario.targetMet ? initialLyrics : finalLyrics }])]),
+      ...(score >= scenario.targetScore || i >= scenario.maxRounds ? [] : [{ lyrics: i === 0 && !scenario.targetMet ? initialLyrics : finalLyrics }])]),
     { title: "风过院落", alternateTitle: "一枚灯影" },
   ];
   const settled = Promise.withResolvers();
@@ -378,7 +378,7 @@ for (const scenario of [
     assert.equal(result.targetMet, scenario.targetMet);
     assert.deepEqual([result.round, result.result.lyrics, result.result.title, result.result.alternateTitle],
       [scenario.scores.length, finalLyrics, "风过院落", "一枚灯影"]);
-    assert.equal(prompts.length, 2 + scenario.scores.length + scenario.scores.filter(score => score < scenario.targetScore).length);
+    assert.equal(prompts.length, 1 + 2 * scenario.scores.length);
     assert.ok(prompts.at(-1).includes(finalLyrics));
   } finally {
     clearTimeout(timer);

@@ -13,7 +13,7 @@ import { materialEntries } from "./materials";
 export { materialEntries };
 export { probe, ffmpeg, ffprobe } from "./assets";
 import { Studio } from "./studio";
-import { neteaseAlbumSelection, neteaseTemplateSchema } from "../shared/netease-album";
+import { neteaseAlbumSelection, neteaseCoverMinEdge, neteaseTemplateSchema } from "../shared/netease-album";
 import { assertPublicationCoverAsset as verifyAlbumCoverAsset } from "./publication-cover";
 import { AsyncResource } from "node:async_hooks";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -620,6 +620,7 @@ if (!startFanqieDownloadWorker() && port) {
       const { lyricist, composer, arranger, singer } = neteaseArtistProfileSchema
         .pick({ lyricist:true, composer:true, arranger:true, singer:true }).strip().parse(artist.profile ?? {});
       const { coverAssetId, coverResolution, coverStyle } = artist.defaults;
+      if (coverResolution !== undefined && coverResolution < neteaseCoverMinEdge) throw Error("NETEASE_ALBUM_COVER_RESOLUTION");
       if (coverAssetId) verifyAlbumCoverAsset(studio.repo, coverAssetId, coverResolution);
       return {
         template: parsed.data, coverStyle, coverResolution, revision: artist.revision, coverAssetId,

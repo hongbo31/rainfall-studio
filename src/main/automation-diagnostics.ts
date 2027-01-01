@@ -105,7 +105,7 @@ async function captureStablePage(page: Page | undefined, platform: AutomationEvi
   try {
     snapshot = await capturePage(page, platform, layoutOnly);
   } catch (error) {
-    if (!page || page.isClosed() || layoutOnly) throw error;
+    if (!page || page.isClosed()) throw error;
     // A stalled compositor can still expose a DOM. Never retry a raw shot of a sensitive form.
     const fallback = await capturePage(page, platform, true).catch(() => undefined);
     if (!fallback?.bytes) throw error;

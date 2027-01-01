@@ -68,6 +68,13 @@ test("网易云独立发布保存重读、发布授权、路径与模板快照",
   const invalid = x.draft();
   delete invalid.workflow.publications[0].neteaseUploadDirectory;
   assert.throws(()=>x.save(invalid));
+  for (const coverResolution of [1024, 1536, 2048]) {
+    x.repo.save("accountLocalArtists",{...x.style,defaults:{...x.style.defaults,coverResolution}});
+    assert.doesNotThrow(()=>x.save());
+  }
+  x.repo.save("accountLocalArtists",{...x.style,defaults:{...x.style.defaults,coverResolution:1023}});
+  assert.throws(()=>x.save(),/NETEASE_ALBUM_COVER_RESOLUTION/u);
+  x.repo.save("accountLocalArtists",x.style);
   const plan = x.save();
   assert.throws(()=>x.run(plan),/WORKFLOW_PUBLICATION_CONFIRMATION_REQUIRED/);
   const {id} = x.run(plan,true);

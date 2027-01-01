@@ -31,10 +31,11 @@ const bundle = build({
     window.calls = [];
     const call = async (method, input) => {
       window.calls.push([method, method.endsWith(".code") ? {accountId:input.accountId} : input]);
+      if (method === "publicationCover.uploadChunk") return {assetId:crypto.randomUUID()};
       if (method === "promptLibrary.list") return [{id:account.id,name:"创作提示甲"}];
       if (method === "accountLocalArtist.save") {
         const row = {...input,id:input.id ?? crypto.randomUUID(),name:input.defaults.neteaseAlbum.name,revision:2};
-        if (input.id) artists.splice(0, 1, row);
+        if (input.id) artists.splice(artists.findIndex(artist => artist.id === input.id), 1, row);
         else artists.push(row);
         return row;
       }
@@ -171,6 +172,39 @@ test("网易云普通专辑 · 编辑与新增、双目录、失败回填、限�
   await button("编辑 模板乙").click();
   await expect(form.getByLabel("默认编曲人")).toHaveValue("编曲甲");
   await expect(form.getByLabel("默认歌手")).toHaveValue("");
+  const edge = form.getByLabel("封面分辨率");
+  const cover = form.locator("input[type=file][aria-label=静态封面]");
+  const pick = async (width,height) => {
+    const base64 = await page.evaluate(([width,height])=>{
+      const canvas = document.createElement("canvas");
+      canvas.width=width;
+      canvas.height=height;
+      return canvas.toDataURL("image/png").split(",")[1];
+    },[width,height]);
+    await cover.setInputFiles({name:"fixture.png",mimeType:"image/png",buffer:Buffer.from(base64,"base64")});
+    await expect(edge).toHaveValue(width + " × " + height);
+  };
+  await expect(edge).toHaveValue("2048 × 2048");
+  await edge.fill("768 × 768");
+  await button("保存风格模板").click();
+  await expect(form.getByRole("alert")).toContainText("至少 1024 × 1024");
+  for (const [width,height] of [[1023,1023],[2048,1536]]) {
+    await pick(width,height);
+    await button("保存风格模板").click();
+    await expect(form.getByRole("alert")).toContainText("至少 1024 × 1024");
+    assert.equal(await page.evaluate(()=>window.calls.some(([name])=>name==="publicationCover.uploadChunk")),false);
+  }
+  for (const edgeSize of [1024,1536]) {
+    await pick(edgeSize,edgeSize);
+    await button("保存风格模板").click();
+    await expect(form).toHaveCount(0);
+    await expect(button("编辑 模板乙")).toBeVisible();
+    const revision=await page.evaluate(()=>window.calls.filter(([name])=>name==="accountLocalArtist.save").at(-1)[1]);
+    assert.equal(revision.defaults.coverResolution,edgeSize);
+    assert.ok(revision.defaults.coverAssetId);
+    await button("编辑 模板乙").click();
+    await expect(edge).toHaveValue(edgeSize + " × " + edgeSize);
+  }
   await button("取消").click();
   await page.evaluate(() => window.show(true));
   const dialog = page.getByRole("dialog");

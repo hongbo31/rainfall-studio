@@ -8,7 +8,9 @@ import { clickBrowserControl } from "./browser-control";
 import { traceBrowserOperation } from "./browser-step-log";
 
 export const doubaoOrigin = new URL(platformPageUrls.doubao_web).origin;
-const composer = '[data-testid="chat_input_input"], [data-testid="chat_input"] [contenteditable="true"], textarea[placeholder*="发消息"]';
+// The test id may be on a layout wrapper around the actual ProseMirror editor.
+const composer = '[data-testid="chat_input_input"]:is(textarea,input,[contenteditable="true"],[contenteditable="plaintext-only"]), ' +
+  '[data-testid="chat_input_input"] [contenteditable="true"], [data-testid="chat_input"] [contenteditable="true"], textarea[placeholder*="发消息"]';
 const guest = '[data-testid="to_login_button"], [data-testid="not_login_about_us"], [role="dialog"] input[autocomplete="one-time-code"]';
 const account = '[data-testid="sidebar_footer_setting_entry"], [data-testid="avatar_menu_account_row"], [data-testid="conversation-list-v2-item"]';
 const user = '[data-testid="send_message"], [data-message-role="user"], [data-message-author-role="user"], [data-role="user"]';
@@ -21,12 +23,12 @@ const failure = '[data-testid="message-error-fallback"], [data-testid="message_u
 const finished = '[data-streaming="false"], [data-status="complete"], [data-status="completed"], [data-message-status="complete"], [data-testid="message_feedback_copy_button"], [data-testid="message_action_bar"]';
 const history = user + "," + assistant + ',[data-message-id],[data-msg-id],[data-testid="message_text_content"]';
 const guidance = '[data-testid="flow_chat_guidance_page"]';
-const emptyChatSettleMs = 120;
-const selectors = { user, assistant, content, thinking, stop, failure, finished, history, guidance };
+const transcript = '[data-testid="message-list"], #chat-route-main';
+const selectors = { user, assistant, content, thinking, stop, failure, finished, history, guidance, transcript };
 export type DoubaoChat = { send(prompt: string, beforeSubmit?: () => Promise<void>): Promise<string> };
 type Mode = DoubaoLyricOptions["mode"];
 type Timings = { controlMs: number; replyMs: number; pollMs: number; settleMs: number };
-type TranscriptSnapshot = { count: number; ids: string[]; emptyChat: boolean };
+type TranscriptSnapshot = { count: number; anonymousReplies: number; ids: string[]; emptyChat: boolean };
 
 function official(page: Page) {
   if (page.isClosed() || !page.url().startsWith(doubaoOrigin + "/")) throw Error("DOUBAO_SESSION_UNKNOWN");
@@ -122,6 +124,10 @@ function inspectTurn({ prompt, s, before }: { prompt: string; s: typeof selector
   const after = (a: HTMLElement, b: HTMLElement) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) && !a.contains(b);
   const normalize = (value: string) => value.replace(/\s+/gu, " ").trim();
   const rowId = (el: HTMLElement) => {
+    // All rows in a real conversation share data-target-id. Use the row's own
+    // reading id; a virtualized list can drop older rows as the response grows.
+    const reading = el.closest("[data-reading-row-id]")?.getAttribute("data-reading-row-id");
+    if (reading) return "reading:" + reading;
     const row = el.closest("[data-message-id],[data-msg-id],[data-item-key]");
     return row?.getAttribute("data-message-id") || row?.getAttribute("data-msg-id") || row?.getAttribute("data-item-key") || "";
   };
@@ -136,28 +142,39 @@ function inspectTurn({ prompt, s, before }: { prompt: string; s: typeof selector
     const body = el.querySelector<HTMLElement>(s.content) ?? el;
     return visible(body) ? body.innerText : textWithBreaks(body);
   };
+  const chat = document.querySelector(s.transcript) ?? document;
   const insideMessage = s.user + "," + s.assistant + "," + s.thinking;
-  const bareContent = find(document, s.content).filter(el => !el.closest(insideMessage));
-  const candidates = top(find(document, s.user + "," + s.content)
+  const bareContent = find(chat, s.content).filter(el => !el.closest(insideMessage));
+  const candidates = top(find(chat, s.user + "," + s.content)
     .filter(el => el.matches(s.user) || !el.closest(insideMessage)));
   const expected = normalize(prompt);
-  const echoes = candidates.filter(el => normalize(textOfUser(el)) === expected);
-  const existing = find(document, s.history);
+  // Markdown headings in the sent bubble lose their leading hashes. Match the entire rendered prompt.
+  const rendered = normalize(prompt.replace(/^#{1,6}[ \t]+/gmu, ""));
+  const echoes = candidates.filter(el => {
+    const body = normalize(textOfUser(el));
+    return body === expected || body === rendered;
+  });
+  const existing = find(chat, s.history);
   const snapshot: TranscriptSnapshot = {
+    anonymousReplies: [...top(find(chat, s.assistant)), ...bareContent].filter(el => !rowId(el)).length,
     count: echoes.length, ids: [...new Set([...existing, ...bareContent].map(rowId).filter(Boolean))],
     emptyChat: existing.length === 0 && shown(document, s.guidance).length > 0,
   };
   const echo = echoes.filter(visible).at(-1);
-  const busy = shown(document, s.stop).length > 0;
+  const busy = shown(chat, s.stop).length > 0;
   const empty = { snapshot, busy, matched: false, complete: false, interrupted: false, text: "" };
   if (!before || !echo) return empty;
   const id = rowId(echo);
   if (id ? before.ids.includes(id) : echoes.length <= before.count) return empty;
-  if (shown(document, s.user).some(el => after(echo, el))) return { ...empty, interrupted: true };
-  if (shown(document, s.failure).some(el => after(echo, el))) return { ...empty, interrupted: true };
-  const assistantRows = top(shown(document, s.assistant)).filter(el => after(echo, el));
+  if (shown(chat, s.user).some(el => after(echo, el))) return { ...empty, interrupted: true };
+  if (shown(chat, s.failure).some(el => after(echo, el))) return { ...empty, interrupted: true };
+  const assistantRows = top(shown(chat, s.assistant)).filter(el => after(echo, el));
   const roots = (assistantRows.length ? assistantRows : top(bareContent.filter(visible)).filter(el => after(echo, el)))
-    .filter(el => !before.ids.includes(rowId(el)));
+    .filter(el => {
+      const identity = rowId(el);
+      // Reordered anonymous history is not a new answer. Count hidden rows in both snapshots.
+      return identity ? !before.ids.includes(identity) : snapshot.anonymousReplies > before.anonymousReplies;
+    });
   if (!roots.length) return { ...empty, matched: true };
   const textParts: string[] = [];
   for (const row of roots) {
@@ -165,9 +182,14 @@ function inspectTurn({ prompt, s, before }: { prompt: string; s: typeof selector
     if (row.matches(s.content)) blocks.unshift(row);
     if (!blocks.length && !row.querySelector(s.thinking)) blocks.push(row);
     for (const block of blocks) {
-      const code = shown(block, "pre code");
-      if (code.length === 1) { textParts.push(code[0].textContent ?? ""); continue; }
       const controls = s.thinking + ",button,[role=button],[data-testid=message_action_bar]";
+      const code = shown(block, "pre code");
+      // Preserve headings and diagnostics outside a fenced block. Only use raw
+      // code when the rest of the message consists entirely of controls.
+      if (code.length === 1 && !textWithBreaks(block, controls + ",pre").trim()) {
+        textParts.push(code[0].textContent ?? "");
+        continue;
+      }
       textParts.push(block.querySelector(controls) ? textWithBreaks(block, controls) : block.innerText);
     }
   }
@@ -182,15 +204,96 @@ function inspectTurn({ prompt, s, before }: { prompt: string; s: typeof selector
     interrupted: false, text: textParts.filter(Boolean).join("\n") };
 }
 
+async function blankConversation(page: Page) {
+  return page.evaluate(s => {
+    const visible = (el: Element) => !!el.getClientRects().length && getComputedStyle(el).visibility !== "hidden";
+    const has = (selector: string) => Array.from(document.querySelectorAll(selector)).some(visible);
+    const chat = document.querySelector(s.transcript) ?? document;
+    if (chat.querySelector(s.history)) return "history";
+    if (has(s.stop)) return "busy";
+    if (has(s.guidance) && has(s.composer)) return "empty";
+    return "loading";
+  }, { transcript, history, stop, guidance, composer });
+}
+
+async function openNewChat(page: Page, signal: AbortSignal, timing: Timings) {
+  const primary = page.getByTestId("create_conversation_button").filter({ visible: true });
+  const nested = primary.locator('button,[role="button"],a').filter({ visible: true });
+  const label = /^(?:新对话|新建对话|开启新对话|创建新对话)(?:\s*(?:Ctrl|⌘)\s*\+\s*[A-Z])?$/u;
+  const alternate = page.getByRole("button", { name: label }).or(page.getByRole("link", { name: label }))
+    .or(page.locator('nav,aside,[data-testid="flow_chat_sidebar"]').getByText(/^(?:新对话|新建对话|开启新对话)$/u))
+    .filter({ visible: true }).first();
+  let deadline = performance.now() + timing.controlMs;
+  let emptySince: number | undefined;
+  let entryState: "waiting" | "clicked" | "blocked" = "waiting";
+  do {
+    signal.throwIfAborted();
+    official(page);
+    if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
+    // The dedicated task tab can already be on the blank landing page with
+    // the sidebar collapsed. Never take this shortcut on a saved chat URL.
+    const url = new URL(page.url());
+    const landing = /^\/chat\/?$/u.test(url.pathname) && !url.hash &&
+      [...url.searchParams.keys()].every(key => key === "channel");
+    const state = await blankConversation(page);
+    if (entryState === "waiting") {
+      const entry = await nested.count() ? nested.first() : await primary.count() ? primary.first() : alternate;
+      if (await entry.isVisible() && (await entry.isEnabled({ timeout: 200 }).catch(() => false) ||
+          await page.getByRole("dialog").filter({ visible: true }).count())) {
+        const timeout = landing && state === "empty" ? Math.min(2000, timing.controlMs) : timing.controlMs;
+        try {
+          await traceBrowserOperation("click", "doubao-new-chat", "create-conversation-button", timeout,
+            () => clickDoubao(page, entry, signal, timeout));
+          entryState = "clicked";
+        } catch (error) {
+          signal.throwIfAborted();
+          const unavailable = error instanceof Error && error.message === "BROWSER_CONTROL_UNAVAILABLE";
+          if (!unavailable || !landing || state !== "empty") throw error;
+          // Recheck the landing page from scratch instead of clicking again.
+          entryState = "blocked";
+        }
+        emptySince = undefined;
+        deadline = performance.now() + timing.controlMs;
+        continue;
+      }
+    }
+    if (state === "empty" && (entryState === "clicked" || landing)) {
+      emptySince ??= performance.now();
+      if (performance.now() - emptySince >= (entryState === "clicked" ? 120 : 400)) return;
+    } else emptySince = undefined;
+    if (performance.now() >= deadline) {
+      if (state === "history") throw Error("DOUBAO_NEW_CHAT_NOT_EMPTY");
+      if (state === "busy") throw Error("DOUBAO_ACTIVE_GENERATION");
+      throw Error("DOUBAO_NEW_CHAT_FAILED");
+    }
+    await delay(timing.pollMs, undefined, { signal });
+  } while (true);
+}
+
+function readComposer(el: Element) {
+  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) return el.value;
+  if (!(el instanceof HTMLElement)) return "";
+  // ProseMirror creates a paragraph per line, including a placeholder break for an empty one.
+  if (el.isContentEditable && el.childNodes.length && Array.from(el.childNodes).every(node => node.nodeName === "P")) {
+    return Array.from(el.children, p => {
+      const copy = p.cloneNode(true) as HTMLElement;
+      const trailing = copy.lastElementChild;
+      if (trailing?.matches("br.ProseMirror-trailingBreak") || (copy.childNodes.length === 1 && trailing?.matches("br"))) trailing.remove();
+      copy.querySelectorAll("br").forEach(br => br.replaceWith("\n"));
+      return copy.textContent ?? "";
+    }).join("\n");
+  }
+  return el.innerText;
+}
+
 async function sendTurn(page: Page, mode: Mode, prompt: string, signal: AbortSignal, timing: Timings, firstTurn: boolean, beforeSubmit?: () => Promise<void>) {
   official(page);
   signal.throwIfAborted();
   if (await challenge(page)) throw Error("DOUBAO_VERIFICATION_REQUIRED");
   const auth = await doubaoLoginState(page);
   if (auth !== "valid") throw Error(auth === "expired" ? "DOUBAO_LOGIN_REQUIRED" : "DOUBAO_SESSION_UNKNOWN");
-  if (await page.locator(stop).filter({ visible: true }).count()) throw Error("DOUBAO_REPLY_INTERRUPTED");
-  if (firstTurn && (!await page.locator(guidance).isVisible() || await page.locator(history).count()))
-    throw Error("DOUBAO_REPLY_INTERRUPTED");
+  if (await page.locator(stop).filter({ visible: true }).count()) throw Error("DOUBAO_ACTIVE_GENERATION");
+  if (firstTurn && await blankConversation(page) !== "empty") throw Error("DOUBAO_NEW_CHAT_NOT_EMPTY");
   // Use handles for these two actions: a navigation must detach the target rather than retarget a different document.
   const input = await page.locator(composer).filter({ visible: true }).first().elementHandle({ timeout: timing.controlMs });
   try {
@@ -198,30 +301,26 @@ async function sendTurn(page: Page, mode: Mode, prompt: string, signal: AbortSig
     signal.throwIfAborted();
     await traceBrowserOperation("fill", "doubao-fill-prompt", "chat-composer", timing.controlMs,
       () => input.fill(prompt, { timeout: timing.controlMs }));
-    const typed = await input.evaluate(el => el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
-      ? el.value : el instanceof HTMLElement ? el.innerText : "");
+    const typed = await input.evaluate(readComposer);
     if (typed.replace(/\r\n?/gu, "\n") !== prompt.replace(/\r\n?/gu, "\n")) throw Error("DOUBAO_PROMPT_INCOMPLETE");
   } finally { await input.dispose().catch(() => undefined); }
   await selectMode(page, mode, signal, timing.controlMs);
   official(page);
   signal.throwIfAborted();
-  const confirmed = await page.locator(composer).filter({ visible: true }).first().evaluate(el =>
-    el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement ? el.value : el instanceof HTMLElement ? el.innerText : "");
+  // The send button can be replaced on hover. Resolve the visible control again before the one trusted click.
+  const submit = page.locator(send).or(page.getByRole("button", { name: /^发送$/u })).filter({ visible: true }).first();
+  signal.throwIfAborted();
+  official(page);
+  const before = (await page.evaluate(inspectTurn, { prompt, s: selectors })).snapshot;
+  if (firstTurn && !before.emptyChat) throw Error("DOUBAO_NEW_CHAT_NOT_EMPTY");
+  await beforeSubmit?.();
+  if (firstTurn && await blankConversation(page) !== "empty") throw Error("DOUBAO_NEW_CHAT_NOT_EMPTY");
+  const confirmed = await page.locator(composer).filter({ visible: true }).first().evaluate(readComposer);
   if (confirmed.replace(/\r\n?/gu, "\n") !== prompt.replace(/\r\n?/gu, "\n")) throw Error("DOUBAO_PROMPT_INCOMPLETE");
-  const submit = await page.locator(send).or(page.getByRole("button", { name: /^发送$/u })).filter({ visible: true }).first()
-    .elementHandle({ timeout: timing.controlMs });
-  let before: TranscriptSnapshot;
-  try {
-    signal.throwIfAborted();
-    official(page);
-    before = (await page.evaluate(inspectTurn, { prompt, s: selectors })).snapshot;
-    if (firstTurn && !before.emptyChat) throw Error("DOUBAO_REPLY_INTERRUPTED");
-    await beforeSubmit?.();
-    signal.throwIfAborted();
-    official(page);
-    await traceBrowserOperation("click", "doubao-send-prompt", "send-button", timing.controlMs,
-      () => clickDoubao(page, submit, signal, timing.controlMs));
-  } finally { await submit.dispose().catch(() => undefined); }
+  signal.throwIfAborted();
+  official(page);
+  await traceBrowserOperation("click", "doubao-send-prompt", "send-button", timing.controlMs,
+    () => clickDoubao(page, submit, signal, timing.controlMs));
   return traceBrowserOperation("wait", "doubao-wait-reply", "assistant-message", timing.replyMs, async () => {
   let previous = "", stableSince = 0, observedGeneration = false;
   let conversation: string | undefined;
@@ -269,31 +368,13 @@ export async function prepareDoubaoChat(page: Page, mode: Mode, signal: AbortSig
     if (Date.now() >= deadline) throw Error("DOUBAO_SESSION_UNKNOWN");
     await delay(timing.pollMs, undefined, { signal });
   }
-  const guide = page.locator(guidance);
   try {
-    // Always start from a dedicated, empty conversation, even if the landing page
-    // happened to show an already-empty chat.
-    await traceBrowserOperation("click", "doubao-new-chat", "create-conversation-button", timing.controlMs,
-      () => clickDoubao(page, page.getByTestId("create_conversation_button"), signal, timing.controlMs));
     await traceBrowserOperation("wait", "doubao-chat-ready", "chat-guidance", timing.controlMs,
-      () => guide.waitFor({ state: "visible", timeout: timing.controlMs }));
-    await traceBrowserOperation("wait", "doubao-clear-history", "chat-history", timing.controlMs, async () => {
-      const deadline = performance.now() + timing.controlMs;
-      let emptySince: number | undefined;
-      do {
-        signal.throwIfAborted();
-        official(page);
-        if (await guide.isVisible() && await page.locator(history).count() === 0) {
-          emptySince ??= performance.now();
-          if (performance.now() - emptySince >= emptyChatSettleMs) return;
-        } else emptySince = undefined;
-        await delay(Math.min(timing.pollMs, Math.max(0, deadline - performance.now())), undefined, { signal });
-      } while (performance.now() < deadline);
-      throw Error("DOUBAO_REPLY_INTERRUPTED");
-    });
-  } catch {
+      () => openNewChat(page, signal, timing));
+  } catch (error) {
     signal.throwIfAborted();
-    throw Error("DOUBAO_REPLY_INTERRUPTED");
+    if (error instanceof Error && error.message.startsWith("DOUBAO_")) throw error;
+    throw Error("DOUBAO_NEW_CHAT_FAILED");
   }
   let firstTurn = true;
   return { send: async (prompt, beforeSubmit) => {

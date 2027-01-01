@@ -78,6 +78,29 @@ test("苏诺错误保留可定位的静态 HTML，隔离敏感内容、截图异
   await assert.rejects(fs.stat(file), { code: "ENOENT" });
 });
 
+test("网易云首帧布局读取异常时仅重读脱敏布局，PNG 与静态 HTML 同号", async t => {
+  const root = await fixture(t);
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  await page.route("**/*", route => route.fulfill({ contentType: "text/html",
+    body: '<main><input value="PRIVATE"><button>PRIVATE</button></main>' }));
+  await page.goto("https://music.163.com/musician/artist/manage/album/nalbum/songupload");
+  page.screenshot = async () => assert.fail("no raw pixels");
+  const evaluate = page.evaluate.bind(page);
+  let layouts = 0;
+  page.evaluate = async (fn, arg) => {
+    if (!arg && ++layouts === 1) throw Error("fixture layout detached");
+    return evaluate(fn, arg);
+  };
+  const failure = await captureAutomationFailure(root, "netease", "browser-operation", page, "NETEASE_ALBUM_FAILED");
+  assert.ok(failure.screenshotId, failure.screenshotReason);
+  const html = await automationScreenshotFile(root, failure.screenshotId, Date.now(), "html");
+  assert.equal(html, failure.screenshotPath.replace(/\.png$/u, ".html"));
+  assert.doesNotMatch(await fs.readFile(html, "utf8"), /PRIVATE/u);
+  assert.equal(layouts, 2);
+});
+
 test("all platform error pages save a matching PNG and inert HTML with no account or input text", async t => {
   const root = await fixture(t);
   const browser = await launchHeadlessChromium(chromium);

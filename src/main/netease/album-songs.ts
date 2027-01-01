@@ -97,7 +97,8 @@ async function declareAiTool(ui: AlbumControls, form: Locator, template: Netease
       .filter({ has: ui.page.getByText(/^其他\s*AI\s*工具(?:名称)?$/iu) }));
     const text = tool.or(custom).locator('input:not([type]):visible, input[type=text]:visible, textarea:visible')
       .and(form.locator(':not(.ant-select *, [role=combobox], [role=combobox] *)'));
-    await ui.fill(text, template.otherAiTool, "未确认其他 AI 工具名称，请核对本首作品。");
+    const inlineName = form.locator('[data-schemaform-field="aiTag"] input[placeholder*="其他AI工具"]:visible');
+    await ui.fill(text.or(inlineName), template.otherAiTool, "未确认其他 AI 工具名称，请核对本首作品。");
   }
 }
 
@@ -208,7 +209,17 @@ export async function polishNeteaseNote(ui: AlbumControls, template: NeteaseTemp
         return ++idleChecks >= 4;
       }, "笔记润色结果未确认，请核对当前页面。");
     }
-    if (attempt < 9) await ui.wait(async () => !await failure.count(), "官网仍显示润色失败，请查看官方提示。");
+    if (attempt < 9) {
+      await ui.wait(async () => !await failure.count(), "官网仍显示润色失败，请查看官方提示。");
+    } else {
+      // The last retry can leave an entire song in a public-facing note. Restore only our own input.
+      await ui.idle(group);
+      if (description.trim() && source !== description && await idle() &&
+          normalize(await note.inputValue({ timeout:1500 })) === normalize(source)) {
+        await ui.fill(note, description, "连续 10 次润色未成功，笔记仍需手动核对。");
+        throw Error("站内笔记润色连续 10 次未成功，已恢复风格描述，请在官网核对。");
+      }
+    }
   }
   throw Error("站内笔记润色连续 10 次未成功，已暂停。");
 }

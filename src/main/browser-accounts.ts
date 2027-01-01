@@ -22,7 +22,7 @@ import { capturePuleTaskLogin, openIsolatedPuleTaskWindow, reportMusicWindowFail
   type BrowserLoginState, type LaunchTaskMusicWindow, type MusicWindowProvider, type TaskMusicWindowOptions, type TaskMusicWindowScope } from "./task-music-windows";
 import { defaultAutomationBrowserMode, type AutomationBrowserMode } from "../shared/automation-browser";
 import { repairPuleEntryDisplay } from "./pule-page-recovery";
-import { navigatePlatformPage } from "./browser-navigation";
+import { isBrowserPageClosed, navigatePlatformPage } from "./browser-navigation";
 import { captureAutomationFailure } from "./automation-diagnostics";
 import { browserMaximizeArgs, browserViewport, observeVisibleBrowserWindows, showBrowserPage } from "./browser-window";
 import { automationBrowserLaunchOptions, launchAutomationBrowser, type AutomationStorageState } from "./automation-browser-launch";
@@ -867,6 +867,14 @@ export class PlatformBrowserSessions {
         }
         if (provider === "suno" && fs.existsSync(this.manualLoginMarker(accountId)))
           throw Error("SUNO_STANDARD_BROWSER_CLOSE_REQUIRED", { cause: error });
+        if (provider === "netease") {
+          // Windows Chromium can exit with RESULT_CODE_PROFILE_IN_USE before printing a lock message.
+          const busy = error instanceof Error && (
+            /ProcessSingleton|SingletonLock|(?:user data directory|profile) is already in use/i.test(error.message) ||
+            /opening in existing browser session|正在现有的浏览器会话中打开|\bexitCode=21\b/i.test(error.message)
+          );
+          throw Error(busy ? "NETEASE_PROFILE_IN_USE" : "NETEASE_BROWSER_START_FAILED", { cause: error });
+        }
         throw error;
       });
     this.contexts.set(accountId, started);
@@ -906,6 +914,17 @@ export class PlatformBrowserSessions {
   }
 
   async open(account: PlatformAccount, url: string, guard: () => void, artistId?: string,
+    qishuiMode?: AutomationBrowserMode, qishuiPlanRunId?: string) {
+    try {
+      return await this.openAccountPage(account, url, guard, artistId, qishuiMode, qishuiPlanRunId);
+    } catch (error) {
+      if (account.provider === "netease" && isBrowserPageClosed(error))
+        throw Error("NETEASE_WINDOW_CLOSED", { cause: error });
+      throw error;
+    }
+  }
+
+  private async openAccountPage(account: PlatformAccount, url: string, guard: () => void, artistId?: string,
     qishuiMode?: AutomationBrowserMode, qishuiPlanRunId?: string) {
     guard();
     const recovering = this.recoveryWindows.get(account.id);

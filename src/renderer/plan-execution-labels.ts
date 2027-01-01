@@ -373,6 +373,7 @@ Object.assign(reasons, {
  WORKFLOW_FANQIE_ACCOUNT_CONNECTING:'正在读取所选番茄账号的发布配置',
  FANQIE_LOGIN_REQUIRED:'请在账号管理登录所选番茄账号',
  FANQIE_ACCOUNT_ID_UNVERIFIED:'暂时无法读取所选番茄账号的登录信息',
+ NETEASE_ALBUM_COVER_RESOLUTION:"请在网易云风格模板中使用至少 1024 × 1024 像素的正方形封面",
  NETEASE_ALBUM_TEMPLATE_REQUIRED:'请在发布节点选择已保存的网易云音乐风格模板',
  NETEASE_ALBUM_CHANGED:'网易云音乐模板或文件已修改，请核对模板并重新保存计划',
  NETEASE_ALBUM_ARCHIVE_CONFLICT:'网易云音乐在官网确认成功后清理本批歌曲，请为其他平台另建发布计划',

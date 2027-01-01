@@ -37,12 +37,14 @@ export async function uploadPublicationCover(call: Call, file: File, resolution:
 
 const coverUrl = (assetId?: string | null) => assetId ? studioMediaUrl(`media://asset/${assetId}`) : undefined;
 
-function CoverImage({ src, alt, fallback, lazy = false }: {
+function CoverImage({ src, alt, fallback, lazy = false, onSize }: {
   src?: string; alt: string; fallback: React.ReactNode; lazy?: boolean;
+  onSize?: (width: number, height: number) => void;
 }) {
   const [failedSrc, setFailedSrc] = useState<string>();
   if (!src || src === failedSrc) return fallback;
-  return <img src={src} alt={alt} loading={lazy ? "lazy" : undefined} onError={() => setFailedSrc(src)} />;
+  return <img src={src} alt={alt} loading={lazy ? "lazy" : undefined}
+    onLoad={({currentTarget}) => onSize?.(currentTarget.naturalWidth, currentTarget.naturalHeight)} onError={() => setFailedSrc(src)} />;
 }
 
 export function PublicationCoverName({ name, assetId, children }: {
@@ -56,7 +58,9 @@ export function PublicationCoverName({ name, assetId, children }: {
   </div>;
 }
 
-export function PublicationCoverPicker({ file, assetId, onChange, onRemove, disabled }: {
+export function PublicationCoverPicker({ file, assetId, onChange, onRemove, disabled, onSize, hint }: {
+  hint?: string;
+  onSize?: (width: number, height: number) => void;
   file: File | null; assetId?: string | null; onChange: (file: File) => void; onRemove: () => void; disabled: boolean;
 }) {
   const input = useRef<HTMLInputElement>(null);
@@ -83,11 +87,12 @@ export function PublicationCoverPicker({ file, assetId, onChange, onRemove, disa
       }} />
     <button ref={coverButton} type="button" className="publication-cover-preview" aria-label={uploadLabel} title={uploadLabel}
       disabled={disabled} onClick={() => input.current?.click()}>
-      <CoverImage key={src} src={src} alt="静态封面预览"
+      <CoverImage key={src} src={src} alt="静态封面预览" onSize={file ? onSize : undefined}
         fallback={<span aria-hidden="true">{hasCover && src ? "预览失败" : "+"}</span>} />
     </button>
     <div className="publication-cover-actions">
       <span>静态封面</span>
+      {hint && <small>{hint}</small>}
       {file && <small>{file.name}</small>}
       {hasCover && <button type="button" aria-label="删除静态封面" disabled={disabled} onClick={() => {
         onRemove();

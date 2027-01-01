@@ -128,7 +128,13 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
     assert.ok(titles.includes("歌曲生成") && titles.indexOf("作词") === titles.indexOf("歌曲生成")+1);
     await card.getByLabel("豆包账号").selectOption(second);
     await open();
-    await dialog.getByLabel("提示词引擎",{exact:true}).selectOption(engine);
+    await expect(dialog.getByRole("textbox",{name:"提示词引擎",exact:true})).toBeVisible();
+    await dialog.getByRole("textbox",{name:"提示词引擎",exact:true}).press("Tab");
+    await expect(dialog.getByText("从提示词库选择",{exact:true})).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
+    await expect(dialog.getByLabel("已保存的引擎",{exact:true})).toBeFocused();
+    await dialog.getByLabel("已保存的引擎",{exact:true}).selectOption(engine);
     await dialog.getByLabel("模式",{exact:true}).selectOption("expert");
     await expect(dialog.getByLabel("循环次数",{exact:true})).toHaveValue("1");
     await expect(dialog.getByLabel("自定义评分",{exact:true})).toHaveValue("90");
@@ -139,7 +145,7 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
     assert.deepEqual(input,{accountId:second,mode:"expert",maxRounds:1,targetScore:90,promptTemplateId:engine,requestId:input.requestId,reviewSettings:{maxRounds:1,targetScore:90}});
     await dialog.getByRole("button",{name:"关闭"}).click();
     await open();
-    await expect(dialog.getByLabel("提示词引擎",{exact:true})).toHaveValue(engine);
+    await expect(dialog.getByLabel("已保存的引擎",{exact:true})).toHaveValue(engine);
     await expect(dialog.getByLabel("模式",{exact:true})).toHaveValue("expert");
     await expect(dialog.getByRole("button",{name:"停止作词"})).toBeEnabled();
     await page.evaluate(()=>window.completeReview(80,"保留段落结构并调整句尾"));
@@ -175,17 +181,18 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
   await t.test("读取错误可恢复，失败请求沿用请求号，已接收任务可以停止", async () => {
     await page.evaluate(()=>{window.failRead=true;window.fixtureScreen("manage")});
     await open();
-    await dialog.getByLabel("提示词引擎正文").fill("先输入再选择账号");
+    await dialog.getByLabel("提示词引擎").fill("先输入再选择账号");
     await dialog.getByLabel("自定义评分").fill("88");
     await dialog.getByLabel("豆包账号").selectOption(first);
-    await expect(dialog.getByLabel("提示词引擎正文")).toHaveValue("先输入再选择账号");
+    await expect(dialog.getByLabel("提示词引擎")).toHaveValue("先输入再选择账号");
     await expect(dialog.getByLabel("自定义评分")).toHaveValue("88");
     await expect(dialog.getByRole("button",{name:"重新读取作词记录"})).toBeVisible();
     await page.evaluate(()=>{window.failRead=false});
     await dialog.getByRole("button",{name:"重新读取作词记录"}).click();
-    await dialog.getByLabel("提示词引擎",{exact:true}).selectOption(engine);
-    await dialog.getByLabel("提示词引擎正文").fill("直接输入的灵感描述引擎");
-    await expect(dialog.getByLabel("提示词引擎",{exact:true})).toHaveValue("");
+    await dialog.getByText("从提示词库选择",{exact:true}).press("Enter");
+    await dialog.getByLabel("已保存的引擎",{exact:true}).selectOption(engine);
+    await dialog.getByLabel("提示词引擎").fill("直接输入的灵感描述引擎");
+    await expect(dialog.getByLabel("已保存的引擎",{exact:true})).toHaveValue("");
     await page.evaluate(()=>{window.rejectBefore=true});
     await dialog.getByRole("button",{name:"开始作词"}).click();
     await expect(dialog.getByRole("alert")).toContainText("提示词引擎");
@@ -197,6 +204,7 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
     await page.evaluate(()=>{window.noAccounts=true;window.noEngines=true;window.fixtureScreen("manage")});
     await open();
     await expect(dialog.getByRole("button",{name:"开始作词"})).toBeDisabled();
+    await dialog.getByText("从提示词库选择",{exact:true}).press("Enter");
     await expect(dialog.getByRole("button",{name:"配置提示词引擎"})).toBeVisible();
     await dialog.getByRole("button",{name:"添加豆包账号"}).click();
     assert.deepEqual(await page.evaluate(()=>window.destination),["platform-accounts","doubao_web"]);
@@ -261,8 +269,9 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
     const input=await page.evaluate(()=>window.calls.filter(row=>row.method==="doubaoLyrics.startReviewed").at(-1)?.input);
     assert.deepEqual(input,{accountId:second,mode:"expert",promptTemplateId:engine,requestId:input.requestId,maxRounds:4,targetScore:94,
       reviewSettings:{maxRounds:4,targetScore:94}});
+    await expect(dialog.getByText("原稿评分 · 目标 94 分")).toBeVisible();
     await page.evaluate(()=>window.configuredScore(80,"调整主歌和副歌的落点"));
-    await expect(dialog.getByText("第 2 / 4 轮评分 · 目标 94 分 · 上轮 80 分")).toBeVisible();
+    await expect(dialog.getByText("第 1 / 4 次优化后评分 · 目标 94 分 · 上轮 80 分")).toBeVisible();
     await dialog.getByRole("button",{name:"关闭"}).click();
     await open();
     await expect(rounds).toHaveValue("4");
@@ -285,6 +294,12 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
     const configure=()=>edit.getByRole("button",{name:"配置豆包网页版"}).press("Enter");
     await configure();
     await expect(rounds).toHaveValue("1");
+    await expect(config.getByRole("textbox",{name:"自定义评分",exact:true})).toBeVisible();
+    await expect(config.getByRole("textbox",{name:"循环次数",exact:true})).toBeVisible();
+    await rounds.fill("0"); await expect(save).toBeDisabled();
+    await rounds.fill("10"); await target.fill("0"); await expect(save).toBeEnabled();
+    await rounds.fill("11"); await expect(save).toBeDisabled();
+    await rounds.fill("1"); await target.fill("100"); await expect(save).toBeEnabled();
     await target.fill("101"); await expect(save).toBeDisabled();
     await rounds.fill("5"); await target.fill("96");
     await save.click();
@@ -337,6 +352,7 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
     }
     await page.getByRole("navigation").getByRole("button",{name:"平台管理",exact:true}).click();
     await open();
+    await dialog.getByText("从提示词库选择",{exact:true}).press("Enter");
     await dialog.getByRole("button",{name:"配置提示词引擎"}).press("Enter");
     await expect(page.getByRole("tab",{name:"提示词管理",exact:true})).toHaveAttribute("aria-selected","true");
     await expect(page.getByRole("tabpanel",{name:"提示词管理",exact:true})).toBeVisible();

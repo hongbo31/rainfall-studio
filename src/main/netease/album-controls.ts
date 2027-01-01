@@ -128,19 +128,28 @@ export class AlbumControls {
       await this.click(item.locator("..").locator(".ant-select-selection__choice__remove, .ant-select-selection-item-remove"), reason);
       await this.wait(async () => !(await read()).includes(entry), reason);
     }
+    const dropdown = this.page.locator(".ant-select-dropdown:visible:not(.ant-select-dropdown-hidden), [role=listbox]:visible:not(.ant-select-dropdown *)");
     for (const value of values) {
-      if ((await read()).some(name => choice(value).test(name))) continue;
-      if (await combo.getAttribute("aria-expanded") !== "true") await this.click(combo, reason);
-      const dropdown = this.page.locator(".ant-select-dropdown:visible:not(.ant-select-dropdown-hidden), [role=listbox]:visible:not(.ant-select-dropdown *)");
-      const options = visible(dropdown.locator('[role=option], .ant-select-dropdown-menu-item, .panel-item > p:first-child'))
-        .filter({ hasText: choice(value) });
-      await this.click(options, reason + " 请在官网核对「" + value + "」。");
-      await this.wait(async () => (await read()).some(name => choice(value).test(name)), reason, 5000);
-      if (await dropdown.count()) {
-        this.guard();
-        await combo.press("Escape", { timeout: 2000 });
+      const contains = async () => (await read()).some(name => choice(value).test(name));
+      if (await contains()) continue;
+      // An asynchronous form refresh can discard a choice while closing the dropdown.
+      // Re-read first: clicking an already selected multi-select option would remove it.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (await combo.getAttribute("aria-expanded") !== "true") await this.click(combo, reason);
+        const options = visible(dropdown.locator('[role=option], .ant-select-dropdown-menu-item, .panel-item > p:first-child'))
+          .filter({ hasText: choice(value) });
+        await this.ready(options, reason + " 请在官网核对「" + value + "」。");
+        if (!await contains()) await this.click(options, reason);
+        await this.until(contains, 5000);
+        if (await dropdown.count()) {
+          this.guard();
+          await combo.press("Escape", { timeout: 2000 });
+        }
+        await this.wait(async () => !await dropdown.count(), reason, 5000);
+        if (await contains()) break;
+        if (attempt) throw Error(reason + " 官网未保留「" + value + "」。");
+        await this.idle(row);
       }
-      await this.wait(async () => !await dropdown.count(), reason, 5000);
     }
     await this.wait(matches, reason);
   }

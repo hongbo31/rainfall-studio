@@ -83,11 +83,20 @@ const html = `
       messages.append(messages.querySelector('[data-message-id=assistant-1]'));
       return;
     }
+    if (scenario === 'reorder-anonymous') {
+      messages.append(messages.querySelector('[data-testid=receive_message]'));
+      return;
+    }
     const answer=row('receive_message','assistant-'+n);
     const think=document.createElement('div'); think.dataset.testid='message_thinking'; think.textContent='推理内容'; answer.append(think);
     const body=document.createElement('div'); body.dataset.testid='message_text_content'; answer.append(body);
     const pre=document.createElement('pre'), code=document.createElement('code'); pre.append(code); body.append(pre);
     code.textContent='{"lyrics":"半句';
+    if (scenario === 'mixed-style') {
+      body.insertAdjacentHTML('afterbegin','<p>【风格描述】</p><p>低速弦乐</p><p>【歌词】</p>');
+      code.textContent='正文标记';
+      answer.dataset.streaming='false'; think.remove(); return;
+    }
     if (scenario === 'silent-partial') {
       const bar=document.createElement('div'); bar.hidden=true; bar.dataset.testid='message_action_bar';
       answer.append(bar); return;
@@ -169,6 +178,66 @@ test("a delayed desktop promotion can redraw before closing and does not block a
   assert.deepEqual(await page.evaluate(() => [promotionsClosed, newConversations, sent.length]), [1, 1, 1]);
 });
 
+test("virtualized union rows can evict older answers while the current reply is arriving", async t => {
+  const page = await withPage(t, `
+    scenario = 'anonymous';
+    const append = row;
+    row = (role, id) => {
+      const el = append(role, id);
+      const wrap = document.createElement('div');
+      wrap.dataset.testid = 'union_message';
+      wrap.dataset.targetId = 'same-chat';
+      el.dataset.readingRowId = id;
+      el.replaceWith(wrap);
+      wrap.append(el);
+      while (messages.children.length > 4) messages.firstElementChild.remove();
+      return el;
+    };
+  `);
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, timing);
+  for (let index = 1; index <= 7; index++) {
+    const reply = await chat.send(index % 2 ? "优化" : "评分");
+    assert.equal(JSON.parse(reply).turn, String(index));
+  }
+  assert.equal(await page.evaluate(() => sent.length), 7);
+});
+
+test("rendered Markdown headings still require the complete current prompt", async t => {
+  const page = await withPage(t, "const submit = sendPrompt; sendPrompt = () => { submit(); messages.querySelector('[data-testid=send_message]').textContent = editor.value.slice(4); };");
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, timing);
+  assert.equal(JSON.parse(await chat.send("### 命名规则\n风格描述：低速")).turn, "1");
+  assert.equal(await page.evaluate(() => sent.length), 1);
+});
+
+test("a send button replaced on hover submits exactly once", async t => {
+  const page = await withPage(t, "sendButton.addEventListener('mouseenter', () => sendButton.replaceWith(sendButton.cloneNode(true)), {once:true});");
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, { ...timing, controlMs: 2200 });
+  await chat.send("重绘测试");
+  assert.equal(await page.evaluate(() => sent.length), 1);
+});
+
+test("the chat input test id can wrap a ProseMirror editor", async t => {
+  const page = await withPage(t, `
+    const wrap = document.createElement('div');
+    wrap.dataset.testid = 'chat_input_input';
+    const editable = document.createElement('div');
+    editable.contentEditable = 'true';
+    editable.className = 'tiptap ProseMirror';
+    editable.style.whiteSpace = 'pre-wrap';
+    wrap.append(editable);
+    editor.replaceWith(wrap);
+    window.editor = editable;
+    editable.addEventListener('input', () => {
+      if (!editable.textContent.includes('第二行')) return;
+      editable.innerHTML = '<p>第一行</p><p><br class="ProseMirror-trailingBreak"></p><p>第二行</p>';
+    });
+    Object.defineProperty(editable, 'value', { get: () => [...editable.children].map(p => p.textContent).join(String.fromCharCode(10)) });
+  `);
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, timing);
+  await chat.send("第一行\n\n第二行");
+  assert.deepEqual(await page.evaluate(() => sent.map(entry => entry.prompt)), ["第一行\n\n第二行"]);
+});
+
 test("an option click without actual mode change sends nothing", async t => {
   const page = await withPage(t, "scenario='wrong-mode'; document.querySelector('#messages').textContent='专家';");
   const chat = await prepareDoubaoChat(page, "expert", new AbortController().signal, timing);
@@ -184,6 +253,47 @@ test("a truncated engine or exclusion list is detected before submission", async
   assert.equal(await page.evaluate(() => sent.length), 0);
 });
 
+test("a hidden duplicate and a renamed sidebar entry still open exactly one new chat", async t => {
+  for (const setup of [
+    "button.removeAttribute('data-testid'); button.outerHTML='<div data-testid=create_conversation_button>' + button.outerHTML + '</div>';",
+    "button.before(button.cloneNode(true)); button.previousElementSibling.hidden=true;",
+    "button.removeAttribute('data-testid'); button.textContent='开启新对话';",
+  ]) {
+    const page = await withPage(t, "const button=document.querySelector('[data-testid=create_conversation_button]');" + setup +
+      "row('receive_message','old').textContent='旧回复';");
+    const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, timing);
+    assert.equal(JSON.parse(await chat.send("入口测试")).turn, "1");
+    assert.deepEqual(await page.evaluate(() => [newConversations, sent.length]), [1, 1]);
+  }
+});
+
+test("a fresh landing page without a usable sidebar entry must be settled and checked again before sending", async t => {
+  const page = await withPage(t, "document.querySelector('aside').hidden=true;");
+  await page.context().addCookies([{ name: "sessionid", value: "fixture", url: doubaoOrigin }]);
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, { ...timing, controlMs: 1200 });
+  assert.equal(JSON.parse(await chat.send("空白页测试")).turn, "1");
+  assert.deepEqual(await page.evaluate(() => [newConversations, sent.length]), [0, 1]);
+});
+
+test("a blocked new-chat control can only fall back to a verified, blank landing page", async t => {
+  const page = await withPage(t, "document.querySelector('[data-testid=create_conversation_button]').style.pointerEvents='none';");
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, { ...timing, controlMs: 950 });
+  assert.equal(JSON.parse(await chat.send("入口不可点击")).turn, "1");
+  assert.deepEqual(await page.evaluate(() => [newConversations, sent.length]), [0, 1]);
+});
+
+test("an unavailable new-chat control never dispatches into a saved conversation or an unready page", async t => {
+  for (const [setup, reason] of [
+    ["row('send_message','old').textContent='旧消息';", /DOUBAO_NEW_CHAT_NOT_EMPTY/],
+    ["history.replaceState(null, '', '/chat/old');", /DOUBAO_NEW_CHAT_FAILED/],
+    ["document.querySelector('[data-testid=flow_chat_guidance_page]').remove();", /DOUBAO_NEW_CHAT_FAILED/],
+  ]) {
+    const page = await withPage(t, "document.querySelector('[data-testid=create_conversation_button]').remove();" + setup);
+    await assert.rejects(prepareDoubaoChat(page, "fast", new AbortController().signal, timing), reason);
+    assert.deepEqual(await page.evaluate(() => [sent.length, editor.value]), [0, ""]);
+  }
+});
+
 test("new work waits for hidden history to detach, even with the new-chat guidance already visible", async t => {
   const page = await withPage(t, "const old=row('send_message','old'); old.hidden=true; old.textContent='旧主题';");
   const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, timing);
@@ -195,13 +305,13 @@ test("new work waits for hidden history to detach, even with the new-chat guidan
 
 test("a new chat that retains history or reloads it before sending receives no prompt", async t => {
   const retained = await withPage(t, "scenario='old-conversation-retained'; row('receive_message','old').textContent='旧结果';");
-  await assert.rejects(prepareDoubaoChat(retained, "fast", new AbortController().signal, timing), /DOUBAO_REPLY_INTERRUPTED/);
+  await assert.rejects(prepareDoubaoChat(retained, "fast", new AbortController().signal, timing), /DOUBAO_NEW_CHAT_NOT_EMPTY/);
   assert.equal(await retained.evaluate(() => sent.length), 0);
 
   const lateHistory = await withPage(t);
   const chat = await prepareDoubaoChat(lateHistory, "fast", new AbortController().signal, timing);
   await lateHistory.evaluate(() => row("send_message", "old").textContent = "旧主题");
-  await assert.rejects(chat.send("新主题"), /DOUBAO_REPLY_INTERRUPTED/);
+  await assert.rejects(chat.send("新主题"), /DOUBAO_NEW_CHAT_NOT_EMPTY/);
   assert.deepEqual(await lateHistory.evaluate(() => [sent.length, editor.value]), [0, ""]);
 });
 
@@ -232,6 +342,25 @@ test("hidden matching prompts, including rows with no stable identity, cannot es
     await assert.rejects(chat.send("相同的\n提示词"), /DOUBAO_REPLY_TIMEOUT/);
     assert.equal(await page.evaluate(() => messages.children.length), 2);
   }
+});
+
+test("mixed Markdown keeps the style and labels outside a single code block", async t => {
+  const page = await withPage(t, "scenario='mixed-style';");
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, timing);
+  const answer = await chat.send("混排测试");
+  assert.deepEqual(answer.split(/\s+/u).filter(Boolean), ["【风格描述】", "低速弦乐", "【歌词】", "正文标记"]);
+});
+
+test("an anonymous preceding answer moved after the new echo cannot become the latest reply", async t => {
+  const page = await withPage(t, "scenario='anonymous';");
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, { ...timing, replyMs: 800 });
+  assert.equal(JSON.parse(await chat.send("上一轮")).turn, "1");
+  await page.evaluate(() => {
+    scenario = "reorder-anonymous";
+    messages.lastElementChild.dataset.streaming = "false";
+  });
+  await assert.rejects(chat.send("本轮"), /DOUBAO_REPLY_TIMEOUT/);
+  assert.deepEqual(await page.evaluate(() => sent.map(item => item.prompt)), ["上一轮", "本轮"]);
 });
 
 test("a known old answer placed after a fresh user echo cannot become the response", async t => {

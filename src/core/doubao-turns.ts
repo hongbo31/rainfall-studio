@@ -12,14 +12,21 @@ function objectReply(raw: string): Record<string, unknown> | undefined {
   } catch { /* The web chat also returns headings and plain text. */ }
 }
 
+function emptyLyrics(value: unknown) {
+  return typeof value === "string" && /^(?:无|无歌词|不需要歌词|不适用|N\/A)$/iu.test(value.trim());
+}
+
 export function readDoubaoGeneration(raw: string, kind: Parameters<typeof readLyricGeneration>[1],
   count: Parameters<typeof readLyricGeneration>[2], template: string) {
   const object = objectReply(raw);
+  const automatic = !kind || kind === "auto";
+  const styleOnly = kind === "instrumental" || kind === "inspiration";
   if (object) {
     const style = object.style ?? object.styleDescription ?? object.style_description ?? object["风格描述"] ?? object["风格描述词"];
-    const category = kind ?? object.kind;
-    const lyrics = category === "inspiration" || category === "instrumental" ? undefined : object.lyrics ?? object["歌词"];
-    return readLyricGeneration(JSON.stringify({ ...object, style, lyrics }), kind, count);
+    const source = object.lyrics ?? object["歌词"];
+    const noLyrics = styleOnly || (automatic && (object.kind === "inspiration" || object.kind === "instrumental"));
+    const lyrics = noLyrics || emptyLyrics(source) ? undefined : source;
+    return readLyricGeneration(JSON.stringify({ ...object, style, lyrics, 歌词: undefined }), kind, count);
   }
   const body = unwrap(raw).trim();
   if (/^[{\[]\s*"/u.test(body)) return null;
@@ -31,10 +38,9 @@ export function readDoubaoGeneration(raw: string, kind: Parameters<typeof readLy
     if (key in fields) return null;
     fields[key] = body.slice(match.index + match[0].length, markers[i + 1]?.index).trim();
   }
-  const styleOnly = kind === "instrumental" || kind === "inspiration" ||
-    (!kind && /(?:只|仅)(?:要|需|需要)?(?:返回|生成|输出|提供)?(?:音乐)?风格描述/u.test(template));
-  if (!markers.length && styleOnly && !body.startsWith("{")) fields.style = body;
-  if (kind === "instrumental" || kind === "inspiration") delete fields.lyrics;
+  const plainStyle = automatic && /(?:只|仅)(?:要|需|需要)?(?:返回|生成|输出|提供)?(?:音乐)?风格描述/u.test(template);
+  if (!markers.length && (styleOnly || plainStyle) && !body.startsWith("{")) fields.style = body;
+  if (styleOnly || emptyLyrics(fields.lyrics)) delete fields.lyrics;
   return readLyricGeneration(JSON.stringify(fields), kind, count);
 }
 
@@ -47,7 +53,7 @@ export function doubaoScorePrompt(draft: Draft) {
   return [
     "你是资深专业作词人，依据给定风格描述与待评歌词，逐条辨析歌词短板、和风格不匹配的问题，给出综合评分。严格使用固定模板输出，不额外增加解释、歌词修改稿、多余文字。",
     "【需要优化内容】\n逐条列出简洁客观的问题，若无则写无。\n[评分]：0～100 的整数",
-    "以本轮所附最新歌词为基准，逐项评估意境契合度、韵律流畅度、和风格描述匹配度、记忆点、用词质量、赛道禁词合规性、段落逻辑。",
+    "以本轮所附最新歌词为基准，未优化时使用引擎原稿，已优化时只评估最新版本。逐项评估意境契合度、韵律流畅度、和风格描述匹配度、记忆点、用词质量、赛道禁词合规性、段落逻辑。",
     "保持语种和原歌词一致，不改动歌词本身，只做问题诊断打分。",
     material(draft),
   ].join("\n\n");
@@ -55,13 +61,13 @@ export function doubaoScorePrompt(draft: Draft) {
 
 export function readDoubaoScore(raw: string) {
   const object = objectReply(raw);
-  const text = unwrap(raw).trim().replace(/\*\*/gu, "").replace(/\n\s*\[(\d{1,3})\]$/u, "\n[评分]：$1");
+  const text = unwrap(raw).trim().replace(/\*\*/gu, "").replace(/\n\s*\[(\d{1,3})\s*分?\]$/u, "\n[评分]：$1");
   const parts = object ? null : /^(?:#{1,4}\s*)?(?:【需要优化的?内容】|\[需要优化的?内容\]|需要优化的?内容)\s*[:：]?\s*([\s\S]+?)\s*(?:#{1,4}\s*)?(?:【评分】|\[评分\]|评分|综合评分)\s*[:：]?\s*([\s\S]+)$/u.exec(text);
   const analysis = object ? object.analysis ?? object["需要优化内容"] ?? object["需要优化的内容"] : parts?.[1];
   const scoreText = object ? object.score ?? object["评分"] : parts?.[2];
   if (typeof analysis !== "string" || !analysis.trim() || analysis.length > 5000 ||
     (typeof scoreText !== "number" && typeof scoreText !== "string")) return null;
-  const match = /^(?:\[(\d{1,3})\]|(\d{1,3}))\s*(?:分|\/\s*100)?$/u.exec(String(scoreText).trim());
+  const match = /^(?:\[(\d{1,3})\s*分?\]|(\d{1,3}))\s*(?:分|\/\s*100)?[。.]?$/u.exec(String(scoreText).trim());
   if (!match) return null;
   const score = Number(match[1] ?? match[2]);
   return score <= 100 ? { score, analysis: analysis.trim() } : null;
@@ -95,7 +101,7 @@ export function doubaoNamePrompt(draft: Draft, excludedTitles: string[], retaine
     "依据风格描述判定歌曲赛道，识别歌词主语种，歌名使用对应语种创作。中文歌词用中文歌名，英文歌词用英文歌名，其他语种使用对应语种；无歌词时仅根据风格描述和引擎语言命名。",
     "赛道判定优先匹配：国风 / 广场舞 / 睡眠纯音乐 / 治愈动漫 / 日系动漫纯音乐。对标该赛道爆款流行歌名用词习惯，从风格描述提取适配的凝练修饰词作为后缀标签，结合最终稿意境生成两组不同歌名。",
     "歌名主体抓记忆点，贴合歌词主旨，不堆砌；广场舞类禁止出现舞曲、跳舞等品类词。后缀标签简短精准，和歌名保持同一语种，只允许文字、数字，禁止空格、标点、特殊符号。",
-    "只按此格式输出：歌名1｜标签，歌名2｜标签。",
+    "输出格式：歌名1｜标签，歌名2｜标签。只返回两组结果，不写序号、说明或结尾标点。",
     "需要排除的歌名：" + JSON.stringify(excludedTitles),
     ...(Object.keys(retained).length ? ["保留已有名称，仅补齐缺失位置：" + JSON.stringify(retained)] : []),
     material(draft),
@@ -105,7 +111,8 @@ export function doubaoNamePrompt(draft: Draft, excludedTitles: string[], retaine
 export function readDoubaoNames(raw: string) {
   const object = objectReply(raw);
   const text = unwrap(raw).trim().replace(/\*\*/gu, "");
-  const pair = object ? [object.title ?? object["歌名1"], object.alternateTitle ?? object["歌名2"]] : text.split(/[，,\n]+/u);
+  const pair = object ? [object.title ?? object["歌名1"], object.alternateTitle ?? object["歌名2"]]
+    : text.replace(/[。.]$/u, "").split(/[，,\n]+/u).map(name => name.trim()).filter(Boolean);
   if (pair.length !== 2) return {};
   const names: ReturnType<typeof readLyricNames> = {};
   for (const [index, field] of (["title", "alternateTitle"] as const).entries()) {
