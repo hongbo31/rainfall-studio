@@ -49,6 +49,12 @@ const fixture = `
       result:{title:"石桥",alternateTitle:"青瓦",style:"江南民谣",lyrics:"[Verse 1 | 弱]\\n原词‿~",blueprints:["蓝本甲"]} });
     window.latestId = run.requestId;
   };
+  window.capped = () => {
+    const run = jobs.get(window.latestId);
+    const reviews = [76,83,88,86].map((score,i)=>({round:i+1,score,analysis:"记录"+i,lyrics:"[Verse] 稿"+i}));
+    Object.assign(run,{round:4,score:88,selectedRound:3,reviews,targetMet:false,
+      reviewSettings:{maxRounds:3,targetScore:90},result:{...run.result,lyrics:reviews[2].lyrics}});
+  };
   window.historical = () => {
     const old={...jobs.get(window.latestId),reviewSettings:undefined,requestId:id(8),round:1,score:76,
       reviews:[{round:1,score:76,analysis:"旧版单轮反馈"}]};
@@ -282,6 +288,13 @@ test("豆包网页版的账号、执行结果与计划字段", async t => {
     await dialog.getByText("歌词评分记录（2 轮）").press("Enter");
     await expect(dialog.getByText("第 1 轮 · 80 分")).toBeVisible();
     await expect(dialog.getByText("段落转换自然")).toBeVisible();
+    await dialog.getByRole("button",{name:"关闭"}).click();
+    await page.evaluate(()=>window.capped());
+    await open();
+    await expect(dialog.getByText("未达标，已采用第 3 轮最高分稿（88 分） · 目标 90 分")).toBeVisible();
+    await expect(dialog.getByRole("textbox",{name:"歌词",exact:true})).toHaveValue("[Verse] 稿2");
+    await dialog.getByText("歌词评分记录（4 轮）").press("Enter");
+    await expect(dialog.getByText("第 4 轮 · 86 分")).toBeVisible();
     await dialog.getByRole("button",{name:"关闭"}).click();
   });
   await t.test("计划的自定义评审可保存、回显、修改及还原为一轮", async () => {

@@ -319,6 +319,10 @@ export async function dismissPuleStartupPopups(page: Page, guard: () => void | P
         const [element] = elements;
         if (elements.length !== 1 || !element) return;
         const rect = element.getBoundingClientRect();
+        // The activity strip stays mounted below the editor after an invitation closes.
+        // It is not a blocking layer until its close control enters the viewport.
+        if (element.closest('section[aria-label="创作指南与活动"]') &&
+            (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight)) return;
         const stack = document.elementsFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
         const hitOrder = stack.findIndex(node => node === element || element.contains(node));
         const style = getComputedStyle(element);

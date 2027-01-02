@@ -55,6 +55,10 @@ export default function NeteaseInternalPublisher({ accountId, onBusy }: { accoun
   const active = running || waiting;
   const locked = !!pending || !!query.error || !status;
   const failure = status?.lastFailure;
+  const trackFailure = status?.state === "failed" &&
+    /^网易云：第(\d{1,2})首(歌词等待歌曲上传|歌曲文件传输出错|歌曲上传|歌曲等待音频|(?:滚动)?歌词)/u.exec(status.message);
+  const failedTitle = trackFailure && status.titles?.[Number(trackFailure[1]) - 1];
+  const uploadFailure = trackFailure && /上传|等待音频|文件传输出错/u.test(trackFailure[2]);
   const failedArtist = artists.find(row => row.id === failure?.artistId && neteaseTemplateSchema.safeParse(row.defaults?.neteaseAlbum).success);
   const needsReview = !!preview?.reviewTitles?.length;
   useEffect(() => { onBusy(running || pending === "start"); }, [onBusy, running, pending]);
@@ -109,6 +113,7 @@ export default function NeteaseInternalPublisher({ accountId, onBusy }: { accoun
       {!!status.removedFiles && <p>已清理 {status.removedFiles} 个上传文件</p>}
       {!!status.cleanupSkipped && <p role="alert">{status.cleanupSkipped} 个文件已变更或正在占用，未删除，请核对本地目录。</p>}
       <p role={status.state === "failed" ? "alert" : "status"}>{status.message}</p>
+      {failedTitle && <p>请核对《{failedTitle}》{uploadFailure ? "的官网上传状态。" : "的同名 TXT 和官网歌词框。"}</p>}
       <SongList titles={status.titles} />
       {waiting && <>
         <p>请保留官网窗口，收到提交成功回执后再关闭。{status.deadline && <>等待至 {date(status.deadline)}。</>}</p>
@@ -125,10 +130,10 @@ export default function NeteaseInternalPublisher({ accountId, onBusy }: { accoun
           <button type="submit" disabled={!!pending}>回填验证码</button>
         </form> : <p className="muted">本人在官网输入验证码，最长等待 24 小时。</p>}
       </>}
-      {active && <div className="button-row">
+      {(active || failedTitle) && <div className="button-row">
         <button type="button" disabled={!!pending} onClick={() => void perform("show")}>查看官网窗口</button>
         {waiting && <button type="button" disabled={!!pending} onClick={() => void perform("check")}>核对提交结果</button>}
-        <button type="button" disabled={!!pending} onClick={() => void perform("stop")}>停止本次</button>
+        {active && <button type="button" disabled={!!pending} onClick={() => void perform("stop")}>停止本次</button>}
       </div>}
     </section>}
     {query.loading && !status && <p role="status">正在读取发布进度…</p>}
@@ -139,6 +144,7 @@ export default function NeteaseInternalPublisher({ accountId, onBusy }: { accoun
         {status?.state !== "failed" && <p>{failure.message}</p>}
         <p>{failedArtist?.name ?? "模板已失效，请重新选择"} · 每批 {failure.batchLimit} 首</p>
         <small>{failure.directory}</small>
+        {failure.message.includes("歌词") && <p>重新开始前，请先核对官网草稿、待提交和已提交记录。回填配置只恢复本地参数。</p>}
         <button type="button" disabled={locked} onClick={restoreFailure}>回填上次失败配置</button>
       </section>}
       <label>风格模板<select value={artist?.id ?? ""} disabled={!artists.length || !!pending}

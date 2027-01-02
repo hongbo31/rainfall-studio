@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { lyricBody, sungText } from "./album-lyrics";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { publicationDirectoryPart } from "../../core/download-filenames";
@@ -81,7 +82,13 @@ async function scanFolder(directory: string, instrumental: boolean, expected: Ma
         throw Error("NETEASE_ALBUM_CHANGED");
       const content = decodeLyrics(bytes);
       if (instrumental) track.description = content;
-      else track.lyrics = content;
+      else {
+        const sung = sungText(content);
+        if (!lyricBody(sung)) throw Error("NETEASE_ALBUM_LYRICS");
+        // The Quill placeholder specifies a limit but this editor has no native maxLength.
+        if (Array.from(sung).length > 1000) throw Error("NETEASE_ALBUM_LYRICS_LIMIT");
+        track.lyrics = content;
+      }
       track.companion = { file:lyricFile, stamp:identity };
     }
     if (expected) {

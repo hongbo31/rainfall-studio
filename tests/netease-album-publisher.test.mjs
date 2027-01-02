@@ -27,6 +27,7 @@ const result = await build({
         page.credits=credits;
         await page.prepare(template,tracks,cover);
         await beforeUpload();
+        if (page.lyricFailure) throw Error("网易云：第2首歌词两次补填后仍不一致，请核对当前页，勿重复上传。");
       };
       export const neteaseSubmitted = async page => page.submitted;
       export const neteaseCodeReady = async page => page.ready;
@@ -120,6 +121,13 @@ test("拒绝跨目录或未预检的上传，提取同名 TXT 歌词，变更后
   scope.template.language = "国语";
   await assert.rejects(run("preview",{directory:path.join(directory,"missing")}),/NETEASE_ALBUM_DIRECTORY/u);
   await assert.rejects(run("preview"),/NETEASE_ALBUM_TXT/u);
+  await fs.writeFile(path.join(directory,"1.txt"),"【歌词】\n[00:00.10]\n\u200b");
+  await assert.rejects(run("preview"),/NETEASE_ALBUM_LYRICS/u);
+  await fs.writeFile(path.join(directory,"1.txt"),"【歌词】\n" + "测".repeat(1001));
+  await assert.rejects(run("preview"),/NETEASE_ALBUM_LYRICS_LIMIT/u);
+  await fs.writeFile(path.join(directory,"1.txt"),"【歌词】\n" + "测".repeat(1000));
+  await run("preview");
+  assert.equal(pages.length,0);
   await fs.writeFile(path.join(directory,"1.txt"),"\uFEFF【歌词】\r\n测试行\r\n【风格描述】\n字段");
   await assert.rejects(run("start",{allowGenerateCover:false}),/NETEASE_ALBUM_CHANGED/u);
   await run("preview");
@@ -333,4 +341,21 @@ test("录制稿只提取正文，保留普通文本括号及带时间的歌词�
   await wait("waiting");
   assert.equal(pages[0].tracks[0].lyrics,"测试行（保留）\n[00:03.000]第二行");
   assert.equal(await fs.readFile(companion,"utf8"),original);
+});
+
+test("网易歌词回读失败保留本地文件、待核记录及原错误，禁止自动重投", async t => {
+  const { run, wait, directory, ports, pages, ledger } = await fixture(t, 2);
+  const init = ports.preparePage;
+  ports.preparePage = async () => Object.assign(await init(), { lyricFailure:true });
+  await run("preview");
+  await run("start", { allowGenerateCover:false });
+  const failure = await wait("failed");
+  assert.match(failure.message, /第2首歌词/u);
+  assert.equal(failure.completed, 0);
+  assert.deepEqual(failure.titles, ["1", "2"]);
+  assert.deepEqual((await run("preview")).reviewTitles, ["1","2"]);
+  await assert.rejects(run("start", { allowGenerateCover:false }), /NETEASE_ALBUM_REVIEW/u);
+  assert.equal(pages.length, 1);
+  assert.equal((await fs.readdir(directory)).length, 2);
+  assert.deepEqual(await fs.readdir(ledger), ["progress.json"]);
 });

@@ -4,7 +4,7 @@ import type { NeteaseCredits, NeteaseTemplate } from "../../shared/netease-album
 import { navigatePlatformPage } from "../browser-navigation";
 import { AlbumControls, neteaseSongUpload, normalize, officialStudio, visible } from "./album-controls";
 import { selectedAlbum, selectNeteaseAlbum } from "./album-selection";
-import { polishNeteaseNote, uploadNeteaseSongs, type NeteaseTrack } from "./album-songs";
+import { polishNeteaseNote, uploadNeteaseSongs, verifyNeteaseSongs, type NeteaseTrack } from "./album-songs";
 
 const submitted = /^(?:作品提交成功|歌曲提交成功|作品已提交成功)$/u;
 const authorizationTitle = /^(?:版权授权类型|授权协议)$/u;
@@ -118,7 +118,7 @@ async function selectAuthorization(ui: AlbumControls, template: NeteaseTemplate,
 
 export async function prepareNeteaseAlbum(page: Page, template: NeteaseTemplate, tracks: NeteaseTrack[],
   cover: () => Promise<string>, progress: (message: string) => void, guard: () => void,
-  beforeUpload?: () => Promise<void>, credits?: NeteaseCredits): Promise<void> {
+  beforeUpload?: () => Promise<void>, credits?: NeteaseCredits, captureIdle?: () => Promise<void>): Promise<void> {
   pendingReceipts.delete(page);
   const names = new Set(tracks.map(track => normalize(track.title)));
   if (!tracks.length || tracks.length > 50 || names.has("") || names.size !== tracks.length)
@@ -150,16 +150,18 @@ export async function prepareNeteaseAlbum(page: Page, template: NeteaseTemplate,
     progress("核对普通专辑");
     await selectNeteaseAlbum(ui, template, cover);
     progress("上传歌曲并等待官网处理");
-    await uploadNeteaseSongs(ui, template, tracks, progress, async () => {
+    const repair = await uploadNeteaseSongs(ui, template, tracks, progress, async () => {
       await checkMusician();
       await beforeUpload?.();
       await checkMusician();
-    }, credits);
+    }, credits, checkMusician, captureIdle);
     await polishNeteaseNote(ui, template, tracks, progress);
     await ui.idle();
+    await verifyNeteaseSongs(ui, template, tracks, progress, repair);
     if (!await selectedAlbum(ui, template.album)) throw Error("上传过程中专辑已变化，请在官网核对。");
     await checkMusician();
-    await ui.click(visible(ui.main.getByText("下一步", { exact: true })), "歌曲信息尚未就绪，请核对官网必填项。");
+    const next = visible(ui.main.getByRole("button", { name: "下一步", exact: true }));
+    await ui.click(next, "歌曲信息尚未就绪，请核对官网必填项。");
     progress("核对收益设置和本批歌曲");
     await reviewEarnings(ui, tracks);
     progress("核对版权授权类型，等待本人阅读并确认官网协议");

@@ -39,6 +39,7 @@ export const albumErrors: Record<string,string> = {
   NETEASE_ALBUM_DUPLICATE: "有重复的同名歌曲或歌词，请保留唯一版本后重新预检。",
   NETEASE_ALBUM_TXT: "有歌曲缺少同名 TXT 歌词，请补齐后重新预检。",
   NETEASE_ALBUM_LYRICS: "歌词为空或编码不可读，请检查同名 TXT 并用 UTF-8 保存。",
+  NETEASE_ALBUM_LYRICS_LIMIT: "有歌曲的歌词正文超过 1000 字，请核对同名 TXT 后重新预检。",
   NETEASE_ALBUM_FILE: "请检查文件可读性、链接和大小。音频需小于 200 MB，歌词需小于 1 MB。",
   NETEASE_ALBUM_CHANGED: "模板或歌曲文件已变化，请重新预检。",
   NETEASE_ALBUM_REVIEW: "请在官网核对待确认歌曲，确认尚未提交后再从平台管理预检。",
@@ -318,7 +319,7 @@ export class NeteaseAlbumPublisher {
         this.guard(job);
         for (const track of batch) job.pending.add(albumFingerprint([scope.template.album,track.title]));
         checkpoint(job, "本批已进入上传步骤，请核对官网提交结果。");
-      }, scope.credits);
+      }, scope.credits, () => this.captureFailure(job, "netease-lyric-recognition", Error("NETEASE_LYRIC_IDLE")));
       this.guard(job);
       await job.checkScope();
       job.status = { ...job.status, state:"waiting", deadline:new Date(Date.now()+waitDuration).toISOString(),

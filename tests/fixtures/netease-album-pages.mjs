@@ -1,7 +1,7 @@
 // Rebuilt from the three supplied upload / revenue / authorization DOMs.
 // No official scripts, artwork, identifiers, real tracks or remote resources.
 // The album picker, lyric dialog and conditional AI tools are synthetic.
-export function renderAlbumFixture({ albums, coverFailures, polishFailures, wrongReceipt, activityCount, toolSelect, earningsSize, inlineControls, creditMode, inlineAlbum, siblingTool, dismissFirstAdd }) {
+export function renderAlbumFixture({ albums, coverFailures, polishFailures, wrongReceipt, activityCount, toolSelect, earningsSize, inlineControls, creditMode, inlineAlbum, siblingTool, dismissFirstAdd, lateSongChange, lyricIssue, transfer }) {
   const main = document.querySelector(".mcc-page-layout-content");
   const one = (css, root = document) => root.querySelector(css);
   const all = (css, root = document) => [...root.querySelectorAll(css)];
@@ -208,7 +208,8 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
     if (!trigger) return;
     trigger.setAttribute("aria-expanded","true");
     trigger.setAttribute("tabindex","0");
-    const field = trigger.closest(".ant-row").dataset.schemaformField;
+    const meta = trigger.closest(".ant-row").dataset;
+    const field = meta.schemaformField ?? meta.auditField;
     const language = field === "language";
     const picker = el("div", "ant-select-dropdown ant-select-dropdown--multiple",
       language ? '<ul class="ant-select-dropdown-menu"></ul>' : '<div class="panel--2D7lO"><div class="body"></div></div>');
@@ -268,6 +269,107 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
       wrap.append(tag);
       tags.append(wrap);
     }
+    if (transfer) {
+      audit.replacements ??= [];
+      const ops = one(".barOps--FtqEu", block);
+      ops.innerHTML = '<span class="errInfo--mock">文件传输出错</span>' +
+        '<div class="mcc-fileselector-ctn"><button type="button"><span>替换</span></button>' +
+        '<input type="file" accept="audio/mp3,audio/wav" hidden></div><button type="button">删除</button>';
+      const message = one(".errInfo--mock", ops);
+      if (transfer === "unmatched") one("input", ops).remove();
+      if (transfer === "mixed" && index === 1 || transfer === "bulk" && index <= 14) message.hidden = true;
+      let sent = 0;
+      ops.addEventListener("change", event => {
+        event.stopPropagation();
+        const selected = Array.from(event.target.files, file => file.name);
+        audit.replacements.push({title,selected});
+        if (message.textContent !== "文件传输出错" || message.hidden) audit.forbidden.push("重复替换");
+        if (transfer === "persistent") return;
+        if (transfer === "stale") {
+          ops.setAttribute("aria-busy", "true");
+          setTimeout(() => {
+            message.textContent = "上传成功";
+            ops.removeAttribute("aria-busy");
+          }, 1750);
+          return;
+        }
+        sent++;
+        message.textContent = "上传中";
+        setTimeout(() => {
+          message.textContent = sent >= (transfer === "mixed" ? 2 : index === 2 ? 3 : 1) ? "上传成功" : "文件传输出错";
+        }, 370);
+      });
+      ops.addEventListener("click", () => audit.forbidden.push("误点歌曲操作"));
+    }
+    if (lyricIssue) {
+      let input = one(".ql-editor", block);
+      if (lyricIssue === "remountAudio") {
+        const status = el("span", "", "上传成功");
+        one('[class*="barCtn--"]', block).append(status);
+        block.addEventListener("input", event => {
+          if (event.target.matches('input[placeholder*="工具名称"]')) {
+            status.textContent = "正在上传 99%";
+            setTimeout(() => {
+              status.textContent = "上传成功";
+              audit.audioRestored = true;
+            }, 1800);
+          }
+          if (event.target === input && !audit.audioRestored) audit.forbidden.push("模板切换期间输入歌词");
+        });
+      }
+      if (lyricIssue === "delayedAudio" || lyricIssue === "audioError") {
+        // The list is reversed. Both local players already show positive durations.
+        const status = el("span", "", "正在上传 32%");
+        one('[class*="barCtn--"]', block).append(status);
+        const wrapper = input.parentElement;
+        if (index === 1) {
+          status.className = "ant-spin-spinning";
+          input.remove();
+        }
+        input.addEventListener("input", () => {
+          if (status.textContent !== "上传成功") audit.forbidden.push("上传完成前已输入歌词");
+        });
+        if (lyricIssue === "audioError" && index === 2) {
+          delayed(() => { status.textContent = "上传失败"; });
+        } else {
+          window.finishAudio ??= {};
+          window.finishAudio[title] = () => {
+            status.className = "";
+            status.textContent = "上传成功";
+            if (index === 1) {
+              input.contentEditable = "false";
+              wrapper.append(input);
+              delayed(() => { input.contentEditable = "true"; });
+            }
+          };
+        }
+      }
+      if (lyricIssue === "limit") {
+        input.replaceWith(el("textarea","ql-editor",""));
+        input = one(".ql-editor", block);
+        input.maxLength = 3;
+      }
+      if (lyricIssue === "flat") {
+        input.before(el("textarea", "ql-clipboard", "编辑器辅助框"));
+        input.classList.add("ql-blank");
+        input.addEventListener("input", () => input.classList.remove("ql-blank"));
+      }
+      audit.lyricWrites = 0;
+      block.addEventListener("input", event => {
+        if (event.target.matches(".ql-editor") && event.inputType?.startsWith("insert")) audit.lyricWrites++;
+      });
+      input.addEventListener("blur", () => {
+        delayed(() => {
+          if (lyricIssue === "flat") input.textContent = input.innerText.replace(/\n/gu, "");
+          if (lyricIssue === "reset") input.replaceWith(input.cloneNode(false));
+          if (lyricIssue === "conflict") input.textContent = "其他作品的文本";
+          if (lyricIssue === "partial") input.textContent = input.innerText.slice(0,2);
+          if (lyricIssue === "editing") one('input[placeholder*="输入歌曲名"]', block).value = "其他歌曲";
+          if (lyricIssue === "editing") input.textContent = "";
+          if (lyricIssue === "persistent") input.textContent = "";
+        });
+      }, { once:lyricIssue !== "persistent" });
+    }
     const edit = one(".editLyricBtn--3WyoA", block);
     one(".ant-select-selection__choice__remove", block).onclick = event => {
       event.stopPropagation();
@@ -279,24 +381,140 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
       smart.onclick = () => edit.click();
       edit.parentElement.append(smart);
     }
-    edit.onclick = () => {
+    if (lyricIssue === "inline") {
+      edit.textContent = "智能识别滚动歌词";
+      edit.onclick = () => {
+        const editor = one(".ql-editor", block);
+        const lyrics = editor.innerText.trim().replace(/\n+/gu, "\n");
+        audit.recognized.push({ title, lyrics });
+        const status = el("p", "", "正在制作…");
+        const save = el("button", "", "保存");
+        save.type = "button";
+        edit.parentElement.append(status, save);
+        delayed(() => { status.textContent = "滚动歌词制作完成"; });
+        save.onclick = () => {
+          if (status.textContent !== "滚动歌词制作完成") audit.forbidden.push("提前保存");
+          audit.saved.push(title);
+          edit.textContent = "编辑滚动歌词";
+          status.remove();
+          save.remove();
+        };
+      };
+    } else edit.onclick = () => {
       const editor = one(".ql-editor", block);
-      const lyrics = editor.innerText.trim();
+      const lyrics = editor.innerText.trim().replace(/\n+/gu, "\n");
       const popup = modal('<h3>制作滚动歌词</h3><button>智能识别滚动歌词</button><p>准备识别</p><button disabled>保存</button>');
-      const [recognize, save] = all("button", popup);
+      let [recognize, save] = all("button", popup);
+      const idleCase = lyricIssue === "noResponse" || lyricIssue === "alwaysIdle";
+      const timeline = lyricIssue === "studioSave" || idleCase || lyricIssue === "separateTimes" || lyricIssue === "wrongLines" || lyricIssue === "untimed";
+      const items = [];
+      let complete = false;
+      if (timeline) {
+        one("h3", popup).textContent = "滚动歌词制作";
+        one("p", popup).textContent = "00:00.000 / 04:08.064";
+        const loading = el("i", "ant-spin-spinning", "加载中");
+        popup.prepend(loading);
+        setTimeout(() => loading.remove(), 650);
+        save.disabled = false;
+        if (idleCase) {
+          const close = el("button", "ant-modal-close", "×");
+          close.onclick = () => popup.remove();
+          popup.append(close);
+        }
+        if (audit.saved.length) {
+          const footer = el("div", "", "<span>保 存</span>");
+          save.replaceWith(footer);
+          save = footer;
+        }
+        const list = el("ul","lyricList--studio","");
+        if (lyricIssue === "studioSave") {
+          const footer = el("div","footer--studio",'<button>预 览</button><button class="ant-btn buttonSave--studio"><span>保 存</span></button>');
+          save.replaceWith(list, footer);
+          save = one("button.buttonSave--studio",footer);
+          save.disabled = true;
+        }
+        for (const line of lyrics.split(/\n+/u)) {
+          const item = el("div", "lyricItem--example", '<span class="time--example">-</span><span class="lyric--example"></span>');
+          one(".lyric--example", item).innerText = lyricIssue === "wrongLines" ? "其他曲目测试" : line;
+          if (idleCase) {
+            item.className = "hashed--a";
+            one(".lyric--example", item).className = "text--b";
+          }
+          if (lyricIssue === "studioSave") list.append(item);
+          else save.before(item);
+          items.push(one(".time--example", item));
+        }
+        const old = modal('<h3>滚动歌词制作</h3><p>制作完成</p><button>保存</button>');
+        old.style.display = "none";
+      }
       if (inlineControls) save.innerHTML = "<span>保 存</span>";
       recognize.onclick = () => {
         audit.recognized.push({ title, lyrics });
+        if (timeline) {
+          if (one(".ant-spin-spinning", popup)) audit.forbidden.push("加载时提前识别");
+          if (idleCase && title === audit.recognized[0].title &&
+              (lyricIssue === "alwaysIdle" || audit.recognized.length === 1)) {
+            // A transient loader can disappear without starting the job.
+            recognize.classList.add("ant-btn-loading");
+            setTimeout(() => recognize.classList.remove("ant-btn-loading"), 700);
+            return;
+          }
+          if (lyricIssue === "untimed") {
+            one("p", popup).textContent = "智能识别失败";
+            return;
+          }
+          // The recognition action remains visible. Only the left column changes, in stages.
+          if (lyricIssue === "studioSave") {
+            for (const [i,cell] of items.entries()) cell.innerHTML = '00:0' + (i+1) + '<span>.000</span>';
+            complete = true;
+            setTimeout(() => { save.disabled=false; },1200);
+            return;
+          }
+          items[0].textContent = "00:01.000";
+          setTimeout(() => {
+            items.slice(1).forEach((node, i) => { node.textContent = "00:0" + (i + 2) + ".100"; });
+            complete = true;
+          }, 900);
+          return;
+        }
         recognize.disabled = true;
+        if (lyricIssue === "failure") {
+          one("p", popup).textContent = "识别失败";
+          save.disabled = false;
+          return;
+        }
         one("p", popup).textContent = "正在制作…";
         delayed(() => { one("p", popup).textContent = "制作完成"; save.disabled = false; });
       };
       save.onclick = () => {
+        if (timeline && !complete) audit.forbidden.push("尚未完成逐行匹配时保存");
         popup.remove();
         delayed(() => {
-          edit.firstChild.textContent = "编辑滚动歌词";
-          editor.textContent = "[00:00.100]" + lyrics;
+          if (lyricIssue === "studioSave") {
+            editor.innerText = lyrics.split("\n").map((line,i)=>"[00:0"+(i+1)+".000]"+line).join("\n");
+          } else {
+            edit.firstChild.textContent = "编辑滚动歌词";
+            editor.textContent = "[00:00.100]" + lyrics;
+          }
+          if (lyricIssue === "lostAfterSave") editor.textContent = "";
           audit.saved.push(title);
+          // The last song's save can also rehydrate an earlier form with stale data.
+          if (lateSongChange && audit.saved.length === 2) {
+            const previous = all('form[data-msform-id="uploadProcessSongForm"]', page).find(form => !block.contains(form));
+            if (lateSongChange === "lyrics") one(".ql-editor", previous).textContent = editor.textContent;
+            if (lateSongChange === "fields") {
+              for (const key of ["songTag", "songVersion"]) one('input[name=' + key + ']', previous).checked = true;
+              for (const item of all(".ant-select-selection__choice", previous)) item.remove();
+              // The rebuilt form may retain only the visible captions with an optional suffix.
+              for (const row of all("[data-schemaform-field]", previous)) {
+                if (/^(?:情绪|场景)标签/u.test(row.textContent)) {
+                  row.dataset.auditField = row.dataset.schemaformField;
+                  row.removeAttribute("data-schemaform-field");
+                  row.removeAttribute("data-ne2e-name");
+                }
+              }
+            }
+          }
         });
       };
     };
@@ -331,6 +549,16 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
         };
         one("form",block).append(item);
       }
+    }
+    if (lateSongChange === "fields" && index === 2) {
+      const section = one("form", block).parentElement;
+      section.remove();
+      const details = el("button", "", "<span>详情</span>");
+      details.onclick = () => {
+        audit.expanded = title;
+        delayed(() => block.append(section));
+      };
+      one('[class*="barOps--"]', block).append(details);
     }
     return block;
   }
@@ -415,7 +643,7 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
     '<input type="file" accept="audio/mp3,audio/wav" multiple><div class="ctn--1Hxh1 mc-draggable">' +
     '<div>点击或将歌曲文件拖到此处上传</div>须为MP3/WAV格式</div></div></div></div>' +
     '<div class="promotionSetting--QXIYF"><div class="label--37Uih">宣传新歌</div><div class="content--2TbdO"></div></div>' +
-    '<input type="file" accept="image/*"><div class="footer--11F-b"><button class="ant-btn ant-btn-primary"><span>下一步</span></button></div>');
+    '<input type="file" accept="image/*"><div class="footer--11F-b"><button class="ant-btn ant-btn-primary"><span style="pointer-events:none">下一步</span></button></div>');
   one(".albuminfobar-input", page).value = "先前选中的专辑";
   one(".albuminfobar-button-grp button", page).onclick = chooseAlbum;
   if (inlineControls) {
@@ -449,7 +677,7 @@ export function renderAlbumFixture({ albums, coverFailures, polishFailures, wron
       }
     }
     audit.fields = all('form:not([data-msform-id="albumform"])', page).map(form => {
-      const tags = key => all('[data-schemaform-field=' + key + '] .ant-select-selection__choice__content', form).map(el => el.textContent);
+      const tags = key => all(':is([data-schemaform-field=' + key + '],[data-audit-field=' + key + ']) .ant-select-selection__choice__content', form).map(el => el.textContent);
       return { title: one('[data-schemaform-field=name] input', form).value,
         songType: radioValue(form, "songTag"), songVersion: radioValue(form, "songVersion"), ai: radioValue(form, "aiTag"),
         aiTool: one('select[name=aiTool]',form)?.value ?? (one('[name=aiTool]:checked',form) ? radioValue(form,"aiTool") : undefined),

@@ -304,7 +304,7 @@ test("文本 API 和豆包共享近期蓝本，并兼容旧使用记录", t => {
   assert.deepEqual(exclusions(f.core.next(f.start().requestId).prompt, duplicateReferences), ["旧曲", "新曲", "旧版并发曲", "第三首"]);
 });
 
-test("网页分轮诊断、改写、命名始终使用最近一稿，达到上限后使用最后改稿", t => {
+test("网页逐轮评审最新稿，未达标用最高分歌词命名并返回", t => {
   const f = setup(t);
   const start = f.start({ promptText: "只用这段手动引擎", maxRounds: 2, targetScore: 95 });
   function answer(phase, raw) {
@@ -317,7 +317,8 @@ test("网页分轮诊断、改写、命名始终使用最近一稿，达到上�
   assert.ok(!initial.prompt.includes("根据灵感写歌"));
   const { run: scored } = answer("review", "【需要优化内容】\n1. 首段不押韵\n[评分]：72");
   assert.equal(scored.phase, "rewrite");
-  const revision = answer("rewrite", "[主歌]\n第二稿\n\n[副歌]\n第二版副歌");
+  const bestLyrics = "[主歌]\n第二稿\n\n[副歌]\n第二版副歌";
+  const revision = answer("rewrite", bestLyrics);
   for(const fragment of ["首段不押韵", "国风，木管", "第一稿", "半角方括号", "赛道专属禁词"]) assert.ok(revision.prompt.includes(fragment));
   const latest = answer("review", "【需要优化内容】\n副歌略松\n[89]");
   assert.ok(latest.prompt.includes("第二稿") && !latest.prompt.includes("第一稿"));
@@ -328,11 +329,13 @@ test("网页分轮诊断、改写、命名始终使用最近一稿，达到上�
   const last = answer("review", "【需要优化内容】\n仍可改进\n[评分]：82");
   assert.ok(last.prompt.includes(finalLyrics));
   assert.equal(last.run.targetMet, false);
-  assert.equal(last.run.score, 82);
+  assert.equal(last.run.score, 89);
+  assert.equal(last.run.selectedRound, 2);
+  assert.deepEqual(last.run.reviews.map(x => x.score), [72, 89, 82]);
   assert.equal(last.run.reviews.at(-1).lyrics, finalLyrics);
   const named = answer("title", "晚风｜国风，山影｜木管");
-  assert.ok(named.prompt.includes(finalLyrics) && !named.prompt.includes("第二稿"));
-  assert.deepEqual(named.run.result, { title: "晚风｜国风", alternateTitle: "山影｜木管", style: "国风，木管", lyrics: finalLyrics });
+  assert.ok(named.prompt.includes(bestLyrics) && !named.prompt.includes(finalLyrics));
+  assert.deepEqual(named.run.result, { title: "晚风｜国风", alternateTitle: "山影｜木管", style: "国风，木管", lyrics: bestLyrics });
   assert.equal(f.core.next(start.requestId), null);
 });
 

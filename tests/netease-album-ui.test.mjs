@@ -309,6 +309,18 @@ test("网易云普通专辑 · 编辑与新增、双目录、失败回填、限�
   await account.selectOption({label:"隔离账号"});
   await expect(dialog.getByText(/最长等待 24 小时/)).toBeVisible();
   await expect(dialog.getByLabel("短信验证码")).toHaveCount(0);
+  await page.evaluate(() => { window.run = {...window.run, state:"failed",titles:["验收甲","验收乙"],
+    message:"网易云：第2首歌词两次补填后仍不一致。"}; });
+  await button("查看官网窗口").click();
+  await expect(dialog.getByText(/请核对《验收乙》的同名 TXT/u)).toBeVisible();
+  await page.evaluate(() => { window.run.message = "网易云：第1首歌曲上传失败，请核对官网，勿重复上传。"; });
+  await button("查看官网窗口").click();
+  await expect(dialog.getByText("请核对《验收甲》的官网上传状态。")).toBeVisible();
+  await page.evaluate(() => { window.run.message = "网易云：第2首歌曲文件传输出错，已重试3次，已暂停本批，请核对官网。"; });
+  await button("查看官网窗口").click();
+  await expect(dialog.getByText("请核对《验收乙》的官网上传状态。")).toBeVisible();
+  await expect(button("停止本次")).toHaveCount(0);
+  await expect(button("核对提交结果")).toHaveCount(0);
   await page.evaluate(() => { window.run = {...window.run, state:"failed",message:"官网页面已关闭", cleanupSkipped:2}; });
   await button("查看官网窗口").click();
   await expect(dialog.getByRole("alert").filter({hasText:"官网页面已关闭"})).toBeVisible();

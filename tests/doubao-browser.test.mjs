@@ -209,6 +209,28 @@ test("rendered Markdown headings still require the complete current prompt", asy
   assert.equal(await page.evaluate(() => sent.length), 1);
 });
 
+test("a formatted prompt preserves every numbered instruction and table value", async t => {
+  const page = await withPage(t, `
+    const submit = sendPrompt;
+    sendPrompt = () => {
+      submit();
+      const bubble = [...messages.querySelectorAll('[data-testid=send_message]')].at(-1);
+      bubble.innerHTML = '<div data-testid="message_text_content"><h2>规则</h2>' +
+        '<ol><li><strong>核对</strong>分数</li><li>核对轮数</li></ol>' +
+        '<table><tr><th>阈值</th></tr><tr><td>90</td></tr></table>' +
+        '<ol start="3"><li>结束</li></ol></div>';
+    };
+  `);
+  const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, timing);
+  const prompt = "## 规则\n1. **核对**分数\n2. 核对轮数\n\n| 阈值 |\n| --- |\n| 90 |\n\n3. 结束";
+  assert.equal(JSON.parse(await chat.send(prompt)).turn, "1");
+  assert.equal(await page.locator("ol li").first().textContent(), "核对分数");
+  for (const other of [prompt.replace("90", "91"), prompt.replace("3.", "4."), prompt + "\n额外要求"]) {
+    await assert.rejects(chat.send(other), /DOUBAO_REPLY_TIMEOUT/);
+  }
+  assert.equal(await page.evaluate(() => sent.length), 4);
+});
+
 test("a send button replaced on hover submits exactly once", async t => {
   const page = await withPage(t, "sendButton.addEventListener('mouseenter', () => sendButton.replaceWith(sendButton.cloneNode(true)), {once:true});");
   const chat = await prepareDoubaoChat(page, "fast", new AbortController().signal, { ...timing, controlMs: 2200 });

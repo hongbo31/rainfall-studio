@@ -150,9 +150,27 @@ function inspectTurn({ prompt, s, before }: { prompt: string; s: typeof selector
   const expected = normalize(prompt);
   // Markdown headings in the sent bubble lose their leading hashes. Match the entire rendered prompt.
   const rendered = normalize(prompt.replace(/^#{1,6}[ \t]+/gmu, ""));
+  // Doubao renders Markdown in sent prompts. Compare the entire document,
+  // restoring list numbers that CSS paints but textContent omits.
+  const markdownText = (value: string) => value.replace(/^[ \t]*[-*][ \t]+|-{3,}|[\s#*|\x60]/gmu, "");
+  const source = markdownText(prompt.replace(/^([ \t]*\d+)[.)][ \t]+/gmu, "$1"));
   const echoes = candidates.filter(el => {
     const body = normalize(textOfUser(el));
-    return body === expected || body === rendered;
+    if (body === expected || body === rendered) return true;
+    if (!source || !el.matches(s.user) || !rowId(el)) return false;
+    const content = el.querySelector<HTMLElement>(s.content) ?? el;
+    if (!content.querySelector("ol,ul,table,strong,h1,h2,h3,h4,h5,h6,pre")) return false;
+    if (!content.querySelector("ol")) return markdownText(content.textContent ?? "") === source;
+    const copy = content.cloneNode(true) as HTMLElement;
+    for (const list of copy.querySelectorAll("ol")) {
+      let ordinal = list.start;
+      for (const item of list.children) {
+        if (!(item instanceof HTMLLIElement)) continue;
+        if (item.hasAttribute("value")) ordinal = item.value;
+        item.prepend(String(ordinal++));
+      }
+    }
+    return markdownText(copy.textContent ?? "") === source;
   });
   const existing = find(chat, s.history);
   const snapshot: TranscriptSnapshot = {

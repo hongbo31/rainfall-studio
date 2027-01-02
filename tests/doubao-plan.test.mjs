@@ -325,8 +325,10 @@ test("the Qishui account supplies the frozen engine and its professional node re
 });
 
 for (const scenario of [
-  { label: "stops as soon as the score reaches its target", maxRounds: 5, targetScore: 90, scores: [78, 94], targetMet: true },
-  { label: "uses the last revision at the cap even when its score falls", maxRounds: 2, targetScore: 95, scores: [90, 81, 76], targetMet: false },
+  { label: "stops as soon as the score reaches its target", maxRounds: 5, targetScore: 90, scores: [78, 94], targetMet: true, chosen: 2 },
+  { label: "keeps the original when every rewrite scores lower", maxRounds: 2, targetScore: 95, scores: [90, 81, 76], targetMet: false, chosen: 1 },
+  { label: "names the highest scoring draft after three rewrites", maxRounds: 3, targetScore: 90, scores: [76, 83, 88, 86], targetMet: false, chosen: 3 },
+  { label: "rewrites the latest draft after a drop and breaks ties in favor of the newer draft", maxRounds: 3, targetScore: 95, scores: [88, 72, 88, 79], targetMet: false, chosen: 3 },
 ]) test("a manual browser run " + scenario.label, async t => {
   const repo = new Repository(":memory:");
   t.after(() => repo.close());
@@ -335,10 +337,12 @@ for (const scenario of [
   repo.save("promptTemplates", { id: promptTemplateId, name: "手动作词", content: engineContent, revision: 1 });
   const jobs = new DoubaoLyrics(repo);
   const prompts = [];
+  const versions = [initialLyrics, finalLyrics, "[Verse] 测试稿二", "[Verse] 测试稿三"];
+  const chosen = versions[scenario.chosen - 1];
   const responses = [
     { kind: "vocal", style, lyrics: initialLyrics },
     ...scenario.scores.flatMap((score, i) => [{ analysis: "修订尾句", score },
-      ...(score >= scenario.targetScore || i >= scenario.maxRounds ? [] : [{ lyrics: i === 0 && !scenario.targetMet ? initialLyrics : finalLyrics }])]),
+      ...(score >= scenario.targetScore || i >= scenario.maxRounds ? [] : [{ lyrics: versions[i + 1] }])]),
     { title: "风过院落", alternateTitle: "一枚灯影" },
   ];
   const settled = Promise.withResolvers();
@@ -376,10 +380,17 @@ for (const scenario of [
     assert.equal(result.state, "completed", result.reason);
     assert.deepEqual(result.reviews.map(row => row.score), scenario.scores);
     assert.equal(result.targetMet, scenario.targetMet);
+    assert.equal(result.score, scenario.scores[scenario.chosen - 1]);
+    assert.equal(result.selectedRound, scenario.targetMet ? undefined : scenario.chosen);
+    for (const [index, review] of result.reviews.entries()) {
+      assert.equal(review.lyrics, versions[index]);
+      assert.ok(prompts[1 + index * 2].includes(versions[index]));
+      if (index + 1 < scenario.scores.length) assert.ok(prompts[2 + index * 2].includes(versions[index]));
+    }
     assert.deepEqual([result.round, result.result.lyrics, result.result.title, result.result.alternateTitle],
-      [scenario.scores.length, finalLyrics, "风过院落", "一枚灯影"]);
+      [scenario.scores.length, chosen, "风过院落", "一枚灯影"]);
     assert.equal(prompts.length, 1 + 2 * scenario.scores.length);
-    assert.ok(prompts.at(-1).includes(finalLyrics));
+    assert.ok(prompts.at(-1).includes(chosen));
   } finally {
     clearTimeout(timer);
     runner.close();

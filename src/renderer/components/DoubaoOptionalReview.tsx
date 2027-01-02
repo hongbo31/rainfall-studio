@@ -32,9 +32,14 @@ export function DoubaoConfiguredReviewHistory({ run }: { run: DoubaoLyricRun }) 
   if (!settings) return null;
   const reviews = run.reviews ?? [];
   const reviewing = run.state === "running" && run.phase === "review";
+  const selected = reviews.find(review => review.round === run.selectedRound);
   return <>
     {reviewing && <p role="status">{run.round === 0 ? "原稿评分" : "第 " + run.round + " / " + settings.maxRounds + " 次优化后评分"} · 目标 {settings.targetScore} 分{run.score !== undefined && ` · 上轮 ${run.score} 分`}</p>}
-    {run.phase === "title" && run.targetMet !== undefined && <p>{run.targetMet ? "已达到目标评分" : "已使用最后一次优化稿"} · 目标 {settings.targetScore} 分</p>}
+    {run.phase === "title" && run.targetMet !== undefined && <p>
+      {run.targetMet ? "已达到目标评分" : selected
+        ? `未达标，已采用第 ${selected.round} 轮最高分稿（${selected.score} 分）`
+        : "已使用最后一次优化稿"} · 目标 {settings.targetScore} 分
+    </p>}
     {reviews.length > 0 && <details>
       <summary>歌词评分记录（{reviews.length} 轮）</summary>
       <ol>{reviews.map(review => <li key={review.round}>

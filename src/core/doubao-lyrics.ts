@@ -63,6 +63,21 @@ export class DoubaoLyrics {
     return publicRun(job);
   }
 
+  private saveReview(job: Job, review: NonNullable<LyricPipelineDraft["review"]>, lyrics: string,
+    outcome: Pick<DoubaoLyricRun, "phase" | "targetMet">) {
+    const current = { ...review, round: job.round + 1, lyrics };
+    const reviews = [...(job.reviews ?? []), current];
+    // Keep iterating on the latest draft. Only choose a winner when naming after an unmet cap.
+    const selected = outcome.targetMet === false
+      ? reviews.reduce((best, entry) => entry.score >= best.score ? entry : best)
+      : current;
+    const { round, lyrics: selectedLyrics, ...assessment } = selected;
+    return this.save({ ...job, ...outcome, round: current.round, score: selected.score,
+      selectedRound: outcome.targetMet === false ? round : undefined,
+      draft: { ...job.draft!, lyrics: selectedLyrics, review: assessment },
+      reviews, turnId: undefined, corrections: 0, correction: undefined });
+  }
+
   private recentTitles(job: Job) {
     const recent = recentEngineTitles(this.repo, "template:" + job.promptTemplateId, job.promptTemplateId, job.template);
     return [...new Set([...recent, ...(job.referenceTitles ?? [])])];
@@ -219,14 +234,12 @@ export class DoubaoLyrics {
       } else if (job.phase === "review" && job.separateTurns) {
         const review = readDoubaoScore(raw);
         if (review) {
-          const round = job.round + 1;
           const targetMet = review.score >= job.targetScore;
           // The first assessment is for the original. Each subsequent assessment follows one rewrite.
           const finish = targetMet || job.round >= job.maxRounds;
-          return this.save({ ...job, round, score: review.score, targetMet: finish ? targetMet : undefined,
-            phase: finish ? "title" : "rewrite",
-            reviews: [...(job.reviews ?? []), { round, ...review, lyrics: job.draft!.lyrics! }],
-            turnId: undefined, corrections: 0, correction: undefined });
+          return this.saveReview(job, review, job.draft!.lyrics!, {
+            phase: finish ? "title" : "rewrite", targetMet: finish ? targetMet : undefined,
+          });
         }
         correction = "请只返回【需要优化内容】和[评分]：0～100 的整数，不要附带修改稿。";
       } else if (job.phase === "rewrite") {
@@ -241,12 +254,7 @@ export class DoubaoLyrics {
         const result = readLyricReview(raw);
         if (result) {
           const { lyrics, review } = result;
-          const { score } = review;
-          const draft = { ...job.draft!, lyrics, review };
-          const round = job.round + 1;
-          return this.save({ ...job, draft, ...reviewOutcome(job.reviewSettings, round, score), round, score,
-            reviews: [...(job.reviews ?? []), { round, ...review, lyrics }],
-            turnId: undefined, corrections: 0, correction: undefined });
+          return this.saveReview(job, review, lyrics, reviewOutcome(job.reviewSettings, job.round + 1, review.score));
         }
       } else {
         const excludedTitles = this.recentTitles(job);

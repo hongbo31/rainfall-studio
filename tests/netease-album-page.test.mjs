@@ -373,6 +373,7 @@ test("官网行内新建专辑：封面裁剪完成后只回读占位名称，AI
   const result = await audit();
   assert.equal(result.dismissed,true);
   assert.equal(result.cropSaves,1);
+  assert.deepEqual(result.next, ["上传作品", "收益设置"]);
   assert.equal(coverReads(),1);
   assert.equal(result.description,template.description);
   assert.equal(result.droppedMood,true);
@@ -383,3 +384,251 @@ test("官网行内新建专辑：封面裁剪完成后只回读占位名称，AI
   assert.deepEqual(result.uploadSets,[[path.basename(files[0].path)]]);
   assert.deepEqual(result.forbidden,[]);
 });
+
+test("批量上传：后曲保存导致前曲标签和版本重置，只修复被重置的选项", { timeout: 65_000 }, async t => {
+  const { run, audit } = await setup(t, { lateSongChange:"fields", activityCount:0 });
+  await run(files);
+  const result = await audit();
+  assert.equal(result.uploadSets.length, 1);
+  assert.deepEqual(result.saved, files.map(item => item.title));
+  assert.equal(result.fields.length, 2);
+  assert.equal(result.expanded, files[0].title);
+  for (const row of result.fields) {
+    assert.equal(row.songType, template.songType);
+    assert.equal(row.songVersion, template.songVersion);
+    assert.deepEqual(row.language, [template.language]);
+    assert.deepEqual(row.genres.sort(), ["流行 Pop","电子 Electronic"].sort());
+    assert.deepEqual(row.moods.sort(), [...template.moods].sort());
+    assert.deepEqual(row.scenes.sort(), [...template.scenes].sort());
+    assert.ok(row.rolling.endsWith(files.find(item => item.title === row.title).lyrics));
+  }
+  assert.deepEqual(result.next, ["上传作品", "收益设置"]);
+  assert.deepEqual(result.forbidden, []);
+});
+
+test("已保存标记仍在但前一首被换成后一首的歌词时，停在本批下一步之前", { timeout: 60_000 }, async t => {
+  const { run, audit } = await setup(t, { lateSongChange:"lyrics", activityCount:0 });
+  await assert.rejects(run(files), /第1首滚动歌词与同名 TXT 不一致/u);
+  const result = await audit();
+  assert.equal(result.uploadSets.length, 1);
+  assert.deepEqual(result.saved, files.map(item => item.title));
+  assert.deepEqual(result.next, []);
+  assert.deepEqual(result.forbidden, []);
+});
+
+for (const issue of ["reset", "partial"]) {
+  test("网易歌词失焦后清空重绘或回填半截，仅修复当前歌词：" + issue, {timeout:45_000}, async t => {
+    const { run, audit, progress } = await setup(t, { lyricIssue:issue, activityCount:0 });
+    const track = { ...files[0], lyrics:"模拟第一行\n模拟第二行" };
+    await run([track]);
+    const result = await audit();
+    assert.equal(result.uploadSets.length, 1);
+    assert.ok(progress.some(step => step.includes("原表单修复")));
+    assert.deepEqual(result.recognized, [{ title:track.title, lyrics:track.lyrics }]);
+    assert.deepEqual(result.saved, [track.title]);
+    assert.deepEqual(result.next, ["上传作品", "收益设置"]);
+    assert.deepEqual(result.forbidden, []);
+  });
+}
+
+for (const lyricIssue of ["noResponse", "alwaysIdle"]) {
+  test("滚动歌词一直全横线，原曲重开最多五次再处理下一首：" + lyricIssue, {timeout:150000}, async t => {
+    const { run, audit, progress } = await setup(t,{lyricIssue,activityCount:0});
+    const batch = files.map((track,i) => ({...track, lyrics:"模拟第一行" + i + "\n模拟第二行" + i}));
+    if (lyricIssue === "alwaysIdle") await assert.rejects(run(batch), /第1首歌词已重试 5 次仍未启动/u);
+    else await run(batch);
+    const record = await audit();
+    assert.equal(record.uploadSets.length,1);
+    assert.deepEqual(record.recognized.map(r => r.title),[...Array(lyricIssue==="alwaysIdle"?6:2).fill(files[0].title),files[1].title]);
+    assert.deepEqual(record.saved,lyricIssue === "alwaysIdle" ? [files[1].title] : [files[0].title,files[1].title]);
+    if (lyricIssue === "alwaysIdle") assert.deepEqual(record.next,[]);
+    assert.equal(progress.filter(step => step.includes("重新打开制作窗")).length,lyricIssue==="alwaysIdle"?5:1);
+    assert.deepEqual(record.forbidden,[]);
+  });
+}
+
+test("网易逐首等待音频上传成功，另一首仍在上传时只编辑本首，等待迟挂载的歌词框", {timeout:60000}, async t => {
+  const {page,run,progress,audit} = await setup(t, {lyricIssue:"delayedAudio", activityCount:0});
+  const pending = run(files);
+  const release = title => page.evaluate(key => window.finishAudio[key](), title);
+  await page.waitForURL(official);
+  await page.waitForFunction(() => Object.keys(window.finishAudio ?? {}).length === 2, null, {timeout:15000});
+  assert.deepEqual((await audit()).recognized, []);
+  await release(files[0].title);
+  await page.waitForFunction(() => window.audit.saved.length === 1, null, {timeout:20000});
+  assert.deepEqual((await audit()).saved, [files[0].title]);
+  await release(files[1].title);
+  await pending;
+  const result = await audit();
+  assert.ok(progress.some(message => message.includes("等待第2首歌曲上传成功")));
+  assert.deepEqual(result.saved, files.map(file => file.title));
+  assert.deepEqual(result.recognized, files.map(({title,lyrics}) => ({title,lyrics})));
+  assert.equal(result.uploadSets.length, 1);
+  assert.deepEqual(result.forbidden, []);
+});
+
+test("模板填写后本首重新显示上传中，即使编辑器可写也要等上传成功", {timeout:35000}, async t => {
+  const {run,audit} = await setup(t, {lyricIssue:"remountAudio", activityCount:0});
+  await run([files[0]]);
+  const record = await audit();
+  assert.equal(record.audioRestored, true);
+  assert.deepEqual(record.forbidden, []);
+  assert.deepEqual(record.saved, [files[0].title]);
+  assert.equal(record.uploadSets.length, 1);
+});
+
+test("50首中36行文件传输出错，只有这些行各收到一次同名文件", {timeout:65000}, async t => {
+  const {run,audit,progress} = await setup(t,{transfer:"bulk",activityCount:0});
+  const directory = createQaArtifactDirectory("netease-album-page-");
+  const batch = Array.from({length:50}, (_,i) => {
+    const title = "验收行" + (i+1);
+    return {...files[0], title, path:path.join(directory, title + ".mp3")};
+  });
+  for (const file of batch) await writeFile(file.path, "synthetic file metadata only", {flag:"wx"});
+  await assert.rejects(run(batch, {}, () => {
+    if (progress.some(step => step.startsWith("填写歌曲信息"))) throw Error("STOP_REQUESTED");
+  }), /STOP_REQUESTED/u);
+  const record = await audit();
+  const replaced = record.replacements.map(item => item.title);
+  assert.equal(record.uploadSets.length,1);
+  assert.equal(replaced.length,36);
+  assert.deepEqual(replaced.sort(),batch.slice(0,36).map(track => track.title).sort());
+  for (const {title,selected} of record.replacements) assert.deepEqual(selected,[title + ".mp3"]);
+  assert.deepEqual(record.next,[]);
+  assert.deepEqual(record.forbidden,[]);
+});
+
+for (const transfer of ["mixed", "multiple"]) {
+  test("文件传输出错时按曲名在倒序列表替换，成功行不动，每首单独计数：" + transfer, {timeout:45000}, async t => {
+    const {run,audit,progress} = await setup(t, {transfer, activityCount:0});
+    await run(files);
+    const result = await audit();
+    assert.equal(result.uploadSets.length, 1);
+    for (const [i,file] of files.entries()) {
+      const count = transfer === "mixed" ? [2,0][i] : [3,1][i];
+      const hits = result.replacements.filter(item => item.title === file.title);
+      assert.equal(hits.length, count);
+      for (const hit of hits) assert.deepEqual(hit.selected, [path.basename(file.path)]);
+    }
+    assert.equal(progress.filter(line => line.includes("文件传输出错")).length, result.replacements.length);
+    assert.deepEqual(result.saved, files.map(file => file.title));
+    assert.deepEqual(result.forbidden, []);
+  });
+}
+
+test("文件传输出错提示延迟消失时，等待在途替换，不重复发送", {timeout:30000}, async t => {
+  const {run,audit} = await setup(t, {transfer:"stale", activityCount:0});
+  await run([files[0]]);
+  const record = await audit();
+  assert.equal(record.uploadSets.length, 1);
+  assert.equal(record.replacements.length, 1);
+  assert.deepEqual(record.saved, [files[0].title]);
+  assert.deepEqual(record.forbidden, []);
+});
+
+test("文件传输出错后停止任务，退避期间不能继续替换原曲", {timeout:20000}, async t => {
+  const {run,audit,progress} = await setup(t,{transfer:"persistent", activityCount:0});
+  let stopped = false;
+  await assert.rejects(run([files[0]], {}, () => {
+    if (stopped) throw Error("STOP_REQUESTED");
+    if (progress.some(line => line.includes("正在重试"))) stopped = true;
+  }), /STOP_REQUESTED/u);
+  const record = await audit();
+  assert.equal(record.uploadSets.length, 1);
+  assert.ok(record.replacements.length <= 1);
+  assert.deepEqual(record.next, []);
+});
+
+test("文件传输出错持续不消失，初次上传外最多重试三次，不进入下一步", {timeout:25000}, async t => {
+  const {run,audit} = await setup(t, {transfer:"persistent", activityCount:0});
+  await assert.rejects(run([files[0]]), /第1首歌曲文件传输出错，已重试3次/u);
+  const result = await audit();
+  assert.equal(result.uploadSets.length, 1);
+  assert.equal(result.replacements.length, 3);
+  assert.deepEqual(result.recognized, []);
+  assert.deepEqual(result.next, []);
+  assert.deepEqual(result.forbidden, []);
+});
+
+test("文件传输出错但缺少本行替换入口时停下，不用伴奏或整批入口", {timeout:25000}, async t => {
+  const {run,audit} = await setup(t, {transfer:"unmatched", activityCount:0});
+  await assert.rejects(run([files[0]]), /第1首歌曲文件传输出错，无法确认原行替换入口/u);
+  const result = await audit();
+  assert.equal(result.uploadSets.length,1);
+  assert.deepEqual(result.replacements,[]);
+  assert.deepEqual(result.next,[]);
+  assert.deepEqual(result.forbidden,[]);
+});
+
+test("歌曲行显示上传失败时即使歌词框已能输入也停止，不重复上传", {timeout:25000}, async t => {
+  const {run,audit} = await setup(t, {lyricIssue:"audioError", activityCount:0});
+  await assert.rejects(run(files), /第1首歌曲上传失败/u);
+  const record = await audit();
+  assert.equal(record.uploadSets.length, 1);
+  assert.equal(record.lyricWrites, 0);
+  assert.deepEqual(record.recognized, []);
+  assert.deepEqual(record.saved, []);
+  assert.deepEqual(record.next, []);
+});
+
+for (const lyricIssue of ["flat", "inline", "separateTimes", "studioSave"]) {
+  test("倒序多首按同名 TXT 分行，逐首等识别完成、保存回读再换歌：" + lyricIssue, {timeout:65000}, async t => {
+    const {run, audit, progress} = await setup(t, {lyricIssue, activityCount:0});
+    const batch = files.map((file,i) => ({...file, lyrics:"段落测试 " + i + "\r\n第二行测试 " + i}));
+    await run(batch);
+    const record = await audit();
+    assert.equal(record.uploadSets.length, 1);
+    assert.deepEqual(record.recognized, batch.map(({title,lyrics}) => ({title, lyrics:lyrics.replace("\r\n","\n")})));
+    assert.deepEqual(record.saved, batch.map(item => item.title));
+    if (lyricIssue === "separateTimes") {
+      assert.ok(progress.some(line => line.includes("第2首歌词等待时间点补齐（1/2行）")));
+      assert.equal(progress.filter(line => line.includes("正在点击智能识别")).length, 2);
+    }
+    assert.deepEqual(progress.filter(step => step.includes("已保存并核对")), ["第1首歌词已保存并核对","第2首歌词已保存并核对"]);
+    assert.deepEqual(record.forbidden, []);
+  });
+}
+
+for (const lyricIssue of ["wrongLines", "untimed"]) {
+  test("时间列为空或窗口显示其他歌曲时，播放器时间和可点的保存不能代表完成：" + lyricIssue, {timeout:30000}, async t => {
+    const {run,audit} = await setup(t, {lyricIssue, activityCount:0});
+    await assert.rejects(run(files), lyricIssue === "wrongLines" ? /第1首歌词与滚动歌词窗口不一致/u : /第1首歌词智能识别失败/u);
+    const status = await audit();
+    assert.equal(status.recognized.length, lyricIssue === "wrongLines" ? 0 : 1);
+    assert.deepEqual(status.saved, []);
+    assert.deepEqual(status.next, []);
+    assert.deepEqual(status.forbidden, []);
+  });
+}
+
+for (const lyricIssue of ["failure", "lostAfterSave"]) {
+  test("本首识别失败或保存后正文为空，停在当前曲，不开始下一首：" + lyricIssue, {timeout:45000}, async t => {
+    const {run,audit} = await setup(t, {lyricIssue, activityCount:0});
+    await assert.rejects(run(files), lyricIssue === "failure" ? /第1首歌词智能识别失败/u : /第1首滚动歌词与同名 TXT 不一致/u);
+    const record = await audit();
+    assert.equal(record.uploadSets.length, 1);
+    assert.deepEqual(record.recognized, [{ title:files[0].title, lyrics:files[0].lyrics }]);
+    assert.deepEqual(record.saved, lyricIssue === "failure" ? [] : [files[0].title]);
+    assert.deepEqual(record.next, []);
+    assert.deepEqual(record.forbidden, []);
+  });
+}
+
+for (const [lyricIssue, error, writes] of [
+  ["limit", /第1首歌词共\d+字符，官网允许3字符/u, 0],
+  ["conflict", /第1首歌词已有其他内容/u, 1],
+  ["editing", /第1首歌词所在表单歌曲名已变化/u, 1],
+  ["persistent", /第1首歌词两次补填后仍不一致/u, 3],
+]) {
+  test("网易歌词异常保留本批且不重复音频、识别及提交：" + lyricIssue, { timeout:50_000 }, async t => {
+    const { run, audit } = await setup(t, { lyricIssue, activityCount:0 });
+    await assert.rejects(run([files[0]]), error);
+    const result = await audit();
+    assert.equal(result.lyricWrites, writes);
+    assert.equal(result.uploadSets.length, 1);
+    assert.deepEqual(result.recognized, []);
+    assert.deepEqual(result.saved, []);
+    assert.deepEqual(result.next, []);
+    assert.deepEqual(result.forbidden, []);
+  });
+}

@@ -61,5 +61,6 @@ export type DoubaoLyricRun = DoubaoLyricStart & {
   phase: DoubaoPhase; round: number; score?: number; reason?: string; result?: DoubaoLyricResult;
   reviews?: DoubaoReview[];
   targetMet?: boolean;
+  selectedRound?: number;
   owner?: { runId: string; itemId: string; attemptId: string };
 };

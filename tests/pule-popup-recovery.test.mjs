@@ -330,3 +330,37 @@ test("可见模式的谱乐快照未确认时接续同一账号，仍要求重�
   assert.deepEqual(launches, [true, false]);
   assert.deepEqual(submissions, []);
 });
+test("谱乐公告重绘后跳过视口外的活动栏，继续自定义模式", async t => {
+  const browser = await launchHeadlessChromium(chromium);
+  t.after(() => browser.close());
+  for (const width of [990, 1440]) {
+    const page = await browser.newPage({ viewport: { width, height: 810 } });
+    await page.setContent(`
+      <section aria-label="创作指南与活动" style="position:absolute;top:22000px">
+        <button aria-label="关闭" onclick="throw Error('offscreen')">×</button>
+      </section>
+      <button id="mode">自定义模式</button>
+      <script>
+        window.clicks = [];
+        document.addEventListener("click", e => {
+          clicks.push(e.target.getAttribute("aria-label") || e.target.textContent);
+          e.target.closest("#invite")?.remove();
+        });
+      </script>`);
+    const invite = '<div id="invite" role="dialog" style="position:fixed;inset:20%;z-index:9999;background:white">' +
+      '<header>圣诞邀请函<span>12/21 – 1/3</span><h2>写首歌，拆个盲盒</h2></header>' +
+      '<button aria-label="关闭">×</button><button>继续创作</button><button>看看怎么玩</button></div>';
+    await page.evaluate(html => setTimeout(() => document.body.insertAdjacentHTML("beforeend", html), 80), invite);
+    let redrawn = false;
+    await dismissPuleStartupPopups(page, () => {}, 5000, false, async event => {
+      if (!redrawn && event.code === "PULE_POPUP_PAGE_ACTIVATION_STARTED") {
+        redrawn = true;
+        await page.locator("#invite").evaluate((node, html) => { node.outerHTML = html; }, invite);
+      }
+    });
+    await page.locator("#mode").click({ timeout: 1500 });
+    assert.deepEqual(await page.evaluate(() => window.clicks), ["关闭", "自定义模式"]);
+    assert.equal(await page.locator("section button").count(), 1);
+    await page.close();
+  }
+});
